@@ -116,4 +116,28 @@ Không có mục nào trong phạm vi review được giao còn chờ kiểm tra
 
 ### Chưa kiểm được
 
-Đã kiểm đủ ba bước Nghiệm thu và các ca tái hiện được giao. Phần khảo sát mã sinh giới hạn ở `macro_rules!` và `include!`.
+Đã kiểm đủ ba bước Nghiệm thu và các ca tái hiện được giao. Phần khảo sát mã sinh giới hạn ở `macro_rules!` và `include!`.## Review lại lần 5
+
+- **Commit:** `3b8ca67` (`T-0.3: fix review: forbid std path/env/process/os, fix char escapes`). Phạm vi `6393b5d..HEAD` còn có `97fa663` (D-21) và `d00d455` (báo cáo lần 4).
+- **Cổng chạy lại:** Đạt cả ba bước Nghiệm thu theo ngoại lệ chặng 0. `scripts/lint-core.sh` in `LINT OK`, mã 0. `scripts/lint-core.sh --self-test` in `LINT SELF-TEST OK`, mã 0. Trên bản chép trong `/tmp`, thêm `use std::collections::HashMap;` vào `lib.rs` làm lint in `LINT FAILED`, mã 1. Bỏ dòng đó thì lint in `LINT OK`, mã 0.
+- **Kết luận:** **CHẶN**
+
+### Phát hiện
+
+| # | Mức | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | **CHẶN** | `scripts/lint-core.sh:263–268, :297` | Lint nhận nhầm `use<>` trong kiểu trả về `impl Trait` thành câu lệnh import. Lượt quét đường dẫn bỏ qua các token từ đó đến dấu `;` đầu tiên hoặc hết file, nên bỏ lọt đường dẫn `std::time` viết trực tiếp trong thân hàm. | Thêm `pub fn probe() -> impl std::fmt::Debug + use<> { std::time::UNIX_EPOCH.elapsed() }` vào `lib.rs`. `cargo check --offline -p emberkv-core` qua và lint in `LINT OK`. Chỉ bỏ `+ use<>` thì Cargo vẫn qua, còn lint báo `path through std::time` và thoát 1. |
+| 2 | NÊN SỬA | `scripts/lint-core.sh:251–252` | Phép kiểm import của `include!` cũng chặn hàm thuần có tên `include`. | Thêm `mod local { pub fn include() -> bool { true } } use local::include; pub fn probe() -> bool { include() }`. Cargo qua, lint báo `use of an include macro` và thoát 1. |
+| 3 | NÊN SỬA | `scripts/lint-core.sh:58` | Ca dấu kết hợp U+0301 của lần 4 đã qua. Lượt chuỗi vẫn báo nhầm `unsafe` đứng riêng với dấu kết hợp hợp lệ ngoài các dải được liệt kê, chẳng hạn U+093F. | Thêm `pub fn probe() -> usize { let unsafeि = 1; unsafeि }`. Cargo qua, lint báo `forbidden string unsafe` và thoát 1. |
+| 4 | GHI CHÚ | `scripts/lint-core.sh:26–28` | Ca `macro_rules!` ghép đường dẫn của lần 3 vẫn lọt, thuộc giới hạn đã ghi trong D-21. | Chạy lại `io_path!(std, fs)` với macro ghép hai đối số thành đường dẫn gọi `read(".")`. Cargo qua và lint in `LINT OK`. |
+
+### Đã kiểm những gì
+
+- Đọc INV-14, D-21 và ba commit trong phạm vi bằng `git show`. Chạy lại từng ca **CHẶN** và **NÊN SỬA** của lần 1–4. Các ca cũ đều cho kết quả mong đợi, gồm import lồng và bí danh, nạp mã ngoài `src`, khai báo phụ thuộc qua TOML, gói giả trùng tên, đầu vào thiếu hoặc không đọc được, symlink hỏng và cảnh báo từ Cargo.
+- Xác nhận riêng cả hai ca CHẶN lần 4. Chuỗi gọi qua `std::path::Path` và ca literal `'\x1b'` đứng sát literal `'"'` đều bị chặn. Import nhóm chỉ chứa `Duration`, định danh có U+0301 và `#[cfg(path)]` đều qua.
+- Kiểm `set -euo pipefail` là lệnh đầu tiên sau chú thích. Script chạy từ gốc repo, từ `crates/emberkv-core/src` và từ `/` qua đường dẫn tuyệt đối. Dòng bắt đầu bằng `//` được bỏ qua, `unsafe` đứng riêng bị chặn và `#![forbid(unsafe_code)]` qua. Chuỗi cấm trong literal hoặc chú thích khối vẫn bị chặn theo Hợp đồng. Biến `fs`, `fs_count`, chuỗi `"include!"` và `use std::{fmt, cmp};` đều qua.
+- Kiểm manifest với phụ thuộc thường, dev, build và theo target. Theo dõi self-test tạo file riêng cho chín mẫu cấm của Hợp đồng dưới `TMPDIR`, dọn sạch thư mục tạm và in đúng dòng cuối. Mọi thay đổi thử nghiệm nằm trong `/tmp`. Worktree sạch sau khi kiểm tra.
+
+### Chưa kiểm được
+
+Chưa khảo sát proc-macro hoặc mã sinh từ build script.
