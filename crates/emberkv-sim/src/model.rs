@@ -95,6 +95,20 @@ struct Write {
     order: u64,
     effect: Effect,
     state: WriteState,
+    /// A GET returned the value of this PUT while it was still waiting for
+    /// its reply: an error reply afterwards is a contradiction.
+    seen: bool,
+}
+
+impl Write {
+    fn new(order: u64, effect: Effect) -> Write {
+        Write {
+            order,
+            effect,
+            state: WriteState::Sent,
+            seen: false,
+        }
+    }
 }
 
 impl Write {
@@ -185,8 +199,9 @@ struct Rule {
     scope: Scope,
     /// Id for a state older than every candidate.
     stale: &'static str,
-    /// A cache NOT_FOUND that matches a candidate settles it. False during the
-    /// run, where the cache class may lose any record (section 6.7).
+    /// A cache NOT_FOUND settles the key: on the latest candidate that reads
+    /// NOT_FOUND, otherwise as absent. False during the run, where the cache
+    /// class may lose any record (section 6.7); true after a clean shutdown.
     cache_not_found_settles: bool,
 }
 
@@ -252,7 +267,8 @@ fn candidates(list: &[Write], before: u64, scope: Scope) -> Cands {
 /// waiting for its reply is confirmed too: a durable write holds its key lock
 /// until it is answered (`docs/architecture.md` section 6.3), so a GET can only
 /// see it once it is committed. If its reply later carries an error code it
-/// still leaves the list (section 6.7, first rule).
+/// still leaves the list (section 6.7, first rule), and when a GET returned its
+/// value that reply is reported as INV-6 (`Model::on_reply`).
 fn settle(list: &mut Vec<Write>, c: Cands, matched: Option<usize>) {
     let first_dropped = match matched {
         Some(m) => {
@@ -369,6 +385,11 @@ impl Model {
     pub fn on_send(&mut self, req_no: u64, op: &Op, now: Time, phase: Phase, bad: bool) {
         let order = self.next_order;
         self.next_order += 1;
+        // A write that must be refused (sent outside `Ready`, or sent wrong on
+        // purpose) has no effect whatever happens next: it never joins the
+        // list of its key. Its PUT is still registered, so a GET that returns
+        // its value is told apart from a foreign value (INV-6, not INV-2).
+        let takes_effect = phase == Phase::Ready && !bad;
         let (kind, class, key) = match op {
             Op::Get { class, key } => (Kind::Get, *class, key.clone()),
             Op::Put {
@@ -378,11 +399,10 @@ impl Model {
                 ttl_s,
             } => {
                 let deadline = (*ttl_s != TTL_NONE).then(|| now.wall_s.saturating_add(*ttl_s));
-                self.list_mut(*class, key).push(Write {
-                    order,
-                    effect: Effect::Put { deadline },
-                    state: WriteState::Sent,
-                });
+                if takes_effect {
+                    self.list_mut(*class, key)
+                        .push(Write::new(order, Effect::Put { deadline }));
+                }
                 if let Some(sig) = signature(value) {
                     self.puts.insert(
                         sig,
@@ -400,11 +420,10 @@ impl Model {
                 (Kind::Put, *class, key.clone())
             }
             Op::Delete { class, key } => {
-                self.list_mut(*class, key).push(Write {
-                    order,
-                    effect: Effect::Delete,
-                    state: WriteState::Sent,
-                });
+                if takes_effect {
+                    self.list_mut(*class, key)
+                        .push(Write::new(order, Effect::Delete));
+                }
                 (Kind::Delete, *class, key.clone())
             }
             Op::Stats => (Kind::Stats, Class::Cache, Vec::new()),
@@ -432,11 +451,11 @@ impl Model {
                 format!("reply {resp:?} to request {req_no}, which is not waiting for one"),
             ));
         };
-        // A write takes effect only through an OK it may get: sent right while
-        // `Ready`. Any other reply leaves it without effect (section 6.7).
+        // A write that gets anything but OK has no effect (section 6.7). A
+        // write that had to be refused never joined its list (`on_send`).
         let is_write = matches!(req.kind, Kind::Put | Kind::Delete);
-        let may_succeed = req.phase == Phase::Ready && !req.bad;
-        if is_write && !(may_succeed && *resp == Response::Ok) {
+        let seen = is_write && self.write_mut(&req).is_some_and(|w| w.seen);
+        if is_write && *resp != Response::Ok {
             self.drop_write(&req);
         }
         let not_allowed = |why: &str| {
@@ -476,10 +495,23 @@ impl Model {
             )));
         }
         if let Some(allowed) = error_allowed(&req, resp) {
-            if allowed {
-                return Ok(());
+            if !allowed {
+                return Err(not_allowed("error code outside its allowed case"));
             }
-            return Err(not_allowed("error code outside its allowed case"));
+            // A GET already returned the value of this write, which now turns
+            // out to have no effect: the value of a write that got an error
+            // code was shown (section 6.7, INV-6).
+            if seen {
+                return Err(violation(
+                    INV_6,
+                    format!(
+                        "{resp:?} for PUT request {req_no} on {:?} {}, whose value a GET already returned",
+                        req.class,
+                        show(&req.key)
+                    ),
+                ));
+            }
+            return Ok(());
         }
         match (req.kind, resp) {
             (Kind::Put | Kind::Delete, Response::Ok) => {
@@ -660,7 +692,7 @@ impl Model {
     }
 
     /// The table of section 6.1 under `rule`. A cache NOT_FOUND is always
-    /// allowed; it settles a matching candidate only when the rule says so.
+    /// allowed; it settles the key only when the rule says so.
     fn judge_table(
         &mut self,
         class: Class,
@@ -695,8 +727,19 @@ impl Model {
                         settle(list, c, None);
                         Ok(())
                     }
-                    // A lost cache record: matches no candidate, settles nothing.
-                    None if cache => Ok(()),
+                    // The latest cache PUT is still live, but its record is
+                    // gone after the restart (section 6.3 allows it): the key
+                    // is now absent. A confirmed marker that reads NOT_FOUND
+                    // stands for that, so the older versions stop being
+                    // candidates until a new write.
+                    None if cache => {
+                        let order = self.next_order;
+                        self.next_order += 1;
+                        let mut absent = Write::new(order, Effect::Delete);
+                        absent.state = WriteState::Confirmed;
+                        list.push(absent);
+                        Ok(())
+                    }
                     None => Err(violation(
                         rule.stale,
                         format!(
@@ -768,7 +811,13 @@ impl Model {
                 format!("{}, expired at {deadline:?} <= wall_s {}", of(), now.wall_s),
             ));
         }
-        // Row 6: a candidate.
+        // Row 6: a candidate. A write still waiting for its reply is marked
+        // seen: an error reply afterwards contradicts this GET.
+        if let Some(w) = list.get_mut(i) {
+            if w.state == WriteState::Sent {
+                w.seen = true;
+            }
+        }
         settle(list, c, Some(i));
         Ok(())
     }
@@ -922,8 +971,8 @@ mod tests {
     }
 
     // A write seen while still in flight is settled as confirmed (section
-    // 6.7): it must survive a crash. An error reply that comes later still
-    // takes it out of the list.
+    // 6.7): it must survive a crash. An error reply that comes later is a
+    // contradiction (INV-6) and still takes it out of the list.
     #[test]
     fn seen_write_in_flight_is_confirmed() {
         let mut s = Sim::new();
@@ -938,7 +987,7 @@ mod tests {
         s.put_ok(Durable, K1, 1);
         let p2 = s.put(Durable, K1, 2);
         assert_eq!(s.get(Durable, K1, val(2)), Ok(()));
-        assert_eq!(s.reply(p2, Response::ErrFull), Ok(()));
+        assert_eq!(inv(s.reply(p2, Response::ErrFull)), "INV-6");
         assert_eq!(inv(s.get(Durable, K1, val(2))), "INV-6");
     }
 
@@ -1904,5 +1953,153 @@ mod tests {
         assert_eq!(s.observe(Cache, K1, val(2)), Ok(()));
         assert_eq!(inv(s.get(Cache, K1, val(1))), "INV-3");
         assert_eq!(s.get(Cache, K1, val(2)), Ok(()));
+    }
+
+    /// A durable PUT of `seq` on K1 with a value one byte over `VAL_MAX`.
+    fn too_large_put(seq: u64) -> Op {
+        let mut v = value(seq);
+        v.resize(VAL_MAX + 1, 3);
+        Op::Put {
+            class: Durable,
+            key: K1.to_vec(),
+            value: v,
+            ttl_s: 0,
+        }
+    }
+
+    fn too_large_val(seq: u64) -> Response {
+        let Op::Put { value, .. } = too_large_put(seq) else {
+            unreachable!()
+        };
+        Response::Value(value)
+    }
+
+    // Round 3, finding 1: a write that must be refused (sent wrong on purpose
+    // while Ready, or sent outside Ready) never becomes a candidate, whatever
+    // happens to it next.
+    #[test]
+    fn round3_1_refused_write_is_never_a_candidate() {
+        let setup = || {
+            let mut s = Sim::new();
+            s.put_ok(Durable, K1, 1);
+            let p = s.send_full(too_large_put(2), T, Phase::Ready, true);
+            (s, p)
+        };
+        // Pending: the GET sees v1.
+        let (mut s, p) = setup();
+        assert_eq!(s.get(Durable, K1, val(1)), Ok(()));
+        assert_eq!(inv(s.get(Durable, K1, too_large_val(2))), "INV-6");
+        assert_eq!(s.reply(p, Response::ErrTooLarge), Ok(()));
+        // Connection closed before the reply.
+        let (mut s, p) = setup();
+        s.m.on_no_reply(p);
+        assert_eq!(inv(s.get(Durable, K1, too_large_val(2))), "INV-6");
+        assert_eq!(s.get(Durable, K1, val(1)), Ok(()));
+        // Crash before the reply.
+        let (mut s, _p) = setup();
+        s.m.on_crash();
+        assert_eq!(inv(s.observe(Durable, K1, too_large_val(2))), "INV-6");
+        assert_eq!(s.observe(Durable, K1, val(1)), Ok(()));
+        // Clean restart before the reply.
+        let (mut s, _p) = setup();
+        s.m.on_clean_restart();
+        assert_eq!(inv(s.observe(Durable, K1, too_large_val(2))), "INV-1");
+        assert_eq!(s.observe(Durable, K1, val(1)), Ok(()));
+
+        // A valid write sent outside Ready, then a crash.
+        for phase in [Phase::Booting, Phase::Draining, Phase::Stopped] {
+            let mut s = Sim::new();
+            s.put_ok(Durable, K1, 1);
+            let _p = s.send_full(put_op(Durable, K1, 2, 0), T, phase, false);
+            assert_eq!(s.get(Durable, K1, val(1)), Ok(()), "{phase:?}");
+            s.m.on_crash();
+            assert_eq!(inv(s.observe(Durable, K1, val(2))), "INV-6", "{phase:?}");
+            assert_eq!(s.observe(Durable, K1, val(1)), Ok(()), "{phase:?}");
+        }
+        // A DELETE sent wrong on purpose: the value stays the only answer.
+        let mut s = Sim::new();
+        s.put_ok(Durable, K1, 1);
+        let d = s.send_full(del_op(Durable, K1), T, Phase::Ready, true);
+        s.m.on_no_reply(d);
+        assert_eq!(inv(s.get(Durable, K1, Response::NotFound)), "INV-3");
+        assert_eq!(s.get(Durable, K1, val(1)), Ok(()));
+    }
+
+    // Round 3, finding 2: after a clean shutdown a cache NOT_FOUND settles the
+    // key as absent, even when the latest PUT is still live.
+    #[test]
+    fn round3_2_cache_not_found_after_clean_restart_means_absent() {
+        let setup = || {
+            let mut s = Sim::new();
+            s.put_ok(Cache, K1, 1);
+            let p = s.put(Cache, K1, 2);
+            s.m.on_no_reply(p);
+            s.m.on_clean_restart();
+            assert_eq!(s.observe(Cache, K1, Response::NotFound), Ok(()));
+            s
+        };
+        let mut s = setup();
+        assert_eq!(inv(s.get(Cache, K1, val(1))), "INV-3");
+        let mut s = setup();
+        assert_eq!(inv(s.get(Cache, K1, val(2))), "INV-3");
+        let mut s = setup();
+        assert_eq!(s.get(Cache, K1, Response::NotFound), Ok(()));
+        s.put_ok(Cache, K1, 3);
+        assert_eq!(s.get(Cache, K1, val(3)), Ok(()));
+        // The same with a confirmed latest PUT.
+        let mut s = Sim::new();
+        s.put_ok(Cache, K1, 1);
+        s.put_ok(Cache, K1, 2);
+        s.m.on_clean_restart();
+        assert_eq!(s.observe(Cache, K1, Response::NotFound), Ok(()));
+        assert_eq!(inv(s.get(Cache, K1, val(2))), "INV-3");
+    }
+
+    // Round 3, finding 3: a write whose value a GET already returned, then
+    // answered with an error code, is caught at that reply (INV-6: the value of
+    // a write that got an error code was shown, section 6.7).
+    #[test]
+    fn round3_3_seen_value_then_error_reply_is_inv6() {
+        for class in [Durable, Cache] {
+            let mut s = Sim::new();
+            s.put_ok(class, K1, 1);
+            let p = s.put(class, K1, 2);
+            assert_eq!(s.get(class, K1, val(2)), Ok(()));
+            assert_eq!(inv(s.reply(p, Response::ErrFull)), "INV-6", "{class:?}");
+        }
+        // Not seen: the same error code is fine.
+        let mut s = Sim::new();
+        s.put_ok(Durable, K1, 1);
+        let p = s.put(Durable, K1, 2);
+        assert_eq!(s.reply(p, Response::ErrFull), Ok(()));
+        // Seen, then OK: fine.
+        let p = s.put(Durable, K1, 3);
+        assert_eq!(s.get(Durable, K1, val(3)), Ok(()));
+        assert_eq!(s.reply(p, Response::Ok), Ok(()));
+    }
+
+    // Round 3, finding 4: a STATS sent wrong on purpose expects ERR_BAD_REQUEST only.
+    #[test]
+    fn round3_4_bad_stats_expects_bad_request() {
+        for (resp, want) in [
+            (Response::ErrBadRequest, "ok"),
+            (Response::ErrWrongShard, "INV-23"),
+            (Response::ErrTooLarge, "INV-23"),
+        ] {
+            let mut s = Sim::new();
+            let r = s.send_full(Op::Stats, T, Phase::Ready, true);
+            assert_eq!(inv(s.reply(r, resp.clone())), want, "{resp:?}");
+        }
+    }
+
+    // Round 3, finding 4: a cache NOT_FOUND during the run settles nothing.
+    #[test]
+    fn round3_4_running_cache_not_found_settles_nothing() {
+        let mut s = Sim::new();
+        s.put_ok(Cache, K1, 1);
+        let d = s.del(Cache, K1);
+        s.m.on_no_reply(d);
+        assert_eq!(s.get(Cache, K1, Response::NotFound), Ok(()));
+        assert_eq!(s.get(Cache, K1, val(1)), Ok(()));
     }
 }
