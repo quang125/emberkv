@@ -8,6 +8,8 @@ publish.workspace = true
 emberkv-core = { path = "../emberkv-core" }
 emberkv-proto = { path = "../emberkv-proto" }
 emberkv-buf = { path = "../emberkv-buf" }
+io-uring = "0.7"
+libc = "0.2"
 
 [lints]
 workspace = true

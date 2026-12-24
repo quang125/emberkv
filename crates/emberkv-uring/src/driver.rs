@@ -1,0 +1,963 @@
+//! The io_uring control layer: runs a [`Machine`] over the network
+//! (`docs/architecture.md` sections 4.3 and 16).
+//!
+//! One driver is one thread and one ring. It listens on a TCP address, accepts
+//! connections, receives into each connection's buffer, cuts request frames
+//! with `emberkv-proto`, and turns them into [`Event::Request`]s. The machine's
+//! [`Action::Reply`]s are encoded and sent back on the right connection.
+//! `HELLO` and frames that `parse_request` already rejects are answered here
+//! without the machine.
+//!
+//! Memory safety rests on one rule: a buffer lent to the kernel (the free tail
+//! of a connection's read buffer for a receive, the unsent part of its write
+//! buffer for a send) stays allocated and untouched until the operation's
+//! completion has been reaped. [`Conn`] enforces "untouched" with its
+//! in-flight flags; the driver enforces "allocated" by dropping a connection
+//! only when nothing of it is in flight, and by draining the ring (or leaking
+//! the buffers) when it is dropped itself.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+use std::collections::BTreeMap;
+use std::io;
+use std::marker::PhantomData;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use emberkv_core::api::{Action, Event, Machine, Op, Response};
+use emberkv_core::types::Time;
+use emberkv_proto::{Hello, Opcode, Parsed, RequestFrame, ResponseFrame, Status};
+use io_uring::{opcode, squeue, types, IoUring};
+
+use crate::conn::Conn;
+
+/// Submission queue size of the ring. The completion queue is twice this; the
+/// kernel keeps overflowing completions (`IORING_FEAT_NODROP`).
+const RING_ENTRIES: u32 = 1024;
+
+/// Longest single wait for a completion. The stop flag is checked between
+/// waits, so `run` notices it within about this long (the contract allows 1 s).
+const IDLE_WAIT: Duration = Duration::from_millis(100);
+
+/// How long dropping a driver waits for the kernel to finish or cancel the
+/// operations still in flight before it leaks their buffers instead.
+const DROP_DRAIN_WAIT: Duration = Duration::from_secs(1);
+/// One wait step of that drain.
+const DROP_DRAIN_STEP: Duration = Duration::from_millis(10);
+
+// ---------------------------------------------------------------------------
+// user_data: kind of operation in the top byte, connection id below
+// ---------------------------------------------------------------------------
+
+/// Bit position of the operation kind in `user_data`.
+const KIND_SHIFT: u32 = 56;
+/// Mask of the connection id in `user_data`; connection ids stay below it.
+const CONN_ID_MASK: u64 = (1 << KIND_SHIFT) - 1;
+/// First connection id. Ids are never reused within a driver, so a late reply
+/// to a closed connection cannot reach a newer one.
+const FIRST_CONN_ID: u64 = 1;
+/// Connection id carried by operations that belong to no connection.
+const NO_CONN: u64 = 0;
+
+/// What an operation in the ring is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Kind {
+    Accept = 1,
+    Recv = 2,
+    Send = 3,
+    Cancel = 4,
+}
+
+impl Kind {
+    const ALL: [Kind; 4] = [Kind::Accept, Kind::Recv, Kind::Send, Kind::Cancel];
+
+    fn from_code(code: u8) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| *k as u8 == code)
+    }
+}
+
+/// Packs an operation kind and a connection id into `user_data`.
+fn pack(kind: Kind, conn: u64) -> u64 {
+    debug_assert!(conn <= CONN_ID_MASK, "connection id {conn} too large");
+    (u64::from(kind as u8) << KIND_SHIFT) | (conn & CONN_ID_MASK)
+}
+
+/// Inverse of [`pack`]; `None` for a kind this driver never submits.
+fn unpack(user_data: u64) -> Option<(Kind, u64)> {
+    // The shift leaves at most 8 bits.
+    let kind = Kind::from_code((user_data >> KIND_SHIFT) as u8)?;
+    Some((kind, user_data & CONN_ID_MASK))
+}
+
+/// The connection id after `id`, staying in `FIRST_CONN_ID..=CONN_ID_MASK`.
+fn next_conn_id(id: u64) -> u64 {
+    match id.checked_add(1) {
+        Some(next) if next <= CONN_ID_MASK => next,
+        // Only after 2^56 connections.
+        _ => FIRST_CONN_ID,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Translation between frames and machine types
+// ---------------------------------------------------------------------------
+
+/// The machine operation of a well-formed request; `None` for `HELLO`, which
+/// the driver answers itself.
+fn op_of(frame: RequestFrame) -> Option<Op> {
+    let RequestFrame {
+        opcode,
+        class,
+        ttl_s,
+        key,
+        value,
+        ..
+    } = frame;
+    match opcode {
+        Opcode::Hello => None,
+        Opcode::Get => Some(Op::Get { class, key }),
+        Opcode::Put => Some(Op::Put {
+            class,
+            key,
+            value,
+            ttl_s,
+        }),
+        Opcode::Delete => Some(Op::Delete { class, key }),
+        Opcode::Stats => Some(Op::Stats),
+    }
+}
+
+/// The response frame of a machine reply, by the status table of
+/// `docs/protocol.md` section 3: `Value` and `Stats` are `OK` with a payload.
+fn response_frame(req_id: u32, resp: Response) -> ResponseFrame {
+    let (status, payload) = match resp {
+        Response::Ok => (Status::Ok, Vec::new()),
+        Response::Value(value) => (Status::Ok, value),
+        Response::NotFound => (Status::NotFound, Vec::new()),
+        Response::Stats(text) => (Status::Ok, text.into_bytes()),
+        Response::ErrFull => (Status::ErrFull, Vec::new()),
+        Response::ErrTooLarge => (Status::ErrTooLarge, Vec::new()),
+        Response::ErrBadRequest => (Status::ErrBadRequest, Vec::new()),
+        Response::ErrWrongShard => (Status::ErrWrongShard, Vec::new()),
+        Response::ErrCorrupt => (Status::ErrCorrupt, Vec::new()),
+        Response::ErrShuttingDown => (Status::ErrShuttingDown, Vec::new()),
+        Response::ErrNotReady => (Status::ErrNotReady, Vec::new()),
+    };
+    ResponseFrame {
+        status,
+        req_id,
+        payload,
+    }
+}
+
+/// The error `run` returns for an action this stage cannot carry out.
+fn unsupported(action: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("action {action} is not supported yet: the stage-2 driver has no file I/O"),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Clock and ring setup
+// ---------------------------------------------------------------------------
+
+/// Raw clock fed to the machine: monotonic nanoseconds since the driver was
+/// made, and Unix seconds. Not clamped; the core clamps the wall clock itself.
+struct Clock {
+    base: Instant,
+}
+
+impl Clock {
+    fn new() -> Clock {
+        Clock {
+            base: Instant::now(),
+        }
+    }
+
+    fn now(&self) -> Time {
+        let mono_ns = u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let wall_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
+            .unwrap_or(0);
+        Time { mono_ns, wall_s }
+    }
+}
+
+/// Opens the ring with `SINGLE_ISSUER` and `DEFER_TASKRUN`; if the kernel
+/// refuses, opens it again without them and prints a warning
+/// (`docs/architecture.md` section 16). The flag is true when the two flags
+/// are on.
+fn open_ring() -> io::Result<(IoUring, bool)> {
+    open_ring_with(
+        || {
+            IoUring::builder()
+                .setup_single_issuer()
+                .setup_defer_taskrun()
+                .build(RING_ENTRIES)
+        },
+        || IoUring::new(RING_ENTRIES),
+    )
+}
+
+/// The fallback logic of [`open_ring`], with the two ways to open passed in.
+fn open_ring_with<R>(
+    flagged: impl FnOnce() -> io::Result<R>,
+    plain: impl FnOnce() -> io::Result<R>,
+) -> io::Result<(R, bool)> {
+    match flagged() {
+        Ok(ring) => Ok((ring, true)),
+        Err(err) => {
+            eprintln!(
+                "emberkv-uring: warning: the kernel refused IORING_SETUP_SINGLE_ISSUER | \
+                 IORING_SETUP_DEFER_TASKRUN ({err}); opening the ring without them"
+            );
+            plain().map(|ring| (ring, false))
+        }
+    }
+}
+
+/// True for an `io_uring_enter` error after which the loop just reaps what is
+/// there: the wait timed out, a signal arrived, or completions overflowed.
+fn is_transient_enter_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN)
+    )
+}
+
+/// True for a receive or send result that asks to try again.
+fn is_retry(res: i32) -> bool {
+    res == -libc::EAGAIN || res == -libc::EINTR
+}
+
+// ---------------------------------------------------------------------------
+// Driver
+// ---------------------------------------------------------------------------
+
+/// Runs one [`Machine`] over the network on one io_uring.
+///
+/// `new` and `run` must be called on the same thread (the ring is opened with
+/// `SINGLE_ISSUER`); the driver is neither `Send` nor `Sync`, so the compiler
+/// enforces that. Dropping the driver closes every connection and the
+/// listening socket.
+pub struct Driver<M: Machine> {
+    machine: M,
+    /// Encoded `HELLO` payload, sent as is.
+    hello_payload: Vec<u8>,
+    ring: IoUring,
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    conns: BTreeMap<u64, Conn>,
+    next_conn: u64,
+    /// Operations pushed to the ring whose completion has not been reaped.
+    /// Every operation this driver submits has exactly one completion.
+    in_flight: u64,
+    clock: Clock,
+    /// Events of the current batch, in completion order.
+    events: Vec<Event>,
+    /// Actions of the current batch, in emitted order.
+    actions: Vec<Action>,
+    /// Reaped completions: `(user_data, result)`.
+    completions: Vec<(u64, i32)>,
+    /// Connections with response bytes to send.
+    to_flush: Vec<u64>,
+    /// Makes the type `!Send` and `!Sync`: the ring belongs to the thread that
+    /// opened it.
+    _one_thread: PhantomData<*mut ()>,
+}
+
+impl<M: Machine> Driver<M> {
+    /// Opens the ring, listens on `listen` and arms the first accept.
+    /// `hello` is the payload of every `HELLO` answer.
+    pub fn new(machine: M, listen: SocketAddr, hello: Hello) -> io::Result<Self> {
+        // Without the two flags the ring works the same, only slower; the
+        // warning has been printed.
+        let (ring, _flags_on) = open_ring()?;
+        if !ring.params().is_feature_ext_arg() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "io_uring lacks IORING_FEAT_EXT_ARG (kernel 5.11 or later is required)",
+            ));
+        }
+        let listener = TcpListener::bind(listen)?;
+        let local_addr = listener.local_addr()?;
+        let mut hello_payload = Vec::new();
+        hello.encode(&mut hello_payload);
+        let mut driver = Driver {
+            machine,
+            hello_payload,
+            ring,
+            listener,
+            local_addr,
+            conns: BTreeMap::new(),
+            next_conn: FIRST_CONN_ID,
+            in_flight: 0,
+            clock: Clock::new(),
+            events: Vec::new(),
+            actions: Vec::new(),
+            completions: Vec::new(),
+            to_flush: Vec::new(),
+            _one_thread: PhantomData,
+        };
+        driver.arm_accept()?;
+        Ok(driver)
+    }
+
+    /// The address the driver listens on; tells the port chosen for port 0.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Runs the loop of `docs/architecture.md` section 4.3 until `stop` is
+    /// set, then returns `Ok(())` (within about `IDLE_WAIT`, even when idle).
+    ///
+    /// Each turn waits for completions, turns them into events and calls
+    /// `handle` for each, calls `tick` once, then carries out the actions in
+    /// emitted order. `Read`, `Write`, `Sync` and `Trim` make `run` return an
+    /// `Unsupported` error; `WakeAt`, `Stopped` and `Fatal` are ignored until
+    /// T-2.9.
+    pub fn run(&mut self, stop: &AtomicBool) -> io::Result<()> {
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            self.wait()?;
+            self.reap()?;
+            let now = self.clock.now();
+            let mut events = std::mem::take(&mut self.events);
+            for ev in events.drain(..) {
+                self.machine.handle(now, ev, &mut self.actions);
+            }
+            self.events = events;
+            self.machine.tick(now, &mut self.actions);
+            self.perform_actions()?;
+            self.flush()?;
+        }
+    }
+
+    /// Submits queued operations and waits up to `IDLE_WAIT` for at least one
+    /// completion.
+    fn wait(&mut self) -> io::Result<()> {
+        let timeout = types::Timespec::from(IDLE_WAIT);
+        let args = types::SubmitArgs::new().timespec(&timeout);
+        match self.ring.submitter().submit_with_args(1, &args) {
+            Ok(_) => Ok(()),
+            Err(err) if is_transient_enter_error(&err) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Pushes one operation to the submission queue, making room by submitting
+    /// to the kernel when the queue is full.
+    ///
+    /// # Safety
+    ///
+    /// Every buffer the entry points to must stay allocated, and must be
+    /// neither read nor written by this process (beyond what the operation's
+    /// direction allows the kernel), until the entry's completion is reaped.
+    /// Every fd it names must stay open until then.
+    unsafe fn push(&mut self, entry: &squeue::Entry) -> io::Result<()> {
+        loop {
+            // SAFETY: forwarded from this function's contract.
+            let pushed = unsafe { self.ring.submission().push(entry) };
+            if pushed.is_ok() {
+                self.in_flight += 1;
+                return Ok(());
+            }
+            // The submission queue is full: hand its entries to the kernel.
+            self.ring.submit()?;
+        }
+    }
+
+    /// Arms one accept on the listening socket.
+    fn arm_accept(&mut self) -> io::Result<()> {
+        let entry = opcode::Accept::new(
+            types::Fd(self.listener.as_raw_fd()),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+        .flags(libc::SOCK_CLOEXEC)
+        .build()
+        .user_data(pack(Kind::Accept, NO_CONN));
+        // SAFETY: the accept passes no address buffer (both pointers are null),
+        // so the kernel writes no memory of ours. The listening socket is owned
+        // by `self` and closed only when the driver is dropped, after `Drop`
+        // has drained or cancelled the operations in flight.
+        unsafe { self.push(&entry) }
+    }
+
+    /// Arms a receive into the free tail of a connection's read buffer.
+    /// Closes the connection if no room can be made.
+    fn arm_recv(&mut self, id: u64) -> io::Result<()> {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return Ok(());
+        };
+        if conn.closing || conn.recv_in_flight {
+            return Ok(());
+        }
+        let fd = conn.stream().as_raw_fd();
+        let Some((buf, len)) = conn.recv_window() else {
+            return self.close_conn(id);
+        };
+        conn.recv_in_flight = true;
+        // The window is at most READ_BUF_MAX bytes, far below u32::MAX.
+        let len = u32::try_from(len).unwrap_or(u32::MAX);
+        let entry = opcode::Recv::new(types::Fd(fd), buf, len)
+            .build()
+            .user_data(pack(Kind::Recv, id));
+        // SAFETY: `buf..buf + len` is the free tail of the connection's read
+        // buffer, a heap allocation owned by the `Conn` (moving the `Conn`
+        // inside the map does not move it). With `recv_in_flight` set, `Conn`
+        // does not read, resize or free that buffer, and the driver drops a
+        // `Conn` (closing `fd`) only when nothing of it is in flight; `Drop`
+        // drains the ring or leaks the buffers. The flag is cleared only when
+        // the completion is reaped.
+        let pushed = unsafe { self.push(&entry) };
+        if pushed.is_err() {
+            if let Some(conn) = self.conns.get_mut(&id) {
+                conn.recv_in_flight = false;
+            }
+        }
+        pushed
+    }
+
+    /// Arms a send of a connection's pending response bytes, if any and if no
+    /// send is in flight.
+    fn arm_send(&mut self, id: u64) -> io::Result<()> {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return Ok(());
+        };
+        conn.flush_queued = false;
+        if conn.closing {
+            return Ok(());
+        }
+        let fd = conn.stream().as_raw_fd();
+        let Some((buf, len)) = conn.send_window() else {
+            return Ok(());
+        };
+        conn.send_in_flight = true;
+        // A longer send is cut short by the kernel and continued.
+        let len = u32::try_from(len).unwrap_or(u32::MAX);
+        let entry = opcode::Send::new(types::Fd(fd), buf, len)
+            // A peer that went away must not kill the process with SIGPIPE.
+            .flags(libc::MSG_NOSIGNAL)
+            .build()
+            .user_data(pack(Kind::Send, id));
+        // SAFETY: `buf..buf + len` is the unsent part of the connection's write
+        // buffer, a heap allocation owned by the `Conn`. With `send_in_flight`
+        // set, `Conn` does not modify, resize or free it (new responses go to a
+        // separate buffer), and the driver drops a `Conn` (closing `fd`) only
+        // when nothing of it is in flight; `Drop` drains the ring or leaks the
+        // buffers. The flag is cleared only when the completion is reaped.
+        let pushed = unsafe { self.push(&entry) };
+        if pushed.is_err() {
+            if let Some(conn) = self.conns.get_mut(&id) {
+                conn.send_in_flight = false;
+            }
+        }
+        pushed
+    }
+
+    /// Starts closing a connection: no new operation on it, the machine gets
+    /// `ConnClosed`, and the `Conn` is dropped once nothing of it is in flight.
+    fn close_conn(&mut self, id: u64) -> io::Result<()> {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return Ok(());
+        };
+        if conn.closing {
+            return Ok(());
+        }
+        conn.closing = true;
+        conn.flush_queued = false;
+        // Wakes a receive or send still with the kernel. An error only means
+        // the peer is already gone, which is what we want.
+        let _ = conn.stream().shutdown(Shutdown::Both);
+        self.events.push(Event::ConnClosed { conn: id });
+        if conn.idle() {
+            self.conns.remove(&id);
+            return Ok(());
+        }
+        // Also cancel what is in flight, by user_data: connection ids are never
+        // reused, so the cancel cannot reach another connection's operation.
+        let in_flight = [
+            (conn.recv_in_flight, Kind::Recv),
+            (conn.send_in_flight, Kind::Send),
+        ];
+        for (_, kind) in in_flight.into_iter().filter(|(busy, _)| *busy) {
+            let entry = opcode::AsyncCancel2::new(types::CancelBuilder::user_data(pack(kind, id)))
+                .build()
+                .user_data(pack(Kind::Cancel, id));
+            // SAFETY: a cancel request points to no memory of ours and names no fd.
+            unsafe { self.push(&entry)? };
+        }
+        Ok(())
+    }
+
+    /// Drops a closing connection once nothing of it is in flight.
+    fn remove_if_done(&mut self, id: u64) {
+        if self.conns.get(&id).is_some_and(|c| c.closing && c.idle()) {
+            self.conns.remove(&id);
+        }
+    }
+
+    /// Queues one response on a connection and marks it for the next flush.
+    /// A response to a closed or closing connection is dropped.
+    fn queue(&mut self, id: u64, frame: &ResponseFrame) {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return;
+        };
+        if conn.closing {
+            return;
+        }
+        conn.queue_response(frame);
+        if !conn.flush_queued {
+            conn.flush_queued = true;
+            self.to_flush.push(id);
+        }
+    }
+
+    /// Takes every completion off the ring and acts on it.
+    fn reap(&mut self) -> io::Result<()> {
+        let mut done = std::mem::take(&mut self.completions);
+        done.extend(self.ring.completion().map(|c| (c.user_data(), c.result())));
+        // The kernel is done with these operations whatever happens next.
+        let reaped = u64::try_from(done.len()).unwrap_or(u64::MAX);
+        self.in_flight = self.in_flight.saturating_sub(reaped);
+        let mut result = Ok(());
+        for &(user_data, res) in &done {
+            result = self.complete(user_data, res);
+            if result.is_err() {
+                break;
+            }
+        }
+        done.clear();
+        self.completions = done;
+        result
+    }
+
+    /// Acts on one completion.
+    fn complete(&mut self, user_data: u64, res: i32) -> io::Result<()> {
+        match unpack(user_data) {
+            Some((Kind::Accept, _)) => {
+                if res >= 0 {
+                    self.add_conn(res)?;
+                }
+                self.arm_accept()
+            }
+            Some((Kind::Recv, id)) => self.on_recv(id, res),
+            Some((Kind::Send, id)) => self.on_send(id, res),
+            Some((Kind::Cancel, _)) | None => Ok(()),
+        }
+    }
+
+    /// Takes ownership of an accepted socket and arms its first receive.
+    fn add_conn(&mut self, fd: i32) -> io::Result<()> {
+        // SAFETY: a non-negative accept result is a new socket fd that nothing
+        // else owns; the `TcpStream` takes ownership and closes it exactly once.
+        let stream = unsafe { TcpStream::from_raw_fd(fd) };
+        // Replies are small and often pipelined: do not hold them back.
+        let _ = stream.set_nodelay(true);
+        // Never replace a live `Conn`: dropping one with an operation in flight
+        // would free a buffer the kernel still writes to. Ids are unique until
+        // the counter wraps after 2^56 connections; skip any still in use then.
+        let mut id = self.next_conn;
+        while self.conns.contains_key(&id) {
+            id = next_conn_id(id);
+        }
+        self.next_conn = next_conn_id(id);
+        self.conns.insert(id, Conn::new(stream));
+        self.arm_recv(id)
+    }
+
+    /// A receive completed: cut every whole frame, then receive again.
+    fn on_recv(&mut self, id: u64, res: i32) -> io::Result<()> {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return Ok(());
+        };
+        conn.recv_in_flight = false;
+        if conn.closing {
+            self.remove_if_done(id);
+            return Ok(());
+        }
+        if is_retry(res) {
+            return self.arm_recv(id);
+        }
+        // 0 is end of stream, negative an error: either way the connection is over.
+        let Some(n) = usize::try_from(res).ok().filter(|&n| n > 0) else {
+            return self.close_conn(id);
+        };
+        if !conn.on_recv(n) {
+            return self.close_conn(id);
+        }
+        loop {
+            let Some(conn) = self.conns.get_mut(&id) else {
+                return Ok(());
+            };
+            match conn.next_frame() {
+                Parsed::NeedMore => break,
+                Parsed::Fatal => return self.close_conn(id),
+                Parsed::Frame {
+                    frame: Ok(frame), ..
+                } => {
+                    let req_id = frame.req_id;
+                    match op_of(frame) {
+                        Some(op) => self.events.push(Event::Request {
+                            conn: id,
+                            req_id,
+                            op,
+                        }),
+                        None => {
+                            let hello = ResponseFrame {
+                                status: Status::Ok,
+                                req_id,
+                                payload: self.hello_payload.clone(),
+                            };
+                            self.queue(id, &hello);
+                        }
+                    }
+                }
+                Parsed::Frame {
+                    frame: Err((req_id, status)),
+                    ..
+                } => {
+                    let error = ResponseFrame {
+                        status,
+                        req_id,
+                        payload: Vec::new(),
+                    };
+                    self.queue(id, &error);
+                }
+            }
+        }
+        self.arm_recv(id)
+    }
+
+    /// A send completed: record the bytes written and send the rest later.
+    fn on_send(&mut self, id: u64, res: i32) -> io::Result<()> {
+        let Some(conn) = self.conns.get_mut(&id) else {
+            return Ok(());
+        };
+        conn.send_in_flight = false;
+        if conn.closing {
+            self.remove_if_done(id);
+            return Ok(());
+        }
+        if !is_retry(res) {
+            // A send of a non-empty window never writes 0 bytes; treat it, and
+            // any error, as the end of the connection.
+            let Some(n) = usize::try_from(res).ok().filter(|&n| n > 0) else {
+                return self.close_conn(id);
+            };
+            if !conn.on_send(n) {
+                return self.close_conn(id);
+            }
+        }
+        if conn.has_unsent() && !conn.flush_queued {
+            conn.flush_queued = true;
+            self.to_flush.push(id);
+        }
+        Ok(())
+    }
+
+    /// Carries out the actions of this batch in emitted order.
+    fn perform_actions(&mut self) -> io::Result<()> {
+        let mut actions = std::mem::take(&mut self.actions);
+        let mut result = Ok(());
+        for action in actions.drain(..) {
+            match action {
+                Action::Reply { conn, req_id, resp } => {
+                    self.queue(conn, &response_frame(req_id, resp));
+                }
+                // Timers, the stop sequence and fatal errors belong to T-2.9.
+                Action::WakeAt { .. } | Action::Stopped | Action::Fatal { .. } => {}
+                Action::Read { .. } => result = Err(unsupported("Read")),
+                Action::Write { .. } => result = Err(unsupported("Write")),
+                Action::Sync { .. } => result = Err(unsupported("Sync")),
+                Action::Trim { .. } => result = Err(unsupported("Trim")),
+            }
+            if result.is_err() {
+                break;
+            }
+        }
+        actions.clear();
+        self.actions = actions;
+        result
+    }
+
+    /// Arms a send on every connection with response bytes waiting.
+    fn flush(&mut self) -> io::Result<()> {
+        let mut ids = std::mem::take(&mut self.to_flush);
+        let mut result = Ok(());
+        for &id in &ids {
+            result = self.arm_send(id);
+            if result.is_err() {
+                break;
+            }
+        }
+        ids.clear();
+        self.to_flush = ids;
+        result
+    }
+}
+
+impl<M: Machine> Drop for Driver<M> {
+    /// Closes every connection. Before any buffer is freed, waits for the
+    /// kernel to finish or cancel every operation in flight; if it does not
+    /// within `DROP_DRAIN_WAIT`, leaks the connections rather than free memory
+    /// the kernel may still write to.
+    fn drop(&mut self) {
+        for conn in self.conns.values() {
+            let _ = conn.stream().shutdown(Shutdown::Both);
+        }
+        if self.in_flight > 0 {
+            let entry = opcode::AsyncCancel2::new(types::CancelBuilder::any())
+                .build()
+                .user_data(pack(Kind::Cancel, NO_CONN));
+            // SAFETY: a cancel request points to no memory of ours and names no fd.
+            let _ = unsafe { self.push(&entry) };
+        }
+        let deadline = Instant::now() + DROP_DRAIN_WAIT;
+        while self.in_flight > 0 && Instant::now() < deadline {
+            let step = types::Timespec::from(DROP_DRAIN_STEP);
+            let args = types::SubmitArgs::new().timespec(&step);
+            if let Err(err) = self.ring.submitter().submit_with_args(1, &args) {
+                if !is_transient_enter_error(&err) {
+                    break;
+                }
+            }
+            let reaped = self.ring.completion().count();
+            self.in_flight = self
+                .in_flight
+                .saturating_sub(u64::try_from(reaped).unwrap_or(u64::MAX));
+        }
+        if self.in_flight > 0 {
+            std::mem::forget(std::mem::take(&mut self.conns));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use emberkv_core::types::Class;
+
+    // Action::Reply is turned into a ResponseFrame by the status table of
+    // docs/protocol.md section 3.
+    #[test]
+    fn every_response_maps_to_its_status_and_payload() {
+        let table: [(Response, Status, &[u8]); 11] = [
+            (Response::Ok, Status::Ok, b""),
+            (Response::Value(b"v".to_vec()), Status::Ok, b"v"),
+            (Response::NotFound, Status::NotFound, b""),
+            (Response::Stats("a=1\n".to_string()), Status::Ok, b"a=1\n"),
+            (Response::ErrFull, Status::ErrFull, b""),
+            (Response::ErrTooLarge, Status::ErrTooLarge, b""),
+            (Response::ErrBadRequest, Status::ErrBadRequest, b""),
+            (Response::ErrWrongShard, Status::ErrWrongShard, b""),
+            (Response::ErrCorrupt, Status::ErrCorrupt, b""),
+            (Response::ErrShuttingDown, Status::ErrShuttingDown, b""),
+            (Response::ErrNotReady, Status::ErrNotReady, b""),
+        ];
+        for (resp, status, payload) in table {
+            let frame = response_frame(0xDEAD_BEEF, resp.clone());
+            assert_eq!(frame.status, status, "{resp:?}");
+            assert_eq!(frame.req_id, 0xDEAD_BEEF);
+            assert_eq!(frame.payload, payload, "{resp:?}");
+        }
+    }
+
+    #[test]
+    fn request_frames_map_to_ops_and_hello_to_none() {
+        let frame = |opcode| RequestFrame {
+            opcode,
+            class: Class::Durable,
+            req_id: 5,
+            ttl_s: 77,
+            key: b"key".to_vec(),
+            value: b"value".to_vec(),
+        };
+        assert_eq!(
+            op_of(frame(Opcode::Get)),
+            Some(Op::Get {
+                class: Class::Durable,
+                key: b"key".to_vec()
+            })
+        );
+        assert_eq!(
+            op_of(frame(Opcode::Put)),
+            Some(Op::Put {
+                class: Class::Durable,
+                key: b"key".to_vec(),
+                value: b"value".to_vec(),
+                ttl_s: 77
+            })
+        );
+        assert_eq!(
+            op_of(frame(Opcode::Delete)),
+            Some(Op::Delete {
+                class: Class::Durable,
+                key: b"key".to_vec()
+            })
+        );
+        assert_eq!(op_of(frame(Opcode::Stats)), Some(Op::Stats));
+        assert_eq!(op_of(frame(Opcode::Hello)), None);
+    }
+
+    #[test]
+    fn user_data_roundtrips_and_kinds_are_distinct() {
+        for kind in Kind::ALL {
+            for id in [NO_CONN, FIRST_CONN_ID, 12345, CONN_ID_MASK] {
+                assert_eq!(unpack(pack(kind, id)), Some((kind, id)));
+            }
+        }
+        let codes: Vec<u8> = Kind::ALL.iter().map(|k| *k as u8).collect();
+        for (i, a) in codes.iter().enumerate() {
+            assert!(!codes[i + 1..].contains(a), "duplicate kind code {a}");
+        }
+        // Kind code 0 (an all-zero user_data) and unknown codes are not ours.
+        assert_eq!(unpack(0), None);
+        assert_eq!(unpack(0xFF << KIND_SHIFT), None);
+    }
+
+    #[test]
+    fn connection_ids_are_never_zero_and_wrap_inside_the_mask() {
+        assert_eq!(next_conn_id(FIRST_CONN_ID), FIRST_CONN_ID + 1);
+        assert_eq!(next_conn_id(CONN_ID_MASK - 1), CONN_ID_MASK);
+        assert_eq!(next_conn_id(CONN_ID_MASK), FIRST_CONN_ID);
+        assert_ne!(FIRST_CONN_ID, NO_CONN);
+    }
+
+    #[test]
+    fn ring_falls_back_when_the_flags_are_refused() {
+        let refused = || Err::<u8, _>(io::Error::from_raw_os_error(libc::EINVAL));
+        assert_eq!(open_ring_with(|| Ok(1u8), || Ok(2)).unwrap(), (1, true));
+        assert_eq!(open_ring_with(refused, || Ok(2)).unwrap(), (2, false));
+        let err = open_ring_with(refused, || {
+            Err::<u8, _>(io::Error::from_raw_os_error(libc::ENOMEM))
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOMEM));
+        // The plain way is not tried when the flagged one works.
+        let (_, flagged) = open_ring_with(|| Ok(1u8), || panic!("plain ring opened")).unwrap();
+        assert!(flagged);
+    }
+
+    /// A machine that does nothing.
+    struct Idle;
+    impl Machine for Idle {
+        fn handle(&mut self, _: Time, _: Event, _: &mut Vec<Action>) {}
+        fn tick(&mut self, _: Time, _: &mut Vec<Action>) {}
+        fn check_invariants(&self, _: &dyn emberkv_core::api::DiskView) -> Result<(), String> {
+            Ok(())
+        }
+        fn phase(&self) -> emberkv_core::api::Phase {
+            emberkv_core::api::Phase::Ready
+        }
+    }
+
+    fn hello() -> Hello {
+        Hello {
+            proto_ver: emberkv_proto::PROTO_VER,
+            shard_id: 0,
+            nshards: 1,
+            hash_seed: 0,
+            key_max: 255,
+            val_max: 8192,
+        }
+    }
+
+    // D-5 requires kernel 6.1 or later, which accepts both flags: the real ring
+    // must come up with them on.
+    #[test]
+    fn real_ring_has_both_flags_on_a_supported_kernel() {
+        let (ring, flags_on) = open_ring().expect("ring");
+        assert!(flags_on);
+        assert!(ring.params().is_setup_single_issuer());
+        assert!(ring.params().is_feature_ext_arg());
+        let addr = "127.0.0.1:0".parse().expect("addr");
+        let driver = Driver::new(Idle, addr, hello()).expect("driver");
+        assert!(driver.ring.params().is_setup_single_issuer());
+        assert_ne!(driver.local_addr().port(), 0);
+    }
+
+    #[test]
+    fn clock_is_raw_monotonic_and_unix_seconds() {
+        let clock = Clock::new();
+        let a = clock.now();
+        let b = clock.now();
+        assert!(b.mono_ns >= a.mono_ns);
+        let sys = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("after 1970")
+            .as_secs();
+        assert!(
+            u64::from(b.wall_s).abs_diff(sys) <= 1,
+            "{} vs {sys}",
+            b.wall_s
+        );
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(clock.now().mono_ns >= b.mono_ns + 2_000_000);
+    }
+
+    /// One turn of the loop without the machine; returns how many operations
+    /// completed.
+    fn turn(d: &mut Driver<Idle>) -> usize {
+        d.wait().expect("wait");
+        let completed = d.ring.completion().len();
+        d.reap().expect("reap");
+        d.flush().expect("flush");
+        completed
+    }
+
+    /// Reply bytes larger than loopback socket buffers can hold.
+    const BLOCKING_REPLY_LEN: usize = 64 << 20;
+    /// Longest a white-box scenario may take.
+    const SCENARIO_TIMEOUT: Duration = Duration::from_secs(5);
+
+    // Closing a connection whose send is blocked (the peer reads nothing and
+    // stays connected) still frees it: the shutdown and the cancel end the send,
+    // so the `Conn` is dropped without any help from the peer.
+    #[test]
+    fn closed_connection_with_a_blocked_send_is_dropped() {
+        let addr = "127.0.0.1:0".parse().expect("addr");
+        let mut d = Driver::new(Idle, addr, hello()).expect("driver");
+        let peer = TcpStream::connect(d.local_addr()).expect("connect");
+        let deadline = Instant::now() + SCENARIO_TIMEOUT;
+        while d.conns.is_empty() {
+            assert!(Instant::now() < deadline, "connection never accepted");
+            turn(&mut d);
+        }
+        let id = *d.conns.keys().next().expect("conn");
+        let huge = ResponseFrame {
+            status: Status::Ok,
+            req_id: 1,
+            payload: vec![0; BLOCKING_REPLY_LEN],
+        };
+        d.queue(id, &huge);
+        // Turn until the send is with the kernel and a whole wait passes
+        // without any completion: the send is blocked on the full socket.
+        loop {
+            assert!(Instant::now() < deadline, "send never blocked");
+            let done = turn(&mut d);
+            if done == 0 && d.conns[&id].send_in_flight {
+                break;
+            }
+        }
+        d.close_conn(id).expect("close");
+        assert!(d
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ConnClosed { conn } if *conn == id)));
+        while d.conns.contains_key(&id) {
+            assert!(Instant::now() < deadline, "closed connection never dropped");
+            turn(&mut d);
+        }
+        assert_eq!(d.in_flight, 1, "only the accept is left");
+        drop(peer);
+    }
+}
