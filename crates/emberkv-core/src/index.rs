@@ -251,14 +251,20 @@ pub struct Index {
     used: u64,
 }
 
+/// `Index::insert` needed a new overflow bucket and the overflow area already
+/// holds `OVF_BUCKETS_MAX` buckets, none of them free. The index is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexFull;
+
 /// Most overflow buckets of one index: the link `number + 1` must fit in the
 /// 32 low bits of the meta word.
 const OVF_BUCKETS_MAX: u32 = u32::MAX;
 
 impl Index {
-    /// An empty index of `nbuckets` primary buckets. `nbuckets = 0` is treated
-    /// as 1, which keeps every hash in bucket 0 exactly as
-    /// `KeyHash::bucket(0)` does.
+    /// An empty index of `nbuckets` primary buckets. The contract leaves
+    /// `nbuckets = 0` open; it is treated as 1 (one primary bucket, one page),
+    /// which keeps every hash in bucket 0 exactly as `KeyHash::bucket(0)`
+    /// does, instead of panicking on a value read from a superblock.
     pub fn new(nbuckets: u32) -> Index {
         let nbuckets = nbuckets.max(1);
         Index {
@@ -295,10 +301,12 @@ impl Index {
     /// bucket from the free list, or from a new page, when the chain is full.
     /// `addr` must not be `Addr::NONE`; `span` and `freq` are in `0..=3`.
     ///
-    /// Panics when the overflow area already holds `OVF_BUCKETS_MAX` buckets
-    /// (256 GiB of overflow, far past any `max_keys` the shard is sized for):
-    /// the signature has no way to refuse, and dropping a slot would lose data.
-    pub fn insert(&mut self, p: Probe, addr: Addr, span: u8, freq: u8) {
+    /// Deviation from the signature in `docs/architecture.md` section 6.1,
+    /// which returns `()`: the chain may need a new overflow bucket when the
+    /// overflow area already holds `OVF_BUCKETS_MAX` of them and none is free.
+    /// Then this returns `Err(IndexFull)` and the index is unchanged, so the
+    /// caller can refuse the request instead of the shard panicking.
+    pub fn insert(&mut self, p: Probe, addr: Addr, span: u8, freq: u8) -> Result<(), IndexFull> {
         debug_assert!(!addr.is_none(), "index insert of Addr::NONE");
         let slot = Slot::new(addr, p.tag, p.class, freq, span);
         let mut id = BucketId::Primary(bucket_of(p.hm, self.nbuckets));
@@ -307,17 +315,19 @@ impl Index {
             if let Some(cell) = bk.slots.iter_mut().find(|s| s.is_empty()) {
                 *cell = slot;
                 self.used += 1;
-                return;
+                return Ok(());
             }
             match next_id(bk) {
                 Some(next) => id = next,
                 None => break,
             }
         }
-        let o = self.alloc().expect("index overflow area exhausted");
+        // Nothing has changed yet, and alloc changes nothing when it fails.
+        let o = self.alloc().ok_or(IndexFull)?;
         self.ovf_mut(o).slots[0] = slot;
         self.get_mut(id).next = link(o);
         self.used += 1;
+        Ok(())
     }
 
     /// Point the slot at `old` to `new` with a new span; tag, group and read
@@ -380,13 +390,17 @@ impl Index {
             let mut prev = BucketId::Primary(b);
             let mut cur = Some(prev);
             while let Some(id) = cur {
-                let bk = self.get_mut(id);
-                for cell in bk.slots.iter_mut() {
-                    if !cell.is_empty() && f(b, *cell) {
-                        *cell = Slot::EMPTY;
+                for i in 0..SLOTS_PER_BUCKET {
+                    let s = self.get(id).slots[i];
+                    if !s.is_empty() && f(b, s) {
+                        // Count each slot as it goes, so that `used` stays
+                        // right even if a later call of `f` panics.
+                        self.get_mut(id).slots[i] = Slot::EMPTY;
+                        self.used -= 1;
                         removed += 1;
                     }
                 }
+                let bk = self.get(id);
                 let after = bk.next;
                 let emptied = bk.is_empty();
                 cur = next_id(bk);
@@ -399,7 +413,6 @@ impl Index {
                 }
             }
         }
-        self.used -= removed;
         removed
     }
 
@@ -725,8 +738,14 @@ mod tests {
         let mut seen = vec![0u8; handed_out];
         let mut used = 0u64;
         let mut chained = 0u32;
+        // Bits 32..63 of word 7 are 0 in every bucket of a live chain too.
+        let high_half_zero = |bk: &Bucket| bk.words()[META_WORD] >> 32 == 0;
         for b in 0..ix.nbuckets {
             let bk = &ix.primary[b as usize];
+            assert!(
+                high_half_zero(bk),
+                "primary bucket {b}: word 7 high half set"
+            );
             used += bk.used();
             let mut next = bk.next;
             while next != NO_NEXT {
@@ -737,6 +756,10 @@ mod tests {
                 chained += 1;
                 let ob = ix.ovf(next - 1);
                 assert!(!ob.is_empty(), "empty overflow bucket {o} in chain {b}");
+                assert!(
+                    high_half_zero(ob),
+                    "overflow bucket {o}: word 7 high half set"
+                );
                 used += ob.used();
                 next = ob.next;
             }
@@ -857,7 +880,7 @@ mod tests {
             tag: 3,
             class: C,
         };
-        ix.insert(p, addr(1), 0, 0);
+        ix.insert(p, addr(1), 0, 0).expect("insert");
         assert_eq!(all_slots(&ix), vec![(0, Slot::new(addr(1), 3, C, 0, 0))]);
         let mut primary = [u64::MAX; PAGE_WORDS];
         let mut overflow = Vec::new();
@@ -876,7 +899,7 @@ mod tests {
         let p = probe(nb, 4, 0x1234, C);
         assert!(ix.candidates(p).is_empty());
 
-        ix.insert(p, addr(1), 2, 1);
+        ix.insert(p, addr(1), 2, 1).expect("insert");
         assert_eq!(cands(&ix, p), vec![Slot::new(addr(1), 0x1234, C, 1, 2)]);
         // Any hm of the same bucket finds it; the neighbouring buckets do not.
         let same_bucket = Probe { hm: p.hm + 1, ..p };
@@ -884,7 +907,7 @@ mod tests {
         assert!(cands(&ix, probe(nb, 5, 0x1234, C)).is_empty());
         assert!(cands(&ix, probe(nb, 3, 0x1234, C)).is_empty());
 
-        ix.insert(p, addr(2), 0, 0);
+        ix.insert(p, addr(2), 0, 0).expect("insert");
         assert_eq!(ix.used_slots(), 2);
 
         // Replace keeps tag, class and freq; changes address and span.
@@ -921,8 +944,8 @@ mod tests {
         let nb = 10;
         let mut ix = Index::new(nb);
         let p = probe(nb, 9, 7, D);
-        ix.insert(p, addr(1), 1, 0);
-        ix.insert(p, addr(2), 1, 0);
+        ix.insert(p, addr(1), 1, 0).expect("insert");
+        ix.insert(p, addr(2), 1, 0).expect("insert");
         let freq = |ix: &Index, n: usize| cands(ix, p)[n].freq();
         for expected in [1, 2, 3, 3, 3] {
             ix.bump_freq(p, addr(1));
@@ -957,14 +980,16 @@ mod tests {
         let mut ix = Index::new(nb);
         let slot = |i: u32| Slot::new(addr(i), i as u16, C, 0, 0);
         for i in 0..7 {
-            ix.insert(probe(nb, b, i as u16, C), addr(i), 0, 0);
+            ix.insert(probe(nb, b, i as u16, C), addr(i), 0, 0)
+                .expect("insert");
         }
         assert_eq!(ix.overflow_buckets(), 0);
         assert_eq!(ix.primary[b as usize].next, NO_NEXT);
         let first_seven: [Slot; 7] = core::array::from_fn(|i| slot(i as u32));
         assert_eq!(ix.primary[b as usize].slots, first_seven);
 
-        ix.insert(probe(nb, b, 7, C), addr(7), 0, 0);
+        ix.insert(probe(nb, b, 7, C), addr(7), 0, 0)
+            .expect("insert");
         assert_eq!(ix.overflow_buckets(), 1);
         let o = ovf_of(&ix, b, 0);
         assert_eq!(ix.ovf(o).slots[0], slot(7));
@@ -991,7 +1016,8 @@ mod tests {
         let nb = 10;
         let mut ix = Index::new(nb);
         for i in 0..8 {
-            ix.insert(probe(nb, 2, 1, C), addr(i), 1, 1);
+            ix.insert(probe(nb, 2, 1, C), addr(i), 1, 1)
+                .expect("insert");
         }
         let o = ovf_of(&ix, 2, 0);
         let memory = ix.memory_bytes();
@@ -1012,7 +1038,8 @@ mod tests {
 
         // The next overflow, in another chain, reuses it.
         for i in 10..18 {
-            ix.insert(probe(nb, 5, 2, D), addr(i), 0, 0);
+            ix.insert(probe(nb, 5, 2, D), addr(i), 0, 0)
+                .expect("insert");
         }
         assert_eq!(ovf_of(&ix, 5, 0), o);
         assert!(ix.free.is_empty());
@@ -1027,7 +1054,7 @@ mod tests {
         let mut ix = Index::new(nb);
         let p = probe(nb, 2, 1, C);
         for i in 0..15 {
-            ix.insert(p, addr(i), 0, 0);
+            ix.insert(p, addr(i), 0, 0).expect("insert");
         }
         let o1 = ovf_of(&ix, 2, 0);
         let o2 = ovf_of(&ix, 2, 1);
@@ -1076,13 +1103,13 @@ mod tests {
         let mut ix = Index::new(nb);
         let p = probe(nb, 6, 3, C);
         for i in 0..10 {
-            ix.insert(p, addr(i), 0, 0);
+            ix.insert(p, addr(i), 0, 0).expect("insert");
         }
         // Slot 7 is the first slot of the overflow bucket.
         let o = ovf_of(&ix, 6, 0);
         assert_eq!(ix.ovf(o).slots[0].addr(), addr(7));
         assert!(ix.remove(p, addr(7)));
-        ix.insert(p, addr(10), 0, 0);
+        ix.insert(p, addr(10), 0, 0).expect("insert");
         assert_eq!(ix.ovf(o).slots[0].addr(), addr(10));
         let order: Vec<Addr> = cands(&ix, p).iter().map(|s| s.addr()).collect();
         let expected: Vec<Addr> = (0..7).chain([10, 8, 9]).map(addr).collect();
@@ -1140,14 +1167,115 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "index overflow area exhausted")]
-    fn insert_past_the_overflow_bucket_limit_panics() {
+    fn insert_past_the_overflow_bucket_limit_returns_index_full() {
         let nb = 10;
+        let p = probe(nb, 0, 0, C);
         let mut ix = Index::new(nb);
         ix.ovf_limit = 1;
-        for i in 0..15 {
-            ix.insert(probe(nb, 0, 0, C), addr(i), 0, 0);
+        for i in 0..14 {
+            assert_eq!(ix.insert(p, addr(i), 0, 0), Ok(()), "insert {i}");
         }
+        let before = all_slots(&ix);
+        let words_before: Vec<[u64; 8]> = (0..nb)
+            .map(|b| ix.primary[b as usize].words())
+            .chain([ix.ovf(0).words()])
+            .collect();
+        let memory = ix.memory_bytes();
+
+        // The 15th needs a second overflow bucket: refused, nothing changed.
+        assert_eq!(ix.insert(p, addr(14), 0, 0), Err(IndexFull));
+        assert_eq!(all_slots(&ix), before);
+        assert_eq!(ix.used_slots(), 14);
+        assert_eq!(ix.overflow_buckets(), 1);
+        assert_eq!(ix.memory_bytes(), memory);
+        let words_after: Vec<[u64; 8]> = (0..nb)
+            .map(|b| ix.primary[b as usize].words())
+            .chain([ix.ovf(0).words()])
+            .collect();
+        assert_eq!(words_after, words_before);
+        assert!(!cands(&ix, p).iter().any(|s| s.addr() == addr(14)));
+        check_structure(&ix);
+        // Another chain that still has room is not affected.
+        assert_eq!(ix.insert(probe(nb, 1, 0, C), addr(20), 0, 0), Ok(()));
+
+        // After a remove the hole takes the next insert.
+        assert!(ix.remove(p, addr(3)));
+        assert_eq!(ix.insert(p, addr(14), 0, 0), Ok(()));
+        assert_eq!(ix.insert(p, addr(15), 0, 0), Err(IndexFull));
+        // Emptying the overflow bucket frees it for any chain.
+        for i in 7..14 {
+            assert!(ix.remove(p, addr(i)));
+        }
+        assert_eq!(ix.overflow_buckets(), 0);
+        for i in 30..38 {
+            assert_eq!(ix.insert(probe(nb, 5, 1, D), addr(i), 0, 0), Ok(()));
+        }
+        assert_eq!(ix.insert(probe(nb, 5, 1, D), addr(40), 0, 0), Ok(()));
+        assert_eq!(ix.overflow_buckets(), 1);
+        assert_eq!(ix.used_slots(), 7 + 1 + 9);
+        check_structure(&ix);
+    }
+
+    #[test]
+    fn remove_where_keeps_used_slots_right_when_the_predicate_panics() {
+        let nb = 10;
+        let p = probe(nb, 2, 0, C);
+        let mut ix = Index::new(nb);
+        ix.insert(p, addr(1), 0, 0).expect("insert");
+        ix.insert(p, addr(2), 0, 0).expect("insert");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ix.remove_where(|_, s| {
+                assert!(s.addr() != addr(2), "predicate fails on the second slot");
+                true
+            })
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(all_slots(&ix), vec![(2, Slot::new(addr(2), 0, C, 0, 0))]);
+        assert_eq!(ix.used_slots(), 1);
+        check_structure(&ix);
+    }
+
+    #[test]
+    fn live_chain_meta_words_hold_only_the_link() {
+        let nb = 10;
+        let p = probe(nb, 4, 0, C);
+        let mut ix = Index::new(nb);
+        for i in 0..30 {
+            ix.insert(p, addr(i), 0, 0).expect("insert");
+        }
+        // Import builds chains the other way.
+        let mut primary = [0u64; PAGE_WORDS];
+        let mut overflow = Vec::new();
+        ix.export_page(0, &mut primary, &mut overflow);
+        let mut copy = Index::new(nb);
+        copy.import_page(0, &primary, &overflow);
+        for index in [&ix, &copy] {
+            let mut id = Some(BucketId::Primary(4));
+            let mut buckets = 0;
+            while let Some(cur) = id {
+                let bk = index.get(cur);
+                assert_eq!(bk.words()[META_WORD], u64::from(bk.next), "{cur:?}");
+                assert_eq!(bk.reserved, 0);
+                id = next_id(bk);
+                buckets += 1;
+            }
+            assert_eq!(buckets, 5, "primary and four overflow buckets");
+            check_structure(index);
+        }
+    }
+
+    #[test]
+    fn long_chain_candidates_keep_traversal_order() {
+        let nb = 10;
+        let p = probe(nb, 8, 0x0101, D);
+        let mut ix = Index::new(nb);
+        for i in 0..35 {
+            ix.insert(p, addr(i), 0, 0).expect("insert");
+        }
+        assert_eq!(ix.overflow_buckets(), 4);
+        let order: Vec<Addr> = cands(&ix, p).iter().map(|s| s.addr()).collect();
+        let expected: Vec<Addr> = (0..35).map(addr).collect();
+        assert_eq!(order, expected, "tail is 28..34 in order");
     }
 
     // -----------------------------------------------------------------------
@@ -1158,9 +1286,12 @@ mod tests {
     fn two_same_tag_slots_come_back_in_order() {
         let nb = 10;
         let mut ix = Index::new(nb);
-        ix.insert(probe(nb, 1, 9, C), addr(1), 0, 0);
-        ix.insert(probe(nb, 1, 8, C), addr(2), 0, 0);
-        ix.insert(probe(nb, 1, 9, C), addr(3), 1, 2);
+        ix.insert(probe(nb, 1, 9, C), addr(1), 0, 0)
+            .expect("insert");
+        ix.insert(probe(nb, 1, 8, C), addr(2), 0, 0)
+            .expect("insert");
+        ix.insert(probe(nb, 1, 9, C), addr(3), 1, 2)
+            .expect("insert");
         assert_eq!(
             cands(&ix, probe(nb, 1, 9, C)),
             vec![
@@ -1185,9 +1316,9 @@ mod tests {
                 } else {
                     probe(nb, b, 0x78, C)
                 };
-                ix.insert(other, addr(100 + i), 0, 0);
+                ix.insert(other, addr(100 + i), 0, 0).expect("insert");
             } else {
-                ix.insert(p, addr(i), 0, 0);
+                ix.insert(p, addr(i), 0, 0).expect("insert");
                 matching.push(Slot::new(addr(i), 0x77, C, 0, 0));
             }
         }
@@ -1200,7 +1331,7 @@ mod tests {
         // A hole in the primary bucket is filled first: traversal order, not
         // insertion order.
         assert!(ix.remove(p, addr(2)));
-        ix.insert(p, addr(50), 0, 0);
+        ix.insert(p, addr(50), 0, 0).expect("insert");
         let pos = matching
             .iter()
             .position(|s| s.addr() == addr(2))
@@ -1214,10 +1345,14 @@ mod tests {
     fn same_tag_other_class_is_not_a_candidate() {
         let nb = 10;
         let mut ix = Index::new(nb);
-        ix.insert(probe(nb, 0, 5, C), addr(1), 0, 0);
-        ix.insert(probe(nb, 0, 5, D), addr(2), 0, 0);
-        ix.insert(probe(nb, 0, 6, C), addr(3), 0, 0);
-        ix.insert(probe(nb, 1, 5, C), addr(4), 0, 0);
+        ix.insert(probe(nb, 0, 5, C), addr(1), 0, 0)
+            .expect("insert");
+        ix.insert(probe(nb, 0, 5, D), addr(2), 0, 0)
+            .expect("insert");
+        ix.insert(probe(nb, 0, 6, C), addr(3), 0, 0)
+            .expect("insert");
+        ix.insert(probe(nb, 1, 5, C), addr(4), 0, 0)
+            .expect("insert");
         assert_eq!(
             cands(&ix, probe(nb, 0, 5, C)),
             vec![Slot::new(addr(1), 5, C, 0, 0)]
@@ -1229,9 +1364,11 @@ mod tests {
 
         // Same in an overflow bucket.
         for i in 10..16 {
-            ix.insert(probe(nb, 0, 5, D), addr(i), 0, 0);
+            ix.insert(probe(nb, 0, 5, D), addr(i), 0, 0)
+                .expect("insert");
         }
-        ix.insert(probe(nb, 0, 5, C), addr(20), 0, 0);
+        ix.insert(probe(nb, 0, 5, C), addr(20), 0, 0)
+            .expect("insert");
         assert_eq!(ix.overflow_buckets(), 1);
         assert_eq!(
             cands(&ix, probe(nb, 0, 5, C)),
@@ -1306,10 +1443,97 @@ mod tests {
         assert_eq!(got, expected, "chain {b}");
     }
 
-    /// Criterion 6. Counts index calls, not loop rounds. After every call the
-    /// chain the call addressed is compared in full with the model, and the
-    /// slot count with the model's size; every 4096 calls, after each
-    /// `remove_where` and at the end, the whole index and its structure are.
+    /// Order model: for each primary bucket, its chain as groups of seven
+    /// places (group 0 is the primary bucket). It follows the placement rules
+    /// of `docs/architecture.md` section 6.1 on its own: insert takes the
+    /// first empty place or appends a group; an overflow group left empty is
+    /// dropped. Missing buckets are one empty group.
+    type Layout = BTreeMap<u32, Vec<[Slot; SLOTS_PER_BUCKET]>>;
+
+    fn layout_chain(layout: &Layout, b: u32) -> Vec<[Slot; SLOTS_PER_BUCKET]> {
+        layout
+            .get(&b)
+            .cloned()
+            .unwrap_or_else(|| vec![[Slot::EMPTY; SLOTS_PER_BUCKET]])
+    }
+
+    fn layout_insert(layout: &mut Layout, b: u32, s: Slot) {
+        let chain = layout
+            .entry(b)
+            .or_insert_with(|| vec![[Slot::EMPTY; SLOTS_PER_BUCKET]]);
+        for group in chain.iter_mut() {
+            if let Some(cell) = group.iter_mut().find(|c| c.is_empty()) {
+                *cell = s;
+                return;
+            }
+        }
+        let mut group = [Slot::EMPTY; SLOTS_PER_BUCKET];
+        group[0] = s;
+        chain.push(group);
+    }
+
+    fn layout_find(layout: &mut Layout, b: u32, p: Probe, a: Addr) -> Option<&mut Slot> {
+        layout
+            .get_mut(&b)?
+            .iter_mut()
+            .flat_map(|g| g.iter_mut())
+            .find(|c| !c.is_empty() && c.tag() == p.tag && c.class() == p.class && c.addr() == a)
+    }
+
+    fn layout_drop_empty_groups(layout: &mut Layout, b: u32) {
+        if let Some(chain) = layout.get_mut(&b) {
+            let mut first = true;
+            chain.retain(|g| std::mem::take(&mut first) || g.iter().any(|c| !c.is_empty()));
+        }
+    }
+
+    fn layout_remove(layout: &mut Layout, b: u32, p: Probe, a: Addr) -> bool {
+        match layout_find(layout, b, p, a) {
+            Some(cell) => {
+                *cell = Slot::EMPTY;
+                layout_drop_empty_groups(layout, b);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn layout_candidates(layout: &Layout, b: u32, p: Probe) -> Vec<Slot> {
+        layout_chain(layout, b)
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|c| !c.is_empty() && c.tag() == p.tag && c.class() == p.class)
+            .collect()
+    }
+
+    /// Chain `b` of the index, bucket by bucket, slot places included.
+    fn chain_layout(ix: &Index, b: u32) -> Vec<[Slot; SLOTS_PER_BUCKET]> {
+        let mut out = Vec::new();
+        let mut cur = Some(BucketId::Primary(b));
+        while let Some(id) = cur {
+            let bk = ix.get(id);
+            out.push(bk.slots);
+            cur = next_id(bk);
+        }
+        out
+    }
+
+    fn compare_layout(ix: &Index, layout: &Layout, b: u32) {
+        assert_eq!(
+            chain_layout(ix, b),
+            layout_chain(layout, b),
+            "layout of chain {b}"
+        );
+    }
+
+    /// Criterion 6. Counts index calls, not loop rounds. Two models: the
+    /// `BTreeMap` of contents, and an order model of every slot place. After
+    /// every call the chain the call addressed is compared in full with both
+    /// (contents with freq and span, and the exact place of every slot), and
+    /// the slot count with the model's size; `candidates` results are compared
+    /// in order. Every 4096 calls, after each `remove_where` and at the end,
+    /// the whole index, every chain's layout and the structure are compared.
     /// Every call other than `remove_where` reads or writes only the chain of
     /// its probe's bucket (and the free list, covered by the structure check),
     /// so the per-call check sees every change the call can make.
@@ -1320,6 +1544,13 @@ mod tests {
         const CAP: usize = 900;
         let mut ix = Index::new(NB);
         let mut model = Model::new();
+        let mut layout = Layout::new();
+        let compare_all = |ix: &Index, model: &Model, layout: &Layout| {
+            compare_with_model(ix, model);
+            for b in 0..NB {
+                compare_layout(ix, layout, b);
+            }
+        };
         let mut rng = Rng(0x5EED);
         let mut next_addr = 0u32;
         let mut removed_by_where = 0u64;
@@ -1369,8 +1600,9 @@ mod tests {
                     next_addr += 1;
                     let span = rng.below(4) as u8;
                     let freq = rng.below(4) as u8;
-                    ix.insert(p, a, span, freq);
+                    ix.insert(p, a, span, freq).expect("insert");
                     model.insert((b, p.tag, p.class.code(), a.raw()), (p.hm, freq, span));
+                    layout_insert(&mut layout, b, Slot::new(a, p.tag, p.class, freq, span));
                     (0, b)
                 }
                 // remove an existing or a missing slot
@@ -1380,6 +1612,7 @@ mod tests {
                         let a = Addr::from_raw(k.3).expect("addr");
                         assert!(ix.remove(probe_of(&k, v.0), a), "op {op}");
                         model.remove(&k);
+                        assert!(layout_remove(&mut layout, k.0, probe_of(&k, v.0), a));
                         (1, k.0)
                     } else {
                         let (b, p) = random_probe(&mut rng);
@@ -1403,6 +1636,9 @@ mod tests {
                         next_addr += 1;
                         let span = rng.below(4) as u8;
                         assert!(ix.replace(probe_of(&k, v.0), old, new, span), "op {op}");
+                        let cell = layout_find(&mut layout, k.0, probe_of(&k, v.0), old)
+                            .expect("in layout");
+                        *cell = cell.with_addr(new, span);
                         model.remove(&k);
                         model.insert((k.0, k.1, k.2, new.raw()), (v.0, v.1, span));
                     }
@@ -1414,6 +1650,10 @@ mod tests {
                     ix.bump_freq(probe_of(&k, v.0), Addr::from_raw(k.3).expect("addr"));
                     let e = model.get_mut(&k).expect("present");
                     e.1 = (e.1 + 1).min(FREQ_MAX);
+                    let a = Addr::from_raw(k.3).expect("addr");
+                    let cell =
+                        layout_find(&mut layout, k.0, probe_of(&k, v.0), a).expect("in layout");
+                    *cell = cell.with_freq(e.1);
                     (3, k.0)
                 }
                 // set_freq
@@ -1422,6 +1662,10 @@ mod tests {
                     let f = rng.below(4) as u8;
                     ix.set_freq(probe_of(&k, v.0), Addr::from_raw(k.3).expect("addr"), f);
                     model.get_mut(&k).expect("present").1 = f;
+                    let a = Addr::from_raw(k.3).expect("addr");
+                    let cell =
+                        layout_find(&mut layout, k.0, probe_of(&k, v.0), a).expect("in layout");
+                    *cell = cell.with_freq(f);
                     (4, k.0)
                 }
                 // remove_where, about 1 in 4000 calls
@@ -1447,7 +1691,17 @@ mod tests {
                     model.retain(|k, v| !chosen(k.0, model_slot(k, v)));
                     assert_eq!(removed, (before - model.len()) as u64, "op {op}");
                     removed_by_where += removed;
-                    compare_with_model(&ix, &model);
+                    for (&b, chain) in layout.iter_mut() {
+                        for cell in chain.iter_mut().flatten() {
+                            if !cell.is_empty() && chosen(b, *cell) {
+                                *cell = Slot::EMPTY;
+                            }
+                        }
+                    }
+                    for b in 0..NB {
+                        layout_drop_empty_groups(&mut layout, b);
+                    }
+                    compare_all(&ix, &model, &layout);
                     (6, 0)
                 }
                 // candidates: the 780..=997 share, and every round whose
@@ -1458,6 +1712,7 @@ mod tests {
                         _ => random_probe(&mut rng),
                     };
                     let mut got = cands(&ix, p);
+                    assert_eq!(got, layout_candidates(&layout, b, p), "order, op {op}");
                     got.sort_by_key(|s| s.addr().raw());
                     let lo: Key = (b, p.tag, p.class.code(), 0);
                     let hi: Key = (b, p.tag, p.class.code(), u64::MAX);
@@ -1472,13 +1727,14 @@ mod tests {
             calls += 1;
             per_kind[kind] += 1;
             compare_bucket_with_model(&ix, &model, touched);
+            compare_layout(&ix, &layout, touched);
             assert_eq!(ix.used_slots(), model.len() as u64, "op {op}");
             max_ovf = max_ovf.max(ix.overflow_buckets());
             if calls % 4096 == 0 {
-                compare_with_model(&ix, &model);
+                compare_all(&ix, &model, &layout);
             }
         }
-        compare_with_model(&ix, &model);
+        compare_all(&ix, &model, &layout);
         assert_eq!(calls, CALLS);
         assert_eq!(per_kind.iter().sum::<u64>(), CALLS);
         assert!(
@@ -1515,7 +1771,7 @@ mod tests {
                 tag: h.tag(),
                 class,
             };
-            ix.insert(p, addr(n), 0, 0);
+            ix.insert(p, addr(n), 0, 0).expect("insert");
         }
         assert_eq!(ix.used_slots(), u64::from(MAX_KEYS));
         let per_key = ix.memory_bytes() as f64 / ix.used_slots() as f64;
@@ -1535,20 +1791,24 @@ mod tests {
         assert_eq!(ix.memory_bytes(), 150 * 64);
         assert_eq!(ix.overflow_buckets(), 0);
         for i in 0..8 {
-            ix.insert(probe(nb, 0, 0, C), addr(i), 0, 0);
+            ix.insert(probe(nb, 0, 0, C), addr(i), 0, 0)
+                .expect("insert");
         }
         assert_eq!(ix.memory_bytes(), (150 + 64) * 64);
         assert_eq!(ix.overflow_buckets(), 1);
         // 63 more overflow buckets fill the first page.
         for i in 8..8 + 7 + 63 * 7 {
-            ix.insert(probe(nb, 1, 0, C), addr(i), 0, 0);
+            ix.insert(probe(nb, 1, 0, C), addr(i), 0, 0)
+                .expect("insert");
         }
         assert_eq!(ix.overflow_buckets(), 64);
         assert_eq!(ix.memory_bytes(), (150 + 64) * 64);
-        ix.insert(probe(nb, 2, 0, C), addr(9999), 0, 0);
+        ix.insert(probe(nb, 2, 0, C), addr(9999), 0, 0)
+            .expect("insert");
         assert_eq!(ix.memory_bytes(), (150 + 64) * 64);
         // The 65th needs a second page.
-        ix.insert(probe(nb, 1, 0, C), addr(10_000), 0, 0);
+        ix.insert(probe(nb, 1, 0, C), addr(10_000), 0, 0)
+            .expect("insert");
         assert_eq!(ix.overflow_buckets(), 65);
         assert_eq!(ix.memory_bytes(), (150 + 128) * 64);
         check_structure(&ix);
@@ -1566,7 +1826,8 @@ mod tests {
         let mut put = |ix: &mut Index, b: u32, count: u32| {
             for _ in 0..count {
                 let class = Class::from_code((n % 2) as u8).expect("class");
-                ix.insert(probe(nb, b, (n % 3) as u16, class), addr(n), 0, 0);
+                ix.insert(probe(nb, b, (n % 3) as u16, class), addr(n), 0, 0)
+                    .expect("insert");
                 n += 1;
             }
         };
@@ -1630,7 +1891,7 @@ mod tests {
         let mut ix = Index::new(nb);
         let p = probe(nb, 1, 0, C);
         for i in 0..7 * 5 {
-            ix.insert(p, addr(i), 0, 0);
+            ix.insert(p, addr(i), 0, 0).expect("insert");
         }
         let last = ovf_of(&ix, 1, 3);
         // Empty overflow buckets 1, 2 and 3 of the chain, keep the last one.
@@ -1669,7 +1930,8 @@ mod tests {
                 addr(n),
                 (n % 4) as u8,
                 (n % 3) as u8,
-            );
+            )
+            .expect("insert");
             n += 1;
         };
         for i in 0..28u32 {
@@ -1837,7 +2099,9 @@ mod tests {
         let mut rng = Rng(9);
         for n in 0..2000 {
             let b = rng.below(u64::from(PAGED_NB)) as u32;
-            other.insert(probe(PAGED_NB, b, 1, D), addr(50_000 + n), 0, 0);
+            other
+                .insert(probe(PAGED_NB, b, 1, D), addr(50_000 + n), 0, 0)
+                .expect("insert");
         }
         for (page, (primary, overflow)) in exported.iter().enumerate() {
             other.import_page(page as u32, primary, overflow);
