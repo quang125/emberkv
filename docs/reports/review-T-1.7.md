@@ -27,3 +27,29 @@
 ## Chưa kiểm được
 
 - `scripts/check.sh` và `scripts/sim.sh` chưa có trên nhánh. Đã chạy riêng bốn lệnh thành phần của `check.sh`. Cổng mô phỏng `quick` và luồng crash, tắt êm qua `Runner` chưa chạy được trên commit này.
+## Review lại lần 2
+
+- **Commit:** `2c2a1795fc058c033e3e8e3324fee2c0bf537728` (`T-1.7: fix review drop non-OK writes, settle seen writes, phase replies, restart observation rules`)
+- **Cổng chạy lại:** `cargo fmt --all -- --check` qua. `cargo clippy --workspace --all-targets -- -D warnings` qua. `cargo test --workspace` qua 102 test, gồm 53 test của `emberkv-sim`. `scripts/lint-core.sh` in `LINT OK`.
+- **Kết luận:** CHẶN
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | CHẶN | [model.rs:432](crates/emberkv-sim/src/model.rs:432) | Ngoại lệ mới cho `bad = true` cho phép trả mã lỗi kiểm tra đầu vào khi request đã được đưa vào máy ở pha `Booting` hoặc `Draining`. `sim.md` mục 6.7 yêu cầu `bad = true` để các mã đó có thể hợp lệ. `architecture.md` mục 4.2 và 13.3 còn buộc máy trả mã từ chối của pha cho request mới. | Gửi GET có key rỗng với `bad = true` ở từng pha và trả `ERR_BAD_REQUEST`. Cả hai được chấp nhận, trong khi phải báo `INV-23`. Đối chứng với `ERR_NOT_READY` và `ERR_SHUTTING_DOWN` tương ứng đều qua. |
+| 2 | CHẶN | [model.rs:444](crates/emberkv-sim/src/model.rs:444) | Ở `Ready`, `Model` chấp nhận `OK` cho PUT sai và xác nhận luôn lệnh ghi. `architecture.md` mục 9 và 18 yêu cầu kiểm giới hạn trước khi ghi và trả `ERR_TOO_LARGE` khi value vượt giới hạn. | Gửi PUT bền với value dài `VAL_MAX + 1`, có chữ ký hợp lệ và `bad = true`. Trả `OK`, rồi cho GET hợp lệ trên cùng key trả value đó. Cả hai đều qua. Phản hồi `OK` đầu tiên phải bị báo `INV-23`. |
+| 3 | CHẶN | [model.rs:637](crates/emberkv-sim/src/model.rs:637) | Sau tắt êm, `NOT_FOUND` bỏ qua bước chốt ngay cả khi khớp với DELETE mới nhất. `sim.md` mục 6.7 chỉ miễn chốt `NOT_FOUND` của cache trong lúc chạy. Việc bỏ chốt cho phép bản cũ xuất hiện ở GET tiếp theo. | PUT cache `v1` nhận `OK`, gửi DELETE cùng key rồi đóng kết nối trước phản hồi. Gọi `on_clean_restart`, quan sát `NOT_FOUND`, sau đó cho GET thường trả `v1`. Model chấp nhận `v1`, trong khi DELETE đã khớp quan sát và GET phải báo `INV-3`. |
+| 4 | NÊN SỬA | [model.rs:1669](crates/emberkv-sim/src/model.rs:1669) | Test quan sát value cache sau tắt êm dừng ngay khi bản mới nhất được chấp nhận. Nó bỏ sót hồi quy trong bước chốt bản vừa thấy. | Bỏ riêng lời gọi `settle` khi quan sát value cache sau tắt êm. Cả 53 unit test vẫn qua. Test bổ sung xác nhận PUT `v1`, để PUT `v2` không rõ, quan sát `v2` sau tắt êm rồi GET thấy `v1` bắt được đột biến này. |
+
+### Đã kiểm những gì
+
+- Đọc `git log --oneline 4478438..HEAD` và `git show` của commit duy nhất trong khoảng đó. Đối chiếu toàn bộ `Model` và `Checker` với Hợp đồng, quy ước chung và 20 tiêu chí nghiệm thu.
+- Chạy lại các chuỗi tái hiện ở báo cáo trước qua `Checker`. Sáu ca CHẶN đều tái hiện trên `4478438` và cho đúng mã trên HEAD ở các chuỗi cũ. Ca NÊN SỬA về TTL đã dùng thời gian tiến từ 1000 qua 1005 đến 1009 và 1010. Phát hiện 1 ở trên nằm ở nhánh `bad = true` mới.
+- Việc chốt PUT đã được GET quan sát trong khi còn chờ phản hồi phù hợp với `sim.md` mục 6.7. Qua `Checker`, PUT vẫn nằm trong `unanswered` cho tới khi kết nối đóng. `architecture.md` mục 6.3 và 9.3 quy định PUT bền được cài sau commit, rồi trả lời trước khi nhả khóa để GET cùng key chạy.
+- Thử tám đột biến độc lập. Suite hiện có bắt bảy, gồm các hồi quy về mã lỗi, chốt lệnh ghi, khôi phục và biên TTL. Test bổ sung bắt đột biến còn lại ở phát hiện 4.
+- Soát R4 theo D-21 tại `97fa663`. Diff T-1.7 không chạm `emberkv-core`. Mọi thử nghiệm chạy trên bản sao trong `/tmp`, và worktree sạch sau review.
+
+### Chưa kiểm được
+
+- HEAD chỉ có `scripts/lint-core.sh` trong `scripts/`. `scripts/check.sh`, `scripts/sim.sh` và `Runner` chưa có trên nhánh, nên chưa chạy được cổng mô phỏng `quick` hoặc luồng crash và tắt êm qua `Runner`.
