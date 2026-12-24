@@ -22,7 +22,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 | T-0.1 | DONE | `docs/reports/env.md`: 14/14 dòng đạt |
 | T-0.2 | DONE | |
 | T-0.3 | DONE | ĐẠT ở review lần 10; NÊN SỬA đã sửa |
-| T-0.4 | TODO | |
+| T-0.4 | DONE | check.sh, sim.sh (ở chặng 0 chỉ chạy --regressions), bench.sh, regressions.txt |
 | T-0.5 | TODO | |
 
 ## Bug đang mở
