@@ -100,19 +100,31 @@ impl<M: Machine> Harness<M> {
     ///
     /// # Panics
     ///
-    /// Panics if the machine is still busy after `IDLE_ROUNDS_MAX` rounds.
+    /// Panics if I/O or a `WakeAt` is still pending after `IDLE_ROUNDS_MAX` rounds.
     pub fn run_until_idle(&mut self) {
         for _ in 0..IDLE_ROUNDS_MAX {
-            if self.step() {
-                continue;
-            }
-            let Some(at) = self.wakes.pop_first() else {
+            if !self.work_once() {
                 return;
-            };
-            self.clock.mono_ns = self.clock.mono_ns.max(at);
-            self.round(None);
+            }
         }
-        panic!("the machine is not idle after {IDLE_ROUNDS_MAX} rounds");
+        assert!(
+            self.pending.is_empty() && self.wakes.is_empty(),
+            "the machine is not idle after {IDLE_ROUNDS_MAX} rounds"
+        );
+    }
+
+    /// One round of `run_until_idle`: the oldest I/O, else the earliest
+    /// `WakeAt`. False when neither is pending.
+    fn work_once(&mut self) -> bool {
+        if self.step() {
+            return true;
+        }
+        let Some(at) = self.wakes.pop_first() else {
+            return false;
+        };
+        self.clock.mono_ns = self.clock.mono_ns.max(at);
+        self.round(None);
+        true
     }
 
     /// The replies emitted since the last call, in order.
@@ -325,6 +337,51 @@ mod tests {
         assert!(h.take_replies().is_empty());
         // Stopped is only logged.
         assert_eq!(h.action_log().last().map(String::as_str), Some("Stopped"));
+    }
+
+    /// Asks for a tick 1 ns later on every tick, until `until`.
+    struct Waker {
+        until: u64,
+    }
+
+    impl Machine for Waker {
+        fn handle(&mut self, _now: Time, _ev: Event, _out: &mut Vec<Action>) {}
+        fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
+            if now.mono_ns < self.until {
+                out.push(Action::WakeAt {
+                    mono_ns: now.mono_ns + 1,
+                });
+            }
+        }
+        fn check_invariants(&self, _disk: &dyn DiskView) -> Result<(), String> {
+            Ok(())
+        }
+        fn phase(&self) -> Phase {
+            Phase::Ready
+        }
+    }
+
+    fn waker(until: u64) -> Harness<Waker> {
+        Harness::new(SimDisk::new(DISK), Clock::default(), move |_, out| {
+            out.push(Action::WakeAt { mono_ns: 1 });
+            Waker { until }
+        })
+    }
+
+    // Review 1, finding 1: exactly IDLE_ROUNDS_MAX rounds of work, then idle:
+    // run_until_idle returns.
+    #[test]
+    fn idle_after_the_last_allowed_round_returns() {
+        let mut h = waker(IDLE_ROUNDS_MAX);
+        h.run_until_idle();
+        assert_eq!(h.clock.mono_ns, IDLE_ROUNDS_MAX);
+    }
+
+    // One more round of work than allowed: still busy, so it panics.
+    #[test]
+    #[should_panic(expected = "not idle")]
+    fn busy_after_the_bound_panics() {
+        waker(IDLE_ROUNDS_MAX + 1).run_until_idle();
     }
 
     #[test]

@@ -148,6 +148,12 @@ fn uniform(rng: &mut Rng, lo: u64, hi: u64) -> u64 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls of `Runner::run` on this thread, so tests can count runs.
+    static RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Opening function of a machine, called at the start of a run.
 type OpenFn<M> = Box<dyn FnMut(Time, &mut Vec<Action>) -> M>;
 
@@ -234,6 +240,8 @@ impl<M: Machine> Runner<M> {
     pub fn run(&mut self) -> Result<u32, Failure> {
         assert!(!self.started, "Runner::run called twice");
         self.started = true;
+        #[cfg(test)]
+        RUNS.with(|runs| runs.set(runs.get() + 1));
         self.open_machine()?;
 
         let steps = u64::from(self.sc.steps);
@@ -411,6 +419,16 @@ impl<M: Machine> Runner<M> {
     /// Digests the actions of the step in emitted order, then carries them out.
     fn execute(&mut self, now: Time) -> Result<(), Failure> {
         let mut out = std::mem::take(&mut self.out);
+        // A shared window outside its buffer has no bytes to digest: fail first,
+        // the same way in debug and release builds.
+        for a in &out {
+            if let Action::Write { io, buf, .. } = a {
+                if io_bytes(buf).is_none() {
+                    let detail = format!("IO: write {io:?}: shared window outside its buffer");
+                    return Err(self.fail(IO, detail));
+                }
+            }
+        }
         for a in &out {
             a.digest(&mut self.digest);
         }
@@ -557,7 +575,14 @@ pub fn run_seed(sc: &Scenario, seed: u64) -> Result<u32, Failure> {
 
 /// Runs the seed twice; different digests are a failure with INV-13.
 pub fn check_seed(sc: &Scenario, seed: u64) -> Result<(), Failure> {
-    check_pair(scenario_runner(sc, seed), scenario_runner(sc, seed))
+    check_with(|| scenario_runner(sc, seed))
+}
+
+/// Builds two runners of one seed with `make` and checks them with `check_pair`.
+fn check_with<M: Machine>(mut make: impl FnMut() -> Runner<M>) -> Result<(), Failure> {
+    let first = make();
+    let second = make();
+    check_pair(first, second)
 }
 
 /// Runs `first`, then `second` against the running digests of `first`: the
@@ -635,9 +660,18 @@ mod tests {
         IoEcho,
         /// Replies `Stats`; `check_invariants` reports an INV-7 error.
         Broken,
+        /// The opening emits a write whose shared window lies outside its buffer.
+        BadWindowAtOpen,
+        /// Two `WakeAt` for the same time at request 1; replies `Stats`; logs ticks.
+        DoubleWake,
+        /// Write, Trim, Write on block SEG_BASE at requests 1, 2, 3; replies `Stats`.
+        WriteTrimWrite,
+        /// Replies `Stats`; in the second run (`true`) the reply to request n differs.
+        DifferAt(bool, u32),
     }
 
     const DELAY_NS: u64 = 5_000_000;
+    const DOUBLE_WAKE_NS: u64 = 1_001;
     const BOOT_WAKE_NS: u64 = 1_000;
     static OPENED: AtomicU32 = AtomicU32::new(0);
 
@@ -684,6 +718,18 @@ mod tests {
                     Phase::Booting
                 }
                 Mode::StuckBooting => Phase::Booting,
+                Mode::BadWindowAtOpen => {
+                    out.push(Action::Write {
+                        io: IoId(1),
+                        offset: SEG_BASE,
+                        buf: IoBuf::Shared {
+                            buf: Rc::new(pattern()),
+                            start: BLOCK,
+                            len: BLOCK,
+                        },
+                    });
+                    Phase::Ready
+                }
                 _ => Phase::Ready,
             };
             let instance = if mode == Mode::Counter {
@@ -776,6 +822,35 @@ mod tests {
                             }
                             out.push(stats(conn, req_id, String::new()));
                         }
+                        Mode::DoubleWake => {
+                            if n == 1 {
+                                for _ in 0..2 {
+                                    out.push(Action::WakeAt {
+                                        mono_ns: now.mono_ns + DOUBLE_WAKE_NS,
+                                    });
+                                }
+                            }
+                            out.push(stats(conn, req_id, String::new()));
+                        }
+                        Mode::WriteTrimWrite => {
+                            match n {
+                                1 | 3 => out.push(Action::Write {
+                                    io: IoId(u64::from(n)),
+                                    offset: SEG_BASE,
+                                    buf: IoBuf::Owned(pattern()),
+                                }),
+                                2 => out.push(Action::Trim {
+                                    offset: SEG_BASE,
+                                    len: u64::from(BLOCK),
+                                }),
+                                _ => {}
+                            }
+                            out.push(stats(conn, req_id, String::new()));
+                        }
+                        Mode::DifferAt(second, k) => {
+                            let text = if second && n == k { "x" } else { "" };
+                            out.push(stats(conn, req_id, text.to_string()));
+                        }
                         _ => {}
                     }
                 }
@@ -814,6 +889,7 @@ mod tests {
                 Mode::WakeForever => out.push(Action::WakeAt {
                     mono_ns: now.mono_ns + 1,
                 }),
+                Mode::DoubleWake => self.shared.seen.borrow_mut().push((now, "tick")),
                 Mode::Booting(k) if self.phase == Phase::Booting => {
                     if now.mono_ns >= BOOT_WAKE_NS * u64::from(self.wakes + 1) {
                         self.wakes += 1;
@@ -1070,6 +1146,88 @@ mod tests {
         let f = check_pair(runner(&sc, Mode::Stats).0, runner(&sc, Mode::Delayed).0)
             .expect_err("differs");
         assert_eq!(f.violation.inv, INV_13);
+    }
+
+    // Review 1, finding 2: a shared window outside its buffer is IO, before
+    // the digest touches it, in debug and release builds alike.
+    #[test]
+    fn shared_window_outside_its_buffer_is_io() {
+        let f = fail(Mode::BadWindowAtOpen);
+        assert_failure(&f, IO, 0);
+        assert!(f.violation.detail.starts_with("IO:"), "{f:?}");
+    }
+
+    // Review 1, finding 3: wall_s carries the whole seconds of mono_ns.
+    #[test]
+    fn wall_clock_counts_whole_seconds() {
+        let sc = Scenario {
+            gap_min_ns: 400_000_000,
+            gap_max_ns: 900_000_000,
+            ..stats_sc()
+        };
+        let (mut r, shared) = runner(&sc, Mode::Stats);
+        assert!(r.run().is_ok());
+        let seen = shared.seen.borrow();
+        for (t, _) in seen.iter() {
+            assert_eq!(*t, time(t.mono_ns, 0));
+        }
+        let last = seen.last().expect("events").0;
+        assert!(last.mono_ns >= 50 * NS_PER_S, "{last:?}");
+        assert!(last.wall_s >= WALL_BASE_S + 50, "{last:?}");
+    }
+
+    // Review 1, finding 3: two WakeAt for the same time give one tick.
+    #[test]
+    fn duplicate_wake_at_gives_one_tick() {
+        let (mut r, shared) = runner(&stats_sc(), Mode::DoubleWake);
+        assert!(r.run().is_ok());
+        let seen = shared.seen.borrow();
+        // A tick right after a tick is a step without event: a wake-up.
+        let lone: Vec<Time> = (1..seen.len())
+            .filter(|&i| seen[i].1 == "tick" && seen[i - 1].1 == "tick")
+            .map(|i| seen[i].0)
+            .collect();
+        let first = seen.iter().find(|s| s.1 == "request").expect("requests").0;
+        assert_eq!(lone.len(), 1, "{lone:?}");
+        assert_eq!(lone[0].mono_ns, first.mono_ns + DOUBLE_WAKE_NS);
+    }
+
+    // Review 1, finding 3: a valid Trim is carried out, so the block may be
+    // written again (Write, Trim, Write on one block).
+    #[test]
+    fn trim_allows_writing_a_block_again() {
+        assert!(run(Mode::WriteTrimWrite).is_ok());
+    }
+
+    // Review 1, finding 4: check_seed runs the seed twice; run_seed once.
+    #[test]
+    fn check_seed_runs_twice() {
+        let sc = scenario("toy").expect("toy exists");
+        let runs = || RUNS.with(|r| r.get());
+        let before = runs();
+        assert_eq!(check_seed(&sc, 0), Ok(()));
+        assert_eq!(runs() - before, 2);
+        assert!(run_seed(&sc, 0).is_ok());
+        assert_eq!(runs() - before, 3);
+    }
+
+    // Review 1, finding 4: the two runners check_seed builds are compared; a
+    // reply that differs at step 7 of the second run is INV-13 at step 7.
+    #[test]
+    fn second_run_differing_at_step_7_is_inv_13() {
+        let sc = stats_sc();
+        let mut built = 0;
+        let f = check_with(|| {
+            built += 1;
+            runner(&sc, Mode::DifferAt(built == 2, 7)).0
+        })
+        .expect_err("differs");
+        assert_failure(&f, INV_13, 7);
+        assert_eq!(built, 2);
+        assert_eq!(
+            check_with(|| runner(&sc, Mode::DifferAt(false, 7)).0),
+            Ok(())
+        );
     }
 
     #[test]
