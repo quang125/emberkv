@@ -116,7 +116,8 @@ struct PendingWrite {
     /// Index of the first block written.
     first_block: u64,
     /// Bytes per block. `None` once the block is trimmed; a trimmed block is never
-    /// applied.
+    /// applied. Emptied (no allocation) once a write that is only submitted is trimmed
+    /// whole: its entry then only keeps its token valid until `complete_write`.
     blocks: Vec<Option<Box<[u8]>>>,
     /// Number of `Some` entries in `blocks`.
     live: usize,
@@ -365,37 +366,44 @@ impl SimDisk {
             .unwrap_or_else(|| panic!("SyncToken already used: {id}"));
         // Completed in any order, but moved into `stable` in submission order (write ids
         // grow with submission), so where covered writes overlap the latest submitted wins.
-        let mut covered: Vec<u64> = self.completed.range(..snapshot).map(|(_, &w)| w).collect();
-        covered.sort_unstable();
-        for w in covered {
-            self.make_durable(w);
-        }
+        let covered: BTreeSet<u64> = self.completed.range(..snapshot).map(|(_, &w)| w).collect();
+        self.make_durable(&covered);
     }
 
-    /// Moves the pending write `id` into `stable` and stops tracking it.
+    /// Moves the pending writes `ids` into `stable` and stops tracking them.
+    ///
+    /// They are applied in submission order (a `BTreeSet` iterates write ids, which grow
+    /// with submission), so where they overlap the latest submitted wins. Each touched
+    /// block is then cleaned with one pass over its list, so the cost stays linear in
+    /// the blocks written even when many covered writes overlap.
     ///
     /// Other pending writes are left alone, earlier ones included: reads still overlay
     /// `stable` with every completed pending write in submission order, and a crash
     /// still gives each pending write its fate on top of `stable`.
-    fn make_durable(&mut self, id: u64) {
-        let Some(w) = self.pending.remove(&id) else {
-            return;
-        };
-        if let Some(seq) = w.done_seq {
-            self.completed.remove(&seq);
-        }
-        for (b, bytes) in (w.first_block..).zip(w.blocks) {
-            // A trimmed block is neither listed in `touching` nor applied.
-            let Some(bytes) = bytes else {
+    fn make_durable(&mut self, ids: &BTreeSet<u64>) {
+        let mut touched = BTreeSet::new();
+        for id in ids {
+            let Some(w) = self.pending.remove(id) else {
                 continue;
             };
-            if let Some(ids) = self.touching.get_mut(&b) {
-                ids.retain(|&x| x != id);
-                if ids.is_empty() {
+            if let Some(seq) = w.done_seq {
+                self.completed.remove(&seq);
+            }
+            for (b, bytes) in (w.first_block..).zip(w.blocks) {
+                // A trimmed block is neither listed in `touching` nor applied.
+                if let Some(bytes) = bytes {
+                    self.stable.insert(b, bytes);
+                    touched.insert(b);
+                }
+            }
+        }
+        for b in touched {
+            if let Some(list) = self.touching.get_mut(&b) {
+                list.retain(|x| !ids.contains(x));
+                if list.is_empty() {
                     self.touching.remove(&b);
                 }
             }
-            self.stable.insert(b, bytes);
         }
     }
 
@@ -484,11 +492,18 @@ impl SimDisk {
         }
         // A completed write with nothing left can no longer be read, made durable or
         // completed again: forget it, so trims keep memory bounded. A write that is only
-        // submitted stays until `complete_write`, which then forgets it.
+        // submitted stays, without its data, until `complete_write`, which then forgets it.
         for id in emptied {
-            if let Some(seq) = self.pending.get(&id).and_then(|w| w.done_seq) {
-                self.pending.remove(&id);
-                self.completed.remove(&seq);
+            let Some(w) = self.pending.get_mut(&id) else {
+                continue;
+            };
+            match w.done_seq {
+                Some(seq) => {
+                    self.pending.remove(&id);
+                    self.completed.remove(&seq);
+                }
+                // Keep only what token validation needs: the entry itself, no data.
+                None => w.blocks = Vec::new(),
             }
         }
         let unmarked: Vec<u64> = self.marks.range(first..end).copied().collect();
@@ -808,6 +823,7 @@ mod tests {
         let mut total = 0;
         let mut split_pairs = 0;
         let mut by_position = [0usize; PIECES_PER_BLOCK];
+        let mut by_piece = vec![0usize; blocks * PIECES_PER_BLOCK];
         for seed in 0..100 {
             let mut d = disk();
             d.poke(SEG, &fill(blocks, OLD));
@@ -827,8 +843,24 @@ mod tests {
             for (i, &x) in p.iter().enumerate() {
                 if x {
                     by_position[i % PIECES_PER_BLOCK] += 1;
+                    by_piece[i] += 1;
                 }
             }
+        }
+        // Each single piece of the write, (block, position) by (block, position), is
+        // applied with probability one half too, so a bias confined to one block (the
+        // first, say) shows: 100 samples per piece, mean 50, standard deviation 5;
+        // accept 4.5 standard deviations, [28, 72].
+        let seeds = total / by_piece.len();
+        assert_eq!(seeds, 100);
+        let piece_tolerance = seeds.isqrt() * 9 / 4;
+        for (i, &count) in by_piece.iter().enumerate() {
+            assert!(
+                (seeds / 2 - piece_tolerance..=seeds / 2 + piece_tolerance).contains(&count),
+                "block {} position {}: {count} of {seeds}",
+                i / PIECES_PER_BLOCK,
+                i % PIECES_PER_BLOCK
+            );
         }
         // The same probability holds at each of the 8 positions of a piece in a block:
         // 1600 samples per position, mean 800, standard deviation 20; accept 4.5
@@ -1568,29 +1600,47 @@ mod tests {
     }
 
     // A write trimmed whole draws no fate at a crash, whether it completed before the
-    // trim or is still only submitted: the next write's holes pattern is the same as
+    // trim or is still only submitted, and wherever it sits in the queue: the other
+    // write's holes pattern and the generator's state after the crash are the same as
     // when the trimmed write never existed.
     #[test]
     fn write_trimmed_whole_draws_no_fate() {
-        let pattern = |a: Option<bool>| -> Vec<bool> {
+        /// Where A (trimmed whole) is submitted relative to B, and whether A completed
+        /// before the trim. Returns B's pattern and the next number of the crash `Rng`.
+        fn run(a: Option<(bool, bool)>) -> (Vec<bool>, u64) {
             let mut d = disk();
-            if let Some(complete_first) = a {
+            let submit_a = |d: &mut SimDisk, complete_first: bool| {
                 let t = d.submit_write(SEG, &fill(1, 0x11)).unwrap();
                 if complete_first {
                     d.complete_write(t);
                 }
                 d.trim(SEG, B);
+            };
+            if let Some((true, complete_first)) = a {
+                submit_a(&mut d, complete_first);
             }
             completed_write(&mut d, SEG + B, &fill(1, NEW));
-            d.crash(&mut Rng::new(7), &HOLES_ALL);
-            read_blocks(&d, SEG + B, 1)
+            if let Some((false, complete_first)) = a {
+                submit_a(&mut d, complete_first);
+            }
+            let mut rng = Rng::new(7);
+            d.crash(&mut rng, &HOLES_ALL);
+            let pattern = read_blocks(&d, SEG + B, 1)
                 .chunks(PIECE)
                 .map(|c| c[0] == NEW)
-                .collect()
-        };
-        let alone = pattern(None);
-        assert_eq!(pattern(Some(true)), alone);
-        assert_eq!(pattern(Some(false)), alone);
+                .collect();
+            (pattern, rng.next_u64())
+        }
+        let alone = run(None);
+        for a_first in [true, false] {
+            for complete_first in [true, false] {
+                assert_eq!(
+                    run(Some((a_first, complete_first))),
+                    alone,
+                    "A first: {a_first}, A completed before trim: {complete_first}"
+                );
+            }
+        }
         // A write trimmed only in part still draws, so the pattern moves.
         let mut d = disk();
         let _t = d.submit_write(SEG + 2 * B, &fill(2, 0x11)).unwrap();
@@ -1601,7 +1651,55 @@ mod tests {
             .chunks(PIECE)
             .map(|c| c[0] == NEW)
             .collect();
-        assert_ne!(moved, alone);
+        assert_ne!(moved, alone.0);
+    }
+
+    // A write trimmed whole before it completes gives up its data at once; its token
+    // stays valid until complete_write, which forgets it.
+    #[test]
+    fn write_trimmed_whole_before_completion_keeps_no_data() {
+        let mut d = SimDisk::new(SEG_BASE + 4096 * B);
+        let t = d.submit_write(SEG, &fill(4096, NEW)).unwrap();
+        d.trim(SEG, 4096 * B);
+        let w = &d.pending[&t.id];
+        assert_eq!(w.blocks.capacity(), 0);
+        assert!(w.is_empty());
+        assert!(d.touching.is_empty());
+        assert!(d.marks.is_empty());
+        d.crash(&mut Rng::new(0), &APPLY_ALL);
+        assert!(all(&read_blocks(&d, SEG, 4), 0));
+
+        let t = d.submit_write(SEG, &fill(2, NEW)).unwrap();
+        d.trim(SEG, 2 * B);
+        assert_eq!(d.pending[&t.id].blocks.capacity(), 0);
+        d.complete_write(t);
+        assert!(d.pending.is_empty());
+        assert!(d.completed.is_empty());
+        assert!(all(&read_blocks(&d, SEG, 2), 0));
+    }
+
+    // One sync covering many writes to the same block: the last submitted is durable.
+    #[test]
+    fn sync_covering_many_overlapping_writes_keeps_last_submitted() {
+        let mut d = disk();
+        let tokens: Vec<WriteToken> = (1..=200u8)
+            .map(|v| d.submit_write(0, &fill(1, v)).unwrap())
+            .collect();
+        // Complete in an order unrelated to submission.
+        for &i in &[3usize, 199, 0, 100] {
+            d.complete_write(tokens[i]);
+        }
+        for (i, &t) in tokens.iter().enumerate() {
+            if ![3, 199, 0, 100].contains(&i) {
+                d.complete_write(t);
+            }
+        }
+        let s = d.submit_sync();
+        d.complete_sync(s);
+        assert!(all(&read_blocks(&d, 0, 1), 200));
+        assert!(d.is_stable(0, BU));
+        assert!(d.touching.is_empty());
+        assert!(d.pending.is_empty());
     }
 
     /// Blocks of the reference-model test: four below `SEG_BASE` (free rewrites) and four
