@@ -153,3 +153,6 @@ use emberkv_buf as _;
 use emberkv_core as _;
 use emberkv_hash as _;
 use emberkv_proto as _;
+
+pub mod checker;
+pub mod model;
