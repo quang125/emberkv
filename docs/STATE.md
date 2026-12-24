@@ -21,7 +21,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 |---|---|---|
 | T-0.1 | DONE | `docs/reports/env.md`: 14/14 dòng đạt |
 | T-0.2 | DONE | |
-| T-0.3 | REVIEW | review: CHẶN (2 CHẶN, 3 NÊN SỬA), xem `docs/reports/review-T-0.3.md` |
+| T-0.3 | DONE | ĐẠT ở review lần 10; NÊN SỬA đã sửa |
 | T-0.4 | TODO | |
 | T-0.5 | TODO | |
 
@@ -43,4 +43,4 @@ Agent ghi vào đây khi tài liệu thiếu hoặc mâu thuẫn (luật R8), v�
 | Loại | Số kế tiếp |
 |---|---|
 | BUG | 1 |
-| D | 21 |
+| D | 22 |
