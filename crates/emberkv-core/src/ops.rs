@@ -340,22 +340,23 @@ impl Shard {
         Response::Ok
     }
 
-    /// Appends `spec` to the open `RAM_NEW` segment. When it is full, seals
-    /// it, queues it in the new area and opens another. `None` when no RAM
-    /// segment is free.
+    /// Appends `spec` to the open `RAM_NEW` segment. When the record does not
+    /// fit, opens another segment, then seals the old one and queues it in the
+    /// new area. `None` when no RAM segment is free; the open segment is then
+    /// left as it was, so a refused PUT has no effect.
     fn append_new(&mut self, spec: &RecordSpec, now: Time) -> Option<Addr> {
         if let Some(seg) = self.open_new {
             if let Some(addr) = self.segs.append(seg, spec) {
                 return Some(addr);
             }
-            self.segs.seal(seg);
-            self.new_area.push_back(seg);
-            self.open_new = None;
         }
-        let seg = self.segs.alloc_ram(Stream::RamNew, now)?;
-        self.open_new = Some(seg);
+        let fresh = self.segs.alloc_ram(Stream::RamNew, now)?;
+        if let Some(full) = self.open_new.replace(fresh) {
+            self.segs.seal(full);
+            self.new_area.push_back(full);
+        }
         // A fresh segment holds any record within the limits.
-        self.segs.append(seg, spec)
+        self.segs.append(fresh, spec)
     }
 
     /// A slot now points at a record of `seg`.
@@ -886,18 +887,96 @@ mod tests {
             }
         }
         assert_eq!(rig.shard.segs.ram_used(), RAM_SEGS_MIN);
-        let used = rig.shard.index.used_slots();
-        let stats = rig.shard.stats.clone();
+        let before = snapshot(&rig);
         assert_eq!(rig.put(b"keep", &v, 0), Response::ErrFull);
-        assert_eq!(rig.put(b"new", b"small", 0), Response::ErrFull);
-        assert_eq!(rig.shard.index.used_slots(), used);
-        assert_eq!(rig.shard.stats.put_cache, stats.put_cache);
-        assert_eq!(rig.shard.stats.client_bytes_cache, stats.client_bytes_cache);
+        assert_eq!(rig.put(b"new", &v, 0), Response::ErrFull);
+        assert!(snapshot(&rig) == before, "ERR_FULL changed the shard");
         assert_eq!(rig.get(b"keep"), Response::Value(b"old".to_vec()));
         assert_eq!(rig.get(b"new"), Response::NotFound);
         // DELETE and GET still work when RAM is full.
         assert_eq!(rig.del(b"keep"), Response::Ok);
         assert_eq!(rig.get(b"keep"), Response::NotFound);
+    }
+
+    /// Everything a PUT can change: slots, counters, open segment, new-area
+    /// queue and every segment entry (image bytes included).
+    fn snapshot(rig: &Rig) -> impl PartialEq {
+        let mut slots: Vec<(u32, Slot)> = Vec::new();
+        rig.shard.index.for_each_slot(|b, s| slots.push((b, s)));
+        let metas: Vec<_> = (0..rig.shard.cfg.ram_segs)
+            .map(|i| rig.shard.segs.meta(SegId(RAM_SEG_BASE + i)).cloned())
+            .collect();
+        (
+            slots,
+            rig.shard.stats.clone(),
+            rig.shard.open_new,
+            rig.shard.new_area.clone(),
+            metas,
+        )
+    }
+
+    // Review T-2.4 #1: a PUT refused with ERR_FULL leaves no trace. Two shards
+    // get the same writes; one also gets a PUT too large for the space left in
+    // its open segment, while no segment is free. Both must then answer the
+    // next small PUT the same way, and the small PUT fits in the open segment.
+    #[test]
+    fn err_full_put_does_not_change_the_next_put() {
+        let mut probe = Rig::new(cfg(RAM_SEGS_MIN));
+        let mut control = Rig::new(cfg(RAM_SEGS_MIN));
+        let v = value(VAL_MAX, 4);
+        // 127 records of 8232 bytes per segment, 8 segments: RAM is full, and
+        // the open segment keeps 3048 bytes.
+        for _ in 0..1016 {
+            assert_eq!(probe.put(b"k", &v, 0), Response::Ok);
+            assert_eq!(control.put(b"k", &v, 0), Response::Ok);
+        }
+        assert_eq!(probe.shard.segs.ram_free(), 0);
+        let open = probe.shard.open_new.expect("open segment");
+        let fill = probe.shard.segs.meta(open).expect("in use").fill;
+        assert_eq!(crate::consts::SEG_SIZE - fill, 3048);
+
+        let before = snapshot(&probe);
+        assert_eq!(probe.put(b"big", &v, 0), Response::ErrFull);
+        assert!(snapshot(&probe) == before, "ERR_FULL changed the shard");
+        assert!(snapshot(&probe) == snapshot(&control));
+
+        assert_eq!(probe.put(b"s", b"v", 0), Response::Ok);
+        assert_eq!(control.put(b"s", b"v", 0), Response::Ok);
+        assert_eq!(probe.shard.open_new, Some(open));
+        assert_eq!(probe.get(b"s"), Response::Value(b"v".to_vec()));
+        assert_eq!(control.get(b"s"), Response::Value(b"v".to_vec()));
+        assert_eq!(probe.get(b"big"), Response::NotFound);
+        assert_eq!(control.get(b"big"), Response::NotFound);
+        assert!(snapshot(&probe) == snapshot(&control));
+    }
+
+    // Review T-2.4 #3: routing uses the configured hash seed. The key belongs
+    // to shard 0 under seed 7 and to shard 1 under the test seed, and the
+    // other key the other way round.
+    #[test]
+    fn routing_uses_the_configured_hash_seed() {
+        const OTHER_SEED: u64 = 7;
+        let shard_under = |seed: u64, k: &[u8]| key_hash_of(seed, Class::Cache, k).shard(2);
+        let find = |own: u16| {
+            (0u32..)
+                .map(|i| format!("r-{i}").into_bytes())
+                .find(|k| shard_under(OTHER_SEED, k) == own && shard_under(SEED, k) != own)
+                .expect("such a key exists")
+        };
+        let mine = find(0);
+        let theirs = find(1);
+        let mut c = cfg(RAM_SEGS_MIN);
+        c.hash_seed = OTHER_SEED;
+        c.nshards = 2;
+        c.shard_id = 0;
+        let mut rig = Rig::new(c);
+        assert_eq!(rig.put(&mine, b"v", 0), Response::Ok);
+        assert_eq!(rig.get(&mine), Response::Value(b"v".to_vec()));
+        assert_eq!(rig.put(&theirs, b"v", 0), Response::ErrWrongShard);
+        assert_eq!(rig.get(&theirs), Response::ErrWrongShard);
+        // The slot sits where the seed-7 hash puts it.
+        let probe = probe_of(key_hash_of(OTHER_SEED, Class::Cache, &mine), Class::Cache);
+        assert_eq!(rig.shard.index.candidates(probe).len(), 1);
     }
 
     // Acceptance 9.

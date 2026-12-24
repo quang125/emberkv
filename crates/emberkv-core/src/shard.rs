@@ -215,6 +215,8 @@ pub(crate) mod testkit {
     }
 
     /// A shard driven through `Machine`, one request at a time.
+    // Stand-in for the T-1.8 `Harness`, which is not on this branch; the
+    // multi-event tests through `Harness` in `crates/emberkv-sim/tests/` come with T-2.6.
     pub struct Rig {
         pub shard: Shard,
         pub now: Time,
@@ -388,10 +390,17 @@ mod tests {
     fn shutdown_stops_at_once_and_later_requests_get_nothing() {
         let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
         assert_eq!(rig.put(b"k", b"v", 0), Response::Ok);
-        let out = rig.step(Event::Shutdown);
+        // The `handle` call that takes Shutdown, with no tick, emits Stopped
+        // and finishes the phase change.
+        let mut out = Vec::new();
+        Machine::handle(&mut rig.shard, rig.now, Event::Shutdown, &mut out);
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(matches!(out[0], Action::Stopped));
-        assert_eq!(rig.shard.phase(), Phase::Stopped);
+        assert_eq!(Machine::phase(&rig.shard), Phase::Stopped);
+        // The next tick adds nothing.
+        let mut out = Vec::new();
+        Machine::tick(&mut rig.shard, rig.now, &mut out);
+        assert!(out.is_empty(), "{out:?}");
 
         let before = fingerprint(&rig.shard);
         for op in [
