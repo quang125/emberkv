@@ -164,4 +164,32 @@ Chưa khảo sát proc-macro hoặc mã sinh từ build script.## Review lại l
 
 ### Chưa kiểm được
 
+Chưa khảo sát mã sinh từ proc-macro hoặc build script.## Review lại lần 7
+
+- **Commit:** `2a99da2` (`T-0.3: fix review: BOM, shebang and bare include imports`). Đã xem bằng `git show` cả hai commit trong `0c59102..HEAD`, gồm `4aff605` ghi báo cáo lần 6.
+- **Cổng chạy lại:** Đạt cả ba bước Nghiệm thu theo ngoại lệ chặng 0. Trên worktree, `scripts/lint-core.sh` in `LINT OK`, mã 0, và `scripts/lint-core.sh --self-test` in `LINT SELF-TEST OK`, mã 0. Trên bản sao trong `/tmp`, thêm `use std::collections::HashMap;` vào `crates/emberkv-core/src/lib.rs` làm lint in `LINT FAILED`, mã 1. Bỏ dòng đó thì lint in `LINT OK`, mã 0.
+- **Kết luận:** **CHẶN**. Hai hồi quy bỏ lọt đường dẫn bị cấm viết trực tiếp trong Rust. Một cách đặt bí danh cho `include!` vẫn nạp được mã ngoài `src`.
+
+### Phát hiện
+
+| # | Mức | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | CHẶN | [scripts/lint-core.sh:152](scripts/lint-core.sh:152), [dòng 288](scripts/lint-core.sh:288) | Bộ tách token đọc lifetime thô `'r#use` thành nhiều token, trong đó có `use`. Lint coi phần còn lại tới dấu `;` là câu import và bỏ qua phép kiểm đường dẫn trực tiếp. | Thêm `pub fn probe<'r#use>(_x: &'r#use u8) -> bool { std::time::UNIX_EPOCH.elapsed().is_ok() }` vào `lib.rs`. Cargo qua và lint in `LINT OK`. Đổi lifetime thành `'a` thì lint trượt. Cùng ca `'r#use` bị lint ở `0c59102` chặn. |
+| 2 | CHẶN | [scripts/lint-core.sh:363](scripts/lint-core.sh:363) | Lint nhầm thuộc tính cấp crate có khoảng trắng giữa `#!` và `[` với shebang, rồi bỏ cả dòng khỏi lượt quét token. | Đặt `#! [allow(unused_imports)] use std::{fs};` ở dòng đầu `lib.rs`, tiếp theo là `pub fn probe() -> bool { fs::metadata(".").is_ok() }`. Cargo qua và lint in `LINT OK`. Viết sát `#![` hoặc chạy lint ở `0c59102` thì trượt. |
+| 3 | CHẶN | [scripts/lint-core.sh:264](scripts/lint-core.sh:264) | Phép kiểm bỏ lọt `include!` khi import macro qua bí danh của prelude. D-21 yêu cầu chặn dạng nạp mã này. | Tạo `platform.rs` cạnh `Cargo.toml` của crate, chứa `pub fn probe() -> bool { std::fs::metadata(".").is_ok() }`. Trong `lib.rs`, thêm `use std::prelude::v1 as prelude;`, `use prelude::include as load;` và `load!("../platform.rs");`. Cargo qua và lint in `LINT OK`. Dùng `use std::include as load;` thì lint trượt. |
+| 4 | NÊN SỬA | [scripts/lint-core.sh:264](scripts/lint-core.sh:264) | Quy tắc mới cũng chặn việc tái xuất một hàm thuần tên `include`. | Thêm `pub fn include() -> bool { true }` và `pub use include as check;` vào `lib.rs`. Cargo qua, lint báo `use of an include macro` và thoát 1. |
+| 5 | NÊN SỬA | [scripts/lint-core.sh:354](scripts/lint-core.sh:354) | Lượt quét chuỗi giữ BOM nên không nhận ra chú thích `//` ngay đầu tệp. | Đặt BOM UTF-8 trước dòng đầu `// Ví dụ: std::fs`. Cargo qua, lint báo `forbidden string std::fs`. Bỏ BOM thì lint qua. |
+| 6 | NÊN SỬA | [scripts/lint-core.sh:511](scripts/lint-core.sh:511) | Hai ca self-test mới đặt BOM và shebang sau `fn g() {}`, nên không kiểm được nhánh xử lý chúng ở đầu tệp. | Theo dõi nội dung các tệp tạm khi chạy `--self-test`. Cả `case53/lib.rs` và `case54/lib.rs` đều bắt đầu bằng `fn g() {}`. |
+| 7 | GHI CHÚ | [scripts/lint-core.sh:26](scripts/lint-core.sh:26) | Các giới hạn đã nêu trong D-21 vẫn tái hiện được. | Ca `io_path!(std, fs)` của lần 3 và hàm gọi `std::io::stdin().read_line(buf)` qua kiểu `Stdin` suy luận đều qua Cargo và lint. |
+
+### Đã kiểm những gì
+
+- Chạy lại từng ca **CHẶN** và **NÊN SỬA** của lần 1–6. Các ca cũ đều cho kết quả mong đợi, gồm BOM và shebang thực sự ở đầu tệp, bí danh `include` tên trần, cây `use`, literal `char`, `use<>`, các ca Unicode, symlink và tệp quyền `000`.
+- Kiểm `set -euo pipefail`, chạy lint từ thư mục gốc, từ `crates/emberkv-core/src` và từ `/` bằng đường dẫn tuyệt đối. Kiểm việc bỏ dòng chú thích `//`, nhận diện `unsafe` đứng riêng, cho qua `unsafe_code` và chặn chuỗi cấm trong literal hoặc chú thích khối theo Hợp đồng.
+- Xác nhận `Duration`, biến `fs` và `fs_count`, chuỗi `"include!"` và `use std::{fmt, cmp};` đều qua. Cụm `std :: fs` trỏ tới mô-đun tự đặt tên `std` bị chặn theo quyết định của người điều phối.
+- Kiểm phụ thuộc thường, dev, build và theo target, gồm các cách viết TOML đã báo, đổi tên gói, gói trùng tên ngoài workspace và cảnh báo từ Cargo. Xác nhận self-test tạo tệp riêng cho chín mẫu cấm dưới `TMPDIR`, in đúng dòng cuối và dọn sạch thư mục tạm.
+- Mọi chỉnh sửa thử nghiệm nằm trong `/tmp`. `git status --porcelain=v1` của worktree rỗng sau khi kiểm.
+
+### Chưa kiểm được
+
 Chưa khảo sát mã sinh từ proc-macro hoặc build script.
