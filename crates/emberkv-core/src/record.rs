@@ -124,7 +124,9 @@ pub fn encoded_len(key_len: usize, val_len: usize, hot_copy: bool) -> u32 {
 ///
 /// Programmer errors (panic): `out` shorter than `total_len`, a key length
 /// outside `KEY_MIN..=KEY_MAX`, a value longer than `VAL_MAX`, a `home` of
-/// `Addr::NONE`. Callers check request limits before they get here.
+/// `Addr::NONE`, and the field combinations `docs/formats.md` section 6 rules
+/// out (see [`combination_ok`]). Callers check request limits before they get
+/// here.
 pub fn encode(spec: &RecordSpec, out: &mut [u8]) -> u32 {
     let key_len = spec.key.len();
     let val_len = spec.value.len();
@@ -139,6 +141,19 @@ pub fn encode(spec: &RecordSpec, out: &mut [u8]) -> u32 {
     if let Some(home) = spec.home {
         assert!(!home.is_none(), "record is a hot copy with no home address");
     }
+    assert!(
+        spec.home.is_none() || spec.class == Class::Durable,
+        "record is a hot copy outside the durable class"
+    );
+    assert!(
+        spec.class == Class::Durable || spec.lsn == 0,
+        "cache record with lsn {}",
+        spec.lsn
+    );
+    assert!(
+        !spec.tombstone || val_len == 0,
+        "delete record with a value of {val_len} bytes"
+    );
     let total_len = encoded_len(key_len, val_len, spec.home.is_some());
     let total = total_len as usize;
     assert!(
@@ -182,13 +197,22 @@ pub fn encode(spec: &RecordSpec, out: &mut [u8]) -> u32 {
 /// Decode and check the record at the start of `buf`. `max_len` is the number
 /// of bytes from the start of the record to the end of its segment.
 ///
-/// Checks, in order (`docs/formats.md` section 6): `buf` shorter than 40 bytes
-/// is `TooShort`; `total_len` not a multiple of 8, below 40 or above `max_len`
-/// is `BadLength`; `buf` shorter than `total_len` is `TooShort`; `ver` not 1 is
-/// `BadVersion`; a reserved `flags` bit set is `BadReserved`; `key_len` or
-/// `val_len` out of limits, `total_len` not matching the formula, or the `home`
-/// of a hot copy not a valid non-zero address is `BadLimits`; a wrong CRC is
-/// `BadCrc`.
+/// Checks, in the order of the T-2.1 contract (`docs/formats.md` section 6):
+///
+/// 1. `buf` shorter than 40 bytes: `TooShort`;
+/// 2. `total_len` not a multiple of 8, below 40 or above `max_len`: `BadLength`;
+/// 3. `buf` shorter than `total_len`: `TooShort`;
+/// 4. `ver` not 1: `BadVersion`;
+/// 5. a reserved `flags` bit set: `BadReserved`;
+/// 6. `key_len` or `val_len` out of limits, or `total_len` not matching the
+///    formula: `BadLimits`;
+/// 7. wrong CRC: `BadCrc`.
+///
+/// Checks the contract does not list run only after the CRC matched, so they
+/// never hide a `BadCrc`, and return `BadLimits`:
+///
+/// 8. the `home` of a hot copy is not a valid non-zero address;
+/// 9. a field combination section 6 rules out (see [`combination_ok`]).
 pub fn decode(buf: &[u8], max_len: u32) -> Result<RecordRef<'_>, RecordError> {
     let Some(hdr) = buf.first_chunk::<REC_MIN_USIZE>() else {
         return Err(RecordError::TooShort);
@@ -217,6 +241,9 @@ pub fn decode(buf: &[u8], max_len: u32) -> Result<RecordRef<'_>, RecordError> {
     {
         return Err(RecordError::BadLimits);
     }
+    if u32_at(hdr, REC_CRC) != crc32c(&rec[REC_CRC_FROM..]) {
+        return Err(RecordError::BadCrc);
+    }
     let home = if hot {
         match Addr::from_raw(u64_at(hdr, REC_HOME)) {
             Some(home) if !home.is_none() => Some(home),
@@ -225,31 +252,42 @@ pub fn decode(buf: &[u8], max_len: u32) -> Result<RecordRef<'_>, RecordError> {
     } else {
         None
     };
-    if u32_at(hdr, REC_CRC) != crc32c(&rec[REC_CRC_FROM..]) {
-        return Err(RecordError::BadCrc);
+    let lsn = u64_at(hdr, REC_LSN);
+    let class = if flags & FLAG_DURABLE != 0 {
+        Class::Durable
+    } else {
+        Class::Cache
+    };
+    let tombstone = flags & FLAG_TOMBSTONE != 0;
+    if !combination_ok(class, lsn, tombstone, hot, val_len) {
+        return Err(RecordError::BadLimits);
     }
-    // total_len matches the formula, so key and value lie inside `rec`.
+    // total_len matches the formula, so key and value lie inside `rec`; the
+    // checked sums and `get` only keep a broken bound from panicking.
     let key_at = REC_HDR as usize + if hot { HOME_LEN as usize } else { 0 };
-    let val_at = key_at + key_len;
-    let key = rec.get(key_at..val_at).ok_or(RecordError::BadLimits)?;
-    let value = rec
-        .get(val_at..val_at + val_len)
-        .ok_or(RecordError::BadLimits)?;
+    let val_at = key_at.checked_add(key_len).ok_or(RecordError::BadLength)?;
+    let val_end = val_at.checked_add(val_len).ok_or(RecordError::BadLength)?;
+    let key = rec.get(key_at..val_at).ok_or(RecordError::BadLength)?;
+    let value = rec.get(val_at..val_end).ok_or(RecordError::BadLength)?;
     Ok(RecordRef {
-        lsn: u64_at(hdr, REC_LSN),
+        lsn,
         epoch: u32_at(hdr, REC_EPOCH),
         expire_at: u32_at(hdr, REC_EXPIRE_AT),
-        class: if flags & FLAG_DURABLE != 0 {
-            Class::Durable
-        } else {
-            Class::Cache
-        },
-        tombstone: flags & FLAG_TOMBSTONE != 0,
+        class,
+        tombstone,
         home,
         key,
         value,
         total_len,
     })
+}
+
+/// The field combinations `docs/formats.md` section 6 allows: a hot copy only
+/// in the durable class (`flags` bit 2), a cache record only with `lsn` 0
+/// (`lsn`), a delete record only with `val_len` 0 (`val_len`).
+fn combination_ok(class: Class, lsn: Lsn, tombstone: bool, hot_copy: bool, val_len: usize) -> bool {
+    let durable = class == Class::Durable;
+    (!hot_copy || durable) && (durable || lsn == 0) && (!tombstone || val_len == 0)
 }
 
 /// Replace `home` of the hot copy at the start of `buf` and recompute its CRC.
@@ -390,8 +428,9 @@ pub fn decode_seg_header(buf: &[u8]) -> Result<SegHeader, RecordError> {
 pub enum WalkStop {
     /// No more records in the segment.
     End,
-    /// The callback asked to stop; `offset` is where the next unvisited record
-    /// starts, to resume the walk there.
+    /// The callback asked to stop. `offset` is where the next unvisited record
+    /// starts (zero runs already skipped by the section 7.4 rule), or the end
+    /// of the segment when no record follows; resume the walk there.
     Stopped { offset: u32 },
     /// The record at `offset` is not valid.
     Invalid { offset: u32, err: RecordError },
@@ -402,9 +441,10 @@ pub enum WalkStop {
 /// 7.4. `f` gets each record and its offset and returns `true` to go on,
 /// `false` to stop.
 ///
-/// The segment ends at `SEG_SIZE`, or at the end of `seg` if that is shorter.
-/// `from` is `SEG_HDR` or an offset from `WalkStop::Stopped`; it must be a
-/// multiple of `REC_ALIGN` and at least `SEG_HDR`.
+/// The segment ends at `SEG_SIZE`, or at the end of `seg` if that is shorter;
+/// bytes of `seg` past `SEG_SIZE` are never read. `from` is `SEG_HDR` or an
+/// offset from `WalkStop::Stopped`; it must be a multiple of `REC_ALIGN` and
+/// at least `SEG_HDR`.
 pub fn walk_segment<'a>(
     seg: &'a [u8],
     from: u32,
@@ -417,43 +457,48 @@ pub fn walk_segment<'a>(
     let end = u32::try_from(seg.len()).unwrap_or(u32::MAX).min(SEG_SIZE);
     let mut offset = from;
     loop {
-        // Step 1: no room left for a record.
-        let room_end = match offset.checked_add(REC_MIN) {
-            Some(room_end) if room_end <= end => room_end,
-            _ => return WalkStop::End,
-        };
-        // offset + REC_MIN <= end <= seg.len(), so both slices exist.
-        let (Some(rest), Some(hdr)) = (
-            seg.get(offset as usize..end as usize),
-            seg.get(offset as usize..room_end as usize),
-        ) else {
+        // Steps 1 and 2.
+        let Some((at, rest)) = next_record(seg, end, offset) else {
             return WalkStop::End;
         };
-        // Step 2: zero total_len means no more records in this block.
-        let Some(hdr) = hdr.first_chunk::<REC_MIN_USIZE>() else {
-            return WalkStop::End;
-        };
-        if u32_at(hdr, REC_TOTAL_LEN) == 0 {
-            match (offset / BLOCK)
-                .checked_add(1)
-                .and_then(|b| b.checked_mul(BLOCK))
-            {
-                Some(next) => offset = next,
-                None => return WalkStop::End,
-            }
-            continue;
-        }
-        // Steps 3 and 4.
-        let rec = match decode(rest, end - offset) {
+        // Steps 3 and 4. `rest` runs from `at` to the segment end.
+        let rec = match decode(rest, end - at) {
             Ok(rec) => rec,
-            Err(err) => return WalkStop::Invalid { offset, err },
+            Err(err) => return WalkStop::Invalid { offset: at, err },
         };
-        // decode checked total_len <= end - offset, so this cannot overflow.
-        let next = offset.saturating_add(rec.total_len);
-        if !f(offset, rec) {
-            return WalkStop::Stopped { offset: next };
+        // decode checked total_len <= end - at, so this cannot overflow.
+        let next = at.saturating_add(rec.total_len);
+        if !f(at, rec) {
+            let resume = match next_record(seg, end, next) {
+                Some((resume, _)) => resume,
+                // No record follows: the segment end, kept a multiple of
+                // REC_ALIGN so it is a valid `from`. A walk from it ends at once.
+                None => end - end % REC_ALIGN,
+            };
+            return WalkStop::Stopped { offset: resume };
         }
         offset = next;
+    }
+}
+
+/// Steps 1 and 2 of `docs/formats.md` section 7.4 from `offset`: skip zero
+/// `total_len` to the next block until a non-zero `total_len` is found. Returns
+/// its offset and the bytes from there to `end`, or `None` when the segment
+/// has no room for another record. `end <= seg.len()`.
+fn next_record(seg: &[u8], end: u32, mut offset: u32) -> Option<(u32, &[u8])> {
+    loop {
+        // Step 1: no room left for a record.
+        let room_end = offset.checked_add(REC_MIN).filter(|&e| e <= end)?;
+        // offset + REC_MIN <= end <= seg.len(), so both slices exist.
+        let rest = seg.get(offset as usize..end as usize)?;
+        let hdr = seg
+            .get(offset as usize..room_end as usize)?
+            .first_chunk::<REC_MIN_USIZE>()?;
+        // Step 2: zero total_len means no more records in this block.
+        if u32_at(hdr, REC_TOTAL_LEN) != 0 {
+            return Some((offset, rest));
+        }
+        offset = (offset / BLOCK).checked_add(1)?.checked_mul(BLOCK)?;
     }
 }
 
@@ -530,16 +575,17 @@ mod tests {
         Addr::new(SegId(seg), offset).expect("valid address")
     }
 
+    /// A hot copy (durable, lsn set) when `home` is given, else a cache record (lsn 0).
     fn spec<'a>(key: &'a [u8], value: &'a [u8], home: Option<Addr>) -> RecordSpec<'a> {
+        let (class, lsn) = match home {
+            Some(_) => (Class::Durable, 0x0A0B_0C0D_0E0F_1011),
+            None => (Class::Cache, 0),
+        };
         RecordSpec {
-            lsn: 0x0A0B_0C0D_0E0F_1011,
+            lsn,
             epoch: 0x8000_0003,
             expire_at: 0xFEDC_BA98,
-            class: if home.is_some() {
-                Class::Durable
-            } else {
-                Class::Cache
-            },
+            class,
             tombstone: false,
             home,
             key,
@@ -658,6 +704,14 @@ mod tests {
                                 (u64::MAX, u32::MAX, u32::MAX),
                                 (0x1234_5678_9ABC, 77, 1_700_000_000),
                             ] {
+                                // Only the combinations formats.md section 6 allows:
+                                // hot copies are durable, cache records carry lsn 0,
+                                // delete records have no value.
+                                let cache = class == Class::Cache;
+                                if (cache && home.is_some()) || (tombstone && !value.is_empty()) {
+                                    continue;
+                                }
+                                let lsn = if cache { 0 } else { lsn };
                                 let s = RecordSpec {
                                     lsn,
                                     epoch,
@@ -696,7 +750,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cases, 2 * 2 * 3 * 2 * 2 * 4);
+        // Cache: 2 keys x 3 (value, tombstone) pairs x 4 field sets, no home.
+        // Durable: the same x 3 homes.
+        assert_eq!(cases, 2 * 3 * 4 + 2 * 3 * 4 * 3);
     }
 
     // -----------------------------------------------------------------------
@@ -940,11 +996,24 @@ mod tests {
                 } else {
                     rng.next() as u8 & 7
                 };
+                // Seven in eight follow the section 6 combinations: a cache
+                // record has lsn 0 and no hot-copy bit, a delete record no value.
+                let legal = rng.below(8) != 0;
+                if legal && buf[22] & 1 == 0 {
+                    buf[22] &= !4;
+                    buf[8..16].fill(0);
+                }
                 let hot = buf[22] & 4 != 0;
+                let tombstone = buf[22] & 2 != 0;
                 let room = total as u64 - 32 - if hot { 8 } else { 0 };
-                let key_len = 1 + rng.below(room.clamp(1, 300));
+                let (key_len, val_len) = if legal && tombstone {
+                    (room.saturating_sub(rng.below(8)).max(1), 0)
+                } else {
+                    let key_len = 1 + rng.below(room.clamp(1, 300));
+                    let val_len = room.saturating_sub(key_len).saturating_sub(rng.below(9));
+                    (key_len, val_len)
+                };
                 buf[20..22].copy_from_slice(&(key_len as u16).to_le_bytes());
-                let val_len = room.saturating_sub(key_len).saturating_sub(rng.below(9));
                 buf[24..28].copy_from_slice(&(val_len as u32).to_le_bytes());
                 if hot && rng.below(2) == 0 {
                     let home = addr(rng.below(1 << 23) as u32, 64 + 8 * rng.below(100) as u32);
@@ -1123,6 +1192,15 @@ mod tests {
     }
 
     #[test]
+    fn decode_bad_version_comes_before_bad_reserved() {
+        let mut bad = valid_record();
+        bad[23] = 2;
+        bad[22] |= 1 << 7;
+        fix_record_crc(&mut bad);
+        assert_eq!(decode(&bad, SEG_SIZE), Err(RecordError::BadVersion));
+    }
+
+    #[test]
     fn decode_bad_limits() {
         // key_len out of range, with total_len and CRC adjusted so only the limit fails.
         let mut no_key = GOLDEN_CACHE.to_vec();
@@ -1186,7 +1264,73 @@ mod tests {
                 Err(RecordError::BadLimits),
                 "home {raw:#x}"
             );
+            // The home check runs after the CRC: with a stale CRC it is BadCrc.
+            bad[0] ^= 1;
+            assert_eq!(
+                decode(&bad, SEG_SIZE),
+                Err(RecordError::BadCrc),
+                "home {raw:#x}"
+            );
         }
+    }
+
+    #[test]
+    fn decode_bad_home_with_stale_crc_is_bad_crc() {
+        // Review repro: bit 40 of home set, CRC left as it was.
+        let mut bad = GOLDEN_HOT.to_vec();
+        bad[37] ^= 1;
+        assert_eq!(decode(&bad, SEG_SIZE), Err(RecordError::BadCrc));
+    }
+
+    /// The three combinations formats.md section 6 rules out, each as bytes
+    /// with a matching CRC: a hot copy in the cache class, a cache record with
+    /// lsn 1, a delete record with a value.
+    fn bad_combinations() -> [(&'static str, Vec<u8>); 3] {
+        // GOLDEN_HOT with the durable bit cleared: a cache hot copy, lsn set to 0
+        // so only the hot-copy rule is broken.
+        let mut cache_hot = GOLDEN_HOT.to_vec();
+        cache_hot[22] &= !1;
+        cache_hot[8..16].fill(0);
+        fix_record_crc(&mut cache_hot);
+        // GOLDEN_CACHE with lsn 1.
+        let mut cache_lsn = GOLDEN_CACHE.to_vec();
+        cache_lsn[8] = 1;
+        fix_record_crc(&mut cache_lsn);
+        // GOLDEN_CACHE made a durable delete record that keeps its 2-byte value.
+        let mut tomb_value = GOLDEN_CACHE.to_vec();
+        tomb_value[22] = 0b011;
+        fix_record_crc(&mut tomb_value);
+        [
+            ("cache hot copy", cache_hot),
+            ("cache lsn 1", cache_lsn),
+            ("delete with value", tomb_value),
+        ]
+    }
+
+    #[test]
+    fn decode_rejects_section_6_combinations_after_the_crc() {
+        for (name, mut bad) in bad_combinations() {
+            assert_eq!(
+                decode(&bad, SEG_SIZE),
+                Err(RecordError::BadLimits),
+                "{name}"
+            );
+            bad[0] ^= 1;
+            assert_eq!(decode(&bad, SEG_SIZE), Err(RecordError::BadCrc), "{name}");
+        }
+        // The allowed neighbours decode: a durable record with lsn 1 and no home,
+        // a durable delete record with an empty value, a cache delete record.
+        let mut durable_lsn = GOLDEN_CACHE.to_vec();
+        durable_lsn[8] = 1;
+        durable_lsn[22] = 1;
+        fix_record_crc(&mut durable_lsn);
+        assert!(decode(&durable_lsn, SEG_SIZE).is_ok());
+        assert!(decode(&GOLDEN_TOMBSTONE, SEG_SIZE).is_ok());
+        let mut cache_tomb = GOLDEN_TOMBSTONE.to_vec();
+        cache_tomb[22] = 0b010;
+        cache_tomb[8] = 0;
+        fix_record_crc(&mut cache_tomb);
+        assert!(decode(&cache_tomb, SEG_SIZE).is_ok());
     }
 
     #[test]
@@ -1236,6 +1380,41 @@ mod tests {
     fn encode_hot_copy_with_none_home_panics() {
         let mut out = [0u8; 64];
         encode(&spec(b"k", b"", Some(Addr::NONE)), &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "hot copy outside the durable class")]
+    fn encode_cache_hot_copy_panics() {
+        let mut out = [0u8; 64];
+        let s = RecordSpec {
+            class: Class::Cache,
+            lsn: 0,
+            ..golden_hot_spec()
+        };
+        encode(&s, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "cache record with lsn 1")]
+    fn encode_cache_record_with_lsn_panics() {
+        let mut out = [0u8; 64];
+        let s = RecordSpec {
+            lsn: 1,
+            ..golden_cache_spec()
+        };
+        encode(&s, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "delete record with a value of 2 bytes")]
+    fn encode_delete_record_with_value_panics() {
+        let mut out = [0u8; 64];
+        let s = RecordSpec {
+            tombstone: true,
+            class: Class::Durable,
+            ..golden_cache_spec()
+        };
+        encode(&s, &mut out);
     }
 
     // -----------------------------------------------------------------------
@@ -1703,23 +1882,132 @@ mod tests {
         assert_eq!(stop, WalkStop::End);
     }
 
+    /// Walk with an `f` that stops at the `n`-th call; return the offsets seen.
+    fn walk_stop_at(seg: &[u8], from: u32, n: usize) -> (Vec<u32>, WalkStop) {
+        let mut calls = Vec::new();
+        let stop = walk_segment(seg, from, |o, _| {
+            calls.push(o);
+            calls.len() < n
+        });
+        (calls, stop)
+    }
+
     #[test]
-    fn walk_stopped_on_the_last_record_resumes_to_end() {
+    fn walk_stopped_skips_zero_runs_to_the_next_record() {
+        // Review repro: 40-byte records at 64, 104 and 4096, zeros between.
+        let mut seg = empty_segment();
+        assert_eq!(put(&mut seg, 64, b"a", b""), 40);
+        assert_eq!(put(&mut seg, 104, b"b", b""), 40);
+        assert_eq!(put(&mut seg, 4096, b"c", b""), 40);
+        let (calls, stop) = walk_stop_at(&seg, SEG_HDR, 2);
+        assert_eq!(calls, [64, 104]);
+        assert_eq!(stop, WalkStop::Stopped { offset: 4096 });
+        assert_eq!(
+            walk_all(&seg, 4096),
+            (vec![(4096, b"c".to_vec())], WalkStop::End)
+        );
+        // Several zero blocks in between are skipped the same way.
+        let mut seg = empty_segment();
+        put(&mut seg, 64, b"a", b"");
+        put(&mut seg, 5 * BLOCK, b"f", b"");
+        let (calls, stop) = walk_stop_at(&seg, SEG_HDR, 1);
+        assert_eq!(calls, [64]);
+        assert_eq!(stop, WalkStop::Stopped { offset: 5 * BLOCK });
+    }
+
+    #[test]
+    fn walk_stopped_with_no_next_record_is_the_segment_end() {
+        // Last record followed only by zeros.
         let mut seg = empty_segment();
         put(&mut seg, SEG_HDR, b"only", b"v");
-        let mut calls = 0;
-        let stop = walk_segment(&seg, SEG_HDR, |_, _| {
-            calls += 1;
-            false
-        });
-        assert_eq!(calls, 1);
+        let (calls, stop) = walk_stop_at(&seg, SEG_HDR, 1);
+        assert_eq!(calls, [SEG_HDR]);
+        assert_eq!(stop, WalkStop::Stopped { offset: SEG_SIZE });
+        assert_eq!(walk_all(&seg, SEG_SIZE), (Vec::new(), WalkStop::End));
+
+        // Last record ending exactly at SEG_SIZE.
+        let mut seg = empty_segment();
+        assert_eq!(put(&mut seg, SEG_SIZE - 40, b"z", b""), 40);
+        let (calls, stop) = walk_stop_at(&seg, SEG_SIZE - 40, 1);
+        assert_eq!(calls, [SEG_SIZE - 40]);
+        assert_eq!(stop, WalkStop::Stopped { offset: SEG_SIZE });
+
+        // Last record leaving less than 40 bytes of garbage.
+        let mut seg = empty_segment();
+        let last = SEG_SIZE - BLOCK;
+        put(
+            &mut seg,
+            last,
+            &[5u8; 255],
+            &[6u8; (BLOCK - 32 - 32 - 255) as usize],
+        );
+        seg[(SEG_SIZE - 32) as usize..].fill(0xFF);
         assert_eq!(
-            stop,
-            WalkStop::Stopped {
-                offset: SEG_HDR + 40
+            walk_stop_at(&seg, last, 1).1,
+            WalkStop::Stopped { offset: SEG_SIZE }
+        );
+
+        // A short image whose length is not a multiple of 8: its end, rounded
+        // down so it stays a valid `from`.
+        let mut seg = vec![0u8; 2 * BLOCK as usize + 5];
+        encode_seg_header(&sample_header(), &mut seg);
+        put(&mut seg, SEG_HDR, b"a", b"");
+        let (_, stop) = walk_stop_at(&seg, SEG_HDR, 1);
+        assert_eq!(stop, WalkStop::Stopped { offset: 2 * BLOCK });
+        assert_eq!(walk_all(&seg, 2 * BLOCK), (Vec::new(), WalkStop::End));
+    }
+
+    #[test]
+    fn walk_stopped_before_an_invalid_record_points_at_it() {
+        let mut seg = empty_segment();
+        put(&mut seg, 64, b"a", b"");
+        let off = put(&mut seg, BLOCK, b"b", b"");
+        assert_eq!(off, 40);
+        seg[BLOCK as usize + 33] ^= 1; // corrupt record "b"
+        let (calls, stop) = walk_stop_at(&seg, SEG_HDR, 1);
+        assert_eq!(calls, [64]);
+        assert_eq!(stop, WalkStop::Stopped { offset: BLOCK });
+        assert_eq!(
+            walk_all(&seg, BLOCK).1,
+            WalkStop::Invalid {
+                offset: BLOCK,
+                err: RecordError::BadCrc
             }
         );
-        assert_eq!(walk_all(&seg, SEG_HDR + 40), (Vec::new(), WalkStop::End));
+    }
+
+    #[test]
+    fn walk_never_reads_past_seg_size() {
+        // The slice holds the start of the next segment: a valid record at
+        // SEG_SIZE must never be visited.
+        let mut seg = vec![0u8; (SEG_SIZE + BLOCK) as usize];
+        encode_seg_header(&sample_header(), &mut seg);
+        put(&mut seg, SEG_SIZE, b"next", b"segment");
+        assert_eq!(walk_all(&seg, SEG_HDR), (Vec::new(), WalkStop::End));
+        // Same from a record ending exactly at SEG_SIZE before it.
+        put(&mut seg, SEG_SIZE - 40, b"z", b"");
+        assert_eq!(
+            walk_all(&seg, SEG_SIZE - 40),
+            (vec![(SEG_SIZE - 40, b"z".to_vec())], WalkStop::End)
+        );
+        let (_, stop) = walk_stop_at(&seg, SEG_SIZE - 40, 1);
+        assert_eq!(stop, WalkStop::Stopped { offset: SEG_SIZE });
+        // A record crossing SEG_SIZE is invalid even though the slice has its bytes.
+        let mut seg = vec![0u8; (SEG_SIZE + BLOCK) as usize];
+        let last = SEG_SIZE - BLOCK;
+        let len = put(&mut seg, last, &[1u8; 255], &[2u8; 4000]);
+        assert!(last + len > SEG_SIZE);
+        assert!(decode(&seg[last as usize..], u32::MAX).is_ok());
+        assert_eq!(
+            walk_all(&seg, last),
+            (
+                Vec::new(),
+                WalkStop::Invalid {
+                    offset: last,
+                    err: RecordError::BadLength
+                }
+            )
+        );
     }
 
     #[test]
