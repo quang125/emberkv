@@ -193,3 +193,17 @@ Chưa khảo sát mã sinh từ proc-macro hoặc build script.## Review lại l
 ### Chưa kiểm được
 
 Chưa khảo sát mã sinh từ proc-macro hoặc build script.
+## Review lại lần 8
+
+- **Commit:** `52d9076` (`T-0.3: fix review: allowlist of pure std modules, ban the include ident`)
+- **Kết luận:** CHẶN (phiên GPT bị dừng giữa chừng, không có báo cáo đầy đủ)
+
+### Phát hiện
+
+| # | Mức | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | CHẶN | `scripts/lint-core.sh` (nhận diện shebang) | Thuộc tính cấp crate viết `#! /* chú thích */ [..]` bị nhận nhầm là shebang và dòng đầu bị bỏ khỏi lượt quét token, nên `use std::{fs};` trên dòng đó lọt. | Dòng đầu `lib.rs`: `#! /* crate config */ [forbid(unsafe_code)] use std::{fs};`, rồi một hàm gọi `fs::read_to_string`. Cargo qua, lint in `LINT OK`. Bỏ chú thích thì lint trượt. |
+
+### Ghi chú của người điều phối
+
+Phiên Codex (GPT) dừng với lỗi bộ lọc an ninh của nhà cung cấp ("flagged for possible cybersecurity risk") sau khi đã ghi lại ca trên trong log `~/code/gpt-logs/review-T-0.3/review-8.log`; bảng trên chép từ log đó. Các review sau của T-0.3 do agent con Claude ngữ cảnh mới làm.
