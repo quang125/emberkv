@@ -1,5 +1,9 @@
 //! Deterministic simulator, reference model and checker.
 
+pub mod clock;
+pub mod queue;
+pub mod rng;
+
 /// Reading `crates/emberkv-sim/regressions.txt` (docs/sim.md section 7).
 ///
 /// Each line has the form `<seed> <scenario> # <BUG-n or note>`. Blank lines and
