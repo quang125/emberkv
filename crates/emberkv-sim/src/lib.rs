@@ -1,6 +1,7 @@
 //! Deterministic simulator, reference model and checker.
 
 pub mod clock;
+pub mod disk;
 pub mod queue;
 pub mod rng;
 
