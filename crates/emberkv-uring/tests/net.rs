@@ -157,6 +157,8 @@ impl Machine for TestMachine {
                 }
             }
             Event::ConnClosed { conn } => self.record(Seen::ConnClosed { conn }),
+            // A stage-2 shard stops at once (T-2.9 stop sequence).
+            Event::Shutdown => out.push(Action::Stopped),
             other => panic!("unexpected event {other:?}"),
         }
     }
@@ -1182,21 +1184,15 @@ fn file_actions_make_run_fail_as_unsupported() {
     }
 }
 
-fn ignored_actions() -> Vec<Action> {
-    vec![
-        Action::WakeAt { mono_ns: 0 },
-        Action::Stopped,
-        Action::Fatal {
-            reason: "not yet".to_string(),
-        },
-    ]
+fn past_wake() -> Vec<Action> {
+    vec![Action::WakeAt { mono_ns: 0 }]
 }
 
-// WakeAt, Stopped and Fatal are ignored at this stage: replies after them go
-// out and run keeps going.
+// A WakeAt already in the past (T-2.9 timers) does not disturb the replies
+// after it, and run keeps going.
 #[test]
-fn wake_stopped_and_fatal_are_ignored() {
-    let server = start(Mode::Extra(ignored_actions));
+fn wake_at_in_the_past_leaves_replies_alone() {
+    let server = start(Mode::Extra(past_wake));
     let mut client = Client::connect(server.addr);
     for round in 0..3u32 {
         let reqs: Vec<RequestFrame> = (0..5).map(|i| sample_request(round * 10 + i, 1)).collect();

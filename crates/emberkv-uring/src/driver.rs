@@ -15,23 +15,29 @@
 //! in-flight flags; the driver enforces "allocated" by dropping a connection
 //! only when nothing of it is in flight, and by draining the ring (or leaking
 //! the buffers) when it is dropped itself.
+//!
+//! Flow control (`docs/protocol.md` section 5 rule 4): a connection with
+//! `CONN_PENDING_MAX` unanswered requests is neither parsed further nor read
+//! until a response's last byte is written. Timers: the loop wakes by the
+//! earliest pending [`Action::WakeAt`]. Stop: the stop flag becomes one
+//! [`Event::Shutdown`]; the loop runs on until [`Action::Stopped`].
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::marker::PhantomData;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use emberkv_core::api::{Action, Event, Machine, Op, Response};
-use emberkv_core::types::Time;
 use emberkv_proto::{Hello, Opcode, Parsed, RequestFrame, ResponseFrame, Status};
 use io_uring::{opcode, squeue, types, IoUring};
 
-use crate::conn::Conn;
+use crate::conn::{Answer, Conn};
+use crate::sys;
 
 /// Submission queue size of the ring. The completion queue is twice this; the
 /// kernel keeps overflowing completions (`IORING_FEAT_NODROP`).
@@ -46,6 +52,11 @@ const IDLE_WAIT: Duration = Duration::from_millis(100);
 const DROP_DRAIN_WAIT: Duration = Duration::from_secs(1);
 /// One wait step of that drain.
 const DROP_DRAIN_STEP: Duration = Duration::from_millis(10);
+
+/// After the machine stops, how long `run` keeps writing out the responses it
+/// queued before returning anyway (a client that does not read must not hold
+/// up the stop; the contract asks for a return within 1 s of `Stopped`).
+const STOP_FLUSH_WAIT: Duration = Duration::from_millis(500);
 
 // ---------------------------------------------------------------------------
 // user_data: kind of operation in the top byte, connection id below
@@ -161,32 +172,23 @@ fn unsupported(action: &str) -> io::Error {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Clock and ring setup
-// ---------------------------------------------------------------------------
-
-/// Raw clock fed to the machine: monotonic nanoseconds since the driver was
-/// made, and Unix seconds. Not clamped; the core clamps the wall clock itself.
-struct Clock {
-    base: Instant,
+/// The error `run` returns for `Action::Fatal`; its message holds the reason.
+fn fatal(reason: &str) -> io::Error {
+    io::Error::other(format!("the machine stopped on a fatal error: {reason}"))
 }
 
-impl Clock {
-    fn new() -> Clock {
-        Clock {
-            base: Instant::now(),
-        }
-    }
-
-    fn now(&self) -> Time {
-        let mono_ns = u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let wall_s = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
-            .unwrap_or(0);
-        Time { mono_ns, wall_s }
+/// How long the loop may wait for completions: `IDLE_WAIT`, or less to wake
+/// by the deadline `wake_ns` (on the clock of `sys::now`), if one is pending.
+fn wait_time(now_ns: u64, wake_ns: Option<u64>) -> Duration {
+    match wake_ns {
+        Some(at) => IDLE_WAIT.min(Duration::from_nanos(at.saturating_sub(now_ns))),
+        None => IDLE_WAIT,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Ring setup
+// ---------------------------------------------------------------------------
 
 /// Opens the ring with `SINGLE_ISSUER` and `DEFER_TASKRUN`; if the kernel
 /// refuses, opens it again without them and prints a warning
@@ -266,7 +268,14 @@ pub struct Driver<M: Machine> {
     /// Operations pushed to the ring whose completion has not been reaped.
     /// Every operation this driver submits has exactly one completion.
     in_flight: u64,
-    clock: Clock,
+    /// Pending `WakeAt` deadlines (`mono_ns` of `sys::now`); the loop wakes by
+    /// the first, and drops each once the clock has passed it.
+    wakes: BTreeSet<u64>,
+    /// `Event::Shutdown` has been handed to the machine.
+    shutdown_sent: bool,
+    /// The machine emitted `Action::Stopped`: it takes no more events, and
+    /// the driver only writes out what is queued, then `run` returns.
+    stopped: bool,
     /// Events of the current batch, in completion order.
     events: Vec<Event>,
     /// Actions of the current batch, in emitted order.
@@ -371,7 +380,9 @@ impl<M: Machine> Driver<M> {
             conns: BTreeMap::new(),
             next_conn: FIRST_CONN_ID,
             in_flight: 0,
-            clock: Clock::new(),
+            wakes: BTreeSet::new(),
+            shutdown_sent: false,
+            stopped: false,
             events: Vec::new(),
             actions: Vec::new(),
             completions: Vec::new(),
@@ -392,35 +403,49 @@ impl<M: Machine> Driver<M> {
         self.local_addr
     }
 
-    /// Runs the loop of `docs/architecture.md` section 4.3 until `stop` is
-    /// set, then returns `Ok(())` (within about `IDLE_WAIT`, even when idle).
+    /// Runs the loop of `docs/architecture.md` section 4.3 until the machine
+    /// stops.
     ///
-    /// Each turn waits for completions, turns them into events and calls
+    /// Each turn waits for completions (no longer than `IDLE_WAIT`, nor past
+    /// the earliest pending `WakeAt`), turns them into events and calls
     /// `handle` for each, calls `tick` once, then carries out the actions in
-    /// emitted order. `Read`, `Write`, `Sync` and `Trim` make `run` return an
-    /// `Unsupported` error; `WakeAt`, `Stopped` and `Fatal` are ignored until
-    /// T-2.9.
+    /// emitted order. `Time` comes from [`sys::now`].
+    ///
+    /// Once `stop` is set (it is checked every turn), the machine gets one
+    /// `Event::Shutdown` and the loop goes on serving until the machine emits
+    /// `Action::Stopped`. Then the responses already queued are written out
+    /// for up to `STOP_FLUSH_WAIT`, and `run` returns `Ok(())`. A machine that
+    /// emits `Stopped` without being asked has stopped too.
+    ///
+    /// `Action::Fatal` makes `run` return an error holding its reason; `Read`,
+    /// `Write`, `Sync` and `Trim` an `Unsupported` error. Actions after the
+    /// failing one are not carried out.
     ///
     /// A peer that shuts down its sending side still gets every reply to the
     /// requests already handed to the machine; the connection is closed (and
     /// the machine gets `ConnClosed`) once the last one is written. An accept
     /// that fails for lack of fds or memory is retried only after `IDLE_WAIT`.
     ///
-    /// After `run` returns `Ok(())` it may be called again. After it returns
-    /// `Err`, the driver must not be run again, only dropped: the error may
-    /// have cut a batch of completions short, leaving some connections that
-    /// never read or write again. A connection accepted in the part of the
+    /// After `run` returns `Ok(())` the machine has stopped: calling `run`
+    /// again only writes out what is still queued and returns. After it
+    /// returns `Err`, the driver must not be run again, only dropped: the error
+    /// may have cut a batch of completions short, leaving some connections that
+    /// never read or write again.
+    /// A connection accepted in the part of the
     /// batch that was cut off is never taken over: its fd stays open until
     /// the process exits.
     pub fn run(&mut self, stop: &AtomicBool) -> io::Result<()> {
         loop {
-            if stop.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            self.wait()?;
+            self.wait(wait_time(sys::now().mono_ns, self.wakes.first().copied()))?;
             self.reap()?;
             self.resume_accept()?;
-            let now = self.clock.now();
+            let now = sys::now();
+            // Every deadline up to now is served by this turn's tick.
+            self.wakes = self.wakes.split_off(&now.mono_ns.saturating_add(1));
+            if !self.shutdown_sent && stop.load(Ordering::Acquire) {
+                self.shutdown_sent = true;
+                self.events.push(Event::Shutdown);
+            }
             let mut events = std::mem::take(&mut self.events);
             for ev in events.drain(..) {
                 self.machine.handle(now, ev, &mut self.actions);
@@ -429,13 +454,36 @@ impl<M: Machine> Driver<M> {
             self.machine.tick(now, &mut self.actions);
             self.perform_actions()?;
             self.flush()?;
+            if self.stopped {
+                return self.finish_sends();
+            }
         }
     }
 
-    /// Submits queued operations and waits up to `IDLE_WAIT` for at least one
+    /// After `Stopped`: writes out the queued responses, but gives up after
+    /// `STOP_FLUSH_WAIT`. Nothing reaches the machine any more; new
+    /// connections are closed and no connection is read.
+    fn finish_sends(&mut self) -> io::Result<()> {
+        let deadline = Instant::now() + STOP_FLUSH_WAIT;
+        loop {
+            self.events.clear();
+            self.flush()?;
+            if !self.conns.values().any(|c| !c.closing && c.has_unsent()) {
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            self.wait(left.min(IDLE_WAIT))?;
+            self.reap()?;
+        }
+    }
+
+    /// Submits queued operations and waits up to `timeout` for at least one
     /// completion.
-    fn wait(&mut self) -> io::Result<()> {
-        let timeout = types::Timespec::from(IDLE_WAIT);
+    fn wait(&mut self, timeout: Duration) -> io::Result<()> {
+        let timeout = types::Timespec::from(timeout);
         let args = types::SubmitArgs::new().timespec(&timeout);
         match self.ring.submitter().submit_with_args(1, &args) {
             Ok(_) => Ok(()),
@@ -508,7 +556,12 @@ impl<M: Machine> Driver<M> {
         let Some(conn) = self.conns.get_mut(&id) else {
             return Ok(());
         };
-        if conn.closing || conn.recv_in_flight {
+        if conn.closing
+            || conn.read_closed
+            || conn.recv_in_flight
+            || conn.at_limit()
+            || self.stopped
+        {
             return Ok(());
         }
         let fd = conn.stream().as_raw_fd();
@@ -634,14 +687,14 @@ impl<M: Machine> Driver<M> {
 
     /// Queues one response on a connection and marks it for the next flush.
     /// A response to a closed or closing connection is dropped.
-    fn queue(&mut self, id: u64, frame: &ResponseFrame) {
+    fn queue(&mut self, id: u64, frame: &ResponseFrame, answer: Answer) {
         let Some(conn) = self.conns.get_mut(&id) else {
             return;
         };
         if conn.closing {
             return;
         }
-        conn.queue_response(frame);
+        conn.queue_response(frame, answer);
         if !conn.flush_queued {
             conn.flush_queued = true;
             self.to_flush.push(id);
@@ -684,6 +737,15 @@ impl<M: Machine> Driver<M> {
     /// Acts on one completion.
     fn complete(&mut self, user_data: u64, res: i32) -> io::Result<()> {
         match unpack(user_data) {
+            Some((Kind::Accept, _)) if self.stopped => {
+                if res >= 0 {
+                    // SAFETY: a non-negative accept result is a new socket fd
+                    // that nothing else owns; dropping the `TcpStream` closes
+                    // it exactly once.
+                    drop(unsafe { TcpStream::from_raw_fd(res) });
+                }
+                Ok(())
+            }
             Some((Kind::Accept, _)) => {
                 if res >= 0 {
                     self.add_conn(res)?;
@@ -730,7 +792,7 @@ impl<M: Machine> Driver<M> {
         self.arm_recv(id)
     }
 
-    /// A receive completed: cut every whole frame, then receive again.
+    /// A receive completed: cut the whole frames, then receive again.
     fn on_recv(&mut self, id: u64, res: i32) -> io::Result<()> {
         let Some(conn) = self.conns.get_mut(&id) else {
             return Ok(());
@@ -738,6 +800,10 @@ impl<M: Machine> Driver<M> {
         conn.recv_in_flight = false;
         if conn.closing {
             self.remove_if_done(id);
+            return Ok(());
+        }
+        if self.stopped {
+            // The machine takes no more requests: leave the bytes unread.
             return Ok(());
         }
         if is_retry(res) {
@@ -757,10 +823,24 @@ impl<M: Machine> Driver<M> {
         if !conn.on_recv(n) {
             return self.close_conn(id);
         }
+        self.take_frames(id)
+    }
+
+    /// Cuts whole frames off a connection's received bytes while it is below
+    /// the limit on unanswered requests, then arms a receive if it still is.
+    /// At the limit the rest stays in the buffer and the connection is not
+    /// read; [`Driver::on_send`] resumes it once a response is written.
+    fn take_frames(&mut self, id: u64) -> io::Result<()> {
         loop {
             let Some(conn) = self.conns.get_mut(&id) else {
                 return Ok(());
             };
+            if conn.closing || conn.recv_in_flight || self.stopped {
+                return Ok(());
+            }
+            if conn.at_limit() {
+                return Ok(());
+            }
             match conn.next_frame() {
                 Parsed::NeedMore => break,
                 Parsed::Fatal => return self.close_conn(id),
@@ -770,7 +850,7 @@ impl<M: Machine> Driver<M> {
                     let req_id = frame.req_id;
                     match op_of(frame) {
                         Some(op) => {
-                            conn.awaiting_replies = conn.awaiting_replies.saturating_add(1);
+                            conn.request_to_machine();
                             self.events.push(Event::Request {
                                 conn: id,
                                 req_id,
@@ -783,7 +863,7 @@ impl<M: Machine> Driver<M> {
                                 req_id,
                                 payload: self.hello_payload.clone(),
                             };
-                            self.queue(id, &hello);
+                            self.queue(id, &hello, Answer::Driver);
                         }
                     }
                 }
@@ -796,14 +876,15 @@ impl<M: Machine> Driver<M> {
                         req_id,
                         payload: Vec::new(),
                     };
-                    self.queue(id, &error);
+                    self.queue(id, &error, Answer::Driver);
                 }
             }
         }
         self.arm_recv(id)
     }
 
-    /// A send completed: record the bytes written and send the rest later.
+    /// A send completed: record the bytes written, send the rest later, and
+    /// resume a connection paused at the limit if the send answered a request.
     fn on_send(&mut self, id: u64, res: i32) -> io::Result<()> {
         let Some(conn) = self.conns.get_mut(&id) else {
             return Ok(());
@@ -823,12 +904,15 @@ impl<M: Machine> Driver<M> {
                 return self.close_conn(id);
             }
         }
-        if conn.has_unsent() {
-            if !conn.flush_queued {
-                conn.flush_queued = true;
-                self.to_flush.push(id);
-            }
-            return Ok(());
+        if conn.has_unsent() && !conn.flush_queued {
+            conn.flush_queued = true;
+            self.to_flush.push(id);
+        }
+        // A connection that is still read from, not being read now, and below
+        // the limit was paused at it: its buffered frames come first, then a
+        // new receive. A half-closed one is never read again.
+        if !conn.read_closed && !conn.recv_in_flight && !conn.at_limit() {
+            self.take_frames(id)?;
         }
         self.close_if_drained(id)
     }
@@ -846,14 +930,6 @@ impl<M: Machine> Driver<M> {
         Ok(())
     }
 
-    /// Queues the machine's reply to a request on its connection.
-    fn reply(&mut self, id: u64, frame: &ResponseFrame) {
-        if let Some(conn) = self.conns.get_mut(&id) {
-            conn.awaiting_replies = conn.awaiting_replies.saturating_sub(1);
-        }
-        self.queue(id, frame);
-    }
-
     /// Carries out the actions of this batch in emitted order.
     fn perform_actions(&mut self) -> io::Result<()> {
         let mut actions = std::mem::take(&mut self.actions);
@@ -861,10 +937,13 @@ impl<M: Machine> Driver<M> {
         for action in actions.drain(..) {
             match action {
                 Action::Reply { conn, req_id, resp } => {
-                    self.reply(conn, &response_frame(req_id, resp));
+                    self.queue(conn, &response_frame(req_id, resp), Answer::Machine);
                 }
-                // Timers, the stop sequence and fatal errors belong to T-2.9.
-                Action::WakeAt { .. } | Action::Stopped | Action::Fatal { .. } => {}
+                Action::WakeAt { mono_ns } => {
+                    self.wakes.insert(mono_ns);
+                }
+                Action::Stopped => self.stopped = true,
+                Action::Fatal { reason } => result = Err(fatal(&reason)),
                 Action::Read { .. } => result = Err(unsupported("Read")),
                 Action::Write { .. } => result = Err(unsupported("Write")),
                 Action::Sync { .. } => result = Err(unsupported("Sync")),
@@ -946,7 +1025,7 @@ impl<M: Machine> Drop for Driver<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use emberkv_core::types::Class;
+    use emberkv_core::types::{Class, Time};
 
     // Action::Reply is turned into a ResponseFrame by the status table of
     // docs/protocol.md section 3.
@@ -1087,29 +1166,29 @@ mod tests {
         assert_ne!(driver.local_addr().port(), 0);
     }
 
+    // The wait ends by the earliest pending WakeAt, never later than the idle
+    // wait, and at once for a deadline already passed.
     #[test]
-    fn clock_is_raw_monotonic_and_unix_seconds() {
-        let clock = Clock::new();
-        let a = clock.now();
-        let b = clock.now();
-        assert!(b.mono_ns >= a.mono_ns);
-        let sys = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("after 1970")
-            .as_secs();
-        assert!(
-            u64::from(b.wall_s).abs_diff(sys) <= 1,
-            "{} vs {sys}",
-            b.wall_s
-        );
-        std::thread::sleep(Duration::from_millis(2));
-        assert!(clock.now().mono_ns >= b.mono_ns + 2_000_000);
+    fn wait_time_is_capped_by_the_pending_deadline() {
+        assert_eq!(wait_time(1_000, None), IDLE_WAIT);
+        assert_eq!(wait_time(1_000, Some(6_000)), Duration::from_nanos(5_000));
+        assert_eq!(wait_time(1_000, Some(1_000)), Duration::ZERO);
+        assert_eq!(wait_time(1_000, Some(0)), Duration::ZERO);
+        let far = 1_000 + u64::try_from(IDLE_WAIT.as_nanos()).expect("ns") + 1;
+        assert_eq!(wait_time(1_000, Some(far)), IDLE_WAIT);
+        assert_eq!(wait_time(0, Some(u64::MAX)), IDLE_WAIT);
+    }
+
+    #[test]
+    fn fatal_error_holds_the_reason() {
+        let err = fatal("INV-3: broken");
+        assert!(err.to_string().contains("INV-3: broken"), "{err}");
     }
 
     /// One turn of the loop without the machine; returns how many operations
     /// completed.
     fn turn(d: &mut Driver<Idle>) -> usize {
-        d.wait().expect("wait");
+        d.wait(IDLE_WAIT).expect("wait");
         let completed = d.ring.completion().len();
         d.reap().expect("reap");
         d.flush().expect("flush");
@@ -1148,7 +1227,7 @@ mod tests {
             turn(&mut d);
         }
         let id = *d.conns.keys().next().expect("conn");
-        d.queue(id, &huge);
+        d.queue(id, &huge, Answer::Driver);
         drop(huge);
         // Turn until the send is with the kernel and a whole wait passes
         // without any completion: the send is blocked on the full socket.

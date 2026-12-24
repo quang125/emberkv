@@ -9,11 +9,18 @@
 //! or freed. The `recv_in_flight` / `send_in_flight` flags record that, and
 //! every method that could move those bytes refuses to run while the matching
 //! flag is set.
+//!
+//! A connection also counts its unanswered requests for the limit of
+//! `docs/protocol.md` section 5 rule 4: a request stays unanswered from the
+//! moment its frame is cut until the last byte of its response has been
+//! written into the socket.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+use std::collections::VecDeque;
 use std::net::TcpStream;
 
+use emberkv_core::consts::CONN_PENDING_MAX;
 use emberkv_proto::{
     encode_response, parse_request, Parsed, RequestFrame, ResponseFrame, Status, FRAME_REQ_MAX,
 };
@@ -59,7 +66,14 @@ pub(crate) struct Conn {
     /// receives, but replies still go out until none is owed.
     pub(crate) read_closed: bool,
     /// Requests handed to the machine whose reply has not been queued yet.
-    pub(crate) awaiting_replies: u64,
+    awaiting_replies: usize,
+    /// For each counted response not yet completely written into the socket,
+    /// the stream offset just past its last byte, in increasing order.
+    reply_ends: VecDeque<u64>,
+    /// Response bytes queued so far: the stream offset of the next byte.
+    queued_bytes: u64,
+    /// Response bytes written into the socket so far.
+    written_bytes: u64,
     /// Test-only: runs when this `Conn` is freed (and not when it is leaked).
     #[cfg(test)]
     pub(crate) probe: Option<FreeProbe>,
@@ -76,6 +90,17 @@ impl Drop for FreeProbe {
     fn drop(&mut self) {
         (self.0)();
     }
+}
+
+/// Who answers a request frame, for [`Conn::queue_response`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// The machine's reply to a request handed to it with
+    /// [`Conn::request_to_machine`].
+    Machine,
+    /// The driver's own answer to a frame the machine never sees (`HELLO`, or
+    /// a frame `parse_request` rejected).
+    Driver,
 }
 
 impl Conn {
@@ -95,6 +120,9 @@ impl Conn {
             flush_queued: false,
             read_closed: false,
             awaiting_replies: 0,
+            reply_ends: VecDeque::new(),
+            queued_bytes: 0,
+            written_bytes: 0,
             #[cfg(test)]
             probe: None,
         }
@@ -104,6 +132,25 @@ impl Conn {
     /// been written to the socket: the connection can be closed.
     pub(crate) fn drained(&self) -> bool {
         self.read_closed && self.awaiting_replies == 0 && !self.send_in_flight && !self.has_unsent()
+    }
+
+    /// Requests of this connection without a completely written response:
+    /// handed to the machine and not replied to, or replied to (by the machine
+    /// or the driver) with response bytes still unwritten.
+    pub(crate) fn unanswered(&self) -> usize {
+        self.awaiting_replies.saturating_add(self.reply_ends.len())
+    }
+
+    /// True when the connection has `CONN_PENDING_MAX` unanswered requests:
+    /// no further frame may be cut off it, and it is not read, until one of
+    /// them is answered.
+    pub(crate) fn at_limit(&self) -> bool {
+        self.unanswered() >= CONN_PENDING_MAX
+    }
+
+    /// Records that a request cut off this connection was handed to the machine.
+    pub(crate) fn request_to_machine(&mut self) {
+        self.awaiting_replies = self.awaiting_replies.saturating_add(1);
     }
 
     /// The socket.
@@ -199,9 +246,28 @@ impl Conn {
         }
     }
 
-    /// Appends one encoded response to the bytes waiting to be sent.
-    pub(crate) fn queue_response(&mut self, frame: &ResponseFrame) {
+    /// Appends one encoded response to the bytes waiting to be sent, and
+    /// counts it as unanswered until its last byte is written.
+    ///
+    /// A machine reply answers one request handed to the machine. One beyond
+    /// those (which a correct machine never sends) is still sent, but is not
+    /// counted, so it cannot make room for more requests than were answered.
+    pub(crate) fn queue_response(&mut self, frame: &ResponseFrame, answer: Answer) {
+        let before = self.out.len();
         encode_response(frame, &mut self.out);
+        let len = u64::try_from(self.out.len().saturating_sub(before)).unwrap_or(u64::MAX);
+        self.queued_bytes = self.queued_bytes.saturating_add(len);
+        let counted = match answer {
+            Answer::Driver => true,
+            Answer::Machine if self.awaiting_replies > 0 => {
+                self.awaiting_replies -= 1;
+                true
+            }
+            Answer::Machine => false,
+        };
+        if counted {
+            self.reply_ends.push_back(self.queued_bytes);
+        }
     }
 
     /// Start and length of the bytes to send next. Starts a new send from the
@@ -226,12 +292,22 @@ impl Conn {
         Some((rest.as_ptr(), rest.len()))
     }
 
-    /// Records that the send lent by `send_window` wrote `n` bytes.
+    /// Records that the send lent by `send_window` wrote `n` bytes, which
+    /// answers every request whose response ends within them.
     /// `false` (and nothing recorded) if `n` is larger than the window.
     pub(crate) fn on_send(&mut self, n: usize) -> bool {
         match self.sent.checked_add(n) {
             Some(sent) if sent <= self.wbuf.len() => {
                 self.sent = sent;
+                let n = u64::try_from(n).unwrap_or(u64::MAX);
+                self.written_bytes = self.written_bytes.saturating_add(n);
+                while self
+                    .reply_ends
+                    .front()
+                    .is_some_and(|&end| end <= self.written_bytes)
+                {
+                    self.reply_ends.pop_front();
+                }
                 true
             }
             _ => false,
@@ -390,11 +466,14 @@ mod tests {
         let (mut c, _peer) = conn();
         c.recv_in_flight = true;
         assert!(c.recv_window().is_none());
-        c.queue_response(&ResponseFrame {
-            status: Status::Ok,
-            req_id: 1,
-            payload: Vec::new(),
-        });
+        c.queue_response(
+            &ResponseFrame {
+                status: Status::Ok,
+                req_id: 1,
+                payload: Vec::new(),
+            },
+            Answer::Driver,
+        );
         c.send_in_flight = true;
         assert!(c.send_window().is_none());
         assert!(!c.idle());
@@ -410,11 +489,14 @@ mod tests {
         assert!(!c.on_recv(len + 1));
         assert_eq!(c.rend, 0);
         assert!(c.on_recv(len));
-        c.queue_response(&ResponseFrame {
-            status: Status::NotFound,
-            req_id: 3,
-            payload: vec![1, 2, 3],
-        });
+        c.queue_response(
+            &ResponseFrame {
+                status: Status::NotFound,
+                req_id: 3,
+                payload: vec![1, 2, 3],
+            },
+            Answer::Driver,
+        );
         let (_, n) = c.send_window().expect("window");
         assert!(!c.on_send(n + 1));
         assert_eq!(c.sent, 0);
@@ -443,11 +525,12 @@ mod tests {
         assert!(!c.drained(), "a reply is still with the machine");
         c.awaiting_replies = 0;
 
-        c.queue_response(&ResponseFrame {
+        let frame = ResponseFrame {
             status: Status::Ok,
             req_id: 1,
             payload: b"abcdef".to_vec(),
-        });
+        };
+        c.queue_response(&frame, Answer::Driver);
         assert!(!c.send_in_flight);
         assert!(!c.drained(), "a reply is queued, not yet sent");
 
@@ -487,13 +570,13 @@ mod tests {
 
         assert!(c.send_window().is_none());
         assert!(!c.has_unsent());
-        c.queue_response(&first);
+        c.queue_response(&first, Answer::Driver);
         assert!(c.has_unsent());
         let window = send_bytes(&mut c);
         assert_eq!(window, encoded_first);
         c.send_in_flight = true;
         // Queued while the first send is in flight: kept apart.
-        c.queue_response(&second);
+        c.queue_response(&second, Answer::Driver);
         c.send_in_flight = false;
         assert!(c.on_send(5));
         // The rest of the first response goes before the second.
@@ -505,5 +588,106 @@ mod tests {
         assert!(c.on_send(window.len()));
         assert!(!c.has_unsent());
         assert!(c.send_window().is_none());
+    }
+
+    fn reply(req_id: u32, payload_len: usize) -> ResponseFrame {
+        ResponseFrame {
+            status: Status::Ok,
+            req_id,
+            payload: vec![0; payload_len],
+        }
+    }
+
+    fn encoded_len(frame: &ResponseFrame) -> usize {
+        let mut out = Vec::new();
+        encode_response(frame, &mut out);
+        out.len()
+    }
+
+    // A request is unanswered from the moment it is handed to the machine
+    // until the last byte of its reply is written: a reply queued, or written
+    // all but one byte, still counts.
+    #[test]
+    fn request_is_unanswered_until_the_last_reply_byte_is_written() {
+        let (mut c, _peer) = conn();
+        assert_eq!(c.unanswered(), 0);
+        c.request_to_machine();
+        c.request_to_machine();
+        assert_eq!(c.unanswered(), 2);
+        let (a, b) = (reply(1, 10), reply(2, 20));
+        c.queue_response(&a, Answer::Machine);
+        assert_eq!(c.unanswered(), 2, "queued is not written");
+        let (_, n) = c.send_window().expect("window");
+        assert_eq!(n, encoded_len(&a));
+        assert!(c.on_send(n - 1));
+        assert_eq!(c.unanswered(), 2, "one byte of the reply is left");
+        // The second reply is queued while the first is still being sent.
+        c.queue_response(&b, Answer::Machine);
+        assert!(c.on_send(1));
+        assert_eq!(c.unanswered(), 1);
+        let (_, n) = c.send_window().expect("window");
+        assert_eq!(n, encoded_len(&b));
+        assert!(c.on_send(n - 1));
+        assert_eq!(c.unanswered(), 1);
+        assert!(c.on_send(1));
+        assert_eq!(c.unanswered(), 0);
+    }
+
+    // One send covering several replies answers each one whose last byte it
+    // writes, and only those.
+    #[test]
+    fn one_send_answers_every_reply_it_completes() {
+        let (mut c, _peer) = conn();
+        for id in 0..3 {
+            c.request_to_machine();
+            c.queue_response(&reply(id, 5), Answer::Machine);
+        }
+        let one = encoded_len(&reply(0, 5));
+        let (_, n) = c.send_window().expect("window");
+        assert_eq!(n, 3 * one);
+        assert!(c.on_send(2 * one + 1));
+        assert_eq!(c.unanswered(), 1);
+        assert!(c.on_send(one - 1));
+        assert_eq!(c.unanswered(), 0);
+    }
+
+    // Frames the driver answers itself count until written too; a machine
+    // reply with no request awaiting it is sent but not counted.
+    #[test]
+    fn driver_answers_count_and_stray_machine_replies_do_not() {
+        let (mut c, _peer) = conn();
+        c.queue_response(&reply(1, 0), Answer::Driver);
+        assert_eq!(c.unanswered(), 1);
+        c.queue_response(&reply(2, 0), Answer::Machine);
+        assert_eq!(c.unanswered(), 1, "stray reply counted");
+        assert!(c.has_unsent());
+        let (_, n) = c.send_window().expect("window");
+        assert!(c.on_send(n));
+        assert_eq!(c.unanswered(), 0);
+        // A rejected send count changes nothing.
+        c.queue_response(&reply(3, 0), Answer::Driver);
+        let (_, n) = c.send_window().expect("window");
+        assert!(!c.on_send(n + 1));
+        assert_eq!(c.unanswered(), 1);
+    }
+
+    // The limit is reached at exactly CONN_PENDING_MAX unanswered requests,
+    // and left as soon as one is answered.
+    #[test]
+    fn limit_is_reached_at_conn_pending_max() {
+        let (mut c, _peer) = conn();
+        for _ in 0..CONN_PENDING_MAX - 1 {
+            c.request_to_machine();
+        }
+        assert!(!c.at_limit());
+        c.request_to_machine();
+        assert!(c.at_limit());
+        assert_eq!(c.unanswered(), 1024);
+        c.queue_response(&reply(0, 0), Answer::Machine);
+        assert!(c.at_limit());
+        let (_, n) = c.send_window().expect("window");
+        assert!(c.on_send(n));
+        assert!(!c.at_limit());
+        assert_eq!(c.unanswered(), 1023);
     }
 }
