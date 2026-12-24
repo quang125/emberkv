@@ -1,0 +1,29 @@
+# Review T-1.7
+
+- **Commit:** `adf7ac5c6a2978b9f289996ccac7e709f62a8831`
+- **Cổng chạy lại:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` và `scripts/lint-core.sh` đều qua. Workspace có 96 test qua, gồm 47 test của `emberkv-sim`. Lint in `LINT OK`.
+- **Kết luận:** CHẶN
+
+## Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | CHẶN | [model.rs:398](crates/emberkv-sim/src/model.rs:398) | PUT nhận `NOT_FOUND` bị báo `INV-23` đúng, nhưng `forget` giữ PUT trong danh sách ở trạng thái không rõ. Theo mục 6.7, lệnh ghi nhận mã khác `OK` phải bị loại. | Gửi PUT bền, trả `NOT_FOUND`, rồi cho GET trả value của PUT đó. GET được chấp nhận, trong khi phải báo `INV-6`. |
+| 2 | CHẶN | [model.rs:216](crates/emberkv-sim/src/model.rs:216) | `settle` chỉ xác nhận ứng viên đang không rõ. Một PUT đã được GET quan sát khi còn chờ `OK` có thể quay về trạng thái không rõ khi kết nối đóng. Mục 6.7 yêu cầu chốt ứng viên đã khớp qua quan sát. | Xác nhận PUT bền `v1`, gửi PUT `v2`, cho GET trên kết nối khác trả `v2` trước khi PUT có phản hồi. Đóng kết nối của PUT `v2`, rồi cho GET kế tiếp trả `v1`. Model chấp nhận `v1`, trong khi phải báo `INV-3`. |
+| 3 | CHẶN | [model.rs:244](crates/emberkv-sim/src/model.rs:244), [model.rs:381](crates/emberkv-sim/src/model.rs:381) | Model kiểm pha khi gặp `ERR_NOT_READY` hoặc `ERR_SHUTTING_DOWN`, nhưng vẫn chấp nhận phản hồi bình thường hoặc `ERR_FULL` ở pha phải từ chối request mới. `architecture.md` mục 4.2 quy định phản hồi bắt buộc cho `Booting` và `Draining`. | Gửi PUT hợp lệ lúc `Booting`, trả `OK` hoặc `ERR_FULL`. Gửi PUT lúc `Draining`, trả `OK`. Cả ba được chấp nhận, trong khi phải báo `INV-23`. |
+| 4 | CHẶN | [model.rs:569](crates/emberkv-sim/src/model.rs:569) | Khi quan sát cache ngay sau crash, kiểm chữ ký chạy trước quy tắc cache phải rỗng. Mục 6.2 và nghiệm thu 7 quy định `INV-4` nếu cache trả value trong lần quan sát này. | Gọi `on_crash`, rồi quan sát một key cache trả `Value([1])`. Model báo `INV-2`, trong khi phải báo `INV-4`. |
+| 5 | CHẶN | [model.rs:619](crates/emberkv-sim/src/model.rs:619) | Khi quan sát cache sau tắt êm, Model dùng cả tập ứng viên của GET lúc chạy. Mục 6.3 và nghiệm thu 8 yêu cầu bản mới nhất hoặc `NOT_FOUND`. | Xác nhận PUT cache `v1`, gửi PUT `v2`, đóng kết nối trước khi có phản hồi, rồi gọi `on_clean_restart`. Quan sát `v1` được chấp nhận, trong khi theo mục 6.3 phải báo `INV-3`. |
+| 6 | CHẶN | [model.rs:627](crates/emberkv-sim/src/model.rs:627) | Sau tắt êm, value bền đã hết hạn bị gắn `INV-5` theo bảng GET lúc chạy. Mục 6.3 và nghiệm thu 8 gắn `INV-1` cho kết quả bền khác mô hình. | Xác nhận PUT bền gửi lúc 1000 với TTL 10 giây, gọi `on_clean_restart`, rồi quan sát đúng value đó lúc 1010. Model báo `INV-5`, trong khi ứng viên cho `NOT_FOUND` và phải báo `INV-1`. |
+| 7 | NÊN SỬA | [model.rs:864](crates/emberkv-sim/src/model.rs:864) | Test TTL ghi nhận `OK` của PUT lúc 1005 rồi mới gửi GET với `wall_s = 1000`. Đồng hồ mô phỏng phải đi tới. | Đổi thời điểm gửi GET đầu thành 1005, giữ các mốc trả lời 1009 và 1010. Chuỗi thời gian này đã qua trong test đối chứng ở `/tmp`. |
+
+## Đã kiểm những gì
+
+- Đọc `git log --oneline -5` và diff của commit. Đối chiếu từng mục Hợp đồng, quy ước chung về kiểu và vị trí unit test, cùng cả 20 tiêu chí nghiệm thu. Test hiện có cho nghiệm thu 7 và 8 bỏ sót các trường hợp ở phát hiện 4–6.
+- Đối chiếu từng hàng và thứ tự ưu tiên của bảng GET, tập ứng viên khi chạy và khi mở lại, cách chốt lệnh không rõ, TTL tại lúc phát `Reply` và mã lỗi theo pha. Bốn test đối chứng với phản hồi hợp lệ đều qua. Tám test tái hiện xác nhận sáu phát hiện mức CHẶN.
+- Kiểm ánh xạ `(conn, req_id)`, phản hồi lặp hoặc không có request đang chờ, `unanswered`, đóng kết nối khi crash và tắt êm, chu kỳ kiểm cấu trúc và bảng 24 ID.
+- Thử tám đột biến độc lập trong `/tmp`. Suite bắt cả tám, gồm đổi chu kỳ 64 thành 63, đổi biên hết hạn, nới `ERR_NOT_READY`, bỏ so phần sau chữ ký, giữ PUT bị từ chối, bỏ xác nhận lệnh không rõ, bỏ kiểm cache trước crash và bỏ đóng kết nối khi tắt êm. Hai thay đổi thăm dò cho phát hiện 1 và 6 đều qua cả 47 test hiện có, xác nhận khoảng trống kiểm thử.
+- Soát tay R4 theo D-21 tại commit `97fa663`. Diff T-1.7 chỉ chạm `emberkv-sim`. Qua soát các lời gọi và macro trong `emberkv-core`, không phát hiện đường I/O, đọc đồng hồ hay sinh số ngẫu nhiên. Worktree sạch sau review.
+
+## Chưa kiểm được
+
+- `scripts/check.sh` và `scripts/sim.sh` chưa có trên nhánh. Đã chạy riêng bốn lệnh thành phần của `check.sh`. Cổng mô phỏng `quick` và luồng crash, tắt êm qua `Runner` chưa chạy được trên commit này.
