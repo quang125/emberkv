@@ -97,7 +97,7 @@ Payload dài 24 byte, ứng với struct `Hello` của `emberkv-proto`:
 1. **Thứ tự.** Server có thể trả lời không theo thứ tự request trên một kết nối, vì có lệnh phải chờ SSD. Client ghép trả lời với request bằng `req_id`.
 2. **Thứ tự theo key.** Hai lệnh trên cùng một key gửi trên cùng một kết nối được áp dụng theo đúng thứ tự gửi.
 3. **Một request, một response.** Mỗi request hợp lệ về khung nhận đúng một response, trừ khi kết nối đóng trước.
-4. **Gửi dồn.** Client được gửi nhiều request liền nhau mà không chờ. Server ngừng đọc một kết nối khi nó có `CONN_PENDING_MAX` request chưa trả lời, và đọc tiếp khi con số này giảm. Một request là "chưa trả lời" khi nó đã được đưa vào máy mà byte cuối của response chưa được ghi vào socket.
+4. **Gửi dồn.** Client được gửi nhiều request liền nhau mà không chờ. Server ngừng đọc một kết nối khi nó có `CONN_PENDING_MAX` request chưa trả lời, và đọc tiếp khi con số này giảm. Một request là "chưa trả lời" khi nó đã được đưa vào máy mà byte cuối của response chưa được ghi vào socket. Khung mà driver tự trả lời (`HELLO`, khung bị từ chối ở lớp khung) cũng tính là chưa trả lời cho tới khi byte cuối của response được ghi (D-23).
 5. **Định tuyến.** Client tính `h` theo `formats.md` mục 2 và gửi tới shard `(hs * nshards) >> 16`. Shard thứ `i` nghe ở cổng `port_base + i`.
 6. **Khung hỏng.** `frame_len` của request nằm ngoài giới hạn ở mục 1: server đóng kết nối. Sai ở các trường bên trong: server trả `ERR_BAD_REQUEST` hoặc `ERR_TOO_LARGE` theo bảng ở mục 3, và giữ kết nối.
 
