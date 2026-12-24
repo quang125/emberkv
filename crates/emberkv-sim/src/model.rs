@@ -165,9 +165,38 @@ enum When {
     Observe(Restart),
 }
 
-/// The candidate set of section 6.1 inside the list of a key: the writes at
-/// `lo..end`, plus "no write yet" when `none`. `end` is the number of writes
-/// that arrived before the GET.
+/// Which writes a reply may show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// The candidate set of section 6.1.
+    Candidates,
+    /// Only the latest write `W` (cache class after a clean shutdown, section 6.3).
+    Latest,
+}
+
+/// How the table of section 6.1 is applied.
+#[derive(Debug, Clone, Copy)]
+struct Rule {
+    /// The GET arrived after the writes ranked below this.
+    before: u64,
+    scope: Scope,
+    /// Id for a state older than every candidate.
+    stale: &'static str,
+}
+
+impl Rule {
+    fn new(before: u64, scope: Scope, stale: &'static str) -> Rule {
+        Rule {
+            before,
+            scope,
+            stale,
+        }
+    }
+}
+
+/// The candidate set inside the list of a key: the writes at `lo..end`, plus
+/// "no write yet" when `none`. `end` is the number of writes that arrived
+/// before the GET.
 #[derive(Debug, Clone, Copy)]
 struct Cands {
     lo: usize,
@@ -175,7 +204,7 @@ struct Cands {
     none: bool,
 }
 
-fn candidates(list: &[Write], before: u64) -> Cands {
+fn candidates(list: &[Write], before: u64, scope: Scope) -> Cands {
     let end = list.partition_point(|w| w.order < before);
     let Some(last) = end.checked_sub(1) else {
         return Cands {
@@ -184,9 +213,10 @@ fn candidates(list: &[Write], before: u64) -> Cands {
             none: true,
         };
     };
-    // W, then the unknown writes right before it when W is unknown.
+    // W, then, with the full scope, the unknown writes right before it when W
+    // is unknown.
     let mut lo = last;
-    if list[last].state == WriteState::Unknown {
+    if scope == Scope::Candidates && list[last].state == WriteState::Unknown {
         while lo > 0 && list[lo - 1].state == WriteState::Unknown {
             lo -= 1;
         }
@@ -211,15 +241,16 @@ fn candidates(list: &[Write], before: u64) -> Cands {
 
 /// Settles on an observation (`docs/sim.md` section 6.7): the matching
 /// candidate (`None`: "no write yet") becomes confirmed, and the unknown writes
-/// after it in the candidate set leave the list. A sent write stays sent: its
-/// own reply is still due.
+/// after it in the candidate set leave the list. A matched write that is still
+/// waiting for its reply is confirmed too: a durable write holds its key lock
+/// until it is answered (`docs/architecture.md` section 6.3), so a GET can only
+/// see it once it is committed. If its reply later carries an error code it
+/// still leaves the list (section 6.7, first rule).
 fn settle(list: &mut Vec<Write>, c: Cands, matched: Option<usize>) {
     let first_dropped = match matched {
         Some(m) => {
             if let Some(w) = list.get_mut(m) {
-                if w.state == WriteState::Unknown {
-                    w.state = WriteState::Confirmed;
-                }
+                w.state = WriteState::Confirmed;
             }
             m + 1
         }
@@ -239,12 +270,28 @@ fn find(list: &[Write], order: u64) -> Option<usize> {
     list.binary_search_by_key(&order, |w| w.order).ok()
 }
 
-/// Whether an error code is allowed for a request (`docs/sim.md` section 6.7);
-/// `None` when `resp` is not an error code.
+/// The only reply a request sent in `phase` may get, apart from the
+/// bad-request codes (`docs/architecture.md` section 4.2): `None` when `Ready`.
+fn phase_reply(phase: Phase) -> Option<Response> {
+    match phase {
+        Phase::Booting => Some(Response::ErrNotReady),
+        Phase::Draining | Phase::Stopped => Some(Response::ErrShuttingDown),
+        Phase::Ready => None,
+    }
+}
+
+fn is_bad_request_code(resp: &Response) -> bool {
+    matches!(
+        resp,
+        Response::ErrBadRequest | Response::ErrTooLarge | Response::ErrWrongShard
+    )
+}
+
+/// Whether an error code is allowed for a request sent while `Ready`
+/// (`docs/sim.md` section 6.7); `None` when `resp` is not an error code.
 fn error_allowed(req: &Request, resp: &Response) -> Option<bool> {
     let allowed = match resp {
-        Response::ErrNotReady => req.phase == Phase::Booting,
-        Response::ErrShuttingDown => matches!(req.phase, Phase::Draining | Phase::Stopped),
+        Response::ErrNotReady | Response::ErrShuttingDown => false,
         Response::ErrFull => match req.kind {
             Kind::Put => true,
             Kind::Delete => req.class == Class::Durable,
@@ -356,14 +403,14 @@ impl Model {
                 format!("reply {resp:?} to request {req_no}, which is not waiting for one"),
             ));
         };
-        if let Some(allowed) = error_allowed(&req, resp) {
-            // A write that gets anything but OK has no effect.
+        let is_write = matches!(req.kind, Kind::Put | Kind::Delete);
+        if is_write && *resp != Response::Ok {
+            // A write that gets anything but OK has no effect (section 6.7).
             self.drop_write(&req);
-            if allowed {
-                return Ok(());
-            }
+        }
+        let not_allowed = |why: &str| {
             let mut detail = format!(
-                "{resp:?} not allowed for request {req_no} ({:?} {:?} {}, phase {:?}, bad {})",
+                "{resp:?} not allowed for request {req_no} ({:?} {:?} {}, phase {:?}, bad {}): {why}",
                 req.kind,
                 req.class,
                 show(&req.key),
@@ -376,7 +423,22 @@ impl Model {
                     self.cfg.read_faults
                 ));
             }
-            return Err(violation(INV_23, detail));
+            violation(INV_23, detail)
+        };
+        // Outside `Ready` a new request gets the error of the phase
+        // (architecture.md section 4.2), or a bad-request code if it was sent
+        // wrong on purpose.
+        if let Some(required) = phase_reply(req.phase) {
+            if *resp == required || (req.bad && is_bad_request_code(resp)) {
+                return Ok(());
+            }
+            return Err(not_allowed(&format!("the phase requires {required:?}")));
+        }
+        if let Some(allowed) = error_allowed(&req, resp) {
+            if allowed {
+                return Ok(());
+            }
+            return Err(not_allowed("error code outside its allowed case"));
         }
         match (req.kind, resp) {
             (Kind::Put | Kind::Delete, Response::Ok) => {
@@ -396,7 +458,7 @@ impl Model {
             ),
             (Kind::Stats, Response::Stats(_)) => Ok(()),
             _ => {
-                self.forget(&req);
+                // A write here was already dropped above.
                 Err(violation(
                     INV_23,
                     format!(
@@ -502,8 +564,8 @@ impl Model {
         }
     }
 
-    /// Judges a GET reply (`Value` or `NotFound`) on (class, key) with the
-    /// table of section 6.1, then settles on it (section 6.7).
+    /// Judges a GET reply (`Value` or `NotFound`) on (class, key) by the rules
+    /// of its context, then settles on it (section 6.7).
     fn judge_get(
         &mut self,
         class: Class,
@@ -512,21 +574,60 @@ impl Model {
         now: Time,
         when: When,
     ) -> Result<(), Violation> {
-        let (before, stale) = match when {
-            When::Running { get_order } => (get_order, INV_3),
-            // An observation comes after every write so far. Durable state
-            // older than allowed after a restart breaks INV-1 (sections 6.2,
-            // 6.3); an old cache version after a clean shutdown is INV-3.
-            When::Observe(_) => (
-                u64::MAX,
-                if class == Class::Durable {
-                    INV_1
-                } else {
-                    INV_3
-                },
-            ),
-        };
-        let crash_observe = when == When::Observe(Restart::Crash);
+        // An observation comes after every write so far.
+        let all = u64::MAX;
+        match (when, class) {
+            (When::Running { get_order }, _) => {
+                self.judge_table(class, key, resp, now, Rule::new(get_order, Scope::Candidates, INV_3))
+            }
+            // Section 6.2: right after crash recovery every cache key reads
+            // NOT_FOUND. Any value is INV-4, whatever it carries.
+            (When::Observe(Restart::Crash), Class::Cache) => match resp {
+                Response::Value(v) => Err(violation(
+                    INV_4,
+                    format!(
+                        "GET Cache {} returned a value of {} bytes right after crash recovery",
+                        show(key),
+                        v.len()
+                    ),
+                )),
+                _ => Ok(()),
+            },
+            // Section 6.2: the table of 6.1, with INV-1 for a state older than
+            // every candidate.
+            (When::Observe(Restart::Crash), Class::Durable) => {
+                self.judge_table(class, key, resp, now, Rule::new(all, Scope::Candidates, INV_1))
+            }
+            // Section 6.3: exactly the state of the model, the result of a
+            // candidate. Any other result is INV-1.
+            (When::Observe(Restart::Clean), Class::Durable) => self
+                .judge_table(class, key, resp, now, Rule::new(all, Scope::Candidates, INV_1))
+                .map_err(|v| {
+                    violation(
+                        INV_1,
+                        format!(
+                            "after a clean shutdown the durable key differs from the model ({}: {})",
+                            v.inv, v.detail
+                        ),
+                    )
+                }),
+            // Section 6.3: the latest version or NOT_FOUND; an older one is INV-3.
+            (When::Observe(Restart::Clean), Class::Cache) => {
+                self.judge_table(class, key, resp, now, Rule::new(all, Scope::Latest, INV_3))
+            }
+        }
+    }
+
+    /// The table of section 6.1 under `rule`. A cache NOT_FOUND is always
+    /// allowed and settles nothing.
+    fn judge_table(
+        &mut self,
+        class: Class,
+        key: &[u8],
+        resp: &Response,
+        now: Time,
+        rule: Rule,
+    ) -> Result<(), Violation> {
         let what = || format!("GET {class:?} {}", show(key));
 
         let value = match resp {
@@ -539,7 +640,7 @@ impl Model {
                 let Some(list) = self.writes.get_mut(&(class.code(), key.to_vec())) else {
                     return Ok(()); // never written: "no write yet" is the only candidate
                 };
-                let c = candidates(list, before);
+                let c = candidates(list, rule.before, rule.scope);
                 let latest = (c.lo..c.end)
                     .rev()
                     .find(|&i| list[i].reads_not_found(now.wall_s));
@@ -553,7 +654,7 @@ impl Model {
                         Ok(())
                     }
                     None => Err(violation(
-                        stale,
+                        rule.stale,
                         format!(
                             "{} returned NOT_FOUND at wall_s {}, but no candidate reads NOT_FOUND",
                             what(),
@@ -593,15 +694,8 @@ impl Model {
                 format!("{}, a cache write from before the last crash", of()),
             ));
         }
-        // After a crash every cache key must read NOT_FOUND (section 6.2).
-        if crash_observe && class == Class::Cache {
-            return Err(violation(
-                INV_4,
-                format!("{} on a cache key right after crash recovery", of()),
-            ));
-        }
         // Row 3: arrived after the GET, or left the list.
-        if put.order > before {
+        if put.order > rule.before {
             return Err(violation(
                 INV_6,
                 format!("{}, which arrived after the GET", of()),
@@ -616,10 +710,10 @@ impl Model {
             ));
         };
         // Row 4: older than every candidate.
-        let c = candidates(list, before);
+        let c = candidates(list, rule.before, rule.scope);
         if i < c.lo {
             return Err(violation(
-                stale,
+                rule.stale,
                 format!("{}, older than every candidate", of()),
             ));
         }
@@ -782,16 +876,24 @@ mod tests {
         assert_eq!(s.reply(p2, Response::Ok), Ok(()));
     }
 
-    // Seeing a write that is still in flight does not confirm it: only its OK
-    // does. If the machine crashes first, the write before it may come back.
+    // A write seen while still in flight is settled as confirmed (section
+    // 6.7): it must survive a crash. An error reply that comes later still
+    // takes it out of the list.
     #[test]
-    fn seen_write_in_flight_stays_unconfirmed() {
+    fn seen_write_in_flight_is_confirmed() {
         let mut s = Sim::new();
         s.put_ok(Durable, K1, 1);
         let _p2 = s.put(Durable, K1, 2);
         assert_eq!(s.get(Durable, K1, val(2)), Ok(()));
         s.m.on_crash();
-        assert_eq!(s.observe(Durable, K1, val(1)), Ok(()));
+        assert_eq!(inv(s.observe(Durable, K1, val(1))), "INV-1");
+        assert_eq!(s.observe(Durable, K1, val(2)), Ok(()));
+
+        let mut s = Sim::new();
+        s.put_ok(Durable, K1, 1);
+        let p2 = s.put(Durable, K1, 2);
+        assert_eq!(s.get(Durable, K1, val(2)), Ok(()));
+        assert_eq!(s.reply(p2, Response::ErrFull), Ok(()));
         assert_eq!(inv(s.get(Durable, K1, val(2))), "INV-6");
     }
 
@@ -866,7 +968,7 @@ mod tests {
             let mut s = Sim::new();
             let p = s.send_full(put_op(class, K1, 1, 10), 1000, Phase::Ready, false);
             assert_eq!(s.reply_at(p, Response::Ok, 1005), Ok(()));
-            let g = s.send_full(get_op(class, K1), 1000, Phase::Ready, false);
+            let g = s.send_full(get_op(class, K1), 1005, Phase::Ready, false);
             assert_eq!(s.reply_at(g, val(1), 1009), Ok(()));
             let g = s.send_full(get_op(class, K1), 1009, Phase::Ready, false);
             assert_eq!(inv(s.reply_at(g, val(1), 1010)), "INV-5");
@@ -875,9 +977,9 @@ mod tests {
         let mut s = Sim::new();
         let p = s.send_full(put_op(Durable, K1, 1, 10), 1000, Phase::Ready, false);
         assert_eq!(s.reply_at(p, Response::Ok, 1000), Ok(()));
-        let g = s.send(get_op(Durable, K1));
+        let g = s.send_full(get_op(Durable, K1), 1000, Phase::Ready, false);
         assert_eq!(inv(s.reply_at(g, Response::NotFound, 1009)), "INV-3");
-        let g = s.send(get_op(Durable, K1));
+        let g = s.send_full(get_op(Durable, K1), 1009, Phase::Ready, false);
         assert_eq!(s.reply_at(g, Response::NotFound, 1010), Ok(()));
     }
 
@@ -886,15 +988,16 @@ mod tests {
     fn zero_ttl_never_expires_and_deadline_saturates() {
         let mut s = Sim::new();
         let p = s.send_full(put_op(Durable, K1, 1, 0), 1000, Phase::Ready, false);
-        assert_eq!(s.reply(p, Response::Ok), Ok(()));
-        let g = s.send(get_op(Durable, K1));
+        assert_eq!(s.reply_at(p, Response::Ok, 1000), Ok(()));
+        let g = s.send_full(get_op(Durable, K1), 1000, Phase::Ready, false);
         assert_eq!(s.reply_at(g, val(1), u32::MAX), Ok(()));
 
+        let mut s = Sim::new();
         let p = s.send_full(put_op(Durable, K2, 2, u32::MAX), 1000, Phase::Ready, false);
-        assert_eq!(s.reply(p, Response::Ok), Ok(()));
-        let g = s.send(get_op(Durable, K2));
+        assert_eq!(s.reply_at(p, Response::Ok, 1000), Ok(()));
+        let g = s.send_full(get_op(Durable, K2), 1000, Phase::Ready, false);
         assert_eq!(s.reply_at(g, val(2), u32::MAX - 1), Ok(()));
-        let g = s.send(get_op(Durable, K2));
+        let g = s.send_full(get_op(Durable, K2), u32::MAX - 1, Phase::Ready, false);
         assert_eq!(inv(s.reply_at(g, val(2), u32::MAX)), "INV-5");
     }
 
@@ -984,18 +1087,18 @@ mod tests {
         assert_eq!(s.reply(p, Response::Ok), Ok(()));
         s.m.on_crash();
         assert_eq!(
+            inv(s
+                .m
+                .observe_after_restart(Durable, K1, &Response::NotFound, at(1009))),
+            "INV-1"
+        );
+        assert_eq!(
             inv(s.m.observe_after_restart(Durable, K1, &val(1), at(1010))),
             "INV-5"
         );
         assert_eq!(
             s.m.observe_after_restart(Durable, K1, &Response::NotFound, at(1010)),
             Ok(())
-        );
-        assert_eq!(
-            inv(s
-                .m
-                .observe_after_restart(Durable, K1, &Response::NotFound, at(1009))),
-            "INV-1"
         );
     }
 
@@ -1054,9 +1157,9 @@ mod tests {
         assert_eq!(inv(s.observe(Cache, K1, val(11))), "INV-3");
         assert_eq!(s.observe(Cache, K1, val(12)), Ok(()));
         assert_eq!(s.observe(Cache, K1, Response::NotFound), Ok(()));
-        // Never-written durable key: NOT_FOUND only.
+        // Never-written durable key: NOT_FOUND only; anything else is INV-1.
         assert_eq!(s.observe(Durable, K2, Response::NotFound), Ok(()));
-        assert_eq!(inv(s.observe(Durable, K2, val(1))), "INV-2");
+        assert_eq!(inv(s.observe(Durable, K2, val(1))), "INV-1");
     }
 
     // observe_after_restart follows the most recent of on_crash / on_clean_restart.
@@ -1107,7 +1210,7 @@ mod tests {
         assert!(s.m.unanswered().is_empty());
         assert_eq!(inv(s.reply(p, Response::Ok)), "INV-22");
         assert_eq!(s.observe(Durable, K1, val(1)), Ok(()));
-        assert_eq!(inv(s.observe(Durable, K1, val(2))), "INV-6");
+        assert_eq!(inv(s.observe(Durable, K1, val(2))), "INV-1");
     }
 
     // 9. A request with two replies: INV-22. `unanswered` lists exactly the open ones.
@@ -1477,5 +1580,153 @@ mod tests {
         s.m.on_crash();
         assert_eq!(inv(s.observe(Durable, K1, val(1))), "INV-1");
         assert_eq!(s.observe(Durable, K1, Response::NotFound), Ok(()));
+    }
+
+    // Review finding 1: a write that gets any reply but OK (here NOT_FOUND, a
+    // wrong kind) has no effect (section 6.7).
+    #[test]
+    fn review1_non_ok_reply_drops_write() {
+        let mut s = Sim::new();
+        let p = s.put(Durable, K1, 1);
+        assert_eq!(inv(s.reply(p, Response::NotFound)), "INV-23");
+        assert_eq!(inv(s.get(Durable, K1, val(1))), "INV-6");
+        assert_eq!(s.get(Durable, K1, Response::NotFound), Ok(()));
+
+        let mut s = Sim::new();
+        s.put_ok(Durable, K1, 1);
+        let d = s.del(Durable, K1);
+        assert_eq!(inv(s.reply(d, Response::Stats(String::new()))), "INV-23");
+        assert_eq!(s.get(Durable, K1, val(1)), Ok(()));
+        assert_eq!(inv(s.get(Durable, K1, Response::NotFound)), "INV-3");
+    }
+
+    // Review finding 2: a write matched by an observation becomes confirmed
+    // (section 6.7) and stays so when its connection closes afterwards.
+    #[test]
+    fn review2_observed_write_stays_settled_after_close() {
+        let mut s = Sim::new();
+        s.put_ok(Durable, K1, 1);
+        let p2 = s.put(Durable, K1, 2);
+        assert_eq!(s.get(Durable, K1, val(2)), Ok(()));
+        s.m.on_no_reply(p2);
+        assert_eq!(inv(s.get(Durable, K1, val(1))), "INV-3");
+        assert_eq!(s.get(Durable, K1, val(2)), Ok(()));
+    }
+
+    // Review finding 3: a request sent while Booting must get ERR_NOT_READY,
+    // one sent while Draining or Stopped must get ERR_SHUTTING_DOWN
+    // (architecture.md section 4.2).
+    #[test]
+    fn review3_phase_requires_its_error() {
+        let normal = [
+            (put_op(Durable, K1, 1, 0), Response::Ok),
+            (put_op(Durable, K1, 1, 0), Response::ErrFull),
+            (del_op(Durable, K1), Response::ErrFull),
+            (get_op(Durable, K1), Response::NotFound),
+            (get_op(Cache, K1), Response::NotFound),
+            (Op::Stats, Response::Stats(String::new())),
+        ];
+        for phase in [Phase::Booting, Phase::Draining, Phase::Stopped] {
+            for (op, resp) in normal.clone() {
+                let mut s = Sim::new();
+                let r = s.send_full(op.clone(), T, phase, false);
+                assert_eq!(
+                    inv(s.reply(r, resp.clone())),
+                    "INV-23",
+                    "{phase:?} {op:?} {resp:?}"
+                );
+            }
+        }
+        // The required codes pass, and so do the bad-request codes for a
+        // request sent wrong on purpose (section 6.7 has no phase condition).
+        for (phase, code) in [
+            (Phase::Booting, Response::ErrNotReady),
+            (Phase::Draining, Response::ErrShuttingDown),
+            (Phase::Stopped, Response::ErrShuttingDown),
+        ] {
+            let mut s = Sim::new();
+            let r = s.send_full(put_op(Durable, K1, 1, 0), T, phase, false);
+            assert_eq!(s.reply(r, code), Ok(()));
+            let r = s.send_full(put_op(Durable, K1, 2, 0), T, phase, true);
+            assert_eq!(s.reply(r, Response::ErrTooLarge), Ok(()));
+            let r = s.send_full(put_op(Durable, K1, 3, 0), T, phase, false);
+            assert_eq!(inv(s.reply(r, Response::ErrTooLarge)), "INV-23");
+        }
+    }
+
+    // Review finding 4: right after a crash any value on a cache key is INV-4,
+    // whatever its signature (section 6.2, criterion 7).
+    #[test]
+    fn review4_cache_value_after_crash_is_inv4_first() {
+        let mut s = Sim::new();
+        s.put_ok(Durable, K2, 5);
+        s.m.on_crash();
+        assert_eq!(inv(s.observe(Cache, K1, Response::Value(vec![1]))), "INV-4");
+        assert_eq!(inv(s.observe(Cache, K1, val(5))), "INV-4");
+        assert_eq!(inv(s.observe(Cache, K1, val(99))), "INV-4");
+    }
+
+    // Review finding 5: after a clean shutdown a cache key reads its latest
+    // version or NOT_FOUND; anything older is INV-3 (section 6.3).
+    #[test]
+    fn review5_cache_after_clean_restart_latest_only() {
+        let setup = || {
+            let mut s = Sim::new();
+            s.put_ok(Cache, K1, 1);
+            let p2 = s.put(Cache, K1, 2);
+            s.m.on_no_reply(p2);
+            s.m.on_clean_restart();
+            s
+        };
+        let mut s = setup();
+        assert_eq!(inv(s.observe(Cache, K1, val(1))), "INV-3");
+        let mut s = setup();
+        assert_eq!(s.observe(Cache, K1, val(2)), Ok(()));
+        let mut s = setup();
+        assert_eq!(s.observe(Cache, K1, Response::NotFound), Ok(()));
+
+        // Latest is a DELETE: only NOT_FOUND.
+        let mut s = Sim::new();
+        s.put_ok(Cache, K1, 1);
+        let d = s.del(Cache, K1);
+        s.m.on_no_reply(d);
+        s.m.on_clean_restart();
+        assert_eq!(inv(s.observe(Cache, K1, val(1))), "INV-3");
+        assert_eq!(s.observe(Cache, K1, Response::NotFound), Ok(()));
+    }
+
+    // Review finding 6: after a clean shutdown a durable key that differs from
+    // the model is INV-1, whatever the difference (section 6.3, criterion 8).
+    #[test]
+    fn review6_durable_after_clean_restart_any_difference_is_inv1() {
+        let mut s = Sim::new();
+        let p = s.send_full(put_op(Durable, K1, 1, 10), 1000, Phase::Ready, false);
+        assert_eq!(s.reply_at(p, Response::Ok, 1000), Ok(()));
+        s.m.on_clean_restart();
+        assert_eq!(
+            inv(s.m.observe_after_restart(Durable, K1, &val(1), at(1010))),
+            "INV-1"
+        );
+        assert_eq!(
+            s.m.observe_after_restart(Durable, K1, &Response::NotFound, at(1010)),
+            Ok(())
+        );
+
+        // Another key's value, a rejected write's value, a damaged value.
+        let mut s = Sim::new();
+        s.put_ok(Durable, K1, 1);
+        s.put_ok(Durable, K2, 2);
+        let p = s.put(Durable, K1, 3);
+        assert_eq!(s.reply(p, Response::ErrFull), Ok(()));
+        s.m.on_clean_restart();
+        assert_eq!(inv(s.observe(Durable, K1, val(2))), "INV-1");
+        assert_eq!(inv(s.observe(Durable, K1, val(3))), "INV-1");
+        let mut damaged = value(1);
+        damaged[SIG_LEN] ^= 1;
+        assert_eq!(
+            inv(s.observe(Durable, K1, Response::Value(damaged))),
+            "INV-1"
+        );
+        assert_eq!(s.observe(Durable, K1, val(1)), Ok(()));
     }
 }
