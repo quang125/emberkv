@@ -22,7 +22,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 | T-1.1 | DONE | ĐẠT ở review lần 1; NÊN SỬA đã sửa |
 | T-1.2 | DONE | XXH64 và CRC32C tự viết, Class, KeyHash, giới hạn key và value |
 | T-1.3 | DONE | consts.rs, types.rs: Addr, Slot, Stream |
-| T-1.4 | TODO | |
+| T-1.4 | DONE | api.rs: Op, Event, Action, IoBuf, Machine, DiskView |
 | T-1.5 | TODO | |
 | T-1.6 | TODO | |
 | T-1.7 | TODO | |
