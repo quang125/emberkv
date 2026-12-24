@@ -8,7 +8,8 @@
 //! - the blocks carrying an INV-10 mark.
 //!
 //! Reads see `stable` overlaid with the completed pending writes in submission order.
-//! A sync makes durable every write completed before the sync was submitted. A crash
+//! A sync makes durable every write completed before the sync was submitted, moving them
+//! into `stable` in submission order; other pending writes keep overlaying. A crash
 //! gives every pending write one of four fates (lost, torn prefix, torn with holes,
 //! applied whole), applies them in submission order and forgets every pending write,
 //! every pending sync and every INV-10 mark.
@@ -117,6 +118,8 @@ struct PendingWrite {
     /// Bytes per block. `None` once the block is trimmed; a trimmed block is never
     /// applied.
     blocks: Vec<Option<Box<[u8]>>>,
+    /// Number of `Some` entries in `blocks`.
+    live: usize,
     /// Completion sequence number; `None` while only submitted.
     done_seq: Option<u64>,
 }
@@ -134,13 +137,16 @@ impl PendingWrite {
             .checked_sub(self.first_block)
             .and_then(|i| usize::try_from(i).ok());
         if let Some(slot) = i.and_then(|i| self.blocks.get_mut(i)) {
-            *slot = None;
+            if slot.take().is_some() {
+                self.live -= 1;
+            }
         }
     }
 
-    /// True when every block of this write has been trimmed.
+    /// True when every block of this write has been trimmed. Constant time, so a trim
+    /// stays linear in the number of blocks it drops.
     fn is_empty(&self) -> bool {
-        self.blocks.iter().all(Option::is_none)
+        self.live == 0
     }
 }
 
@@ -269,10 +275,11 @@ impl SimDisk {
 
         let id = self.next_write;
         self.next_write += 1;
-        let blocks = data
+        let blocks: Vec<Option<Box<[u8]>>> = data
             .chunks(BLOCK_USIZE)
             .map(|c| Some(Box::<[u8]>::from(c)))
             .collect();
+        let live = blocks.len();
         for b in first..end {
             self.touching.entry(b).or_default().push(id);
             if b >= seg_first {
@@ -284,6 +291,7 @@ impl SimDisk {
             PendingWrite {
                 first_block: first,
                 blocks,
+                live,
                 done_seq: None,
             },
         );
@@ -355,7 +363,10 @@ impl SimDisk {
             .syncs
             .remove(&id)
             .unwrap_or_else(|| panic!("SyncToken already used: {id}"));
-        let covered: Vec<u64> = self.completed.range(..snapshot).map(|(_, &w)| w).collect();
+        // Completed in any order, but moved into `stable` in submission order (write ids
+        // grow with submission), so where covered writes overlap the latest submitted wins.
+        let mut covered: Vec<u64> = self.completed.range(..snapshot).map(|(_, &w)| w).collect();
+        covered.sort_unstable();
         for w in covered {
             self.make_durable(w);
         }
@@ -489,7 +500,8 @@ impl SimDisk {
     /// Simulates a power loss. Pending writes, in submission order, each draw a fate
     /// from `rng` and `profile`: lost, torn prefix (a prefix of whole 512-byte pieces,
     /// at least one piece and shorter than the write), torn with holes (each 512-byte
-    /// piece applied with probability one half), or applied whole. Then the pending
+    /// piece applied with probability one half), or applied whole. A write whose bytes
+    /// are all trimmed draws no fate. Then the pending
     /// writes, the pending syncs and every INV-10 mark are gone, and every token issued
     /// so far becomes invalid.
     ///
@@ -502,7 +514,10 @@ impl SimDisk {
             "CrashProfile adds up to over 100: {profile:?}"
         );
         let pending = std::mem::take(&mut self.pending);
-        for w in pending.values() {
+        // A write with no bytes left (trimmed whole, still waiting for its completion)
+        // has nothing to decide: it draws nothing, so the random numbers used depend
+        // only on the writes that still hold bytes.
+        for w in pending.values().filter(|w| !w.is_empty()) {
             // Every write holds at least one block, so at least TEARS_PER_BLOCK pieces.
             let pieces = w.blocks.len() * TEARS_PER_BLOCK;
             match profile.draw(rng) {
@@ -613,6 +628,8 @@ mod tests {
     const DISK: u64 = SEG_BASE + 64 * B;
     /// Bytes of a tear unit (one 512-byte piece).
     const PIECE: usize = 512;
+    /// Pieces in one block.
+    const PIECES_PER_BLOCK: usize = BU / PIECE;
 
     const LOSE_ALL: CrashProfile = CrashProfile {
         lose_pct: 100,
@@ -790,6 +807,7 @@ mod tests {
         let mut applied = 0;
         let mut total = 0;
         let mut split_pairs = 0;
+        let mut by_position = [0usize; PIECES_PER_BLOCK];
         for seed in 0..100 {
             let mut d = disk();
             d.poke(SEG, &fill(blocks, OLD));
@@ -806,6 +824,24 @@ mod tests {
             total += p.len();
             // Pieces are decided one by one, not in larger units.
             split_pairs += p.chunks(2).filter(|pair| pair[0] != pair[1]).count();
+            for (i, &x) in p.iter().enumerate() {
+                if x {
+                    by_position[i % PIECES_PER_BLOCK] += 1;
+                }
+            }
+        }
+        // The same probability holds at each of the 8 positions of a piece in a block:
+        // 1600 samples per position, mean 800, standard deviation 20; accept 4.5
+        // standard deviations, [710, 890].
+        let per_position = total / PIECES_PER_BLOCK;
+        assert_eq!(per_position, 1600);
+        let pos_tolerance = per_position.isqrt() * 9 / 4;
+        for (pos, &count) in by_position.iter().enumerate() {
+            assert!(
+                (per_position / 2 - pos_tolerance..=per_position / 2 + pos_tolerance)
+                    .contains(&count),
+                "position {pos}: {count} of {per_position}"
+            );
         }
         assert!(non_prefix > 0);
         assert!(split_pairs > 0);
@@ -1511,5 +1547,273 @@ mod tests {
         assert!(d.is_stable(SEG, BU));
         d.crash(&mut Rng::new(0), &LOSE_ALL);
         assert!(all(&read_blocks(&d, SEG, 1), OLD));
+    }
+
+    // One sync covering two overlapping writes completed in reverse order: they reach
+    // `stable` in submission order, so the later-submitted write stays visible.
+    #[test]
+    fn sync_covering_overlapping_writes_applies_them_in_submission_order() {
+        let mut d = disk();
+        let a = d.submit_write(0, &fill(1, 0x11)).unwrap();
+        let b = d.submit_write(0, &fill(1, 0x22)).unwrap();
+        d.complete_write(b);
+        d.complete_write(a);
+        assert!(all(&read_blocks(&d, 0, 1), 0x22));
+        let s = d.submit_sync();
+        d.complete_sync(s);
+        assert!(all(&read_blocks(&d, 0, 1), 0x22));
+        assert!(d.is_stable(0, BU));
+        d.crash(&mut Rng::new(7), &LOSE_ALL);
+        assert!(all(&read_blocks(&d, 0, 1), 0x22));
+    }
+
+    // A write trimmed whole draws no fate at a crash, whether it completed before the
+    // trim or is still only submitted: the next write's holes pattern is the same as
+    // when the trimmed write never existed.
+    #[test]
+    fn write_trimmed_whole_draws_no_fate() {
+        let pattern = |a: Option<bool>| -> Vec<bool> {
+            let mut d = disk();
+            if let Some(complete_first) = a {
+                let t = d.submit_write(SEG, &fill(1, 0x11)).unwrap();
+                if complete_first {
+                    d.complete_write(t);
+                }
+                d.trim(SEG, B);
+            }
+            completed_write(&mut d, SEG + B, &fill(1, NEW));
+            d.crash(&mut Rng::new(7), &HOLES_ALL);
+            read_blocks(&d, SEG + B, 1)
+                .chunks(PIECE)
+                .map(|c| c[0] == NEW)
+                .collect()
+        };
+        let alone = pattern(None);
+        assert_eq!(pattern(Some(true)), alone);
+        assert_eq!(pattern(Some(false)), alone);
+        // A write trimmed only in part still draws, so the pattern moves.
+        let mut d = disk();
+        let _t = d.submit_write(SEG + 2 * B, &fill(2, 0x11)).unwrap();
+        d.trim(SEG + 2 * B, B);
+        completed_write(&mut d, SEG + B, &fill(1, NEW));
+        d.crash(&mut Rng::new(7), &HOLES_ALL);
+        let moved: Vec<bool> = read_blocks(&d, SEG + B, 1)
+            .chunks(PIECE)
+            .map(|c| c[0] == NEW)
+            .collect();
+        assert_ne!(moved, alone);
+    }
+
+    /// Blocks of the reference-model test: four below `SEG_BASE` (free rewrites) and four
+    /// from `SEG_BASE` (INV-10 applies).
+    const MODEL_SLOTS: usize = 8;
+    const GROUP: usize = 4;
+
+    fn slot_offset(slot: usize) -> u64 {
+        let base = if slot < GROUP { 0 } else { SEG };
+        base + (slot % GROUP) as u64 * B
+    }
+
+    /// A pending write of the reference model: one fill byte per block, `None` once trimmed.
+    struct MWrite {
+        first: usize,
+        bytes: Vec<Option<u8>>,
+        done: Option<u64>,
+        token: WriteToken,
+    }
+
+    impl MWrite {
+        fn byte(&self, slot: usize) -> Option<u8> {
+            let i = slot.checked_sub(self.first)?;
+            self.bytes.get(i).copied().flatten()
+        }
+    }
+
+    /// The contract written as literally as possible, over whole blocks of one fill byte.
+    #[derive(Default)]
+    struct Model {
+        stable: [u8; MODEL_SLOTS],
+        writes: Vec<MWrite>,
+        syncs: Vec<(SyncToken, u64)>,
+        marks: [bool; MODEL_SLOTS],
+        next_done: u64,
+    }
+
+    impl Model {
+        /// `stable` overlaid with the completed pending writes in submission order.
+        fn read(&self, slot: usize) -> u8 {
+            let mut v = self.stable[slot];
+            for w in &self.writes {
+                if let (Some(_), Some(b)) = (w.done, w.byte(slot)) {
+                    v = b;
+                }
+            }
+            v
+        }
+
+        fn is_stable(&self, slot: usize) -> bool {
+            self.writes.iter().all(|w| w.byte(slot).is_none())
+        }
+    }
+
+    /// Compares reads and is_stable of every block. Blocks hold one fill byte (the test
+    /// uses no torn crash), so the first and last byte stand for the block unless
+    /// `whole` asks for every byte.
+    fn assert_same(d: &SimDisk, m: &Model, ctx: &str, whole: bool) {
+        for slot in 0..MODEL_SLOTS {
+            let want = m.read(slot);
+            let at = slot_offset(slot);
+            let same = if whole {
+                all(&read_blocks(d, at, 1), want)
+            } else {
+                d.read(at, 1) == [want] && d.read(at + B - 1, 1) == [want]
+            };
+            assert!(same, "{ctx}: slot {slot} should read {want:#x}");
+            assert_eq!(
+                d.is_stable(slot_offset(slot), BU),
+                m.is_stable(slot),
+                "{ctx}: is_stable of slot {slot}"
+            );
+        }
+    }
+
+    // Random operation sequences give the same reads and the same is_stable as the
+    // literal reference model. At each completed sync, a block's reads change exactly
+    // when an older completed write not covered by the sync resurfaces over a covered
+    // write submitted after it; the spec's overlay rule makes this possible, so a sync
+    // does not leave reads unchanged in general.
+    #[test]
+    fn matches_literal_reference_model() {
+        let (mut syncs_done, mut syncs_changing) = (0, 0);
+        for seed in 0..300u64 {
+            let mut ops = Rng::new(seed);
+            let mut d = disk();
+            let mut m = Model::default();
+            let mut fill_byte: u8 = 0;
+            for step in 0..60 {
+                let ctx = format!("seed {seed} step {step}");
+                let r = ops.below(100);
+                if r < 35 {
+                    // Submit a 1- or 2-block write inside one group.
+                    let group = ops.below(2) as usize * GROUP;
+                    let start = group + ops.below(GROUP as u64) as usize;
+                    let blocks = (1 + ops.below(2) as usize).min(group + GROUP - start);
+                    fill_byte = fill_byte.wrapping_add(1).max(1);
+                    let res = d.submit_write(slot_offset(start), &fill(blocks, fill_byte));
+                    let marked = (start..start + blocks).any(|s| m.marks[s]);
+                    match res {
+                        Err(e) => assert!(marked && e.starts_with("INV-10:"), "{ctx}: {e}"),
+                        Ok(token) => {
+                            assert!(!marked, "{ctx}: INV-10 not enforced");
+                            if start >= GROUP {
+                                m.marks[start..start + blocks].fill(true);
+                            }
+                            m.writes.push(MWrite {
+                                first: start,
+                                bytes: vec![Some(fill_byte); blocks],
+                                done: None,
+                                token,
+                            });
+                        }
+                    }
+                } else if r < 60 {
+                    let open: Vec<usize> = (0..m.writes.len())
+                        .filter(|&i| m.writes[i].done.is_none())
+                        .collect();
+                    if !open.is_empty() {
+                        let i = open[ops.below(open.len() as u64) as usize];
+                        d.complete_write(m.writes[i].token);
+                        m.writes[i].done = Some(m.next_done);
+                        m.next_done += 1;
+                    }
+                } else if r < 70 {
+                    let s = d.submit_sync();
+                    m.syncs.push((s, m.next_done));
+                } else if r < 82 {
+                    if !m.syncs.is_empty() {
+                        let (s, snapshot) =
+                            m.syncs.remove(ops.below(m.syncs.len() as u64) as usize);
+                        let covered = |w: &MWrite| w.done.is_some_and(|x| x < snapshot);
+                        // Predict, per block, whether an older uncovered completed write
+                        // resurfaces over the last covered write.
+                        let resurfaces: Vec<bool> = (0..MODEL_SLOTS)
+                            .map(|slot| {
+                                let last_covered = m
+                                    .writes
+                                    .iter()
+                                    .rposition(|w| covered(w) && w.byte(slot).is_some());
+                                let last_other = m.writes.iter().rposition(|w| {
+                                    !covered(w) && w.done.is_some() && w.byte(slot).is_some()
+                                });
+                                matches!((last_covered, last_other), (Some(c), Some(o)) if o < c)
+                            })
+                            .collect();
+                        let before: Vec<u8> = (0..MODEL_SLOTS).map(|s| m.read(s)).collect();
+                        d.complete_sync(s);
+                        let mut kept = Vec::new();
+                        for w in m.writes.drain(..) {
+                            if covered(&w) {
+                                for (i, b) in w.bytes.iter().enumerate() {
+                                    if let Some(b) = b {
+                                        m.stable[w.first + i] = *b;
+                                    }
+                                }
+                            } else {
+                                kept.push(w);
+                            }
+                        }
+                        m.writes = kept;
+                        syncs_done += 1;
+                        let mut changed_any = false;
+                        for slot in 0..MODEL_SLOTS {
+                            let changed = m.read(slot) != before[slot];
+                            assert_eq!(changed, resurfaces[slot], "{ctx}: slot {slot}");
+                            changed_any |= changed;
+                        }
+                        syncs_changing += usize::from(changed_any);
+                    }
+                } else if r < 92 {
+                    let group = ops.below(2) as usize * GROUP;
+                    let start = group + ops.below(GROUP as u64) as usize;
+                    let blocks = (1 + ops.below(2) as usize).min(group + GROUP - start);
+                    d.trim(slot_offset(start), blocks as u64 * B);
+                    for s in start..start + blocks {
+                        m.stable[s] = 0;
+                        m.marks[s] = false;
+                        for w in &mut m.writes {
+                            if let Some(i) = s.checked_sub(w.first) {
+                                if let Some(b) = w.bytes.get_mut(i) {
+                                    *b = None;
+                                }
+                            }
+                        }
+                    }
+                } else if r < 96 {
+                    let apply = ops.below(2) == 0;
+                    let profile = if apply { APPLY_ALL } else { LOSE_ALL };
+                    d.crash(&mut Rng::new(seed), &profile);
+                    if apply {
+                        for w in &m.writes {
+                            for (i, b) in w.bytes.iter().enumerate() {
+                                if let Some(b) = b {
+                                    m.stable[w.first + i] = *b;
+                                }
+                            }
+                        }
+                    }
+                    m.writes.clear();
+                    m.syncs.clear();
+                    m.marks = [false; MODEL_SLOTS];
+                }
+                assert_same(&d, &m, &ctx, false);
+            }
+            assert_same(&d, &m, &format!("seed {seed} end"), true);
+        }
+        // Most completed syncs leave reads as they were, but some do change them.
+        assert!(syncs_changing > 0, "{syncs_changing} of {syncs_done}");
+        assert!(
+            syncs_changing * 4 < syncs_done,
+            "{syncs_changing} of {syncs_done}"
+        );
     }
 }
