@@ -32,3 +32,34 @@
   - Dòng cuối là `LINT OK` / `LINT SELF-TEST OK`. Trượt thì in `LINT FAILED` ra stderr, thoát 1. Tham số lạ thì thoát 2.
 - Thử phá bằng đầu vào thật trong bản sao bố cục repo dưới thư mục tạm: 34 ca, kết quả ở bảng trên. Các manifest lọt lint đã được xác nhận bằng `cargo metadata --no-deps --offline`: cargo thấy `rand` là phụ thuộc thật. Riêng byte NUL được xác nhận bằng `cargo check`.
 - Kiểm tiêu chí nghiệm thu có thật sự được thử không. Ba lệnh Nghiệm thu đều thật sự chạy và cho kết quả đúng. Tuy vậy `--self-test` chỉ thử chuỗi cấm viết liền trong một chuỗi ký tự, và manifest ở dạng chuẩn, nên không phát hiện được phát hiện 1 và 2.
+
+## Review lại lần 2
+
+- **Commit:** `722abd2` (`T-0.3: fix review: catch grouped imports, read deps from cargo metadata`)
+- **Cổng chạy lại:** Cả ba bước Nghiệm thu đều đạt theo ngoại lệ chặng 0. (1) `scripts/lint-core.sh` trên worktree in `LINT OK`, thoát 0. (2) `scripts/lint-core.sh --self-test` in `LINT SELF-TEST OK`, thoát 0. (3) Trên bản chép trong `/tmp`, thêm `use std::collections::HashMap;` vào `crates/emberkv-core/src/lib.rs` thì lint in `LINT FAILED`, thoát 1. Bỏ dòng đó thì lint in `LINT OK`, thoát 0.
+- **Kết luận:** CHẶN
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | CHẶN | `scripts/lint-core.sh:38–45` | Import gộp có nhánh lồng hoặc dấu `*` vẫn cho phép dùng các mục bị cấm theo INV-14. | Thêm từng ca vào `lib.rs`: `use std::{fs::{read}};` rồi gọi `read(".")`, hoặc `use std::{time::*};` rồi gọi `UNIX_EPOCH.elapsed()`. Cả hai ca đều qua `cargo check --offline -p emberkv-core` và in `LINT OK`. |
+| 2 | CHẶN | `scripts/lint-core.sh:32`, `:38–45`, `:69` | Bí danh nhóm, định danh thô và chú thích giữa các token vẫn làm cách dùng `std::fs` lọt qua. | Thử riêng `use std::{self as s};` rồi gọi `s::fs::read(".")`, `use std::r#fs;`, hoặc `use std::/* module */fs;`. Cả ba ca đều qua Cargo và lint. |
+| 3 | CHẶN | `scripts/lint-core.sh:34–35`, `:66–75` | Tách dòng trong `#[path]` hoặc `include!` đưa được mã bị cấm từ ngoài `src` vào crate. | Tạo `outside/moved.rs` ở gốc bản chép, chứa `pub fn probe() { let _ = std::fs::read("."); }`. Trong `lib.rs`, viết `include` trên một dòng và `!("../../../outside/moved.rs");` trên dòng kế. Cả Cargo và lint đều qua. Đặt `#[` trên một dòng rồi `path = "../../../outside/moved.rs"] mod moved;` trên dòng kế cũng cho cùng kết quả. |
+| 4 | CHẶN | `scripts/lint-core.sh:27–28` | Hợp đồng yêu cầu trượt khi thấy chuỗi `HashMap` hoặc `HashSet`. Regex mới chỉ bắt hai chuỗi này khi chúng đứng riêng. | Thêm `pub type CoreHashMapWrapper = u32;` hoặc `pub type CoreHashSetWrapper = u32;` vào `lib.rs`. Lint in `LINT OK` ở cả hai ca. |
+| 5 | CHẶN | `scripts/lint-core.sh:109–114` | Phép kiểm chỉ so tên gói và phần cuối đường dẫn, nên chấp nhận gói trùng tên nằm ngoài workspace. | Tạo gói `emberkv-buf` phiên bản `0.2.0` ở `shadow/emberkv-buf` bên cạnh bản chép repo, rồi đổi đường dẫn phụ thuộc thành `../../../shadow/emberkv-buf`. Lint in `LINT OK` và `cargo check --offline -p emberkv-core` dùng gói bên ngoài workspace. |
+| 6 | NÊN SỬA | `scripts/lint-core.sh:50–55`, `:67–69`, `:258` | Lỗi đọc nguồn được in ra nhưng mã thoát của phép quét bị bỏ qua. | Tạo `src/unreadable.rs` chứa `unsafe fn probe() {}` rồi đặt quyền `000`. Khi chạy bằng tài khoản không có quyền đọc file, grep báo `Permission denied` và mã 2, còn lint in `LINT OK`, thoát 0. Symlink trỏ tới file không tồn tại cũng cho kết quả tương tự. |
+| 7 | NÊN SỬA | `scripts/lint-core.sh:29`, `:35`, `:45` | Các mẫu mới chặn cả mã lõi hợp lệ. | Thêm riêng `pub const EXAMPLE: &str = "include!";`, `pub type Instant = u64;`, hoặc `use std::fmt::*;` vào `lib.rs`. Cả ba ca đều qua Cargo và bị lint từ chối. |
+| 8 | NÊN SỬA | `scripts/lint-core.sh:90–99` | Script trộn stderr của `cargo metadata` vào JSON, nên một cảnh báo của Cargo có thể làm lint trượt dù manifest hợp lệ. | Tạo hai file rỗng `.cargo/config` và `.cargo/config.toml` trong `crates/emberkv-core` trên bản chép. Chạy lint từ thư mục crate. Cargo thoát 0 và xuất JSON hợp lệ trên stdout, nhưng cảnh báo trên stderr làm lint báo `JSONDecodeError` và thoát 1. |
+
+### Đã kiểm những gì
+
+- Dùng `git show` soát commit sửa duy nhất trong phạm vi `d65b12e..HEAD`. Mọi đầu vào thử nghiệm đặt trong `/tmp`; worktree sạch sau khi kiểm tra.
+- Chạy lại đúng các ca của năm phát hiện CHẶN và NÊN SỬA lần 1. Cả sáu ca import cũ, năm cách khai báo TOML, hai ca đổi tên gói, hai ca thiếu đầu vào, symlink file và thư mục, cùng ca `#[path]` tới `.inc` đều trượt như yêu cầu. Ca `include!` tới `.inc` và ca byte NUL của lần 1 cũng trượt.
+- Xác nhận `set -euo pipefail` là lệnh đầu tiên sau phần chú thích. Lint chạy được từ thư mục gốc, từ `crates/emberkv-core/src` và từ `/` khi gọi bằng đường dẫn tuyệt đối. Dòng `//`, `//!` và `///` được bỏ qua. Từ `unsafe` đứng riêng bị chặn và `#![forbid(unsafe_code)]` qua.
+- Kiểm dependency thường, dev, build và theo target bằng `cargo metadata`. Kiểm `--self-test` tạo bộ file thử riêng trong thư mục tạm do `TMPDIR` chỉ định và dọn sạch sau khi chạy. Hai chế độ in đúng dòng cuối theo Hợp đồng.
+- Biến tên `fs` hoặc `fs_count` và `use std::{fmt, cmp};` đều qua lint và Cargo. Các trường hợp báo nhầm và bỏ lọt đã xác nhận nằm trong bảng.
+
+### Chưa kiểm được
+
+Không có mục nào trong phạm vi review được giao còn chờ kiểm tra.
