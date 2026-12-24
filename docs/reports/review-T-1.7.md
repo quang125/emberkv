@@ -53,3 +53,28 @@
 ### Chưa kiểm được
 
 - HEAD chỉ có `scripts/lint-core.sh` trong `scripts/`. `scripts/check.sh`, `scripts/sim.sh` và `Runner` chưa có trên nhánh, nên chưa chạy được cổng mô phỏng `quick` hoặc luồng crash và tắt êm qua `Runner`.
+## Review lại lần 3
+
+- **Commit:** `00db4e691dbc23116ca4a5579d6713768aadc1d0` (`T-1.7: fix review phase error only outside Ready, defect codes for bad requests, settle cache NOT_FOUND after clean restart`)
+- **Cổng chạy lại:** `cargo fmt --all -- --check` qua. `cargo clippy --workspace --all-targets -- -D warnings` qua. `cargo test --workspace` qua 106 test, gồm 57 test của `emberkv-sim`. `scripts/lint-core.sh` in `LINT OK`.
+- **Kết luận:** CHẶN
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | CHẶN | [model.rs:381](crates/emberkv-sim/src/model.rs:381) | PUT buộc phải bị từ chối vẫn vào tập ứng viên. Việc loại lệnh chỉ diễn ra khi `on_reply` nhận phản hồi. Nếu kết nối đóng hoặc máy crash trước đó, lệnh chuyển sang không rõ và value của nó được chấp nhận. | Xác nhận PUT bền `v1`, gửi PUT `v2` dài `VAL_MAX + 1` với `bad = true` ở `Ready`. Khi PUT còn chờ, GET trả `v1` bị báo `INV-3` dù hợp lệ. Nếu đóng kết nối của PUT hoặc crash trước phản hồi, GET hoặc quan sát sau mở lại trả `v2` lại được chấp nhận thay vì `INV-6`. Ca PUT hợp lệ gửi ở `Draining` rồi crash cũng lọt. |
+| 2 | CHẶN | [model.rs:699](crates/emberkv-sim/src/model.rs:699) | Sau tắt êm, `NOT_FOUND` khi PUT mới nhất còn hạn đi qua nhánh không chốt. GET thường sau đó lại xét chuỗi ứng viên cũ và có thể chấp nhận bản mà mục 6.3 đã loại ở thời điểm mở lại. | Xác nhận PUT cache `v1`, gửi PUT `v2` không TTL rồi đóng kết nối trước phản hồi. Gọi `on_clean_restart`, quan sát `NOT_FOUND`, rồi cho GET trả `v1` khi chưa có lệnh ghi mới. `Model` chấp nhận `v1` thay vì báo `INV-3`. |
+| 3 | CHẶN | [model.rs:439](crates/emberkv-sim/src/model.rs:439) | Một PUT đã được GET quan sát có thể nhận `ERR_FULL` sau đó mà cả chuỗi vẫn qua. `on_reply` xóa lệnh ghi và bỏ qua mâu thuẫn với value đã trả. Mục 6.7 quy định lệnh ghi nhận mã khác `OK` không có hiệu lực. | Xác nhận PUT bền `v1`, gửi PUT `v2`, cho GET trả `v2` khi PUT còn chờ. Sau đó trả `ERR_FULL` cho PUT và cho GET kế tiếp trả `v1`. Cả ba phản hồi đều qua. Mâu thuẫn phải bị phát hiện khi nhận `ERR_FULL`. |
+| 4 | NÊN SỬA | [model.rs:302](crates/emberkv-sim/src/model.rs:302), [model.rs:622](crates/emberkv-sim/src/model.rs:622) | Unit test bỏ sót mã hợp lệ của `STATS bad` và quy tắc `NOT_FOUND` của cache trong lúc chạy không chốt lệnh ghi. | Thử riêng hai đột biến. Đổi mã `STATS bad` thành `ERR_WRONG_SHARD`, hoặc bật chốt cache `NOT_FOUND` trong lúc chạy. Mỗi đột biến vẫn qua 57 unit test. Test bổ sung bắt cả hai, với ca cache dùng PUT `v1` đã xác nhận, DELETE không rõ, rồi GET lần lượt trả `NOT_FOUND` và `v1`. |
+
+### Đã kiểm những gì
+
+- Đọc `git log --oneline cd4ff27..HEAD` và `git show` của commit duy nhất. Đối chiếu `Model` và `Checker` với Hợp đồng, quy ước chung và cả 20 tiêu chí nghiệm thu.
+- Chạy lại toàn bộ ca CHẶN và NÊN SỬA của hai báo cáo trước qua `Checker`. Các ca cũ đều cho kết quả mong đợi trên HEAD, kể cả chuỗi TTL `1000 → 1005 → 1009 → 1010` và hai ca chốt cache sau tắt êm. Unit test hiện tại bắt được đột biến bỏ chốt khi quan sát value cache.
+- Quy tắc ưu tiên mã theo pha phù hợp với vòng đời shard. Ở `Ready`, mã theo khuyết tật đúng ở các biên đã thử. Với key rỗng đồng thời value quá giới hạn, cả `ERR_BAD_REQUEST` và `ERR_TOO_LARGE` đều có căn cứ và `ERR_WRONG_SHARD` bị bác. `STATS bad` nhận `ERR_BAD_REQUEST` vì `Op::Stats` không có key để phân loại theo độ dài hay shard.
+- Soát tay R4 theo D-21 tại `97fa663`. Mọi thử nghiệm chạy trên bản sao trong `/tmp`. Worktree sạch sau review.
+
+### Chưa kiểm được
+
+- Nhánh chưa có `scripts/check.sh`, `scripts/sim.sh` và `Runner`. Đã chạy đủ bốn lệnh thành phần của `check.sh`. Cổng mô phỏng `quick` và luồng crash, tắt êm qua `Runner` chưa chạy được.
