@@ -28,3 +28,32 @@
 - Nhánh thiếu `scripts/check.sh` và `scripts/sim.sh`, nên chưa chạy được hai cổng này.
 - Chưa kiểm INV-7 và INV-8 đến bản ghi thật hoặc qua khôi phục checkpoint đầu-cuối. Bản review này kiểm cấu trúc chỉ mục và dữ liệu trang. Cổng cấu trúc của shard thuộc T-2.6 và đường nạp checkpoint thuộc T-6.3.
 - Chưa chạy ở giới hạn thật của bộ đếm bucket tràn. Phát hiện 3 được xác nhận qua đường gọi trên bản sao có giới hạn thu nhỏ.
+## Review lại lần 2
+
+- **Commit:** `b06e240f8d1c629c513905e68516b26cfb38e3ad` (`T-2.2: fix review padding-free bucket layout, call-counted model test with per-call checks, no panic at the overflow limit on import, overflow hole test`)
+- **Cổng chạy lại:** `cargo fmt --all -- --check` đạt. `cargo clippy --workspace --all-targets -- -D warnings` đạt. `cargo test --workspace` đạt 77 test, gồm 28 test chỉ mục. `scripts/lint-core.sh` in `LINT OK`.
+- **Kết luận:** CHẶN
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | CHẶN | [index.rs:317](crates/emberkv-core/src/index.rs:317) | `insert` panic khi cần thêm bucket tràn và mọi mã liên kết đã được dùng. Hợp đồng ở `architecture.md` mục 6.1 quy định cấp bucket khi chuỗi hết chỗ, nhưng chưa quy định tiền điều kiện nào bảo đảm nhánh này bất khả đạt. `max_keys` dùng để tính cỡ bảng chính, chưa có ràng buộc cấm chạm ngưỡng. Chữ ký `()` giải thích vì sao hàm không thể báo từ chối, còn đường PUT và chạy lại D0 theo mục 9.2, 9.3 và 13.2 vẫn chịu nhánh panic mà `PROCESS.md` mục 6 cấm. | Chạy `insert_past_the_overflow_bucket_limit_panics`. Với `ovf_limit = 1`, 14 ô hợp lệ được chèn, ô thứ 15 panic với `index overflow area exhausted`. |
+| 2 | NÊN SỬA | [index.rs:402](crates/emberkv-core/src/index.rs:402) | `remove_where` xoá ô ngay nhưng chỉ trừ `used` khi quét xong. Nếu bên gọi bắt panic từ vị từ rồi tiếp tục dùng chỉ mục, `used_slots()` có thể lệch với nội dung thực tế. | Chèn hai ô vào cùng bucket. Cho vị từ trả `true` ở ô đầu và panic ở ô sau. Sau `catch_unwind`, `for_each_slot` thấy một ô còn `used_slots()` vẫn trả 2. |
+| 3 | NÊN SỬA | [index.rs:722](crates/emberkv-core/src/index.rs:722) | Test kiểm nửa cao của word 7 trên bucket rỗi và bucket chưa dùng. Bucket đang nối trong chuỗi cũng phải giữ nửa cao bằng 0 theo `formats.md` mục 5. | Cấy `reserved = 1` vào bucket đứng trước mỗi liên kết mới do `insert` tạo. Cả 28 test chỉ mục vẫn qua. |
+| 4 | NÊN SỬA | [index.rs:1459](crates/emberkv-core/src/index.rs:1459) | Test mô hình sắp xếp ứng viên theo địa chỉ trước khi so, nên có thể bỏ lọt lỗi thứ tự duyệt ở chuỗi dài. | Cấy lỗi duyệt ngược các ô từ bucket tràn thứ tư. Cả 28 test vẫn qua. Ca riêng chèn 35 ô cùng tag và nhóm bắt được đuôi `34..28`, trong khi commit gốc trả `28..34`. |
+| 5 | GHI CHÚ | [index.rs:262](crates/emberkv-core/src/index.rs:262) | `Index::new(0)` tự nâng lên một bucket. `formats.md` mục 5 tính số trang từ `nbuckets`, còn Hợp đồng chưa quy định cách xử lý giá trị 0. | `zero_buckets_behaves_as_one` xác nhận chỉ mục cấp 64 byte và xuất được một ô ở trang 0 sau khi chèn. |
+
+### Đã kiểm những gì
+
+- Đọc `git log --oneline 4ba6b91..HEAD` và `git show` của commit duy nhất trong khoảng đó. Đối chiếu toàn bộ T-2.2 với Hợp đồng, Nghiệm thu, INV-7 và INV-8. Soát R4 bằng mắt theo D-21 ở `97fa663`, gồm kiểu suy luận, phương thức và macro. Các thử nghiệm chạy trên bản sao trong `/tmp`. Worktree vẫn sạch.
+- **Bố cục bucket:** `-Zprint-type-sizes` xác nhận bản cũ có 4 byte đệm, bản hiện tại có các trường `56 + 4 + 4` byte. LLVM IR bản release ghi đủ 64 byte 0 khi trả bucket. Test xác nhận bucket đã gỡ được cấp lại cho chuỗi khác.
+- **Mô hình:** Tái hiện đúng 1.865 vòng rơi vào nhánh mặc định không gọi chỉ mục ở bản cũ. Bản hiện tại thực hiện đủ 1.000.000 lời gọi thuộc cả bảy thao tác, gồm 258 lần `remove_where`. Lập luận trong doc comment đúng cho nội dung ở commit này khi các chuỗi tách biệt và bộ cấp phát chỉ trả bucket mới hoặc bucket rỗi. Đó là tiền đề để suy ra trạng thái ngoài chuỗi được kiểm vẫn giữ nguyên giữa hai lần quét. Tôi cũng chạy bản so toàn bộ nội dung và cấu trúc sau từng lời gọi trên cùng seed. Cả một triệu lời gọi đều khớp.
+- **Nạp trang:** Với giới hạn thu nhỏ 255 bucket, dữ liệu gồm `7 × 255 + 1` ô tràn làm bản cũ panic. Bản hiện tại giữ đúng 1.785 ô và qua kiểm cấu trúc. Với checkpoint hợp lệ, `n_overflow_slots` là `u32` theo `formats.md` mục 9.4, và mỗi bucket cấp lúc nạp chứa ít nhất một ô tràn. Giới hạn đó đủ cho một chỉ mục mới nạp checkpoint hợp lệ. Các ca trang cuối thiếu bucket, ô tràn bằng 0 và 4.096 đầu vào sai hoặc ngoài phạm vi đều qua ở cấp chỉ mục.
+- **Thứ tự và bộ nhớ:** Ca chèn 10 ô, gỡ ô `7`, chèn ô `10` trả đuôi `10, 8, 9`. Cấy lại lỗi bỏ qua lỗ cho đuôi `8, 9, 10` và test mới bắt được. Phép đo với seed 42, 1.000.000 key và 142.858 bucket chính dùng 12.866.176 byte, tương đương **12,866176 byte/key**, đạt ngưỡng 13.
+
+### Chưa kiểm được
+
+- Nhánh thiếu `scripts/check.sh` và `scripts/sim.sh`, nên chưa chạy được hai script này. Bốn lệnh cổng được yêu cầu đã chạy riêng.
+- Chưa chạy ở giới hạn thật gần 256 GiB vùng tràn. Hai đường nạp và chèn tại giới hạn được kiểm bằng bộ đếm thu nhỏ.
+- Chưa kiểm INV-7 và INV-8 tới bản ghi thật hoặc khôi phục checkpoint đầu-cuối. Bản review này kiểm cấu trúc chỉ mục và dữ liệu trang.
