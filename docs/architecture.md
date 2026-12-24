@@ -268,7 +268,7 @@ Hiện thực: chặng 2. Cấu trúc: `formats.md` mục 4 và 5.
 pub struct Probe { pub hm: u32, pub tag: u16, pub class: Class }
 
 pub fn candidates(&self, p: Probe) -> Candidates;      // mọi ô khớp tag và nhóm, theo thứ tự duyệt
-pub fn insert(&mut self, p: Probe, addr: Addr, span: u8, freq: u8);
+pub fn insert(&mut self, p: Probe, addr: Addr, span: u8, freq: u8) -> Result<(), IndexFull>; // D-22
 pub fn replace(&mut self, p: Probe, old: Addr, new: Addr, span: u8) -> bool;
 pub fn remove(&mut self, p: Probe, addr: Addr) -> bool;
 pub fn bump_freq(&mut self, p: Probe, addr: Addr);
