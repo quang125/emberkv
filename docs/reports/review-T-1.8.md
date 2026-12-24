@@ -24,3 +24,31 @@
 
 - `scripts/check.sh` và `scripts/sim.sh` chưa có trên nhánh. Dải 200 seed được chạy trực tiếp qua API.
 - Bắt panic và xuất nhãn `PANIC` qua CLI thuộc T-1.10.
+## Review lại lần 2
+
+- **Commit:** `b1aba590f5e23121369e134ab5f2e4b275a53d0f` (`T-1.8: fix review run_until_idle rechecks queues after the bound, window check before digest, tests for wall seconds, WakeAt merging, Trim and check_seed`)
+- **Cổng chạy lại:** `cargo fmt --all -- --check` qua. `cargo clippy --workspace --all-targets -- -D warnings` qua. `cargo test --workspace` qua 229 test, bỏ qua 1 test sinh bảng key theo mặc định. `scripts/lint-core.sh` qua với `LINT OK`.
+- **Kết luận:** CHẶN
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | CHẶN | [harness.rs:104](crates/emberkv-sim/src/harness.rs:104) | Bản sửa xử lý đúng trường hợp hết việc ở lượt 1.000.000. Tuy vậy, giới hạn cố định vẫn làm `run_until_idle` panic với máy sẽ hết việc sau một số lượt hữu hạn. Hợp đồng yêu cầu chạy đến khi hết cả I/O lẫn `WakeAt`. | Dùng máy giả của báo cáo trước, phát `WakeAt` đầu ở 1 ns và hẹn thêm 1 ns mỗi `tick` đến mốc 1.000.001 ns. `run_until_idle` panic trước khi xử lý lượt cuối. Test `busy_after_the_bound_panics` hiện xác nhận chính hành vi này. |
+| 2 | CHẶN | [runner.rs:424](crates/emberkv-sim/src/runner.rs:424) | Kiểm trước toàn bộ lô làm lỗi cửa sổ ghi ở cuối lô che mất lỗi của hành động đứng trước. Theo `sim.md` mục 2, `Runner` phải thực hiện hành động theo thứ tự phát ra và dừng ở lỗi gặp trước. | Cho `open` phát `Fatal` rồi một `Write` có cửa sổ vượt bộ đệm. Thử riêng với hai `Write` hợp lệ vào cùng khối `SEG_BASE`, rồi một `Write` có cửa sổ vượt bộ đệm. HEAD trả `IO` trong cả hai trường hợp, ở cả debug và release. Cùng phép thử ở release với `runner.rs` của `b9dd2d4` trả đúng `FATAL` và `INV-10`. |
+| 3 | NÊN SỬA | [runner.rs:1204](crates/emberkv-sim/src/runner.rs:1204) | Test API công khai đếm được hai lượt chạy, còn test qua `check_with` kiểm được `INV-13` ở bước 7. Bộ test vẫn bỏ lọt trường hợp `check_seed` chạy hai lượt rồi bỏ qua việc so digest. | Thay thân `check_seed` bằng `run_seed(sc, seed)?; run_seed(sc, seed).map(drop)`. `cargo test -p emberkv-sim` vẫn qua. |
+| 4 | NÊN SỬA | [runner.rs:432](crates/emberkv-sim/src/runner.rs:432) | Bộ test chưa kiểm digest theo thứ tự phát hành động trong cùng một lô. | Đảo thứ tự vòng gọi `Action::digest` bằng `out.iter().rev()`. Bộ test của crate vẫn qua. Phép thử bổ sung cho `open` phát `Write` rồi `Sync` và tự tính CRC32C theo thứ tự đó qua trên HEAD, trượt với đột biến. |
+| 5 | NÊN SỬA | [runner.rs:206](crates/emberkv-sim/src/runner.rs:206) | Bộ test đồng hồ bắt được lỗi bỏ phần giây tròn nhưng chưa kiểm quãng nhảy lấy từ dòng RNG con thứ ba theo hợp đồng. | Đổi `fault_rng` thành bản sao của `lat_rng`. Bộ test của crate vẫn qua. Phép thử bổ sung dùng khoảng cách 750 ms giữa các request, bật nhảy sau mỗi bước và đối chiếu `wall_s` với dòng RNG thứ ba. Phép thử qua trên HEAD và trượt với đột biến. |
+
+### Đã kiểm những gì
+
+- Đọc `git show` của cả hai commit sau `b9dd2d4`, gồm bản sửa T-1.8 và bản sửa `SimDisk` của T-1.6. Các test `Trim`, `Sync` và đối chiếu mô hình tham chiếu của `SimDisk` đều qua. Soát R4 theo D-21 từ `97fa663` và `5119b64`, vì nhánh review chưa chứa hai commit này.
+- Thử lại cả bốn phát hiện cũ. Máy hết việc đúng lượt 1.000.000 đã trả về. Một lệnh ghi có cửa sổ vượt bộ đệm trả `IO` ở cả debug và release. Ba đột biến bỏ giây tròn, bỏ gộp `WakeAt` và bỏ thực thi `Trim` đều bị test tương ứng bắt.
+- Với `check_seed`, dùng chung `check_with` cho API và máy giả là phù hợp khi API dựng `ToyStore`. Test qua hàm dùng chung bắt đúng `INV-13` ở bước 7. Bộ đếm chỉ có dưới `cfg(test)`, theo từng luồng, và bắt được đột biến chỉ chạy một lượt.
+- Đối chiếu cả tám mục nghiệm thu. Sinh lại bảng va chạm và so khớp đủ 48 key. `run_seed` qua seed 0–19, digest lặp lại đúng và seed 0 khác seed 1. Chạy thêm `check_seed` cho seed 0–199, tất cả đều qua ở debug và release. Kiểm các nhãn lỗi, metadata và giới hạn 50 sự kiện, thứ tự `Write` → `Sync` → `OK`, TTL, đóng kết nối, tắt êm và mất ghi chưa bền khi crash.
+- Mọi thử nghiệm chạy trên bản sao trong `/tmp`. Worktree vẫn sạch.
+
+### Chưa kiểm được
+
+- Nhánh này chưa có `scripts/check.sh` và `scripts/sim.sh`. Bốn lệnh cổng được chạy riêng và dải 200 seed được chạy trực tiếp qua API.
+- Bắt panic và xuất nhãn `PANIC` qua CLI thuộc T-1.10.
