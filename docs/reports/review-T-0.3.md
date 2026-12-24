@@ -257,3 +257,72 @@ Phiên Codex (GPT) dừng với lỗi bộ lọc an ninh của nhà cung cấp (
 - Self-test bị ngắt giữa chừng (SIGINT/SIGPIPE) thì để lại thư mục tạm, vì trap `RETURN` không chạy. Hợp đồng không đòi điều này, nên chỉ ghi lại.
 
 _Review lần 9 do agent con Claude ngữ cảnh mới thực hiện (bộ lọc an ninh của Codex chặn các review về lint)._
+
+## Review lại lần 10
+
+- **Commit:** `2dcb8b9` (`T-0.3: fix review: print macros, hashed identifiers, core::arch, lib root and build script`). Phạm vi `98ae308..HEAD` chỉ có commit này, đã xem bằng `git show`. Commit chạm hai file: `scripts/lint-core.sh` (+37/−2) và dòng T-0.3 trong `docs/STATE.md` (chuyển sang REVIEW). Cả hai đều trong phạm vi. Tiền tố commit đúng R7.
+- **Cổng chạy lại:** Theo ngoại lệ chặng 0, chỉ chạy ba lệnh Nghiệm thu. Cả ba đều đạt.
+  1. `scripts/lint-core.sh` trên worktree in `LINT OK`, mã 0. Chạy từ `/`, từ `crates/emberkv-core/src` và qua một đường dẫn symlink tới repo cũng in `LINT OK`.
+  2. `scripts/lint-core.sh --self-test` in `LINT SELF-TEST OK`, mã 0, chạy khoảng 5,3 giây.
+  3. Trên bản chép `/tmp/r10`: thêm `use std::collections::HashMap;` vào `crates/emberkv-core/src/lib.rs` thì lint báo `lib.rs:8: forbidden string HashMap` và `lib.rs:8: identifier HashMap`, in `LINT FAILED`, mã 1. Bỏ dòng đó thì lint in `LINT OK`, mã 0.
+
+  Sau khi kiểm, `git status --porcelain=v1` của worktree rỗng.
+- **Kết luận:** **ĐẠT**. Phát hiện CHẶN duy nhất của lần 9 (macro in của prelude) đã được sửa, kể cả các biến thể. GHI CHÚ 2–4 của lần 9 đã được xử lý. Không thấy hồi quy nào trên các ca CHẶN và NÊN SỬA cũ. Lint in `LINT OK` trên code lõi thật của sáu nhánh. Không có cách viết Rust bình thường nào ngoài nhóm (a) và (b) của D-21 lọt được lint. Phát hiện mới mạnh nhất chỉ ở mức NÊN SỬA: dương tính giả khi một biến hay trường tên `print` hoặc `dbg` đứng trước `!=` (phát hiện 1).
+
+### Phát hiện
+
+| # | Mức | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | NÊN SỬA | `scripts/lint-core.sh:315-316`, `:196-199` (bộ tách token) | Phép kiểm macro in mới có dương tính giả trên code lõi hợp lệ. Nguyên nhân: bộ tách token cắt `!=` thành hai punct `!` và `=`. Vì thế một định danh `print`, `println`, `eprint`, `eprintln` hay `dbg` đứng ngay trước `!=` bị báo là `print! writes to stdout/stderr`. Một trường hay biến bool tên `print` hoặc `dbg` là cách viết Rust bình thường, dù không phổ biến. Thông báo lỗi lại chỉ sai chỗ, nên người viết lõi khó hiểu vì sao bị chặn. Cách sửa rẻ: chỉ báo khi token sau `!` là `(`, `[` hoặc `{`, tức là thêm `vals[idx+2]` nằm trong ba dấu đó. Hoặc bộ tách token giữ `!=` làm một punct. Nên thêm một ca `pass` vào `--self-test`. | Thêm vào `lib.rs` của bản chép: `pub struct Cfg { pub print: bool, pub dbg: u8 }` và `pub fn diff(a: &Cfg, b: &Cfg) -> bool { a.print != b.print \|\| a.dbg != b.dbg }`. `cargo check` qua. Lint báo `lib.rs:9: print! writes to stdout/stderr` và `lib.rs:9: dbg! writes to stdout/stderr`, in `LINT FAILED`. Hai cách viết sau cũng trượt như vậy: `pub fn f(print: u32) -> bool { print != 0 }` và `let println = x; println!=0`. Các dạng `!dbg`, `print == 1` thì qua. |
+| 2 | GHI CHÚ | `scripts/lint-core.sh:319-321` | Phép kiểm `core::arch` chỉ bắt khi `core`, `::` và `arch` đứng liền nhau. Dạng nhóm trong `use` lọt: `use core::{arch::x86_64::_rdtsc};`, `use ::core::{arch};`, `use core::{arch::x86_64 as a};`. Dạng bí danh `use core::arch as a;` thì bị bắt. Hậu quả vẫn bị chặn ở chỗ khác. Gọi `_rdtsc()` từ hàm thường báo E0133 (cần `unsafe`, mà `#![forbid(unsafe_code)]` và lint cấm `unsafe`). `_rdrand64_step` chỉ gọi được bên trong hàm `#[target_feature(enable = "rdrand")]`, và gọi hàm đó từ code thường lại cần `unsafe`. Vì vậy, như lần 9 #4, đây chỉ là GHI CHÚ. Nếu muốn kín, cách sửa là cho `core` đi qua cùng bộ phân tích cây `use` mà `std` đang dùng (cấm nhánh `arch`). | `use core::{arch::x86_64::_rdtsc}; pub fn r() -> bool { _rdtsc as usize != 0 }`: Cargo qua, lint `LINT OK`. `#[target_feature(enable = "rdrand")] fn r() -> u64 { use core::{arch::x86_64 as a}; let mut x = 0; a::_rdrand64_step(&mut x); x }`: Cargo qua, lint `LINT OK`. Thêm `pub fn r2() -> u64 { _rdtsc() }` thì Cargo báo E0133. |
+| 3 | GHI CHÚ | `scripts/lint-core.sh:474`, `:451-457` | Lỗi gốc thư viện ngoài `src/` và lỗi có build script được in dưới tiêu đề `forbidden dependency of emberkv-core (…)`, dù đây không phải dependency. Chỉ là chữ, không ảnh hưởng kết quả. Có thể đổi tiêu đề thành `forbidden manifest setting`. | Thêm `build.rs` cạnh `Cargo.toml` của lõi. Lint in `forbidden dependency of emberkv-core (crates/emberkv-core/Cargo.toml):`, tiếp theo là `build script crates/emberkv-core/build.rs is not allowed`. |
+
+GHI CHÚ 5–6 của lần 9 (`thread_local!`, `env!`, con trỏ thành số, macro ghép đường dẫn; dương tính giả `rand::`/`std::hash`) giữ nguyên theo D-21. Không ghi lại thành phát hiện mới.
+
+### Đã kiểm những gì
+
+- Đọc spec trong prompt lần 10, phần D-21 và quyết định của người điều phối được nhắc lại trong đó, INV-14, `process/TEMPLATES.md`, và báo cáo lần 9 (phát hiện 1–6).
+- **Phát hiện 1 của lần 9 đã được sửa.** Lint bắt các trường hợp sau:
+  - `println!`, `eprintln!` và `dbg!` trong cùng một hàm;
+  - `println /* c */ ! (..)`, có chú thích chen giữa;
+  - `r#println!`;
+  - `::std::println!`;
+  - bí danh `use std::prelude::v1::println as say;` và `use std::eprintln as e;` (đều trượt vì `std::prelude`/`std::eprintln` không có trong danh sách cho phép);
+  - `use std::prelude::rust_2021::*;`;
+  - macro `macro_rules! log` bọc `eprintln!`.
+- **GHI CHÚ 2 của lần 9:** hai ca tái hiện (chuỗi nhiều dòng `"\n//"; …HashSet` và chú thích khối `/* …\n// */ …RandomState`) giờ trượt nhờ lượt token (`identifier HashSet`, `identifier RandomState`).
+- **GHI CHÚ 3 của lần 9:** lint trượt ở các ca `[lib] path = "lib/core.rs"`, `path = "src/../lib/core.rs"` (đã qua realpath), `build.rs` tự dò và `build = "tools/b.rs"`. Lint qua ở các ca `build = false` có `build.rs`, gốc thư viện `src/core.rs`, và test tích hợp trong `tests/` dùng `std::panic`.
+- **GHI CHÚ 4 của lần 9:** `core::arch::…` và `use core::arch as a` bị bắt. Dạng nhóm lọt, xem phát hiện 2. `std::arch::is_x86_feature_detected!` trượt vì `std::arch` không có trong danh sách cho phép.
+- **Self-test bắt được đột biến:** tắt lần lượt từng phép kiểm mới (macro in, `HASHED`, `core::arch`, `custom-build`, gốc thư viện ngoài `src`). Lần nào `--self-test` cũng in `LINT SELF-TEST FAILED`, kèm đúng ca bị lọt.
+- **Hồi quy các ca CHẶN và NÊN SỬA cũ** (mỗi ca đối chiếu bằng `cargo check --offline -p emberkv-core`):
+  - Các ca sau vẫn trượt: `use std::{fs}`, `std::{collections::BTreeMap, fs::{self as f}}`, `std::r#fs`, `::std::fs::…`, `std::time::{Duration, Instant}`, `SystemTime`/`UNIX_EPOCH`, `std::thread`, `std::net`, `std::env`, `std::io::stdin`, `use std;`, `use std::*;`, `extern crate std as s;`, `use std::include as load;`, `#[path = …]`, `unsafe {}`.
+- **Dương tính giả:** các ca sau đều qua cả Cargo lẫn lint:
+  - `use std::{fmt, cmp};`;
+  - nhóm `std::{collections::{BTreeMap, VecDeque}, rc::Rc, cell::RefCell, fmt::{self, Write as _}, time::Duration as D}`;
+  - `std::time::Duration` và `core::time::Duration`;
+  - `use std::collections::*;`, `hash_map::DefaultHasher`, `hash_map::Entry as E`;
+  - chú thích tài liệu `/// Unlike HashMap …`;
+  - chuỗi `"call include!(x) or println!(y)"`;
+  - biến `fs`, `fsync`;
+  - module `archive` và biến tên `core`;
+  - `!dbg`, `print == 1` trong `#[cfg(test)]`.
+
+  Riêng ca `print != …` bị báo nhầm, xem phát hiện 1.
+- **Code lõi thật của các nhánh:** chép lint hiện tại vào bản `git archive` của từng nhánh. Cả sáu nhánh đều in `LINT OK`:
+  - `task/T-1.9` (`fabdace`), `T-2.8` (`0b68d64`), `T-2.9` (`95978c7`): mỗi nhánh khoảng 1.668 dòng lõi;
+  - `T-2.4` (`4125707`): 7.988 dòng;
+  - `T-2.5` (`9598e73`): 7.900 dòng;
+  - `T-2.2` (`e830833`): 3.801 dòng. Nhánh này **đã dời** test dùng `std::panic` ra `crates/emberkv-core/tests/index_panic.rs`.
+- **Hợp đồng:**
+  - `set -euo pipefail` ở dòng 38. Script chạy được từ mọi thư mục.
+  - `--self-test` dùng `mktemp -d` theo `TMPDIR` (đã thử với `TMPDIR=/tmp/r10tmp`) và dọn sạch sau khi chạy (còn 0 mục).
+  - Dòng cuối là `LINT OK` / `LINT SELF-TEST OK`.
+- Mọi thử nghiệm đặt trong `/tmp` (đã xóa sau khi xong). Không sửa gì trong worktree.
+
+### Chưa kiểm được
+
+- Lần này làm ngắn gọn theo yêu cầu. Chưa chạy lại toàn bộ khoảng 60 ca phá bộ tách token của lần 9, cũng như các ca manifest cũ (quyền `000`, symlink hỏng, NUL, `.cargo/config`). Lý do: commit này không chạm bộ tách token hay phần đọc đầu vào. Phép kiểm manifest chỉ được thêm vòng lặp `targets`.
+- Chưa thử proc-macro và macro `#[macro_export]` của `emberkv-buf`/`emberkv-hash` (giống lần 9).
+- Chỉ chạy trên WSL Ubuntu 24.04 với Python 3 và GNU coreutils của máy.
+
+_Review lần 10 do agent con Claude ngữ cảnh mới thực hiện._
