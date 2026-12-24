@@ -125,7 +125,8 @@ pub fn encoded_len(key_len: usize, val_len: usize, hot_copy: bool) -> u32 {
 /// Programmer errors (panic): `out` shorter than `total_len`, a key length
 /// outside `KEY_MIN..=KEY_MAX`, a value longer than `VAL_MAX`, a `home` of
 /// `Addr::NONE`, and the field combinations `docs/formats.md` section 6 rules
-/// out (see [`combination_ok`]). Callers check request limits before they get
+/// out (a hot copy outside the durable class, a cache record with a non-zero
+/// `lsn`, a delete record with a value). Callers check request limits before they get
 /// here.
 pub fn encode(spec: &RecordSpec, out: &mut [u8]) -> u32 {
     let key_len = spec.key.len();
@@ -186,9 +187,13 @@ pub fn encode(spec: &RecordSpec, out: &mut [u8]) -> u32 {
     }
     rec[REC_FLAGS] = flags;
     rec[REC_VER] = RECORD_VERSION;
-    rec[pos..pos + key_len].copy_from_slice(spec.key);
-    pos += key_len;
-    rec[pos..pos + val_len].copy_from_slice(spec.value);
+    // No sums here: the key and value areas come from splitting `rec`. The
+    // splits stay in bounds because `rec` is `total_len` bytes and `total_len`
+    // = round_up_8(pos + key_len + val_len), with pos <= 40, key_len <= KEY_MAX
+    // and val_len <= VAL_MAX checked above.
+    let (key_area, value_area) = rec[pos..].split_at_mut(key_len);
+    key_area.copy_from_slice(spec.key);
+    value_area[..val_len].copy_from_slice(spec.value);
     let crc = crc32c(&rec[REC_CRC_FROM..]);
     put_u32(rec, REC_CRC, crc);
     total_len
@@ -212,7 +217,8 @@ pub fn encode(spec: &RecordSpec, out: &mut [u8]) -> u32 {
 /// never hide a `BadCrc`, and return `BadLimits`:
 ///
 /// 8. the `home` of a hot copy is not a valid non-zero address;
-/// 9. a field combination section 6 rules out (see [`combination_ok`]).
+/// 9. a field combination section 6 rules out: a hot copy outside the durable
+///    class, a cache record with a non-zero `lsn`, a delete record with a value.
 pub fn decode(buf: &[u8], max_len: u32) -> Result<RecordRef<'_>, RecordError> {
     let Some(hdr) = buf.first_chunk::<REC_MIN_USIZE>() else {
         return Err(RecordError::TooShort);
@@ -1111,6 +1117,13 @@ mod tests {
         let mut bad = rec.clone();
         bad[4..8].copy_from_slice(&3u32.to_le_bytes());
         assert_eq!(decode(&bad[..39], SEG_SIZE), Err(RecordError::TooShort));
+        // Shorter than total_len wins over a bad version: total_len 48, ver 2,
+        // 40-byte slice, max_len 48.
+        let mut bad_ver = rec.clone();
+        assert_eq!(u32::from_le_bytes(bad_ver[4..8].try_into().unwrap()), 48);
+        bad_ver[23] = 2;
+        assert_eq!(decode(&bad_ver[..40], 48), Err(RecordError::TooShort));
+        assert_eq!(decode(&bad_ver, 48), Err(RecordError::BadVersion));
         // At least 40 bytes but shorter than total_len (48).
         for n in 40..48 {
             assert_eq!(
