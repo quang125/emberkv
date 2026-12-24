@@ -140,4 +140,28 @@ Không có mục nào trong phạm vi review được giao còn chờ kiểm tra
 
 ### Chưa kiểm được
 
-Chưa khảo sát proc-macro hoặc mã sinh từ build script.
+Chưa khảo sát proc-macro hoặc mã sinh từ build script.## Review lại lần 6
+
+- **Commit:** `0c59102` (`T-0.3: fix review: use declarations only at item position`). Đã xem bằng `git show` cả commit này và `a169292`, commit ghi báo cáo lần 5.
+- **Cổng chạy lại:** Cả ba bước Nghiệm thu đều đạt theo ngoại lệ chặng 0. `scripts/lint-core.sh` in `LINT OK`, mã 0. `scripts/lint-core.sh --self-test` in `LINT SELF-TEST OK`, mã 0. Trên bản sao trong `/tmp`, thêm `use std::collections::HashMap;` vào `crates/emberkv-core/src/lib.rs` làm lint in `LINT FAILED`, mã 1. Bỏ dòng đó thì lint in `LINT OK`, mã 0.
+- **Kết luận:** **CHẶN**. Hai hồi quy cho phép mã dùng `std::fs` qua cả Cargo lẫn lint. Cả hai đều bị lint ở `3b8ca67` chặn.
+
+### Phát hiện
+
+| # | Mức | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | CHẶN | [scripts/lint-core.sh:277](scripts/lint-core.sh:277) | BOM UTF-8 ở đầu tệp khiến lint bỏ qua câu `use` đầu tiên. Cây import `std::{fs}` vì thế thoát cả hai lượt quét. | Tạo `src/other.rs` bắt đầu bằng BOM UTF-8 (`EF BB BF`), tiếp theo là `use std::{fs};` và `pub fn probe() -> bool { fs::metadata(".").is_ok() }`. Thêm `mod other; pub use other::probe;` vào `lib.rs`. `cargo check --offline -p emberkv-core` qua và lint in `LINT OK`. Bỏ BOM thì lint trượt. Thay BOM bằng dòng shebang `#!/usr/bin/env rust-script` cũng tái hiện lỗi. |
+| 2 | CHẶN | [scripts/lint-core.sh:264](scripts/lint-core.sh:264) | Rust cho phép import macro dựng sẵn `include` bằng tên trần. Kiểm tra mới chỉ nhận import có tiền tố `std`, `core` hoặc `alloc`, nên bí danh có thể nạp cả tệp ngoài `src` theo cách D-21 yêu cầu chặn. | Tạo `platform.rs` cạnh `Cargo.toml` của crate, chứa `pub fn probe() -> bool { std::fs::metadata(".").is_ok() }`. Thêm `use include as load;` và `load!("../platform.rs");` vào `lib.rs`. Cargo qua và lint in `LINT OK`. Đổi import thành `use std::include as load;` thì lint trượt. |
+| 3 | GHI CHÚ | [scripts/lint-core.sh:26](scripts/lint-core.sh:26) | Macro ghép các đối số thành đường dẫn vẫn lọt, đúng giới hạn đã ghi trong D-21. | Chạy lại ca `io_path!(std, fs)` ở lần 3, trong đó macro ghép hai đối số để gọi `read(".")`. Cargo qua và lint in `LINT OK`. |
+
+### Đã kiểm những gì
+
+- Chạy lại từng ca **CHẶN** và **NÊN SỬA** của lần 1–5. Các ca cũ đều cho kết quả mong đợi, gồm import lồng và glob, `#[path]` và `include!` tách dòng, `cfg_attr`, đường dẫn tuyệt đối sau `return`, literal `char`, `use<>`, hàm thuần tên `include` và các định danh Unicode đã báo.
+- Kiểm phụ thuộc thường, dev, build và theo target, gồm các dạng TOML có chú thích hoặc khóa có dấu chấm, gói đổi tên và gói trùng tên ngoài workspace. Đầu vào thiếu, symlink hỏng và file quyền `000` đều làm lint trượt. Cảnh báo Cargo vẫn cho phép lint đọc kết quả metadata.
+- Xác nhận `set -euo pipefail` là lệnh đầu tiên sau chú thích. Lint chạy từ gốc repo, thư mục `crates/emberkv-core/src` và `/` qua đường dẫn tuyệt đối. Dòng bắt đầu bằng `//` được bỏ qua. Từ `unsafe` đứng riêng bị chặn, `unsafe_code` qua, và chuỗi cấm trong literal hoặc chú thích khối vẫn bị chặn theo Hợp đồng.
+- Xác nhận `Duration`, biến `fs` và `fs_count`, chuỗi `"include!"` và `use std::{fmt, cmp};` đều qua. Mô-đun tự đặt tên `std` có đường dẫn `std :: fs` bị chặn theo quyết định của người điều phối.
+- Theo dõi self-test tạo file riêng cho từng mẫu cấm dưới `TMPDIR`, in đúng dòng cuối và dọn thư mục tạm. Mọi chỉnh sửa thử nghiệm nằm trong `/tmp`. Worktree sạch sau khi kiểm.
+
+### Chưa kiểm được
+
+Chưa khảo sát mã sinh từ proc-macro hoặc build script.
