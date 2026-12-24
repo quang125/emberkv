@@ -21,7 +21,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 |---|---|---|
 | T-2.1 | DONE | ĐẠT ở review lần 2; NÊN SỬA đã sửa |
 | T-2.2 | DONE | ĐẠT ở review lần 3; D-22 |
-| T-2.3 | TODO | |
+| T-2.3 | DONE | segtab.rs: bảng segment, kho segment trong RAM, hàng đợi FIFO |
 | T-2.4 | TODO | |
 | T-2.5 | TODO | |
 | T-2.6 | TODO | |
