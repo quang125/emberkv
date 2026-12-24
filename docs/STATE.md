@@ -7,7 +7,7 @@ File này là nơi duy nhất ghi "đang ở đâu". Agent sửa file này theo 
 | Mục | Giá trị |
 |---|---|
 | Chặng đang mở | 0 |
-| Chặng đã đóng | chưa có |
+| Chặng đã đóng | 0 |
 
 Ô "Chặng đang mở" giữ số chặng vừa đóng cho tới khi chặng sau được mở. Ô "Chặng đã đóng" ghi số chặng đã đóng gần nhất. Hai ô bằng nhau nghĩa là chưa có chặng nào đang mở. Trạng thái spec của một chặng nằm ở dòng đầu của `docs/stages/stage-N.md`.
 
@@ -21,9 +21,9 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 |---|---|---|
 | T-0.1 | DONE | `docs/reports/env.md`: 14/14 dòng đạt |
 | T-0.2 | DONE | |
-| T-0.3 | REVIEW | review: CHẶN (2 CHẶN, 3 NÊN SỬA), xem `docs/reports/review-T-0.3.md` |
-| T-0.4 | TODO | |
-| T-0.5 | TODO | |
+| T-0.3 | DONE | ĐẠT ở review lần 10; NÊN SỬA đã sửa |
+| T-0.4 | DONE | check.sh, sim.sh (ở chặng 0 chỉ chạy --regressions), bench.sh, regressions.txt |
+| T-0.5 | DONE | README mục Chạy cổng, docs/bugs/ |
 
 ## Bug đang mở
 
@@ -43,4 +43,4 @@ Agent ghi vào đây khi tài liệu thiếu hoặc mâu thuẫn (luật R8), v�
 | Loại | Số kế tiếp |
 |---|---|
 | BUG | 1 |
-| D | 20 |
+| D | 22 |

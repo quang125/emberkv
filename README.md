@@ -24,6 +24,14 @@ Một chặng điển hình: P1 để mở chặng, P9 để duyệt spec, lặp
 
 Tên `emberkv` đã chốt ở D-6. Muốn đổi nữa thì đổi trước việc T-0.2.
 
+## Chạy cổng
+
+Ba lệnh máy dùng để quyết một việc đã xong hay chưa, chạy từ bất kỳ thư mục nào trong repo:
+
+- `scripts/check.sh`: định dạng, clippy không cảnh báo, toàn bộ test và lint lõi; dòng cuối `CHECK OK`.
+- `scripts/sim.sh quick`: chạy bộ mô phỏng trên các seed hồi quy và bộ seed nhanh; dòng cuối `SIM OK <n>`.
+- `scripts/sim.sh full`: như `quick` nhưng với bộ seed đầy đủ của cổng chặng, ghi thêm vào `target/sim-full.log`; dòng cuối `SIM OK <n>`.
+
 ## Trong gói có gì
 
 | File | Nội dung | Ai đọc |
