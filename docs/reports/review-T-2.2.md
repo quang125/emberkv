@@ -57,3 +57,33 @@
 - Nhánh thiếu `scripts/check.sh` và `scripts/sim.sh`, nên chưa chạy được hai script này. Bốn lệnh cổng được yêu cầu đã chạy riêng.
 - Chưa chạy ở giới hạn thật gần 256 GiB vùng tràn. Hai đường nạp và chèn tại giới hạn được kiểm bằng bộ đếm thu nhỏ.
 - Chưa kiểm INV-7 và INV-8 tới bản ghi thật hoặc khôi phục checkpoint đầu-cuối. Bản review này kiểm cấu trúc chỉ mục và dữ liệu trang.
+## Review lại lần 3
+
+- **Commit:** `6b18452bb0aeda2ccdf914a22e9bc6b0965fb5d6` (`T-2.2: fix review insert returns IndexFull instead of panicking, per-slot used count in remove_where, live-chain meta word and traversal-order checks`)
+- **Cổng chạy lại:** `cargo fmt --all -- --check` đạt. `cargo clippy --workspace --all-targets -- -D warnings` đạt. `cargo test --workspace` đạt 80 test: 60 test `emberkv-core`, trong đó 31 test chỉ mục, cộng 14 test `emberkv-hash` và 6 test `emberkv-buf`. `scripts/lint-core.sh` in `LINT OK`.
+- **Kết luận:** ĐẠT
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | GHI CHÚ | [index.rs:309](crates/emberkv-core/src/index.rs:309), [architecture.md:269](docs/architecture.md:269) | Người điều phối đã quyết cho `insert` trả `Result<(), IndexFull>`. Lệch này mới được ghi trong commit message và doc comment. `architecture.md` mục 6.1 vẫn ghi kiểu trả về `()`, và chưa có `D-n` nào ghi lại. Theo R2, tài liệu nên đổi cùng code. Bên tích hợp cần lưu ý thêm một điều. Trên nhánh T-2.4, [ops.rs:313](crates/emberkv-core/src/ops.rs:313) gọi `insert` sau khi đã ghi bản ghi vào segment ở bước 1. `Err` chỉ xảy ra khi bước 2 không gỡ ô nào khỏi chuỗi đó, vì mỗi ô bị gỡ để lại một chỗ trống hoặc một bucket rỗi. Vì vậy, để PUT trả `ERR_FULL` mà không để lại tác dụng, T-2.4 phải hoàn tác lần ghi segment đó. Chỉ mục không có hàm kiểm trước còn chỗ hay không. | Chạy `git -C /home/a/code/wt/T-2.4 grep -n "index.insert" crates/emberkv-core/src/ops.rs`. Lệnh cho thấy dòng 313 và các dòng test 1147, 1154, 1179, 1199 đều bỏ qua giá trị trả về. Sau khi rebase lên T-2.2, `clippy -D warnings` sẽ báo `unused_must_use`. |
+
+### Đã kiểm những gì
+
+- **Commit:** Đọc `git log --oneline 7b86b6a..HEAD`. Khoảng này chỉ có một commit, và tôi đã đọc toàn bộ `git show` của nó. Commit chỉ chạm `crates/emberkv-core/src/index.rs`, nằm trong "Chạm file". Đọc AGENTS.md (R4), PROCESS.md mục 6 và 7, spec T-2.2 kèm các quy ước chung, `architecture.md` mục 6.1, hai báo cáo review trước, và D-21 ở `97fa663`. Mọi thử nghiệm chạy trên worktree tạm trong `/tmp`, đã gỡ xong. Worktree T-2.2 vẫn sạch.
+- **Lần 2, #1 (CHẶN, `insert` panic ở giới hạn):** Đã sửa đúng. Vòng duyệt chuỗi trong `insert` chỉ ghi khi tìm thấy ô rỗng. Khi `alloc` trả `None`, nó dừng trước mọi thay đổi: chưa `pop` danh sách rỗi, chưa thêm trang, chưa tăng `ovf_next`. Do đó khi gặp `Err`, chỉ mục còn nguyên. Test `insert_past_the_overflow_bucket_limit_returns_index_full` so từng word của mọi bucket, `used_slots`, `overflow_buckets`, `memory_bytes` và `candidates`. Test này cũng kiểm rằng chuỗi khác vẫn chèn được, lỗ để lại sau `remove` được dùng lại, và bucket rỗi được cấp lại khi đang ở giới hạn. Ba đột biến đều bị bắt: tăng `used` trước `alloc`, gán liên kết giả trước `alloc`, và trả `Ok(())` rồi bỏ ô. Tôi viết thêm một test với `ovf_limit = 64`, gặp `Err` đúng ở ranh giới trang. `memory_bytes` và số trang không đổi. Có một đột biến lọt qua bộ test của commit: thêm trang trước khi kiểm giới hạn. Đột biến này chỉ lộ ra khi giới hạn là bội của 64. Giới hạn thật `u32::MAX` không phải bội của 64, nên ở giới hạn thật đột biến không gây khác biệt. Tôi không tính đó là phát hiện. Kiểu `IndexFull` có `Debug`, `Clone`, `Copy`, `PartialEq` và `Eq`.
+- **Lần 2, #2 (NÊN SỬA, `used` khi vị từ panic):** Đã sửa đúng. Tái hiện lại ca hai ô trong một bucket: `used_slots()` bằng 1, khớp nội dung. Tôi viết thêm một test chạy 21 ca, cho vị từ panic ở từng ô của một chuỗi gồm bucket chính và hai bucket tràn, trong khi đã gỡ một phần ô. Sau `catch_unwind`, `used_slots` luôn khớp nội dung và `check_structure` qua. Lý do là bucket tràn chỉ được gỡ khỏi chuỗi sau khi quét xong bucket đó, còn ô đang làm panic thì vẫn ở lại. Chỉ mục vẫn chèn tiếp được. Đột biến trừ `used` một lần ở cuối bị cả hai test bắt.
+- **Lần 2, #3 (NÊN SỬA, nửa cao word 7 của bucket trong chuỗi):** Đã sửa. Cấy lại `reserved = 1` vào bucket đứng trước liên kết mới, như cách tái hiện của lần 2. Lần này 11 test hỏng, gồm `check_structure` và `live_chain_meta_words_hold_only_the_link`. Test sau còn kiểm word 7 của chuỗi do `import_page` dựng.
+- **Lần 2, #4 (NÊN SỬA, thứ tự duyệt ở chuỗi dài):** Đã sửa. Cấy lại lỗi duyệt ngược từ bucket tràn thứ tư. Cả `long_chain_candidates_keep_traversal_order` và test mô hình đều bắt được. Test mô hình giờ so `candidates` theo đúng thứ tự với một mô hình vị trí riêng, trước khi sắp xếp. Mô hình này áp quy tắc ở mục 6.1 độc lập với code: lấp ô rỗng đầu tiên, thêm nhóm ở cuối, bỏ nhóm tràn rỗng. Sau mỗi lời gọi, nó so vị trí từng ô của chuỗi bị chạm.
+- **Lần 2, #5 (GHI CHÚ, `new(0)`):** Doc comment đã ghi rõ cách xử lý.
+- **Các phát hiện lần 1:** Không thấy thoái lui. `Bucket` vẫn là `repr(C)`, có assert cỡ 64 byte và không có vùng đệm. Test mô hình vẫn đếm đủ 1.000.000 lời gọi. Test `import_stops_at_the_overflow_bucket_limit` vẫn qua. Cấy lại lỗi bỏ qua lỗ trong bucket tràn thì bị `hole_in_an_overflow_bucket_is_refilled_in_place` và test mô hình bắt.
+- **Độ nhạy của test:** Thử thêm hai đột biến. Chèn vào ô rỗng cuối cùng thay vì ô đầu làm hỏng 12 test. Không gỡ bucket tràn rỗng nằm cuối chuỗi trong `remove_where` làm hỏng 3 test. Tổng cộng 10 đột biến đã thử, 9 bị bắt. Đột biến còn lại tương đương ở giới hạn thật, như đã nói ở trên.
+- **Hợp đồng và Nghiệm thu:** Chữ ký các hàm khác vẫn khớp Hợp đồng. Nghiệm thu 1 đến 10 vẫn có test và đều qua, kể cả phép đo byte/key của nghiệm thu 7. Soát R4 bằng mắt theo D-21: phần thêm mới chỉ dùng `Result` và cấu trúc dữ liệu thuần. `catch_unwind` chỉ nằm trong `#[cfg(test)]`. Không có I/O, đồng hồ hay số ngẫu nhiên. Không có `unwrap`, `expect` hay `panic!` mới ngoài test.
+
+### Chưa kiểm được
+
+- Nhánh không có `scripts/check.sh` và `scripts/sim.sh`, nên chưa chạy được hai script này. Bốn lệnh cổng được yêu cầu đã chạy riêng.
+- Chưa chạy tới giới hạn thật `u32::MAX` bucket tràn, khoảng 256 GiB. Đường `Err` và nạp ở giới hạn được kiểm bằng giới hạn thu nhỏ 1 và 64.
+- Chưa kiểm phần T-2.4 xử lý `IndexFull`, tức ánh xạ sang `ERR_FULL` và hoàn tác lần ghi segment. Phần đó nằm ở nhánh khác và làm khi rebase.
+- Chưa kiểm INV-7 và INV-8 tới bản ghi thật hoặc qua khôi phục checkpoint đầu-cuối.
