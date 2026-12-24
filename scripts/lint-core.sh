@@ -12,16 +12,19 @@
 #      (so #![forbid(unsafe_code)] passes).
 #   2. Token pass: the file is tokenized as Rust (comments, strings, chars and raw
 #      identifiers handled) and every `use` tree is expanded. It fails on
-#        - the tokens std :: fs|net|thread|time|path|env|process|os anywhere, in
-#          any position (absolute ::std, crate::std, nested use groups, globs, raw
-#          identifiers); the one exception is std::time::Duration, a plain value type
-#          that reads no clock;
+#        - any std path outside an allowlist of pure modules (STD_ALLOWED below:
+#          collections, fmt, rc, cmp, mem, ops, iter, ...), in any position (absolute
+#          ::std, crate::std, nested use groups, globs, raw identifiers); time is
+#          allowed only as std::time::Duration, a plain value type that reads no clock.
+#          core:: and alloc:: are not restricted (they hold no I/O);
 #        - importing or re-exporting std itself or a glob of it (`use std;`,
 #          `pub use std;`, `use std as s`, `use std::{self as s}`, `use std::*`),
 #          and `extern crate`;
-#        - `path = ...` inside an attribute (`#[path]`, `#[cfg_attr(.., path = ..)]`),
-#          `include!` (also raw `r#include!`) and any `use` of an `include` macro,
-#          which pull in code this scan does not see;
+#        - `path = ...` inside an attribute (`#[path]`, `#[cfg_attr(.., path = ..)]`)
+#          and the identifier `include` anywhere (the include! macro under any name,
+#          alias or re-export), which pull in code this scan does not see; a pure
+#          function named include is a false positive accepted by D-21.
+#          include_str!/include_bytes! embed data, not code, and stay allowed;
 #        - the keyword unsafe.
 #      Not caught (D-21: this is a text check, review under R4 covers the rest):
 #      macros that assemble a std path from separate arguments, and I/O reached only
@@ -54,6 +57,7 @@ TEXT_RULES = [
     ("std::time::SystemTime", re.compile(r"std::time::SystemTime")),
     ("HashMap", re.compile(r"HashMap")),
     ("HashSet", re.compile(r"HashSet")),
+    ("RandomState", re.compile(r"RandomState")),
     ("rand::", re.compile(r"rand::")),
 ]
 WORD_RULES = ["unsafe"]
@@ -70,7 +74,15 @@ def has_word(text, word):
             return True
         start = text.find(word, start + 1)
     return False
-FORBIDDEN_STD_MODULES = {"fs", "net", "thread", "time", "path", "env", "process", "os"}
+# std modules core code may name. Anything else (fs, net, thread, io, env, process,
+# os, path, sync, hash, prelude, ...) fails. Extend only with a D-n.
+STD_ALLOWED = {
+    "any", "array", "ascii", "borrow", "boxed", "cell", "char", "clone", "cmp",
+    "collections", "convert", "default", "error", "f32", "f64", "fmt", "hint", "i8",
+    "i16", "i32", "i64", "i128", "isize", "iter", "marker", "mem", "num", "ops",
+    "option", "primitive", "rc", "result", "slice", "str", "string", "u8", "u16",
+    "u32", "u64", "u128", "usize", "vec",
+}
 RAW_STR = re.compile(r'(?:b|c)?r(#*)"')
 
 
@@ -149,8 +161,10 @@ def tokenize(src):
             if m:
                 toks.append(("lit", "", line))
                 i += m.end()
-            else:  # lifetime or label
+            else:  # lifetime or label, possibly raw ('r#name)
                 j = i + 1
+                if src.startswith("r#", j):
+                    j += 2
                 while j < n and is_ident_char(src[j]):
                     j += 1
                 toks.append(("lifetime", src[i:j], line))
@@ -248,10 +262,12 @@ def std_tail_forbidden(tail):
         return "import or re-export of std itself"
     if tail[0] == "*":
         return "glob import of std"
-    if tail[0] == "time" and len(tail) >= 2 and tail[1] == "Duration":
-        return None
-    if tail[0] in FORBIDDEN_STD_MODULES:
-        return "path through std::%s" % tail[0]
+    if tail[0] == "time":
+        if len(tail) >= 2 and tail[1] == "Duration":
+            return None
+        return "std::time other than std::time::Duration"
+    if tail[0] not in STD_ALLOWED:
+        return "std::%s is not in the allowlist of pure std modules" % tail[0]
     return None
 
 
@@ -261,8 +277,6 @@ def check_path(segs, alias, line, report):
     while "self" in segs[1:]:
         k = segs.index("self", 1)
         segs = segs[:k] + segs[k + 1:]
-    if segs and segs[-1] == "include" and (len(segs) == 1 or segs[0] in ("std", "core", "alloc")):
-        report(line, "use of an include macro (use %s)" % "::".join(segs))
     for k, seg in enumerate(segs):
         if seg == "std":
             why = std_tail_forbidden(segs[k + 1:])
@@ -283,21 +297,14 @@ def is_use_item(vals, idx):
 
 def scan_tokens(toks, report):
     vals = [(k, v) for k, v, _ in toks]
-    in_use = set()
-    for idx, (kind, val, _line) in enumerate(toks):
-        if is_use_item(vals, idx):
-            j = idx + 1
-            while j < len(vals) and vals[j] != ("punct", ";"):
-                in_use.add(j)
-                j += 1
     for idx, (kind, val, line) in enumerate(toks):
         nxt = vals[idx + 1] if idx + 1 < len(vals) else ("eof", "")
         if kind == "ident" and val == "unsafe":
             report(line, "unsafe")
         if kind == "ident" and val == "extern" and nxt == ("ident", "crate"):
             report(line, "extern crate")
-        if kind in ("ident", "rawident") and val == "include" and nxt == ("punct", "!"):
-            report(line, "include!")
+        if kind in ("ident", "rawident") and val == "include":
+            report(line, "identifier include (include! under any name)")
         if kind == "punct" and val == "#":
             j = idx + 1
             if j < len(vals) and vals[j] == ("punct", "!"):
@@ -318,12 +325,14 @@ def scan_tokens(toks, report):
             for segs, alias, l2 in UseParser(toks, idx + 1).tree([]):
                 check_path(segs, alias, l2, report)
         # std :: <module> anywhere, whatever comes before it.
-        if kind in ("ident", "rawident") and val == "std" and idx not in in_use:
+        if kind in ("ident", "rawident") and val == "std":
             if nxt == ("punct", "::") and idx + 2 < len(vals):
                 tail = [vals[idx + 2][1]]
                 if idx + 4 < len(vals) and vals[idx + 3] == ("punct", "::"):
                     tail.append(vals[idx + 4][1])
-                if vals[idx + 2][0] in ("ident", "rawident") or tail[0] == "*":
+                # `std::{..}` and `std::time::{..}` only occur in use trees, judged there.
+                group = tail[0] == "{" or (tail[0] == "time" and tail[1:] == ["{"])
+                if not group and (vals[idx + 2][0] in ("ident", "rawident") or tail[0] == "*"):
                     why = std_tail_forbidden(tail)
                     if why:
                         report(line, why)
@@ -350,6 +359,11 @@ def main():
             def report(line, what, path=path):
                 problems.append("%s:%d: %s" % (path, line, what))
 
+            code = text[1:] if text.startswith("\ufeff") else text
+            if code.startswith("#!") and not code[2:].lstrip().startswith("["):
+                nl = code.find("\n")
+                code = "" if nl < 0 else code[nl:]
+            text = code
             for lineno, raw in enumerate(text.split("\n"), start=1):
                 if raw.lstrip().startswith("//"):
                     continue
@@ -359,10 +373,6 @@ def main():
                 for word in WORD_RULES:
                     if has_word(raw, word):
                         report(lineno, "forbidden word %s: %s" % (word, raw.strip()))
-            code = text[1:] if text.startswith("\ufeff") else text
-            if code.startswith("#!") and not code.startswith("#!["):
-                nl = code.find("\n")
-                code = "" if nl < 0 else code[nl:]
             scan_tokens(tokenize(code), report)
     if problems:
         print("forbidden in emberkv-core:", file=sys.stderr)
@@ -497,6 +507,14 @@ self_test() {
         'pub fn p() -> impl std::fmt::Debug + use<> { std::time::UNIX_EPOCH.elapsed() }'
         'use core::include as inc;'
         'use include as load;'
+        $'use std::prelude::v1 as prelude;\nuse prelude::include as load;'
+        'use core::prelude::v1::include as load;'
+        $'pub fn p<\'r#use>(_x: &\'r#use u8) -> bool { std::time::UNIX_EPOCH.elapsed().is_ok() }'
+        'fn f() { let _ = std::io::stdin(); }'
+        'use std::io::Read;'
+        'use std::sync::Mutex;'
+        'use std::hash::RandomState;'
+        'use std::{collections::BTreeMap, io};'
         $'\xef\xbb\xbfuse std::{fs};'
         $'#!/usr/bin/env rust-script\nuse std::{fs};'
         'extern crate std as s;'
@@ -524,6 +542,17 @@ self_test() {
     ln -s "$tmp/does-not-exist.rs" "$tmp/broken/io.rs"
     expect_fail "broken symlink" "$tmp/broken"
     expect_fail "missing directory" "$tmp/does-not-exist"
+    # BOM and shebang really at the start of a file, and `#! [` (an inner attribute).
+    mkdir -p "$tmp/bom" "$tmp/shebang" "$tmp/attrspace"
+    printf '\xef\xbb\xbfuse std::{fs};\n' > "$tmp/bom/lib.rs"
+    expect_fail "BOM before use" "$tmp/bom"
+    printf '#!/usr/bin/env rust-script\nuse std::{fs};\n' > "$tmp/shebang/lib.rs"
+    expect_fail "shebang before use" "$tmp/shebang"
+    printf '#! [allow(unused_imports)] use std::{fs};\n' > "$tmp/attrspace/lib.rs"
+    expect_fail "inner attribute with a space" "$tmp/attrspace"
+    mkdir -p "$tmp/bomclean"
+    printf '\xef\xbb\xbf// Example: std::fs\npub fn f() {}\n' > "$tmp/bomclean/lib.rs"
+    expect_pass "BOM before a // comment" "$tmp/bomclean"
 
     # Clean code must pass: comments, strings, lookalike names, other std modules.
     mkdir -p "$tmp/clean"
@@ -566,14 +595,13 @@ pub const TICK2: Tick = Tick::from_millis(2);
 pub const CTRL: [char; 2] = ['\x1b','\x7f'];
 #[cfg(path)]
 pub fn cfg_named_path() {}
-mod local {
-    pub fn include() -> bool {
-        true
-    }
+pub const SELF_SRC: &str = include_str!("lib.rs");
+use std::rc::Rc;
+pub fn shared() -> Rc<u8> {
+    Rc::new(1)
 }
-use local::include;
-pub fn call_include() -> bool {
-    include()
+pub fn fmt_size(f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "{}", core::mem::size_of::<u64>())
 }
 pub fn captures<'a>(x: &'a u8) -> impl Copy + use<'a> {
     *x
@@ -596,7 +624,7 @@ pub struct r#use {
 }
 macro_rules! import_std {
     ($name:ident) => {
-        use std::{$name};
+        use core::{$name};
     };
 }
 import_std!(fmt);
