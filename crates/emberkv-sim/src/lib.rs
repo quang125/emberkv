@@ -155,4 +155,9 @@ use emberkv_hash as _;
 use emberkv_proto as _;
 
 pub mod checker;
+pub mod harness;
 pub mod model;
+pub mod runner;
+pub mod scenario;
+pub mod toy;
+pub mod workload;
