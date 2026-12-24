@@ -25,3 +25,30 @@
 
 - `scripts/check.sh` và `scripts/sim.sh quick` vì nhánh chưa có hai script.
 - INV-13 ở cấp `Runner`. Phép so thực nghiệm trong lượt này bao phủ ảnh đĩa của `SimDisk` sau crash.
+## Review lại lần 2
+
+- **Commit:** `acbb96fb1cafdb02441d8089d59eb5a7e6efe1aa` (`T-1.6: fix review keep earlier pending writes over a later synced write, tag tokens with their disk, tighten holes test, forget fully trimmed writes`)
+- **Cổng chạy lại:** `cargo fmt --all -- --check` đạt, `cargo clippy --workspace --all-targets -- -D warnings` đạt, `cargo test --workspace` đạt 107 test, trong đó có 45 test `SimDisk`, và `scripts/lint-core.sh` trả `LINT OK`.
+- **Kết luận:** CHẶN
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | CHẶN | [disk.rs:358](crates/emberkv-sim/src/disk.rs:358) | Khi cùng một `Sync` phủ hai lần ghi chồng nhau, `complete_sync` áp chúng theo thứ tự hoàn tất. Lần ghi nộp trước có thể ghi đè lần nộp sau, làm đổi dữ liệu đang đọc được ngay khi `Sync` hoàn tất. Ca này qua trên `a4ada8f` và trượt trên `acbb96f`. | Nộp A (`0x11`) rồi B (`0x22`) vào cùng khối tại offset 0. Hoàn tất B rồi A, sau đó nộp và hoàn tất một `Sync` phủ cả hai. Trước `Sync`, `read` thấy `0x22`. Ngay sau `Sync` và sau crash với `lose_pct = 100`, mã hiện tại trả `0x11`. Kết quả cần giữ là `0x22`. |
+| 2 | NÊN SỬA | [disk.rs:468](crates/emberkv-sim/src/disk.rs:468) | `trim` quét lại danh sách khối của cùng một lần ghi sau mỗi khối bị bỏ. Chi phí quét tăng theo bình phương số khối khi trim toàn bộ một lần ghi lớn. | Nộp và hoàn tất một lần ghi 32.768 khối từ `SEG_BASE`, rồi đo riêng `trim` toàn vùng ở chế độ `--release`. Lượt đo mất khoảng 136 ms trên `acbb96f` và 5,4 ms trên `a4ada8f`. |
+| 3 | NÊN SỬA | [disk.rs:804](crates/emberkv-sim/src/disk.rs:804) | `ac5_holes` kiểm tỷ lệ áp gộp nên có thể bỏ lọt sai lệch theo vị trí, dù hợp đồng quy định xác suất `1/2` cho từng khúc 512 byte. | Trên bản sao, vẫn rút RNG cho mỗi khúc nhưng luôn áp khúc đầu và luôn bỏ khúc thứ hai của mỗi khối, giữ nguyên quyết định RNG ở các khúc còn lại. `cargo test -p emberkv-sim --lib disk::tests` vẫn qua cả 45 test. |
+| 4 | GHI CHÚ | [disk.rs:477](crates/emberkv-sim/src/disk.rs:477), [disk.rs:508](crates/emberkv-sim/src/disk.rs:508) | Sau khi A bị trim hết, crash vẫn rút RNG cho A nếu A chỉ mới nộp. Nếu A đã hoàn tất trước `trim`, mục theo dõi bị xoá và crash bỏ qua lượt rút đó. Chi tiết này đổi mẫu rách của B. Hợp đồng chưa nói rõ lần ghi đã bị trim hết có còn nhận số phận khi crash hay không. | Nộp A tại `SEG_BASE`, trim hết A, rồi nộp và hoàn tất B ở khối kế tiếp. Crash với seed `7` và `holes_pct = 100`. Nếu hoàn tất A trước `trim`, B áp các khúc theo mẫu `11110111`. Nếu A chỉ mới nộp, mẫu là `01001001`. |
+
+### Đã kiểm những gì
+
+- Đọc `git log --oneline a4ada8f..HEAD` và `git show` của commit trong khoảng này. Đối chiếu toàn bộ T-1.6 với Hợp đồng, 12 tiêu chí Nghiệm thu và mục 3–4 của `docs/sim.md`.
+- Chạy lại cả bốn phát hiện cũ. Khi `Sync` chỉ phủ B, A vẫn phủ `stable` nếu đã hoàn tất và vẫn nhận số phận khi crash nếu chưa hoàn tất. Hai loại token ngoại lai trùng số thứ tự đều gây panic trước khi đổi trạng thái, và token thật vẫn dùng được. Biến thể `4/9` và `5/9` đều bị `ac5_holes` bắt. Sau 10.000 vòng ghi, hoàn tất và trim cùng một khối tại `SEG_BASE`, khối đọc ra 0, `is_stable` trả `true` và `pending_writes` bằng 0.
+- Kiểm thêm `Sync` hoàn tất ngược thứ tự sau khi trim một phần rồi ghi lại, token cũ sau crash, đọc không căn lề, biên đĩa thưa sát giới hạn `u64` và dấu INV-10 tại ranh giới `SEG_BASE`.
+- So ảnh đĩa sau crash từ hai tiến trình độc lập với các seed `0`, `1`, `42` và `u64::MAX`. Mỗi cặp cùng seed giống từng byte, kể cả khi một tiến trình tạo thêm 500 đĩa trước ca thử. Ảnh của seed `0` và `1` khác nhau.
+- Soát R4 theo D-21 tại `97fa663`, gồm macro, lời gọi qua kiểu suy luận và phụ thuộc của `emberkv-core`. Mọi thử nghiệm chạy trên bản sao trong `/tmp`. Worktree sạch khi kết thúc.
+
+### Chưa kiểm được
+
+- `scripts/check.sh` và `scripts/sim.sh quick` vì hai script chưa có trên nhánh này.
+- INV-13 ở cấp `Runner` vì nhánh chưa có `Runner`. Phép so tất định trong lượt này bao phủ ảnh đĩa của `SimDisk` sau crash.
