@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use emberkv_core::api::DiskView;
 use emberkv_core::consts::{BLOCK, SEG_BASE};
@@ -42,13 +43,27 @@ const HOLE_APPLY_DEN: u32 = 2;
 const _: () = assert!(BLOCK_USIZE.is_multiple_of(TEAR_UNIT));
 const _: () = assert!(SEG_BASE.is_multiple_of(BLOCK_U64));
 
+/// Source of `SimDisk` identities. An identity only lets a disk recognise its own tokens;
+/// it never affects what a disk does or the random numbers it uses (INV-13).
+static NEXT_DISK_ID: AtomicU64 = AtomicU64::new(0);
+
 /// Opaque handle of a submitted write, given back to [`SimDisk::complete_write`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WriteToken(u64);
+pub struct WriteToken {
+    /// Identity of the issuing disk.
+    disk: u64,
+    /// Write id on that disk.
+    id: u64,
+}
 
 /// Opaque handle of a submitted sync, given back to [`SimDisk::complete_sync`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SyncToken(u64);
+pub struct SyncToken {
+    /// Identity of the issuing disk.
+    disk: u64,
+    /// Sync id on that disk.
+    id: u64,
+}
 
 /// Chances, in percent, of the fates of a pending write at a crash. The three fields add
 /// up to at most 100; the rest is the chance of the write being applied whole.
@@ -99,8 +114,8 @@ impl CrashProfile {
 struct PendingWrite {
     /// Index of the first block written.
     first_block: u64,
-    /// Bytes per block. `None` once the block is dropped: trimmed, or overwritten by a
-    /// later write that became durable first. A dropped block is never applied.
+    /// Bytes per block. `None` once the block is trimmed; a trimmed block is never
+    /// applied.
     blocks: Vec<Option<Box<[u8]>>>,
     /// Completion sequence number; `None` while only submitted.
     done_seq: Option<u64>,
@@ -122,15 +137,23 @@ impl PendingWrite {
             *slot = None;
         }
     }
+
+    /// True when every block of this write has been trimmed.
+    fn is_empty(&self) -> bool {
+        self.blocks.iter().all(Option::is_none)
+    }
 }
 
 /// Simulated disk of one shard (docs/sim.md section 3).
 pub struct SimDisk {
+    /// Identity carried by the tokens of this disk.
+    id: u64,
     /// File size in bytes, a multiple of `BLOCK`.
     size: u64,
     /// Durable bytes by block index; each entry is `BLOCK` bytes.
     stable: BTreeMap<u64, Box<[u8]>>,
-    /// Pending writes by write id; ids grow with submission order.
+    /// Pending writes by write id; ids grow with submission order. A completed write
+    /// whose blocks are all trimmed is forgotten.
     pending: BTreeMap<u64, PendingWrite>,
     /// For each block, the ids of the pending writes that touch it, ascending.
     /// Trimmed parts are not listed; a block with no pending write has no entry.
@@ -179,6 +202,7 @@ impl SimDisk {
             "SimDisk size {size} is not a multiple of BLOCK"
         );
         SimDisk {
+            id: NEXT_DISK_ID.fetch_add(1, Ordering::Relaxed),
             size,
             stable: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -263,17 +287,22 @@ impl SimDisk {
                 done_seq: None,
             },
         );
-        Ok(WriteToken(id))
+        Ok(WriteToken { disk: self.id, id })
     }
 
     /// Completes a write: from now on reads see its data.
     ///
     /// # Panics
     ///
-    /// Panics on a token this disk never issued, a token already completed, or a token
-    /// issued before the last crash (programming errors).
+    /// Panics on a token of another disk, a token this disk never issued, a token
+    /// already completed, or a token issued before the last crash (programming errors).
     pub fn complete_write(&mut self, token: WriteToken) {
-        let id = token.0;
+        let WriteToken { disk, id } = token;
+        assert!(
+            disk == self.id,
+            "WriteToken from another SimDisk: disk {disk}, this disk {}",
+            self.id
+        );
         assert!(id < self.next_write, "unknown WriteToken {id}");
         assert!(
             id >= self.run_first_write,
@@ -284,6 +313,11 @@ impl SimDisk {
             .get_mut(&id)
             .filter(|w| w.done_seq.is_none())
             .unwrap_or_else(|| panic!("WriteToken already used: {id}"));
+        if w.is_empty() {
+            // Trimmed whole before it completed: nothing left to read or make durable.
+            self.pending.remove(&id);
+            return;
+        }
         let seq = self.next_done;
         self.next_done += 1;
         w.done_seq = Some(seq);
@@ -295,7 +329,7 @@ impl SimDisk {
         let id = self.next_sync;
         self.next_sync += 1;
         self.syncs.insert(id, self.next_done);
-        SyncToken(id)
+        SyncToken { disk: self.id, id }
     }
 
     /// Completes a sync: makes durable every write completed before the matching
@@ -303,10 +337,15 @@ impl SimDisk {
     ///
     /// # Panics
     ///
-    /// Panics on a token this disk never issued, a token already completed, or a token
-    /// issued before the last crash (programming errors).
+    /// Panics on a token of another disk, a token this disk never issued, a token
+    /// already completed, or a token issued before the last crash (programming errors).
     pub fn complete_sync(&mut self, token: SyncToken) {
-        let id = token.0;
+        let SyncToken { disk, id } = token;
+        assert!(
+            disk == self.id,
+            "SyncToken from another SimDisk: disk {disk}, this disk {}",
+            self.id
+        );
         assert!(id < self.next_sync, "unknown SyncToken {id}");
         assert!(
             id >= self.run_first_sync,
@@ -322,12 +361,11 @@ impl SimDisk {
         }
     }
 
-    /// Moves the pending write `id` into `stable`.
+    /// Moves the pending write `id` into `stable` and stops tracking it.
     ///
-    /// Earlier pending writes lose their bytes in the blocks this write holds: whatever
-    /// their fate, this later write covers those blocks in every read and every crash.
-    /// They stay listed in `touching`, so the blocks are not stable until they are
-    /// durable too.
+    /// Other pending writes are left alone, earlier ones included: reads still overlay
+    /// `stable` with every completed pending write in submission order, and a crash
+    /// still gives each pending write its fate on top of `stable`.
     fn make_durable(&mut self, id: u64) {
         let Some(w) = self.pending.remove(&id) else {
             return;
@@ -336,24 +374,17 @@ impl SimDisk {
             self.completed.remove(&seq);
         }
         for (b, bytes) in (w.first_block..).zip(w.blocks) {
-            let Some(ids) = self.touching.get_mut(&b) else {
+            // A trimmed block is neither listed in `touching` nor applied.
+            let Some(bytes) = bytes else {
                 continue;
             };
-            let Some(pos) = ids.iter().position(|&x| x == id) else {
-                continue;
-            };
-            ids.remove(pos);
-            if let Some(bytes) = bytes {
-                for earlier in &ids[..pos] {
-                    if let Some(e) = self.pending.get_mut(earlier) {
-                        e.drop_block(b);
-                    }
+            if let Some(ids) = self.touching.get_mut(&b) {
+                ids.retain(|&x| x != id);
+                if ids.is_empty() {
+                    self.touching.remove(&b);
                 }
-                self.stable.insert(b, bytes);
             }
-            if ids.is_empty() {
-                self.touching.remove(&b);
-            }
+            self.stable.insert(b, bytes);
         }
     }
 
@@ -429,11 +460,24 @@ impl SimDisk {
             self.stable.remove(&b);
         }
         let touched: Vec<u64> = self.touching.range(first..end).map(|(&b, _)| b).collect();
+        let mut emptied = BTreeSet::new();
         for b in touched {
             for id in self.touching.remove(&b).unwrap_or_default() {
                 if let Some(w) = self.pending.get_mut(&id) {
                     w.drop_block(b);
+                    if w.is_empty() {
+                        emptied.insert(id);
+                    }
                 }
+            }
+        }
+        // A completed write with nothing left can no longer be read, made durable or
+        // completed again: forget it, so trims keep memory bounded. A write that is only
+        // submitted stays until `complete_write`, which then forgets it.
+        for id in emptied {
+            if let Some(seq) = self.pending.get(&id).and_then(|w| w.done_seq) {
+                self.pending.remove(&id);
+                self.completed.remove(&seq);
             }
         }
         let unmarked: Vec<u64> = self.marks.range(first..end).copied().collect();
@@ -741,7 +785,7 @@ mod tests {
     // over 100 seeds at least one result is not a prefix.
     #[test]
     fn ac5_holes() {
-        let blocks = 4;
+        let blocks = 16;
         let mut non_prefix = 0;
         let mut applied = 0;
         let mut total = 0;
@@ -765,9 +809,14 @@ mod tests {
         }
         assert!(non_prefix > 0);
         assert!(split_pairs > 0);
-        // Each piece is applied with probability one half: 3200 pieces, about 1600 applied.
+        // Each piece is applied with probability one half. With n = 12 800 pieces the
+        // count is binomial with mean n/2 and standard deviation sqrt(n)/2 (about 57):
+        // accept 4.5 standard deviations around the mean, [6146, 6654]. A probability
+        // of 4/9 or 5/9 would put the mean about 8 standard deviations outside.
+        assert_eq!(total, 12_800);
+        let tolerance = total.isqrt() * 9 / 4;
         assert!(
-            (total * 2 / 5..=total * 3 / 5).contains(&applied),
+            (total / 2 - tolerance..=total / 2 + tolerance).contains(&applied),
             "{applied} of {total}"
         );
     }
@@ -1086,36 +1135,97 @@ mod tests {
         }
     }
 
-    // A later write made durable while an earlier write to the same block is still
-    // pending: reads and crashes keep showing the later write, and the region is not
-    // stable until the earlier write is durable too.
-    #[test]
-    fn durable_later_write_shadows_earlier_pending_write() {
-        for profile in [APPLY_ALL, LOSE_ALL, TORN_ALL, HOLES_ALL] {
-            let mut d = disk();
-            let a = d.submit_write(0, &fill(1, 0x11)).unwrap();
-            let b = d.submit_write(0, &fill(1, 0x22)).unwrap();
-            d.complete_write(b);
-            let s = d.submit_sync();
-            d.complete_write(a);
-            d.complete_sync(s);
-            assert!(all(&read_blocks(&d, 0, 1), 0x22));
-            assert!(!d.is_stable(0, BU));
-            d.crash(&mut Rng::new(7), &profile);
-            assert!(all(&read_blocks(&d, 0, 1), 0x22), "{profile:?}");
-        }
-
+    /// The review case: A (`0x11`) then B (`0x22`) submitted to block 0; B completes, a
+    /// sync is submitted, A completes when `complete_a`, then the sync completes. Only B
+    /// is durable; A is still pending.
+    fn only_later_write_durable(complete_a: bool) -> SimDisk {
         let mut d = disk();
         let a = d.submit_write(0, &fill(1, 0x11)).unwrap();
         let b = d.submit_write(0, &fill(1, 0x22)).unwrap();
         d.complete_write(b);
         let s = d.submit_sync();
-        d.complete_write(a);
+        if complete_a {
+            d.complete_write(a);
+        }
         d.complete_sync(s);
+        d
+    }
+
+    // Reads are `stable` (now B) overlaid with the completed pending writes (A), so they
+    // show A; a crash that applies A whole puts A on top of B.
+    #[test]
+    fn completed_earlier_write_overlays_later_durable_write() {
+        let mut d = only_later_write_durable(true);
+        assert!(all(&read_blocks(&d, 0, 1), 0x11));
+        assert!(all(&d.read_at(0, BU), 0x11));
+        assert!(!d.is_stable(0, BU));
+        d.crash(&mut Rng::new(7), &APPLY_ALL);
+        assert!(all(&read_blocks(&d, 0, 1), 0x11));
+        assert!(d.is_stable(0, BU));
+    }
+
+    // Before A completes, reads show the durable B; A's crash fate still lands on B.
+    #[test]
+    fn earlier_pending_write_gets_its_fate_over_later_durable_write() {
+        for complete_a in [false, true] {
+            let before = if complete_a { 0x11 } else { 0x22 };
+            let d = only_later_write_durable(complete_a);
+            assert!(all(&read_blocks(&d, 0, 1), before));
+
+            let mut d = only_later_write_durable(complete_a);
+            d.crash(&mut Rng::new(7), &LOSE_ALL);
+            assert!(all(&read_blocks(&d, 0, 1), 0x22), "lose, {complete_a}");
+
+            let mut d = only_later_write_durable(complete_a);
+            d.crash(&mut Rng::new(7), &APPLY_ALL);
+            assert!(all(&read_blocks(&d, 0, 1), 0x11), "apply, {complete_a}");
+
+            for seed in 0..20 {
+                let mut d = only_later_write_durable(complete_a);
+                d.crash(&mut Rng::new(seed), &TORN_ALL);
+                let buf = read_blocks(&d, 0, 1);
+                let torn = buf.iter().take_while(|&&x| x == 0x11).count();
+                assert!(all(&buf[torn..], 0x22), "torn, seed {seed}");
+                assert!(
+                    torn % PIECE == 0 && (PIECE..BU).contains(&torn),
+                    "seed {seed}"
+                );
+
+                let mut d = only_later_write_durable(complete_a);
+                d.crash(&mut Rng::new(seed), &HOLES_ALL);
+                for c in read_blocks(&d, 0, 1).chunks(PIECE) {
+                    assert!(all(c, 0x11) || all(c, 0x22), "holes, seed {seed}");
+                }
+            }
+        }
+    }
+
+    // A later sync that covers A makes A the durable content.
+    #[test]
+    fn sync_of_earlier_write_after_later_one_leaves_earlier_bytes() {
+        let mut d = only_later_write_durable(true);
         let s = d.submit_sync();
         d.complete_sync(s);
         assert!(d.is_stable(0, BU));
+        assert!(all(&read_blocks(&d, 0, 1), 0x11));
+        d.crash(&mut Rng::new(7), &LOSE_ALL);
+        assert!(all(&read_blocks(&d, 0, 1), 0x11));
+    }
+
+    // The mirror case: A durable, B completed and pending. Reads show B; losing B leaves A.
+    #[test]
+    fn completed_later_write_overlays_earlier_durable_write() {
+        let mut d = disk();
+        let a = d.submit_write(0, &fill(1, 0x11)).unwrap();
+        let b = d.submit_write(0, &fill(1, 0x22)).unwrap();
+        d.complete_write(a);
+        let s = d.submit_sync();
+        d.complete_write(b);
+        d.complete_sync(s);
         assert!(all(&read_blocks(&d, 0, 1), 0x22));
+        assert!(!d.is_stable(0, BU));
+        d.crash(&mut Rng::new(7), &LOSE_ALL);
+        assert!(all(&read_blocks(&d, 0, 1), 0x11));
     }
 
     // Each fate is drawn with its profile percentage.
@@ -1272,12 +1382,44 @@ mod tests {
     #[test]
     #[should_panic(expected = "unknown WriteToken")]
     fn complete_write_unknown_panics() {
-        let mut other = disk();
-        let _ = other.submit_write(SEG, &fill(1, NEW)).unwrap();
-        let t = other.submit_write(SEG + B, &fill(1, NEW)).unwrap();
         let mut d = disk();
-        let _ = d.submit_write(SEG, &fill(1, NEW)).unwrap();
-        d.complete_write(t);
+        let t = d.submit_write(SEG, &fill(1, NEW)).unwrap();
+        d.complete_write(WriteToken { id: t.id + 1, ..t });
+    }
+
+    // A token of another disk panics even when its write id is pending on this disk.
+    #[test]
+    #[should_panic(expected = "WriteToken from another SimDisk")]
+    fn complete_write_with_token_of_other_disk_panics() {
+        let mut other = disk();
+        let foreign = other.submit_write(SEG, &fill(1, OLD)).unwrap();
+        let mut d = disk();
+        let own = d.submit_write(SEG, &fill(1, NEW)).unwrap();
+        assert_eq!(foreign.id, own.id);
+        d.complete_write(foreign);
+    }
+
+    // The foreign write token was refused before it changed anything.
+    #[test]
+    fn token_of_other_disk_changes_nothing() {
+        let mut other = disk();
+        let foreign_w = other.submit_write(SEG, &fill(1, OLD)).unwrap();
+        other.complete_write(foreign_w);
+        let foreign_s = other.submit_sync();
+        let mut d = disk();
+        let _own = d.submit_write(SEG, &fill(1, NEW)).unwrap();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            d.complete_write(foreign_w);
+        }));
+        assert!(caught.is_err());
+        assert!(all(&read_blocks(&d, SEG, 1), 0));
+        let own_t2 = d.submit_write(SEG + B, &fill(1, NEW)).unwrap();
+        d.complete_write(own_t2);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            d.complete_sync(foreign_s);
+        }));
+        assert!(caught.is_err());
+        assert!(!d.is_stable(SEG + B, BU));
     }
 
     #[test]
@@ -1301,12 +1443,56 @@ mod tests {
     #[test]
     #[should_panic(expected = "unknown SyncToken")]
     fn complete_sync_unknown_panics() {
-        let mut other = disk();
-        let _ = other.submit_sync();
-        let s = other.submit_sync();
         let mut d = disk();
-        let _ = d.submit_sync();
-        d.complete_sync(s);
+        let s = d.submit_sync();
+        d.complete_sync(SyncToken { id: s.id + 1, ..s });
+    }
+
+    // A sync token of another disk panics even when its sync id is pending on this disk.
+    #[test]
+    #[should_panic(expected = "SyncToken from another SimDisk")]
+    fn complete_sync_with_token_of_other_disk_panics() {
+        let mut other = disk();
+        let foreign = other.submit_sync();
+        let mut d = disk();
+        completed_write(&mut d, SEG, &fill(1, NEW));
+        let own = d.submit_sync();
+        assert_eq!(foreign.id, own.id);
+        d.complete_sync(foreign);
+    }
+
+    // Trimming completed writes whole leaves nothing tracked behind.
+    #[test]
+    fn trim_forgets_completed_writes_trimmed_whole() {
+        let mut d = disk();
+        for _ in 0..10_000 {
+            completed_write(&mut d, SEG, &fill(1, NEW));
+            d.trim(SEG, B);
+        }
+        assert_eq!(d.pending.len(), 0);
+        assert!(d.completed.is_empty());
+        assert!(d.touching.is_empty());
+
+        // Trimmed before completion: kept until complete_write, then forgotten; the
+        // token is then used up.
+        let t = d.submit_write(SEG, &fill(2, NEW)).unwrap();
+        d.trim(SEG, 2 * B);
+        assert_eq!(d.pending.len(), 1);
+        d.complete_write(t);
+        assert_eq!(d.pending.len(), 0);
+        assert!(d.completed.is_empty());
+        let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            d.complete_write(t);
+        }));
+        assert!(again.is_err());
+
+        // A write trimmed in part is kept, with only its other block.
+        completed_write(&mut d, SEG, &fill(2, NEW));
+        d.trim(SEG, B);
+        assert_eq!(d.pending.len(), 1);
+        assert!(all(&read_blocks(&d, SEG + B, 1), NEW));
+        assert!(d.is_stable(0, usize::try_from(SEG).unwrap() + BU));
+        assert!(all(&read_blocks(&d, 0, 1), 0));
     }
 
     // Tokens issued after a crash work as usual.
