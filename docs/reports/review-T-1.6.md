@@ -52,3 +52,31 @@
 
 - `scripts/check.sh` và `scripts/sim.sh quick` vì hai script chưa có trên nhánh này.
 - INV-13 ở cấp `Runner` vì nhánh chưa có `Runner`. Phép so tất định trong lượt này bao phủ ảnh đĩa của `SimDisk` sau crash.
+## Review lại lần 3
+
+- **Commit:** `b530af6af8af6d4ae0187d787ea38b0f850b035f` (`T-1.6: fix review sync applies covered writes in submission order, linear trim, per-position holes test, no crash draw for fully trimmed writes`)
+- **Cổng chạy lại:** `cargo fmt --all -- --check` đạt. `cargo clippy --workspace --all-targets -- -D warnings` đạt. `cargo test --workspace` đạt 110 test, gồm 48 test `SimDisk`. `scripts/lint-core.sh` in `LINT OK`.
+- **Kết luận:** ĐẠT
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | NÊN SỬA | [disk.rs:829](crates/emberkv-sim/src/disk.rs:829) | `ac5_holes` gộp các khúc cùng vị trí qua 16 khối, nên vẫn bỏ lọt sai lệch xác suất chỉ xảy ra ở khối đầu của một lần ghi. | Giữ lượt rút RNG cho mọi khúc, nhưng luôn áp khúc 0 và luôn bỏ khúc 1 của **khối đầu tiên**. Cả 48 test `SimDisk` vẫn qua, dù hai khúc này lần lượt được áp 100/100 và 0/100 lần. |
+| 2 | NÊN SỬA | [disk.rs:1574](crates/emberkv-sim/src/disk.rs:1574) | Test về ghi bị trim hết chỉ so mẫu rách của lần ghi theo sau. Nó bỏ lọt lượt rút RNG cho một lần ghi bị trim hết ở cuối hàng, có thể làm đổi kết quả của lần crash kế tiếp khi dùng chung `Rng`. | Trên bản sao, thêm một lượt `profile.draw(rng)` cho mỗi lần ghi rỗng ở cuối hàng sau khi xử lý các lần ghi còn byte. Cả 48 test vẫn qua. Với seed `7`, nộp và hoàn tất B, rồi nộp A và trim hết A trước khi hoàn tất. Sau crash, mẫu của B vẫn là `11110111`, nhưng giá trị `rng.next_u64()` khác ca chỉ có B. |
+| 3 | NÊN SỬA | [disk.rs:393](crates/emberkv-sim/src/disk.rs:393) | `complete_sync` có chi phí bậc hai khi cùng một sync phủ nhiều lần ghi chồng nhau. Với mỗi lần ghi được làm bền, `retain` quét lại danh sách ID còn lại của khối. | Nộp và hoàn tất lần lượt 8.192, 16.384 và 32.768 lần ghi một khối vào offset 0, rồi hoàn tất một sync phủ tất cả. Trung vị của 5 lượt đo riêng `complete_sync` ở chế độ `--release` lần lượt khoảng 9,1 ms, 34,0 ms và 173,3 ms. |
+| 4 | NÊN SỬA | [disk.rs:488](crates/emberkv-sim/src/disk.rs:488) | Lần ghi bị trim hết trước khi hoàn tất vẫn giữ vùng cấp phát của `blocks` theo kích thước ban đầu. Phần cần giữ đến `complete_write` là thông tin để xác thực token. | Lặp 64 lần nộp ghi 4.096 khối tại `SEG_BASE` rồi trim hết ngay, giữ các token chưa hoàn tất. Đĩa đã bỏ toàn bộ dữ liệu và dấu INV-10, nhưng tổng vùng cấp phát của các `Vec` rỗng về dữ liệu vẫn là 4 MiB. |
+
+### Đã kiểm những gì
+
+- Đọc `git log --oneline 2f6b9cf..HEAD` và `git show` của commit sửa duy nhất. Đối chiếu toàn bộ Hợp đồng và 12 tiêu chí Nghiệm thu của T-1.6.
+- Chạy lại hai ca sync chồng lấn. Khi cùng một sync phủ A và B, nộp A (`0x11`) trước B (`0x22`) rồi hoàn tất B trước A cho kết quả `0x22` cả trước sync, sau sync và sau crash với `lose_pct = 100`. Khi chỉ B thuộc mốc sync và A hoàn tất sau lúc nộp sync, `read` và `read_at` đổi từ `0x22` sang `0x11` lúc sync hoàn tất. B đã vào `stable`, còn A vẫn chưa bền và tiếp tục phủ lên B. Nếu A vẫn chỉ mới nộp, nó vẫn có thể được áp khi crash.
+- Lập luận của agent về sync phù hợp với quy tắc lớp phủ trong spec. Một sync có thể đổi giá trị đọc khi lần ghi được chuyển vào `stable` đang che một lần ghi cũ hơn còn ở lớp phủ. Mô hình tham chiếu kiểm được cả hai trường hợp. Bỏ bước sắp theo thứ tự nộp làm trượt cả test ca cụ thể lẫn test mô hình. Biến thể chỉ làm bền khối đầu của mỗi lần ghi cũng bị test mô hình bắt. [Hợp đồng T-1.6](docs/stages/stage-1.md:304), [sim.md mục 3](docs/sim.md:48)
+- Hai loại token ngoại lai trùng số thứ tự đều gây panic trước khi đổi trạng thái, và token thật vẫn dùng được. Sau 10.000 vòng ghi, hoàn tất và trim tại `SEG_BASE`, khối đọc ra 0, `is_stable` trả `true` và `pending_writes` bằng 0. Ca trim 32.768 khối có trung vị khoảng 5,0 ms trên commit hiện tại, so với 128,8 ms trên `acbb96f`.
+- Các biến thể xác suất `4/9`, `5/9` và biến thể ép khúc đầu áp, khúc thứ hai bỏ ở **mọi** khối đều làm `ac5_holes` trượt. Với quyết định của người điều phối, seed `7` cho mẫu `11110111` và cùng trạng thái RNG sau crash dù lần ghi bị trim hết đã hoàn tất, chưa hoàn tất hay chưa từng tồn tại. Cũng đã kiểm ca lần ghi bị trim hết nằm cuối hàng và ca nó là lần ghi duy nhất.
+- Kiểm thêm sync hoàn tất ngược thứ tự sau trim một phần và ghi lại, dấu INV-10 khi lần ghi cắt qua `SEG_BASE`, token cũ sau crash, đọc không căn lề và biên đĩa thưa sát `u64::MAX`. So từng byte và trạng thái RNG với mô hình crash độc lập qua 101 seed. Ảnh đĩa từ hai tiến trình độc lập khớp với các seed `0`, `1`, `42` và `u64::MAX`, kể cả khi một tiến trình tạo thêm 500 đĩa.
+- Soát R4 bằng mắt theo D-21, gồm phụ thuộc, macro và lời gọi qua kiểu suy luận. Bản lint sau D-21 cũng trả `LINT OK` và `LINT SELF-TEST OK` trên bản sao. Mọi thử nghiệm chạy trong `/tmp`. Worktree sạch và `HEAD` giữ nguyên.
+
+### Chưa kiểm được
+
+- `scripts/check.sh`, `scripts/sim.sh quick` và INV-13 ở cấp `Runner`, vì nhánh này chưa có hai script và `Runner`. Phép so tính tất định ở lượt này bao phủ ảnh đĩa của `SimDisk` và trạng thái RNG sau crash.
