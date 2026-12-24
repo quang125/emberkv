@@ -261,7 +261,7 @@ def check_path(segs, alias, line, report):
     while "self" in segs[1:]:
         k = segs.index("self", 1)
         segs = segs[:k] + segs[k + 1:]
-    if segs and segs[-1] == "include" and segs[0] in ("std", "core", "alloc"):
+    if segs and segs[-1] == "include" and (len(segs) == 1 or segs[0] in ("std", "core", "alloc")):
         report(line, "use of an include macro (use %s)" % "::".join(segs))
     for k, seg in enumerate(segs):
         if seg == "std":
@@ -270,17 +270,15 @@ def check_path(segs, alias, line, report):
                 report(line, "%s (use %s)" % (why, "::".join(segs)))
 
 
-ITEM_START_BEFORE = {("punct", ";"), ("punct", "{"), ("punct", "}"), ("punct", "]"),
-                     ("punct", ")"), ("ident", "pub")}
-
-
 def is_use_item(vals, idx):
-    """True if the `use` token at idx starts a use declaration (not `impl T + use<..>`)."""
+    """True if the `use` keyword at idx starts a use declaration.
+
+    The only other use of the keyword is precise capturing, `impl T + use<..>`, which
+    is always followed by `<`; a use declaration never is.
+    """
     if vals[idx] != ("ident", "use"):
         return False
-    if idx + 1 < len(vals) and vals[idx + 1] == ("punct", "<"):
-        return False
-    return idx == 0 or vals[idx - 1] in ITEM_START_BEFORE
+    return not (idx + 1 < len(vals) and vals[idx + 1] == ("punct", "<"))
 
 
 def scan_tokens(toks, report):
@@ -361,7 +359,11 @@ def main():
                 for word in WORD_RULES:
                     if has_word(raw, word):
                         report(lineno, "forbidden word %s: %s" % (word, raw.strip()))
-            scan_tokens(tokenize(text), report)
+            code = text[1:] if text.startswith("\ufeff") else text
+            if code.startswith("#!") and not code.startswith("#!["):
+                nl = code.find("\n")
+                code = "" if nl < 0 else code[nl:]
+            scan_tokens(tokenize(code), report)
     if problems:
         print("forbidden in emberkv-core:", file=sys.stderr)
         for p in dict.fromkeys(problems):
@@ -494,6 +496,9 @@ self_test() {
         'use std::time::{Duration, Instant as Now};'
         'pub fn p() -> impl std::fmt::Debug + use<> { std::time::UNIX_EPOCH.elapsed() }'
         'use core::include as inc;'
+        'use include as load;'
+        $'\xef\xbb\xbfuse std::{fs};'
+        $'#!/usr/bin/env rust-script\nuse std::{fs};'
         'extern crate std as s;'
         '#[path = "io.inc"] mod io;'
         $'#[\npath = "../outside/moved.rs"] mod moved;'
