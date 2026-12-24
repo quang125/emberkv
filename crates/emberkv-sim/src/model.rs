@@ -95,8 +95,9 @@ struct Write {
     order: u64,
     effect: Effect,
     state: WriteState,
-    /// A GET returned the value of this PUT while it was still waiting for
-    /// its reply: an error reply afterwards is a contradiction.
+    /// A GET observation that only this write explains (its value, or a
+    /// NOT_FOUND nothing else explains) came while it was still waiting for its
+    /// reply: an error reply afterwards is a contradiction (`mark_if_proven`).
     seen: bool,
 }
 
@@ -267,8 +268,8 @@ fn candidates(list: &[Write], before: u64, scope: Scope) -> Cands {
 /// waiting for its reply is confirmed too: a durable write holds its key lock
 /// until it is answered (`docs/architecture.md` section 6.3), so a GET can only
 /// see it once it is committed. If its reply later carries an error code it
-/// still leaves the list (section 6.7, first rule), and when a GET returned its
-/// value that reply is reported as INV-6 (`Model::on_reply`).
+/// still leaves the list (section 6.7, first rule), and when a GET could only
+/// be explained by it that reply is reported as INV-6 (`mark_if_proven`).
 fn settle(list: &mut Vec<Write>, c: Cands, matched: Option<usize>) {
     let first_dropped = match matched {
         Some(m) => {
@@ -286,6 +287,33 @@ fn settle(list: &mut Vec<Write>, c: Cands, matched: Option<usize>) {
         if list[i].state == WriteState::Unknown {
             list.remove(i);
         }
+    }
+}
+
+/// An observation matched write `m`. If nothing but the effect of `m` explains
+/// it, mark `m` seen: should `m` still be waiting for its reply, an error reply
+/// afterwards is INV-6 (`Model::on_reply`). A write that is no longer waiting
+/// gets no reply, so its mark is never read; marking it anyway also covers a
+/// waiting write that an earlier GET already confirmed (`settle`). A value is
+/// explained only by its own PUT. A NOT_FOUND is explained otherwise when,
+/// with `m` taken out, the candidate set still holds "no write yet" or a
+/// write that reads NOT_FOUND at `wall_s`.
+fn mark_if_proven(list: &mut [Write], m: usize, rule: Rule, wall_s: u32, by_value: bool) {
+    if m >= list.len() {
+        return;
+    }
+    let proven = by_value || {
+        let rest: Vec<Write> = list
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != m)
+            .map(|(_, w)| w.clone())
+            .collect();
+        let c = candidates(&rest, rule.before, rule.scope);
+        !(c.none || (c.lo..c.end).any(|j| rest[j].reads_not_found(wall_s)))
+    };
+    if proven {
+        list[m].seen = true;
     }
 }
 
@@ -498,14 +526,14 @@ impl Model {
             if !allowed {
                 return Err(not_allowed("error code outside its allowed case"));
             }
-            // A GET already returned the value of this write, which now turns
-            // out to have no effect: the value of a write that got an error
-            // code was shown (section 6.7, INV-6).
+            // A GET already showed an effect only this write explains, and the
+            // write now turns out to have none: the effect of a write that got
+            // an error code was shown (section 6.7, INV-6).
             if seen {
                 return Err(violation(
                     INV_6,
                     format!(
-                        "{resp:?} for PUT request {req_no} on {:?} {}, whose value a GET already returned",
+                        "{resp:?} for write request {req_no} on {:?} {}, whose effect a GET already showed",
                         req.class,
                         show(&req.key)
                     ),
@@ -720,6 +748,7 @@ impl Model {
                     .find(|&i| list[i].reads_not_found(now.wall_s));
                 return match latest {
                     Some(i) => {
+                        mark_if_proven(list, i, rule, now.wall_s, false);
                         settle(list, c, Some(i));
                         Ok(())
                     }
@@ -811,13 +840,8 @@ impl Model {
                 format!("{}, expired at {deadline:?} <= wall_s {}", of(), now.wall_s),
             ));
         }
-        // Row 6: a candidate. A write still waiting for its reply is marked
-        // seen: an error reply afterwards contradicts this GET.
-        if let Some(w) = list.get_mut(i) {
-            if w.state == WriteState::Sent {
-                w.seen = true;
-            }
-        }
+        // Row 6: a candidate. Its value proves it took effect.
+        mark_if_proven(list, i, rule, now.wall_s, true);
         settle(list, c, Some(i));
         Ok(())
     }
@@ -2072,6 +2096,12 @@ mod tests {
         s.put_ok(Durable, K1, 1);
         let p = s.put(Durable, K1, 2);
         assert_eq!(s.reply(p, Response::ErrFull), Ok(()));
+        // A pending first write on its key, seen by value: "no write yet" does
+        // not explain a value.
+        let mut first = Sim::new();
+        let fp = first.put(Durable, K2, 1);
+        assert_eq!(first.get(Durable, K2, val(1)), Ok(()));
+        assert_eq!(inv(first.reply(fp, Response::ErrFull)), "INV-6");
         // Seen, then OK: fine.
         let p = s.put(Durable, K1, 3);
         assert_eq!(s.get(Durable, K1, val(3)), Ok(()));
@@ -2101,5 +2131,91 @@ mod tests {
         s.m.on_no_reply(d);
         assert_eq!(s.get(Cache, K1, Response::NotFound), Ok(()));
         assert_eq!(s.get(Cache, K1, val(1)), Ok(()));
+    }
+
+    // Round 4, finding 1: a NOT_FOUND that only a pending durable write can
+    // explain proves that write took effect; an error reply for it afterwards
+    // is INV-6.
+    #[test]
+    fn round4_1_not_found_proving_a_pending_write() {
+        // A pending DELETE over a live v1.
+        let mut s = Sim::new();
+        s.put_ok(Durable, K1, 1);
+        let d = s.del(Durable, K1);
+        assert_eq!(s.get(Durable, K1, Response::NotFound), Ok(()));
+        assert_eq!(inv(s.reply(d, Response::ErrFull)), "INV-6");
+
+        // A pending PUT v2 that expired by the time of the GET reply, over a live v1.
+        let mut s = Sim::new();
+        s.put_ok(Durable, K1, 1);
+        let p = s.send_full(put_op(Durable, K1, 2, 10), 1000, Phase::Ready, false);
+        let g = s.send_full(get_op(Durable, K1), 1000, Phase::Ready, false);
+        assert_eq!(s.reply_at(g, Response::NotFound, 1010), Ok(()));
+        assert_eq!(inv(s.reply_at(p, Response::ErrFull, 1010)), "INV-6");
+
+        // The pending write sits under an unknown chain and is still the only
+        // write that reads NOT_FOUND.
+        let mut s = Sim::new();
+        s.put_ok(Durable, K1, 1);
+        let d = s.del(Durable, K1);
+        let lost = s.put(Durable, K1, 3);
+        s.m.on_no_reply(lost);
+        assert_eq!(s.get(Durable, K1, Response::NotFound), Ok(()));
+        assert_eq!(inv(s.reply(d, Response::ErrFull)), "INV-6");
+    }
+
+    // Round 4, finding 1, controls: a NOT_FOUND that another state explains
+    // does not mark the pending write.
+    #[test]
+    fn round4_1_not_found_explained_otherwise_marks_nothing() {
+        // Durable DELETE on a key that is already empty.
+        let mut s = Sim::new();
+        let d = s.del(Durable, K1);
+        assert_eq!(s.get(Durable, K1, Response::NotFound), Ok(()));
+        assert_eq!(s.reply(d, Response::ErrFull), Ok(()));
+        assert_eq!(s.get(Durable, K1, Response::NotFound), Ok(()));
+        // Durable DELETE over a confirmed DELETE.
+        let mut s = Sim::new();
+        s.put_ok(Durable, K1, 1);
+        let d1 = s.del(Durable, K1);
+        assert_eq!(s.reply(d1, Response::Ok), Ok(()));
+        let d2 = s.del(Durable, K1);
+        assert_eq!(s.get(Durable, K1, Response::NotFound), Ok(()));
+        assert_eq!(s.reply(d2, Response::ErrFull), Ok(()));
+        // Expired PUT v2 over an expired v1.
+        let mut s = Sim::new();
+        let p1 = s.send_full(put_op(Durable, K1, 1, 5), 1000, Phase::Ready, false);
+        assert_eq!(s.reply_at(p1, Response::Ok, 1000), Ok(()));
+        let p2 = s.send_full(put_op(Durable, K1, 2, 10), 1000, Phase::Ready, false);
+        let g = s.send_full(get_op(Durable, K1), 1000, Phase::Ready, false);
+        assert_eq!(s.reply_at(g, Response::NotFound, 1010), Ok(()));
+        assert_eq!(s.reply_at(p2, Response::ErrFull, 1010), Ok(()));
+        // Cache loss during the run: an expired pending cache PUT over a live v1.
+        let mut s = Sim::new();
+        s.put_ok(Cache, K1, 1);
+        let p = s.send_full(put_op(Cache, K1, 2, 10), 1000, Phase::Ready, false);
+        let g = s.send_full(get_op(Cache, K1), 1000, Phase::Ready, false);
+        assert_eq!(s.reply_at(g, Response::NotFound, 1010), Ok(()));
+        assert_eq!(s.reply_at(p, Response::ErrFull, 1010), Ok(()));
+        let g = s.send_full(get_op(Cache, K1), 1010, Phase::Ready, false);
+        assert_eq!(s.reply_at(g, val(1), 1010), Ok(()));
+    }
+
+    // Round 4, finding 2: a DELETE sent outside Ready never takes effect,
+    // also through a crash before its reply.
+    #[test]
+    fn round4_2_delete_outside_ready_never_takes_effect() {
+        for phase in [Phase::Booting, Phase::Draining, Phase::Stopped] {
+            let mut s = Sim::new();
+            s.put_ok(Durable, K1, 1);
+            let _d = s.send_full(del_op(Durable, K1), T, phase, false);
+            s.m.on_crash();
+            assert_eq!(
+                inv(s.observe(Durable, K1, Response::NotFound)),
+                "INV-1",
+                "{phase:?}"
+            );
+            assert_eq!(s.observe(Durable, K1, val(1)), Ok(()), "{phase:?}");
+        }
     }
 }
