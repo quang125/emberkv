@@ -159,21 +159,27 @@ const _: () = assert!(WORDS_PER_BUCKET == SLOTS_PER_BUCKET + 1 && PAGE_WORDS == 
 /// Link value meaning "no overflow bucket follows".
 const NO_NEXT: u32 = 0;
 
-/// One bucket in memory: seven slots and the link of `docs/formats.md`
-/// section 5 (overflow bucket number + 1; `NO_NEXT` for none). Exactly
-/// `BUCKET_SIZE` bytes.
+/// One bucket in memory, laid out as the 64 bytes of `docs/formats.md`
+/// section 5 with no padding: words 0..6 are the seven slots; word 7 is the
+/// meta word, `next` in its low 32 bits (overflow bucket number + 1;
+/// `NO_NEXT` for none) and `reserved` in its high 32 bits, always 0.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Bucket {
     slots: [Slot; SLOTS_PER_BUCKET],
     next: u32,
+    reserved: u32,
 }
 
+// The fields fill the 64 bytes exactly, so the struct has no padding byte.
 const _: () = assert!(size_of::<Bucket>() == BUCKET_SIZE);
+const _: () = assert!(size_of::<[Slot; SLOTS_PER_BUCKET]>() + 2 * size_of::<u32>() == BUCKET_SIZE);
 
 impl Bucket {
     const ZERO: Bucket = Bucket {
         slots: [Slot::EMPTY; SLOTS_PER_BUCKET],
         next: NO_NEXT,
+        reserved: 0,
     };
 
     /// No slot in use (the link may still be set).
@@ -181,9 +187,19 @@ impl Bucket {
         self.slots.iter().all(|s| s.is_empty())
     }
 
-    /// Every byte zero, link included.
+    /// The eight words of the bucket, covering all 64 bytes.
+    fn words(&self) -> [u64; WORDS_PER_BUCKET] {
+        let mut words = [0u64; WORDS_PER_BUCKET];
+        for (w, &s) in words.iter_mut().zip(self.slots.iter()) {
+            *w = slot_word(s);
+        }
+        words[META_WORD] = u64::from(self.next) | (u64::from(self.reserved) << u32::BITS);
+        words
+    }
+
+    /// Every one of the 64 bytes zero, meta word included.
     fn is_zero(&self) -> bool {
-        *self == Bucket::ZERO
+        self.words() == [0u64; WORDS_PER_BUCKET]
     }
 
     /// Slots in use.
@@ -228,9 +244,16 @@ pub struct Index {
     ovf_next: u32,
     /// Overflow buckets out of every chain, all zero. Reused last in, first out.
     free: Vec<u32>,
+    /// Most overflow buckets that can ever be handed out: `OVF_BUCKETS_MAX`,
+    /// lowered only by tests.
+    ovf_limit: u32,
     /// Slots in use.
     used: u64,
 }
+
+/// Most overflow buckets of one index: the link `number + 1` must fit in the
+/// 32 low bits of the meta word.
+const OVF_BUCKETS_MAX: u32 = u32::MAX;
 
 impl Index {
     /// An empty index of `nbuckets` primary buckets. `nbuckets = 0` is treated
@@ -244,6 +267,7 @@ impl Index {
             pages: Vec::new(),
             ovf_next: 0,
             free: Vec::new(),
+            ovf_limit: OVF_BUCKETS_MAX,
             used: 0,
         }
     }
@@ -270,6 +294,10 @@ impl Index {
     /// Put a slot in the first empty place of the chain, taking an overflow
     /// bucket from the free list, or from a new page, when the chain is full.
     /// `addr` must not be `Addr::NONE`; `span` and `freq` are in `0..=3`.
+    ///
+    /// Panics when the overflow area already holds `OVF_BUCKETS_MAX` buckets
+    /// (256 GiB of overflow, far past any `max_keys` the shard is sized for):
+    /// the signature has no way to refuse, and dropping a slot would lose data.
     pub fn insert(&mut self, p: Probe, addr: Addr, span: u8, freq: u8) {
         debug_assert!(!addr.is_none(), "index insert of Addr::NONE");
         let slot = Slot::new(addr, p.tag, p.class, freq, span);
@@ -286,7 +314,7 @@ impl Index {
                 None => break,
             }
         }
-        let o = self.alloc();
+        let o = self.alloc().expect("index overflow area exhausted");
         self.ovf_mut(o).slots[0] = slot;
         self.get_mut(id).next = link(o);
         self.used += 1;
@@ -456,8 +484,9 @@ impl Index {
     ///
     /// Input is checkpoint data and never panics this function: words no valid
     /// slot encodes to are skipped like zeros, counts past the end of
-    /// `overflow` stop at its end, and buckets past the end of the table are
-    /// ignored, their overflow entries consumed.
+    /// `overflow` stop at its end, buckets past the end of the table are
+    /// ignored, their overflow entries consumed, and overflow slots that would
+    /// need a bucket past `OVF_BUCKETS_MAX` are dropped.
     pub fn import_page(&mut self, page: u32, primary: &[u64; PAGE_WORDS], overflow: &[u64]) {
         let mut rest = overflow;
         for (i, words) in primary.as_chunks::<WORDS_PER_BUCKET>().0.iter().enumerate() {
@@ -478,7 +507,11 @@ impl Index {
             let mut pos = SLOTS_PER_BUCKET;
             for s in mine.iter().map(|&w| word_slot(w)).filter(|s| !s.is_empty()) {
                 if pos == SLOTS_PER_BUCKET {
-                    let o = self.alloc();
+                    let Some(o) = self.alloc() else {
+                        // Overflow area at its limit: drop the rest of this
+                        // chain like other input that cannot be loaded.
+                        break;
+                    };
                     self.get_mut(tail).next = link(o);
                     tail = BucketId::Overflow(o);
                     pos = 0;
@@ -543,16 +576,21 @@ impl Index {
 
     /// An all-zero overflow bucket out of every chain: the last one freed, or
     /// else the next untouched one, adding a page when the area is full.
-    fn alloc(&mut self) -> u32 {
+    /// `None` when the free list is empty and `ovf_limit` buckets have been
+    /// handed out.
+    fn alloc(&mut self) -> Option<u32> {
         let o = match self.free.pop() {
             Some(o) => o,
             None => {
+                if self.ovf_next >= self.ovf_limit {
+                    return None;
+                }
                 if self.ovf_next as usize == self.pages.len() * BUCKETS_PER_PAGE {
                     self.pages.push(Box::new([Bucket::ZERO; BUCKETS_PER_PAGE]));
                 }
                 let o = self.ovf_next;
-                // 2^32 overflow buckets would be 256 GiB: memory runs out first.
-                self.ovf_next = o.checked_add(1).expect("index overflow area exhausted");
+                // o < ovf_limit <= u32::MAX, so this does not overflow.
+                self.ovf_next = o + 1;
                 o
             }
         };
@@ -560,7 +598,7 @@ impl Index {
             self.ovf(o).is_zero(),
             "overflow bucket {o} handed out dirty"
         );
-        o
+        Some(o)
     }
 
     /// Zero overflow bucket `o` and put it on the free list.
@@ -962,8 +1000,13 @@ mod tests {
         assert_eq!(ix.overflow_buckets(), 0);
         assert_eq!(ix.free, vec![o]);
         let freed = *ix.ovf(o);
-        assert!(freed.slots.iter().all(|&s| slot_word(s) == 0));
-        assert_eq!(freed.next, 0, "word 7 is zero too");
+        assert_eq!(
+            freed.words(),
+            [0u64; 8],
+            "all 64 bytes zero, word 7 included"
+        );
+        assert_eq!((freed.next, freed.reserved), (0, 0));
+        assert!(freed.is_zero());
         assert_eq!(ix.memory_bytes(), memory, "pages are kept");
         check_structure(&ix);
 
@@ -1002,6 +1045,109 @@ mod tests {
         let expected: Vec<Addr> = (0..7).chain([14]).map(addr).collect();
         assert_eq!(left, expected);
         check_structure(&ix);
+    }
+
+    #[test]
+    fn bucket_words_cover_all_64_bytes() {
+        assert_eq!(Bucket::ZERO.words(), [0u64; 8]);
+        assert!(Bucket::ZERO.is_zero());
+        let s = Slot::new(addr(3), 0x4242, D, 1, 2);
+        for i in 0..7 {
+            let mut bk = Bucket::ZERO;
+            bk.slots[i] = s;
+            let mut expected = [0u64; 8];
+            expected[i] = slot_word(s);
+            assert_eq!(bk.words(), expected);
+            assert!(!bk.is_zero());
+        }
+        let mut bk = Bucket::ZERO;
+        bk.next = 5;
+        assert_eq!(bk.words(), [0, 0, 0, 0, 0, 0, 0, 5]);
+        assert!(!bk.is_zero());
+        let mut bk = Bucket::ZERO;
+        bk.reserved = 1;
+        assert_eq!(bk.words(), [0, 0, 0, 0, 0, 0, 0, 1 << 32]);
+        assert!(!bk.is_zero(), "the high half of word 7 counts");
+    }
+
+    #[test]
+    fn hole_in_an_overflow_bucket_is_refilled_in_place() {
+        let nb = 10;
+        let mut ix = Index::new(nb);
+        let p = probe(nb, 6, 3, C);
+        for i in 0..10 {
+            ix.insert(p, addr(i), 0, 0);
+        }
+        // Slot 7 is the first slot of the overflow bucket.
+        let o = ovf_of(&ix, 6, 0);
+        assert_eq!(ix.ovf(o).slots[0].addr(), addr(7));
+        assert!(ix.remove(p, addr(7)));
+        ix.insert(p, addr(10), 0, 0);
+        assert_eq!(ix.ovf(o).slots[0].addr(), addr(10));
+        let order: Vec<Addr> = cands(&ix, p).iter().map(|s| s.addr()).collect();
+        let expected: Vec<Addr> = (0..7).chain([10, 8, 9]).map(addr).collect();
+        assert_eq!(order, expected);
+        assert_eq!(ix.overflow_buckets(), 1);
+        check_structure(&ix);
+    }
+
+    #[test]
+    fn import_stops_at_the_overflow_bucket_limit() {
+        let nb = 70;
+        let good = |n: u32| slot_word(Slot::new(addr(n), (n % 5) as u16, C, 0, 0));
+        let mut primary = [0u64; PAGE_WORDS];
+        let mut overflow = Vec::new();
+        // Bucket 0: a full primary bucket and 7 * 3 + 1 overflow slots.
+        for (w, n) in primary[..7].iter_mut().zip(0..) {
+            *w = good(n);
+        }
+        primary[7] = 7 * 3 + 1;
+        overflow.extend((100..122).map(good));
+        // Bucket 1: one primary slot and two overflow slots.
+        primary[8] = good(200);
+        primary[15] = 2;
+        overflow.extend([good(201), good(202)]);
+
+        let mut ix = Index::new(nb);
+        ix.ovf_limit = 3;
+        ix.import_page(0, &primary, &overflow);
+        let expected: Vec<(u32, Slot)> = (0..7)
+            .chain(100..121)
+            .map(|n| (0, word_slot(good(n))))
+            .chain([(1, word_slot(good(200)))])
+            .collect();
+        assert_eq!(all_slots(&ix), expected, "slots past the limit are dropped");
+        assert_eq!(ix.overflow_buckets(), 3);
+        assert_eq!(ix.ovf_next, 3);
+        check_structure(&ix);
+
+        // Free the third overflow bucket of chain 0 (slots 114..121): at the
+        // limit, only that freed bucket can be handed out again.
+        for n in 114..121 {
+            assert!(ix.remove(probe(nb, 0, (n % 5) as u16, C), addr(n)));
+        }
+        assert_eq!(ix.free.len(), 1);
+        // Page 1 (buckets 64..69) gets the same words: chain 64 keeps its
+        // primary slots and one overflow bucket, chain 65 its primary slot.
+        ix.import_page(1, &primary, &overflow);
+        let chain64: Vec<Slot> = (0..7).chain(100..107).map(|n| word_slot(good(n))).collect();
+        assert_eq!(chain_slots(&ix, 64), chain64);
+        assert_eq!(chain_slots(&ix, 65), vec![word_slot(good(200))]);
+        assert_eq!(chain_slots(&ix, 0).len(), 7 + 14);
+        assert_eq!(ix.overflow_buckets(), 3);
+        assert!(ix.free.is_empty());
+        check_structure(&ix);
+    }
+
+    #[test]
+    #[should_panic(expected = "index overflow area exhausted")]
+    fn insert_past_the_overflow_bucket_limit_panics() {
+        let nb = 10;
+        let mut ix = Index::new(nb);
+        ix.ovf_limit = 1;
+        for i in 0..15 {
+            ix.insert(probe(nb, 0, 0, C), addr(i), 0, 0);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1131,10 +1277,46 @@ mod tests {
         check_structure(ix);
     }
 
+    /// Full contents of chain `b` (every tag and class, with freq and span)
+    /// against the model's entries for bucket `b`, and no empty overflow
+    /// bucket in the chain.
+    fn compare_bucket_with_model(ix: &Index, model: &Model, b: u32) {
+        let mut got = Vec::new();
+        let mut cur = Some(BucketId::Primary(b));
+        while let Some(id) = cur {
+            let bk = ix.get(id);
+            if let BucketId::Overflow(o) = id {
+                assert!(!bk.is_empty(), "empty overflow bucket {o} in chain {b}");
+            }
+            for &s in bk.slots.iter().filter(|s| !s.is_empty()) {
+                got.push((
+                    (b, s.tag(), s.class().code(), s.addr().raw()),
+                    (s.freq(), s.span()),
+                ));
+            }
+            cur = next_id(bk);
+        }
+        got.sort_unstable();
+        let lo: Key = (b, 0, 0, 0);
+        let hi: Key = (b, u16::MAX, u8::MAX, u64::MAX);
+        let expected: Vec<(Key, (u8, u8))> = model
+            .range(lo..=hi)
+            .map(|(k, v)| (*k, (v.1, v.2)))
+            .collect();
+        assert_eq!(got, expected, "chain {b}");
+    }
+
+    /// Criterion 6. Counts index calls, not loop rounds. After every call the
+    /// chain the call addressed is compared in full with the model, and the
+    /// slot count with the model's size; every 4096 calls, after each
+    /// `remove_where` and at the end, the whole index and its structure are.
+    /// Every call other than `remove_where` reads or writes only the chain of
+    /// its probe's bucket (and the free list, covered by the structure check),
+    /// so the per-call check sees every change the call can make.
     #[test]
     fn matches_btreemap_model_over_a_million_ops() {
         const NB: u32 = 37;
-        const OPS: u32 = 1_000_000;
+        const CALLS: u64 = 1_000_000;
         const CAP: usize = 900;
         let mut ix = Index::new(NB);
         let mut model = Model::new();
@@ -1142,6 +1324,8 @@ mod tests {
         let mut next_addr = 0u32;
         let mut removed_by_where = 0u64;
         let mut max_ovf = 0u32;
+        let mut calls = 0u64;
+        let mut per_kind = [0u64; 7];
         let class_of = |r: u64| if r & 1 == 0 { C } else { D };
 
         // A random entry of the model, or None when it is empty.
@@ -1159,109 +1343,88 @@ mod tests {
             class: Class::from_code(k.2).expect("class code"),
         };
 
-        for op in 0..OPS {
+        let random_probe = |rng: &mut Rng| -> (u32, Probe) {
+            let hm = rng.next() as u32;
+            let p = Probe {
+                hm,
+                tag: rng.below(4) as u16,
+                class: class_of(rng.next()),
+            };
+            (KeyHash(u64::from(hm) << 16).bucket(NB), p)
+        };
+
+        while calls < CALLS {
+            let op = calls;
             let mut r = rng.below(1000);
             if r < 350 && model.len() >= CAP {
                 r = 350; // full: remove instead
             }
-            match r {
+            // Every arm makes exactly one index call and returns (kind, bucket
+            // of the chain it addressed).
+            let (kind, touched) = match r {
                 // insert
                 0..=349 => {
-                    let hm = rng.next() as u32;
-                    let p = Probe {
-                        hm,
-                        tag: rng.below(4) as u16,
-                        class: class_of(rng.next()),
-                    };
+                    let (b, p) = random_probe(&mut rng);
                     let a = addr(next_addr);
                     next_addr += 1;
                     let span = rng.below(4) as u8;
                     let freq = rng.below(4) as u8;
                     ix.insert(p, a, span, freq);
-                    let b = KeyHash(u64::from(hm) << 16).bucket(NB);
-                    model.insert((b, p.tag, p.class.code(), a.raw()), (hm, freq, span));
+                    model.insert((b, p.tag, p.class.code(), a.raw()), (p.hm, freq, span));
+                    (0, b)
                 }
                 // remove an existing or a missing slot
                 350..=549 => {
-                    if rng.below(10) < 7 {
-                        if let Some((k, v)) = pick(&mut rng, &model) {
-                            let a = Addr::from_raw(k.3).expect("addr");
-                            assert!(ix.remove(probe_of(&k, v.0), a), "op {op}");
-                            model.remove(&k);
-                        }
+                    if rng.below(10) < 7 && !model.is_empty() {
+                        let (k, v) = pick(&mut rng, &model).expect("model not empty");
+                        let a = Addr::from_raw(k.3).expect("addr");
+                        assert!(ix.remove(probe_of(&k, v.0), a), "op {op}");
+                        model.remove(&k);
+                        (1, k.0)
                     } else {
-                        let p = Probe {
-                            hm: rng.next() as u32,
-                            tag: rng.below(4) as u16,
-                            class: class_of(rng.next()),
-                        };
+                        let (b, p) = random_probe(&mut rng);
                         assert!(!ix.remove(p, addr(next_addr + 1)), "op {op}");
+                        (1, b)
                     }
                 }
                 // replace
-                550..=649 => {
-                    if let Some((k, v)) = pick(&mut rng, &model) {
-                        let old = Addr::from_raw(k.3).expect("addr");
-                        if rng.below(8) == 0 {
-                            // Wrong class: no match.
-                            let other = Probe {
-                                class: class_of(u64::from(k.2) + 1),
-                                ..probe_of(&k, v.0)
-                            };
-                            assert!(!ix.replace(other, old, addr(next_addr), 0), "op {op}");
-                        } else {
-                            let new = addr(next_addr);
-                            next_addr += 1;
-                            let span = rng.below(4) as u8;
-                            assert!(ix.replace(probe_of(&k, v.0), old, new, span), "op {op}");
-                            model.remove(&k);
-                            model.insert((k.0, k.1, k.2, new.raw()), (v.0, v.1, span));
-                        }
+                550..=649 if !model.is_empty() => {
+                    let (k, v) = pick(&mut rng, &model).expect("model not empty");
+                    let old = Addr::from_raw(k.3).expect("addr");
+                    if rng.below(8) == 0 {
+                        // Wrong class: no match.
+                        let other = Probe {
+                            class: class_of(u64::from(k.2) + 1),
+                            ..probe_of(&k, v.0)
+                        };
+                        assert!(!ix.replace(other, old, addr(next_addr), 0), "op {op}");
+                    } else {
+                        let new = addr(next_addr);
+                        next_addr += 1;
+                        let span = rng.below(4) as u8;
+                        assert!(ix.replace(probe_of(&k, v.0), old, new, span), "op {op}");
+                        model.remove(&k);
+                        model.insert((k.0, k.1, k.2, new.raw()), (v.0, v.1, span));
                     }
+                    (2, k.0)
                 }
                 // bump_freq
-                650..=719 => {
-                    if let Some((k, v)) = pick(&mut rng, &model) {
-                        ix.bump_freq(probe_of(&k, v.0), Addr::from_raw(k.3).expect("addr"));
-                        let e = model.get_mut(&k).expect("present");
-                        e.1 = (e.1 + 1).min(FREQ_MAX);
-                    }
+                650..=719 if !model.is_empty() => {
+                    let (k, v) = pick(&mut rng, &model).expect("model not empty");
+                    ix.bump_freq(probe_of(&k, v.0), Addr::from_raw(k.3).expect("addr"));
+                    let e = model.get_mut(&k).expect("present");
+                    e.1 = (e.1 + 1).min(FREQ_MAX);
+                    (3, k.0)
                 }
                 // set_freq
-                720..=779 => {
-                    if let Some((k, v)) = pick(&mut rng, &model) {
-                        let f = rng.below(4) as u8;
-                        ix.set_freq(probe_of(&k, v.0), Addr::from_raw(k.3).expect("addr"), f);
-                        model.get_mut(&k).expect("present").1 = f;
-                    }
+                720..=779 if !model.is_empty() => {
+                    let (k, v) = pick(&mut rng, &model).expect("model not empty");
+                    let f = rng.below(4) as u8;
+                    ix.set_freq(probe_of(&k, v.0), Addr::from_raw(k.3).expect("addr"), f);
+                    model.get_mut(&k).expect("present").1 = f;
+                    (4, k.0)
                 }
-                // candidates
-                780..=997 => {
-                    let (b, p) = if rng.below(4) != 0 {
-                        match pick(&mut rng, &model) {
-                            Some((k, v)) => (k.0, probe_of(&k, v.0)),
-                            None => continue,
-                        }
-                    } else {
-                        let hm = rng.next() as u32;
-                        let p = Probe {
-                            hm,
-                            tag: rng.below(4) as u16,
-                            class: class_of(rng.next()),
-                        };
-                        (KeyHash(u64::from(hm) << 16).bucket(NB), p)
-                    };
-                    let mut got = cands(&ix, p);
-                    got.sort_by_key(|s| s.addr().raw());
-                    let lo: Key = (b, p.tag, p.class.code(), 0);
-                    let hi: Key = (b, p.tag, p.class.code(), u64::MAX);
-                    let expected: Vec<Slot> = model
-                        .range(lo..=hi)
-                        .map(|(k, v)| model_slot(k, v))
-                        .collect();
-                    assert_eq!(got, expected, "op {op}");
-                }
-                // remove_where, about 1 in 4000 ops
+                // remove_where, about 1 in 4000 calls
                 998 if rng.below(4) == 0 => {
                     let variant = rng.below(5);
                     let param = rng.below(3);
@@ -1272,29 +1435,57 @@ mod tests {
                         3 => s.freq() == FREQ_MAX,
                         _ => false,
                     };
-                    let mut calls = Vec::new();
+                    let mut seen = Vec::new();
                     let removed = ix.remove_where(|b, s| {
-                        calls.push((b, s.tag(), s.class().code(), s.addr().raw()));
+                        seen.push((b, s.tag(), s.class().code(), s.addr().raw()));
                         chosen(b, s)
                     });
-                    calls.sort_unstable();
+                    seen.sort_unstable();
                     let keys: Vec<Key> = model.keys().copied().collect();
-                    assert_eq!(calls, keys, "f sees every slot once, op {op}");
+                    assert_eq!(seen, keys, "f sees every slot once, op {op}");
                     let before = model.len();
                     model.retain(|k, v| !chosen(k.0, model_slot(k, v)));
                     assert_eq!(removed, (before - model.len()) as u64, "op {op}");
                     removed_by_where += removed;
                     compare_with_model(&ix, &model);
+                    (6, 0)
                 }
-                _ => {}
-            }
+                // candidates: the 780..=997 share, and every round whose
+                // own arm did not apply
+                _ => {
+                    let (b, p) = match pick(&mut rng, &model) {
+                        Some((k, v)) if rng.below(4) != 0 => (k.0, probe_of(&k, v.0)),
+                        _ => random_probe(&mut rng),
+                    };
+                    let mut got = cands(&ix, p);
+                    got.sort_by_key(|s| s.addr().raw());
+                    let lo: Key = (b, p.tag, p.class.code(), 0);
+                    let hi: Key = (b, p.tag, p.class.code(), u64::MAX);
+                    let expected: Vec<Slot> = model
+                        .range(lo..=hi)
+                        .map(|(k, v)| model_slot(k, v))
+                        .collect();
+                    assert_eq!(got, expected, "op {op}");
+                    (5, b)
+                }
+            };
+            calls += 1;
+            per_kind[kind] += 1;
+            compare_bucket_with_model(&ix, &model, touched);
+            assert_eq!(ix.used_slots(), model.len() as u64, "op {op}");
             max_ovf = max_ovf.max(ix.overflow_buckets());
-            if op % 4096 == 0 {
+            if calls % 4096 == 0 {
                 compare_with_model(&ix, &model);
             }
         }
         compare_with_model(&ix, &model);
-        assert!(removed_by_where > 0, "remove_where was exercised");
+        assert_eq!(calls, CALLS);
+        assert_eq!(per_kind.iter().sum::<u64>(), CALLS);
+        assert!(
+            per_kind.iter().all(|&n| n > 0),
+            "every operation ran: {per_kind:?}"
+        );
+        assert!(removed_by_where > 0, "remove_where removed slots");
         assert!(max_ovf > 2 * NB, "chains were long: {max_ovf}");
 
         // The final state survives an export and import.
