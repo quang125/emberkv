@@ -155,3 +155,13 @@ D-1 đến D-19 được chốt lúc viết gói tài liệu ban đầu (2026-12
 - **Chọn:** Chép theo chuỗi. Mục của một trang chính ghi số ô tràn của từng chuỗi vào word 7, theo sau là dãy ô tràn của trang đó. Khi nạp, vùng tràn được dựng lại. Mỗi chuỗi nhất quán tại thời điểm chép, nên lập luận theo từng key ở `architecture.md` mục 12.3 đứng vững, và checkpoint không chứa liên kết nào phải kiểm.
 - **Cái giá:** Trang trong checkpoint khác bố cục trong RAM ở word 7. Nạp checkpoint phải chèn lại từng ô tràn thay vì chép nguyên vùng tràn. Một bước chép không cắt được giữa một trang và các ô tràn của nó.
 - **Ảnh hưởng:** `formats.md` mục 9; `architecture.md` mục 12.3, 13.1; D-12.
+
+## D-20: Nhánh theo chặng và theo việc, không commit thẳng vào `main`
+
+- **Trạng thái:** ĐÃ DUYỆT
+- **Ngày:** 2026-12-25
+- **Bối cảnh:** `process/PROCESS.md` mục 8 cho mỗi việc commit thẳng vào `main`. Người yêu cầu chia nhánh theo chuẩn git và không đẩy mọi thứ thẳng lên `main`.
+- **Phương án:** (A) giữ nguyên, một nhánh `main`; (B) nhánh theo việc, merge thẳng vào `main`; (C) `main` chỉ nhận chặng đã đóng, mỗi chặng một nhánh tích hợp `stage/N`, mỗi việc một nhánh `task/T-N.x` tách từ `stage/N`.
+- **Chọn:** C. Mỗi việc làm trên `task/T-N.x`: commit code của việc (vẫn đúng một commit mang tiền tố của việc, luật R7), commit review và commit sửa sau review đều nằm trên nhánh này. Nhánh việc được rebase lên đầu `stage/N` rồi merge `--no-ff` vào `stage/N` khi cổng qua và, nếu việc cần review, khi review `ĐẠT`; giống một pull request. Bug dùng `bug/BUG-n`, quyết định không nằm trong việc nào dùng `decision/D-n`, theo cùng cách. Commit quy trình của chặng (`stage-N: open`, `stage-N: close`, `docs: …`) nằm trên `stage/N`. Đóng chặng: commit `stage-N: close` trên `stage/N`, merge `--no-ff` `stage/N` vào `main`, đặt thẻ `stage-N` trên commit merge. Message của commit merge là `merge <tên nhánh>`, không bắt đầu bằng tiền tố của việc, nên `git log --grep='^T-N.x:'` vẫn chỉ ra commit của việc.
+- **Cái giá:** Lịch sử có thêm commit merge. Việc phụ thuộc phải đợi nhánh của việc trước được merge vào `stage/N`, hoặc tách từ nhánh của việc trước rồi rebase lại sau khi việc trước đã merge. Năm commit đầu của repo (từ `docs: import handoff package` tới `T-0.3: fix review …`) đã nằm thẳng trên `main` trước quyết định này; chúng được giữ nguyên vì không sửa lịch sử.
+- **Ảnh hưởng:** `process/PROCESS.md` mục 5 ("đóng chặng N", bước 6) và mục 8.

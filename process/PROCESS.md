@@ -142,7 +142,7 @@ Sửa sau review: phiên viết sửa các phát hiện `CHẶN`, commit `T-N.x:
 3. So code với tài liệu chi tiết. Chỗ nào lệch mà chưa có `D-n` thì liệt kê.
 4. Ghi cho mỗi giả thuyết của chặng một trong ba kết quả: `ĐẠT`, `TRƯỢT`, `CHƯA KẾT LUẬN` (kèm lý do).
 5. Viết `docs/reports/stage-N-close.md` theo mẫu.
-6. Chờ người xác nhận. Sau đó cập nhật `STATE.md` (ô "Chặng đã đóng"), thêm dòng vào `docs/roadmap.md` mục 6, commit `stage-N: close`, và đặt thẻ `stage-N` trên commit đó.
+6. Chờ người xác nhận. Sau đó cập nhật `STATE.md` (ô "Chặng đã đóng"), thêm dòng vào `docs/roadmap.md` mục 6, commit `stage-N: close` trên `stage/N`, merge `--no-ff` `stage/N` vào `main`, và đặt thẻ `stage-N` trên commit merge đó (mục 8, D-20).
 
 `TRƯỢT` và `CHƯA KẾT LUẬN` không chặn việc đóng chặng. Người ghi quyết định vào báo cáo đóng chặng: chấp nhận, hoặc mở `D-n`. Không đổi ngưỡng sau khi đã thấy số.
 
@@ -208,10 +208,15 @@ Sửa spec chặng mà không chạm bốn loại đó thì không cần `D-n`. 
 
 ## 8. Git
 
-- Một nhánh `main`. Mỗi việc một commit code, commit thẳng vào `main` sau khi cổng qua.
-- Tiền tố của mọi loại commit theo bảng ở luật R7 trong `AGENTS.md`.
-- Không `git push --force`, không sửa lịch sử, không xoá nhánh khi chưa hỏi.
-- Thẻ `stage-N` do agent đặt trên commit `stage-N: close`.
+Theo D-20:
+
+- `main` chỉ nhận chặng đã đóng: mỗi chặng một commit merge `--no-ff` từ `stage/N`. Không commit thẳng vào `main`.
+- Mỗi chặng có một nhánh tích hợp `stage/N`, tách từ `main` khi mở chặng. Commit quy trình của chặng (`stage-N: open`, `stage-N: close`, `docs: …`) nằm trên `stage/N`.
+- Mỗi việc làm trên nhánh `task/T-N.x` tách từ `stage/N`. Nhánh này chứa commit code của việc (một commit, luật R7), commit review và commit sửa sau review. Khi cổng qua và, nếu việc cần review, review `ĐẠT`, nhánh việc được rebase lên đầu `stage/N` rồi merge `--no-ff` vào `stage/N` với message `merge task/T-N.x`.
+- Bug làm trên `bug/BUG-n`, quyết định không nằm trong việc nào làm trên `decision/D-n`, merge vào `stage/N` theo cùng cách.
+- Tiền tố của mọi loại commit theo bảng ở luật R7 trong `AGENTS.md`. Message của commit merge không bắt đầu bằng tiền tố của việc.
+- Không `git push --force`, không sửa lịch sử của `main` và `stage/N`, không xoá nhánh khi chưa hỏi. Rebase chỉ dùng cho nhánh việc chưa merge.
+- Thẻ `stage-N` do agent đặt trên commit merge `stage/N` vào `main`.
 - Không commit file sinh ra khi build, file dữ liệu thử, hay file trace tải về. `.gitignore` lo việc này từ chặng 0. `Cargo.lock` được commit.
 
 ## 9. Điều quy trình này cố ý không có
