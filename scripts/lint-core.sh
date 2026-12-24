@@ -312,7 +312,8 @@ def scan_tokens(toks, report):
             report(line, "extern crate")
         if kind in ("ident", "rawident") and val == "include":
             report(line, "identifier include (include! under any name)")
-        if kind in ("ident", "rawident") and val in PRINT_MACROS and nxt == ("punct", "!"):
+        if (kind in ("ident", "rawident") and val in PRINT_MACROS and nxt == ("punct", "!")
+                and idx + 2 < len(vals) and vals[idx + 2] in (("punct", "("), ("punct", "["), ("punct", "{"))):
             report(line, "%s! writes to stdout/stderr" % val)
         if kind in ("ident", "rawident") and val in HASHED:
             report(line, "identifier %s" % val)
@@ -471,7 +472,7 @@ for line in bad:
     print(line)
 sys.exit(1 if bad else 0)
 ' "$manifest" "${ALLOWED_DEPS[@]}")"; then
-        printf 'forbidden dependency of emberkv-core (%s):\n%s\n' "$manifest" "$report" >&2
+        printf 'forbidden dependency or manifest setting of emberkv-core (%s):\n%s\n' "$manifest" "$report" >&2
         return 1
     fi
     return 0
@@ -653,6 +654,8 @@ pub const CTRL: [char; 2] = ['\x1b','\x7f'];
 #[cfg(path)]
 pub fn cfg_named_path() {}
 pub const SELF_SRC: &str = include_str!("lib.rs");
+pub struct Cfg { pub print: bool, pub dbg: u8 }
+pub fn differ(a: &Cfg, b: &Cfg) -> bool { a.print != b.print || a.dbg != b.dbg }
 use std::rc::Rc;
 pub fn shared() -> Rc<u8> {
     Rc::new(1)
