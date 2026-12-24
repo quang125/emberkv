@@ -4,96 +4,323 @@
 #   scripts/lint-core.sh              scan crates/emberkv-core; last line "LINT OK" on success
 #   scripts/lint-core.sh --self-test  prove the scanner catches every forbidden form
 #
-# Source scan: every file under crates/emberkv-core/src (any extension, symlinks
-# followed), with lines starting with // skipped. It fails on
-#   - the paths std::fs, std::net, std::thread, std::time::Instant, std::time::SystemTime,
-#     also when written with spaces around :: or split over several lines;
-#   - fs, net or thread imported through a std::{...} group, and glob imports from std;
-#   - the words HashMap, HashSet, Instant, SystemTime and unsafe on their own
-#     (so #![forbid(unsafe_code)] passes), and the string rand::;
-#   - aliasing std (`use std as x`, `extern crate`), #[path] and include!, which would
-#     let code reach the crate without passing this scan.
+# Source scan, over every file under crates/emberkv-core/src (any extension, symlinks
+# followed; an unreadable file or a broken link fails the scan), in two passes:
+#   1. Text pass, the T-0.3 contract taken literally: on lines that do not start with //,
+#      fail on the strings std::fs, std::net, std::thread, std::time::Instant,
+#      std::time::SystemTime, HashMap, HashSet, rand::, and the word unsafe on its own
+#      (so #![forbid(unsafe_code)] passes).
+#   2. Token pass: the file is tokenized as Rust (comments, strings, chars and raw
+#      identifiers handled), every `use` tree is expanded, and every path is resolved
+#      against std. It fails on
+#        - any path reaching std::fs, std::net, std::thread or std::time
+#          (nested groups, globs and spacing included);
+#        - glob imports of std itself, and any alias of std (`use std as s`,
+#          `use std::{self as s}`, `extern crate`);
+#        - `#[path = ...]` and `include!`, which pull in code this scan does not see;
+#        - the identifier unsafe.
 # Manifest scan: the dependency list comes from `cargo metadata`, so every TOML spelling
-# counts. The only dependencies allowed, of any kind and on any target, are the
-# workspace crates emberkv-buf and emberkv-hash under their own names.
+# counts. The only dependencies allowed, of any kind and on any target, are emberkv-buf
+# and emberkv-hash, under their own names, as the sibling crates in the workspace.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CORE_DIR="$ROOT/crates/emberkv-core"
-
-# Forbidden on a single non-comment line.
-LINE_PATTERNS=(
-    '(^|[^A-Za-z0-9_])unsafe([^A-Za-z0-9_]|$)'
-    '(^|[^A-Za-z0-9_])HashMap([^A-Za-z0-9_]|$)'
-    '(^|[^A-Za-z0-9_])HashSet([^A-Za-z0-9_]|$)'
-    '(^|[^A-Za-z0-9_])Instant([^A-Za-z0-9_]|$)'
-    '(^|[^A-Za-z0-9_])SystemTime([^A-Za-z0-9_]|$)'
-    'rand::'
-    '(^|[^A-Za-z0-9_])std[[:space:]]+as([^A-Za-z0-9_]|$)'
-    '(^|[^A-Za-z0-9_])extern[[:space:]]+crate([^A-Za-z0-9_]|$)'
-    '#[[:space:]]*\[[[:space:]]*path([^A-Za-z0-9_]|$)'
-    '(^|[^A-Za-z0-9_])include[[:space:]]*!'
-)
-# Forbidden in a file with comment lines dropped and all whitespace removed.
-FLAT_PATTERNS=(
-    'std::fs'
-    'std::net'
-    'std::thread'
-    'std::time::Instant'
-    'std::time::SystemTime'
-    'std::(\{([^;]*,)?)?(fs|net|thread)(as[A-Za-z_][A-Za-z0-9_]*)?[,};]'
-    'std::([A-Za-z_][A-Za-z0-9_]*::)*\*'
-)
 ALLOWED_DEPS=("emberkv-buf" "emberkv-hash")
 
-# grep that treats exit 1 (no match) as success and anything else as a failure.
-grep_matches() {
-    local status=0
-    grep "$@" || status=$?
-    if [ "$status" -gt 1 ]; then
-        echo "lint: grep failed ($status): $*" >&2
-        exit 2
-    fi
-}
-
-# scan_sources <dir>: print each offending line; return 1 if any.
+# scan_sources <dir>: print each offending location to stderr; return 1 if any.
 scan_sources() {
-    local dir="$1" pattern line_re hits="" f flat p
-    if [ ! -d "$dir" ]; then
-        echo "lint: source directory not found: $dir" >&2
+    python3 -I - "$1" <<'PY'
+import os
+import re
+import sys
+
+ROOT = sys.argv[1]
+
+# Pass 1: the strings of the T-0.3 contract, on lines that do not start with //.
+TEXT_RULES = [
+    ("std::fs", re.compile(r"std::fs")),
+    ("std::net", re.compile(r"std::net")),
+    ("std::thread", re.compile(r"std::thread")),
+    ("std::time::Instant", re.compile(r"std::time::Instant")),
+    ("std::time::SystemTime", re.compile(r"std::time::SystemTime")),
+    ("HashMap", re.compile(r"HashMap")),
+    ("HashSet", re.compile(r"HashSet")),
+    ("rand::", re.compile(r"rand::")),
+    ("unsafe", re.compile(r"(?<![A-Za-z0-9_])unsafe(?![A-Za-z0-9_])")),
+]
+FORBIDDEN_STD_MODULES = {"fs", "net", "thread", "time"}
+RAW_STR = re.compile(r'(?:b|c)?r(#*)"')
+
+
+def is_ident_start(c):
+    return c == "_" or c.isalpha()
+
+
+def is_ident_char(c):
+    return c == "_" or c.isalnum()
+
+
+def tokenize(src):
+    """Rough Rust tokenizer: returns (kind, value, line) with comments and literals removed."""
+    toks = []
+    i, n, line = 0, len(src), 1
+
+    def skip_string(j, raw_hashes=None):
+        # j points just after the opening quote; returns index after the closing quote.
+        nonlocal line
+        while j < n:
+            c = src[j]
+            if c == "\n":
+                line += 1
+            if raw_hashes is None:
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == '"':
+                    return j + 1
+            elif c == '"' and src.startswith("#" * raw_hashes, j + 1):
+                return j + 1 + raw_hashes
+            j += 1
+        return n
+
+    while i < n:
+        c = src[i]
+        if c == "\n":
+            line += 1
+            i += 1
+        elif c.isspace():
+            i += 1
+        elif src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j < 0 else j
+        elif src.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if src.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif src.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    if src[i] == "\n":
+                        line += 1
+                    i += 1
+        elif c == '"':
+            toks.append(("lit", "", line))
+            i = skip_string(i + 1)
+        elif c in "bcr" and RAW_STR.match(src, i):
+            m = RAW_STR.match(src, i)
+            toks.append(("lit", "", line))
+            i = skip_string(m.end(), len(m.group(1)))
+        elif c in "bc" and i + 1 < n and src[i + 1] == '"':
+            toks.append(("lit", "", line))
+            i = skip_string(i + 2)
+        elif c == "b" and i + 1 < n and src[i + 1] == "'":
+            m = re.match(r"b'(\\.[^']*|[^\\'])'", src[i:])
+            toks.append(("lit", "", line))
+            i += m.end() if m else 2
+        elif c == "'":
+            m = re.match(r"'(\\u\{[0-9A-Fa-f_]*\}|\\.|[^\\'\n])'", src[i:])
+            if m:
+                toks.append(("lit", "", line))
+                i += m.end()
+            else:  # lifetime or label
+                j = i + 1
+                while j < n and is_ident_char(src[j]):
+                    j += 1
+                toks.append(("lifetime", src[i:j], line))
+                i = j
+        elif c == "r" and src.startswith("r#", i) and i + 2 < n and is_ident_start(src[i + 2]):
+            j = i + 2
+            while j < n and is_ident_char(src[j]):
+                j += 1
+            toks.append(("ident", src[i + 2:j], line))
+            i = j
+        elif is_ident_start(c):
+            j = i + 1
+            while j < n and is_ident_char(src[j]):
+                j += 1
+            toks.append(("ident", src[i:j], line))
+            i = j
+        elif c.isdigit():
+            j = i + 1
+            while j < n and (is_ident_char(src[j]) or src[j] == "."):
+                if src[j] == "." and j + 1 < n and src[j + 1] == ".":
+                    break
+                j += 1
+            toks.append(("num", src[i:j], line))
+            i = j
+        elif src.startswith("::", i):
+            toks.append(("punct", "::", line))
+            i += 2
+        else:
+            toks.append(("punct", c, line))
+            i += 1
+    return toks
+
+
+class UseParser:
+    """Expands a `use` tree into flat paths: (segments, alias, line)."""
+
+    def __init__(self, toks, i):
+        self.t, self.i = toks, i
+
+    def peek(self):
+        return self.t[self.i] if self.i < len(self.t) else ("eof", "", 0)
+
+    def take(self):
+        tok = self.peek()
+        self.i += 1
+        return tok
+
+    def tree(self, prefix):
+        out = []
+        while True:
+            kind, val, line = self.peek()
+            if val == "::" and kind == "punct":
+                self.take()
+                if not prefix:
+                    prefix = [""]
+                continue
+            if kind == "punct" and val == "{":
+                self.take()
+                while True:
+                    k2, v2, _ = self.peek()
+                    if k2 == "eof":
+                        return out
+                    if k2 == "punct" and v2 == "}":
+                        self.take()
+                        return out
+                    if k2 == "punct" and v2 == ",":
+                        self.take()
+                        continue
+                    out.extend(self.tree(list(prefix)))
+            if kind == "punct" and val == "*":
+                self.take()
+                out.append((prefix + ["*"], None, line))
+                return out
+            if kind == "ident":
+                self.take()
+                prefix = prefix + [val]
+                k2, v2, _ = self.peek()
+                if k2 == "punct" and v2 == "::":
+                    continue
+                alias = None
+                if k2 == "ident" and v2 == "as":
+                    self.take()
+                    alias = self.take()[1]
+                out.append((prefix, alias, line))
+                return out
+            return out
+
+
+def check_path(segs, alias, line, report):
+    segs = [s for s in segs if s != ""]
+    # Resolve self inside a group: std::{self} -> std.
+    while "self" in segs[1:]:
+        k = segs.index("self", 1)
+        segs = segs[:k] + segs[k + 1:]
+    if not segs or segs[0] != "std":
+        return
+    if len(segs) == 1:
+        if alias is not None:
+            report(line, "alias of std (`std as %s`)" % alias)
+        return
+    second = segs[1]
+    if second == "*":
+        report(line, "glob import of std")
+    elif second in FORBIDDEN_STD_MODULES:
+        report(line, "path through std::%s (%s)" % (second, "::".join(segs)))
+
+
+def scan_tokens(toks, report):
+    vals = [(k, v) for k, v, _ in toks]
+    for idx, (kind, val, line) in enumerate(toks):
+        nxt = vals[idx + 1] if idx + 1 < len(vals) else ("eof", "")
+        if kind == "ident" and val == "unsafe":
+            report(line, "unsafe")
+        if kind == "ident" and val == "extern" and nxt == ("ident", "crate"):
+            report(line, "extern crate")
+        if kind == "ident" and val == "include" and nxt == ("punct", "!"):
+            report(line, "include!")
+        if kind == "punct" and val == "#":
+            j = idx + 1
+            if j < len(vals) and vals[j] == ("punct", "!"):
+                j += 1
+            if j + 1 < len(vals) and vals[j] == ("punct", "[") and vals[j + 1] == ("ident", "path"):
+                report(line, "#[path]")
+        if kind == "ident" and val == "use":
+            for segs, alias, l2 in UseParser(toks, idx + 1).tree([]):
+                check_path(segs, alias, l2, report)
+        # Paths outside `use`: std::<segment> anywhere in expressions or types.
+        if kind == "ident" and val == "std":
+            prev = vals[idx - 1] if idx > 0 else ("eof", "")
+            prev2 = vals[idx - 2] if idx > 1 else ("eof", "")
+            leading = prev != ("punct", "::") or prev2[0] != "ident"
+            if leading and nxt == ("punct", "::") and idx + 2 < len(vals):
+                k3, v3 = vals[idx + 2]
+                if k3 == "ident" and v3 in FORBIDDEN_STD_MODULES:
+                    report(line, "path through std::%s" % v3)
+            if nxt == ("ident", "as"):
+                report(line, "alias of std")
+
+
+def main():
+    if not os.path.isdir(ROOT):
+        print("lint: source directory not found: %s" % ROOT, file=sys.stderr)
         return 1
-    fi
-    line_re="$(IFS='|'; echo "${LINE_PATTERNS[*]}")"
-    hits="$(grep_matches -RnHaE -e "$line_re" "$dir" | grep_matches -avE '^[^:]+:[0-9]+:[[:space:]]*//')"
-    while IFS= read -r -d '' f; do
-        flat="$(grep_matches -av '^[[:space:]]*//' "$f" | tr -d '[:space:]')"
-        for p in "${FLAT_PATTERNS[@]}"; do
-            if printf '%s' "$flat" | grep -qaE -e "$p"; then
-                hits="${hits:+$hits$'\n'}$f: forbidden path or import (/$p/)"
-            fi
-        done
-    done < <(find -L "$dir" -type f -print0)
-    if [ -n "$hits" ]; then
-        printf 'forbidden in emberkv-core:\n%s\n' "$hits" >&2
+    problems = []
+    for dirpath, dirnames, filenames in os.walk(ROOT, followlinks=True, onerror=lambda e: problems.append("%s: %s" % (e.filename, e.strerror))):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            try:
+                with open(path, "rb") as f:
+                    text = f.read().decode("utf-8", errors="replace")
+            except OSError as e:
+                problems.append("%s: cannot read (%s)" % (path, e.strerror or e))
+                continue
+
+            def report(line, what, path=path):
+                problems.append("%s:%d: %s" % (path, line, what))
+
+            for lineno, raw in enumerate(text.split("\n"), start=1):
+                if raw.lstrip().startswith("//"):
+                    continue
+                for label, rx in TEXT_RULES:
+                    if rx.search(raw):
+                        report(lineno, "forbidden string %s: %s" % (label, raw.strip()))
+            scan_tokens(tokenize(text), report)
+    if problems:
+        print("forbidden in emberkv-core:", file=sys.stderr)
+        for p in dict.fromkeys(problems):
+            print("  " + p, file=sys.stderr)
         return 1
-    fi
     return 0
+
+
+sys.exit(main())
+PY
 }
 
 # scan_manifest <Cargo.toml>: ask cargo for the dependency list and check it.
 scan_manifest() {
-    local manifest="$1" meta report
+    local manifest="$1" meta err report
     if [ ! -f "$manifest" ]; then
         echo "lint: manifest not found: $manifest" >&2
         return 1
     fi
-    if ! meta="$(cargo metadata --no-deps --offline --format-version 1 --manifest-path "$manifest" 2>&1)"; then
-        printf 'lint: cargo metadata failed for %s:\n%s\n' "$manifest" "$meta" >&2
+    err="$(mktemp)"
+    if ! meta="$(cargo metadata --no-deps --offline --format-version 1 --manifest-path "$manifest" 2>"$err")"; then
+        printf 'lint: cargo metadata failed for %s:\n%s\n' "$manifest" "$(cat "$err")" >&2
+        rm -f "$err"
         return 1
     fi
+    rm -f "$err"
     if ! report="$(printf '%s' "$meta" | python3 -I -c '
 import json, os, sys
 manifest = os.path.realpath(sys.argv[1])
+crates_dir = os.path.dirname(os.path.dirname(manifest))
 allowed = set(sys.argv[2:])
 pkgs = [p for p in json.load(sys.stdin)["packages"]
         if os.path.realpath(p["manifest_path"]) == manifest]
@@ -106,12 +333,13 @@ for d in pkgs[0]["dependencies"]:
     where = "%s dependency %r" % (kind, d.get("rename") or d["name"])
     if d.get("target"):
         where += " (target %s)" % d["target"]
+    expected = os.path.realpath(os.path.join(crates_dir, d["name"]))
     if d["name"] not in allowed:
         bad.append(where + ": package %r is not allowed" % d["name"])
     elif d.get("rename") not in (None, d["name"]):
         bad.append(where + ": renamed dependency")
-    elif not d.get("path") or os.path.basename(os.path.normpath(d["path"])) != d["name"]:
-        bad.append(where + ": must be the workspace crate of that name")
+    elif not d.get("path") or os.path.realpath(d["path"]) != expected:
+        bad.append(where + ": must be the sibling workspace crate %s" % expected)
 for line in bad:
     print(line)
 sys.exit(1 if bad else 0)
@@ -134,13 +362,15 @@ self_test() {
         fi
     }
     expect_pass() {
-        if ! scan_sources "$2" 2>/dev/null; then
+        local out
+        if ! out="$(scan_sources "$2" 2>&1)"; then
             echo "self-test: scan rejected clean code: $1" >&2
+            printf '%s\n' "$out" >&2
             failed=1
         fi
     }
 
-    # One temp file per forbidden string of the T-0.3 contract, plus the forms found in review.
+    # One temp file per forbidden string of the T-0.3 contract, then the forms found in review.
     local cases=(
         'const X: &str = "std::fs";'
         'const X: &str = "std::net";'
@@ -151,6 +381,8 @@ self_test() {
         'const X: &str = "HashSet";'
         'const X: &str = "rand::";'
         'unsafe fn f() {}'
+        'pub type CoreHashMapWrapper = u32;'
+        'pub type CoreHashSetWrapper = u32;'
         'use std::time::{Duration, Instant};'
         'use std::time::{SystemTime, UNIX_EPOCH};'
         'use std::{fs, net, thread};'
@@ -159,12 +391,24 @@ self_test() {
         $'use std::time;\nfn f() { let _ = time::Instant::now(); }'
         'use std::time::*;'
         'use std::*;'
+        'use std::{*};'
         'use std :: fs;'
         $'use std::\n    thread;'
+        'use std::{fs::{read}};'
+        'use std::{time::*};'
+        'use std::{self as s};'
         'use std as s;'
+        'use ::std::fs;'
+        'use std::r#fs;'
+        'use std::/* module */fs;'
+        'fn f() { let _ = std::fs::read("."); }'
+        'fn f() { let _ = std :: /* x */ thread::current(); }'
+        'fn f() -> std::time::Duration { todo!() }'
         'extern crate std as s;'
         '#[path = "io.inc"] mod io;'
+        $'#[\npath = "../outside/moved.rs"] mod moved;'
         'include!("x.inc");'
+        $'include\n!("../outside/moved.rs");'
     )
     for src in "${cases[@]}"; do
         i=$((i + 1))
@@ -173,8 +417,8 @@ self_test() {
         expect_fail "$src" "$tmp/case$i"
     done
 
-    # Files that are not plain .rs files are scanned too.
-    mkdir -p "$tmp/nonrs" "$tmp/outside" "$tmp/symlink" "$tmp/nul"
+    # Files that are not plain readable .rs files are scanned too, or fail the scan.
+    mkdir -p "$tmp/nonrs" "$tmp/outside" "$tmp/symlink" "$tmp/nul" "$tmp/broken"
     printf 'use std::fs;\n' > "$tmp/nonrs/io.inc"
     expect_fail "non-.rs file" "$tmp/nonrs"
     printf 'use std::fs;\n' > "$tmp/outside/io.rs"
@@ -182,21 +426,29 @@ self_test() {
     expect_fail "symlinked file" "$tmp/symlink"
     printf '// \0\nuse std::fs;\n' > "$tmp/nul/lib.rs"
     expect_fail "file with a NUL byte" "$tmp/nul"
+    ln -s "$tmp/does-not-exist.rs" "$tmp/broken/io.rs"
+    expect_fail "broken symlink" "$tmp/broken"
     expect_fail "missing directory" "$tmp/does-not-exist"
 
-    # Clean code, comment lines and #![forbid(unsafe_code)] must pass.
+    # Clean code must pass: comments, strings, lookalike names, other std modules.
     mkdir -p "$tmp/clean"
     cat > "$tmp/clean/lib.rs" <<'RS'
 #![forbid(unsafe_code)]
 //! Doc comment mentioning HashMap, std::fs and Instant is fine.
 // A plain comment with unsafe, std::thread and use std::{fs}; is fine too.
+/* A block comment: extern crate x; include!("y"); #[path = "z"] mod z; */
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, fmt};
+use std::fmt::*;
+use core::mem;
+pub type Instant = u64;
+pub const EXAMPLE: &str = "include! and #[path] in a string";
 pub fn add(a: u32, b: u32) -> u32 {
     a + b
 }
-pub fn fsync_count(m: &BTreeMap<u32, u32>) -> usize {
-    m.len()
+pub fn fs_count(m: &BTreeMap<u32, u32>) -> usize {
+    let fs = m.len();
+    fs
 }
 pub fn order(a: u32, b: u32) -> Ordering {
     a.cmp(&b)
@@ -204,19 +456,31 @@ pub fn order(a: u32, b: u32) -> Ordering {
 pub fn show(x: &dyn fmt::Debug) -> String {
     format!("{x:?}")
 }
+pub fn label<'a>(s: &'a str) -> &'a str {
+    let _c = '\'';
+    let _r = r#"use std as s; extern crate x; include!("q");"#;
+    s
+}
+pub fn size() -> usize {
+    mem::size_of::<u64>()
+}
 RS
     expect_pass "clean file" "$tmp/clean"
 
     # Manifest check. Each case is a standalone package next to stub copies of the
     # allowed crates, so cargo metadata can read it offline.
-    mkdir -p "$tmp/m/emberkv-buf/src" "$tmp/m/emberkv-hash/src" "$tmp/m/other/src"
+    mkdir -p "$tmp/m/emberkv-buf/src" "$tmp/m/emberkv-hash/src" "$tmp/m/other/src" "$tmp/shadow/emberkv-buf/src"
     local stub
     for stub in emberkv-buf emberkv-hash other; do
         printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$stub" > "$tmp/m/$stub/Cargo.toml"
         : > "$tmp/m/$stub/src/lib.rs"
     done
+    printf '[package]\nname = "emberkv-buf"\nversion = "0.2.0"\nedition = "2021"\n' > "$tmp/shadow/emberkv-buf/Cargo.toml"
+    : > "$tmp/shadow/emberkv-buf/src/lib.rs"
+    local mcase=0
     manifest_case() { # manifest_case <expect pass|fail> <label> <toml body after [package]>
-        local dir="$tmp/m/case-$RANDOM-$RANDOM"
+        mcase=$((mcase + 1))
+        local dir="$tmp/m/case$mcase"
         mkdir -p "$dir/src"
         : > "$dir/src/lib.rs"
         printf '[package]\nname = "emberkv-core"\nversion = "0.1.0"\nedition = "2021"\n\n%s\n' "$3" > "$dir/Cargo.toml"
@@ -236,6 +500,7 @@ RS
     manifest_case fail "dotted key under target" $'[target.\'cfg(unix)\']\ndependencies.other = { path = "../other" }'
     manifest_case fail "allowed name, other package" $'[dependencies]\nemberkv-buf = { package = "other", path = "../other" }'
     manifest_case fail "allowed package, renamed" $'[dependencies]\nbuf = { package = "emberkv-buf", path = "../emberkv-buf" }'
+    manifest_case fail "allowed name outside the workspace" $'[dependencies]\nemberkv-buf = { path = "../../shadow/emberkv-buf" }'
     manifest_case fail "registry dependency" $'[dev-dependencies]\nrand = "0.8"'
     if scan_manifest "$tmp/m/missing/Cargo.toml" 2>/dev/null; then
         echo "self-test: missing manifest passed" >&2
