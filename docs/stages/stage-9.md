@@ -1,0 +1,106 @@
+# Chặng 9: Chiến dịch đo
+
+Trạng thái spec: NHÁP. Khi mở chặng, agent viết thêm "Chạm file" và "Hợp đồng" cho từng việc, và kiểm lại cách cài, phiên bản và tham số của từng hệ so sánh với tài liệu chính thức của hệ đó tại thời điểm ấy.
+
+## Mục tiêu
+
+Một báo cáo trả lời bằng số: kho này hơn và thua các hệ có sẵn ở đâu. Hai giả thuyết còn lại (H5, H6) được đo, và sáu giả thuyết trước được đo lại trong cùng điều kiện.
+
+## Phạm vi
+
+- Làm: bộ tải chuẩn, kỷ luật đo, sổ tay chạy từng hệ so sánh, chạy đo, viết báo cáo.
+- Không làm: tối ưu hiệu năng để "đẹp số". Mọi thay đổi code trong chặng này phải là sửa bug hoặc thêm công cụ đo. Muốn tối ưu thì mở một chặng mới bằng `D-n`.
+
+Máy: bắt buộc Linux chạy trực tiếp trên máy, có một ổ hoặc một phân vùng SSD dành riêng (`roadmap.md` mục 4).
+
+Thứ mới của chặng này trong bố cục repo (`architecture.md` mục 3): `emberkv-bench` phụ thuộc thêm `emberkv-uring`, `emberkv-core`, `emberkv-buf`, cho chế độ nhúng và cho `fsync-floor`; script `scripts/bench-env.sh`; thư mục `docs/bench/`.
+
+## Việc
+
+### T-9.1 Bộ tải chuẩn
+
+- **Mục tiêu:** `emberkv-bench` phát được các tải mà những hệ khác cũng phát được.
+- **Đọc trước:** `design.md` mục 1, 6; `architecture.md` mục 3 (phụ thuộc của `emberkv-bench`).
+- **Nghiệm thu:**
+  1. Năm tải theo định nghĩa của YCSB: A (50% đọc, 50% ghi đè), B (95% đọc), C (chỉ đọc), D (đọc bản mới nhất), F (đọc rồi ghi lại). Tải F làm bằng một GET rồi một PUT từ client. Không có tải E vì kho không quét dải.
+  2. Tải trộn hai nhóm: tỷ lệ key bền và key cache, tỷ lệ đọc ghi, phân bố TTL đều là tham số.
+  3. Hai chế độ điều khiển: vòng kín (số kết nối cố định) và vòng mở (tốc độ đến cố định, độ trễ tính từ thời điểm định gửi).
+  4. Một chế độ nhúng: chạy các shard ngay trong tiến trình máy phát, không qua TCP, để so với các thư viện nhúng. Chế độ này dùng nguyên `emberkv-uring` và `emberkv-core`, không có đường tắt nào trong lõi. Từ việc này `emberkv-bench` phụ thuộc thêm `emberkv-uring`, `emberkv-core`, `emberkv-buf`.
+  5. Kết quả mỗi lần chạy ghi ra một file văn bản gồm: tham số, thông lượng, p50, p99, p99,9, và toàn bộ `STATS` trước và sau.
+  6. Phân bố Zipf được kiểm: với 1 triệu key và θ = 0,99, 10% key đứng đầu nhận khoảng 80% đến 90% số lượt truy cập.
+- **Bất biến liên quan:** không có.
+- **Review:** không cần.
+
+### T-9.2 Kỷ luật đo
+
+- **Mục tiêu:** Mọi con số trong báo cáo tái lập được và so sánh được.
+- **Đọc trước:** `process/PROCESS.md` mục 3.
+- **Nghiệm thu:**
+  1. `scripts/bench-env.sh` ghi lại: CPU, số lõi, RAM, kernel, model và firmware của SSD, hệ file, bộ điều tốc CPU, phiên bản của mọi hệ được đo, mã commit.
+  2. Giới hạn RAM cho mọi hệ bằng cùng một cách (cgroup v2), cùng một con số. Bộ đệm trang của kernel được tính vào giới hạn đó.
+  3. Trước mỗi lần đo: xoá sạch ổ (`blkdiscard` hoặc tạo lại hệ file), nạp dữ liệu, rồi chạy làm nóng cho tới khi thông lượng ổn định trong 3 cửa sổ liên tiếp. Chỉ đo sau đó.
+  4. Byte ghi xuống ổ lấy từ bộ đếm của thiết bị (`/sys/block/<ổ>/stat`), không lấy từ bộ đếm của chính hệ đang đo.
+  5. Mỗi cấu hình chạy ít nhất 3 lần; báo cáo trung vị và khoảng.
+  6. Mọi tham số không mặc định của mọi hệ được ghi trong sổ tay, kèm lý do.
+- **Bất biến liên quan:** không có.
+- **Review:** bắt buộc (người khác đọc phải chạy lại được).
+
+### T-9.3 Sổ tay chạy các hệ so sánh
+
+- **Mục tiêu:** Mỗi hệ so sánh có một file hướng dẫn cài, cấu hình và chạy tải tương đương.
+- **Đọc trước:** `design.md` mục 8.
+- **Nghiệm thu:**
+  1. `docs/bench/<hệ>.md` cho từng hệ: RocksDB (bắt buộc, cho H5), một kho log lai của Microsoft (FASTER hoặc Garnet), CacheLib với Navy (cho phần cache), và Valkey hoặc Redis làm mốc thuần RAM. Dragonfly có SSD tiering và Aerospike là tuỳ chọn.
+  2. Mỗi file nêu: phiên bản, cách cài, cấu hình, công cụ phát tải được dùng, và những điểm tải không tương đương với tải của kho này.
+  3. Các hệ nhúng được so với chế độ nhúng của `emberkv-bench`. Các hệ có server được so qua mạng trên cùng máy.
+  4. Cấu hình độ bền được làm ngang nhau khi so nhóm bền: mỗi lệnh ghi chỉ được xác nhận sau fsync, có gộp lô. Hệ nào không làm được điều đó thì ghi rõ và chỉ so ở phần cache.
+  5. Các hệ so sánh được cài bên ngoài repo. Không thêm thư viện nào của chúng vào workspace (luật R5).
+- **Bất biến liên quan:** không có.
+- **Review:** không cần.
+- **Phụ thuộc:** T-9.2.
+
+### T-9.4 Đo H6
+
+- **Mục tiêu:** So độ trễ ghi bền với giới hạn vật lý của ổ.
+- **Đọc trước:** `architecture.md` mục 3 (ranh giới `unsafe`, module `emberkv_uring::sys`), 10.
+- **Nghiệm thu:**
+  1. `emberkv-bench fsync-floor`: ghi 4 KiB bằng `O_DIRECT` rồi `fdatasync`, lặp 100 000 lần trên cùng ổ, in p50, p99, p99,9. Lệnh con này dùng bộ đệm căn lề của `emberkv-buf` và các hàm an toàn của `emberkv_uring::sys`; `emberkv-bench` không gọi `libc` và không có `unsafe`.
+  2. Đo p99 của PUT bền ở ba mức tải: 1 kết nối, 64 kết nối, và mức tải bằng nửa thông lượng tối đa (vòng mở).
+  3. H6 lấy ở mức tải thứ ba: p99 của PUT bền chia p99 của phép đo ở nghiệm thu 1.
+  4. Báo cáo ghi ổ có bảo vệ mất điện hay không, vì điều đó đổi con số fsync hàng chục lần.
+- **Bất biến liên quan:** không có.
+- **Review:** không cần.
+- **Phụ thuộc:** T-9.2.
+
+### T-9.5 Chạy và viết báo cáo
+
+- **Mục tiêu:** Báo cáo cuối của dự án.
+- **Đọc trước:** `design.md` toàn bộ; mọi `docs/reports/stage-*-close.md`.
+- **Nghiệm thu:**
+  1. H5: dữ liệu bền gấp 10 lần RAM, tải YCSB A, B, C với Zipf 0,99, so thông lượng và p99 với RocksDB ở cùng giới hạn RAM và cùng mức bền. H5 đạt khi trung bình nhân của tỷ số thông lượng (kho này chia RocksDB) trên ba tải A, B, C không nhỏ hơn 3; từng tải được báo cáo riêng.
+  2. Phần cache: phát lại trace của chặng 5 trên kho này và trên CacheLib; so tỷ lệ trúng, byte ghi xuống ổ, RAM dùng.
+  3. Phần trộn: cùng một tải trộn hai nhóm chạy trên kho này, và trên cặp "Valkey làm cache cộng RocksDB làm kho bền" với tổng RAM bằng nhau.
+  4. Đo lại H1, H2, H3, H4, H7, H8 trên máy này và ghi cạnh số của các chặng trước.
+  5. `docs/reports/final.md` có năm phần: bảng tám giả thuyết với ngưỡng, số đo được và kết quả (`ĐẠT`, `TRƯỢT` hoặc `CHƯA KẾT LUẬN`); với mỗi giả thuyết không `ĐẠT`, một đoạn giải thích nguyên nhân dựa trên bộ đếm; một mục "Kho này thua ở đâu" viết thẳng; cấu hình máy; cách chạy lại.
+  6. Mọi con số trong báo cáo truy được về một file kết quả trong `docs/reports/raw/`.
+  7. Một agent ở phiên mới soát báo cáo bằng prompt P10 (`process/PROMPTS.md`): mỗi câu kết luận phải có số đứng sau, số đó truy được về một file trong `docs/reports/raw/`, và không có câu nào mạnh hơn số của nó. Câu nào phiên soát nêu là không đạt thì được sửa, rồi báo cáo được soát lại cho tới khi không còn nhận xét.
+- **Bất biến liên quan:** không có.
+- **Review:** bắt buộc.
+- **Phụ thuộc:** T-9.1, T-9.3, T-9.4.
+
+## Cổng chặng
+
+- `scripts/check.sh` in `CHECK OK`.
+- `scripts/sim.sh full` qua với các dòng dưới.
+- sim-full: 200000 all
+- Phép đo H5 đã chạy và có trong báo cáo đóng chặng (ngưỡng: trung bình nhân của tỷ số thông lượng trên ba tải A, B, C không nhỏ hơn 3).
+- Phép đo H6 đã chạy và có trong báo cáo đóng chặng (ngưỡng: không quá 2 lần).
+- `docs/reports/final.md` có đủ năm phần ở nghiệm thu 5 của T-9.5 và đã qua bước soát ở nghiệm thu 7.
+- Review T-9.2, T-9.5 đạt.
+
+## Rủi ro và điều cần người quyết
+
+- **So sánh không công bằng.** Mỗi hệ có công cụ đo và mặc định riêng. Chỗ nào không làm ngang được thì nói ra trong báo cáo thay vì chọn cấu hình có lợi cho mình.
+- **Giả thuyết `TRƯỢT` là kết quả hợp lệ.** Dự án không thất bại khi H5 hay H6 `TRƯỢT`; nó thất bại khi báo cáo che điều đó. `TRƯỢT` và `CHƯA KẾT LUẬN` không chặn việc đóng chặng. Không đổi ngưỡng sau khi đã thấy số.
+- **Ổ phổ thông.** Ổ không có bảo vệ mất điện có fsync chậm; H6 đo tỷ số nên vẫn có nghĩa, nhưng thông lượng ghi bền tuyệt đối sẽ thấp. Báo cáo phải nói rõ loại ổ.
+- **Tên và phiên bản các hệ so sánh thay đổi theo thời gian.** Danh sách ở T-9.3 là đề xuất lúc viết gói; người chốt lại lúc mở chặng.
