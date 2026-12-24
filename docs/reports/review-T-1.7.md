@@ -78,3 +78,28 @@
 ### Chưa kiểm được
 
 - Nhánh chưa có `scripts/check.sh`, `scripts/sim.sh` và `Runner`. Đã chạy đủ bốn lệnh thành phần của `check.sh`. Cổng mô phỏng `quick` và luồng crash, tắt êm qua `Runner` chưa chạy được.
+## Review lại lần 4
+
+- **Commit:** `cd71fdfde8df4b738632200b0c560418565265d5` (`T-1.7: fix review refused writes never candidates, cache NOT_FOUND after clean restart means absent, seen write then error reply`)
+- **Cổng chạy lại:** `cargo fmt --all -- --check` qua. `cargo clippy --workspace --all-targets -- -D warnings` qua. `cargo test --workspace` qua 111 test, gồm 62 test của `emberkv-sim`. `scripts/lint-core.sh` in `LINT OK`.
+- **Kết luận:** CHẶN
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | CHẶN | [Nhánh `NOT_FOUND`](crates/emberkv-sim/src/model.rs:721), [kiểm phản hồi lỗi](crates/emberkv-sim/src/model.rs:504) | `NOT_FOUND` có thể chứng minh hiệu lực của một lệnh ghi bền còn chờ. Nhánh này chốt ứng viên nhưng bỏ qua dấu `seen`, nên `ERR_FULL` sau đó được chấp nhận dù lệnh bị từ chối là cách duy nhất giải thích kết quả GET. Theo `sim.md` mục 6.7, hiệu lực của lệnh nhận mã khác `OK` xuất hiện là `INV-6`. | **DELETE:** PUT bền `v1` không TTL nhận `OK`. Gửi DELETE cùng key, cho GET trả `NOT_FOUND` khi DELETE còn chờ, rồi trả `ERR_FULL` cho DELETE. **PUT hết hạn:** giữ `v1` như trên, gửi PUT `v2` với TTL 10 giây lúc 1000, cho GET trả `NOT_FOUND` lúc 1010 khi PUT còn chờ, rồi trả `ERR_FULL` cho PUT. Trong cả hai ca, `Checker` chấp nhận `ERR_FULL` và cả GET kế tiếp trả lại `v1`. Phải báo `INV-6` tại phản hồi `ERR_FULL`. |
+| 2 | NÊN SỬA | [Test lệnh ghi phải bị từ chối](crates/emberkv-sim/src/model.rs:2019) | Unit test phủ PUT ngoài `Ready` và DELETE có `bad = true` ở `Ready`, nhưng bỏ sót DELETE ngoài `Ready`. Đột biến cho DELETE hợp lệ về đầu vào vào danh sách ghi ở mọi pha vẫn qua cả 62 unit test. | Trong bản sao, đổi điều kiện của riêng nhánh DELETE từ `takes_effect` thành `!bad`. Xác nhận PUT bền `v1`, gửi DELETE với `bad = false` ở `Draining`, rồi crash trước phản hồi. Bản gốc báo `INV-1` khi quan sát `NOT_FOUND` sau mở lại. Bản đột biến chấp nhận `NOT_FOUND`. |
+
+### Đã kiểm những gì
+
+- Đọc `git log --oneline 6a052cb..HEAD` và `git show` của commit duy nhất trong khoảng đó. Đối chiếu toàn bộ `Model` và `Checker` với Hợp đồng, quy ước chung và 20 tiêu chí nghiệm thu.
+- Chạy lại qua `Checker` 16 test bao phủ mọi mục CHẶN và NÊN SỬA của ba báo cáo trước. Các chuỗi cũ đều cho kết quả mong đợi, kể cả biên TTL `1000 → 1005 → 1009 → 1010`. Test hiện có bắt được ba đột biến đã nêu trước đây về chốt value cache sau tắt êm, mã lỗi cho `STATS bad` và việc chốt `NOT_FOUND` cache trong lúc chạy.
+- Việc loại sớm PUT và DELETE buộc phải bị từ chối phù hợp với quy tắc về pha và đầu vào. Giữ chữ ký của PUT cho phép bảng 6.1 nhận diện đúng value của lệnh vô hiệu và báo `INV-6`. Riêng quan sát nhóm bền sau tắt êm dùng `INV-1` theo mục 6.3.
+- Dấu vắng đã chốt sau tắt êm phù hợp với `NOT_FOUND` của cache, kể cả khi PUT mới nhất còn hạn. Đã kiểm cả PUT được xác nhận lẫn PUT không rõ. Cả hai value cũ đều bị bác và PUT mới sau đó vẫn có thể được đọc.
+- Báo `INV-6` khi PUT đã lộ đúng value rồi nhận `ERR_FULL` phù hợp với mục 6.7. Với `NOT_FOUND`, đã kiểm đối chứng cho DELETE bền trên key vốn rỗng và trường hợp cache có thể mất bản ghi trong lúc chạy. Cả hai vẫn cho phép `ERR_FULL` khi quan sát chưa chứng minh lệnh ghi có hiệu lực.
+- Soát tay R4 theo D-21 tại `97fa663`. T-1.7 không chạm `emberkv-core`. Mọi thử nghiệm và đột biến chạy trong `/tmp`. Worktree sạch sau review.
+
+### Chưa kiểm được
+
+- HEAD chưa có `scripts/check.sh`, `scripts/sim.sh` và `Runner`. Đã chạy đủ bốn lệnh thành phần của `check.sh`. Cổng mô phỏng `quick`, luồng crash và tắt êm qua `Runner`, cùng kiểm tra đủ phản hồi tại `Stopped` và cuối lần chạy chưa kiểm được.
