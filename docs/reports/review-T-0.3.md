@@ -89,4 +89,31 @@ Không có mục nào trong phạm vi review được giao còn chờ kiểm tra
 
 ### Chưa kiểm được
 
-Đã kiểm đủ ba bước Nghiệm thu và các ca tái hiện được giao. Phần khảo sát mã sinh chỉ thử một ca `macro_rules!`.
+Đã kiểm đủ ba bước Nghiệm thu và các ca tái hiện được giao. Phần khảo sát mã sinh chỉ thử một ca `macro_rules!`.## Review lại lần 4
+
+- **Commit:** `6393b5d` (`T-0.3: fix review: stricter std, attribute and use-tree rules`). Phạm vi `c0cf14d..HEAD` còn có `d2d1baf`, commit ghi báo cáo lần 3.
+- **Cổng chạy lại:** Đạt cả ba bước Nghiệm thu theo ngoại lệ chặng 0. `scripts/lint-core.sh` in `LINT OK`, mã 0. `scripts/lint-core.sh --self-test` in `LINT SELF-TEST OK`, mã 0. Trên bản sao trong `/tmp`, thêm `use std::collections::HashMap;` vào `lib.rs` thì lint in `LINT FAILED`, mã 1. Bỏ dòng đó thì lint in `LINT OK`, mã 0.
+- **Kết luận:** **CHẶN**
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | CHẶN | [scripts/lint-core.sh:279](scripts/lint-core.sh:279) | API thông thường của `Path` cho phép gọi phương thức của `std::fs::DirEntry` và `std::time::SystemTime` qua kiểu suy luận. Lõi có thể đọc thư mục, metadata và đồng hồ hệ thống trong khi lint vẫn báo đạt. | Thêm hàm nhận `path: &std::path::Path`. Trong thân hàm, viết `let entry = path.read_dir().unwrap().next().unwrap().unwrap();` rồi trả về `entry.metadata().unwrap().modified().unwrap().elapsed().is_ok()`. Cargo qua, lint in `LINT OK`. |
+| 2 | CHẶN | [scripts/lint-core.sh:127](scripts/lint-core.sh:127) | Bộ tách token bỏ sót escape `\xNN` trong literal `char`. Với dấu phẩy viết sát hai literal, nó đọc nhầm dấu `"` của literal thứ hai thành đầu chuỗi và bỏ qua câu `use` ở dòng sau. | Thêm `pub const CONTROLS: [char; 2] = ['\x1b','"'];`, dòng kế là `use std::{fs};`, rồi `pub fn probe(path: &str) -> bool { fs::metadata(path).is_ok() }`. Cargo qua, lint in `LINT OK`. Thêm một khoảng trắng sau dấu phẩy thì lint bắt được import. |
+| 3 | NÊN SỬA | [scripts/lint-core.sh:279](scripts/lint-core.sh:279) | Phép kiểm đường dẫn trực tiếp từ chối import nhóm chỉ chứa `Duration`, dù `Duration` được phép và cây `use` đã nhận ra kiểu này. | Thêm `use std::time::{Duration};` hoặc `use std::time::{Duration as Tick};`. Cả hai qua Cargo, nhưng lint báo `path through std::time` và thoát 1. |
+| 4 | NÊN SỬA | [scripts/lint-core.sh:55](scripts/lint-core.sh:55), [scripts/lint-core.sh:65](scripts/lint-core.sh:65) | Ca `unsafeé` của lần 3 đã qua. Cả hai lượt vẫn nhận nhầm `unsafe` đứng riêng khi định danh hợp lệ dùng dấu kết hợp Unicode. | Thêm `pub fn probe() -> usize { let unsafé = 1; unsafé }`, với U+0301 ngay sau chữ `e` ở cả hai chỗ. Cargo qua, lint thoát 1 và báo lỗi ở cả hai lượt. |
+| 5 | NÊN SỬA | [scripts/lint-core.sh:272](scripts/lint-core.sh:272) | Phép kiểm `path` trong thuộc tính cũng từ chối cờ cấu hình hợp lệ tên `path`. | Thêm `#[cfg(path)] pub fn probe() {}`. Cargo qua, lint báo `` `path` inside an attribute `` và thoát 1. |
+| 6 | GHI CHÚ | [scripts/lint-core.sh:97](scripts/lint-core.sh:97) | Rust nhận U+200E và U+200F là khoảng trắng giữa token. Bộ tách token bỏ lọt đường dẫn khi có một trong hai ký tự điều hướng vô hình này xen giữa. | Chèn U+200E hoặc U+200F ngay sau `::` trong `use std::fs;`. Cả hai ca qua Cargo và lint. |
+| 7 | GHI CHÚ | [scripts/lint-core.sh:259](scripts/lint-core.sh:259) | `include!` qua bí danh hoặc định danh thô vẫn có thể nạp mã ngoài `src`. Ca `macro_rules!` ghép đường dẫn của lần 3 cũng vẫn lọt. | Đặt `platform.rs` cạnh `Cargo.toml` của crate, với `pub fn probe() { let _ = std::fs::read("."); }`. Trong `lib.rs`, thử `use std::include as include_platform;` rồi `include_platform!("../platform.rs");`, hoặc thử `r#include!("../platform.rs");`. Cả hai ca qua Cargo và lint. |
+
+### Đã kiểm những gì
+
+- Dùng `git show` soát hai commit trong phạm vi được giao. Chạy lại từng ca **CHẶN** và **NÊN SỬA** của ba lần trước. Các ca tái hiện cũ đều cho kết quả mong đợi, gồm import lồng và bí danh, `cfg_attr`, đường dẫn tuyệt đối sau `return`, các dạng khai báo dependency, gói trùng tên ngoài workspace, symlink hỏng, file không đọc được và cảnh báo từ Cargo.
+- Kiểm `set -euo pipefail` là lệnh đầu tiên sau phần chú thích. Lint chạy từ gốc repo, từ `crates/emberkv-core/src` và từ `/` qua đường dẫn tuyệt đối. Dòng bắt đầu bằng `//` được bỏ qua. `unsafe` đứng riêng bị bắt, `#![forbid(unsafe_code)]` qua, còn chuỗi cấm trong literal hoặc chú thích khối bị bắt theo Hợp đồng.
+- Kiểm dependency thường, dev, build và theo target. Quan sát self-test tạo chín file riêng cho chín mẫu cấm trong `TMPDIR`, dọn sạch thư mục tạm và in đúng dòng cuối.
+- Biến `fs`, `fs_count`, chuỗi `"include!"` và `use std::{fmt, cmp};` đều qua. Cụm `std :: fs` trỏ tới mô-đun tự đặt tên `std` bị từ chối theo quyết định của người điều phối. Mọi chỉnh sửa thử nghiệm nằm trong `/tmp`. `git status --porcelain=v1` của worktree rỗng.
+
+### Chưa kiểm được
+
+Đã kiểm đủ ba bước Nghiệm thu và các ca tái hiện được giao. Phần khảo sát mã sinh giới hạn ở `macro_rules!` và `include!`.
