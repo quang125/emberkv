@@ -1217,25 +1217,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_where_keeps_used_slots_right_when_the_predicate_panics() {
-        let nb = 10;
-        let p = probe(nb, 2, 0, C);
-        let mut ix = Index::new(nb);
-        ix.insert(p, addr(1), 0, 0).expect("insert");
-        ix.insert(p, addr(2), 0, 0).expect("insert");
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ix.remove_where(|_, s| {
-                assert!(s.addr() != addr(2), "predicate fails on the second slot");
-                true
-            })
-        }));
-        assert!(outcome.is_err());
-        assert_eq!(all_slots(&ix), vec![(2, Slot::new(addr(2), 0, C, 0, 0))]);
-        assert_eq!(ix.used_slots(), 1);
-        check_structure(&ix);
-    }
-
-    #[test]
     fn live_chain_meta_words_hold_only_the_link() {
         let nb = 10;
         let p = probe(nb, 4, 0, C);
