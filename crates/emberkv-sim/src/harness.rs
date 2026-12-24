@@ -17,9 +17,6 @@ use crate::disk::{CrashProfile, SimDisk, SyncToken, WriteToken};
 use crate::rng::Rng;
 use crate::runner::{io_bytes, read_buf};
 
-/// `run_until_idle` gives up after this many rounds: the machine never goes idle.
-const IDLE_ROUNDS_MAX: u64 = 1_000_000;
-
 /// An I/O submitted and not completed yet.
 enum PendingIo {
     Read { io: IoId, offset: u64, len: u32 },
@@ -96,21 +93,11 @@ impl<M: Machine> Harness<M> {
     }
 
     /// Steps until no I/O is pending. Then, while a `WakeAt` is pending, moves
-    /// the clock to the earliest one, calls `tick`, and starts over.
-    ///
-    /// # Panics
-    ///
-    /// Panics if I/O or a `WakeAt` is still pending after `IDLE_ROUNDS_MAX` rounds.
+    /// the clock to the earliest one, calls `tick`, and starts over. Returns
+    /// once neither I/O nor a `WakeAt` is pending; a machine that never goes
+    /// idle keeps it running.
     pub fn run_until_idle(&mut self) {
-        for _ in 0..IDLE_ROUNDS_MAX {
-            if !self.work_once() {
-                return;
-            }
-        }
-        assert!(
-            self.pending.is_empty() && self.wakes.is_empty(),
-            "the machine is not idle after {IDLE_ROUNDS_MAX} rounds"
-        );
+        while self.work_once() {}
     }
 
     /// One round of `run_until_idle`: the oldest I/O, else the earliest
@@ -368,20 +355,16 @@ mod tests {
         })
     }
 
-    // Review 1, finding 1: exactly IDLE_ROUNDS_MAX rounds of work, then idle:
-    // run_until_idle returns.
+    // Review 1 and 2, finding 1: no round bound. A machine that goes idle
+    // after 1 000 001 rounds of WakeAt is run to the end.
     #[test]
-    fn idle_after_the_last_allowed_round_returns() {
-        let mut h = waker(IDLE_ROUNDS_MAX);
+    fn run_until_idle_has_no_round_bound() {
+        const ROUNDS: u64 = 1_000_001;
+        let mut h = waker(ROUNDS);
         h.run_until_idle();
-        assert_eq!(h.clock.mono_ns, IDLE_ROUNDS_MAX);
-    }
-
-    // One more round of work than allowed: still busy, so it panics.
-    #[test]
-    #[should_panic(expected = "not idle")]
-    fn busy_after_the_bound_panics() {
-        waker(IDLE_ROUNDS_MAX + 1).run_until_idle();
+        assert_eq!(h.clock.mono_ns, ROUNDS);
+        // One logged WakeAt per round: the opening's and one per tick but the last.
+        assert_eq!(h.action_log().len() as u64, ROUNDS);
     }
 
     #[test]

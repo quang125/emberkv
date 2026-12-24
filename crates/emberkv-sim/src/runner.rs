@@ -152,6 +152,8 @@ fn uniform(rng: &mut Rng, lo: u64, hi: u64) -> u64 {
 thread_local! {
     /// Calls of `Runner::run` on this thread, so tests can count runs.
     static RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Calls of `check_pair` (the digest comparison) on this thread.
+    static PAIRS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Opening function of a machine, called at the start of a run.
@@ -186,12 +188,23 @@ pub struct Runner<M: Machine> {
     /// The machine emitted `Stopped`.
     stopped: bool,
     started: bool,
-    /// Keep the running digest after every step in `digests`.
+    /// Keep every mark in `digests`.
     record: bool,
-    /// Running digest after step 0 (opening), 1, 2, ...
-    digests: Vec<u32>,
-    /// Digests of an earlier run of the same seed; the first difference fails with INV-13.
-    expect: Option<Vec<u32>>,
+    /// The running digest after every action and at the end of every step.
+    digests: Vec<Mark>,
+    /// Marks of an earlier run of the same seed; the first difference fails with INV-13.
+    expect: Option<Vec<Mark>>,
+    /// Marks made so far.
+    marks: usize,
+}
+
+/// The running digest at one point of a run: after an action (`end` false) or
+/// at the end of a step (`end` true).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Mark {
+    step: u64,
+    end: bool,
+    digest: u32,
 }
 
 impl<M: Machine> Runner<M> {
@@ -228,6 +241,7 @@ impl<M: Machine> Runner<M> {
             record: false,
             digests: Vec::new(),
             expect: None,
+            marks: 0,
         }
     }
 
@@ -264,11 +278,11 @@ impl<M: Machine> Runner<M> {
         }
         self.check_all_answered("the end of the run")?;
         if let Some(expect) = &self.expect {
-            let ran = self.step.saturating_add(1);
-            if expect.len() as u64 != ran {
+            if expect.len() != self.marks {
                 let detail = format!(
-                    "the first run of this seed had {} steps, this one {}",
-                    expect.len().saturating_sub(1),
+                    "the first run of this seed had {} digest marks, this one {} ({} steps)",
+                    expect.len(),
+                    self.marks,
                     self.step
                 );
                 return Err(self.fail(INV_13, detail));
@@ -416,41 +430,47 @@ impl<M: Machine> Runner<M> {
         Ok(true)
     }
 
-    /// Digests the actions of the step in emitted order, then carries them out.
+    /// Records the running digest (`record`) and compares it with the earlier
+    /// run of the same seed (`expect`): the first difference is INV-13.
+    fn mark(&mut self, end: bool) -> Result<(), Failure> {
+        let mark = Mark {
+            step: self.step,
+            end,
+            digest: self.digest.finish(),
+        };
+        let i = self.marks;
+        self.marks += 1;
+        if self.record {
+            self.digests.push(mark);
+        }
+        if let Some(expect) = &self.expect {
+            let want = expect.get(i).copied();
+            if want != Some(mark) {
+                let detail = format!(
+                    "the actions of step {} differ from the first run of this seed: {mark:?}, then {want:?}",
+                    self.step
+                );
+                return Err(self.fail(INV_13, detail));
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles the actions of the step one by one, in emitted order: checks
+    /// the action, feeds it to the digest, compares the digest with the
+    /// earlier run, carries it out. Stops at the first failure.
     fn execute(&mut self, now: Time) -> Result<(), Failure> {
         let mut out = std::mem::take(&mut self.out);
-        // A shared window outside its buffer has no bytes to digest: fail first,
-        // the same way in debug and release builds.
-        for a in &out {
-            if let Action::Write { io, buf, .. } = a {
+        for a in out.drain(..) {
+            // A shared window outside its buffer has no bytes to digest.
+            if let Action::Write { io, buf, .. } = &a {
                 if io_bytes(buf).is_none() {
                     let detail = format!("IO: write {io:?}: shared window outside its buffer");
                     return Err(self.fail(IO, detail));
                 }
             }
-        }
-        for a in &out {
             a.digest(&mut self.digest);
-        }
-        let d = self.digest.finish();
-        if self.record {
-            self.digests.push(d);
-        }
-        if let Some(expect) = &self.expect {
-            let want = usize::try_from(self.step)
-                .ok()
-                .and_then(|i| expect.get(i).copied());
-            if want != Some(d) {
-                let detail = format!(
-                    "running digest after step {} is {d:#010x}, the first run of this seed had {}",
-                    self.step,
-                    want.map_or("no such step".to_string(), |w| format!("{w:#010x}"))
-                );
-                return Err(self.fail(INV_13, detail));
-            }
-        }
-
-        for a in out.drain(..) {
+            self.mark(false)?;
             match a {
                 Action::Reply { conn, req_id, resp } => {
                     if let Err(v) = self.checker.on_reply(conn, req_id, &resp, now) {
@@ -501,7 +521,7 @@ impl<M: Machine> Runner<M> {
             }
         }
         self.out = out;
-        Ok(())
+        self.mark(true)
     }
 
     /// INV-22: every request on an open connection has its reply.
@@ -586,8 +606,10 @@ fn check_with<M: Machine>(mut make: impl FnMut() -> Runner<M>) -> Result<(), Fai
 }
 
 /// Runs `first`, then `second` against the running digests of `first`: the
-/// first step whose digest differs fails with INV-13.
+/// first action whose digest differs fails with INV-13.
 fn check_pair<M: Machine>(mut first: Runner<M>, mut second: Runner<M>) -> Result<(), Failure> {
+    #[cfg(test)]
+    PAIRS.with(|pairs| pairs.set(pairs.get() + 1));
     first.record = true;
     let a = first.run()?;
     second.expect = Some(std::mem::take(&mut first.digests));
@@ -668,6 +690,12 @@ mod tests {
         WriteTrimWrite,
         /// Replies `Stats`; in the second run (`true`) the reply to request n differs.
         DifferAt(bool, u32),
+        /// The opening emits `Fatal`, then a write with a window outside its buffer.
+        FatalThenBadWindowAtOpen,
+        /// The opening writes block SEG_BASE twice, then a write with a bad window.
+        RewriteThenBadWindowAtOpen,
+        /// The opening emits a `Write` then a `Sync`; replies `Stats`.
+        WriteSyncAtOpen,
     }
 
     const DELAY_NS: u64 = 5_000_000;
@@ -700,6 +728,32 @@ mod tests {
         b
     }
 
+    /// A write at SEG_BASE whose shared window starts at the end of its one-block buffer.
+    fn bad_window_write() -> Action {
+        Action::Write {
+            io: IoId(9),
+            offset: SEG_BASE,
+            buf: IoBuf::Shared {
+                buf: Rc::new(pattern()),
+                start: BLOCK,
+                len: BLOCK,
+            },
+        }
+    }
+
+    /// A valid one-block write at SEG_BASE.
+    fn block_write(io: u64) -> Action {
+        Action::Write {
+            io: IoId(io),
+            offset: SEG_BASE,
+            buf: IoBuf::Owned(pattern()),
+        }
+    }
+
+    fn write_then_sync() -> Vec<Action> {
+        vec![block_write(1), Action::Sync { io: IoId(2) }]
+    }
+
     fn stats(conn: u64, req_id: u32, text: String) -> Action {
         Action::Reply {
             conn,
@@ -719,15 +773,24 @@ mod tests {
                 }
                 Mode::StuckBooting => Phase::Booting,
                 Mode::BadWindowAtOpen => {
-                    out.push(Action::Write {
-                        io: IoId(1),
-                        offset: SEG_BASE,
-                        buf: IoBuf::Shared {
-                            buf: Rc::new(pattern()),
-                            start: BLOCK,
-                            len: BLOCK,
-                        },
+                    out.push(bad_window_write());
+                    Phase::Ready
+                }
+                Mode::FatalThenBadWindowAtOpen => {
+                    out.push(Action::Fatal {
+                        reason: "first".to_string(),
                     });
+                    out.push(bad_window_write());
+                    Phase::Ready
+                }
+                Mode::RewriteThenBadWindowAtOpen => {
+                    out.push(block_write(1));
+                    out.push(block_write(2));
+                    out.push(bad_window_write());
+                    Phase::Ready
+                }
+                Mode::WriteSyncAtOpen => {
+                    out.extend(write_then_sync());
                     Phase::Ready
                 }
                 _ => Phase::Ready,
@@ -772,7 +835,7 @@ mod tests {
                     assert_eq!(op, Op::Stats);
                     let block = SEG_BASE + u64::from(n) * u64::from(BLOCK);
                     match self.mode {
-                        Mode::Stats | Mode::Booting(_) | Mode::Broken => {
+                        Mode::Stats | Mode::Booting(_) | Mode::Broken | Mode::WriteSyncAtOpen => {
                             out.push(stats(conn, req_id, String::new()))
                         }
                         Mode::Counter => out.push(stats(conn, req_id, self.instance.to_string())),
@@ -1157,6 +1220,73 @@ mod tests {
         assert!(f.violation.detail.starts_with("IO:"), "{f:?}");
     }
 
+    // Review 2, finding 2: actions are handled in emitted order and the first
+    // failure wins, in debug and release builds alike.
+    #[test]
+    fn first_failure_in_emitted_order_wins() {
+        let f = fail(Mode::FatalThenBadWindowAtOpen);
+        assert_failure(&f, FATAL, 0);
+        assert_eq!(f.violation.detail, "first");
+        let f = fail(Mode::RewriteThenBadWindowAtOpen);
+        assert_failure(&f, "INV-10", 0);
+        assert!(f.violation.detail.starts_with("INV-10:"), "{f:?}");
+    }
+
+    // Review 2, finding 4: the digest takes the actions of a batch in emitted order.
+    #[test]
+    fn digest_follows_emitted_order() {
+        let (mut r, _) = runner(&stats_sc(), Mode::WriteSyncAtOpen);
+        r.record = true;
+        assert!(r.run().is_ok());
+        let mut h = Crc32c::new();
+        let actions = write_then_sync();
+        actions[0].digest(&mut h);
+        let after_write = h.finish();
+        actions[1].digest(&mut h);
+        let after_sync = h.finish();
+        let marks = |end: bool| -> Vec<u32> {
+            r.digests
+                .iter()
+                .filter(|m| m.step == 0 && m.end == end)
+                .map(|m| m.digest)
+                .collect()
+        };
+        assert_eq!(marks(false), vec![after_write, after_sync]);
+        assert_eq!(marks(true), vec![after_sync]);
+        // The other order gives another digest.
+        let mut rev = Crc32c::new();
+        actions[1].digest(&mut rev);
+        actions[0].digest(&mut rev);
+        assert_ne!(rev.finish(), after_sync);
+    }
+
+    // Review 2, finding 5: the jumps of wall_s come from the third child
+    // stream: one `hit` draw, then `1 + below(clock_jump_max_s)`, after each step.
+    #[test]
+    fn clock_jumps_come_from_the_fault_stream() {
+        const MAX_S: u32 = 10;
+        let sc = Scenario {
+            clock_jump: Chance::ALWAYS,
+            clock_jump_max_s: MAX_S,
+            ..stats_sc()
+        };
+        let (mut r, shared) = runner(&sc, Mode::Stats);
+        assert!(r.run().is_ok());
+        let seen = shared.seen.borrow();
+        assert_eq!(seen.len(), STEPS as usize);
+
+        let mut root = Rng::new(SEED);
+        let _workload = root.fork();
+        let _latency = root.fork();
+        let mut faults = root.fork();
+        let mut jumps = 0u32;
+        for (t, _) in seen.iter() {
+            assert_eq!(*t, time(t.mono_ns, jumps));
+            assert!(Chance::ALWAYS.hit(&mut faults));
+            jumps += 1 + faults.below(u64::from(MAX_S)) as u32;
+        }
+    }
+
     // Review 1, finding 3: wall_s carries the whole seconds of mono_ns.
     #[test]
     fn wall_clock_counts_whole_seconds() {
@@ -1199,16 +1329,21 @@ mod tests {
         assert!(run(Mode::WriteTrimWrite).is_ok());
     }
 
-    // Review 1, finding 4: check_seed runs the seed twice; run_seed once.
+    // Review 1 and 2, finding 4/3: check_seed runs the seed twice through the
+    // comparing helper check_pair; run_seed runs it once. check_pair itself is
+    // shown to compare by second_run_differing_at_step_7_is_inv_13.
     #[test]
-    fn check_seed_runs_twice() {
+    fn check_seed_runs_twice_and_compares() {
         let sc = scenario("toy").expect("toy exists");
         let runs = || RUNS.with(|r| r.get());
-        let before = runs();
+        let pairs = || PAIRS.with(|p| p.get());
+        let (runs0, pairs0) = (runs(), pairs());
         assert_eq!(check_seed(&sc, 0), Ok(()));
-        assert_eq!(runs() - before, 2);
+        assert_eq!(runs() - runs0, 2);
+        assert_eq!(pairs() - pairs0, 1);
         assert!(run_seed(&sc, 0).is_ok());
-        assert_eq!(runs() - before, 3);
+        assert_eq!(runs() - runs0, 3);
+        assert_eq!(pairs() - pairs0, 1);
     }
 
     // Review 1, finding 4: the two runners check_seed builds are compared; a
