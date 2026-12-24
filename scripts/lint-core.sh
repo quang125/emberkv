@@ -55,8 +55,21 @@ TEXT_RULES = [
     ("HashMap", re.compile(r"HashMap")),
     ("HashSet", re.compile(r"HashSet")),
     ("rand::", re.compile(r"rand::")),
-    ("unsafe", re.compile(r"(?<![\w\u0300-\u036f])unsafe(?![\w\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f])")),
 ]
+WORD_RULES = ["unsafe"]
+
+
+def has_word(text, word):
+    """True if word occurs with no identifier character on either side (Unicode-aware)."""
+    start = text.find(word)
+    while start >= 0:
+        end = start + len(word)
+        before = text[start - 1] if start > 0 else " "
+        after = text[end] if end < len(text) else " "
+        if not is_ident_char(before) and not is_ident_char(after):
+            return True
+        start = text.find(word, start + 1)
+    return False
 FORBIDDEN_STD_MODULES = {"fs", "net", "thread", "time", "path", "env", "process", "os"}
 RAW_STR = re.compile(r'(?:b|c)?r(#*)"')
 
@@ -248,7 +261,7 @@ def check_path(segs, alias, line, report):
     while "self" in segs[1:]:
         k = segs.index("self", 1)
         segs = segs[:k] + segs[k + 1:]
-    if "include" in segs:
+    if segs and segs[-1] == "include" and segs[0] in ("std", "core", "alloc"):
         report(line, "use of an include macro (use %s)" % "::".join(segs))
     for k, seg in enumerate(segs):
         if seg == "std":
@@ -257,11 +270,24 @@ def check_path(segs, alias, line, report):
                 report(line, "%s (use %s)" % (why, "::".join(segs)))
 
 
+ITEM_START_BEFORE = {("punct", ";"), ("punct", "{"), ("punct", "}"), ("punct", "]"),
+                     ("punct", ")"), ("ident", "pub")}
+
+
+def is_use_item(vals, idx):
+    """True if the `use` token at idx starts a use declaration (not `impl T + use<..>`)."""
+    if vals[idx] != ("ident", "use"):
+        return False
+    if idx + 1 < len(vals) and vals[idx + 1] == ("punct", "<"):
+        return False
+    return idx == 0 or vals[idx - 1] in ITEM_START_BEFORE
+
+
 def scan_tokens(toks, report):
     vals = [(k, v) for k, v, _ in toks]
     in_use = set()
     for idx, (kind, val, _line) in enumerate(toks):
-        if kind == "ident" and val == "use":
+        if is_use_item(vals, idx):
             j = idx + 1
             while j < len(vals) and vals[j] != ("punct", ";"):
                 in_use.add(j)
@@ -290,7 +316,7 @@ def scan_tokens(toks, report):
                         report(line, "`path =` inside an attribute")
                         break
                     j += 1
-        if kind == "ident" and val == "use":
+        if is_use_item(vals, idx):
             for segs, alias, l2 in UseParser(toks, idx + 1).tree([]):
                 check_path(segs, alias, l2, report)
         # std :: <module> anywhere, whatever comes before it.
@@ -332,6 +358,9 @@ def main():
                 for label, rx in TEXT_RULES:
                     if rx.search(raw):
                         report(lineno, "forbidden string %s: %s" % (label, raw.strip()))
+                for word in WORD_RULES:
+                    if has_word(raw, word):
+                        report(lineno, "forbidden word %s: %s" % (word, raw.strip()))
             scan_tokens(tokenize(text), report)
     if problems:
         print("forbidden in emberkv-core:", file=sys.stderr)
@@ -463,6 +492,8 @@ self_test() {
         'use std::include as include_platform;'
         'r#include!("../platform.rs");'
         'use std::time::{Duration, Instant as Now};'
+        'pub fn p() -> impl std::fmt::Debug + use<> { std::time::UNIX_EPOCH.elapsed() }'
+        'use core::include as inc;'
         'extern crate std as s;'
         '#[path = "io.inc"] mod io;'
         $'#[\npath = "../outside/moved.rs"] mod moved;'
@@ -530,6 +561,22 @@ pub const TICK2: Tick = Tick::from_millis(2);
 pub const CTRL: [char; 2] = ['\x1b','\x7f'];
 #[cfg(path)]
 pub fn cfg_named_path() {}
+mod local {
+    pub fn include() -> bool {
+        true
+    }
+}
+use local::include;
+pub fn call_include() -> bool {
+    include()
+}
+pub fn captures<'a>(x: &'a u8) -> impl Copy + use<'a> {
+    *x
+}
+pub fn devanagari() -> usize {
+    let unsafeि = 1;
+    unsafeि
+}
 pub fn tick() -> std::time::Duration {
     TICK
 }
