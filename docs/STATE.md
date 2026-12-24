@@ -23,7 +23,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 | T-0.2 | DONE | |
 | T-0.3 | DONE | ĐẠT ở review lần 10; NÊN SỬA đã sửa |
 | T-0.4 | DONE | check.sh, sim.sh (ở chặng 0 chỉ chạy --regressions), bench.sh, regressions.txt |
-| T-0.5 | TODO | |
+| T-0.5 | DONE | README mục Chạy cổng, docs/bugs/ |
 
 ## Bug đang mở
 
