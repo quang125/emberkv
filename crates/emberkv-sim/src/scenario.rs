@@ -1,6 +1,7 @@
 //! Named scenarios: the parameter sets a seed runs with (`docs/sim.md` section 8).
 //!
-//! T-1.8 creates `toy`. Later tasks add their scenarios, and their parameters,
+//! T-1.8 creates `toy`; T-1.9 turns on its crashes, TTLs and clock jumps and
+//! adds the five `toy-*` scenarios. Later tasks add their scenarios, and their parameters,
 //! here.
 
 use emberkv_core::consts::SEG_BASE;
@@ -89,9 +90,9 @@ pub struct Scenario {
     pub io_lat_max_ns: u64,
 
     // Injected faults (docs/sim.md section 4).
-    /// Chance of a crash after a step (used from T-1.9).
+    /// Chance of a crash after a step.
     pub crash: Chance,
-    /// Fates of the pending writes at a crash (used from T-1.9).
+    /// Fates of the pending writes at a crash.
     pub crash_profile: CrashProfile,
     /// Chance that `wall_s` jumps forward after a step.
     pub clock_jump: Chance,
@@ -123,29 +124,77 @@ fn toy() -> Scenario {
         get_pct: 45,
         put_pct: 40,
         delete_pct: 10,
+        // Values up to well past 512 bytes, so that a log record spans
+        // several 512-byte pieces (often two blocks) and a torn write really
+        // tears it.
         value_min: 8,
-        value_max: 256,
-        ttl_pct: 0,
+        value_max: 6_000,
+        ttl_pct: 20,
         ttl_min_s: 1,
         ttl_max_s: 60,
         close_conn: Chance { num: 1, den: 50 },
         disk_bytes: SEG_BASE + TOY_LOG_BYTES,
         io_lat_min_ns: 10_000,
         io_lat_max_ns: 90_000,
-        crash: Chance::NEVER,
+        // About 15 crashes in a seed; a durable write is in flight at a good
+        // share of them.
+        crash: Chance { num: 1, den: 200 },
+        // All four fates: lost, torn prefix, torn with holes, and (the rest,
+        // 25%) applied whole.
         crash_profile: CrashProfile {
             lose_pct: 25,
             torn_pct: 25,
             holes_pct: 25,
         },
-        clock_jump: Chance::NEVER,
+        // About 60 jumps of up to two minutes in a seed: TTLs of 1 to 60
+        // seconds expire, though a seed lasts well under one virtual second.
+        clock_jump: Chance { num: 1, den: 50 },
         clock_jump_max_s: 120,
         toy_bug: ToyBug::None,
     }
 }
 
+/// `toy` with a planted bug, and without closing connections midway, so that
+/// the first violation of each bug is the invariant `docs/sim.md` section 8
+/// names for it.
+fn toy_with(name: &'static str, bug: ToyBug) -> Scenario {
+    Scenario {
+        name,
+        close_conn: Chance::NEVER,
+        toy_bug: bug,
+        ..toy()
+    }
+}
+
+fn toy_stale_read() -> Scenario {
+    toy_with("toy-StaleRead", ToyBug::StaleRead)
+}
+
+fn toy_wrong_key() -> Scenario {
+    toy_with("toy-WrongKey", ToyBug::WrongKey)
+}
+
+fn toy_ack_before_sync() -> Scenario {
+    toy_with("toy-AckBeforeSync", ToyBug::AckBeforeSync)
+}
+
+fn toy_ignore_ttl() -> Scenario {
+    toy_with("toy-IgnoreTtl", ToyBug::IgnoreTtl)
+}
+
+fn toy_non_deterministic() -> Scenario {
+    toy_with("toy-NonDeterministic", ToyBug::NonDeterministic)
+}
+
 /// Every scenario, in the order `scenario_names` lists them.
-const SCENARIOS: &[fn() -> Scenario] = &[toy];
+const SCENARIOS: &[fn() -> Scenario] = &[
+    toy,
+    toy_stale_read,
+    toy_wrong_key,
+    toy_ack_before_sync,
+    toy_ignore_ttl,
+    toy_non_deterministic,
+];
 
 /// The scenario called `name`, if there is one.
 pub fn scenario(name: &str) -> Option<Scenario> {
@@ -172,18 +221,65 @@ mod tests {
         assert_eq!(scenario(""), None);
         assert_eq!(scenario("TOY"), None);
         assert!(scenario(DEFAULT_SCENARIO).is_some());
-        assert_eq!(scenario_names(), vec!["toy"]);
+        assert_eq!(
+            scenario_names(),
+            vec![
+                "toy",
+                "toy-StaleRead",
+                "toy-WrongKey",
+                "toy-AckBeforeSync",
+                "toy-IgnoreTtl",
+                "toy-NonDeterministic"
+            ]
+        );
     }
 
-    // The T-1.8 toy: both classes, connections close and open, no crash.
+    // toy: both classes, connections close and open, crashes with all four
+    // fates, 20% of PUTs with a TTL of 1 to 60 seconds, wall clock jumps.
     #[test]
     fn toy_parameters() {
         let toy = scenario("toy").expect("toy exists");
         assert!(toy.durable_pct > 0 && toy.durable_pct < 100);
+        assert!(toy.put_pct > 0 && toy.get_pct > 0 && toy.delete_pct > 0);
         assert!(toy.close_conn.num > 0);
-        assert_eq!(toy.crash.num, 0);
+        assert!(toy.crash.num > 0 && toy.crash.num < toy.crash.den);
+        let p = toy.crash_profile;
+        assert!(p.lose_pct > 0 && p.torn_pct > 0 && p.holes_pct > 0);
+        assert!(u32::from(p.lose_pct) + u32::from(p.torn_pct) + u32::from(p.holes_pct) < 100);
+        assert_eq!(toy.ttl_pct, 20);
+        assert_eq!((toy.ttl_min_s, toy.ttl_max_s), (1, 60));
+        assert!(toy.clock_jump.num > 0);
+        // A jump can expire the longest TTL.
+        assert!(toy.clock_jump_max_s > toy.ttl_max_s);
+        // A record can span more than one 512-byte piece.
+        assert!(toy.value_max > 512);
         assert_eq!(toy.toy_bug, ToyBug::None);
         assert!(toy.steps > 0);
+    }
+
+    // toy-*: toy with the bug and without closing connections; nothing else differs.
+    #[test]
+    fn toy_bug_scenarios() {
+        let toy = scenario("toy").expect("toy exists");
+        let bugs = [
+            ("toy-StaleRead", ToyBug::StaleRead),
+            ("toy-WrongKey", ToyBug::WrongKey),
+            ("toy-AckBeforeSync", ToyBug::AckBeforeSync),
+            ("toy-IgnoreTtl", ToyBug::IgnoreTtl),
+            ("toy-NonDeterministic", ToyBug::NonDeterministic),
+        ];
+        for (name, bug) in bugs {
+            let s = scenario(name).expect("exists");
+            assert_eq!(s.toy_bug, bug);
+            assert_eq!(s.close_conn, Chance::NEVER);
+            let back = Scenario {
+                name: "toy",
+                close_conn: toy.close_conn,
+                toy_bug: ToyBug::None,
+                ..s
+            };
+            assert_eq!(back, toy, "{name}");
+        }
     }
 
     // Every scenario is well formed.
