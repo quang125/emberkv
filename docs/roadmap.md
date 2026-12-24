@@ -69,3 +69,4 @@ Agent thêm một dòng mỗi khi một chặng đóng.
 
 | Chặng | Ngày đóng | Thẻ git | Báo cáo |
 |---|---|---|---|
+| 0 | 2026-12-25 | `stage-0` | `docs/reports/stage-0-close.md` |
