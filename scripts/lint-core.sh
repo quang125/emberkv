@@ -340,6 +340,29 @@ def scan_tokens(toks, report):
                 report(line, "alias of std")
 
 
+def after_trivia(src, i):
+    """src from index i with leading whitespace and comments (line, nested block) removed."""
+    n = len(src)
+    while i < n:
+        if src[i].isspace() or src[i] in EXTRA_SPACE:
+            i += 1
+        elif src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j < 0 else j
+        elif src.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if src.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif src.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        else:
+            break
+    return src[i:]
+
+
 def main():
     if not os.path.isdir(ROOT):
         print("lint: source directory not found: %s" % ROOT, file=sys.stderr)
@@ -360,7 +383,7 @@ def main():
                 problems.append("%s:%d: %s" % (path, line, what))
 
             code = text[1:] if text.startswith("\ufeff") else text
-            if code.startswith("#!") and not code[2:].lstrip().startswith("["):
+            if code.startswith("#!") and not after_trivia(code, 2).startswith("["):
                 nl = code.find("\n")
                 code = "" if nl < 0 else code[nl:]
             text = code
@@ -550,6 +573,11 @@ self_test() {
     expect_fail "shebang before use" "$tmp/shebang"
     printf '#! [allow(unused_imports)] use std::{fs};\n' > "$tmp/attrspace/lib.rs"
     expect_fail "inner attribute with a space" "$tmp/attrspace"
+    mkdir -p "$tmp/attrcomment" "$tmp/attrlinecomment"
+    printf '#! /* c */ [forbid(unsafe_code)] use std::{fs};\n' > "$tmp/attrcomment/lib.rs"
+    expect_fail "inner attribute after a block comment" "$tmp/attrcomment"
+    printf '#! // c\n[forbid(unsafe_code)] use std::{fs};\n' > "$tmp/attrlinecomment/lib.rs"
+    expect_fail "inner attribute after a line comment" "$tmp/attrlinecomment"
     mkdir -p "$tmp/bomclean"
     printf '\xef\xbb\xbf// Example: std::fs\npub fn f() {}\n' > "$tmp/bomclean/lib.rs"
     expect_pass "BOM before a // comment" "$tmp/bomclean"
