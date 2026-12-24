@@ -12,18 +12,20 @@
 #      (so #![forbid(unsafe_code)] passes).
 #   2. Token pass: the file is tokenized as Rust (comments, strings, chars and raw
 #      identifiers handled) and every `use` tree is expanded. It fails on
-#        - the tokens std :: fs, std :: net, std :: thread or std :: time anywhere, in
+#        - the tokens std :: fs|net|thread|time|path|env|process|os anywhere, in
 #          any position (absolute ::std, crate::std, nested use groups, globs, raw
 #          identifiers); the one exception is std::time::Duration, a plain value type
 #          that reads no clock;
 #        - importing or re-exporting std itself or a glob of it (`use std;`,
 #          `pub use std;`, `use std as s`, `use std::{self as s}`, `use std::*`),
 #          and `extern crate`;
-#        - any `path` inside an attribute (`#[path]`, `#[cfg_attr(.., path = ..)]`) and
-#          `include!`, which pull in code this scan does not see;
+#        - `path = ...` inside an attribute (`#[path]`, `#[cfg_attr(.., path = ..)]`),
+#          `include!` (also raw `r#include!`) and any `use` of an `include` macro,
+#          which pull in code this scan does not see;
 #        - the keyword unsafe.
-#      Not caught (by design, noted in review): macros that assemble a std path from
-#      separate arguments, e.g. `m!(std, fs)` expanding to `$a::$b::read`.
+#      Not caught (D-21: this is a text check, review under R4 covers the rest):
+#      macros that assemble a std path from separate arguments, and I/O reached only
+#      through type inference on values of allowed std types.
 # Manifest scan: the dependency list comes from `cargo metadata`, so every TOML spelling
 # counts. The only dependencies allowed, of any kind and on any target, are emberkv-buf
 # and emberkv-hash, under their own names, as the sibling crates in the workspace.
@@ -39,6 +41,7 @@ scan_sources() {
 import os
 import re
 import sys
+import unicodedata
 
 ROOT = sys.argv[1]
 
@@ -52,9 +55,9 @@ TEXT_RULES = [
     ("HashMap", re.compile(r"HashMap")),
     ("HashSet", re.compile(r"HashSet")),
     ("rand::", re.compile(r"rand::")),
-    ("unsafe", re.compile(r"(?<!\w)unsafe(?!\w)")),
+    ("unsafe", re.compile(r"(?<![\w\u0300-\u036f])unsafe(?![\w\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f])")),
 ]
-FORBIDDEN_STD_MODULES = {"fs", "net", "thread", "time"}
+FORBIDDEN_STD_MODULES = {"fs", "net", "thread", "time", "path", "env", "process", "os"}
 RAW_STR = re.compile(r'(?:b|c)?r(#*)"')
 
 
@@ -63,7 +66,11 @@ def is_ident_start(c):
 
 
 def is_ident_char(c):
-    return c == "_" or c.isalnum()
+    return c == "_" or c.isalnum() or unicodedata.category(c) in ("Mn", "Mc", "Pc", "Nd", "Nl")
+
+
+# Rust's Pattern_White_Space, beyond what str.isspace covers.
+EXTRA_SPACE = {"\u200e", "\u200f", "\u2028", "\u2029", "\x85"}
 
 
 def tokenize(src):
@@ -94,7 +101,7 @@ def tokenize(src):
         if c == "\n":
             line += 1
             i += 1
-        elif c.isspace():
+        elif c.isspace() or c in EXTRA_SPACE:
             i += 1
         elif src.startswith("//", i):
             j = src.find("\n", i)
@@ -121,11 +128,11 @@ def tokenize(src):
             toks.append(("lit", "", line))
             i = skip_string(i + 2)
         elif c == "b" and i + 1 < n and src[i + 1] == "'":
-            m = re.match(r"b'(\\.[^']*|[^\\'])'", src[i:])
+            m = re.match(r"b'(\\x[0-9A-Fa-f]{2}|\\.|[^\\'])'", src[i:])
             toks.append(("lit", "", line))
             i += m.end() if m else 2
         elif c == "'":
-            m = re.match(r"'(\\u\{[0-9A-Fa-f_]*\}|\\.|[^\\'\n])'", src[i:])
+            m = re.match(r"'(\\u\{[0-9A-Fa-f_]*\}|\\x[0-9A-Fa-f]{2}|\\.|[^\\'\n])'", src[i:])
             if m:
                 toks.append(("lit", "", line))
                 i += m.end()
@@ -241,6 +248,8 @@ def check_path(segs, alias, line, report):
     while "self" in segs[1:]:
         k = segs.index("self", 1)
         segs = segs[:k] + segs[k + 1:]
+    if "include" in segs:
+        report(line, "use of an include macro (use %s)" % "::".join(segs))
     for k, seg in enumerate(segs):
         if seg == "std":
             why = std_tail_forbidden(segs[k + 1:])
@@ -250,13 +259,20 @@ def check_path(segs, alias, line, report):
 
 def scan_tokens(toks, report):
     vals = [(k, v) for k, v, _ in toks]
+    in_use = set()
+    for idx, (kind, val, _line) in enumerate(toks):
+        if kind == "ident" and val == "use":
+            j = idx + 1
+            while j < len(vals) and vals[j] != ("punct", ";"):
+                in_use.add(j)
+                j += 1
     for idx, (kind, val, line) in enumerate(toks):
         nxt = vals[idx + 1] if idx + 1 < len(vals) else ("eof", "")
         if kind == "ident" and val == "unsafe":
             report(line, "unsafe")
         if kind == "ident" and val == "extern" and nxt == ("ident", "crate"):
             report(line, "extern crate")
-        if kind == "ident" and val == "include" and nxt == ("punct", "!"):
+        if kind in ("ident", "rawident") and val == "include" and nxt == ("punct", "!"):
             report(line, "include!")
         if kind == "punct" and val == "#":
             j = idx + 1
@@ -269,15 +285,16 @@ def scan_tokens(toks, report):
                         depth += 1
                     elif vals[j] == ("punct", "]"):
                         depth -= 1
-                    elif vals[j][0] in ("ident", "rawident") and vals[j][1] == "path":
-                        report(line, "`path` inside an attribute")
+                    elif (vals[j][0] in ("ident", "rawident") and vals[j][1] == "path"
+                          and j + 1 < len(vals) and vals[j + 1] == ("punct", "=")):
+                        report(line, "`path =` inside an attribute")
                         break
                     j += 1
         if kind == "ident" and val == "use":
             for segs, alias, l2 in UseParser(toks, idx + 1).tree([]):
                 check_path(segs, alias, l2, report)
         # std :: <module> anywhere, whatever comes before it.
-        if kind in ("ident", "rawident") and val == "std":
+        if kind in ("ident", "rawident") and val == "std" and idx not in in_use:
             if nxt == ("punct", "::") and idx + 2 < len(vals):
                 tail = [vals[idx + 2][1]]
                 if idx + 4 < len(vals) and vals[idx + 3] == ("punct", "::"):
@@ -437,6 +454,15 @@ self_test() {
         'use std::time::{self};'
         '#[cfg_attr(unix, path = "../platform.rs")] mod platform;'
         '#![cfg_attr(all(), path = "x")]'
+        'pub fn p(path: &std::path::Path) -> bool { path.exists() }'
+        'use std::path::Path;'
+        'fn f() -> Option<String> { std::env::var("X").ok() }'
+        'fn f() { std::process::exit(0) }'
+        $'pub const C: [char; 2] = [\'\\x1b\',\'"\'];\nuse std::{fs};'
+        $'use std::\u200efs;'
+        'use std::include as include_platform;'
+        'r#include!("../platform.rs");'
+        'use std::time::{Duration, Instant as Now};'
         'extern crate std as s;'
         '#[path = "io.inc"] mod io;'
         $'#[\npath = "../outside/moved.rs"] mod moved;'
@@ -498,13 +524,19 @@ pub fn size() -> usize {
     mem::size_of::<u64>()
 }
 use std::time::Duration;
+use std::time::{Duration as Tick};
 pub const TICK: Duration = Duration::from_millis(1);
+pub const TICK2: Tick = Tick::from_millis(2);
+pub const CTRL: [char; 2] = ['\x1b','\x7f'];
+#[cfg(path)]
+pub fn cfg_named_path() {}
 pub fn tick() -> std::time::Duration {
     TICK
 }
 pub fn probe() -> usize {
     let unsafeé = 1;
-    unsafeé
+    let unsaféx = 2;
+    unsafeé + unsaféx
 }
 #[allow(non_camel_case_types)]
 pub struct r#use {
