@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use emberkv_core::api::{Op, Phase, Response};
+use emberkv_core::consts::{KEY_MAX, KEY_MIN, VAL_MAX};
 use emberkv_core::types::{Class, Time};
 
 /// Every invariant id of `docs/invariants.md`, in order.
@@ -145,6 +146,8 @@ struct Request {
     phase: Phase,
     /// The workload sent it wrong on purpose.
     bad: bool,
+    /// For a request sent wrong on purpose: the error codes its defects call for.
+    defects: Vec<Response>,
 }
 
 /// Which section judges `observe_after_restart`.
@@ -182,14 +185,18 @@ struct Rule {
     scope: Scope,
     /// Id for a state older than every candidate.
     stale: &'static str,
+    /// A cache NOT_FOUND that matches a candidate settles it. False during the
+    /// run, where the cache class may lose any record (section 6.7).
+    cache_not_found_settles: bool,
 }
 
 impl Rule {
-    fn new(before: u64, scope: Scope, stale: &'static str) -> Rule {
+    fn new(before: u64, scope: Scope, stale: &'static str, cache_not_found_settles: bool) -> Rule {
         Rule {
             before,
             scope,
             stale,
+            cache_not_found_settles,
         }
     }
 }
@@ -270,8 +277,8 @@ fn find(list: &[Write], order: u64) -> Option<usize> {
     list.binary_search_by_key(&order, |w| w.order).ok()
 }
 
-/// The only reply a request sent in `phase` may get, apart from the
-/// bad-request codes (`docs/architecture.md` section 4.2): `None` when `Ready`.
+/// The only reply a request sent in `phase` may get, whatever the request
+/// (`docs/architecture.md` sections 4.2 and 13.3): `None` when `Ready`.
 fn phase_reply(phase: Phase) -> Option<Response> {
     match phase {
         Phase::Booting => Some(Response::ErrNotReady),
@@ -280,14 +287,34 @@ fn phase_reply(phase: Phase) -> Option<Response> {
     }
 }
 
-fn is_bad_request_code(resp: &Response) -> bool {
-    matches!(
-        resp,
-        Response::ErrBadRequest | Response::ErrTooLarge | Response::ErrWrongShard
-    )
+/// The error codes the defects of a request sent wrong on purpose call for,
+/// with lengths checked before the shard (`docs/architecture.md` sections 9
+/// and 18, `docs/protocol.md` section 3). The workload sends three defects
+/// (`docs/sim.md` section 5): an empty key (`ERR_BAD_REQUEST`), a key or value
+/// over its limit (`ERR_TOO_LARGE`), and a key of another shard
+/// (`ERR_WRONG_SHARD`). The model has no shard map, so a request with neither
+/// length defect is the wrong-shard one.
+fn defect_replies(op: &Op) -> Vec<Response> {
+    let (key, val_len) = match op {
+        Op::Get { key, .. } | Op::Delete { key, .. } => (key, 0),
+        Op::Put { key, value, .. } => (key, value.len()),
+        // No key that could be wrong: a STATS sent wrong can only be malformed.
+        Op::Stats => return vec![Response::ErrBadRequest],
+    };
+    let mut codes = Vec::new();
+    if key.len() < KEY_MIN {
+        codes.push(Response::ErrBadRequest);
+    }
+    if key.len() > KEY_MAX || val_len > VAL_MAX {
+        codes.push(Response::ErrTooLarge);
+    }
+    if codes.is_empty() {
+        codes.push(Response::ErrWrongShard);
+    }
+    codes
 }
 
-/// Whether an error code is allowed for a request sent while `Ready`
+/// Whether an error code is allowed for a request sent right while `Ready`
 /// (`docs/sim.md` section 6.7); `None` when `resp` is not an error code.
 fn error_allowed(req: &Request, resp: &Response) -> Option<bool> {
     let allowed = match resp {
@@ -297,7 +324,8 @@ fn error_allowed(req: &Request, resp: &Response) -> Option<bool> {
             Kind::Delete => req.class == Class::Durable,
             Kind::Get | Kind::Stats => false,
         },
-        Response::ErrBadRequest | Response::ErrTooLarge | Response::ErrWrongShard => req.bad,
+        // Only for a request sent wrong on purpose, which is judged before this.
+        Response::ErrBadRequest | Response::ErrTooLarge | Response::ErrWrongShard => false,
         Response::ErrCorrupt => false,
         Response::Ok | Response::Value(_) | Response::NotFound | Response::Stats(_) => return None,
     };
@@ -388,6 +416,7 @@ impl Model {
             key,
             phase,
             bad,
+            defects: if bad { defect_replies(op) } else { Vec::new() },
         };
         // `req_no` is unique by contract; a reused one makes the older request lost.
         if let Some(old) = self.pending.insert(req_no, req) {
@@ -403,9 +432,11 @@ impl Model {
                 format!("reply {resp:?} to request {req_no}, which is not waiting for one"),
             ));
         };
+        // A write takes effect only through an OK it may get: sent right while
+        // `Ready`. Any other reply leaves it without effect (section 6.7).
         let is_write = matches!(req.kind, Kind::Put | Kind::Delete);
-        if is_write && *resp != Response::Ok {
-            // A write that gets anything but OK has no effect (section 6.7).
+        let may_succeed = req.phase == Phase::Ready && !req.bad;
+        if is_write && !(may_succeed && *resp == Response::Ok) {
             self.drop_write(&req);
         }
         let not_allowed = |why: &str| {
@@ -425,14 +456,24 @@ impl Model {
             }
             violation(INV_23, detail)
         };
-        // Outside `Ready` a new request gets the error of the phase
-        // (architecture.md section 4.2), or a bad-request code if it was sent
-        // wrong on purpose.
+        // Outside `Ready` a new request gets the error of the phase and nothing
+        // else, even one sent wrong on purpose (architecture.md 4.2, 13.3).
         if let Some(required) = phase_reply(req.phase) {
-            if *resp == required || (req.bad && is_bad_request_code(resp)) {
+            if *resp == required {
                 return Ok(());
             }
             return Err(not_allowed(&format!("the phase requires {required:?}")));
+        }
+        // A request sent wrong on purpose gets the error code of its defect,
+        // never a success (sim.md 6.7; architecture.md 9, 18).
+        if req.bad {
+            if req.defects.contains(resp) {
+                return Ok(());
+            }
+            return Err(not_allowed(&format!(
+                "a request sent wrong on purpose must get one of {:?}",
+                req.defects
+            )));
         }
         if let Some(allowed) = error_allowed(&req, resp) {
             if allowed {
@@ -578,7 +619,7 @@ impl Model {
         let all = u64::MAX;
         match (when, class) {
             (When::Running { get_order }, _) => {
-                self.judge_table(class, key, resp, now, Rule::new(get_order, Scope::Candidates, INV_3))
+                self.judge_table(class, key, resp, now, Rule::new(get_order, Scope::Candidates, INV_3, false))
             }
             // Section 6.2: right after crash recovery every cache key reads
             // NOT_FOUND. Any value is INV-4, whatever it carries.
@@ -596,12 +637,12 @@ impl Model {
             // Section 6.2: the table of 6.1, with INV-1 for a state older than
             // every candidate.
             (When::Observe(Restart::Crash), Class::Durable) => {
-                self.judge_table(class, key, resp, now, Rule::new(all, Scope::Candidates, INV_1))
+                self.judge_table(class, key, resp, now, Rule::new(all, Scope::Candidates, INV_1, false))
             }
             // Section 6.3: exactly the state of the model, the result of a
             // candidate. Any other result is INV-1.
             (When::Observe(Restart::Clean), Class::Durable) => self
-                .judge_table(class, key, resp, now, Rule::new(all, Scope::Candidates, INV_1))
+                .judge_table(class, key, resp, now, Rule::new(all, Scope::Candidates, INV_1, false))
                 .map_err(|v| {
                     violation(
                         INV_1,
@@ -613,13 +654,13 @@ impl Model {
                 }),
             // Section 6.3: the latest version or NOT_FOUND; an older one is INV-3.
             (When::Observe(Restart::Clean), Class::Cache) => {
-                self.judge_table(class, key, resp, now, Rule::new(all, Scope::Latest, INV_3))
+                self.judge_table(class, key, resp, now, Rule::new(all, Scope::Latest, INV_3, true))
             }
         }
     }
 
     /// The table of section 6.1 under `rule`. A cache NOT_FOUND is always
-    /// allowed and settles nothing.
+    /// allowed; it settles a matching candidate only when the rule says so.
     fn judge_table(
         &mut self,
         class: Class,
@@ -633,8 +674,9 @@ impl Model {
         let value = match resp {
             Response::Value(v) => v,
             _ => {
-                // NOT_FOUND. The cache class may lose any record and settles nothing.
-                if class == Class::Cache {
+                // NOT_FOUND. The cache class may lose any record: always allowed.
+                let cache = class == Class::Cache;
+                if cache && !rule.cache_not_found_settles {
                     return Ok(());
                 }
                 let Some(list) = self.writes.get_mut(&(class.code(), key.to_vec())) else {
@@ -653,6 +695,8 @@ impl Model {
                         settle(list, c, None);
                         Ok(())
                     }
+                    // A lost cache record: matches no candidate, settles nothing.
+                    None if cache => Ok(()),
                     None => Err(violation(
                         rule.stale,
                         format!(
@@ -733,6 +777,7 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emberkv_core::consts::VAL_MAX;
     use Class::{Cache, Durable};
 
     const K1: &[u8] = b"k1";
@@ -1494,26 +1539,67 @@ mod tests {
     }
 
     // 17. ERR_BAD_REQUEST, ERR_TOO_LARGE, ERR_WRONG_SHARD: fine with bad = true,
-    // INV-23 with bad = false.
+    // INV-23 with bad = false. With bad = true the code must be the one the
+    // defect calls for: empty key ERR_BAD_REQUEST, key or value over its limit
+    // ERR_TOO_LARGE, otherwise (key of another shard) ERR_WRONG_SHARD.
     #[test]
     fn bad_request_codes() {
+        use emberkv_core::consts::KEY_MAX;
+        let long_key = vec![b'k'; KEY_MAX + 1];
+        let mut big = value(1);
+        big.resize(VAL_MAX + 1, 0);
+        let big_put = Op::Put {
+            class: Cache,
+            key: K1.to_vec(),
+            value: big,
+            ttl_s: 0,
+        };
+        // The longest legal key and value are not a length defect.
+        let mut max = value(2);
+        max.resize(VAL_MAX, 0);
+        let max_put = Op::Put {
+            class: Durable,
+            key: vec![b'k'; KEY_MAX],
+            value: max,
+            ttl_s: 0,
+        };
+        let cases = [
+            (get_op(Durable, b""), Response::ErrBadRequest),
+            (del_op(Cache, b""), Response::ErrBadRequest),
+            (get_op(Durable, &long_key), Response::ErrTooLarge),
+            (del_op(Durable, &long_key), Response::ErrTooLarge),
+            (big_put, Response::ErrTooLarge),
+            (get_op(Durable, K1), Response::ErrWrongShard),
+            (put_op(Cache, K1, 3, 0), Response::ErrWrongShard),
+            (max_put, Response::ErrWrongShard),
+        ];
         let codes = [
             Response::ErrBadRequest,
             Response::ErrTooLarge,
             Response::ErrWrongShard,
         ];
-        for resp in codes {
-            for op in [
-                get_op(Durable, K1),
-                put_op(Cache, K1, 1, 0),
-                del_op(Durable, K1),
-            ] {
-                for (bad, want) in [(true, "ok"), (false, "INV-23")] {
-                    let mut s = Sim::new();
-                    let r = s.send_full(op.clone(), T, Phase::Ready, bad);
-                    assert_eq!(inv(s.reply(r, resp.clone())), want, "{resp:?} {op:?} {bad}");
-                }
+        for (op, right) in cases {
+            for resp in codes.clone() {
+                let want = if resp == right { "ok" } else { "INV-23" };
+                let mut s = Sim::new();
+                let r = s.send_full(op.clone(), T, Phase::Ready, true);
+                assert_eq!(inv(s.reply(r, resp.clone())), want, "{resp:?} {op:?}");
+                let mut s = Sim::new();
+                let r = s.send_full(op.clone(), T, Phase::Ready, false);
+                assert_eq!(inv(s.reply(r, resp.clone())), "INV-23", "{resp:?} {op:?}");
             }
+        }
+        // Both length defects at once: either code.
+        let both = Op::Put {
+            class: Durable,
+            key: Vec::new(),
+            value: vec![0; VAL_MAX + 1],
+            ttl_s: 0,
+        };
+        for resp in [Response::ErrBadRequest, Response::ErrTooLarge] {
+            let mut s = Sim::new();
+            let r = s.send_full(both.clone(), T, Phase::Ready, true);
+            assert_eq!(s.reply(r, resp), Ok(()));
         }
     }
 
@@ -1637,18 +1723,18 @@ mod tests {
                 );
             }
         }
-        // The required codes pass, and so do the bad-request codes for a
-        // request sent wrong on purpose (section 6.7 has no phase condition).
+        // The required codes pass, for requests sent right or wrong.
         for (phase, code) in [
             (Phase::Booting, Response::ErrNotReady),
             (Phase::Draining, Response::ErrShuttingDown),
             (Phase::Stopped, Response::ErrShuttingDown),
         ] {
+            for bad in [false, true] {
+                let mut s = Sim::new();
+                let r = s.send_full(put_op(Durable, K1, 1, 0), T, phase, bad);
+                assert_eq!(s.reply(r, code.clone()), Ok(()), "{phase:?} {bad}");
+            }
             let mut s = Sim::new();
-            let r = s.send_full(put_op(Durable, K1, 1, 0), T, phase, false);
-            assert_eq!(s.reply(r, code), Ok(()));
-            let r = s.send_full(put_op(Durable, K1, 2, 0), T, phase, true);
-            assert_eq!(s.reply(r, Response::ErrTooLarge), Ok(()));
             let r = s.send_full(put_op(Durable, K1, 3, 0), T, phase, false);
             assert_eq!(inv(s.reply(r, Response::ErrTooLarge)), "INV-23");
         }
@@ -1728,5 +1814,95 @@ mod tests {
             "INV-1"
         );
         assert_eq!(s.observe(Durable, K1, val(1)), Ok(()));
+    }
+
+    // Round 2, finding 1: outside Ready the phase error is the only valid
+    // reply, also for a request sent wrong on purpose (architecture.md 4.2, 13.3).
+    #[test]
+    fn round2_1_phase_error_beats_bad_request_codes() {
+        let empty_get = get_op(Durable, b"");
+        for (phase, required) in [
+            (Phase::Booting, Response::ErrNotReady),
+            (Phase::Draining, Response::ErrShuttingDown),
+            (Phase::Stopped, Response::ErrShuttingDown),
+        ] {
+            for resp in [
+                Response::ErrBadRequest,
+                Response::ErrTooLarge,
+                Response::ErrWrongShard,
+            ] {
+                let mut s = Sim::new();
+                let r = s.send_full(empty_get.clone(), T, phase, true);
+                assert_eq!(
+                    inv(s.reply(r, resp.clone())),
+                    "INV-23",
+                    "{phase:?} {resp:?}"
+                );
+            }
+            let mut s = Sim::new();
+            let r = s.send_full(empty_get.clone(), T, phase, true);
+            assert_eq!(s.reply(r, required), Ok(()));
+        }
+    }
+
+    // Round 2, finding 2: a request sent wrong on purpose never gets a success
+    // reply; a write accepted that way is not confirmed.
+    #[test]
+    fn round2_2_bad_request_never_succeeds() {
+        let mut big = value(1);
+        big.resize(VAL_MAX + 1, 7);
+        let mut s = Sim::new();
+        let r = s.send_full(
+            Op::Put {
+                class: Durable,
+                key: K1.to_vec(),
+                value: big.clone(),
+                ttl_s: 0,
+            },
+            T,
+            Phase::Ready,
+            true,
+        );
+        assert_eq!(inv(s.reply(r, Response::Ok)), "INV-23");
+        assert_eq!(inv(s.get(Durable, K1, Response::Value(big))), "INV-6");
+        assert_eq!(s.get(Durable, K1, Response::NotFound), Ok(()));
+
+        for (op, resp) in [
+            (get_op(Durable, b""), Response::NotFound),
+            (get_op(Cache, K1), Response::NotFound),
+            (del_op(Durable, K1), Response::Ok),
+            (Op::Stats, Response::Stats(String::new())),
+        ] {
+            let mut s = Sim::new();
+            let r = s.send_full(op.clone(), T, Phase::Ready, true);
+            assert_eq!(inv(s.reply(r, resp.clone())), "INV-23", "{op:?} {resp:?}");
+        }
+    }
+
+    // Round 2, finding 3: after a clean shutdown a cache NOT_FOUND that
+    // matches the latest write settles it (section 6.7 exempts only the run).
+    #[test]
+    fn round2_3_cache_not_found_after_clean_restart_settles() {
+        let mut s = Sim::new();
+        s.put_ok(Cache, K1, 1);
+        let d = s.del(Cache, K1);
+        s.m.on_no_reply(d);
+        s.m.on_clean_restart();
+        assert_eq!(s.observe(Cache, K1, Response::NotFound), Ok(()));
+        assert_eq!(inv(s.get(Cache, K1, val(1))), "INV-3");
+        assert_eq!(s.get(Cache, K1, Response::NotFound), Ok(()));
+    }
+
+    // Round 2, finding 4: a cache value seen after a clean shutdown is settled.
+    #[test]
+    fn round2_4_cache_value_after_clean_restart_settles() {
+        let mut s = Sim::new();
+        s.put_ok(Cache, K1, 1);
+        let p = s.put(Cache, K1, 2);
+        s.m.on_no_reply(p);
+        s.m.on_clean_restart();
+        assert_eq!(s.observe(Cache, K1, val(2)), Ok(()));
+        assert_eq!(inv(s.get(Cache, K1, val(1))), "INV-3");
+        assert_eq!(s.get(Cache, K1, val(2)), Ok(()));
     }
 }

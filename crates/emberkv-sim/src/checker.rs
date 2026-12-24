@@ -424,7 +424,7 @@ mod tests {
         c.on_request(7, 1, &get_op(Durable), T, Phase::Booting, false);
         assert_eq!(c.on_reply(7, 1, &Response::ErrNotReady, T), Ok(()));
         c.on_request(7, 2, &get_op(Durable), T, Phase::Ready, true);
-        assert_eq!(c.on_reply(7, 2, &Response::ErrBadRequest, T), Ok(()));
+        assert_eq!(c.on_reply(7, 2, &Response::ErrWrongShard, T), Ok(()));
         c.on_request(7, 3, &get_op(Durable), T, Phase::Ready, false);
         assert_eq!(inv(c.on_reply(7, 3, &Response::ErrBadRequest, T)), "INV-23");
     }
