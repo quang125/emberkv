@@ -136,6 +136,14 @@ mod tests {
     use super::*;
 
     const ONE_MIB: usize = 1_048_576;
+    /// Alignment required by the spec, fixed independently of `ALIGN` so the
+    /// tests catch a change to the constant.
+    const REQUIRED_ALIGN: usize = 4096;
+
+    #[test]
+    fn align_is_4096() {
+        assert_eq!(ALIGN, 4096);
+    }
 
     #[test]
     fn pointer_is_aligned_for_all_sizes() {
@@ -145,9 +153,17 @@ mod tests {
             };
             assert_eq!(buf.len(), len);
             assert!(!buf.is_empty());
-            assert_eq!(buf.as_ptr() as usize % ALIGN, 0, "as_ptr len={len}");
-            assert_eq!(buf.as_mut_ptr() as usize % ALIGN, 0, "as_mut_ptr len={len}");
-            assert_eq!(buf.as_slice().as_ptr() as usize % ALIGN, 0);
+            assert_eq!(
+                buf.as_ptr() as usize % REQUIRED_ALIGN,
+                0,
+                "as_ptr len={len}"
+            );
+            assert_eq!(
+                buf.as_mut_ptr() as usize % REQUIRED_ALIGN,
+                0,
+                "as_mut_ptr len={len}"
+            );
+            assert_eq!(buf.as_slice().as_ptr() as usize % REQUIRED_ALIGN, 0);
             assert_eq!(buf.as_slice().len(), len);
             assert_eq!(buf.as_mut_slice().len(), len);
         }
@@ -185,7 +201,7 @@ mod tests {
         assert_eq!(copy.len(), buf.len());
         assert_eq!(copy.as_slice(), buf.as_slice());
         assert_ne!(copy.as_ptr(), buf.as_ptr());
-        assert_eq!(copy.as_ptr() as usize % ALIGN, 0);
+        assert_eq!(copy.as_ptr() as usize % REQUIRED_ALIGN, 0);
         // The copy owns its own memory.
         copy.as_mut_slice()[0] = 0xAA;
         assert_eq!(buf.as_slice()[0], 0);
@@ -214,13 +230,15 @@ mod tests {
             0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
             0xee, 0xff,
         ];
+        // Every byte past the first 16 is non-zero and known, so any of them
+        // leaking into the output would change the exact string below.
+        buf.as_mut_slice().fill(0x5a);
         buf.as_mut_slice()[..16].copy_from_slice(&head);
-        // Byte 16 must not appear in the output.
-        buf.as_mut_slice()[16] = 0x5a;
         let s = format!("{buf:?}");
-        assert!(s.contains("1048576"), "{s}");
-        assert!(s.contains("00112233445566778899aabbccddeeff"), "{s}");
-        assert!(!s.contains("ff5a"), "{s}");
+        assert_eq!(
+            s,
+            "AlignedBuf { len: 1048576, head: 00112233445566778899aabbccddeeff }"
+        );
         assert!(s.len() < 200, "{} chars: {s}", s.len());
     }
 }
