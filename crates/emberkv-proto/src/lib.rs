@@ -86,6 +86,23 @@ impl Opcode {
     fn has_value(self) -> bool {
         self == Opcode::Put
     }
+
+    /// GET, PUT and DELETE act on a class; `HELLO` and `STATS` do not. These
+    /// are exactly the commands that carry a key.
+    fn has_class(self) -> bool {
+        self.has_key()
+    }
+
+    /// The class carried on the wire for this command. Commands without a
+    /// class (`HELLO`, `STATS`) always carry class byte 0, i.e. `Class::Cache`,
+    /// whatever `class` the caller passed.
+    fn wire_class(self, class: Class) -> Class {
+        if self.has_class() {
+            class
+        } else {
+            Class::Cache
+        }
+    }
 }
 
 impl Status {
@@ -208,7 +225,12 @@ fn decode_request(body: &[u8]) -> Option<Result<RequestFrame, (u32, Status)>> {
     }
     Some(Ok(RequestFrame {
         opcode,
-        class,
+        // HELLO and STATS accept class byte 0 or 1: rejecting 1 would add an
+        // ERR_BAD_REQUEST case that docs/protocol.md section 3 does not list
+        // (INV-23). An unknown class byte (2 and up) was rejected above. The
+        // decoded class of these two commands is always `Class::Cache`, the
+        // class byte 0 they are specified to carry.
+        class: opcode.wire_class(class),
         req_id,
         ttl_s,
         key: key.to_vec(),
@@ -357,6 +379,7 @@ pub fn parse_response(buf: &[u8]) -> Parsed<ResponseFrame> {
 
 /// Appends the request frame `r`, length prefix included, to `out`.
 ///
+/// `HELLO` and `STATS` always get class byte 0, whatever `r.class` holds.
 /// Key and value are written as given; no limit is checked here. A key longer
 /// than `u16::MAX` bytes saturates `key_len` (the peer then sees an oversized
 /// key or trailing bytes and rejects the frame), and a body longer than
@@ -372,7 +395,7 @@ pub fn encode_request(r: &RequestFrame, out: &mut Vec<u8>) {
     );
     out.extend_from_slice(&frame_len.to_le_bytes());
     out.push(r.opcode as u8);
-    out.push(r.class.code());
+    out.push(r.opcode.wire_class(r.class).code());
     out.extend_from_slice(&key_len.to_le_bytes());
     out.extend_from_slice(&r.req_id.to_le_bytes());
     out.extend_from_slice(&r.ttl_s.to_le_bytes());
@@ -826,6 +849,105 @@ mod tests {
         }
     }
 
+    // Criterion 4, pinned to docs/protocol.md section 1 with literal numbers
+    // (independent of the crate's constants): the largest valid response
+    // frame_len is 8 + 65 536 = 65 544.
+    #[test]
+    fn response_limit_matches_protocol_literals() {
+        assert_eq!(parse_response(&prefix_only(65_544)), Parsed::NeedMore);
+        assert_eq!(parse_response(&prefix_only(65_545)), Parsed::Fatal);
+        assert_eq!(parse_response(&prefix_only(7)), Parsed::Fatal);
+        assert_eq!(parse_response(&prefix_only(8)), Parsed::NeedMore);
+
+        // A whole frame of exactly 65 544 body bytes is cut.
+        let payload = vec![0x5A; 65_536];
+        let buf = raw_response(Status::Ok as u8, 0x1234_5678, &payload);
+        assert_eq!(buf.len(), 4 + 65_544);
+        assert_eq!(
+            parse_response(&buf),
+            Parsed::Frame {
+                frame: ResponseFrame {
+                    status: Status::Ok,
+                    req_id: 0x1234_5678,
+                    payload,
+                },
+                consumed: 4 + 65_544
+            }
+        );
+    }
+
+    // Criterion 1 / contract: HELLO and STATS always carry class byte 0 on the
+    // wire, whatever class the RequestFrame holds.
+    #[test]
+    fn keyless_commands_encode_class_byte_zero() {
+        for opcode in [Opcode::Hello, Opcode::Stats] {
+            for class in [Class::Cache, Class::Durable] {
+                let r = RequestFrame {
+                    opcode,
+                    class,
+                    req_id: 0x0BAD_CAFE,
+                    ttl_s: 0,
+                    key: Vec::new(),
+                    value: Vec::new(),
+                };
+                let bytes = enc_req(&r);
+                assert_eq!(bytes[PREFIX + 1], 0, "{opcode:?} {class:?}");
+                assert_eq!(
+                    bytes,
+                    raw_request(opcode as u8, 0, 0, 0x0BAD_CAFE, b""),
+                    "{opcode:?} {class:?}"
+                );
+            }
+        }
+        // Commands with a class still write the class they hold.
+        for opcode in [Opcode::Get, Opcode::Put, Opcode::Delete] {
+            let bytes = enc_req(&sample_request(opcode, Class::Durable, 1));
+            assert_eq!(bytes[PREFIX + 1], Class::Durable.code(), "{opcode:?}");
+        }
+    }
+
+    // Criterion 1 / 5 / contract: HELLO and STATS accept class byte 0 or 1 and
+    // always decode as Class::Cache; a class byte of 2 or more is a bad request.
+    #[test]
+    fn keyless_commands_decode_class_as_cache() {
+        for opcode in [Opcode::Hello, Opcode::Stats] {
+            for class_byte in [0, 1] {
+                let buf = raw_request(opcode as u8, class_byte, 0, 0x7E57_C1A5, b"");
+                assert_eq!(
+                    parse_request(&buf),
+                    Parsed::Frame {
+                        frame: Ok(RequestFrame {
+                            opcode,
+                            class: Class::Cache,
+                            req_id: 0x7E57_C1A5,
+                            ttl_s: 0,
+                            key: Vec::new(),
+                            value: Vec::new(),
+                        }),
+                        consumed: buf.len()
+                    },
+                    "{opcode:?} class byte {class_byte}"
+                );
+            }
+            for class_byte in [2, 3, 0x80, 0xFF] {
+                let buf = raw_request(opcode as u8, class_byte, 0, 0x3C4B_5A69, b"");
+                assert_eq!(
+                    expect_err(&buf),
+                    (0x3C4B_5A69, Status::ErrBadRequest, buf.len()),
+                    "{opcode:?} class byte {class_byte}"
+                );
+            }
+        }
+        // Commands with a class keep the class they carry.
+        for opcode in [Opcode::Get, Opcode::Delete] {
+            let buf = raw_request(opcode as u8, 1, 1, 9, b"k");
+            match parse_request(&buf) {
+                Parsed::Frame { frame: Ok(f), .. } => assert_eq!(f.class, Class::Durable),
+                other => panic!("{opcode:?}: {other:?}"),
+            }
+        }
+    }
+
     // Contract of parse_response: an unknown status code is Fatal.
     #[test]
     fn response_unknown_status_is_fatal() {
@@ -848,62 +970,36 @@ mod tests {
     fn bad_request_carries_req_id() {
         let get = Opcode::Get as u8;
         let put = Opcode::Put as u8;
-        let cases: [(&str, Vec<u8>); 12] = [
-            ("unknown opcode", raw_request(5, 0, 1, 0x1001, b"k")),
-            ("unknown opcode 0xFF", raw_request(0xFF, 0, 1, 0x1002, b"k")),
-            ("unknown class", raw_request(get, 2, 1, 0x1003, b"k")),
-            (
-                "unknown class 0xFF",
-                raw_request(put, 0xFF, 1, 0x1004, b"kv"),
-            ),
-            ("key_len past body", raw_request(get, 0, 4, 0x1005, b"abc")),
-            (
-                "key_len past body, put",
-                raw_request(put, 0, 9, 0x1006, b"abc"),
-            ),
-            ("key_len 0 on GET", raw_request(get, 0, 0, 0x1007, b"")),
-            ("key_len 0 on PUT", raw_request(put, 0, 0, 0x1008, b"v")),
-            (
-                "key_len 0 on DELETE",
-                raw_request(Opcode::Delete as u8, 1, 0, 0x1009, b""),
-            ),
-            (
-                "key_len on STATS",
-                raw_request(Opcode::Stats as u8, 0, 1, 0x100A, b"k"),
-            ),
-            (
-                "key_len on HELLO",
-                raw_request(Opcode::Hello as u8, 0, 1, 0x100B, b"k"),
-            ),
-            (
-                "trailing byte on GET",
-                raw_request(get, 0, 1, 0x100C, b"kx"),
-            ),
+        let delete = Opcode::Delete as u8;
+        let hello = Opcode::Hello as u8;
+        let stats = Opcode::Stats as u8;
+        // (name, opcode, class, key_len, req_id, key and value bytes).
+        type Case = (&'static str, u8, u8, u16, u32, &'static [u8]);
+        // Every req_id is distinct and has bits set in all four bytes.
+        let cases: [Case; 16] = [
+            ("unknown opcode", 5, 0, 1, 0x1F2E_3D4C, b"k"),
+            ("unknown opcode 0xFF", 0xFF, 0, 1, 0xA1B2_C3D4, b"k"),
+            ("unknown class", get, 2, 1, 0x5B6A_7988, b"k"),
+            ("unknown class 0xFF", put, 0xFF, 1, 0xE5D4_C3B2, b"kv"),
+            ("key_len past body", get, 0, 4, 0x0F1E_2D3C, b"abc"),
+            ("key_len past body, put", put, 0, 9, 0x9786_A5B4, b"abc"),
+            ("key_len 0 on GET", get, 0, 0, 0x4C5D_6E7F, b""),
+            ("key_len 0 on PUT", put, 0, 0, 0xC0DE_D00D, b"v"),
+            ("key_len 0 on DELETE", delete, 1, 0, 0x8899_AABB, b""),
+            ("key_len on STATS", stats, 0, 1, 0x7766_5544, b"k"),
+            ("key_len on HELLO", hello, 0, 1, 0x3355_77AA, b"k"),
+            ("trailing byte on GET", get, 0, 1, 0xF0E1_D2C3, b"kx"),
+            ("trailing byte on DELETE", delete, 0, 1, 0x6A7B_8C9D, b"kx"),
+            ("trailing byte on HELLO", hello, 0, 0, 0xDEAD_BEEF, b"x"),
+            ("trailing byte on STATS", stats, 0, 0, 0x1357_9BDF, b"x"),
+            ("unknown class on STATS", stats, 2, 0, 0x2468_ACE0, b""),
         ];
-        for (name, buf) in cases {
-            let (req_id, status, consumed) = expect_err(&buf);
-            assert_eq!(status, Status::ErrBadRequest, "{name}");
-            assert_eq!(req_id & 0xF000, 0x1000, "{name}");
-            assert_eq!(consumed, buf.len(), "{name}");
-        }
-        // The req_id is the exact one from the frame.
-        let buf = raw_request(get, 0, 0, 0xCAFE_F00D, b"");
-        assert_eq!(
-            expect_err(&buf),
-            (0xCAFE_F00D, Status::ErrBadRequest, buf.len())
-        );
-        // Trailing bytes on the other commands without a value.
-        for (opcode, tail) in [
-            (Opcode::Delete, &b"kx"[..]),
-            (Opcode::Hello, &b"x"[..]),
-            (Opcode::Stats, &b"x"[..]),
-        ] {
-            let key_len = if opcode == Opcode::Delete { 1 } else { 0 };
-            let buf = raw_request(opcode as u8, 0, key_len, 77, tail);
+        for (name, opcode, class, key_len, req_id, tail) in cases {
+            let buf = raw_request(opcode, class, key_len, req_id, tail);
             assert_eq!(
                 expect_err(&buf),
-                (77, Status::ErrBadRequest, buf.len()),
-                "{opcode:?}"
+                (req_id, Status::ErrBadRequest, buf.len()),
+                "{name}"
             );
         }
     }
@@ -912,18 +1008,29 @@ mod tests {
     #[test]
     fn bad_request_checked_before_too_large() {
         let big_key = vec![b'k'; KEY_MAX + 1];
+        let big_len = big_key.len() as u16;
         let mut tail = big_key.clone();
         tail.push(b'x');
         let cases = [
-            raw_request(9, 0, big_key.len() as u16, 1, &big_key),
-            raw_request(Opcode::Put as u8, 3, big_key.len() as u16, 2, &big_key),
-            raw_request(Opcode::Get as u8, 0, big_key.len() as u16, 3, &tail),
-            raw_request(Opcode::Put as u8, 0, u16::MAX, 4, &big_key),
+            (
+                raw_request(9, 0, big_len, 0x0102_0304, &big_key),
+                0x0102_0304,
+            ),
+            (
+                raw_request(Opcode::Put as u8, 3, big_len, 0x0506_0708, &big_key),
+                0x0506_0708,
+            ),
+            (
+                raw_request(Opcode::Get as u8, 0, big_len, 0x090A_0B0C, &tail),
+                0x090A_0B0C,
+            ),
+            (
+                raw_request(Opcode::Put as u8, 0, u16::MAX, 0x0D0E_0F10, &big_key),
+                0x0D0E_0F10,
+            ),
         ];
-        for buf in cases {
-            let (_, status, consumed) = expect_err(&buf);
-            assert_eq!(status, Status::ErrBadRequest);
-            assert_eq!(consumed, buf.len());
+        for (buf, req_id) in cases {
+            assert_eq!(expect_err(&buf), (req_id, Status::ErrBadRequest, buf.len()));
         }
     }
 
@@ -938,7 +1045,19 @@ mod tests {
                     assert!(consumed >= PREFIX + FRAME_REQ_MIN as usize);
                     assert!(consumed <= rest.len());
                     if let Ok(r) = frame {
-                        assert_eq!(enc_req(&r), &rest[..consumed]);
+                        // Re-encoding gives the input back, except that HELLO
+                        // and STATS received with class byte 1 go out with 0.
+                        let again = enc_req(&r);
+                        let class_at = PREFIX + 1;
+                        assert_eq!(again.len(), consumed);
+                        assert_eq!(again[..class_at], rest[..class_at]);
+                        assert_eq!(again[class_at + 1..], rest[class_at + 1..consumed]);
+                        let expected_class = if matches!(r.opcode, Opcode::Hello | Opcode::Stats) {
+                            0
+                        } else {
+                            rest[class_at]
+                        };
+                        assert_eq!(again[class_at], expected_class);
                     }
                     rest = &rest[consumed..];
                 }
