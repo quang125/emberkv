@@ -23,3 +23,24 @@
 
 - `scripts/check.sh` và `scripts/sim.sh` chưa có trên nhánh này.
 - INV-22 qua TCP từ đầu đến cuối, gồm việc gửi đúng một response và giữ hoặc đóng kết nối, cần lớp điều khiển của T-2.8. Phiên này kiểm đến kết quả trả về của bộ cắt khung.
+## Review lại lần 2
+
+- **Commit:** `a197b8e571a21fbce9535bc7d9bda193e63737f4` (`T-2.7: fix review class byte 0 for HELLO/STATS, full req_id checks, literal response limit test`)
+- **Cổng chạy lại:** `cargo fmt --all -- --check` qua. `cargo clippy --workspace --all-targets -- -D warnings` qua. `cargo test --workspace` qua 36 test, gồm 22 test của `emberkv-proto`. `scripts/lint-core.sh` qua (`LINT OK`).
+- **Kết luận:** ĐẠT
+
+### Phát hiện
+
+Không có.
+
+### Đã kiểm những gì
+
+- **CHẶN #1:** Thử lại với khung `HELLO` và `STATS` đủ 16 byte. Bộ mã hoá ghi `0` ở offset 5 cho cả `Class::Cache` và `Class::Durable`. Bộ giải mã nhận byte nhóm `0` hoặc `1` và trả `Class::Cache`. Mọi byte nhóm từ `2` đến `255` trả `ERR_BAD_REQUEST` với đúng `req_id` và `consumed = 16`. GET, PUT và DELETE giữ nguyên nhóm hợp lệ.
+- **CHẶN #2:** Xoá 4 bit thấp của `req_id` riêng ở nhánh opcode lạ trên bản sao. Cả `bad_request_carries_req_id` và `bad_request_checked_before_too_large` đều bắt được sai lệch. Trên commit review, bảng 16 ca kiểm đủ 32 bit của `req_id`, mã lỗi và `consumed`.
+- **NÊN SỬA #3:** Đổi `FRAME_RESP_PAYLOAD_MAX` từ `65_536` thành `65_537` trên bản sao. Test mới bắt được sai lệch vì tiền tố `65_545` trả `NeedMore` thay vì `Fatal`. Trên commit review, thân response đủ `65_544` byte được cắt với `consumed = 65_548`.
+- Soát toàn bộ crate theo chín tiêu chí nghiệm thu. Bốn test độc lập qua ở cả debug và release, bao phủ 65.536 cặp byte opcode và class, 1.568 ca biên độ dài request và đủ 256 mã status. Đã kiểm thứ tự `ERR_BAD_REQUEST` trước `ERR_TOO_LARGE`, vị trí `Fatal`, tràn số, khung kế tiếp sau lỗi và bố cục little-endian của payload `HELLO`. Test sẵn có với 100.000 bộ đệm ngẫu nhiên cũng qua. Mọi thử nghiệm chạy trong `/tmp`. Worktree vẫn sạch.
+
+### Chưa kiểm được
+
+- Hành vi qua TCP của INV-22 và INV-23, gồm trả đúng một response và giữ hoặc đóng kết nối, cần lớp điều khiển của T-2.8. Phiên này kiểm đến kết quả của bộ cắt khung.
+- Nhánh hiện tại chưa có `scripts/check.sh` và `scripts/sim.sh`.

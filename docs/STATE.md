@@ -25,7 +25,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 | T-2.4 | TODO | |
 | T-2.5 | TODO | |
 | T-2.6 | TODO | |
-| T-2.7 | TODO | |
+| T-2.7 | DONE | ĐẠT ở review lần 2 |
 | T-2.8 | TODO | |
 | T-2.9 | TODO | |
 | T-2.10 | TODO | |
