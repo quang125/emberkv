@@ -11,14 +11,19 @@
 #      std::time::SystemTime, HashMap, HashSet, rand::, and the word unsafe on its own
 #      (so #![forbid(unsafe_code)] passes).
 #   2. Token pass: the file is tokenized as Rust (comments, strings, chars and raw
-#      identifiers handled), every `use` tree is expanded, and every path is resolved
-#      against std. It fails on
-#        - any path reaching std::fs, std::net, std::thread or std::time
-#          (nested groups, globs and spacing included);
-#        - glob imports of std itself, and any alias of std (`use std as s`,
-#          `use std::{self as s}`, `extern crate`);
-#        - `#[path = ...]` and `include!`, which pull in code this scan does not see;
-#        - the identifier unsafe.
+#      identifiers handled) and every `use` tree is expanded. It fails on
+#        - the tokens std :: fs, std :: net, std :: thread or std :: time anywhere, in
+#          any position (absolute ::std, crate::std, nested use groups, globs, raw
+#          identifiers); the one exception is std::time::Duration, a plain value type
+#          that reads no clock;
+#        - importing or re-exporting std itself or a glob of it (`use std;`,
+#          `pub use std;`, `use std as s`, `use std::{self as s}`, `use std::*`),
+#          and `extern crate`;
+#        - any `path` inside an attribute (`#[path]`, `#[cfg_attr(.., path = ..)]`) and
+#          `include!`, which pull in code this scan does not see;
+#        - the keyword unsafe.
+#      Not caught (by design, noted in review): macros that assemble a std path from
+#      separate arguments, e.g. `m!(std, fs)` expanding to `$a::$b::read`.
 # Manifest scan: the dependency list comes from `cargo metadata`, so every TOML spelling
 # counts. The only dependencies allowed, of any kind and on any target, are emberkv-buf
 # and emberkv-hash, under their own names, as the sibling crates in the workspace.
@@ -30,7 +35,7 @@ ALLOWED_DEPS=("emberkv-buf" "emberkv-hash")
 
 # scan_sources <dir>: print each offending location to stderr; return 1 if any.
 scan_sources() {
-    python3 -I - "$1" <<'PY'
+    timeout 120 python3 -I - "$1" <<'PY'
 import os
 import re
 import sys
@@ -47,7 +52,7 @@ TEXT_RULES = [
     ("HashMap", re.compile(r"HashMap")),
     ("HashSet", re.compile(r"HashSet")),
     ("rand::", re.compile(r"rand::")),
-    ("unsafe", re.compile(r"(?<![A-Za-z0-9_])unsafe(?![A-Za-z0-9_])")),
+    ("unsafe", re.compile(r"(?<!\w)unsafe(?!\w)")),
 ]
 FORBIDDEN_STD_MODULES = {"fs", "net", "thread", "time"}
 RAW_STR = re.compile(r'(?:b|c)?r(#*)"')
@@ -134,7 +139,7 @@ def tokenize(src):
             j = i + 2
             while j < n and is_ident_char(src[j]):
                 j += 1
-            toks.append(("ident", src[i + 2:j], line))
+            toks.append(("rawident", src[i + 2:j], line))
             i = j
         elif is_ident_start(c):
             j = i + 1
@@ -194,12 +199,15 @@ class UseParser:
                     if k2 == "punct" and v2 == ",":
                         self.take()
                         continue
+                    before = self.i
                     out.extend(self.tree(list(prefix)))
+                    if self.i == before:  # token tree() does not understand: skip it
+                        self.take()
             if kind == "punct" and val == "*":
                 self.take()
                 out.append((prefix + ["*"], None, line))
                 return out
-            if kind == "ident":
+            if kind in ("ident", "rawident"):
                 self.take()
                 prefix = prefix + [val]
                 k2, v2, _ = self.peek()
@@ -214,23 +222,30 @@ class UseParser:
             return out
 
 
+def std_tail_forbidden(tail):
+    """tail = segments after `std`; return a reason if the path is forbidden."""
+    if not tail:
+        return "import or re-export of std itself"
+    if tail[0] == "*":
+        return "glob import of std"
+    if tail[0] == "time" and len(tail) >= 2 and tail[1] == "Duration":
+        return None
+    if tail[0] in FORBIDDEN_STD_MODULES:
+        return "path through std::%s" % tail[0]
+    return None
+
+
 def check_path(segs, alias, line, report):
     segs = [s for s in segs if s != ""]
     # Resolve self inside a group: std::{self} -> std.
     while "self" in segs[1:]:
         k = segs.index("self", 1)
         segs = segs[:k] + segs[k + 1:]
-    if not segs or segs[0] != "std":
-        return
-    if len(segs) == 1:
-        if alias is not None:
-            report(line, "alias of std (`std as %s`)" % alias)
-        return
-    second = segs[1]
-    if second == "*":
-        report(line, "glob import of std")
-    elif second in FORBIDDEN_STD_MODULES:
-        report(line, "path through std::%s (%s)" % (second, "::".join(segs)))
+    for k, seg in enumerate(segs):
+        if seg == "std":
+            why = std_tail_forbidden(segs[k + 1:])
+            if why:
+                report(line, "%s (use %s)" % (why, "::".join(segs)))
 
 
 def scan_tokens(toks, report):
@@ -247,20 +262,30 @@ def scan_tokens(toks, report):
             j = idx + 1
             if j < len(vals) and vals[j] == ("punct", "!"):
                 j += 1
-            if j + 1 < len(vals) and vals[j] == ("punct", "[") and vals[j + 1] == ("ident", "path"):
-                report(line, "#[path]")
+            if j < len(vals) and vals[j] == ("punct", "["):
+                depth, j = 1, j + 1
+                while j < len(vals) and depth:
+                    if vals[j] == ("punct", "["):
+                        depth += 1
+                    elif vals[j] == ("punct", "]"):
+                        depth -= 1
+                    elif vals[j][0] in ("ident", "rawident") and vals[j][1] == "path":
+                        report(line, "`path` inside an attribute")
+                        break
+                    j += 1
         if kind == "ident" and val == "use":
             for segs, alias, l2 in UseParser(toks, idx + 1).tree([]):
                 check_path(segs, alias, l2, report)
-        # Paths outside `use`: std::<segment> anywhere in expressions or types.
-        if kind == "ident" and val == "std":
-            prev = vals[idx - 1] if idx > 0 else ("eof", "")
-            prev2 = vals[idx - 2] if idx > 1 else ("eof", "")
-            leading = prev != ("punct", "::") or prev2[0] != "ident"
-            if leading and nxt == ("punct", "::") and idx + 2 < len(vals):
-                k3, v3 = vals[idx + 2]
-                if k3 == "ident" and v3 in FORBIDDEN_STD_MODULES:
-                    report(line, "path through std::%s" % v3)
+        # std :: <module> anywhere, whatever comes before it.
+        if kind in ("ident", "rawident") and val == "std":
+            if nxt == ("punct", "::") and idx + 2 < len(vals):
+                tail = [vals[idx + 2][1]]
+                if idx + 4 < len(vals) and vals[idx + 3] == ("punct", "::"):
+                    tail.append(vals[idx + 4][1])
+                if vals[idx + 2][0] in ("ident", "rawident") or tail[0] == "*":
+                    why = std_tail_forbidden(tail)
+                    if why:
+                        report(line, why)
             if nxt == ("ident", "as"):
                 report(line, "alias of std")
 
@@ -403,7 +428,15 @@ self_test() {
         'use std::/* module */fs;'
         'fn f() { let _ = std::fs::read("."); }'
         'fn f() { let _ = std :: /* x */ thread::current(); }'
-        'fn f() -> std::time::Duration { todo!() }'
+        'fn f() { let _ = std::time::UNIX_EPOCH; }'
+        'pub fn p() -> bool { return ::std::time::UNIX_EPOCH.elapsed().is_ok(); }'
+        'pub fn p() -> bool { return ::std::r#fs::metadata(".").is_ok(); }'
+        'pub use std;'
+        'use std;'
+        $'pub use std;\nuse crate::std::time::{Duration, Instant};'
+        'use std::time::{self};'
+        '#[cfg_attr(unix, path = "../platform.rs")] mod platform;'
+        '#![cfg_attr(all(), path = "x")]'
         'extern crate std as s;'
         '#[path = "io.inc"] mod io;'
         $'#[\npath = "../outside/moved.rs"] mod moved;'
@@ -464,6 +497,27 @@ pub fn label<'a>(s: &'a str) -> &'a str {
 pub fn size() -> usize {
     mem::size_of::<u64>()
 }
+use std::time::Duration;
+pub const TICK: Duration = Duration::from_millis(1);
+pub fn tick() -> std::time::Duration {
+    TICK
+}
+pub fn probe() -> usize {
+    let unsafeé = 1;
+    unsafeé
+}
+#[allow(non_camel_case_types)]
+pub struct r#use {
+    pub size: usize,
+}
+macro_rules! import_std {
+    ($name:ident) => {
+        use std::{$name};
+    };
+}
+import_std!(fmt);
+#[cfg_attr(test, derive(Debug))]
+pub struct Plain;
 RS
     expect_pass "clean file" "$tmp/clean"
 
