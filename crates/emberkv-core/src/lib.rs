@@ -4,5 +4,6 @@
 
 pub mod api;
 pub mod consts;
+pub mod index;
 pub mod record;
 pub mod types;
