@@ -28,3 +28,28 @@
 
 - `scripts/check.sh` và `scripts/sim.sh quick` chưa chạy được vì nhánh thiếu cả hai script.
 - INV-7 mới được kiểm ở lớp giải mã và duyệt bản ghi. Phần đối chiếu ô chỉ mục với bản ghi, bucket, tag, nhóm và trạng thái segment thuộc T-2.6.
+## Review lại lần 2
+
+- **Commit:** `220039001f2772d32698db981d21588312b20255` (`T-2.1: fix review Stopped skips zero runs, section 6 combinations, unlisted checks after CRC`)
+- **Cổng chạy lại:** `cargo fmt --all -- --check` qua, `cargo clippy --workspace --all-targets -- -D warnings` qua, `cargo test --workspace` qua 99 test (50 test của `record`), `scripts/lint-core.sh` in `LINT OK`.
+- **Kết luận:** ĐẠT
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | NÊN SỬA | [record.rs:224](crates/emberkv-core/src/record.rs:224) | Bộ test chưa khoá thứ tự giữa `TooShort` do thiếu byte so với `total_len` và `BadVersion`. | Trên bản sao, đưa phép kiểm `ver` lên ngay trước phép lấy `buf[..total_len]`. Cả 79 test lõi vẫn qua. Với bản ghi có `total_len = 48`, `ver = 2`, lát cắt dài 40 byte và `max_len = 48`, HEAD trả `TooShort`, còn bản đột biến trả `BadVersion`. |
+| 2 | NÊN SỬA | [record.rs:189](crates/emberkv-core/src/record.rs:189) | Hai phép cộng trong `decode` được nêu ở review trước đã dùng `checked_add`. Các phép tính điểm cuối key và value trong `encode` vẫn dùng `+` trực tiếp. `PROCESS.md` mục 6 yêu cầu kiểm tràn khi tính độ dài và offset. Giới hạn key và value hiện tại giữ các phép cộng này trong miền an toàn. | Lần theo `pos + key_len`, `pos += key_len` và `pos + val_len` trong `encode`, rồi đối chiếu mục 6. |
+| 3 | NÊN SỬA | [record.rs:128](crates/emberkv-core/src/record.rs:128), [record.rs:215](crates/emberkv-core/src/record.rs:215) | Tài liệu công khai của `encode` và `decode` liên kết tới hàm riêng tư `combination_ok`, gây cảnh báo khi tạo tài liệu công khai. | `RUSTDOCFLAGS='-D warnings' cargo doc -p emberkv-core --no-deps` qua ở `3e4948b` và trượt ở HEAD với hai lỗi `rustdoc::private_intra_doc_links`. |
+
+### Đã kiểm những gì
+
+- Đọc `git log --oneline 3e4948b..HEAD`, `git show` của commit sửa và toàn bộ phần triển khai T-2.1. Đối chiếu API, kiểu dữ liệu và cả chín tiêu chí nghiệm thu với spec. `docs/STATE.md` trên nhánh ghi chặng 0, nên phạm vi review lấy theo spec T-2.1 đã duyệt mà yêu cầu chỉ định.
+- Tái hiện cả ba phát hiện **CHẶN** trên `3e4948b`. Ở HEAD, callback dừng sau đúng hai lần gọi và tiếp tục từ offset `4096`. `encode` panic với đúng ba tổ hợp trường mà người điều phối nêu. `decode` trả `BadLimits` khi CRC đúng và `BadCrc` khi CRC sai. Ca lật byte `37` của `GOLDEN_HOT` cũng trả `BadCrc`.
+- Cấy lại hai lỗi độ nhạy từ review trước. Bỏ giới hạn `SEG_SIZE` hoặc đảo `BadVersion` với `BadReserved` đều lọt qua 70 test lõi cũ. Bộ test hiện tại bắt được cả hai và bắt được 11 trong 12 đột biến đã thử trên HEAD. Đột biến còn lọt được ghi ở phát hiện 1.
+- Dựng độc lập ba mẫu bản ghi và hai mẫu đầu segment, khớp từng byte. Đối chiếu đủ 256 mã stream với bảng 7.2, thử ma trận tổ hợp cờ, LSN và value, đồng thời chạy chín test đối chiếu độc lập ở cả debug và release. Soát R4 bằng mắt theo D-21, lần theo các lời gọi và macro trên đường chạy. Mọi thử nghiệm chạy trong `/tmp`. Worktree sạch sau review.
+
+### Chưa kiểm được
+
+- `scripts/check.sh` và `scripts/sim.sh quick` vắng trên nhánh. Bốn lệnh cổng được yêu cầu đã chạy trực tiếp.
+- Phần INV-7 đối chiếu ô chỉ mục, bucket, tag, nhóm và trạng thái segment thuộc T-2.6. Lần này đã kiểm phần giải mã và duyệt bản ghi của T-2.1.
