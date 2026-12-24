@@ -16,7 +16,10 @@
 #          collections, fmt, rc, cmp, mem, ops, iter, ...), in any position (absolute
 #          ::std, crate::std, nested use groups, globs, raw identifiers); time is
 #          allowed only as std::time::Duration, a plain value type that reads no clock.
-#          core:: and alloc:: are not restricted (they hold no I/O);
+#          core:: and alloc:: are not restricted (they hold no I/O), except core::arch
+#          (hardware clock and random instructions); the print macros (print!, println!,
+#          eprint!, eprintln!, dbg!) fail, and HashMap/HashSet/RandomState fail as
+#          identifiers too; the library root must be under src/ and no build script;
 #        - importing or re-exporting std itself or a glob of it (`use std;`,
 #          `pub use std;`, `use std as s`, `use std::{self as s}`, `use std::*`),
 #          and `extern crate`;
@@ -295,6 +298,10 @@ def is_use_item(vals, idx):
     return not (idx + 1 < len(vals) and vals[idx + 1] == ("punct", "<"))
 
 
+PRINT_MACROS = {"print", "println", "eprint", "eprintln", "dbg"}
+HASHED = {"HashMap", "HashSet", "RandomState"}
+
+
 def scan_tokens(toks, report):
     vals = [(k, v) for k, v, _ in toks]
     for idx, (kind, val, line) in enumerate(toks):
@@ -305,6 +312,13 @@ def scan_tokens(toks, report):
             report(line, "extern crate")
         if kind in ("ident", "rawident") and val == "include":
             report(line, "identifier include (include! under any name)")
+        if kind in ("ident", "rawident") and val in PRINT_MACROS and nxt == ("punct", "!"):
+            report(line, "%s! writes to stdout/stderr" % val)
+        if kind in ("ident", "rawident") and val in HASHED:
+            report(line, "identifier %s" % val)
+        if (kind in ("ident", "rawident") and val == "core" and nxt == ("punct", "::")
+                and idx + 2 < len(vals) and vals[idx + 2][1] == "arch"):
+            report(line, "core::arch (hardware clock and random instructions)")
         if kind == "punct" and val == "#":
             j = idx + 1
             if j < len(vals) and vals[j] == ("punct", "!"):
@@ -434,6 +448,13 @@ if len(pkgs) != 1:
     print("package of %s not found in cargo metadata" % manifest)
     sys.exit(1)
 bad = []
+src_dir = os.path.join(os.path.dirname(manifest), "src") + os.sep
+for t in pkgs[0]["targets"]:
+    kinds = t.get("kind") or []
+    if "custom-build" in kinds:
+        bad.append("build script %s is not allowed" % t["src_path"])
+    elif "lib" in kinds and not os.path.realpath(t["src_path"]).startswith(src_dir):
+        bad.append("library root %s is outside src/" % t["src_path"])
 for d in pkgs[0]["dependencies"]:
     kind = d.get("kind") or "normal"
     where = "%s dependency %r" % (kind, d.get("rename") or d["name"])
@@ -534,6 +555,14 @@ self_test() {
         'use core::prelude::v1::include as load;'
         $'pub fn p<\'r#use>(_x: &\'r#use u8) -> bool { std::time::UNIX_EPOCH.elapsed().is_ok() }'
         'fn f() { let _ = std::io::stdin(); }'
+        'pub fn step(x: u32) { println!("step {x}"); }'
+        'pub fn step(x: u32) { eprintln!("step {x}"); }'
+        'pub fn step(x: u32) { print!("{x}"); }'
+        'pub fn step(x: u32) { eprint!("{x}"); }'
+        'pub fn step(x: u32) -> u32 { dbg!(x) }'
+        $'pub const S: &str = "\n//"; pub type M = std::collections::HashSet<u8>;'
+        $'/* note\n// */ pub type R = std::collections::hash_map::RandomState;'
+        'pub fn r(x: &mut u64) { let _ = core::arch::x86_64::_rdrand64_step; let _ = x; }'
         'use std::io::Read;'
         'use std::sync::Mutex;'
         'use std::hash::RandomState;'
@@ -678,6 +707,10 @@ RS
         mkdir -p "$dir/src"
         : > "$dir/src/lib.rs"
         printf '[package]\nname = "emberkv-core"\nversion = "0.1.0"\nedition = "2021"\n\n%s\n' "$3" > "$dir/Cargo.toml"
+        case "$2" in
+            "library root outside src") mkdir -p "$dir/lib"; : > "$dir/lib/core.rs" ;;
+            "build script") printf 'fn main() {}\n' > "$dir/build.rs" ;;
+        esac
         if scan_manifest "$dir/Cargo.toml" 2>/dev/null; then
             [ "$1" = pass ] || { echo "self-test: manifest check missed: $2" >&2; failed=1; }
         else
@@ -696,6 +729,8 @@ RS
     manifest_case fail "allowed package, renamed" $'[dependencies]\nbuf = { package = "emberkv-buf", path = "../emberkv-buf" }'
     manifest_case fail "allowed name outside the workspace" $'[dependencies]\nemberkv-buf = { path = "../../shadow/emberkv-buf" }'
     manifest_case fail "registry dependency" $'[dev-dependencies]\nrand = "0.8"'
+    manifest_case fail "library root outside src" $'[lib]\npath = "lib/core.rs"'
+    manifest_case fail "build script" $'[package.metadata.x]\n'
     if scan_manifest "$tmp/m/missing/Cargo.toml" 2>/dev/null; then
         echo "self-test: missing manifest passed" >&2
         failed=1

@@ -21,7 +21,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 |---|---|---|
 | T-0.1 | DONE | `docs/reports/env.md`: 14/14 dòng đạt |
 | T-0.2 | DONE | |
-| T-0.3 | DOING | review lần 9 (Claude): CHẶN, 1 CHẶN (macro in của prelude) |
+| T-0.3 | REVIEW | sửa sau review lần 9; chờ review lần 10 |
 | T-0.4 | TODO | |
 | T-0.5 | TODO | |
 
