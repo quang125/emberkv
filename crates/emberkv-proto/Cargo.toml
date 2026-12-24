@@ -1,0 +1,11 @@
+[package]
+name = "emberkv-proto"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+emberkv-hash = { path = "../emberkv-hash" }
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "emberkv-client"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+emberkv-proto = { path = "../emberkv-proto" }
+emberkv-hash = { path = "../emberkv-hash" }
+
+[lints]
+workspace = true

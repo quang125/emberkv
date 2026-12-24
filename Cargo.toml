@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/emberkv-buf",
+    "crates/emberkv-hash",
+    "crates/emberkv-core",
+    "crates/emberkv-proto",
+    "crates/emberkv-sim",
+    "crates/emberkv-uring",
+    "crates/emberkv-server",
+    "crates/emberkv-client",
+    "crates/emberkv-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+debug = true
+overflow-checks = true

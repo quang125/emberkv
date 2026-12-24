@@ -1,0 +1,13 @@
+[package]
+name = "emberkv-uring"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+emberkv-core = { path = "../emberkv-core" }
+emberkv-proto = { path = "../emberkv-proto" }
+emberkv-buf = { path = "../emberkv-buf" }
+
+[lints]
+workspace = true

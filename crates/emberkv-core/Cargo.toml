@@ -1,0 +1,12 @@
+[package]
+name = "emberkv-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+emberkv-buf = { path = "../emberkv-buf" }
+emberkv-hash = { path = "../emberkv-hash" }
+
+[lints]
+workspace = true
