@@ -53,3 +53,7 @@
 
 - `scripts/check.sh` và `scripts/sim.sh quick`: nhánh không có hai script này, `scripts/` chỉ có `lint-core.sh`.
 - Chưa chạy được kiểm tra qua mô phỏng (`Harness`, kịch bản `cache-ram`), vì nhánh chưa có T-1.8 và T-2.6.
+
+### Quyết định của người điều phối về phát hiện 1 (lần 2)
+
+`Rig` được giữ tạm vì `Harness` (T-1.8) chưa có trên nhánh. Khi mở `stage/2` (đã có T-1.8 qua `stage/1`), người điều phối thêm vào phạm vi T-2.6 việc chuyển các test nhiều sự kiện của T-2.4 sang `Harness` trong `crates/emberkv-sim/tests/`, và ghi câu hỏi mở này vào `docs/STATE.md` khi commit `stage-2: open`. Comment ở `shard.rs` sẽ được sửa cùng lúc.
