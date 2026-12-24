@@ -62,4 +62,31 @@
 
 ### Chưa kiểm được
 
-Không có mục nào trong phạm vi review được giao còn chờ kiểm tra.
+Không có mục nào trong phạm vi review được giao còn chờ kiểm tra.## Review lại lần 3
+
+- **Commit:** `c0cf14d` (`T-0.3: fix review: token-based scan of use trees and std paths`), commit duy nhất trong `a978975..HEAD`.
+- **Cổng chạy lại:** Đạt cả ba bước Nghiệm thu theo ngoại lệ chặng 0. `scripts/lint-core.sh` in `LINT OK`, mã 0. `scripts/lint-core.sh --self-test` in `LINT SELF-TEST OK`, mã 0. Trên bản sao trong `/tmp`, thêm `use std::collections::HashMap;` vào `crates/emberkv-core/src/lib.rs` thì lint in `LINT FAILED`, mã 1. Bỏ dòng đó thì lint in `LINT OK`, mã 0.
+- **Kết luận:** CHẶN
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | CHẶN | [scripts/lint-core.sh:246](scripts/lint-core.sh:246) | `cfg_attr` có thể đặt `path` để biên dịch mô-đun ngoài cây `src` mà lint không quét. | Tạo `crates/emberkv-core/platform.rs` chứa `pub fn probe() { let _ = std::fs::read("."); }`. Thêm `#[cfg_attr(unix, path = "../platform.rs")] mod platform;` và `pub use platform::probe;` vào `lib.rs`. Trên Unix, Cargo qua và lint in `LINT OK`. |
+| 2 | CHẶN | [scripts/lint-core.sh:255](scripts/lint-core.sh:255) | Sau `return`, phép nhận diện coi `::std` là phần nối của token trước và bỏ qua đường dẫn tuyệt đối. | Thêm `pub fn probe() -> bool { return ::std::time::UNIX_EPOCH.elapsed().is_ok(); }` vào `lib.rs`. Ca `return ::std::r#fs::metadata(".").is_ok();` trong cùng thân hàm cũng lọt. Cả hai ca đều qua Cargo và lint in `LINT OK`. |
+| 3 | CHẶN | [scripts/lint-core.sh:217](scripts/lint-core.sh:217) | Tái xuất `std` dưới tên gốc cho phép truy cập mục bị cấm qua `crate::std`. Phép kiểm bỏ qua cây `use` có đoạn đầu là `crate`. | Thêm `pub use std;`, `use crate::std::time::{Duration, Instant};` và `pub fn probe() -> Duration { Instant::now().elapsed() }` vào `lib.rs`. Cargo qua và lint in `LINT OK`. |
+| 4 | NÊN SỬA | [scripts/lint-core.sh:185](scripts/lint-core.sh:185) | Vòng lặp đọc nhóm `use` có thể lặp mãi khi gặp token mà `tree()` trả về mà chưa tiêu thụ. Định danh thô `r#use` cũng bị nhận thành từ khóa `use`. | Thêm `pub struct r#use { pub size: usize }` vào `lib.rs`. Cargo qua, còn lint vẫn chạy sau 2 giây và bị dừng do hết thời gian. Macro hợp lệ chứa `use std::{$name};` cho cùng kết quả khi gọi với `fmt`. |
+| 5 | NÊN SỬA | [scripts/lint-core.sh:52](scripts/lint-core.sh:52) | Lượt token cấm cả `std::time::Duration`, kiểu biểu diễn khoảng thời gian có thể dùng trong lõi mà không đọc đồng hồ. | Thêm `use std::time::Duration;` và `pub const TICK: Duration = Duration::from_millis(1);`. Cargo qua, lint báo `path through std::time` và thoát 1. |
+| 6 | NÊN SỬA | [scripts/lint-core.sh:50](scripts/lint-core.sh:50) | Regex dùng ranh giới ASCII nên báo nhầm `unsafe` đứng riêng trong định danh Unicode hợp lệ. | Thêm `pub fn probe() -> usize { let unsafeé = 1; unsafeé }`. Cargo qua, lint báo `forbidden string unsafe` và thoát 1. |
+| 7 | GHI CHÚ | [scripts/lint-core.sh:236](scripts/lint-core.sh:236) | Macro cố ý ghép đường dẫn từ các đối số có thể tạo lời gọi mà phép quét văn bản không thấy. | Định nghĩa `macro_rules! io_path { ($lib:ident, $module:ident) => { $lib::$module::read(".").is_ok() }; }` rồi gọi `io_path!(std, fs)` trong một hàm trả về `bool`. Cargo qua và lint in `LINT OK`. |
+
+### Đã kiểm những gì
+
+- Dùng `git show` soát `c0cf14d`. Chạy lại đúng các ca CHẶN và NÊN SỬA trong hai báo cáo trước. Tất cả ca tái hiện cũ cho kết quả mong đợi, gồm import lồng và glob, định danh thô, `#[path]` và `include!` tách dòng, TOML có chú thích hoặc khóa dạng chuỗi và khóa có dấu chấm, gói đổi tên hoặc trùng tên ngoài workspace, đầu vào bị thiếu, symlink và file không đọc được. Ba ca báo nhầm cũ đều qua. Cảnh báo từ Cargo không còn làm hỏng JSON.
+- Xác nhận `set -euo pipefail` là lệnh đầu tiên sau phần chú thích. Lint chạy từ gốc repo, từ `crates/emberkv-core/src` và từ `/` bằng đường dẫn tuyệt đối. Manifest được kiểm cả dependency thường, dev, build và theo target.
+- Dòng bắt đầu bằng `//`, kể cả dòng thụt lề và doc comment, được bỏ qua. `unsafe` đứng riêng bị bắt. `#![forbid(unsafe_code)]`, biến `fs` và `fs_count`, chuỗi `"include!"` và `use std::{fmt, cmp};` đều qua. Chuỗi cấm trong literal hoặc chú thích khối vẫn bị bắt theo Hợp đồng.
+- Xác nhận self-test tạo file riêng cho từng mẫu cấm dưới `TMPDIR`, dọn sạch sau khi chạy và in đúng dòng cuối. Các ca Rust mới trong bảng được đối chiếu bằng `cargo check --offline -p emberkv-core`. Mọi thay đổi thử nghiệm nằm trong `/tmp`. `git status` của worktree sạch.
+
+### Chưa kiểm được
+
+Đã kiểm đủ ba bước Nghiệm thu và các ca tái hiện được giao. Phần khảo sát mã sinh chỉ thử một ca `macro_rules!`.
