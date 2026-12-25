@@ -355,42 +355,81 @@ impl Workload {
             let key = self.keys[class_index(class)][ki].clone();
             Op::Get { class, key }
         } else if r < p.get_pct + p.put_pct {
-            let key = keys[ki].clone();
-            self.written(class, ki);
-            let p = &self.params;
-            let (value_min, value_max) = (p.value_min, p.value_max);
-            let (ttl_pct, ttl_min, ttl_max) = (p.ttl_pct, p.ttl_min_s, p.ttl_max_s);
-            let seq = self.next_seq;
-            self.next_seq += 1;
-            // Value lengths are bounded by the scenario (at most VAL_MAX). A
-            // scenario without short values draws nothing for them.
-            let (small_pct, small_max) = (p.value_small_pct, p.value_small_max);
-            let (lo, hi) = if small_pct > 0 && self.rng.chance(small_pct, PCT) {
-                (SIG_LEN as u64, small_max)
-            } else {
-                (value_min, value_max)
-            };
-            let len = uniform(&mut self.rng, lo, hi) as usize;
-            let mut value = vec![0u8; len];
-            value[..SIG_LEN].copy_from_slice(&seq.to_le_bytes());
-            self.rng.fill(&mut value[SIG_LEN..]);
-            let ttl_s = if self.rng.chance(ttl_pct, PCT) {
-                u32::try_from(uniform(&mut self.rng, ttl_min, ttl_max)).unwrap_or(u32::MAX)
-            } else {
-                0
-            };
-            Op::Put {
-                class,
-                key,
-                value,
-                ttl_s,
-            }
+            self.put_op(class, ki)
         } else if r < p.get_pct + p.put_pct + p.delete_pct {
             let key = self.keys[class_index(class)][ki].clone();
             Op::Delete { class, key }
         } else {
             Op::Stats
         }
+    }
+
+    /// A PUT of the key of index `ki` of `class`, with a signed value and perhaps a TTL.
+    fn put_op(&mut self, class: Class, ki: usize) -> Op {
+        let key = self.keys[class_index(class)][ki].clone();
+        self.written(class, ki);
+        let p = &self.params;
+        let (value_min, value_max) = (p.value_min, p.value_max);
+        let (ttl_pct, ttl_min, ttl_max) = (p.ttl_pct, p.ttl_min_s, p.ttl_max_s);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        // Value lengths are bounded by the scenario (at most VAL_MAX). A
+        // scenario without short values draws nothing for them.
+        let (small_pct, small_max) = (p.value_small_pct, p.value_small_max);
+        let (lo, hi) = if small_pct > 0 && self.rng.chance(small_pct, PCT) {
+            (SIG_LEN as u64, small_max)
+        } else {
+            (value_min, value_max)
+        };
+        let len = uniform(&mut self.rng, lo, hi) as usize;
+        let mut value = vec![0u8; len];
+        value[..SIG_LEN].copy_from_slice(&seq.to_le_bytes());
+        self.rng.fill(&mut value[SIG_LEN..]);
+        let ttl_s = if self.rng.chance(ttl_pct, PCT) {
+            u32::try_from(uniform(&mut self.rng, ttl_min, ttl_max)).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
+        Op::Put {
+            class,
+            key,
+            value,
+            ttl_s,
+        }
+    }
+
+    /// The next item of a seed in the double crash mode (`DurableModes`): a PUT or
+    /// a DELETE on the durable class, never a close or a wrong request, with the
+    /// scenario's share of DELETEs among the two. The gap is drawn as for any item.
+    pub fn next_durable_item(&mut self) -> (u64, WorkItem) {
+        let gap = uniform(
+            &mut self.rng,
+            self.params.gap_min_ns,
+            self.params.gap_max_ns,
+        );
+        let slot = self.rng.below(self.conns.len() as u64) as usize;
+        let class = Class::Durable;
+        let ki = self.rng.below(self.keys[class_index(class)].len() as u64) as usize;
+        let writes = (self.params.put_pct + self.params.delete_pct).max(1);
+        let delete = self.rng.chance(self.params.delete_pct, writes);
+        let op = if delete {
+            let key = self.keys[class_index(class)][ki].clone();
+            Op::Delete { class, key }
+        } else {
+            self.put_op(class, ki)
+        };
+        let c = &mut self.conns[slot];
+        let req_id = c.next_req_id;
+        c.next_req_id += 1;
+        (
+            gap,
+            WorkItem::Request {
+                conn: c.id,
+                req_id,
+                op,
+                bad: false,
+            },
+        )
     }
 }
 
@@ -484,6 +523,45 @@ mod tests {
         }
         assert!(closes > 100, "only {closes} closes");
         assert!(used.len() > 100, "only {} connections", used.len());
+    }
+
+    // T-3.5, the double crash mode: only durable PUTs and DELETEs, signed, on open
+    // connections, never wrong, never a close; both kinds come, in the scenario's
+    // share (PUTs 45, DELETEs 10).
+    #[test]
+    fn durable_items_are_durable_writes() {
+        let sc = scenario("durable-basic").expect("exists");
+        let mut w = Workload::new(&sc, Rng::new(4));
+        let (mut puts, mut deletes) = (0u32, 0u32);
+        let mut seqs = BTreeSet::new();
+        for _ in 0..4_000 {
+            let (gap, item) = w.next_durable_item();
+            assert!(gap <= sc.gap_max_ns);
+            let WorkItem::Request { op, bad, conn, .. } = item else {
+                panic!("a close in the double crash mode");
+            };
+            assert!(!bad && conn >= FIRST_CONN);
+            match op {
+                Op::Put {
+                    class: Class::Durable,
+                    value,
+                    ..
+                } => {
+                    puts += 1;
+                    assert!(seqs.insert(signature(&value).expect("signed")));
+                }
+                Op::Delete {
+                    class: Class::Durable,
+                    ..
+                } => deletes += 1,
+                other => panic!("not a durable write: {other:?}"),
+            }
+        }
+        // 45 : 10, so about 18% of 4 000 are DELETEs.
+        assert!(
+            (500..=950).contains(&deletes),
+            "{deletes} DELETEs, {puts} PUTs"
+        );
     }
 
     // After reset_conns no request uses a connection from before.
