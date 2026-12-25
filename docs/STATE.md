@@ -24,7 +24,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 | T-4.3 | TODO | |
 | T-4.4 | TODO | |
 | T-4.5 | DONE | ĐẠT ở review lần 1; NÊN SỬA đã sửa |
-| T-4.6 | TODO | |
+| T-4.6 | DONE | không cần review; kill -9 200 vòng qua, chạy lại sau T-4.3 |
 | T-4.7 | TODO | |
 
 ## Bug đang mở
