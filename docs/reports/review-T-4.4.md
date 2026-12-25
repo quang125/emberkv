@@ -111,3 +111,12 @@ Run against `cargo test --release -p emberkv-sim --lib --test stage4_runner -- -
 - The full `emberkv-sim --seeds 0..5000 --scenario cold-read` gate.
 - `scripts/check.sh` and `emberkv-core` / `emberkv-uring` / `emberkv-server` test suites outside the T-4.4 diff.
 - `SimBug4_drop_full_every` against `stage2_check` / `stage3_runner` (both use `CHECK_FULL_EVERY = 4096`, the default, so they cannot distinguish it).
+
+## After the fixes
+
+Checked by the coordinator. Verdict: PASS.
+
+- Finding 1: the patch was already refreshed in `6cbf5f7`; `scripts/mutants.sh T-4.4` prints `MUTANTS OK 5/5`.
+- Findings 2 and 3: a follow-up before stage 4 closes. The simulator calls `tick` after every event, the real
+  driver after every batch, so eviction always keeps up in simulation. A new scenario with batches closes this gap.
+- Finding 5: comments corrected. Findings 4, 6 and 7: accepted, no change.

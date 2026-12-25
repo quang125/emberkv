@@ -39,7 +39,7 @@ cd "$ROOT"
 # Most --jobs a run uses when MUTANTS_JOBS does not say.
 JOBS_MAX=12
 # Seconds a run of one patch may take when MUTANTS_TIMEOUT does not say. A clean
-# run of 500 seeds takes about a minute on 12 cores.
+# run of 1000 seeds of cold-read takes about 5 minutes on 12 cores.
 TIMEOUT_DEFAULT_S=3000
 MUTANTS_DIR="crates/emberkv-sim/mutants"
 BASE="${TMPDIR:-/tmp}/emberkv-mutants"

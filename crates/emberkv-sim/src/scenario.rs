@@ -951,8 +951,8 @@ mod tests {
         }
     }
 
-    // cold-read (T-4.4): `durable-basic` with 60% durable commands, 2 048 keys at most, a
-    // reading mode for half of the seeds, 1 to 3 crashes, and read faults on every read: flips,
+    // cold-read (T-4.4): `durable-basic` with 60% durable commands, 8 192 keys at most, a
+    // reading mode in every seed, 1 to 3 crashes, and read faults on every read: flips,
     // `EIO` and slow reads. The other scenarios inject nothing.
     #[test]
     fn cold_read_parameters() {
