@@ -7,7 +7,7 @@ File này là nơi duy nhất ghi "đang ở đâu". Agent sửa file này theo 
 | Mục | Giá trị |
 |---|---|
 | Chặng đang mở | 2 |
-| Chặng đã đóng | 1 |
+| Chặng đã đóng | 2 |
 
 Ô "Chặng đang mở" giữ số chặng vừa đóng cho tới khi chặng sau được mở. Ô "Chặng đã đóng" ghi số chặng đã đóng gần nhất. Hai ô bằng nhau nghĩa là chưa có chặng nào đang mở. Trạng thái spec của một chặng nằm ở dòng đầu của `docs/stages/stage-N.md`.
 
