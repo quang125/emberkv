@@ -1,0 +1,1750 @@
+//! RAM areas and eviction from RAM (`docs/architecture.md` section 8).
+//!
+//! Sealed `RAM_NEW` segments wait in the new area and sealed `RAM_HOT`
+//! segments in the hot area, two FIFO queues. When free RAM segments run low,
+//! eviction takes the oldest segment of one area and walks its records by the
+//! rule of `docs/formats.md` section 7.4: a live record is dropped, or copied
+//! to the open `RAM_HOT` segment when it has been read often enough (tables of
+//! sections 8.3 and 8.4, without the rows for stores with SSD and for hot
+//! copies, which come in later stages).
+//!
+//! The walk of a segment can span several ticks (`Cursor`). A live record whose
+//! key lock is held is left in place (section 6.3); a walked segment that still
+//! holds such records is parked (`Parked`) and examined again later, and is
+//! freed only once every one of them has been handled.
+//!
+//! Emergency eviction (a PUT with no free RAM segment) is split in two: a
+//! read-only search for a segment that can be freed whole, skipping the ones
+//! that cannot, and the eviction of that segment. The PUT runs the second
+//! only once nothing can refuse it any more, so a refused PUT has no effect.
+
+use std::collections::BTreeSet;
+
+use crate::consts::{NEW_AREA_PCT, RAM_FREE_MIN, SEG_HDR};
+use crate::index::Probe;
+use crate::ops::{is_expired, key_hash_of, lock_key, probe_of};
+use crate::record::{encoded_len, walk_segment, RecordSpec, WalkStop};
+use crate::segtab::{Fifo, SegImage};
+use crate::shard::Shard;
+use crate::types::{span_of, Addr, Class, KeyHash, SegId, Stream, Time};
+
+/// Divisor of a percentage.
+const PERCENT: u64 = 100;
+/// Read counter from which a record leaving the new area is copied to the hot
+/// area (section 8.3).
+const HOT_ENTRY_FREQ: u8 = 2;
+/// Read counter of a record just copied from the new area to the hot area.
+const HOT_ENTRY_NEW_FREQ: u8 = 1;
+/// Read counter from which a record leaving the hot area is copied again
+/// (section 8.4); the copy gets one less.
+const HOT_KEEP_FREQ: u8 = 1;
+
+/// Size of the new area in segments: `max(1, ram_segs * NEW_AREA_PCT / 100)`,
+/// integer division (section 8.1). The hot area gets the rest.
+pub fn new_area_quota(ram_segs: u32) -> u32 {
+    let share = u64::from(ram_segs) * u64::from(NEW_AREA_PCT) / PERCENT;
+    // share <= ram_segs, which is a u32.
+    u32::try_from(share).unwrap_or(u32::MAX).max(1)
+}
+
+/// One of the two RAM areas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Area {
+    New,
+    Hot,
+}
+
+/// The area eviction takes its next segment from (section 8.1): the new area
+/// when it holds more than `quota` segments, otherwise the hot area; when the
+/// chosen queue is empty, the other one. `None` when both are empty.
+pub fn pick_area(new_len: usize, hot_len: usize, quota: u32) -> Option<Area> {
+    let over_quota = u64::try_from(new_len).unwrap_or(u64::MAX) > u64::from(quota);
+    let (first, second) = if over_quota {
+        ((Area::New, new_len), (Area::Hot, hot_len))
+    } else {
+        ((Area::Hot, hot_len), (Area::New, new_len))
+    };
+    [first, second]
+        .into_iter()
+        .find(|&(_, len)| len > 0)
+        .map(|(area, _)| area)
+}
+
+/// A segment whose records eviction is walking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor {
+    pub seg: SegId,
+    /// Offset where the walk goes on: the next record not yet visited.
+    pub next: u32,
+    /// Records visited so far.
+    pub visited: u32,
+    /// Offsets of live records left in place because their lock is held.
+    pub left: BTreeSet<u32>,
+}
+
+impl Cursor {
+    /// The start of a walk of `seg`.
+    pub fn new(seg: SegId) -> Cursor {
+        Cursor {
+            seg,
+            next: SEG_HDR,
+            visited: 0,
+            left: BTreeSet::new(),
+        }
+    }
+}
+
+/// A walked segment that still holds live records whose lock was held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parked {
+    pub seg: SegId,
+    /// Offsets of the records still to handle.
+    pub left: BTreeSet<u32>,
+    /// The walk did not reach every record (section 7.4): `left` holds the
+    /// offsets slots still point at, and each is cleared by address.
+    pub swept: bool,
+}
+
+/// The segment an emergency eviction frees (`Shard::urgent_victim`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Urgent {
+    /// The segment of the cursor, walked on to its end.
+    Cursor,
+    /// The parked segment at this index of `Evictor::parked`.
+    Parked(usize),
+    /// A queued segment of this area.
+    Queued(Area, SegId),
+}
+
+/// Eviction state kept between ticks.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Evictor {
+    /// The segment being walked, if a walk stopped on the tick budget.
+    pub cursor: Option<Cursor>,
+    /// Walked segments waiting for key locks, oldest first.
+    pub parked: Vec<Parked>,
+    /// Records visited by segment walks since the shard opened.
+    pub walked: u64,
+}
+
+impl Evictor {
+    /// No walk in progress and nothing parked.
+    pub fn new() -> Evictor {
+        Evictor::default()
+    }
+}
+
+/// What eviction finds at an address.
+enum Inspect {
+    /// The segment has no image, or the bytes are not a valid record.
+    Unreadable,
+    /// No slot points at the record.
+    Dead,
+    /// The record is live and its key lock is held.
+    Held,
+    /// The record is live: its key hash, probe, read counter and expiry.
+    Live {
+        h: KeyHash,
+        probe: Probe,
+        freq: u8,
+        expire_at: u32,
+    },
+}
+
+/// The segment ids of a queue, oldest first.
+fn queued_ids(q: &Fifo) -> Vec<SegId> {
+    let mut q = q.clone();
+    std::iter::from_fn(move || q.pop_front()).collect()
+}
+
+/// Next step of a segment walk.
+enum Step {
+    /// A valid record at `addr`; the walk goes on at `next`.
+    Record { addr: Addr, next: u32 },
+    /// No more records.
+    End,
+    /// A record that does not decode, or no image to walk.
+    Invalid,
+}
+
+/// The bytes of a segment image.
+fn image_bytes(image: &SegImage) -> &[u8] {
+    match image {
+        SegImage::Mutable(buf) => buf.as_slice(),
+        SegImage::Frozen(buf) => buf.as_slice(),
+    }
+}
+
+/// Takes one unit from an optional budget. False when it is used up; no budget
+/// means no limit.
+fn spend(budget: &mut Option<&mut u32>) -> bool {
+    match budget {
+        Some(left) if **left == 0 => false,
+        Some(left) => {
+            **left -= 1;
+            true
+        }
+        None => true,
+    }
+}
+
+impl Shard {
+    /// Step 2 of the tick (`docs/architecture.md` section 15): examines parked
+    /// segments again, goes on with the segment a previous tick left half
+    /// walked, then starts new segments while free RAM segments are below
+    /// `RAM_FREE_MIN`; at most `budget` records in all. Returns the segments freed.
+    pub(crate) fn evict_tick(&mut self, mut budget: u32, now: Time) -> u32 {
+        let mut freed = self.recheck_parked(Some(&mut budget), now);
+        freed += self.walk_cursor(Some(&mut budget), now);
+        while self.evict.cursor.is_none() && budget > 0 && self.segs.ram_free() < RAM_FREE_MIN {
+            if !self.start_next_segment() {
+                break;
+            }
+            freed += self.walk_cursor(Some(&mut budget), now);
+        }
+        freed
+    }
+
+    /// True while eviction has work left: a walk in progress, a parked
+    /// segment, or free RAM segments below `RAM_FREE_MIN` with a segment queued.
+    pub(crate) fn eviction_pending(&self) -> bool {
+        self.evict.cursor.is_some()
+            || !self.evict.parked.is_empty()
+            || (self.segs.ram_free() < RAM_FREE_MIN
+                && !(self.new_area.is_empty() && self.hot_area.is_empty()))
+    }
+
+    /// The segment emergency eviction (section 8.1) would free for a PUT that
+    /// found no free RAM segment, found without changing anything. Candidates,
+    /// in this order: the segment a tick left half walked; parked segments;
+    /// then the queued segments, oldest first, in the queue `pick_area`
+    /// chooses and then in the other. A segment that still holds a live record
+    /// whose lock is held is skipped and the next one is tried. `None` when no
+    /// segment can be freed whole.
+    pub(crate) fn urgent_victim(&self) -> Option<Urgent> {
+        if let Some(cur) = self.evict.cursor.as_ref() {
+            if !self.walk_blocked(cur.seg, cur.next, cur.visited, &cur.left) {
+                return Some(Urgent::Cursor);
+            }
+        }
+        if let Some(i) = self
+            .evict
+            .parked
+            .iter()
+            .position(|p| !self.parked_blocked(p))
+        {
+            return Some(Urgent::Parked(i));
+        }
+        let quota = new_area_quota(self.cfg.ram_segs);
+        let order = match pick_area(self.new_area.len(), self.hot_area.len(), quota)? {
+            Area::New => [Area::New, Area::Hot],
+            Area::Hot => [Area::Hot, Area::New],
+        };
+        order.into_iter().find_map(|area| {
+            queued_ids(self.area(area))
+                .into_iter()
+                .find(|&s| !self.walk_blocked(s, SEG_HDR, 0, &BTreeSet::new()))
+                .map(|seg| Urgent::Queued(area, seg))
+        })
+    }
+
+    /// Emergency eviction of `victim`, which `urgent_victim` returned with
+    /// nothing changed since but slots of other addresses: frees that segment
+    /// whole within `handle`. A segment the tick left half walked is finished
+    /// first; a queued one leaves its queue and is walked to its end, while a
+    /// half-walked segment keeps its place as the cursor.
+    pub(crate) fn evict_urgent(&mut self, victim: Urgent, now: Time) {
+        match victim {
+            Urgent::Cursor => {
+                self.walk_cursor(None, now);
+            }
+            Urgent::Parked(i) => {
+                self.recheck_one(i, None, now);
+            }
+            Urgent::Queued(area, seg) => {
+                let queued = queued_ids(self.area(area));
+                let queue = self.area_mut(area);
+                *queue = Fifo::new();
+                for other in queued.into_iter().filter(|&s| s != seg) {
+                    queue.push_back(other);
+                }
+                let saved = self.evict.cursor.replace(Cursor::new(seg));
+                self.walk_cursor(None, now);
+                self.evict.cursor = saved;
+            }
+        }
+    }
+
+    /// The queue of `area`, read only.
+    fn area(&self, area: Area) -> &Fifo {
+        match area {
+            Area::New => &self.new_area,
+            Area::Hot => &self.hot_area,
+        }
+    }
+
+    /// The queue of `area`.
+    fn area_mut(&mut self, area: Area) -> &mut Fifo {
+        match area {
+            Area::New => &mut self.new_area,
+            Area::Hot => &mut self.hot_area,
+        }
+    }
+
+    /// Takes the next segment to evict off its queue and makes it the cursor.
+    /// False when both queues are empty.
+    fn start_next_segment(&mut self) -> bool {
+        let quota = new_area_quota(self.cfg.ram_segs);
+        let seg = match pick_area(self.new_area.len(), self.hot_area.len(), quota) {
+            Some(area) => self.area_mut(area).pop_front(),
+            None => None,
+        };
+        let Some(seg) = seg else {
+            return false;
+        };
+        self.evict.cursor = Some(Cursor::new(seg));
+        true
+    }
+
+    /// Walks the cursor segment, visiting at most `budget` records (no budget:
+    /// to the end). At the end the segment is freed, or parked when some
+    /// records were left. Returns the segments freed (0 or 1).
+    fn walk_cursor(&mut self, mut budget: Option<&mut u32>, now: Time) -> u32 {
+        loop {
+            let Some(cur) = self.evict.cursor.as_ref() else {
+                return 0;
+            };
+            match self.next_record(cur.seg, cur.next) {
+                Step::Record { addr, next } => {
+                    if !spend(&mut budget) {
+                        return 0;
+                    }
+                    let done = self.evict_record(addr, now);
+                    self.evict.walked += 1;
+                    if let Some(cur) = self.evict.cursor.as_mut() {
+                        cur.next = next;
+                        cur.visited = cur.visited.saturating_add(1);
+                        if !done {
+                            cur.left.insert(addr.offset());
+                        }
+                    }
+                }
+                Step::End => return self.finish_cursor(false),
+                Step::Invalid => return self.finish_cursor(true),
+            }
+        }
+    }
+
+    /// The record of `seg` at `from` or after it, by the rule of
+    /// `docs/formats.md` section 7.4.
+    fn next_record(&self, seg: SegId, from: u32) -> Step {
+        let Some(image) = self.segs.meta(seg).and_then(|m| m.image.as_ref()) else {
+            return Step::Invalid;
+        };
+        let mut found = None;
+        match walk_segment(image_bytes(image), from, |offset, _| {
+            found = Some(offset);
+            false
+        }) {
+            WalkStop::Stopped { offset: next } => match found.and_then(|o| Addr::new(seg, o)) {
+                Some(addr) => Step::Record { addr, next },
+                None => Step::Invalid,
+            },
+            WalkStop::End => Step::End,
+            WalkStop::Invalid { .. } => Step::Invalid,
+        }
+    }
+
+    /// Ends the walk of the cursor segment. A walk that stopped on an invalid
+    /// record, or visited fewer records than `rec_total`, did not see every
+    /// record: every slot still pointing into the segment is removed
+    /// (section 7.4), except slots whose lock is held, which are left.
+    fn finish_cursor(&mut self, invalid: bool) -> u32 {
+        let Some(mut cur) = self.evict.cursor.take() else {
+            return 0;
+        };
+        let rec_total = self.segs.meta(cur.seg).map_or(0, |m| m.rec_total);
+        let swept = invalid || cur.visited != rec_total;
+        if swept {
+            cur.left = self.sweep_segment(cur.seg);
+        }
+        self.settle(cur.seg, cur.left, swept)
+    }
+
+    /// Frees `seg` when nothing is left in it, otherwise parks it.
+    fn settle(&mut self, seg: SegId, left: BTreeSet<u32>, swept: bool) -> u32 {
+        if left.is_empty() {
+            self.segs.free_ram(seg);
+            1
+        } else {
+            self.evict.parked.push(Parked { seg, left, swept });
+            0
+        }
+    }
+
+    /// Examines again the records left in parked segments, oldest segment
+    /// first, at most `budget` records. Frees the segments with nothing left.
+    /// Returns the segments freed.
+    fn recheck_parked(&mut self, mut budget: Option<&mut u32>, now: Time) -> u32 {
+        let mut freed = 0;
+        let mut i = 0;
+        while i < self.evict.parked.len() {
+            let (was_freed, out_of_budget) = self.recheck_one(i, budget.as_deref_mut(), now);
+            if was_freed {
+                freed += 1;
+            } else {
+                i += 1;
+            }
+            if out_of_budget {
+                break;
+            }
+        }
+        freed
+    }
+
+    /// Examines again the records left in parked segment `i`, at most
+    /// `budget` of them, and frees it when nothing is left. Returns whether it
+    /// was freed and whether the budget ran out.
+    fn recheck_one(&mut self, i: usize, mut budget: Option<&mut u32>, now: Time) -> (bool, bool) {
+        let Some(parked) = self.evict.parked.get(i) else {
+            return (false, false);
+        };
+        let (seg, swept) = (parked.seg, parked.swept);
+        let offsets: Vec<u32> = parked.left.iter().copied().collect();
+        let mut out_of_budget = false;
+        let mut handled = Vec::new();
+        for offset in offsets {
+            if !spend(&mut budget) {
+                out_of_budget = true;
+                break;
+            }
+            let done = match Addr::new(seg, offset) {
+                Some(addr) if swept => self.clear_addr(addr),
+                Some(addr) => self.evict_record(addr, now),
+                None => true,
+            };
+            if done {
+                handled.push(offset);
+            }
+        }
+        let Some(parked) = self.evict.parked.get_mut(i) else {
+            return (false, out_of_budget);
+        };
+        for offset in handled {
+            parked.left.remove(&offset);
+        }
+        if !parked.left.is_empty() {
+            return (false, out_of_budget);
+        }
+        self.evict.parked.remove(i);
+        self.segs.free_ram(seg);
+        (true, out_of_budget)
+    }
+
+    /// What eviction finds at `addr`. Read-only.
+    fn inspect(&self, addr: Addr) -> Inspect {
+        let Some(Ok(rec)) = self.segs.read(addr) else {
+            return Inspect::Unreadable;
+        };
+        let h = key_hash_of(self.cfg.hash_seed, rec.class, rec.key);
+        let probe = probe_of(h, rec.class);
+        // Live: some slot points at exactly this address.
+        let Some(slot) = self
+            .index
+            .candidates(probe)
+            .iter()
+            .find(|s| s.addr() == addr)
+        else {
+            return Inspect::Dead;
+        };
+        if self
+            .locks
+            .is_held(lock_key(h.bucket(self.cfg.nbuckets), h.tag(), rec.class))
+        {
+            return Inspect::Held;
+        }
+        Inspect::Live {
+            h,
+            probe,
+            freq: slot.freq(),
+            expire_at: rec.expire_at,
+        }
+    }
+
+    /// True when eviction would have to leave the record at `addr` (a live
+    /// record, or for an unreadable one a slot, whose lock is held). Read-only.
+    fn record_blocked(&self, addr: Addr) -> bool {
+        match self.inspect(addr) {
+            Inspect::Held => true,
+            Inspect::Unreadable => self.held_slot_where(|a| a == addr),
+            Inspect::Dead | Inspect::Live { .. } => false,
+        }
+    }
+
+    /// True when walking `seg` on from `from`, with `visited` records seen and
+    /// `left` records left so far, would leave something, so the segment would
+    /// not be freed. Read-only: emergency eviction checks with it before
+    /// touching a segment.
+    fn walk_blocked(&self, seg: SegId, from: u32, visited: u32, left: &BTreeSet<u32>) -> bool {
+        if left
+            .iter()
+            .any(|&o| Addr::new(seg, o).is_some_and(|a| self.record_blocked(a)))
+        {
+            return true;
+        }
+        let rec_total = self.segs.meta(seg).map_or(0, |m| m.rec_total);
+        let (mut offset, mut seen) = (from, visited);
+        loop {
+            match self.next_record(seg, offset) {
+                Step::Record { addr, next } => {
+                    if self.record_blocked(addr) {
+                        return true;
+                    }
+                    offset = next;
+                    seen = seen.saturating_add(1);
+                }
+                Step::End if seen == rec_total => return false,
+                // The walk would sweep the segment (`finish_cursor`).
+                Step::End | Step::Invalid => return self.held_slot_where(|a| a.seg() == seg),
+            }
+        }
+    }
+
+    /// True when re-examining parked segment `p` would still leave something.
+    /// Read-only.
+    fn parked_blocked(&self, p: &Parked) -> bool {
+        p.left.iter().any(|&o| match Addr::new(p.seg, o) {
+            Some(addr) if p.swept => self.held_slot_where(|a| a == addr),
+            Some(addr) => self.record_blocked(addr),
+            None => false,
+        })
+    }
+
+    /// Applies the table of `docs/architecture.md` section 8.3 (segment
+    /// `RAM_NEW`) or 8.4 (segment `RAM_HOT`) to the record at `addr`. Returns
+    /// false when the record is live and its lock is held: it is left as it is.
+    fn evict_record(&mut self, addr: Addr, now: Time) -> bool {
+        let (h, probe, freq, expire_at) = match self.inspect(addr) {
+            Inspect::Live {
+                h,
+                probe,
+                freq,
+                expire_at,
+            } => (h, probe, freq, expire_at),
+            Inspect::Dead => return true,
+            Inspect::Held => return false,
+            // A RAM image is written only by this shard, so this does not
+            // happen; whatever a slot points at here cannot be read.
+            Inspect::Unreadable => return self.clear_addr(addr),
+        };
+        if is_expired(expire_at, now.wall_s) {
+            self.drop_slot(probe, addr);
+            self.stats.ram_drop_expired += 1;
+            return true;
+        }
+        let from_hot = self.segs.meta(addr.seg()).map(|m| m.stream) == Some(Stream::RamHot);
+        if from_hot {
+            // Section 8.4: copied again with one less, while it has reads left.
+            if freq >= HOT_KEEP_FREQ && self.copy_to_hot(probe, addr, freq - HOT_KEEP_FREQ, now) {
+                return true;
+            }
+        } else if freq >= HOT_ENTRY_FREQ && self.copy_to_hot(probe, addr, HOT_ENTRY_NEW_FREQ, now) {
+            // Section 8.3.
+            self.stats.ram_to_hot += 1;
+            return true;
+        }
+        // Read too seldom, or no RAM_HOT segment for the copy (handled as
+        // freq 0), and no SSD to take it.
+        self.drop_slot(probe, addr);
+        self.ghost.insert(h);
+        self.stats.ram_drop_cold += 1;
+        true
+    }
+
+    /// Removes the slot of `probe` at `addr`.
+    fn drop_slot(&mut self, probe: Probe, addr: Addr) {
+        self.index.remove(probe, addr);
+        self.lower_live(addr.seg());
+    }
+
+    /// Copies the record at `addr` to the open `RAM_HOT` segment and points
+    /// its slot at the copy, with read counter `freq`. Every field of the
+    /// record is kept. False, with nothing changed, when no `RAM_HOT` segment
+    /// has room and none can be allocated.
+    fn copy_to_hot(&mut self, probe: Probe, addr: Addr, freq: u8, now: Time) -> bool {
+        let mut buf = std::mem::take(&mut self.copy_buf);
+        buf.clear();
+        let Some(Ok(rec)) = self.segs.read(addr) else {
+            self.copy_buf = buf;
+            return false;
+        };
+        let (lsn, epoch, expire_at, class, tombstone, home) = (
+            rec.lsn,
+            rec.epoch,
+            rec.expire_at,
+            rec.class,
+            rec.tombstone,
+            rec.home,
+        );
+        buf.extend_from_slice(rec.key);
+        buf.extend_from_slice(rec.value);
+        let (key, value) = buf.split_at(rec.key.len());
+        let spec = RecordSpec {
+            lsn,
+            epoch,
+            expire_at,
+            class,
+            tombstone,
+            home,
+            key,
+            value,
+        };
+        let copied = self.append_hot(&spec, now);
+        let total_len = encoded_len(key.len(), value.len(), home.is_some());
+        self.copy_buf = buf;
+        let Some(new) = copied else {
+            return false;
+        };
+        self.index
+            .replace(probe, addr, new, span_of(new.offset(), total_len));
+        // `replace` keeps the old read counter.
+        self.index.set_freq(probe, new, freq);
+        self.lower_live(addr.seg());
+        self.raise_live(new.seg());
+        true
+    }
+
+    /// Appends `spec` to the open `RAM_HOT` segment. When it is full, seals it,
+    /// queues it in the hot area and opens another. `None` when no RAM segment
+    /// is free; eviction never evicts to make room for its own copies.
+    fn append_hot(&mut self, spec: &RecordSpec, now: Time) -> Option<Addr> {
+        if let Some(seg) = self.open_hot {
+            if let Some(addr) = self.segs.append(seg, spec) {
+                return Some(addr);
+            }
+            self.segs.seal(seg);
+            self.hot_area.push_back(seg);
+            self.open_hot = None;
+        }
+        let seg = self.segs.alloc_ram(Stream::RamHot, now)?;
+        self.open_hot = Some(seg);
+        // A fresh segment holds any record within the limits.
+        self.segs.append(seg, spec)
+    }
+
+    /// Removes every slot of `seg` whose lock is not held. Returns the offsets
+    /// the remaining slots (lock held) point at.
+    fn sweep_segment(&mut self, seg: SegId) -> BTreeSet<u32> {
+        self.clear_where(|a| a.seg() == seg)
+    }
+
+    /// Removes every slot pointing at `addr` whose lock is not held. True
+    /// when none is left.
+    fn clear_addr(&mut self, addr: Addr) -> bool {
+        self.clear_where(|a| a == addr).is_empty()
+    }
+
+    /// True when some slot whose address satisfies `hit` has its lock held.
+    /// Scans the whole index. Read-only.
+    fn held_slot_where(&self, hit: impl Fn(Addr) -> bool) -> bool {
+        let mut held = false;
+        self.index.for_each_slot(|b, s| {
+            held |= hit(s.addr()) && self.locks.is_held(lock_key(b, s.tag(), s.class()));
+        });
+        held
+    }
+
+    /// Removes every slot whose address satisfies `hit` and whose lock is not
+    /// held; returns the offsets of the hits that stay. Scans the whole index.
+    fn clear_where(&mut self, hit: impl Fn(Addr) -> bool) -> BTreeSet<u32> {
+        let locks = &self.locks;
+        let held =
+            |bucket: u32, tag: u16, class: Class| locks.is_held(lock_key(bucket, tag, class));
+        self.index
+            .remove_where(|b, s| hit(s.addr()) && !held(b, s.tag(), s.class()));
+        let mut left = BTreeSet::new();
+        self.index.for_each_slot(|_, s| {
+            if hit(s.addr()) {
+                left.insert(s.addr().offset());
+            }
+        });
+        left
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, VecDeque};
+
+    use super::*;
+    use crate::api::{Action, Op, Response};
+    use crate::consts::{FREQ_MAX, RAM_SEGS_MIN, RAM_SEG_BASE, TICK_BUDGET, TICK_WAKE_NS, VAL_MAX};
+    use crate::segtab::{Fifo, SegState};
+    use crate::shard::testkit::*;
+    use crate::types::{KeyHash, Slot};
+
+    /// Values of this size fill a segment with 127 records.
+    const BIG: usize = VAL_MAX;
+    /// Records of `BIG` values in one segment.
+    const BIG_PER_SEG: u32 = 127;
+    /// Ten times the RAM of a `RAM_SEGS_MIN` shard in `BIG` PUTs: a bound for
+    /// loops that wait for eviction.
+    const OVERFLOW_PUTS: u32 = 10 * BIG_PER_SEG * RAM_SEGS_MIN;
+    /// Values of this size fill a segment with about 1000 records, well
+    /// over `TICK_BUDGET`.
+    const SMALL: usize = 1000;
+
+    fn hash(key: &[u8]) -> KeyHash {
+        key_hash_of(SEED, Class::Cache, key)
+    }
+
+    fn key(i: u32) -> Vec<u8> {
+        format!("key-{i}").into_bytes()
+    }
+
+    /// A value of `len` bytes that tells which key it belongs to.
+    fn value_of(i: u32, len: usize) -> Vec<u8> {
+        let tag = i.to_le_bytes();
+        (0..len).map(|j| tag[j % tag.len()] ^ (j as u8)).collect()
+    }
+
+    /// The slot whose record holds `key`; panics if there are several (INV-8).
+    fn slot_of(rig: &Rig, key: &[u8]) -> Option<Slot> {
+        let probe = probe_of(hash(key), Class::Cache);
+        let found: Vec<Slot> = rig
+            .shard
+            .index
+            .candidates(probe)
+            .iter()
+            .filter(|s| matches!(rig.shard.segs.read(s.addr()), Some(Ok(r)) if r.key == key))
+            .collect();
+        assert!(found.len() <= 1, "INV-8: {} slots for {key:?}", found.len());
+        found.first().copied()
+    }
+
+    fn seg_of(rig: &Rig, key: &[u8]) -> SegId {
+        slot_of(rig, key).expect("key in the index").addr().seg()
+    }
+
+    fn queue(f: &Fifo) -> Vec<SegId> {
+        let mut f = f.clone();
+        std::iter::from_fn(move || f.pop_front()).collect()
+    }
+
+    /// RAM segment ids in use, smallest first.
+    fn segs_in_use(shard: &Shard) -> Vec<SegId> {
+        (0..shard.cfg.ram_segs)
+            .map(|i| SegId(RAM_SEG_BASE + i))
+            .filter(|&s| shard.segs.meta(s).is_some())
+            .collect()
+    }
+
+    /// `seg_seq` of `seg`, which names one allocation of the id.
+    fn seq(rig: &Rig, seg: SegId) -> Option<u64> {
+        rig.shard.segs.meta(seg).map(|m| m.seg_seq)
+    }
+
+    fn stream(rig: &Rig, seg: SegId) -> Stream {
+        rig.shard.segs.meta(seg).expect("segment in use").stream
+    }
+
+    /// Structural checks after any step: INV-15; every segment in use is in
+    /// exactly one place (open, queued, walked or parked); every slot points
+    /// at a valid record of its own hash (INV-7); `rec_live` is exact.
+    fn assert_sound(shard: &Shard) {
+        assert!(shard.segs.ram_used() <= shard.cfg.ram_segs, "INV-15");
+        let mut places: Vec<SegId> = Vec::new();
+        places.extend(shard.open_new);
+        places.extend(shard.open_hot);
+        places.extend(queue(&shard.new_area));
+        places.extend(queue(&shard.hot_area));
+        places.extend(shard.evict.cursor.as_ref().map(|c| c.seg));
+        places.extend(shard.evict.parked.iter().map(|p| p.seg));
+        let n = places.len();
+        places.sort();
+        places.dedup();
+        assert_eq!(places.len(), n, "a segment is in two places");
+        assert_eq!(
+            places,
+            segs_in_use(shard),
+            "segments in use and places differ"
+        );
+        assert_eq!(n, shard.segs.ram_used() as usize);
+
+        let mut live: BTreeMap<SegId, u32> = BTreeMap::new();
+        shard.index.for_each_slot(|bucket, s| {
+            let rec = shard
+                .segs
+                .read(s.addr())
+                .expect("INV-7: slot into a segment with an image")
+                .expect("INV-7: slot at a valid record");
+            let h = key_hash_of(SEED, rec.class, rec.key);
+            assert_eq!(
+                (h.bucket(shard.cfg.nbuckets), h.tag(), rec.class),
+                (bucket, s.tag(), s.class()),
+                "INV-7"
+            );
+            *live.entry(s.addr().seg()).or_default() += 1;
+        });
+        for seg in segs_in_use(shard) {
+            let meta = shard.segs.meta(seg).expect("in use");
+            assert_eq!(
+                meta.rec_live,
+                live.get(&seg).copied().unwrap_or(0),
+                "rec_live of {seg:?}"
+            );
+            let open = Some(seg) == shard.open_new || Some(seg) == shard.open_hot;
+            let expected = if open {
+                SegState::Open
+            } else {
+                SegState::Sealed
+            };
+            assert_eq!(meta.state, expected, "{seg:?}");
+        }
+    }
+
+    /// Everything eviction or a PUT can change.
+    fn state(shard: &Shard) -> impl PartialEq {
+        let mut slots: Vec<(u32, Slot)> = Vec::new();
+        shard.index.for_each_slot(|b, s| slots.push((b, s)));
+        let metas: Vec<_> = (0..shard.cfg.ram_segs)
+            .map(|i| shard.segs.meta(SegId(RAM_SEG_BASE + i)).cloned())
+            .collect();
+        (
+            (slots, shard.stats.clone(), metas),
+            (shard.open_new, shard.new_area.clone()),
+            (shard.open_hot, shard.hot_area.clone()),
+            (
+                shard.evict.clone(),
+                shard.ghost.clone(),
+                shard.locks.clone(),
+            ),
+        )
+    }
+
+    /// PUTs `key(i)` for `i` from `*next` with `len`-byte values, without
+    /// ticks, until `ram_free` is `free`.
+    fn fill_until_free(rig: &mut Rig, next: &mut u32, len: usize, free: u32) {
+        while rig.shard.segs.ram_free() > free {
+            let i = *next;
+            *next += 1;
+            assert_eq!(rig.put_no_tick(&key(i), &value_of(i, len), 0), Response::Ok);
+        }
+    }
+
+    /// Seals the segment holding `key` if it is open and makes it the cursor,
+    /// out of its queue.
+    fn aim_at(rig: &mut Rig, key: &[u8]) -> SegId {
+        let seg = seg_of(rig, key);
+        let s = &mut rig.shard;
+        if s.open_new == Some(seg) {
+            s.segs.seal(seg);
+            s.open_new = None;
+        } else if s.open_hot == Some(seg) {
+            s.segs.seal(seg);
+            s.open_hot = None;
+        } else {
+            for q in [&mut s.new_area, &mut s.hot_area] {
+                let kept: Vec<SegId> = queue(q).into_iter().filter(|&x| x != seg).collect();
+                *q = Fifo::new();
+                for x in kept {
+                    q.push_back(x);
+                }
+            }
+        }
+        s.evict.cursor = Some(Cursor {
+            seg,
+            next: SEG_HDR,
+            visited: 0,
+            left: BTreeSet::new(),
+        });
+        seg
+    }
+
+    /// Evicts the segment holding `key` whole, as one eviction pass.
+    fn evict_segment_of(rig: &mut Rig, key: &[u8]) -> SegId {
+        let seg = aim_at(rig, key);
+        let now = rig.now;
+        assert_eq!(rig.shard.walk_cursor(None, now), 1, "segment freed");
+        seg
+    }
+
+    fn lock(rig: &mut Rig, key: &[u8]) -> u64 {
+        let h = hash(key);
+        let lk = lock_key(h.bucket(rig.shard.cfg.nbuckets), h.tag(), Class::Cache);
+        rig.shard.locks.queues.insert(lk, VecDeque::new());
+        lk
+    }
+
+    /// True when `out` is exactly one `WakeAt` at `now.mono_ns + TICK_WAKE_NS`.
+    fn is_wake(out: &[Action], rig: &Rig) -> bool {
+        matches!(out, [Action::WakeAt { mono_ns }] if *mono_ns == rig.now.mono_ns + TICK_WAKE_NS)
+    }
+
+    fn get_no_tick(rig: &mut Rig, key: &[u8]) -> Response {
+        rig.req_no_tick(Op::Get {
+            class: Class::Cache,
+            key: key.to_vec(),
+        })
+    }
+
+    // Acceptance 1, with a tick after every request as the simulator runs it.
+    #[test]
+    fn writing_ten_times_ram_never_fails_with_ticks() {
+        for ram_segs in [RAM_SEGS_MIN, 16] {
+            let mut rig = Rig::new(cfg(ram_segs));
+            let puts = 10 * BIG_PER_SEG * ram_segs;
+            let sizes = [BIG, SMALL, 3000];
+            for i in 0..puts {
+                let len = sizes[(i % 3) as usize];
+                assert_eq!(
+                    rig.put(&key(i), &value_of(i, len), 0),
+                    Response::Ok,
+                    "PUT {i}"
+                );
+                assert!(rig.shard.segs.ram_used() <= ram_segs, "INV-15 at PUT {i}");
+                if i % 997 == 0 {
+                    assert_sound(&rig.shard);
+                }
+            }
+            assert_sound(&rig.shard);
+            assert!(rig.shard.stats.ram_drop_cold > 0);
+            assert_eq!(rig.shard.stats.put_cache, u64::from(puts));
+            let last = puts - 1;
+            let last_len = sizes[(last % 3) as usize];
+            assert_eq!(
+                rig.get(&key(last)),
+                Response::Value(value_of(last, last_len))
+            );
+            assert_eq!(rig.get(&key(0)), Response::NotFound);
+        }
+    }
+
+    // Acceptance 1, with no tick at all: emergency eviction alone keeps PUTs going.
+    #[test]
+    fn writing_ten_times_ram_never_fails_without_ticks() {
+        let ram_segs = RAM_SEGS_MIN;
+        let mut rig = Rig::new(cfg(ram_segs));
+        for i in 0..10 * BIG_PER_SEG * ram_segs {
+            assert_eq!(
+                rig.put_no_tick(&key(i), &value_of(i, BIG), 0),
+                Response::Ok,
+                "PUT {i}"
+            );
+            assert!(rig.shard.segs.ram_used() <= ram_segs, "INV-15 at PUT {i}");
+        }
+        assert_sound(&rig.shard);
+        assert_eq!(rig.shard.segs.ram_free(), 0, "nothing evicts ahead of need");
+    }
+
+    // Acceptance 2 and 10 (`ram_to_hot`).
+    #[test]
+    fn a_key_read_regularly_survives_overflow() {
+        let ram_segs = 16;
+        let mut rig = Rig::new(cfg(ram_segs));
+        let hot = b"hot-key".to_vec();
+        let hot_value = value_of(u32::MAX, BIG);
+        assert_eq!(rig.put(&hot, &hot_value, 0), Response::Ok);
+        for i in 0..10 * BIG_PER_SEG * ram_segs {
+            assert_eq!(
+                rig.put(&key(i), &value_of(i, BIG), 0),
+                Response::Ok,
+                "PUT {i}"
+            );
+            if i % 16 == 0 {
+                assert_eq!(
+                    rig.get(&hot),
+                    Response::Value(hot_value.clone()),
+                    "GET after PUT {i}"
+                );
+            }
+        }
+        assert_eq!(rig.get(&hot), Response::Value(hot_value));
+        assert_eq!(stream(&rig, seg_of(&rig, &hot)), Stream::RamHot);
+        assert!(rig.shard.stats.ram_to_hot > 0);
+        assert_sound(&rig.shard);
+    }
+
+    // Acceptance 3 and 10 (`ram_drop_cold`).
+    #[test]
+    fn a_key_never_read_is_gone_after_overflow() {
+        let ram_segs = 16;
+        let mut rig = Rig::new(cfg(ram_segs));
+        assert_eq!(rig.put(b"cold", b"value", 0), Response::Ok);
+        for i in 0..10 * BIG_PER_SEG * ram_segs {
+            assert_eq!(rig.put(&key(i), &value_of(i, BIG), 0), Response::Ok);
+        }
+        assert_eq!(slot_of(&rig, b"cold"), None);
+        assert_eq!(rig.get(b"cold"), Response::NotFound);
+        assert!(rig.shard.stats.ram_drop_cold > 0);
+        assert_eq!(rig.shard.stats.ram_to_hot, 0, "nothing was read");
+        assert_eq!(rig.shard.open_hot, None);
+        assert_sound(&rig.shard);
+    }
+
+    // Acceptance 4.
+    #[test]
+    fn a_key_put_again_right_after_eviction_gets_freq_one() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        assert_eq!(rig.put(b"back", b"v1", 0), Response::Ok);
+        assert!(!rig.shard.ghost.contains(hash(b"back")));
+        let mut i = 0;
+        while slot_of(&rig, b"back").is_some() {
+            assert_eq!(rig.put(&key(i), &value_of(i, BIG), 0), Response::Ok);
+            i += 1;
+            assert!(i < OVERFLOW_PUTS, "still in RAM after {i} PUTs");
+        }
+        assert!(
+            rig.shard.ghost.contains(hash(b"back")),
+            "eviction recorded the key"
+        );
+        assert_eq!(rig.put(b"back", b"v2", 0), Response::Ok);
+        assert_eq!(slot_of(&rig, b"back").expect("slot").freq(), 1);
+        assert_eq!(rig.get(b"back"), Response::Value(b"v2".to_vec()));
+        // A key that was never evicted still starts at 0.
+        assert_eq!(rig.put(b"fresh", b"v", 0), Response::Ok);
+        assert_eq!(slot_of(&rig, b"fresh").expect("slot").freq(), 0);
+    }
+
+    // Acceptance 5 and 10 (`ram_drop_expired`): new area.
+    #[test]
+    fn an_expired_record_of_an_evicted_segment_is_dropped_not_copied() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        rig.now = at(1000);
+        assert_eq!(rig.put(b"ttl", b"value", 10), Response::Ok);
+        // Read twice: without the expiry it would move to the hot area.
+        for _ in 0..2 {
+            assert_eq!(rig.get(b"ttl"), Response::Value(b"value".to_vec()));
+        }
+        assert_eq!(slot_of(&rig, b"ttl").expect("slot").freq(), 2);
+        rig.now = at(1010);
+        let mut i = 0;
+        while slot_of(&rig, b"ttl").is_some() {
+            assert_eq!(rig.put(&key(i), &value_of(i, BIG), 0), Response::Ok);
+            i += 1;
+            assert!(i < OVERFLOW_PUTS, "still in RAM after {i} PUTs");
+        }
+        assert_eq!(rig.shard.stats.ram_drop_expired, 1);
+        assert_eq!(rig.shard.stats.ram_to_hot, 0, "not copied");
+        assert_eq!(rig.shard.open_hot, None, "no RAM_HOT segment was opened");
+        assert!(rig.shard.stats.ram_drop_cold > 0);
+        assert!(
+            !rig.shard.ghost.contains(hash(b"ttl")),
+            "expired keys are not recorded"
+        );
+        assert_eq!(rig.get(b"ttl"), Response::NotFound);
+        assert_sound(&rig.shard);
+    }
+
+    // Acceptance 5, the other side: one second earlier the record is copied.
+    #[test]
+    fn a_record_one_second_before_expiry_is_copied() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        rig.now = at(1000);
+        assert_eq!(rig.put(b"ttl", b"value", 10), Response::Ok);
+        for _ in 0..2 {
+            assert_eq!(rig.get(b"ttl"), Response::Value(b"value".to_vec()));
+        }
+        rig.now = at(1009);
+        evict_segment_of(&mut rig, b"ttl");
+        assert_eq!(rig.shard.stats.ram_drop_expired, 0);
+        assert_eq!(rig.shard.stats.ram_to_hot, 1);
+        assert_eq!(stream(&rig, seg_of(&rig, b"ttl")), Stream::RamHot);
+        assert_eq!(rig.get(b"ttl"), Response::Value(b"value".to_vec()));
+    }
+
+    // Acceptance 5: hot area.
+    #[test]
+    fn an_expired_record_of_an_evicted_hot_segment_is_dropped_not_copied() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        rig.now = at(1000);
+        assert_eq!(rig.put(b"ttl", b"value", 10), Response::Ok);
+        for _ in 0..3 {
+            assert_eq!(rig.get(b"ttl"), Response::Value(b"value".to_vec()));
+        }
+        evict_segment_of(&mut rig, b"ttl");
+        let hot_seg = seg_of(&rig, b"ttl");
+        assert_eq!(stream(&rig, hot_seg), Stream::RamHot);
+        assert_eq!(rig.get(b"ttl"), Response::Value(b"value".to_vec()));
+        rig.now = at(1010);
+        evict_segment_of(&mut rig, b"ttl");
+        assert_eq!(slot_of(&rig, b"ttl"), None);
+        assert_eq!(rig.shard.stats.ram_drop_expired, 1);
+        assert_eq!(rig.shard.stats.ram_drop_cold, 0);
+        assert_eq!(rig.shard.open_hot, None, "no second RAM_HOT segment");
+        assert_eq!(seq(&rig, hot_seg), None, "the hot segment was freed");
+        assert_sound(&rig.shard);
+    }
+
+    // Acceptance 6.
+    #[test]
+    fn a_hot_record_no_longer_read_is_copied_three_times_and_leaves_on_the_fourth_pass() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        rig.now = at(1000);
+        assert_eq!(rig.put(b"k", b"value", 500), Response::Ok);
+        let first = slot_of(&rig, b"k").expect("slot").addr();
+        for _ in 0..2 {
+            assert_eq!(rig.get(b"k"), Response::Value(b"value".to_vec()));
+        }
+        // Leaving the new area: copied to the hot area with freq 1.
+        evict_segment_of(&mut rig, b"k");
+        let slot = slot_of(&rig, b"k").expect("slot");
+        assert_eq!(slot.freq(), 1);
+        assert_ne!(slot.addr(), first);
+        assert_eq!(stream(&rig, slot.addr().seg()), Stream::RamHot);
+        assert_eq!(rig.shard.stats.ram_to_hot, 1);
+        // Read up to FREQ_MAX, then never again.
+        for _ in 0..FREQ_MAX {
+            assert_eq!(rig.get(b"k"), Response::Value(b"value".to_vec()));
+        }
+        assert_eq!(slot_of(&rig, b"k").expect("slot").freq(), FREQ_MAX);
+
+        let mut copies = 0;
+        let mut passes = 0;
+        while let Some(before) = slot_of(&rig, b"k") {
+            evict_segment_of(&mut rig, b"k");
+            passes += 1;
+            assert!(passes <= 4, "still in the hot area after {passes} passes");
+            if let Some(after) = slot_of(&rig, b"k") {
+                copies += 1;
+                assert_eq!(after.freq(), before.freq() - 1, "pass {passes}");
+                assert_ne!(after.addr(), before.addr());
+                assert_eq!(stream(&rig, after.addr().seg()), Stream::RamHot);
+                let rec = rig
+                    .shard
+                    .segs
+                    .read(after.addr())
+                    .expect("image")
+                    .expect("valid");
+                assert_eq!((rec.key, rec.value), (&b"k"[..], &b"value"[..]));
+                assert_eq!((rec.expire_at, rec.lsn, rec.epoch), (1500, 0, 0));
+                assert_eq!(
+                    (rec.class, rec.tombstone, rec.home),
+                    (Class::Cache, false, None)
+                );
+            }
+            assert_sound(&rig.shard);
+        }
+        assert_eq!(copies, 3);
+        assert_eq!(passes, 4);
+        assert_eq!(
+            rig.shard.stats.ram_to_hot, 1,
+            "copies inside the hot area are not counted"
+        );
+        assert_eq!(rig.shard.stats.ram_drop_cold, 1);
+        assert!(rig.shard.ghost.contains(hash(b"k")));
+        assert_eq!(rig.get(b"k"), Response::NotFound);
+    }
+
+    // Acceptance 7.
+    #[test]
+    fn new_area_quota_follows_section_8_1() {
+        assert_eq!(new_area_quota(8), 1);
+        assert_eq!(new_area_quota(16), 1);
+        assert_eq!(new_area_quota(32), 3);
+        assert_eq!(new_area_quota(9), 1);
+        assert_eq!(new_area_quota(20), 2);
+        assert_eq!(new_area_quota(39), 3);
+        assert_eq!(new_area_quota(1000), 100);
+        assert_eq!(new_area_quota(0), 1);
+        assert_eq!(new_area_quota(u32::MAX), u32::MAX / 10);
+    }
+
+    // Acceptance 7: the quota decides which queue eviction takes from.
+    #[test]
+    fn pick_area_prefers_the_new_area_only_above_quota() {
+        assert_eq!(pick_area(4, 2, 3), Some(Area::New));
+        assert_eq!(pick_area(3, 2, 3), Some(Area::Hot));
+        assert_eq!(pick_area(0, 2, 3), Some(Area::Hot));
+        assert_eq!(
+            pick_area(3, 0, 3),
+            Some(Area::New),
+            "hot empty: the other queue"
+        );
+        assert_eq!(pick_area(4, 0, 3), Some(Area::New));
+        assert_eq!(pick_area(0, 0, 3), None);
+        assert_eq!(pick_area(2, 1, 1), Some(Area::New));
+        assert_eq!(pick_area(1, 1, 1), Some(Area::Hot));
+    }
+
+    // Acceptance 7, in a shard with ram_segs = 32: three sealed RAM_NEW
+    // segments are within quota, so the hot area goes first; a fourth tips it.
+    #[test]
+    fn eviction_takes_the_new_area_head_only_above_quota() {
+        let mut rig = Rig::new(cfg(32));
+        let mut next = 0;
+        // One hot segment, sealed and queued.
+        assert_eq!(rig.put(b"h", b"v", 0), Response::Ok);
+        for _ in 0..2 {
+            assert_eq!(rig.get(b"h"), Response::Value(b"v".to_vec()));
+        }
+        evict_segment_of(&mut rig, b"h");
+        let hot = seg_of(&rig, b"h");
+        rig.shard.segs.seal(hot);
+        rig.shard.open_hot = None;
+        rig.shard.hot_area.push_back(hot);
+        while rig.shard.new_area.len() < 3 {
+            let i = next;
+            next += 1;
+            assert_eq!(rig.put_no_tick(&key(i), &value_of(i, BIG), 0), Response::Ok);
+        }
+        assert!(rig.shard.start_next_segment());
+        assert_eq!(rig.shard.evict.cursor.as_ref().map(|c| c.seg), Some(hot));
+        // Put it back and grow the new area past the quota.
+        rig.shard.evict.cursor = None;
+        rig.shard.hot_area.push_back(hot);
+        while rig.shard.new_area.len() < 4 {
+            let i = next;
+            next += 1;
+            assert_eq!(rig.put_no_tick(&key(i), &value_of(i, BIG), 0), Response::Ok);
+        }
+        let head = queue(&rig.shard.new_area)[0];
+        assert!(rig.shard.start_next_segment());
+        assert_eq!(rig.shard.evict.cursor.as_ref().map(|c| c.seg), Some(head));
+    }
+
+    // Acceptance 8.
+    #[test]
+    fn a_locked_record_is_left_and_its_segment_kept_until_the_lock_is_released() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        assert_eq!(rig.put_no_tick(b"locked", b"value", 0), Response::Ok);
+        let mut next = 0;
+        fill_until_free(&mut rig, &mut next, BIG, RAM_FREE_MIN - 1);
+        let s0 = seg_of(&rig, b"locked");
+        assert_eq!(queue(&rig.shard.new_area)[0], s0);
+        let s0_seq = seq(&rig, s0);
+        let lk = lock(&mut rig, b"locked");
+        let slot_before = slot_of(&rig, b"locked").expect("slot");
+
+        // The tick walks S0, leaves the locked record, and parks S0.
+        let out = rig.tick();
+        assert!(
+            is_wake(&out, &rig),
+            "a parked segment is unfinished work: {out:?}"
+        );
+        assert_eq!(
+            slot_of(&rig, b"locked"),
+            Some(slot_before),
+            "slot unchanged"
+        );
+        assert_eq!(seq(&rig, s0), s0_seq, "S0 not freed");
+        assert_eq!(
+            rig.shard.evict.parked,
+            vec![Parked {
+                seg: s0,
+                left: BTreeSet::from([slot_before.addr().offset()]),
+                swept: false,
+            }]
+        );
+        assert_eq!(rig.shard.segs.meta(s0).expect("in use").rec_live, 1);
+        assert_sound(&rig.shard);
+        // Ticks keep it parked while the lock is held.
+        let out = rig.tick();
+        assert!(is_wake(&out, &rig), "{out:?}");
+        assert_eq!(seq(&rig, s0), s0_seq);
+
+        // Emergency eviction while the lock is held: S0 is skipped and the next
+        // segment of the queue is freed.
+        loop {
+            let free_before = rig.shard.segs.ram_free();
+            let head = queue(&rig.shard.new_area)[0];
+            assert_ne!(head, s0);
+            let head_seq = seq(&rig, head);
+            let i = next;
+            next += 1;
+            assert_eq!(rig.put_no_tick(&key(i), &value_of(i, BIG), 0), Response::Ok);
+            if seq(&rig, head) != head_seq {
+                assert_eq!(free_before, 0, "only emergency eviction frees here");
+                break;
+            }
+            assert!(next < 10_000, "emergency eviction never ran");
+        }
+        assert_eq!(seq(&rig, s0), s0_seq, "S0 skipped");
+        assert_eq!(slot_of(&rig, b"locked"), Some(slot_before));
+        assert_eq!(rig.shard.evict.parked.len(), 1);
+        assert_sound(&rig.shard);
+
+        // Release the lock: the next tick handles the record and frees S0.
+        rig.shard.locks.queues.remove(&lk);
+        let drops = rig.shard.stats.ram_drop_cold;
+        rig.tick();
+        assert_eq!(slot_of(&rig, b"locked"), None);
+        assert!(rig.shard.ghost.contains(hash(b"locked")));
+        assert_ne!(seq(&rig, s0), s0_seq, "S0 freed");
+        assert!(rig.shard.evict.parked.is_empty());
+        assert!(rig.shard.stats.ram_drop_cold > drops);
+        assert_sound(&rig.shard);
+    }
+
+    // Acceptance 8: a held lock on a key whose record in the segment is dead
+    // does not hold the segment back.
+    #[test]
+    fn a_lock_on_a_dead_record_does_not_keep_the_segment() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        assert_eq!(rig.put(b"k", b"old", 0), Response::Ok);
+        let old_seg = seg_of(&rig, b"k");
+        rig.shard.segs.seal(old_seg);
+        rig.shard.new_area.push_back(old_seg);
+        rig.shard.open_new = None;
+        assert_eq!(rig.put(b"k", b"new", 0), Response::Ok);
+        lock(&mut rig, b"k");
+        let slot = slot_of(&rig, b"k").expect("slot");
+        assert!(rig.shard.start_next_segment());
+        let now = rig.now;
+        assert_eq!(rig.shard.walk_cursor(None, now), 1, "freed");
+        assert_eq!(slot_of(&rig, b"k"), Some(slot));
+        assert_eq!(rig.shard.stats.ram_drop_cold, 0);
+    }
+
+    // Acceptance 8: when every queued segment holds a locked record, emergency
+    // eviction frees nothing and the PUT gets ERR_FULL, changing nothing else.
+    #[test]
+    fn put_is_err_full_when_no_segment_can_be_freed() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        let mut i = 0;
+        let refused = loop {
+            let k = key(i);
+            let resp = rig.put_no_tick(&k, &value_of(i, BIG), 0);
+            if resp == Response::ErrFull {
+                break k;
+            }
+            assert_eq!(resp, Response::Ok);
+            lock(&mut rig, &k);
+            i += 1;
+            assert!(i < OVERFLOW_PUTS, "no ERR_FULL after {i} PUTs");
+        };
+        assert_eq!(rig.shard.segs.ram_used(), RAM_SEGS_MIN);
+        let before = state(&rig.shard);
+        // A value too large for what the open segment has left.
+        assert_eq!(
+            rig.put_no_tick(&refused, &value_of(1, BIG), 0),
+            Response::ErrFull
+        );
+        assert_eq!(
+            rig.put_no_tick(&key(0), &value_of(0, BIG), 0),
+            Response::ErrFull
+        );
+        assert!(state(&rig.shard) == before, "ERR_FULL changed the shard");
+        assert_eq!(
+            get_no_tick(&mut rig, &key(0)),
+            Response::Value(value_of(0, BIG))
+        );
+        assert_eq!(get_no_tick(&mut rig, &refused), Response::NotFound);
+        // Every sealed segment was checked and skipped untouched: still
+        // queued, nothing parked, the open segment kept.
+        assert!(rig.shard.open_new.is_some());
+        assert_eq!(rig.shard.new_area.len(), RAM_SEGS_MIN as usize - 1);
+        assert!(rig.shard.evict.parked.is_empty());
+        assert_sound(&rig.shard);
+        // GET and DELETE still work when RAM is full.
+        assert_eq!(rig.del(&key(0)), Response::Ok);
+        assert_eq!(rig.get(&key(0)), Response::NotFound);
+    }
+
+    // Acceptance 8: emergency eviction skips a segment holding a locked
+    // record without touching it, even when its other records could go. When
+    // every segment is like that, the refused PUT leaves the shard as it was.
+    #[test]
+    fn err_full_leaves_no_trace_when_each_segment_has_one_locked_record() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        let mut i = 0;
+        let mut last_open = None;
+        let refused = loop {
+            let k = key(i);
+            let resp = rig.put_no_tick(&k, &value_of(i, BIG), 0);
+            if resp == Response::ErrFull {
+                break k;
+            }
+            assert_eq!(resp, Response::Ok);
+            // The first record of each segment holds its lock.
+            if rig.shard.open_new != last_open {
+                last_open = rig.shard.open_new;
+                lock(&mut rig, &k);
+            }
+            i += 1;
+            assert!(i < OVERFLOW_PUTS, "no ERR_FULL after {i} PUTs");
+        };
+        let before = state(&rig.shard);
+        assert_eq!(
+            rig.put_no_tick(&refused, &value_of(0, BIG), 0),
+            Response::ErrFull
+        );
+        assert!(state(&rig.shard) == before, "ERR_FULL changed the shard");
+        assert_eq!(rig.shard.stats.ram_drop_cold, 0);
+        // Unlocked records of those segments are all still there.
+        for j in 0..i {
+            assert_eq!(
+                get_no_tick(&mut rig, &key(j)),
+                Response::Value(value_of(j, BIG)),
+                "key {j}"
+            );
+        }
+        assert_sound(&rig.shard);
+    }
+
+    /// Acceptance 8 and 9: a segment the tick left half walked that holds a
+    /// locked record is skipped by emergency eviction and keeps its place;
+    /// the next queued segment is freed. Once the lock is released the ticks
+    /// finish it. The locked record is the last of S0 (`ahead`: past the
+    /// cursor) or the first (already walked and left).
+    fn emergency_skips_a_half_walked_segment_with_a_lock(ahead: bool) {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        let mut next = 0;
+        fill_until_free(&mut rig, &mut next, SMALL, RAM_FREE_MIN - 1);
+        let new_area = queue(&rig.shard.new_area);
+        let (s0, s1) = (new_area[0], new_area[1]);
+        let (s0_seq, s1_seq) = (seq(&rig, s0), seq(&rig, s1));
+        // The last key written into S0 sits past the first TICK_BUDGET records.
+        let in_s0 = |j: &u32| seg_of(&rig, &key(*j)) == s0;
+        let locked = if ahead {
+            (0..next).rev().find(in_s0)
+        } else {
+            (0..next).find(in_s0)
+        }
+        .expect("a key of S0");
+        let lk = lock(&mut rig, &key(locked));
+        let out = rig.tick();
+        assert!(is_wake(&out, &rig), "{out:?}");
+        let cursor = rig.shard.evict.cursor.clone().expect("walk in progress");
+        assert_eq!(cursor.seg, s0);
+        let left = slot_of(&rig, &key(locked)).expect("slot").addr().offset();
+        assert_eq!(cursor.left.contains(&left), !ahead);
+        loop {
+            let free_before = rig.shard.segs.ram_free();
+            let i = next;
+            next += 1;
+            assert_eq!(
+                rig.put_no_tick(&key(i), &value_of(i, SMALL), 0),
+                Response::Ok
+            );
+            if seq(&rig, s1) != s1_seq {
+                assert_eq!(free_before, 0);
+                break;
+            }
+            assert!(next < 100_000, "emergency eviction never ran");
+        }
+        assert_eq!(rig.shard.evict.cursor, Some(cursor), "S0 untouched");
+        assert_eq!(seq(&rig, s0), s0_seq);
+        assert!(slot_of(&rig, &key(locked)).is_some());
+        assert_sound(&rig.shard);
+
+        rig.shard.locks.queues.remove(&lk);
+        let mut ticks = 0;
+        while seq(&rig, s0) == s0_seq {
+            rig.tick();
+            ticks += 1;
+            assert!(ticks < 100, "S0 never freed");
+        }
+        assert_eq!(slot_of(&rig, &key(locked)), None);
+        assert_sound(&rig.shard);
+    }
+
+    #[test]
+    fn emergency_skips_a_half_walked_segment_with_a_lock_ahead() {
+        emergency_skips_a_half_walked_segment_with_a_lock(true);
+    }
+
+    #[test]
+    fn emergency_skips_a_half_walked_segment_with_a_record_left_behind() {
+        emergency_skips_a_half_walked_segment_with_a_lock(false);
+    }
+
+    // Section 8.1: emergency eviction takes the queue `pick_area` chooses
+    // first. With more than the quota in the new area, its head goes and the
+    // queued hot segment stays.
+    #[test]
+    fn emergency_takes_the_chosen_queue_first() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        assert_eq!(rig.put_no_tick(b"h", b"v", 0), Response::Ok);
+        for _ in 0..2 {
+            assert_eq!(get_no_tick(&mut rig, b"h"), Response::Value(b"v".to_vec()));
+        }
+        evict_segment_of(&mut rig, b"h");
+        let hot = seg_of(&rig, b"h");
+        rig.shard.segs.seal(hot);
+        rig.shard.open_hot = None;
+        rig.shard.hot_area.push_back(hot);
+        let hot_seq = seq(&rig, hot);
+        let mut next = 0;
+        fill_until_free(&mut rig, &mut next, BIG, 0);
+        assert!(rig.shard.new_area.len() > new_area_quota(RAM_SEGS_MIN) as usize);
+        let head = queue(&rig.shard.new_area)[0];
+        let head_seq = seq(&rig, head);
+        loop {
+            let i = next;
+            next += 1;
+            assert_eq!(rig.put_no_tick(&key(i), &value_of(i, BIG), 0), Response::Ok);
+            if seq(&rig, head) != head_seq {
+                break;
+            }
+            assert!(seq(&rig, hot) == hot_seq, "the hot segment went first");
+            assert!(next < 10_000, "emergency eviction never ran");
+        }
+        assert_eq!(seq(&rig, hot), hot_seq);
+        assert_eq!(get_no_tick(&mut rig, b"h"), Response::Value(b"v".to_vec()));
+        assert_sound(&rig.shard);
+    }
+
+    // Acceptance 9.
+    #[test]
+    fn a_walk_stopped_by_the_budget_wakes_and_emergency_finishes_it() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        // A fresh shard has no eviction work.
+        assert!(rig.tick().is_empty());
+        let mut next = 0;
+        fill_until_free(&mut rig, &mut next, SMALL, RAM_FREE_MIN);
+        assert!(rig.tick().is_empty(), "free = RAM_FREE_MIN: no eviction");
+        assert_eq!(rig.shard.stats.ram_drop_cold, 0);
+        fill_until_free(&mut rig, &mut next, SMALL, RAM_FREE_MIN - 1);
+        let new_area = queue(&rig.shard.new_area);
+        let (s0, s1) = (new_area[0], new_area[1]);
+        let s0_total = rig.shard.segs.meta(s0).expect("in use").rec_total;
+        assert!(s0_total > TICK_BUDGET, "{s0_total} records");
+        let (s0_seq, s1_seq) = (seq(&rig, s0), seq(&rig, s1));
+
+        // The tick stops after TICK_BUDGET records of S0 and asks to be woken.
+        let out = rig.tick();
+        assert!(is_wake(&out, &rig), "{out:?}");
+        let cur = rig.shard.evict.cursor.clone().expect("walk in progress");
+        assert_eq!((cur.seg, cur.visited), (s0, TICK_BUDGET));
+        assert_eq!(rig.shard.evict.walked, u64::from(TICK_BUDGET));
+        assert_eq!(rig.shard.stats.ram_drop_cold, u64::from(TICK_BUDGET));
+        assert_eq!(seq(&rig, s0), s0_seq);
+
+        // PUTs without ticks until one finds no free segment: emergency
+        // eviction finishes S0, visiting each of its other records once.
+        loop {
+            let free_before = rig.shard.segs.ram_free();
+            let i = next;
+            next += 1;
+            assert_eq!(
+                rig.put_no_tick(&key(i), &value_of(i, SMALL), 0),
+                Response::Ok
+            );
+            if seq(&rig, s0) != s0_seq {
+                assert_eq!(free_before, 0);
+                break;
+            }
+            assert_eq!(
+                rig.shard.evict.walked,
+                u64::from(TICK_BUDGET),
+                "no eviction yet"
+            );
+            assert!(next < 100_000, "emergency eviction never ran");
+        }
+        assert_eq!(rig.shard.evict.cursor, None);
+        assert_eq!(
+            rig.shard.evict.walked,
+            u64::from(s0_total),
+            "no record walked twice"
+        );
+        assert_eq!(rig.shard.stats.ram_drop_cold, u64::from(s0_total));
+        assert_eq!(seq(&rig, s1), s1_seq, "S1, next in the queue, untouched");
+        assert_sound(&rig.shard);
+
+        // Ticks go on while free segments are short, then stop waking.
+        let mut ticks = 0;
+        loop {
+            let out = rig.tick();
+            if out.is_empty() {
+                break;
+            }
+            assert!(is_wake(&out, &rig), "{out:?}");
+            ticks += 1;
+            assert!(ticks < 100, "eviction never ended");
+        }
+        assert!(ticks > 0);
+        assert_eq!(rig.shard.evict.cursor, None);
+        assert!(rig.shard.evict.parked.is_empty());
+        assert!(rig.shard.segs.ram_free() >= RAM_FREE_MIN);
+        assert!(rig.tick().is_empty());
+        assert_sound(&rig.shard);
+    }
+
+    // The tick budget spans segments: a tick that finishes one segment goes on
+    // with the next while free segments are short.
+    #[test]
+    fn one_tick_spends_its_budget_across_segments() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        let mut next = 0;
+        fill_until_free(&mut rig, &mut next, BIG, RAM_FREE_MIN - 2);
+        let free = rig.shard.segs.ram_free();
+        assert!(rig.tick().is_empty(), "both segments done in one tick");
+        assert_eq!(rig.shard.segs.ram_free(), free + 2);
+        assert_eq!(rig.shard.evict.walked, u64::from(2 * BIG_PER_SEG));
+        const _: () = assert!(2 * BIG_PER_SEG <= TICK_BUDGET);
+    }
+
+    // Section 8.1: no RAM_HOT segment for the copy means freq 0.
+    #[test]
+    fn a_hot_candidate_without_a_hot_segment_is_dropped() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        assert_eq!(rig.put_no_tick(b"k", b"v", 0), Response::Ok);
+        for _ in 0..2 {
+            assert_eq!(get_no_tick(&mut rig, b"k"), Response::Value(b"v".to_vec()));
+        }
+        let mut next = 0;
+        fill_until_free(&mut rig, &mut next, BIG, 0);
+        assert_eq!(rig.shard.open_hot, None);
+        evict_segment_of(&mut rig, b"k");
+        assert_eq!(slot_of(&rig, b"k"), None);
+        assert_eq!(rig.shard.stats.ram_to_hot, 0);
+        assert!(rig.shard.ghost.contains(hash(b"k")));
+        assert_eq!(rig.shard.open_hot, None);
+        assert_sound(&rig.shard);
+    }
+
+    // Section 8.3: freq 1 in the new area is dropped (no SSD); freq 2 and up
+    // are copied with freq 1.
+    #[test]
+    fn new_area_freq_thresholds() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        for (k, reads) in [(&b"f0"[..], 0), (b"f1", 1), (b"f2", 2), (b"f3", 3)] {
+            assert_eq!(rig.put(k, b"v", 0), Response::Ok);
+            for _ in 0..reads {
+                assert_eq!(rig.get(k), Response::Value(b"v".to_vec()));
+            }
+        }
+        evict_segment_of(&mut rig, b"f0");
+        assert_eq!(slot_of(&rig, b"f0"), None);
+        assert_eq!(slot_of(&rig, b"f1"), None);
+        assert_eq!(slot_of(&rig, b"f2").expect("copied").freq(), 1);
+        assert_eq!(slot_of(&rig, b"f3").expect("copied").freq(), 1);
+        assert_eq!(rig.shard.stats.ram_to_hot, 2);
+        assert_eq!(rig.shard.stats.ram_drop_cold, 2);
+        assert!(rig.shard.ghost.contains(hash(b"f0")));
+        assert!(rig.shard.ghost.contains(hash(b"f1")));
+        assert!(!rig.shard.ghost.contains(hash(b"f2")));
+        assert_sound(&rig.shard);
+    }
+
+    // Sections 7.1 and 8.3: a copy moves one live record from the walked
+    // segment to the RAM_HOT segment; checked while the walk is still going.
+    #[test]
+    fn a_copy_moves_rec_live_mid_walk() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        assert_eq!(rig.put(b"h", b"v", 0), Response::Ok);
+        for _ in 0..2 {
+            assert_eq!(rig.get(b"h"), Response::Value(b"v".to_vec()));
+        }
+        assert_eq!(rig.put(b"x", b"v", 0), Response::Ok);
+        let seg = aim_at(&mut rig, b"h");
+        assert_eq!(rig.shard.segs.meta(seg).expect("in use").rec_live, 2);
+        let mut budget = 1;
+        let now = rig.now;
+        assert_eq!(rig.shard.walk_cursor(Some(&mut budget), now), 0);
+        assert_eq!(budget, 0);
+        assert_eq!(rig.shard.evict.cursor.as_ref().map(|c| c.visited), Some(1));
+        let hot = seg_of(&rig, b"h");
+        assert_ne!(hot, seg);
+        assert_eq!(rig.shard.segs.meta(seg).expect("in use").rec_live, 1);
+        assert_eq!(rig.shard.segs.meta(hot).expect("in use").rec_live, 1);
+        assert_sound(&rig.shard);
+    }
+
+    // Section 8.4: freq 0 in the hot area is dropped and recorded.
+    #[test]
+    fn hot_area_freq_zero_is_dropped() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        assert_eq!(rig.put(b"k", b"v", 0), Response::Ok);
+        for _ in 0..2 {
+            assert_eq!(rig.get(b"k"), Response::Value(b"v".to_vec()));
+        }
+        evict_segment_of(&mut rig, b"k");
+        evict_segment_of(&mut rig, b"k");
+        assert_eq!(slot_of(&rig, b"k").expect("copied once more").freq(), 0);
+        assert!(!rig.shard.ghost.contains(hash(b"k")));
+        evict_segment_of(&mut rig, b"k");
+        assert_eq!(slot_of(&rig, b"k"), None);
+        assert!(rig.shard.ghost.contains(hash(b"k")));
+        assert_eq!(rig.shard.stats.ram_drop_cold, 1);
+    }
+
+    /// Flips one bit of the record of `key` in its segment image.
+    fn corrupt(rig: &mut Rig, key: &[u8]) {
+        let addr = slot_of(rig, key).expect("slot").addr();
+        match rig
+            .shard
+            .segs
+            .meta_mut(addr.seg())
+            .and_then(|m| m.image.as_mut())
+        {
+            Some(SegImage::Mutable(buf)) => buf.as_mut_slice()[addr.offset() as usize] ^= 1,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // Section 7.4: a walk that stops on an invalid record removes every slot
+    // still pointing into the segment before freeing it.
+    #[test]
+    fn an_invalid_record_sweeps_the_segment_slots() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        for i in 0..4 {
+            assert_eq!(rig.put(&key(i), &value_of(i, 100), 0), Response::Ok);
+        }
+        let seg = seg_of(&rig, &key(0));
+        // A key in another segment is left alone.
+        rig.shard.segs.seal(seg);
+        rig.shard.new_area.push_back(seg);
+        rig.shard.open_new = None;
+        assert_eq!(rig.put(b"elsewhere", b"v", 0), Response::Ok);
+        assert_ne!(seg_of(&rig, b"elsewhere"), seg);
+        corrupt(&mut rig, &key(1));
+
+        aim_at(&mut rig, &key(0));
+        let now = rig.now;
+        assert_eq!(rig.shard.walk_cursor(None, now), 1, "freed");
+        assert_eq!(rig.shard.evict.walked, 1, "only the first record decoded");
+        assert_eq!(rig.shard.index.used_slots(), 1);
+        for i in 0..4 {
+            assert_eq!(
+                get_no_tick(&mut rig, &key(i)),
+                Response::NotFound,
+                "key {i}"
+            );
+        }
+        assert_eq!(
+            get_no_tick(&mut rig, b"elsewhere"),
+            Response::Value(b"v".to_vec())
+        );
+        assert_sound(&rig.shard);
+    }
+
+    // Section 7.4 with a lock: the swept segment waits for the lock.
+    #[test]
+    fn a_swept_segment_waits_for_a_held_lock() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        for i in 0..3 {
+            assert_eq!(rig.put(&key(i), &value_of(i, 100), 0), Response::Ok);
+        }
+        let seg = seg_of(&rig, &key(0));
+        let lk = lock(&mut rig, &key(2));
+        let kept = slot_of(&rig, &key(2)).expect("slot");
+        corrupt(&mut rig, &key(0));
+        aim_at(&mut rig, &key(2));
+        let now = rig.now;
+        assert_eq!(rig.shard.walk_cursor(None, now), 0, "parked");
+        assert_eq!(rig.shard.index.used_slots(), 1);
+        assert_eq!(slot_of(&rig, &key(2)), Some(kept));
+        assert!(rig.shard.evict.parked[0].swept);
+        let out = rig.tick();
+        assert!(is_wake(&out, &rig), "{out:?}");
+        assert_eq!(slot_of(&rig, &key(2)), Some(kept));
+        rig.shard.locks.queues.remove(&lk);
+        assert!(rig.tick().is_empty());
+        assert_eq!(rig.shard.index.used_slots(), 0);
+        assert_eq!(rig.shard.segs.meta(seg), None);
+    }
+
+    #[test]
+    fn spend_counts_down_and_no_budget_is_unlimited() {
+        let mut n = 2;
+        let mut b = Some(&mut n);
+        assert!(spend(&mut b));
+        assert!(spend(&mut b));
+        assert!(!spend(&mut b));
+        assert_eq!(n, 0);
+        let mut none: Option<&mut u32> = None;
+        assert!((0..1000).all(|_| spend(&mut none)));
+    }
+}

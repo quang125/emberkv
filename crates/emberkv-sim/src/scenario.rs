@@ -1,18 +1,37 @@
 //! Named scenarios: the parameter sets a seed runs with (`docs/sim.md` section 8).
 //!
 //! T-1.8 creates `toy`; T-1.9 turns on its crashes, TTLs and clock jumps and
-//! adds the five `toy-*` scenarios. Later tasks add their scenarios, and their parameters,
-//! here.
+//! adds the five `toy-*` scenarios. T-2.6 adds `cache-ram`. Later tasks add their
+//! scenarios, and their parameters, here.
 
-use emberkv_core::consts::SEG_BASE;
+use emberkv_core::api::ShardConfig;
+use emberkv_core::consts::{
+    BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, SEG_BASE,
+};
 
 use crate::checker::CHECK_EVERY;
 use crate::disk::CrashProfile;
 use crate::rng::Rng;
 use crate::toy::ToyBug;
+use crate::workload::{COLLIDE_HASH_SEED, COLLIDE_NBUCKETS, COLLIDE_SETS, COLLIDE_SET_LEN};
 
 /// Scenario used when the command line names none (`docs/sim.md` section 7).
-pub const DEFAULT_SCENARIO: &str = "toy";
+pub const DEFAULT_SCENARIO: &str = "cache-ram";
+
+/// The machine a scenario runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineKind {
+    /// The toy store of stage 1, with the scenario's `toy_bug`.
+    Toy,
+    /// The real shard, RAM only, one shard of one.
+    Shard {
+        /// `ram_segs` of its configuration.
+        ram_segs: u32,
+        /// `nbuckets` of its configuration. The forced tag collision table
+        /// collides only with `COLLIDE_NBUCKETS`.
+        nbuckets: u32,
+    },
+}
 
 /// A probability `num / den`. `den` is never 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +54,31 @@ impl Chance {
     }
 }
 
+/// The reading mode of a share of the seeds of a RAM scenario (T-2.6 review,
+/// finding 3). With uniform keys and a clock that jumps a minute or more every
+/// few hundred items, no record is read twice before its segment is evicted
+/// and every TTL runs out before the eviction, so the hot area never fills and
+/// no record with a TTL is ever copied into it. A seed in this mode reads the
+/// keys it wrote a moment ago, again and again, and its clock jumps rarely
+/// and by a few seconds. Everything else of the scenario stays as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotMode {
+    /// Percent of the seeds that run in this mode, chosen by the first draw of
+    /// the seed's workload stream.
+    pub seed_pct: u8,
+    /// Fewest generated keys of a class in this mode: enough that a record
+    /// is seldom overwritten before its segment is evicted.
+    pub keys_min: u32,
+    /// How many of the keys written last a GET can pick from.
+    pub recent: u32,
+    /// Percent of the GETs that pick one of the `recent` keys; the others are uniform.
+    pub recent_pct: u8,
+    /// Chance that `wall_s` jumps forward after a step, in this mode.
+    pub clock_jump: Chance,
+    /// A jump moves `wall_s` forward by `1..=clock_jump_max_s` seconds, in this mode.
+    pub clock_jump_max_s: u32,
+}
+
 /// A named set of parameters for the workload, the simulated disk and the
 /// injected faults.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +92,10 @@ pub struct Scenario {
     pub check_every: u32,
 
     // Workload (docs/sim.md section 5).
-    /// Generated keys of each class, on top of the tag collision table.
+    /// Fewest generated keys of each class. A seed draws its count from
+    /// `keys_min`, doubled any number of times, and `keys_per_class`.
+    pub keys_min: u32,
+    /// Most generated keys of each class, on top of the tag collision table.
     pub keys_per_class: u32,
     /// Adds the keys of the forced tag collision table to both classes.
     pub collide_tags: bool,
@@ -72,6 +119,11 @@ pub struct Scenario {
     pub value_min: u32,
     /// See `value_min`.
     pub value_max: u32,
+    /// Percent of PUTs whose value is short instead: drawn uniformly from
+    /// the 8 signature bytes up to `value_small_max`.
+    pub value_small_pct: u8,
+    /// See `value_small_pct`.
+    pub value_small_max: u32,
     /// Percent of PUTs with a TTL.
     pub ttl_pct: u8,
     /// TTL of such a PUT, drawn uniformly from `ttl_min_s..=ttl_max_s`.
@@ -80,6 +132,9 @@ pub struct Scenario {
     pub ttl_max_s: u32,
     /// Chance that a workload item closes a connection (a new one takes its place).
     pub close_conn: Chance,
+    /// Chance that a request is sent wrong on purpose (`docs/sim.md` section
+    /// 6.7): an empty key, a key past `KEY_MAX`, or a value past `VAL_MAX`.
+    pub bad_cmd: Chance,
 
     // Simulated disk.
     /// Size of the shard file in bytes, a multiple of `BLOCK`.
@@ -100,8 +155,34 @@ pub struct Scenario {
     pub clock_jump_max_s: u32,
 
     // Machine.
+    /// The machine the scenario runs.
+    pub machine: MachineKind,
     /// Planted bug of the toy store, for the `toy` and `toy-*` scenarios.
     pub toy_bug: ToyBug,
+    /// A reading mode for a share of the seeds; `None` for no such seeds.
+    pub hot: Option<HotMode>,
+}
+
+impl Scenario {
+    /// The configuration of the real shard of a `MachineKind::Shard` scenario;
+    /// `None` for the toy store. RAM only, one shard of one, with the hash
+    /// seed of the forced tag collision table.
+    pub fn shard_config(&self) -> Option<ShardConfig> {
+        match self.machine {
+            MachineKind::Toy => None,
+            MachineKind::Shard { ram_segs, nbuckets } => Some(ShardConfig {
+                shard_id: 0,
+                ram_segs,
+                ram_only: true,
+                nshards: 1,
+                hash_seed: COLLIDE_HASH_SEED,
+                nbuckets,
+                ckpt_d0_bytes: CKPT_D0_BYTES,
+                ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
+                ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+            }),
+        }
+    }
 }
 
 /// Bytes of the toy store's file past `SEG_BASE`.
@@ -117,6 +198,7 @@ fn toy() -> Scenario {
         // the observation took steps.
         steps: 7_000,
         check_every: CHECK_EVERY,
+        keys_min: 64,
         keys_per_class: 64,
         collide_tags: true,
         conns: 8,
@@ -133,10 +215,13 @@ fn toy() -> Scenario {
         // tears it.
         value_min: 8,
         value_max: 6_000,
+        value_small_pct: 0,
+        value_small_max: 0,
         ttl_pct: 20,
         ttl_min_s: 1,
         ttl_max_s: 60,
         close_conn: Chance { num: 1, den: 50 },
+        bad_cmd: Chance::NEVER,
         disk_bytes: SEG_BASE + TOY_LOG_BYTES,
         io_lat_min_ns: 10_000,
         io_lat_max_ns: 90_000,
@@ -155,7 +240,9 @@ fn toy() -> Scenario {
         // seconds expire, though a seed lasts well under one virtual second.
         clock_jump: Chance { num: 1, den: 50 },
         clock_jump_max_s: 120,
+        machine: MachineKind::Toy,
         toy_bug: ToyBug::None,
+        hot: None,
     }
 }
 
@@ -191,6 +278,94 @@ fn toy_non_deterministic() -> Scenario {
     toy_with("toy-NonDeterministic", ToyBug::NonDeterministic)
 }
 
+/// `ram_segs` of `cache-ram` (`docs/sim.md` section 5).
+const CACHE_RAM_SEGS: u32 = 16;
+/// Keys of the forced tag collision table, per class.
+const COLLIDE_KEYS_PER_CLASS: u32 = (COLLIDE_SETS * COLLIDE_SET_LEN) as u32;
+/// Fewest keys of a class in `cache-ram`, collision table included.
+const CACHE_RAM_KEYS_MIN: u32 = 64;
+/// Most keys of a class in `cache-ram`, collision table included.
+const CACHE_RAM_KEYS_MAX: u32 = 4096;
+
+/// Percent of the `cache-ram` seeds in the reading mode (`HotMode`).
+const HOT_SEED_PCT: u8 = 40;
+/// Fewest keys of a class in that mode, collision table included.
+const HOT_KEYS_MIN: u32 = 2048;
+/// Keys written last that a GET of that mode picks from.
+const HOT_RECENT: u32 = 400;
+/// Percent of the GETs of that mode that pick one of them.
+const HOT_RECENT_PCT: u8 = 90;
+/// Items between two jumps of the clock, on average, in that mode.
+const HOT_JUMP_EVERY: u32 = 4_000;
+/// Longest jump of the clock in that mode, in seconds.
+const HOT_JUMP_MAX_S: u32 = 8;
+
+/// The real shard, RAM only, in the cache group alone (T-2.6): 64 to 4096
+/// keys, values mostly of 2 to 8 KiB, a fifth of the PUTs with a TTL, DELETEs,
+/// a clock that jumps, forced tag collisions, connections opened and closed,
+/// and requests sent wrong on purpose. No disk to speak of and no crash.
+fn cache_ram() -> Scenario {
+    Scenario {
+        name: "cache-ram",
+        // A PUT is some 43% of the items and writes about 4.7 KiB, so 40 000
+        // items write over 4.5 times the 16 MiB of RAM, and every seed runs
+        // the RAM round at least three times (`ram_turns_over_three_times`).
+        steps: 40_000,
+        check_every: CHECK_EVERY,
+        keys_min: CACHE_RAM_KEYS_MIN - COLLIDE_KEYS_PER_CLASS,
+        keys_per_class: CACHE_RAM_KEYS_MAX - COLLIDE_KEYS_PER_CLASS,
+        collide_tags: true,
+        conns: 8,
+        gap_min_ns: 0,
+        gap_max_ns: 200_000,
+        durable_pct: 0,
+        get_pct: 40,
+        put_pct: 45,
+        delete_pct: 10,
+        value_min: 2 * 1024,
+        value_max: 8 * 1024,
+        // The records of a segment of small values pass `TICK_BUDGET`, so an
+        // eviction pass stops halfway and wakes up again.
+        value_small_pct: 10,
+        value_small_max: 512,
+        ttl_pct: 20,
+        ttl_min_s: 1,
+        ttl_max_s: 60,
+        close_conn: Chance { num: 1, den: 50 },
+        bad_cmd: Chance { num: 1, den: 40 },
+        // The shard has no file; the simulated disk only has to exist.
+        disk_bytes: SEG_BASE + u64::from(BLOCK),
+        io_lat_min_ns: 10_000,
+        io_lat_max_ns: 90_000,
+        crash: Chance::NEVER,
+        crash_profile: CrashProfile {
+            lose_pct: 0,
+            torn_pct: 0,
+            holes_pct: 0,
+        },
+        // A jump of up to 90 s about every 100 items: TTLs of 1 to 60 seconds
+        // run out between the items that read them.
+        clock_jump: Chance { num: 1, den: 100 },
+        clock_jump_max_s: 90,
+        machine: MachineKind::Shard {
+            ram_segs: CACHE_RAM_SEGS,
+            nbuckets: COLLIDE_NBUCKETS,
+        },
+        toy_bug: ToyBug::None,
+        hot: Some(HotMode {
+            seed_pct: HOT_SEED_PCT,
+            keys_min: HOT_KEYS_MIN,
+            recent: HOT_RECENT,
+            recent_pct: HOT_RECENT_PCT,
+            clock_jump: Chance {
+                num: 1,
+                den: HOT_JUMP_EVERY,
+            },
+            clock_jump_max_s: HOT_JUMP_MAX_S,
+        }),
+    }
+}
+
 /// Every scenario, in the order `scenario_names` lists them.
 const SCENARIOS: &[fn() -> Scenario] = &[
     toy,
@@ -199,6 +374,7 @@ const SCENARIOS: &[fn() -> Scenario] = &[
     toy_ack_before_sync,
     toy_ignore_ttl,
     toy_non_deterministic,
+    cache_ram,
 ];
 
 /// The scenario called `name`, if there is one.
@@ -219,7 +395,7 @@ mod tests {
     // Acceptance 8.
     #[test]
     fn lookup_by_name() {
-        assert_eq!(DEFAULT_SCENARIO, "toy");
+        assert_eq!(DEFAULT_SCENARIO, "cache-ram");
         let toy = scenario("toy").expect("toy exists");
         assert_eq!(toy.name, "toy");
         assert_eq!(scenario("khong-co"), None);
@@ -234,7 +410,8 @@ mod tests {
                 "toy-WrongKey",
                 "toy-AckBeforeSync",
                 "toy-IgnoreTtl",
-                "toy-NonDeterministic"
+                "toy-NonDeterministic",
+                "cache-ram"
             ]
         );
     }
@@ -300,6 +477,25 @@ mod tests {
             );
             assert!(s.durable_pct <= 100 && s.ttl_pct <= 100, "{name}");
             assert!(s.keys_per_class > 0 && s.conns > 0, "{name}");
+            assert!(s.keys_min > 0 && s.keys_min <= s.keys_per_class, "{name}");
+            assert!(s.value_small_pct <= 100, "{name}");
+            assert!(s.value_small_max as usize <= VAL_MAX, "{name}");
+            assert!(s.bad_cmd.den > 0, "{name}");
+            // A shard scenario collides tags only under the table's hash seed
+            // and bucket count.
+            assert_eq!(
+                s.shard_config().is_some(),
+                s.machine != MachineKind::Toy,
+                "{name}"
+            );
+            if let Some(cfg) = s.shard_config() {
+                assert_eq!(cfg.nbuckets, COLLIDE_NBUCKETS, "{name}");
+                assert_eq!(cfg.hash_seed, COLLIDE_HASH_SEED, "{name}");
+                assert!(
+                    cfg.ram_only && cfg.nshards == 1 && cfg.shard_id == 0,
+                    "{name}"
+                );
+            }
             assert!(s.check_every > 0, "{name}");
             assert!(s.gap_min_ns <= s.gap_max_ns, "{name}");
             assert!(s.value_min <= s.value_max, "{name}");
@@ -323,6 +519,77 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), names.len());
+    }
+
+    // cache-ram (T-2.6): the real shard with `ram_only`, `ram_segs = 16`, 64
+    // buckets and the hash seed of the collision table; the cache group alone;
+    // 64 to 4096 keys; values mostly of 2 to 8 KiB; 20% of the PUTs with a TTL of
+    // 1 to 60 seconds; DELETEs; clock jumps; closing connections; wrong
+    // requests; no crash.
+    #[test]
+    fn cache_ram_parameters() {
+        let s = scenario("cache-ram").expect("cache-ram exists");
+        assert_eq!(
+            s.machine,
+            MachineKind::Shard {
+                ram_segs: 16,
+                nbuckets: 64
+            }
+        );
+        let cfg = s.shard_config().expect("a shard scenario");
+        assert_eq!(
+            (cfg.shard_id, cfg.nshards, cfg.ram_segs, cfg.nbuckets),
+            (0, 1, 16, 64)
+        );
+        assert!(cfg.ram_only);
+        assert_eq!(cfg.hash_seed, COLLIDE_HASH_SEED);
+        assert_eq!(s.durable_pct, 0, "the cache group alone");
+        assert!(s.collide_tags);
+        // The key set of a seed is 64 to 4096 keys, the collision table included.
+        let table = (COLLIDE_SETS * COLLIDE_SET_LEN) as u32;
+        assert_eq!(s.keys_min + table, 64);
+        assert_eq!(s.keys_per_class + table, 4096);
+        assert!(s.get_pct > 0 && s.put_pct > 0 && s.delete_pct > 0);
+        assert!(u32::from(s.get_pct) + u32::from(s.put_pct) + u32::from(s.delete_pct) < 100);
+        // Most values are of 2 to 8 KiB.
+        assert_eq!((s.value_min, s.value_max), (2 * 1024, 8 * 1024));
+        assert!(s.value_small_pct > 0 && s.value_small_pct <= 20);
+        assert!(s.value_small_max < s.value_min);
+        assert_eq!(s.ttl_pct, 20);
+        assert_eq!((s.ttl_min_s, s.ttl_max_s), (1, 60));
+        assert!(s.clock_jump.num > 0 && s.clock_jump_max_s > s.ttl_max_s);
+        assert!(s.close_conn.num > 0 && s.bad_cmd.num > 0);
+        assert_eq!(s.crash.num, 0, "no crash");
+        assert_eq!(s.check_every, CHECK_EVERY);
+        assert_eq!(s.toy_bug, ToyBug::None);
+        // Other scenarios are the toy store.
+        assert_eq!(scenario("toy").expect("exists").shard_config(), None);
+    }
+
+    // T-2.6 review, finding 3: a share of the `cache-ram` seeds read the keys
+    // they wrote last and keep the clock nearly still, so that records are read
+    // again before eviction, the hot area fills and evicts, and records with a
+    // TTL are copied into it. No other scenario has the mode.
+    #[test]
+    fn cache_ram_has_a_reading_mode() {
+        let s = scenario("cache-ram").expect("cache-ram exists");
+        let h = s.hot.expect("a reading mode");
+        assert!(h.seed_pct > 0 && h.seed_pct < 100);
+        assert!(h.recent > 0 && h.recent_pct > 50 && h.recent_pct <= 100);
+        // Few keys are overwritten before their segment goes: many keys.
+        assert!(h.keys_min >= 2048 && h.keys_min <= s.keys_per_class + COLLIDE_KEYS_PER_CLASS);
+        // The clock jumps less often and by less than a TTL is long.
+        assert!(h.clock_jump.num > 0);
+        assert!(
+            u64::from(h.clock_jump.num) * u64::from(s.clock_jump.den)
+                < u64::from(s.clock_jump.num) * u64::from(h.clock_jump.den)
+        );
+        assert!(h.clock_jump_max_s > 0 && h.clock_jump_max_s < s.ttl_max_s);
+        for name in scenario_names() {
+            if name != "cache-ram" {
+                assert_eq!(scenario(name).expect("exists").hot, None, "{name}");
+            }
+        }
     }
 
     #[test]

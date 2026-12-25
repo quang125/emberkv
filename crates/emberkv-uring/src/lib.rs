@@ -4,3 +4,9 @@
 use emberkv_buf as _;
 use emberkv_core as _;
 use emberkv_proto as _;
+
+mod conn;
+pub mod driver;
+pub mod sys;
+
+pub use driver::Driver;

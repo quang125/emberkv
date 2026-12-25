@@ -268,7 +268,7 @@ Hiện thực: chặng 2. Cấu trúc: `formats.md` mục 4 và 5.
 pub struct Probe { pub hm: u32, pub tag: u16, pub class: Class }
 
 pub fn candidates(&self, p: Probe) -> Candidates;      // mọi ô khớp tag và nhóm, theo thứ tự duyệt
-pub fn insert(&mut self, p: Probe, addr: Addr, span: u8, freq: u8);
+pub fn insert(&mut self, p: Probe, addr: Addr, span: u8, freq: u8) -> Result<(), IndexFull>; // D-22
 pub fn replace(&mut self, p: Probe, old: Addr, new: Addr, span: u8) -> bool;
 pub fn remove(&mut self, p: Probe, addr: Addr) -> bool;
 pub fn bump_freq(&mut self, p: Probe, addr: Addr);
@@ -520,11 +520,15 @@ Hạn: `expire_at` của một lệnh PUT tính từ thời gian của kho lúc 
 
 ### 9.2 PUT nhóm cache (chặng 2)
 
-1. Nối bản ghi vào segment `RAM_NEW` đang mở. Đầy thì đóng nó, đưa vào hàng vùng mới, mở segment mới.
-2. Duyệt ứng viên theo bảng 6.2. Ô cũ của chính key (nếu thấy trong RAM) bị thay bằng địa chỉ mới. Mọi ô cache nguội cùng tag bị gỡ. Nếu không thay ô nào thì chèn ô mới. Sau khi thay ô, đặt `freq` của ô theo mục 8.2 (0, hoặc 1 nếu trúng bộ lọc).
-3. Trả `OK`.
+PUT bị từ chối không để lại dấu vết (D-22), nên mọi thứ có thể từ chối nó chạy trước khi trạng thái đổi.
 
-Không có I/O. Không cấp được segment RAM thì đẩy khẩn (mục 8.1); vẫn không cấp được thì trả `ERR_FULL`.
+1. Chỉ đọc: tìm ô cũ của chính key trong các ứng viên; xem segment `RAM_NEW` đang mở, hoặc một segment RAM rỗi, có đủ chỗ cho bản ghi không. Không đủ thì tìm segment mà đẩy khẩn (mục 8.1) sẽ giải phóng; không có segment nào thì trả `ERR_FULL`.
+2. Key chưa có ô thì chèn một ô với địa chỉ giữ chỗ (một địa chỉ không bản ghi nào bắt đầu ở đó). `IndexFull` thì trả `ERR_FULL`.
+3. Chạy đẩy khẩn nếu bước 1 cần. Nối bản ghi vào segment `RAM_NEW` đang mở. Đầy thì đóng nó, đưa vào hàng vùng mới, mở segment mới.
+4. Duyệt ứng viên theo bảng 6.2. Ô cũ của chính key (nếu thấy trong RAM) bị thay bằng địa chỉ mới. Mọi ô cache nguội cùng tag bị gỡ. Ô giữ chỗ nhận địa chỉ mới. Đẩy khẩn vừa gỡ ô cũ của chính key thì chèn ô mới; việc gỡ đó đã để lại chỗ trong chuỗi. Đặt `freq` của ô theo mục 8.2 (0, hoặc 1 nếu trúng bộ lọc).
+5. Trả `OK`.
+
+Không có I/O.
 
 ### 9.3 PUT nhóm bền (chặng 3; phần đọc xác minh ở chặng 4)
 
@@ -869,7 +873,7 @@ Hiện thực: chặng 2 (mạng), chặng 4 (file).
 - `Driver::new` và `Driver::run` phải được gọi trên cùng một luồng (ràng buộc của cờ `SINGLE_ISSUER`).
 - Mạng: mỗi shard nghe ở cổng `port_base + shard_id`, bằng một socket có `SO_REUSEADDR` (`std::net::TcpListener::bind` đặt sẵn cờ này). Thiếu cờ đó thì sau khi server bị giết lúc còn kết nối, cổng bị từ chối cả phút. Nhận kết nối, đọc vào bộ đệm của kết nối, cắt khung bằng `emberkv-proto`, tạo `Event::Request`.
 - `HELLO` do lớp này trả lời từ `Hello` mà `emberkv-server` truyền vào; lõi không tham gia.
-- Mỗi kết nối tối đa `CONN_PENDING_MAX` request chưa trả lời. Request "chưa trả lời" của một kết nối là request đã đưa vào máy mà byte cuối của response chưa được ghi vào socket. Vượt thì ngừng đọc kết nối đó cho tới khi vơi.
+- Mỗi kết nối tối đa `CONN_PENDING_MAX` request chưa trả lời. Request "chưa trả lời" của một kết nối là request đã đưa vào máy mà byte cuối của response chưa được ghi vào socket. Khung mà driver tự trả lời (`HELLO`, khung bị từ chối ở lớp khung) cũng tính là chưa trả lời cho tới khi byte cuối của response được ghi (D-23). Vượt thì ngừng đọc kết nối đó cho tới khi vơi.
 - Đồng hồ: lớp này đưa đồng hồ thô vào `Time` (`CLOCK_MONOTONIC` cho `mono_ns`, `CLOCK_REALTIME` cho `wall_s`). Việc kẹp theo `wall_floor` do lõi làm (mục 4.1).
 - File: mở bằng `O_RDWR | O_DIRECT`. Hệ file không hỗ trợ `O_DIRECT` trả `EINVAL` lúc mở: khi đó mở lại không có cờ này nếu có `--allow-buffered`, ngược lại báo lỗi.
 - `Read` cấp một `AlignedBuf` đúng độ dài, trả nó trong `ReadDone`. Đọc thiếu byte là lỗi `IoError::ShortRead`; lỗi của hệ điều hành là `IoError::Os`.

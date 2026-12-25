@@ -10,5 +10,8 @@ emberkv-core = { path = "../emberkv-core" }
 emberkv-proto = { path = "../emberkv-proto" }
 emberkv-buf = { path = "../emberkv-buf" }
 
+[dev-dependencies]
+emberkv-client = { path = "../emberkv-client" }
+
 [lints]
 workspace = true

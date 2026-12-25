@@ -13,7 +13,7 @@ use emberkv_sim::disk::{CrashProfile, SimDisk};
 use emberkv_sim::harness::Harness;
 use emberkv_sim::rng::Rng;
 use emberkv_sim::runner::{check_seed, run_seed, Failure, Runner, OPEN_STEPS};
-use emberkv_sim::scenario::{scenario, Chance, Scenario, DEFAULT_SCENARIO};
+use emberkv_sim::scenario::{scenario, Chance, Scenario};
 use emberkv_sim::toy::{ToyBug, ToyConfig, ToyStore};
 use emberkv_sim::workload::Workload;
 
@@ -159,7 +159,8 @@ fn write_offsets(log: &[String]) -> Vec<u64> {
 #[test]
 fn toy_seeds_0_to_19_pass() {
     let sc = toy();
-    assert_eq!(sc.name, DEFAULT_SCENARIO);
+    // `toy` was the default scenario of T-1.8; T-2.6 made it `cache-ram`.
+    assert_eq!(sc.name, "toy");
     for seed in 0..20 {
         if let Err(f) = run_seed(&sc, seed) {
             panic!("seed {seed}: {f:#?}");
