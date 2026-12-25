@@ -19,7 +19,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 
 | Việc | Trạng thái | Ghi chú |
 |---|---|---|
-| T-2.1 | TODO | |
+| T-2.1 | DONE | ĐẠT ở review lần 2; NÊN SỬA đã sửa |
 | T-2.2 | TODO | |
 | T-2.3 | TODO | |
 | T-2.4 | TODO | |
