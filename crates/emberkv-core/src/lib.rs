@@ -13,4 +13,5 @@ pub mod sched;
 pub mod segtab;
 pub mod shard;
 pub mod stats;
+pub mod superblock;
 pub mod types;
