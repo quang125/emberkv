@@ -238,9 +238,12 @@ fn is_transient_enter_error(err: &io::Error) -> bool {
     ) || is_interrupted(err)
 }
 
-/// True for a receive or send result that asks to try again.
+/// True for a receive or send result that asks to try again. The driver cancels
+/// only the operations of a connection it is closing, and those never get here;
+/// `ECANCELED` on any other comes from the kernel, which may give up a blocked
+/// operation while signals are pending on the driver's thread.
 fn is_retry(res: i32) -> bool {
-    res == -libc::EAGAIN || res == -libc::EINTR
+    res == -libc::EAGAIN || res == -libc::EINTR || res == -libc::ECANCELED
 }
 
 /// True for an accept result saying the process or system is out of file
@@ -1016,10 +1019,16 @@ impl<M: Machine> Drop for Driver<M> {
                 }
             }
             let mut reaped: u64 = 0;
-            for _cqe in self.ring.completion() {
+            for cqe in self.ring.completion() {
                 reaped += 1;
                 #[cfg(test)]
-                self.ledger.borrow_mut().returned(_cqe.user_data());
+                self.ledger.borrow_mut().returned(cqe.user_data());
+                if cqe.result() >= 0 && matches!(unpack(cqe.user_data()), Some((Kind::Accept, _))) {
+                    // SAFETY: a non-negative accept result is a new socket fd
+                    // that nothing else owns; dropping the `TcpStream` closes
+                    // it exactly once.
+                    drop(unsafe { TcpStream::from_raw_fd(cqe.result()) });
+                }
             }
             self.in_flight = self.in_flight.saturating_sub(reaped);
         }
@@ -1430,6 +1439,49 @@ mod tests {
             let err = io::Error::from_raw_os_error(errno);
             assert!(!is_transient_enter_error(&err), "errno {errno}");
             assert!(!is_interrupted(&err), "errno {errno}");
+        }
+    }
+
+    // A send the kernel gave up is sent again; it does not end the connection.
+    #[test]
+    fn interrupted_or_cancelled_send_keeps_the_connection() {
+        let addr = "127.0.0.1:0".parse().expect("addr");
+        let mut d = Driver::new(Idle, addr, hello()).expect("driver");
+        let _peer = TcpStream::connect(d.local_addr()).expect("connect");
+        let deadline = Instant::now() + SCENARIO_TIMEOUT;
+        while d.conns.is_empty() {
+            assert!(Instant::now() < deadline, "connection never accepted");
+            turn(&mut d);
+        }
+        let id = *d.conns.keys().next().expect("conn");
+        for errno in [libc::EAGAIN, libc::EINTR, libc::ECANCELED] {
+            d.on_send(id, -errno).expect("on_send");
+            assert!(!d.conns[&id].closing, "errno {errno}");
+        }
+        d.on_send(id, -libc::EPIPE).expect("on_send");
+        assert!(d.conns.get(&id).is_none_or(|c| c.closing));
+    }
+
+    // An accept that completes when the driver is dropped, before any turn has
+    // taken the connection over, must not leave its client connected.
+    #[test]
+    fn drop_closes_a_connection_accepted_but_not_taken_over() {
+        use std::io::Read;
+        for round in 0..20 {
+            let addr = "127.0.0.1:0".parse().expect("addr");
+            let d = Driver::new(Idle, addr, hello()).expect("driver");
+            let mut peer = TcpStream::connect(d.local_addr()).expect("connect");
+            drop(d);
+            peer.set_read_timeout(Some(SCENARIO_TIMEOUT))
+                .expect("timeout");
+            match peer.read(&mut [0; 1]) {
+                Ok(n) => assert_eq!(n, 0, "round {round}"),
+                Err(err) => assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionReset,
+                    "round {round}: {err}"
+                ),
+            }
         }
     }
 
