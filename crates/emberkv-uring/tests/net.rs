@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -202,6 +202,11 @@ struct Server {
 }
 
 fn start(mode: Mode) -> Server {
+    start_on(SocketAddr::from(([127, 0, 0, 1], 0)), mode)
+}
+
+/// Like `start`, listening on `listen`.
+fn start_on(listen: SocketAddr, mode: Mode) -> Server {
     let log = Log::default();
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -213,7 +218,6 @@ fn start(mode: Mode) -> Server {
             log: thread_log,
             held: Vec::new(),
         };
-        let listen = SocketAddr::from(([127, 0, 0, 1], 0));
         let mut driver = match Driver::new(machine, listen, test_hello()) {
             Ok(driver) => driver,
             Err(err) => {
@@ -1202,4 +1206,109 @@ fn dropping_the_driver_closes_open_connections() {
     for client in &mut clients {
         client.expect_closed();
     }
+}
+
+/// Rounds and connections of `dropping_the_driver_with_reads_in_flight_is_safe`.
+const DROP_ROUNDS: u32 = 100;
+const DROP_CONNS: u32 = 64;
+
+// Acceptance 8: the driver is dropped while 64 connections are open, each with
+// a receive in flight; the clients then send more data into them. 100 rounds:
+// the drop never hangs or panics, and every client sees its connection closed.
+#[test]
+fn dropping_the_driver_with_reads_in_flight_is_safe() {
+    let mut more = Vec::new();
+    encode_request(
+        &request(Opcode::Get, Class::Cache, 1, b"late", b""),
+        &mut more,
+    );
+    for round in 0..DROP_ROUNDS {
+        let server = start(Mode::Echo);
+        let mut clients: Vec<Client> = (0..DROP_CONNS)
+            .map(|_| Client::connect(server.addr))
+            .collect();
+        for (i, client) in (0..DROP_CONNS).zip(clients.iter_mut()) {
+            let req = sample_request(i, i as usize);
+            client.send(std::slice::from_ref(&req));
+            // The driver arms the next receive before the machine sees the
+            // request, so once the reply is here a receive is in flight.
+            check_answers(std::slice::from_ref(&req), client.recv_n(1));
+        }
+        // Stops `run` and drops the driver, on its own thread, within
+        // THREAD_TIMEOUT.
+        server
+            .stop()
+            .unwrap_or_else(|err| panic!("round {round}: run: {err}"));
+        for client in &mut clients {
+            // The peer is gone: the write may fail, which is fine.
+            let _ = client.stream.write_all(&more);
+        }
+        for client in &mut clients {
+            client.expect_closed();
+        }
+    }
+}
+
+/// Binds a TCP socket to `addr` without `SO_REUSEADDR`; returns the errno of
+/// a failed bind.
+fn bind_without_reuseaddr(addr: SocketAddr) -> Result<(), i32> {
+    let SocketAddr::V4(v4) = addr else {
+        panic!("IPv4 only");
+    };
+    // SAFETY: socket takes no pointers; the result is checked below.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
+    // SAFETY: `fd` is a new socket that nothing else owns; `OwnedFd` closes
+    // it exactly once.
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let sin = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: v4.port().to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(v4.ip().octets()),
+        },
+        sin_zero: [0; 8],
+    };
+    let len = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_in>()).expect("len");
+    // SAFETY: `sin` is a valid `sockaddr_in` that lives for the whole call,
+    // and `len` is its size; `owned` keeps the fd open.
+    let rc = unsafe {
+        libc::bind(
+            owned.as_raw_fd(),
+            std::ptr::addr_of!(sin).cast::<libc::sockaddr>(),
+            len,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    }
+}
+
+// The listening socket has SO_REUSEADDR: after a server goes away while its
+// connections are still open on the client side, a new server binds the same
+// port at once. Without the flag the port is refused, as the control shows.
+#[test]
+fn listener_rebinds_while_old_connections_linger() {
+    let server = start(Mode::Echo);
+    let addr = server.addr;
+    let mut clients: Vec<Client> = (0..4).map(|_| Client::connect(addr)).collect();
+    for (i, client) in (0..4u32).zip(clients.iter_mut()) {
+        let req = sample_request(i, i as usize);
+        client.send(std::slice::from_ref(&req));
+        check_answers(std::slice::from_ref(&req), client.recv_n(1));
+    }
+    server.stop().expect("run");
+    // The old server's sockets still hold the port.
+    assert_eq!(bind_without_reuseaddr(addr), Err(libc::EADDRINUSE));
+
+    let again = start_on(addr, Mode::Echo);
+    assert_eq!(again.addr, addr);
+    let mut client = Client::connect(addr);
+    let req = sample_request(7, 7);
+    client.send(std::slice::from_ref(&req));
+    check_answers(std::slice::from_ref(&req), client.recv_n(1));
+    again.stop().expect("run");
+    drop(clients);
 }

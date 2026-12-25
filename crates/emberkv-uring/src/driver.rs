@@ -309,6 +309,9 @@ impl<M: Machine> Driver<M> {
                 "io_uring lacks IORING_FEAT_EXT_ARG (kernel 5.11 or later is required)",
             ));
         }
+        // On Unix, std sets SO_REUSEADDR before binding, so a restarted server
+        // gets its port back while old connections linger
+        // (`docs/architecture.md` section 16).
         let listener = TcpListener::bind(listen)?;
         let local_addr = listener.local_addr()?;
         let mut hello_payload = Vec::new();
@@ -465,12 +468,20 @@ impl<M: Machine> Driver<M> {
             .build()
             .user_data(pack(Kind::Recv, id));
         // SAFETY: `buf..buf + len` is the free tail of the connection's read
-        // buffer, a heap allocation owned by the `Conn` (moving the `Conn`
-        // inside the map does not move it). With `recv_in_flight` set, `Conn`
-        // does not read, resize or free that buffer, and the driver drops a
-        // `Conn` (closing `fd`) only when nothing of it is in flight; `Drop`
-        // drains the ring or leaks the buffers. The flag is cleared only when
-        // the completion is reaped.
+        // buffer, a heap allocation owned by the `Conn` in `self.conns`
+        // (moving the `Conn` inside the map does not move it). What keeps it
+        // alive and in place until the completion is reaped:
+        // - with `recv_in_flight` set, `Conn` does not read, resize, move or
+        //   free that buffer; the flag is cleared only when the completion is
+        //   reaped;
+        // - a `Conn` (and its `fd`) leaves `self.conns` only when nothing of it
+        //   is in flight (`close_conn`, `remove_if_done`; `add_conn` never
+        //   replaces one);
+        // - when `run` returns early, by error or panic, `self.conns` is left
+        //   as it is, so the buffer lives on until the driver is dropped;
+        // - `Drop` cancels every operation and waits until none is in flight
+        //   before `self.conns` is dropped; if they do not all complete within
+        //   `DROP_DRAIN_WAIT`, it leaks `self.conns` instead of freeing it.
         let pushed = unsafe { self.push(&entry) };
         if pushed.is_err() {
             if let Some(conn) = self.conns.get_mut(&id) {
@@ -503,11 +514,19 @@ impl<M: Machine> Driver<M> {
             .build()
             .user_data(pack(Kind::Send, id));
         // SAFETY: `buf..buf + len` is the unsent part of the connection's write
-        // buffer, a heap allocation owned by the `Conn`. With `send_in_flight`
-        // set, `Conn` does not modify, resize or free it (new responses go to a
-        // separate buffer), and the driver drops a `Conn` (closing `fd`) only
-        // when nothing of it is in flight; `Drop` drains the ring or leaks the
-        // buffers. The flag is cleared only when the completion is reaped.
+        // buffer, a heap allocation owned by the `Conn` in `self.conns`. What
+        // keeps it alive and unchanged until the completion is reaped:
+        // - with `send_in_flight` set, `Conn` does not modify, resize, move or
+        //   free it (new responses go to a separate buffer); the flag is
+        //   cleared only when the completion is reaped;
+        // - a `Conn` (and its `fd`) leaves `self.conns` only when nothing of it
+        //   is in flight (`close_conn`, `remove_if_done`; `add_conn` never
+        //   replaces one);
+        // - when `run` returns early, by error or panic, `self.conns` is left
+        //   as it is, so the buffer lives on until the driver is dropped;
+        // - `Drop` cancels every operation and waits until none is in flight
+        //   before `self.conns` is dropped; if they do not all complete within
+        //   `DROP_DRAIN_WAIT`, it leaks `self.conns` instead of freeing it.
         let pushed = unsafe { self.push(&entry) };
         if pushed.is_err() {
             if let Some(conn) = self.conns.get_mut(&id) {
@@ -1120,6 +1139,73 @@ mod tests {
             })
         );
         drop(peer);
+    }
+
+    // The white-box side of acceptance 8: with 64 connections each holding a
+    // receive in flight, Drop waits for all 64 (and the accept) to finish
+    // before the buffers go; the peers' later writes find a closed connection.
+    #[test]
+    fn drop_with_64_receives_in_flight_waits_for_all_of_them() {
+        use std::io::{Read, Write};
+        const CONNS: usize = 64;
+        let addr = "127.0.0.1:0".parse().expect("addr");
+        let mut d = Driver::new(Idle, addr, hello()).expect("driver");
+        let mut peers: Vec<TcpStream> = (0..CONNS)
+            .map(|_| TcpStream::connect(d.local_addr()).expect("connect"))
+            .collect();
+        let deadline = Instant::now() + SCENARIO_TIMEOUT;
+        while d.conns.len() < CONNS {
+            assert!(Instant::now() < deadline, "connections never accepted");
+            turn(&mut d);
+        }
+        // Submit the last receives to the kernel.
+        turn(&mut d);
+        assert!(d.conns.values().all(|c| c.recv_in_flight));
+        let expected_in_flight = u64::try_from(CONNS).expect("count") + 1;
+        assert_eq!(d.in_flight, expected_in_flight);
+        let record = d.drop_record.clone();
+        drop(d);
+        assert_eq!(
+            record.get(),
+            Some(DropRecord {
+                in_flight_at_start: expected_in_flight,
+                in_flight_at_release: 0,
+                leaked: false,
+            })
+        );
+        for peer in &mut peers {
+            let _ = peer.write_all(b"more data after the drop");
+            peer.set_read_timeout(Some(SCENARIO_TIMEOUT))
+                .expect("timeout");
+            let mut byte = [0u8; 1];
+            match peer.read(&mut byte) {
+                Ok(0) => {}
+                Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected a close, got {other:?}"),
+            }
+        }
+    }
+
+    // The listening socket has SO_REUSEADDR (docs/architecture.md section 16).
+    #[test]
+    fn listener_has_so_reuseaddr() {
+        let addr = "127.0.0.1:0".parse().expect("addr");
+        let d = Driver::new(Idle, addr, hello()).expect("driver");
+        let mut on: libc::c_int = 0;
+        let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).expect("len");
+        // SAFETY: `on` and `len` live for the whole call, `len` is the size of
+        // `on`, and the listener's fd is open for as long as `d` lives.
+        let rc = unsafe {
+            libc::getsockopt(
+                d.listener.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                std::ptr::addr_of_mut!(on).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt: {}", io::Error::last_os_error());
+        assert_ne!(on, 0);
     }
 
     #[test]
