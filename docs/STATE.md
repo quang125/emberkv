@@ -51,4 +51,4 @@ Agent ghi vào đây khi tài liệu thiếu hoặc mâu thuẫn (luật R8), v�
 | Loại | Số kế tiếp |
 |---|---|
 | BUG | 2 |
-| D | 25 |
+| D | 26 |

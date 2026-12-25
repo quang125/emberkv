@@ -252,6 +252,15 @@ Segment chạy lại cũng phải có phần đầu qua được các kiểm tr�
 
 Vì sao luật này đúng: mỗi lô commit bắt đầu ở đầu một khối, nên sau một lô bị rách, bản ghi đầu tiên của lần chạy sau luôn nằm đúng ở đầu khối kế tiếp sau bản ghi được nhận cuối. Phần rách còn sót nằm giữa khối và bị nhảy qua. Bản ghi cũ còn sót ở đầu một khối phía sau bị loại nhờ `lsn` hoặc `epoch`. Đầu khối kế tiếp cũng có thể nằm giữa value của một bản ghi rách; byte ở đó do client chọn, và bị loại nhờ `crc` có `store_id` (mục 6).
 
+**Dấu hiệu thiếu dữ liệu bền (D-25).** Một vết rách của lô cuối và một chỗ hỏng giữa log trông giống nhau ở vị trí dừng, nhưng khác nhau ở phần phía sau. Trong cùng một segment, giả sử có hai bản ghi hợp lệ theo mục 6 mà:
+
+- bản ghi thứ nhất có `lsn = L`, `L >= want`, và kết thúc ở giữa một khối;
+- bản ghi thứ hai nằm ở đầu khối kế tiếp, có `lsn = L + 1` và cùng `epoch`.
+
+Trong một lô, các bản ghi của cùng segment nằm liền nhau, nên hai bản ghi này thuộc hai lô. Lô sau chỉ được nộp sau `SyncDone` của lô trước (INV-17), nên mọi LSN tới `L` đã bền, và việc chạy lại đang thiếu ít nhất bản ghi `want`. Chỉ riêng một bản ghi có `lsn` cao không chứng minh gì: một lô rách lỗ chỗ để lại đúng những bản ghi như vậy.
+
+Dấu hiệu được tìm ở hai chỗ, trên bộ đệm đã đọc: từ cuối bản ghi được nhận cuối cùng của một segment, mỗi khi duyệt hết segment đó; và từ offset 64 của segment làm chuỗi kết thúc, kể cả khi phần đầu của nó không hợp lệ. Cách tìm: vị trí không có bản ghi hợp lệ thì nhảy tới đầu khối kế tiếp. Thấy dấu hiệu thì chuỗi không được kết thúc ở đó: xử lý theo `architecture.md` mục 13.2.
+
 Sau khi chuỗi kết thúc:
 
 - Đuôi D0 được xác định ở `architecture.md` mục 13.2, với "bản ghi được nhận cuối cùng" hiểu theo luật trên.

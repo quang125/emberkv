@@ -205,3 +205,19 @@ D-1 đến D-19 được chốt lúc viết gói tài liệu ban đầu (2026-12
 - **Giới hạn:** Phép kiểm này chống trùng hợp và chống client, không chống người đọc được file của kho. Byte chép từ chính file của kho (ví dụ sao lưu file dữ liệu vào chính kho đó) vẫn qua được `crc`. `crc` dài 32 bit, nên mỗi lần đoán mò trúng với xác suất 2^-32.
 - **Cái giá:** Đổi định dạng bản ghi: file tạo trước thay đổi này không đọc được. Mọi nơi đọc bản ghi phải có `RecordCrc` của kho trong tay.
 - **Ảnh hưởng:** `formats.md` mục 6, 7.6; Hợp đồng T-2.1 ở `stages/stage-2.md`; BUG-1.
+
+## D-25: Log D0 hỏng giữa chừng là `Fatal`, không phải cuối log
+
+- **Trạng thái:** ĐÃ DUYỆT
+- **Ngày:** 2026-12-25
+- **Bối cảnh:** Review T-3.3 (phát hiện 1) thấy một bit hỏng giữa log làm chuỗi D0 kết thúc ở đó. Shard vẫn sang `Ready`, mọi lệnh đã xác nhận nằm sau mất mà không có báo hiệu nào, rồi `Trim` và các commit mới xoá nốt phần còn đọc được.
+- **Phương án:** (A) Giữ nguyên. (B) `Fatal` khi thấy bất kỳ bản ghi nào có `lsn` không nhỏ hơn `want` ở phía sau: báo oan, vì lô rách lỗ chỗ để lại đúng những bản ghi như vậy. (C) `Fatal` khi thấy ranh giới giữa hai lô ở phía sau, tức hai bản ghi `L >= want` và `L + 1` cùng `epoch`, cách nhau bằng phần đệm cuối khối. (D) Ghi vào định dạng mốc bền lúc mở kho và lúc mở segment.
+- **Chọn:** C. Lô sau chỉ được nộp sau khi lô trước đã sync (INV-17), nên ranh giới đó chứng minh mọi LSN tới `L` đã bền. Không đổi định dạng, và không thêm I/O ngoài một lần đọc lại khi có dấu hiệu. Segment được đọc lại một lần (nếu chưa) trước khi `Fatal`, nên cũng bắt được lần đọc đầu trả nhầm byte 0. Phép kiểm chạy khi duyệt hết mỗi segment và khi chuỗi kết thúc; `Fatal` ra trước mọi `Write` và `Trim`.
+- **Vì sao không báo oan:** Hai bản ghi cùng `epoch` thuộc cùng một lần chạy, vì `epoch` mới luôn lớn hơn `epoch` đã bền trong superblock. Lô rách, lô vắt qua hai segment, crash lúc đang mở, crash đôi và `Trim` không tác dụng chỉ để lại từng lô đơn lẻ chưa bền. Mọi cặp thật khác, kể cả trong byte cũ của một segment dùng lại, có `L < want`. Byte của client không qua được `crc` (D-24); D-25 dựa vào điều này.
+- **Giới hạn:** Hai trường hợp vẫn bị coi là cuối log mà không có báo hiệu, và muốn phủ chúng thì phải đổi định dạng (phương án D):
+  - Phía sau chỗ hỏng không còn ranh giới lô nào đọc được trong cùng segment và trong segment kế, ví dụ khi chỗ hỏng nằm ở lô cuối hoặc lô áp chót.
+  - Mọi lô phía sau kết thúc đúng ở cuối khối, nên không có phần đệm làm dấu.
+
+  Chiều ngược lại, `Fatal` oan chỉ còn có thể xảy ra với byte chép từ chính file của kho (giới hạn của D-24), hoặc khi superblock mới nhất hỏng làm một `epoch` bị dùng lại.
+- **Cái giá:** Kho hỏng giữa log không tự mở được nữa; người vận hành phải sửa đĩa hoặc khôi phục từ bản sao. Bản đầu chưa có công cụ cắt log có chủ ý.
+- **Ảnh hưởng:** `formats.md` mục 7.6; `architecture.md` mục 13.2, 18.
