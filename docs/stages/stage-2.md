@@ -338,6 +338,7 @@ pub struct Driver<M: Machine> { /* riêng tư */ }
 impl<M: Machine> Driver<M> {
     pub fn new(machine: M, listen: std::net::SocketAddr, hello: Hello) -> std::io::Result<Self>;
     pub fn run(&mut self, stop: &std::sync::atomic::AtomicBool) -> std::io::Result<()>;
+    pub fn local_addr(&self) -> std::net::SocketAddr;                       // địa chỉ đang nghe; cho biết cổng thật khi `listen` dùng cổng 0
 }
 ```
 
