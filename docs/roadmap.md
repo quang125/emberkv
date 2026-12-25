@@ -1,73 +1,73 @@
-# Lộ trình
+# Roadmap
 
-Mười chặng, đánh số 0 đến 9. Mỗi chặng kết thúc bằng một thứ chạy được và một cổng. Chặng sau không mở khi chặng trước chưa đóng.
+Ten stages, numbered 0 to 9. Each stage ends with something that runs and a gate. The next stage does not open until the previous stage is closed.
 
-## 1. Các chặng
+## 1. The stages
 
-| Chặng | Tên | Sau chặng này có gì | Cổng chính | Đo |
+| Stage | Name | What exists after this stage | Main gate | Measurement |
 |---|---|---|---|---|
-| 0 | Môi trường và khung repo | Workspace rỗng build được, các script cổng chạy được | `check.sh` qua | |
-| 1 | Nền tất định | Bộ đệm, băm, kiểu cơ sở, bộ mô phỏng bắt được kho cố ý sai | 5 lỗi cấy vào đều bị bắt | |
-| 2 | Shard RAM cho nhóm cache | Một server cache thuần RAM, nói chuyện qua mạng | 20 000 seed `cache-ram` | H1 |
-| 3 | Log bền D0 | Nhóm bền sống sót qua crash (trong mô phỏng) | 100 000 seed `durable-basic` | |
-| 4 | Đường đọc SSD và đĩa thật | Dữ liệu lớn hơn RAM; chạy trên file thật | 100 000 seed `cold-read`; thử `kill -9` | |
-| 5 | Dòng cache trên SSD | Cache tràn xuống SSD, hết hạn bỏ nguyên segment | 100 000 seed `cache-ssd` | H2, H3 |
-| 6 | Checkpoint, khôi phục nhanh, tắt êm | Khôi phục nhanh; khởi động ấm | 100 000 seed `ckpt` | H8 |
-| 7 | Bộ dọn nhóm bền | Chỗ của nhóm bền được thu hồi | 200 000 seed `all`; chạy 24 giờ | H4 |
-| 8 | Nhiều shard | Mỗi lõi một shard, client định tuyến | Test tích hợp nhiều shard | H7 |
-| 9 | Chiến dịch đo | Báo cáo so với các hệ khác | Báo cáo kèm cấu hình | H5, H6 |
+| 0 | Environment and repo skeleton | An empty workspace that builds, and the gate scripts run | `check.sh` passes | |
+| 1 | Deterministic foundation | Buffers, hashing, base types, and a simulator that catches a deliberately wrong store | All 5 planted bugs are caught | |
+| 2 | RAM shard for the cache class | A pure-RAM cache server that talks over the network | 20,000 seeds of `cache-ram` | H1 |
+| 3 | Durable log D0 | The durable class survives a crash (in simulation) | 100,000 seeds of `durable-basic` | |
+| 4 | SSD read path and real disk | Data larger than RAM; runs on real files | 100,000 seeds of `cold-read`; a `kill -9` test | |
+| 5 | Cache stream on SSD | The cache spills to SSD, and expiry drops whole segments | 100,000 seeds of `cache-ssd` | H2, H3 |
+| 6 | Checkpoint, fast recovery, clean shutdown | Fast recovery; warm start | 100,000 seeds of `ckpt` | H8 |
+| 7 | Durable-class cleaner | Space in the durable class is reclaimed | 200,000 seeds of `all`; a 24-hour run | H4 |
+| 8 | Multiple shards | One shard per core, clients route requests | Multi-shard integration test | H7 |
+| 9 | Measurement campaign | A report comparing emberkv with other systems | A report with its configuration | H5, H6 |
 
-Định nghĩa và ngưỡng của `H1` đến `H8`: `design.md` mục 6. Một giả thuyết trượt hoặc chưa kết luận được không chặn việc đóng chặng; cách ghi nhận nằm ở `process/PROCESS.md` mục 5.
+Definitions and thresholds of `H1` to `H8`: `design.md` section 6. A hypothesis that fails or is inconclusive does not block closing a stage; how to record it is in `process/PROCESS.md` section 5.
 
-Cột "Cổng chính" chỉ nêu con số chính. Danh sách đầy đủ nằm ở mục "Cổng chặng" của từng spec.
+The "Main gate" column lists only the headline number. The full list is in the "Stage gates" section of each spec.
 
-## 2. Mức chi tiết của spec
+## 2. Level of detail of the specs
 
-| Chặng | Spec trong gói ban đầu |
+| Stage | Spec in the initial package |
 |---|---|
-| 0 đến 3 | Đầy đủ: từng việc có file, hợp đồng, test |
-| 4 đến 9 | Mỗi việc có mục tiêu, mục tài liệu cần đọc và tiêu chí nghiệm thu. File và chữ ký hàm được agent viết vào spec lúc mở chặng và người duyệt (`process/PROCESS.md` mục 5) |
+| 0 to 3 | Complete: each task has files, a contract, and tests |
+| 4 to 9 | Each task has a goal, the documentation sections to read, and acceptance criteria. The agent writes the files and function signatures into the spec when the stage opens, and the human approves them (`process/PROCESS.md` section 5) |
 
-Lý do: sau bốn chặng đầu (0 đến 3), code thật sẽ khác đi so với hình dung ban đầu. Viết chữ ký hàm cho chặng 7 ngay từ bây giờ là viết thứ chắc chắn phải sửa.
+Reason: after the first four stages (0 to 3), the real code will differ from what we imagine now. Writing function signatures for stage 7 today means writing something that will certainly have to be changed.
 
-## 3. Việc của người ở mỗi chặng
+## 3. The human's work at each stage
 
-| Lúc | Việc | Thời lượng ước chừng |
+| When | Task | Estimated time |
 |---|---|---|
-| Mở chặng | Đọc spec chặng, trả lời câu hỏi của agent, duyệt | Một buổi đọc |
-| Trong chặng | Trả lời khi agent dừng lại hỏi; duyệt `D-n` | Vài phút mỗi lần |
-| Đóng chặng | Đọc báo cáo đóng chặng và tối đa 5 file lõi; dùng prompt P8 để được giảng lại | Một đến hai buổi |
+| Opening a stage | Read the stage spec, answer the agent's questions, approve | One reading session |
+| During a stage | Answer when the agent stops to ask; approve `D-n` | A few minutes each time |
+| Closing a stage | Read the stage close report and at most 5 core files; use prompt P8 to get an explanation | One to two sessions |
 
-## 4. Máy cần cho từng chặng
+## 4. Machines needed for each stage
 
-| Chặng | Máy |
+| Stage | Machine |
 |---|---|
-| 0 đến 3 | WSL2 hoặc Linux bất kỳ. Không cần SSD riêng |
-| 4 đến 8 | Chạy được trên WSL2 để phát triển. Phép đo H2, H3, H4, H7, H8 nên chạy trên Linux trực tiếp trên máy |
-| 9 | Bắt buộc Linux trực tiếp trên máy, có một ổ hoặc một phân vùng SSD dành riêng |
+| 0 to 3 | WSL2 or any Linux. No dedicated SSD needed |
+| 4 to 8 | Can run on WSL2 for development. The measurements H2, H3, H4, H7, H8 should run on Linux directly on the machine |
+| 9 | Linux directly on the machine is required, with a drive or a partition of SSD dedicated to it |
 
-Các phép đo từ chặng 4 đến 8 nên chạy trên Linux trực tiếp; ở chặng 9 là bắt buộc.
+Measurements from stage 4 to stage 8 should run on Linux directly; at stage 9 this is required.
 
-## 5. Việc để sau
+## 5. Deferred work
 
-Không thuộc chặng nào. Chỉ làm khi mười chặng trên đã đóng, và mỗi việc cần một `D-n` để đưa vào.
+This belongs to no stage. Do it only after the ten stages above are closed, and each item needs a `D-n` to be included.
 
-- Chỉ mục nguội trên SSD cho bản ghi nhỏ.
-- Lệnh đọc-sửa-ghi (tăng số, so rồi đổi).
-- Cổng tương thích RESP để mượn công cụ đo của Redis.
-- Nhân bản bằng Raft.
-- Dòng ghi theo FDP trên ổ có hỗ trợ.
-- Gộp các lần đọc nguội trùng key.
-- Chia lớp TTL trong RAM.
-- Checkpoint chỉ ghi trang đã đổi.
-- Sửa tại chỗ trong RAM cho bản ghi cache cùng cỡ.
-- Gộp fsync giữa các shard trên ổ phổ thông.
+- Cold index on SSD for small records.
+- Read-modify-write commands (increment, compare-and-swap).
+- RESP compatibility gateway, to borrow Redis benchmarking tools.
+- Replication with Raft.
+- FDP-based write streams on drives that support it.
+- Coalescing duplicate cold reads of the same key.
+- Splitting TTL classes in RAM.
+- Checkpoints that write only changed pages.
+- In-place update in RAM for cache records of the same size.
+- Merging fsync across shards on commodity drives.
 
-## 6. Nhật ký đóng chặng
+## 6. Stage close log
 
-Agent thêm một dòng mỗi khi một chặng đóng.
+The agent adds one line each time a stage closes.
 
-| Chặng | Ngày đóng | Thẻ git | Báo cáo |
+| Stage | Closed on | Git tag | Report |
 |---|---|---|---|
 | 0 | 2026-12-25 | `stage-0` | `docs/reports/stage-0-close.md` |
 | 1 | 2026-12-25 | `stage-1` | `docs/reports/stage-1-close.md` |

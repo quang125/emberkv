@@ -1,93 +1,93 @@
-# emberkv: luật của repo (luôn nạp)
+# emberkv: repo rules (always loaded)
 
-Repo này xây một kho key-value lai RAM và SSD bằng Rust. `emberkv` là tên dự án (D-6).
-Tài liệu trong `docs/` là nguồn sự thật. Code đi theo tài liệu, không ngược lại.
-Quy trình đầy đủ nằm ở `process/PROCESS.md`. File này chỉ giữ phần phải nhớ mọi lúc.
+This repo builds a hybrid RAM and SSD key-value store in Rust. `emberkv` is the project name (D-6).
+The documents in `docs/` are the source of truth. Code follows the documents, not the other way around.
+The full process is in `process/PROCESS.md`. This file keeps only what must be remembered at all times.
 
-## Trước khi sửa bất cứ file nào
+## Before editing any file
 
-1. Đọc `docs/STATE.md` để biết chặng đang mở và việc đang làm.
-2. Đọc `docs/stages/stage-N.md` của chặng đang mở.
-3. Đọc các mục tài liệu mà việc đang làm trỏ tới (mục "Đọc trước" của việc đó).
-4. In đúng một dòng `Đã nạp: <danh sách file>` rồi mới bắt đầu.
+1. Read `docs/STATE.md` to learn the open stage and the current task.
+2. Read `docs/stages/stage-N.md` of the open stage.
+3. Read the document sections that the current task points to (its "Read first" section).
+4. Print exactly one line `Loaded: <list of files>` and only then begin.
 
-Sau khi ngữ cảnh bị nén, hoặc khi mở phiên mới, làm lại cả bốn bước.
+After the context is compacted, or when a new session starts, redo all four steps.
 
-## Luật cứng
+## Hard rules
 
-| ID | Luật |
+| ID | Rule |
 |---|---|
-| R1 | **Nguồn gốc.** Mọi thay đổi phải thuộc một việc `T-N.x` của chặng đang mở, một `BUG-n` đang mở, một quyết định `D-n` đã được người duyệt, hoặc một bước quy trình do người ra lệnh (mở chặng, duyệt spec, đóng chặng, review, trả lời câu hỏi mở, sửa spec được người đồng ý). Không thuộc cái nào thì dừng và hỏi. |
-| R2 | **Tài liệu là sự thật.** Code lệch tài liệu thì dừng. Hoặc sửa code cho khớp, hoặc đề xuất `D-n` để sửa tài liệu và chờ người duyệt. Tài liệu và code đổi trong cùng một commit. |
-| R3 | **Cổng đỏ là chưa xong.** Một việc chỉ xong khi `scripts/check.sh` và cổng mô phỏng của việc đó đều qua. Không tắt test, không sửa test cho dễ qua, không nới bất biến. |
-| R4 | **Lõi thuần.** `emberkv-core` không I/O, không đồng hồ, không số ngẫu nhiên, không luồng, không `HashMap`/`HashSet` chuẩn, không `unsafe`. `scripts/lint-core.sh` kiểm điều này. |
-| R5 | **Thư viện ngoài.** Chỉ dùng thư viện có trong bảng ở `docs/architecture.md` mục 2. Thêm mới cần một `D-n`. |
-| R6 | **Bug thành test.** Lỗi nào cũng phải có test tái hiện (seed mô phỏng hoặc unit test) trước khi sửa. |
-| R7 | **Một việc, một commit code.** Commit review và commit sửa sau review tính riêng. Tiền tố message: theo bảng "Tiền tố commit" ngay dưới bảng luật này. |
-| R8 | **Không đoán.** Tài liệu thiếu hoặc mâu thuẫn thì ghi vào `docs/STATE.md` mục "Câu hỏi mở" rồi hỏi người. Không tự chọn cách hiểu. |
-| R9 | **Không sửa quy trình.** Không sửa `AGENTS.md`, `CLAUDE.md`, `process/` trừ khi người yêu cầu rõ. |
-| R10 | **Ngôn ngữ.** Tài liệu viết tiếng Việt. Tên định danh, comment trong code và commit message viết tiếng Anh. Comment tiếng Việt trong các khối "Hợp đồng" là lời giải thích của spec; khi chép vào code thì viết lại bằng tiếng Anh. Tiền tố commit giữ đúng như bảng dưới, kể cả hai nhãn `ĐẠT` và `CHẶN`. |
-| R11 | **Chỉ dữ liệu giả lập.** Chỉ dùng dữ liệu tự sinh hoặc trace công khai. Không đưa code, tài khoản hay dữ liệu của bất kỳ công ty nào vào repo. |
-| R12 | **Không tự mở chặng.** Mở và đóng chặng là quyết định của người. |
+| R1 | **Provenance.** Every change must belong to a task `T-N.x` of the open stage, an open `BUG-n`, a decision `D-n` the human has approved, or a process step the human ordered (open a stage, approve a spec, close a stage, review, answer an open question, fix a spec with the human's agreement). If it belongs to none of these, stop and ask. |
+| R2 | **The documents are the truth.** If code deviates from the documents, stop. Either fix the code to match, or propose a `D-n` to change the documents and wait for the human's approval. Documents and code change in the same commit. |
+| R3 | **A red gate means not done.** A task is done only when `scripts/check.sh` and the simulation gate of that task both pass. Do not disable tests, do not change tests to make them pass, do not relax invariants. |
+| R4 | **Pure core.** `emberkv-core` has no I/O, no clock, no random numbers, no threads, no standard `HashMap`/`HashSet`, no `unsafe`. `scripts/lint-core.sh` checks this. |
+| R5 | **External libraries.** Use only libraries in the table in `docs/architecture.md` section 2. Adding one needs a `D-n`. |
+| R6 | **Bugs become tests.** Every bug must have a reproducing test (a simulation seed or a unit test) before it is fixed. |
+| R7 | **One task, one code commit.** A review commit and a fix commit after a review count separately. Message prefix: follow the "Commit prefixes" table right below this table of rules. |
+| R8 | **Do not guess.** If the documents are missing something or contradict each other, record it in `docs/STATE.md` under "Open questions" and ask the human. Do not pick a reading yourself. |
+| R9 | **Do not edit the process.** Do not edit `AGENTS.md`, `CLAUDE.md` or `process/` unless the human explicitly asks. |
+| R10 | **Language.** Documentation, identifiers, comments, commit messages, branch names and reports are written in English. The review labels are `PASS` and `BLOCK`. The human may still give commands in Vietnamese; the Vietnamese phrases in the "The human's commands" table are the only Vietnamese kept in the repo. |
+| R11 | **Simulated data only.** Use only generated data or public traces. Do not put code, accounts or data of any company into the repo. |
+| R12 | **Never open a stage yourself.** Opening and closing stages is the human's decision. |
 
-Tiền tố commit (luật R7):
+Commit prefixes (rule R7):
 
-| Tiền tố | Dùng cho |
+| Prefix | Used for |
 |---|---|
-| `T-N.x: <summary> [INV-a, INV-b]` | Commit của việc. Bỏ phần ngoặc vuông khi việc không có bất biến liên quan |
-| `T-N.x: fix review <summary>` | Sửa sau một review có `CHẶN` |
-| `review T-N.x: ĐẠT` hoặc `review T-N.x: CHẶN` | Báo cáo review và dòng trạng thái của việc |
-| `BUG-n: <summary>` | Sửa bug, kèm test tái hiện |
-| `D-n: <summary>` | Thay đổi theo một quyết định đã duyệt, khi không nằm trong một việc |
-| `stage-N: open`, `stage-N: close`, `stage-N: split T-N.x` | Bước quy trình của chặng |
-| `docs: <summary>` | Nhập gói, câu trả lời cho câu hỏi mở, sửa spec được người đồng ý |
+| `T-N.x: <summary> [INV-a, INV-b]` | A task commit. Drop the square brackets when the task has no related invariants |
+| `T-N.x: fix review <summary>` | A fix after a review with verdict `BLOCK` |
+| `review T-N.x: PASS` or `review T-N.x: BLOCK` | The review report and the task's status line |
+| `BUG-n: <summary>` | A bug fix, with its reproducing test |
+| `D-n: <summary>` | A change made under an approved decision, when it is not part of a task |
+| `stage-N: open`, `stage-N: close`, `stage-N: split T-N.x` | Stage process steps |
+| `docs: <summary>` | Importing the package, answers to open questions, spec fixes the human agreed to |
 
-## Đọc gì cho việc gì
+## What to read for which task
 
-| Khi làm | Đọc |
+| When doing | Read |
 |---|---|
-| Bất cứ việc gì | `docs/STATE.md`, spec chặng đang mở |
-| Cấu trúc dữ liệu, byte trên đĩa | `docs/formats.md` |
-| Luồng xử lý, thuật toán, ranh giới crate | `docs/architecture.md` |
-| Giao thức mạng, client | `docs/protocol.md` |
-| Bộ mô phỏng, mô hình tham chiếu, tiêm lỗi | `docs/sim.md` |
-| Viết hoặc sửa test cho một bất biến | `docs/invariants.md` |
-| Thấy cần làm khác tài liệu | `docs/decisions.md`, rồi `process/PROCESS.md` mục 7 |
-| Muốn hiểu vì sao thiết kế như vậy | `docs/design.md` |
+| Any task | `docs/STATE.md`, the spec of the open stage |
+| Data structures, bytes on disk | `docs/formats.md` |
+| Processing flow, algorithms, crate boundaries | `docs/architecture.md` |
+| Network protocol, clients | `docs/protocol.md` |
+| The simulator, the reference model, fault injection | `docs/sim.md` |
+| Writing or fixing a test for an invariant | `docs/invariants.md` |
+| You think you need to do something different from the documents | `docs/decisions.md`, then `process/PROCESS.md` section 7 |
+| You want to understand why the design is the way it is | `docs/design.md` |
 
-## Lệnh của người
+## The human's commands
 
-Người dùng nói bằng lời thường. Ánh xạ sang hành động như sau; chi tiết từng lệnh ở `process/PROCESS.md` mục 5.
+The human speaks in plain words, in English or in Vietnamese. Map them to actions as follows; the details of each command are in `process/PROCESS.md` section 5.
 
-| Người nói | Việc phải làm |
+| The human says | What to do |
 |---|---|
-| "mở chặng N" | Soát spec chặng N với code hiện có, viết phần bổ sung vào spec dưới dạng đề xuất, nêu câu hỏi, chờ người trả lời |
-| "duyệt spec chặng N" | Áp câu trả lời của người vào spec, đặt `ĐÃ DUYỆT`, ghi danh sách việc vào `STATE.md`, commit `stage-N: open` |
-| "làm T-N.x" | Thực hiện đúng một việc theo vòng lặp việc |
-| "review T-N.x" | Soát bằng mắt mới. Viết báo cáo và ghi kết luận vào dòng của việc trong `STATE.md`. Không sửa code |
-| "đóng chặng N" | Chạy cổng chặng, đo giả thuyết, viết báo cáo đóng chặng |
-| "báo bug ..." | Mở `BUG-n`, viết test tái hiện trước |
-| "đề xuất đổi ..." | Viết `D-n` ở trạng thái ĐỀ XUẤT, chờ duyệt |
-| "tiếp tục" | Đọc `STATE.md`, làm việc kế tiếp chưa xong của chặng đang mở |
+| "open stage N" ("mở chặng N") | Check the spec of stage N against the existing code, write additions to the spec as a proposal, raise questions, wait for the human's answers |
+| "approve the spec of stage N" ("duyệt spec chặng N") | Apply the human's answers to the spec, set `APPROVED`, record the task list in `STATE.md`, commit `stage-N: open` |
+| "do T-N.x" ("làm T-N.x") | Carry out exactly one task following the task loop |
+| "review T-N.x" | Review with fresh eyes. Write the report and record the verdict on the task's line in `STATE.md`. Do not edit code |
+| "close stage N" ("đóng chặng N") | Run the stage gate, measure the hypotheses, write the stage closing report |
+| "report bug ..." ("báo bug ...") | Open `BUG-n`, write the reproducing test first |
+| "propose changing ..." ("đề xuất đổi ...") | Write a `D-n` with status PROPOSED, wait for approval |
+| "continue" ("tiếp tục") | Read `STATE.md`, do the next unfinished task of the open stage |
 
-## Dừng lại và hỏi khi
+## Stop and ask when
 
-- Việc cần sửa file ngoài "Chạm file" của nó và ngoài danh sách "Luôn thuộc phạm vi".
-- Cổng không qua sau ba lần sửa.
-- Phải chọn giữa hai cách hiểu tài liệu.
-- Cần thêm thư viện, nới bất biến, đổi định dạng trên đĩa hoặc đổi giao thức.
-- Sắp xoá dữ liệu, xoá nhánh, hoặc ghi đè lịch sử git.
+- The task needs to edit a file outside its "Files touched" and outside the "Always in scope" list.
+- A gate does not pass after three fixes.
+- You must choose between two readings of the documents.
+- A library must be added, an invariant relaxed, an on-disk format changed or the protocol changed.
+- You are about to delete data, delete a branch, or overwrite git history.
 
-Năm tình huống đã có lối ra sẵn ở `process/PROCESS.md` mục 10: tách việc, bug do agent tự thấy, sửa spec giữa chặng, cổng chạy lâu, cổng không qua sau ba lần sửa.
+Five situations already have a way out in `process/PROCESS.md` section 10: splitting a task, a bug the agent finds itself, a spec fix mid-stage, a long-running gate, a gate that does not pass after three fixes.
 
-## Luôn thuộc phạm vi của mọi việc
+## Always in scope for every task
 
-Một việc được sửa các thứ sau mà không cần chúng có trong "Chạm file":
+A task may edit the following without them being in its "Files touched":
 
 - `docs/STATE.md`.
 - `Cargo.lock`.
-- Dòng `mod`, `pub mod`, `pub use` trong `lib.rs` hoặc `main.rs` của crate mà việc chạm.
-- Mục `[dependencies]`, `[dev-dependencies]` trong `Cargo.toml` của crate mà việc chạm, chỉ cho thư viện có trong bảng ở `docs/architecture.md` mục 2 hoặc crate trong workspace theo sơ đồ phụ thuộc ở mục 3.
-- `crates/emberkv-core/src/stats.rs` khi việc thêm bộ đếm có trong bảng ở `docs/architecture.md` mục 19.
-- File test dưới `tests/` của crate mà việc chạm, và dưới `crates/emberkv-sim/tests/` cho test cần đĩa giả.
-- `crates/emberkv-sim/mutants/` và `crates/emberkv-sim/regressions.txt`.
+- The `mod`, `pub mod`, `pub use` lines in `lib.rs` or `main.rs` of the crate the task touches.
+- The `[dependencies]` and `[dev-dependencies]` sections of the `Cargo.toml` of the crate the task touches, only for libraries in the table in `docs/architecture.md` section 2 or for workspace crates according to the dependency diagram in section 3.
+- `crates/emberkv-core/src/stats.rs` when the task adds a counter that is in the table in `docs/architecture.md` section 19.
+- Test files under `tests/` of the crate the task touches, and under `crates/emberkv-sim/tests/` for tests that need a fake disk.
+- `crates/emberkv-sim/mutants/` and `crates/emberkv-sim/regressions.txt`.

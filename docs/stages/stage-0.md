@@ -1,166 +1,166 @@
-# Chặng 0: Môi trường và khung repo
+# Stage 0: Environment and repo skeleton
 
-Trạng thái spec: ĐÃ DUYỆT
+Spec status: APPROVED
 
-## Mục tiêu
+## Goal
 
-Có một workspace Rust rỗng build được, đúng bố cục ở `architecture.md` mục 3, cùng các script cổng. Sau chặng này, mọi việc về sau đều đi qua cùng một bộ cổng.
+An empty Rust workspace that builds, laid out as in `architecture.md` section 3, together with the gate scripts. After this stage, every later task goes through the same set of gates.
 
-## Phạm vi
+## Scope
 
-- Làm: môi trường, git, workspace, lint cho lõi, script cổng.
-- Không làm: bất kỳ logic nào của kho.
+- In: environment, git, workspace, lint for the core, gate scripts.
+- Out: any logic of the store.
 
-## Kiểm môi trường
+## Environment check
 
-Chạy từng lệnh và ghi kết quả. Lệnh nào không đạt thì dừng và báo.
+Run each command and record the result. If a command does not pass, stop and report.
 
-| Lệnh | Cần thấy |
+| Command | Expected |
 |---|---|
-| `uname -sr` | `Linux`, phiên bản từ 6.1 |
-| `cat /etc/os-release` | Tên bản phân phối (Ubuntu 22.04 trở lên là đủ; xem ghi chú về kernel) |
-| `nproc` | Từ 4 |
-| `grep MemTotal /proc/meminfo` | Từ 7 500 000 kB |
-| `df -h .` | Còn từ 20 GB |
-| `git --version` | Có git |
-| `git config user.name && git config user.email` | Cả hai có giá trị |
-| `gcc --version` | Có trình biên dịch C (gói `build-essential`) |
-| `rustup --version` | Có rustup |
-| `rustc --version && cargo --version` | Có Rust stable |
-| `cargo fmt --version && cargo clippy --version` | Có rustfmt và clippy |
-| `cargo search xxhash-rust --limit 1` | In được một dòng kết quả (máy tới được crates.io) |
-| `cat /proc/sys/kernel/io_uring_disabled` | `0`, hoặc file không tồn tại |
-| `pwd` | Không nằm dưới `/mnt/` (trên WSL2, repo phải ở trong hệ file của Linux) |
+| `uname -sr` | `Linux`, version 6.1 or later |
+| `cat /etc/os-release` | The distribution name (Ubuntu 22.04 or later is enough; see the note on the kernel) |
+| `nproc` | 4 or more |
+| `grep MemTotal /proc/meminfo` | 7,500,000 kB or more |
+| `df -h .` | 20 GB or more free |
+| `git --version` | git is present |
+| `git config user.name && git config user.email` | Both have values |
+| `gcc --version` | A C compiler is present (package `build-essential`) |
+| `rustup --version` | rustup is present |
+| `rustc --version && cargo --version` | Rust stable is present |
+| `cargo fmt --version && cargo clippy --version` | rustfmt and clippy are present |
+| `cargo search xxhash-rust --limit 1` | Prints one result line (the machine can reach crates.io) |
+| `cat /proc/sys/kernel/io_uring_disabled` | `0`, or the file does not exist |
+| `pwd` | Not under `/mnt/` (on WSL2, the repo must be in the Linux file system) |
 
-Ghi chú:
+Notes:
 
-- RAM: trên WSL2, tăng bằng `memory=` trong `%UserProfile%\.wslconfig`.
-- Kernel: Ubuntu 22.04 cài trực tiếp trên máy cần kernel HWE từ 6.1.
+- RAM: on WSL2, raise it with `memory=` in `%UserProfile%\.wslconfig`.
+- Kernel: Ubuntu 22.04 installed directly on the machine needs the HWE kernel, version 6.1 or later.
 
-Thiếu gì thì dừng và báo người. Lệnh cài cần `sudo` nên do người chạy; chúng nằm ở `README.md`, bước 1.
+If anything is missing, stop and report to the human. Install commands need `sudo`, so the human runs them; they are in `README.md`, step 1.
 
-## Ngoại lệ của chặng 0
+## Exceptions for stage 0
 
-Chặng này dựng chính bộ cổng, nên vài bước của vòng lặp việc (`process/PROCESS.md` mục 4.2) chưa áp dụng được cho các việc đầu.
+This stage builds the gates themselves, so some steps of the task loop (`process/PROCESS.md` section 4.2) cannot yet be applied to the first tasks.
 
-- Chặng 0 đã mở sẵn trong `docs/STATE.md`. Không có commit `stage-0: open`.
-- "Test" của việc chặng 0 là các lệnh trong Nghiệm thu. Chạy từng lệnh và dán kết quả vào báo cáo việc. Bước 3 của vòng lặp (viết test trước) không áp dụng cho chặng này.
-- T-0.1 và T-0.2 chạy trước khi có cổng, nên bỏ bước 5 của vòng lặp (chạy `scripts/check.sh` và `scripts/sim.sh quick`).
-- T-0.3 chạy khi `scripts/check.sh` và `scripts/sim.sh` chưa có. Ở bước 5 nó chỉ chạy các lệnh trong Nghiệm thu của mình. Phiên review T-0.3 cũng chạy lại đúng các lệnh đó và ghi kết quả vào dòng "Cổng chạy lại" của báo cáo.
-- Với ba việc này, luật R3 áp cho các lệnh trong Nghiệm thu: còn lệnh trượt thì việc chưa xong. Từ T-0.4, vòng lặp chạy đủ bước 5.
-- T-0.1 không có commit riêng, vì lúc đó chưa có repo git.
-- Commit đầu tiên của repo có message `docs: import handoff package`. Nó chứa gói nguyên trạng cộng `docs/reports/env.md` và phần `docs/STATE.md` mà T-0.1 đã ghi. Commit thứ hai là `T-0.2: …`.
+- Stage 0 is already open in `docs/STATE.md`. There is no commit `stage-0: open`.
+- The "tests" of a stage 0 task are the commands in its Acceptance. Run each command and paste the result into the task report. Step 3 of the loop (write the test first) does not apply to this stage.
+- T-0.1 and T-0.2 run before the gates exist, so step 5 of the loop (run `scripts/check.sh` and `scripts/sim.sh quick`) is skipped.
+- T-0.3 runs when `scripts/check.sh` and `scripts/sim.sh` do not exist yet. At step 5 it runs only the commands in its own Acceptance. The review session for T-0.3 also reruns exactly those commands and records the results in the "Gates rerun" line of the report.
+- For these three tasks, rule R3 applies to the commands in the Acceptance: while any command fails, the task is not done. From T-0.4 on, the loop runs step 5 in full.
+- T-0.1 has no commit of its own, because there is no git repo yet.
+- The first commit of the repo has the message `docs: import handoff package`. It contains the package as is, plus `docs/reports/env.md` and the part of `docs/STATE.md` that T-0.1 wrote. The second commit is `T-0.2: …`.
 
-## Việc
+## Tasks
 
-### T-0.1 Kiểm môi trường và ghi lại
+### T-0.1 Check the environment and record it
 
-- **Mục tiêu:** Biết chắc máy đủ điều kiện, và có một bản ghi để đối chiếu về sau.
-- **Đọc trước:** mục "Kiểm môi trường" ở trên.
-- **Chạm file:** `docs/reports/env.md`.
-- **Hợp đồng:**
-  - `env.md` là một bảng: lệnh, kết quả nguyên văn, đạt hay không.
-  - Các câu hỏi còn mở sau prompt P0 được ghi vào `docs/STATE.md`, mục "Câu hỏi mở".
-- **Nghiệm thu:**
-  1. Mọi dòng của bảng kiểm môi trường đều có kết quả.
-  2. Không dòng nào "không đạt". Nếu có thì việc dừng ở đây.
-- **Bất biến liên quan:** không có.
-- **Review:** không cần.
-- **Phụ thuộc:** không có.
+- **Goal:** Be sure the machine qualifies, and have a record to compare against later.
+- **Read first:** the section "Environment check" above.
+- **Files touched:** `docs/reports/env.md`.
+- **Contract:**
+  - `env.md` is a table: command, result verbatim, passed or not.
+  - Questions still open after prompt P0 are recorded in `docs/STATE.md`, section "Open questions".
+- **Acceptance:**
+  1. Every row of the environment check table has a result.
+  2. No row is "not passed". If one is, the task stops here.
+- **Invariants:** none.
+- **Review:** not needed.
+- **Depends on:** none.
 
-### T-0.2 Khởi tạo repo và workspace
+### T-0.2 Initialize the repo and workspace
 
-- **Mục tiêu:** Workspace gồm chín crate rỗng, đúng tên và đúng phụ thuộc.
-- **Đọc trước:** `architecture.md` mục 2 và 3.
-- **Chạm file:** `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.gitignore`, `crates/*/Cargo.toml`, `crates/*/src/lib.rs`, và `src/main.rs` của ba crate chương trình.
-- **Hợp đồng:**
-  - `git init`, nhánh `main`. Commit đầu tiên theo mục "Ngoại lệ của chặng 0": gói tài liệu, chưa có code.
-  - `Cargo.toml` ở gốc là một workspace không có crate gốc, có `resolver = "2"`.
-  - `rust-toolchain.toml` ghim đúng phiên bản stable đang cài (`channel = "<x.y.z>"`), kèm `components = ["rustfmt", "clippy"]`.
-  - Crate thư viện: `emberkv-buf`, `emberkv-hash`, `emberkv-core`, `emberkv-proto`, `emberkv-uring`, `emberkv-client`. Crate chương trình: `emberkv-sim`, `emberkv-server`, `emberkv-bench`.
-  - Mọi crate có `Cargo.toml` và `src/lib.rs`. Riêng ba crate chương trình có thêm `src/main.rs`.
-  - `emberkv-sim` có `src/lib.rs` chứa mọi module (`pub mod …`) và `src/main.rs` chỉ phân tích dòng lệnh rồi gọi vào thư viện. `emberkv-server` và `emberkv-bench` cũng theo dạng đó (lib và main mỏng) để test tích hợp gọi được.
-  - Phụ thuộc giữa các crate đúng sơ đồ ở `architecture.md` mục 3. Phần sơ đồ ghi "từ chặng 9" chưa thêm. Chưa thêm thư viện ngoài nào.
-  - `crates/emberkv-core/src/lib.rs` có `#![forbid(unsafe_code)]`. `crates/emberkv-server/src/lib.rs` và `crates/emberkv-server/src/main.rs` cũng vậy.
-  - `[workspace.lints]` bật `clippy::all` ở mức cảnh báo; mọi crate kế thừa.
-  - `[profile.release]` có `debug = true` và `overflow-checks = true`. `[profile.dev]` có `opt-level = 1`: `cargo test` chạy trước mỗi commit, và nhiều test ở chặng 1, 2 tính CRC hàng trăm MB.
-  - `.gitignore` có `target/`, `*.dat`, `data/`, `traces/`.
-  - `Cargo.lock` được commit.
-- **Nghiệm thu:**
-  1. `cargo build --workspace` qua, không cảnh báo.
-  2. `cargo test --workspace` qua (chưa có test nào).
-  3. `cargo fmt --all -- --check` và `cargo clippy --workspace --all-targets -- -D warnings` qua.
-  4. `cargo tree -p emberkv-core` không chứa `emberkv-uring`, `emberkv-sim`, `emberkv-proto`.
-  5. Sau commit của việc này, `git log --oneline` có đúng hai dòng: `docs: import handoff package`, rồi `T-0.2: …`.
-- **Bất biến liên quan:** INV-14.
-- **Review:** không cần.
-- **Phụ thuộc:** T-0.1.
+- **Goal:** A workspace of nine empty crates, with the right names and dependencies.
+- **Read first:** `architecture.md` sections 2 and 3.
+- **Files touched:** `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.gitignore`, `crates/*/Cargo.toml`, `crates/*/src/lib.rs`, and `src/main.rs` of the three program crates.
+- **Contract:**
+  - `git init`, branch `main`. The first commit follows the section "Exceptions for stage 0": the documentation package, no code yet.
+  - `Cargo.toml` at the root is a workspace with no root crate, with `resolver = "2"`.
+  - `rust-toolchain.toml` pins the exact stable version that is installed (`channel = "<x.y.z>"`), with `components = ["rustfmt", "clippy"]`.
+  - Library crates: `emberkv-buf`, `emberkv-hash`, `emberkv-core`, `emberkv-proto`, `emberkv-uring`, `emberkv-client`. Program crates: `emberkv-sim`, `emberkv-server`, `emberkv-bench`.
+  - Every crate has `Cargo.toml` and `src/lib.rs`. The three program crates also have `src/main.rs`.
+  - `emberkv-sim` has `src/lib.rs` containing all modules (`pub mod …`) and `src/main.rs` that only parses the command line and then calls into the library. `emberkv-server` and `emberkv-bench` follow the same form (a library and a thin main) so that integration tests can call them.
+  - Dependencies between crates match the diagram in `architecture.md` section 3. The parts of the diagram marked "from stage 9" are not added yet. No external library is added yet.
+  - `crates/emberkv-core/src/lib.rs` has `#![forbid(unsafe_code)]`. So do `crates/emberkv-server/src/lib.rs` and `crates/emberkv-server/src/main.rs`.
+  - `[workspace.lints]` enables `clippy::all` at warning level; every crate inherits it.
+  - `[profile.release]` has `debug = true` and `overflow-checks = true`. `[profile.dev]` has `opt-level = 1`: `cargo test` runs before every commit, and many tests in stages 1 and 2 compute CRC over hundreds of MB.
+  - `.gitignore` has `target/`, `*.dat`, `data/`, `traces/`.
+  - `Cargo.lock` is committed.
+- **Acceptance:**
+  1. `cargo build --workspace` passes, with no warnings.
+  2. `cargo test --workspace` passes (there are no tests yet).
+  3. `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass.
+  4. `cargo tree -p emberkv-core` does not contain `emberkv-uring`, `emberkv-sim`, `emberkv-proto`.
+  5. After the commit of this task, `git log --oneline` has exactly two lines: `docs: import handoff package`, then `T-0.2: …`.
+- **Invariants:** INV-14.
+- **Review:** not needed.
+- **Depends on:** T-0.1.
 
-### T-0.3 Lint cho lõi
+### T-0.3 Lint for the core
 
-- **Mục tiêu:** Máy kiểm luật R4, không dựa vào việc agent tự giác.
-- **Đọc trước:** `invariants.md` INV-14.
-- **Chạm file:** `scripts/lint-core.sh`.
-- **Hợp đồng:**
-  - Script bắt đầu bằng `set -euo pipefail` và chạy được từ bất kỳ thư mục nào trong repo.
-  - Quét mọi file `.rs` dưới `crates/emberkv-core/src`. Trượt nếu thấy một trong các chuỗi: `std::fs`, `std::net`, `std::thread`, `std::time::Instant`, `std::time::SystemTime`, `HashMap`, `HashSet`, `rand::`, và từ `unsafe` đứng riêng (không tính chuỗi `unsafe_code` trong `#![forbid(unsafe_code)]`).
-  - Bỏ qua dòng chú thích bắt đầu bằng `//`.
-  - Kiểm thêm: `crates/emberkv-core/Cargo.toml` chỉ phụ thuộc `emberkv-buf` và `emberkv-hash`. Phép kiểm tính cả `[dev-dependencies]` và `[build-dependencies]`.
-  - `scripts/lint-core.sh --self-test`: tạo một file tạm trong thư mục tạm của hệ thống cho từng chuỗi cấm, chạy phần quét trên nó, và xác nhận phần quét trượt. In `LINT SELF-TEST OK`.
-  - Khi qua, dòng cuối: `LINT OK`.
-- **Nghiệm thu:**
-  1. `scripts/lint-core.sh` in `LINT OK` trên repo hiện tại.
-  2. `scripts/lint-core.sh --self-test` in `LINT SELF-TEST OK`.
-  3. Thêm tạm `use std::collections::HashMap;` vào `crates/emberkv-core/src/lib.rs` thì `scripts/lint-core.sh` chạy trực tiếp trượt; bỏ đi thì qua.
-- **Bất biến liên quan:** INV-14.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-0.2.
+- **Goal:** A machine checks rule R4, without relying on the agent's own discipline.
+- **Read first:** `invariants.md` INV-14.
+- **Files touched:** `scripts/lint-core.sh`.
+- **Contract:**
+  - The script starts with `set -euo pipefail` and runs from any directory in the repo.
+  - It scans every `.rs` file under `crates/emberkv-core/src`. It fails if it finds one of these strings: `std::fs`, `std::net`, `std::thread`, `std::time::Instant`, `std::time::SystemTime`, `HashMap`, `HashSet`, `rand::`, and the word `unsafe` standing alone (the string `unsafe_code` in `#![forbid(unsafe_code)]` does not count).
+  - Comment lines that start with `//` are skipped.
+  - One more check: `crates/emberkv-core/Cargo.toml` depends only on `emberkv-buf` and `emberkv-hash`. The check includes `[dev-dependencies]` and `[build-dependencies]`.
+  - `scripts/lint-core.sh --self-test`: for each forbidden string, it creates a temporary file in the system temporary directory, runs the scan on it, and confirms that the scan fails. It prints `LINT SELF-TEST OK`.
+  - On success, the last line is: `LINT OK`.
+- **Acceptance:**
+  1. `scripts/lint-core.sh` prints `LINT OK` on the current repo.
+  2. `scripts/lint-core.sh --self-test` prints `LINT SELF-TEST OK`.
+  3. Temporarily add `use std::collections::HashMap;` to `crates/emberkv-core/src/lib.rs`; then `scripts/lint-core.sh`, run directly, fails; remove it and it passes.
+- **Invariants:** INV-14.
+- **Review:** required.
+- **Depends on:** T-0.2.
 
-### T-0.4 Script cổng
+### T-0.4 Gate scripts
 
-- **Mục tiêu:** Ba script còn lại của bộ cổng. Cùng `scripts/lint-core.sh` của T-0.3, mọi việc về sau dùng chúng làm cổng.
-- **Đọc trước:** `process/PROCESS.md` mục 3; `sim.md` mục 7.
-- **Chạm file:** `scripts/check.sh`, `scripts/sim.sh`, `scripts/bench.sh`, `crates/emberkv-sim/regressions.txt`, `crates/emberkv-sim/src/lib.rs`, `crates/emberkv-sim/src/main.rs`.
-- **Hợp đồng:**
-  - Mọi script bắt đầu bằng `set -euo pipefail` và chạy được từ bất kỳ thư mục nào trong repo.
-  - `check.sh` chạy lần lượt: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace`; `scripts/lint-core.sh`. Dừng ở lệnh đầu tiên trượt. Dòng cuối khi qua: `CHECK OK`.
-  - `sim.sh quick|full` gọi `cargo run --release -p emberkv-sim -- ...`. Hợp đồng đầy đủ của script nằm ở `sim.md` mục 7. Ở chặng 0 chưa có bộ mô phỏng, nên cả `quick` lẫn `full` chỉ chạy `emberkv-sim --regressions`. Dòng cuối khi qua: `SIM OK <tổng số seed đã chạy>`. Phần còn lại của script do T-1.10 viết.
-  - Ở chặng 0, `emberkv-sim` chỉ hiểu `--regressions`: đọc `regressions.txt`, bỏ dòng trống và dòng bắt đầu bằng `#`, in dòng cuối `PASS <số seed đã đọc>`, thoát 0. `sim.sh` cộng các số ở các dòng `PASS` thành con số trong dòng `SIM OK`. Phần đọc file nằm trong `src/lib.rs`; `src/main.rs` chỉ phân tích dòng lệnh rồi gọi vào thư viện.
-  - `bench.sh <tên>` in `chưa có phép đo nào` và thoát với mã 2. Về sau mỗi phép đo thêm một tên; script chỉ in số đo được, không tự so với ngưỡng.
-  - `regressions.txt` có một dòng chú thích mô tả định dạng: `<seed> <kịch bản> # <BUG-n hoặc ghi chú>`.
-- **Nghiệm thu:**
-  1. `scripts/check.sh` in `CHECK OK`.
-  2. Cố ý làm sai định dạng một file thì `check.sh` thoát khác 0; sửa lại thì qua.
-  3. `scripts/sim.sh quick` in `SIM OK 0`.
-- **Bất biến liên quan:** không có.
-- **Review:** không cần.
-- **Phụ thuộc:** T-0.3.
+- **Goal:** The three remaining scripts of the gate set. Together with `scripts/lint-core.sh` from T-0.3, every later task uses them as gates.
+- **Read first:** `process/PROCESS.md` section 3; `sim.md` section 7.
+- **Files touched:** `scripts/check.sh`, `scripts/sim.sh`, `scripts/bench.sh`, `crates/emberkv-sim/regressions.txt`, `crates/emberkv-sim/src/lib.rs`, `crates/emberkv-sim/src/main.rs`.
+- **Contract:**
+  - Every script starts with `set -euo pipefail` and runs from any directory in the repo.
+  - `check.sh` runs in order: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace`; `scripts/lint-core.sh`. It stops at the first command that fails. On success the last line is: `CHECK OK`.
+  - `sim.sh quick|full` calls `cargo run --release -p emberkv-sim -- ...`. The full contract of the script is in `sim.md` section 7. In stage 0 there is no simulator yet, so both `quick` and `full` run only `emberkv-sim --regressions`. On success the last line is: `SIM OK <total seeds run>`. The rest of the script is written by T-1.10.
+  - In stage 0, `emberkv-sim` understands only `--regressions`: it reads `regressions.txt`, skips blank lines and lines that start with `#`, prints the last line `PASS <seeds read>`, and exits 0. `sim.sh` adds up the numbers on the `PASS` lines to get the number in the `SIM OK` line. The file reading is in `src/lib.rs`; `src/main.rs` only parses the command line and then calls into the library.
+  - `bench.sh <name>` prints `no measurements yet` and exits with code 2. Later, each measurement adds a name; the script only prints the measured numbers and does not compare them with thresholds itself.
+  - `regressions.txt` has one comment line describing the format: `<seed> <scenario> # <BUG-n or note>`.
+- **Acceptance:**
+  1. `scripts/check.sh` prints `CHECK OK`.
+  2. Deliberately break the formatting of a file: `check.sh` exits non-zero; fix it and it passes.
+  3. `scripts/sim.sh quick` prints `SIM OK 0`.
+- **Invariants:** none.
+- **Review:** not needed.
+- **Depends on:** T-0.3.
 
-### T-0.5 Chạy thử một vòng quy trình
+### T-0.5 Dry run of one pass through the process
 
-- **Mục tiêu:** Chứng minh vòng lặp việc chạy được từ đầu tới cuối trước khi có code thật.
-- **Đọc trước:** `process/PROCESS.md` mục 4.2 và 6.
-- **Chạm file:** `README.md`, `docs/bugs/.gitkeep`.
-- **Hợp đồng:**
-  - Thêm vào `README.md` mục "Chạy cổng": ba lệnh `scripts/check.sh`, `scripts/sim.sh quick`, `scripts/sim.sh full`, mỗi lệnh một dòng giải thích.
-  - Tạo `docs/bugs/.gitkeep`. Thư mục `docs/reports/` đã có từ T-0.1.
-- **Nghiệm thu:**
-  1. `scripts/check.sh` và `scripts/sim.sh quick` qua.
-  2. Sau commit của việc này, `git log --oneline` cho thấy mỗi việc T-0.2 đến T-0.5 có đúng một commit mang tiền tố `T-0.x:` (không tính commit review và commit sửa sau review).
-  3. Sau commit đó, mọi việc của chặng 0 là `DONE` trong `docs/STATE.md`.
-- **Bất biến liên quan:** không có.
-- **Review:** không cần.
-- **Phụ thuộc:** T-0.4.
+- **Goal:** Prove that the task loop runs from start to end before there is real code.
+- **Read first:** `process/PROCESS.md` sections 4.2 and 6.
+- **Files touched:** `README.md`, `docs/bugs/.gitkeep`.
+- **Contract:**
+  - Add to `README.md` a section "Running the gates": the three commands `scripts/check.sh`, `scripts/sim.sh quick`, `scripts/sim.sh full`, each with a one-line explanation.
+  - Create `docs/bugs/.gitkeep`. The directory `docs/reports/` already exists since T-0.1.
+- **Acceptance:**
+  1. `scripts/check.sh` and `scripts/sim.sh quick` pass.
+  2. After the commit of this task, `git log --oneline` shows that each of the tasks T-0.2 to T-0.5 has exactly one commit with the prefix `T-0.x:` (review commits and post-review fix commits are not counted).
+  3. After that commit, every task of stage 0 is `DONE` in `docs/STATE.md`.
+- **Invariants:** none.
+- **Review:** not needed.
+- **Depends on:** T-0.4.
 
-## Cổng chặng
+## Stage gates
 
-- `scripts/check.sh` in `CHECK OK`.
-- `scripts/lint-core.sh --self-test` in `LINT SELF-TEST OK`.
-- `scripts/sim.sh quick` in `SIM OK 0`.
-- Review T-0.3 đạt.
+- `scripts/check.sh` prints `CHECK OK`.
+- `scripts/lint-core.sh --self-test` prints `LINT SELF-TEST OK`.
+- `scripts/sim.sh quick` prints `SIM OK 0`.
+- Review of T-0.3 is PASS.
 
-## Rủi ro và điều cần người quyết
+## Risks and decisions for the human
 
-- **Tên dự án.** Đã chốt là `emberkv` (D-6). Muốn đổi nữa thì đổi ngay trong chặng này, trước T-0.2.
-- **Kernel cũ hơn 6.1.** Trên WSL2 chạy `wsl --update` từ PowerShell rồi mở lại. Vẫn cũ thì dừng và báo.
-- **Repo nằm dưới `/mnt/c`.** Chuyển vào thư mục nhà của Linux trước khi làm tiếp.
+- **Project name.** It is settled as `emberkv` (D-6). To change it again, change it right away in this stage, before T-0.2.
+- **Kernel older than 6.1.** On WSL2, run `wsl --update` from PowerShell and reopen. If it is still old, stop and report.
+- **Repo under `/mnt/c`.** Move it into the Linux home directory before continuing.

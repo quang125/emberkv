@@ -1,53 +1,53 @@
-# Đóng chặng 3
+# Stage 3 close
 
-- **Commit cuối:** `d2cb99d` (trước commit `stage-3: close`)
-- **Ngày:** 2026-12-25
+- **Last commit:** `d2cb99d` (before the commit `stage-3: close`)
+- **Date:** 2026-12-25
 
-## Việc
-| Việc | Commit | Review |
+## Tasks
+| Task | Commit | Review |
 |---|---|---|
-| T-3.1 | `b8b2040` | ĐẠT ở lần 1 |
-| T-3.2 | `78cc7e6` | ĐẠT ở lần 1 |
-| T-3.3 | `3701bb6` | ĐẠT ở lần 1 |
-| T-3.4 | `2eaf176` | ĐẠT ở lần 1 |
-| T-3.5 | `a482b05` | ĐẠT ở lần 1 |
-| T-3.6 | `9e3ee8f` | không cần |
-| BUG-1, D-24 | `64f05c0` | ĐẠT (chung báo cáo review-T-3.5.md) |
-| D-25 | `1a2906a` | ĐẠT (chung báo cáo review-T-3.5.md) |
+| T-3.1 | `b8b2040` | PASS at round 1 |
+| T-3.2 | `78cc7e6` | PASS at round 1 |
+| T-3.3 | `3701bb6` | PASS at round 1 |
+| T-3.4 | `2eaf176` | PASS at round 1 |
+| T-3.5 | `a482b05` | PASS at round 1 |
+| T-3.6 | `9e3ee8f` | not needed |
+| BUG-1, D-24 | `64f05c0` | PASS (shared review report review-T-3.5.md) |
+| D-25 | `1a2906a` | PASS (shared review report review-T-3.5.md) |
 
-## Cổng
-Mô phỏng đủ chạy ở `9e3ee8f`. Từ đó tới `d2cb99d`, `emberkv-core` không đổi; thay đổi nằm ở bộ mô phỏng (phép kiểm superblock) và tài liệu, và được chạy lại với 3 000 seed `durable-basic` (`PASS 3000`).
+## Gates
+Full simulation ran at `9e3ee8f`. From there to `d2cb99d`, `emberkv-core` did not change; the changes are in the simulation (the superblock check) and the docs, and were rerun with 3,000 seeds of `durable-basic` (`PASS 3000`).
 
-| Cổng | Lệnh | Kết quả (dòng cuối của lệnh) |
+| Gate | Command | Result (last line of the command) |
 |---|---|---|
-| Kiểm nhanh | `scripts/check.sh` | `CHECK OK` |
-| Mô phỏng đủ | `scripts/sim.sh full` (`100000 durable-basic`, `20000 cache-ram`) | `SIM OK 120000` |
-| Lỗi cấy | `scripts/mutants.sh all` (gồm `T-3.5` 6/6) | `MUTANTS OK 10/10` |
-| Review T-3.1 đến T-3.5 | báo cáo review | ĐẠT |
+| Quick check | `scripts/check.sh` | `CHECK OK` |
+| Full simulation | `scripts/sim.sh full` (`100000 durable-basic`, `20000 cache-ram`) | `SIM OK 120000` |
+| Planted bugs | `scripts/mutants.sh all` (including `T-3.5` 6/6) | `MUTANTS OK 10/10` |
+| Review T-3.1 to T-3.5 | review report | PASS |
 
-## Phép đo
-Chặng 3 không có giả thuyết cần đo.
+## Measurements
+Stage 3 has no hypothesis to measure.
 
-## Lệch so với tài liệu
-- D-24: `crc` của bản ghi phủ thêm 8 byte thấp của `store_id`. Đây là thay đổi định dạng trên đĩa so với gói tài liệu ban đầu (`formats.md` mục 6). Phiên bản superblock và bản ghi giữ là 1 vì chưa có kho nào ngoài test. Người điều phối duyệt theo uỷ quyền; cần người xem lại.
-- D-25: khi chạy lại D0 mà thấy bằng chứng dữ liệu bền bị thiếu thì `Fatal`, thay vì coi là cuối log. Còn khoảng 3% số lần lật một bit ngẫu nhiên vẫn mất dữ liệu mà không báo (hỏng ở một, hai lần commit cuối, hoặc khi mọi commit sau đó kết thúc đúng đầu khối). Kho hỏng giữa log thì không mở được, và chưa có công cụ cắt log có chủ ý.
-- Ảnh của dòng CKPT không tính vào `ram_segs` (`architecture.md` mục 8.1); Hợp đồng T-3.1 đã sửa theo.
-- PUT bền gặp chỉ mục đầy lúc cài đặt là `Fatal`, không trả lời (D-22 đã ghi thêm).
-- `durable-basic`: 20% số seed dùng kho 24 segment, 15% số seed gửi 90% lệnh bền, để `ERR_FULL` vì hết SSD và vì hết RAM đều xảy ra. Tối đa 1 024 key mỗi nhóm.
+## Deviations from the documents
+- D-24: the record's `crc` now also covers the low 8 bytes of `store_id`. This is an on-disk format change compared with the original document package (`formats.md` section 6). The superblock and record format versions stay at 1, because no store exists outside tests. The coordinator approved this under delegated authority; it needs review by the human.
+- D-25: when replaying D0 shows evidence that durable data is missing, `Fatal` is raised instead of treating it as the end of the log. About 3% of random single-bit flips still lose data without a report (corruption in one or two of the last commits, or when every later commit ends exactly at the start of a block). A store corrupted in the middle of the log cannot be opened, and there is no tool yet for deliberately cutting the log.
+- The image of the CKPT line is not counted in `ram_segs` (`architecture.md` section 8.1); the T-3.1 contract was updated accordingly.
+- A durable PUT that finds the index full at install time is `Fatal` and gets no reply (added to D-22).
+- `durable-basic`: 20% of seeds use a store of 24 segments, and 15% of seeds send 90% durable commands, to make `ERR_FULL` occur both because the SSD ran out and because the RAM ran out. Up to 1,024 keys per class.
 
-## Bug của chặng
-| Bug | Trạng thái | Bất biến |
+## Bugs of the stage
+| Bug | Status | Invariant |
 |---|---|---|
-| BUG-1: byte trong value của client được nhận là bản ghi khi mở kho | ĐÃ SỬA (D-24) | INV-1, INV-6 |
+| BUG-1: bytes inside a client's value are read as a record when the store is opened | FIXED (D-24) | INV-1, INV-6 |
 
-## File lõi nên đọc lại
-- `crates/emberkv-core/src/commit.rs`: thứ tự ghi, sync, và đệm của mỗi lô.
-- `crates/emberkv-core/src/recover.rs`: luật chạy lại, phép kiểm D-25, thứ tự superblock, `Ready`, `Trim`.
-- `crates/emberkv-core/src/ops.rs`: đường lệnh bền, khoá key và hàng đợi.
-- `docs/bugs/BUG-1.md` và D-24, D-25 trong `docs/decisions.md`.
+## Core files to reread
+- `crates/emberkv-core/src/commit.rs`: the write order, sync, and buffering of each batch.
+- `crates/emberkv-core/src/recover.rs`: the replay rules, the D-25 check, the superblock order, `Ready`, `Trim`.
+- `crates/emberkv-core/src/ops.rs`: the durable command path, key locks and the queue.
+- `docs/bugs/BUG-1.md` and D-24, D-25 in `docs/decisions.md`.
 
-## Điều mang sang chặng sau
-- Lệnh `format` của server (chặng 5) phải lấy `store_id` từ nguồn ngẫu nhiên của hệ điều hành, độc lập với `hash_seed`.
-- Kịch bản dòng lệnh không chứng minh có lệnh bền nào được xác nhận: một shard trả `ERR_FULL` cho mọi lệnh vẫn qua `emberkv-sim`. Chỉ `cargo test` (`every_element_of_durable_basic_happens`) bắt được.
-- Mọi ảnh D0 nằm trong RAM; kho mở lại với `ram_segs` nhỏ hơn số segment D0 là `Fatal`. Chặng 4 gỡ giới hạn này.
-- Người xác nhận đóng chặng: người dùng uỷ quyền đóng chặng không cần chờ; người dùng đọc lại báo cáo này sau.
+## Carried to the next stage
+- The store's `format` command (stage 5) must take `store_id` from the operating system's random source, independently of `hash_seed`.
+- The command-line scenarios do not prove that any durable command was acknowledged: a shard that returns `ERR_FULL` for every command still passes `emberkv-sim`. Only `cargo test` (`every_element_of_durable_basic_happens`) catches it.
+- Every D0 image lives in RAM; a store reopened with `ram_segs` smaller than the number of D0 segments is `Fatal`. Stage 4 removes this limit.
+- Who confirms the close: the human. The user authorized closing the stage without waiting; the user reads this report later.

@@ -1,13 +1,13 @@
-# BUG-1: Byte trong value của client được nhận là bản ghi khi mở kho
+# BUG-1: Bytes inside a client's value are read as a record when the store is opened
 
-- **Trạng thái:** ĐÃ SỬA
-- **Mức:** CHẶN (agent đề xuất vì vi phạm INV-1, chờ người xác nhận)
-- **Phát hiện bởi:** agent, khi soát lập luận của phép kiểm log hỏng (nay là D-25)
-- **Hiện tượng:** Một client có quyền ghi gửi value chứa các byte của một bản ghi hợp lệ, đặt sao cho nó rơi đúng đầu một khối của segment D0.
-  - (a) Bản ghi bên trong mang `epoch` bằng `u32::MAX`. Một PUT như vậy, đã trả `OK` và không cần vết rách nào, làm mọi lần mở kho sau đó dừng ở `Fatal` "the epochs of the store are used up".
-  - (b) Lô chứa value đó bị rách trong một lần crash: bản ghi bao ngoài bắt đầu ở giữa khối và mất phần đầu, còn khối kế tiếp vẫn còn. Luật chạy lại nhảy tới đầu khối kế tiếp, rơi vào giữa value, và nhận bản ghi bên trong khi `lsn` của nó đúng bằng LSN mong đợi (đoán được, vì LSN tăng đều). Bản ghi đó là một lệnh chưa ai gửi: nó đè hoặc xoá value đã xác nhận của một key bất kỳ.
-- **Tái hiện:** `cargo test -p emberkv-sim --test stage3_recover a_record_inside`. Trước khi sửa, cả hai test đều trượt.
-- **Bất biến bị vi phạm:** (b) vi phạm INV-1 (lệnh đã trả `OK` mất hiệu lực) và INV-6 (trạng thái của key không ứng với lệnh ghi nào). (a) làm mất đường tới mọi dữ liệu đã xác nhận, nên cũng vi phạm INV-1. INV-10 không bị vi phạm: không khối nào được ghi lại.
-- **Nguyên nhân gốc:** `crc` của bản ghi chỉ phủ byte của bản ghi. Nó cho biết các byte còn nguyên, không cho biết shard đã ghi chúng làm bản ghi. Trong khi đó hai chỗ đọc ở đầu khối mà không biết đầu khối có phải ranh giới bản ghi hay không: luật chạy lại sau một vết rách (`formats.md` mục 7.6 bước 3), và việc ghi nhận `epoch` lớn nhất ở đầu mọi khối (`Replay::note_epochs`).
-- **Cách sửa:** D-24: `crc` phủ thêm 8 byte thấp của `store_id`, giá trị mà client không biết. Commit sửa mang tiền tố `BUG-1, D-24:`.
-- **Test hồi quy:** `a_record_inside_a_value_does_not_use_up_the_epochs` và `a_record_inside_a_torn_value_is_not_replayed` trong `crates/emberkv-sim/tests/stage3_recover.rs`; `a_record_of_another_store_is_bad_crc` trong `crates/emberkv-core/src/record.rs`.
+- **Status:** FIXED
+- **Level:** BLOCKER (the agent proposed it because it violates INV-1; awaiting confirmation from the human)
+- **Found by:** the agent, while checking the reasoning of the torn-log check (now D-25)
+- **Symptom:** A client with write permission sends a value that contains the bytes of a valid record, placed so that it lands exactly at the start of a block of segment D0.
+  - (a) The record inside carries an `epoch` equal to `u32::MAX`. Such a PUT, which already returned `OK` and needs no torn write at all, makes every later store open stop at `Fatal` "the epochs of the store are used up".
+  - (b) The batch that contains that value is torn in a crash: the outer record starts in the middle of a block and loses its head, while the next block survives. Replay jumps to the start of the next block, which falls in the middle of the value, and accepts the inner record, because its `lsn` equals the expected LSN exactly (predictable, since LSNs increase steadily). That record is a command nobody sent: it overwrites or deletes the confirmed value of any key.
+- **Reproduction:** `cargo test -p emberkv-sim --test stage3_recover a_record_inside`. Before the fix, both tests fail.
+- **Invariant violated:** (b) violates INV-1 (a command that returned `OK` lost its effect) and INV-6 (the state of a key matches no write command). (a) makes all confirmed data unreachable, so it also violates INV-1. INV-10 is not violated: no block was rewritten.
+- **Root cause:** The record's `crc` covers only the bytes of the record. It shows that the bytes are intact, not that the shard wrote them as a record. Meanwhile, two places read at the start of a block without knowing whether it is a record boundary: the replay rule after a tear (`formats.md` section 7.6 step 3), and the recording of the largest `epoch` at the start of every block (`Replay::note_epochs`).
+- **Fix:** D-24: `crc` now also covers the low 8 bytes of `store_id`, a value the client does not know. The fixing commit has the prefix `BUG-1, D-24:`.
+- **Regression test:** `a_record_inside_a_value_does_not_use_up_the_epochs` and `a_record_inside_a_torn_value_is_not_replayed` in `crates/emberkv-sim/tests/stage3_recover.rs`; `a_record_of_another_store_is_bad_crc` in `crates/emberkv-core/src/record.rs`.

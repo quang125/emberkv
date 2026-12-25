@@ -96,7 +96,7 @@ pub struct Failure {
 
 /// What the crashes of a run did (T-3.5): counted by the runner, so that a
 /// scenario can be measured for the cases it is meant to reach (`docs/stages/stage-3.md`,
-/// "Rủi ro"). Counts of one run.
+/// "Risks"). Counts of one run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunStats {
     /// Crashes, of any kind.
