@@ -5334,8 +5334,8 @@ mod cold_tests {
         buf.as_mut_slice()[addr.offset() as usize + KEY_AT] ^= 0xFF;
     }
 
-    // Damaged records in an image count as read twice: no read, and the first
-    // one in traversal order is the old record.
+    // Damaged records in an image count as read twice: no read, and the one with
+    // the smallest address is the old record (D-27).
     #[test]
     fn damaged_candidates_in_an_image_are_old_records_without_a_read() {
         let keys = colliding(3);
@@ -5463,32 +5463,39 @@ mod cold_tests {
         }
     }
 
-    // INV-24 covers every candidate an operation remembers, also a damaged one
-    // that is not the only one.
+    // INV-24 covers every candidate an operation remembers: a damaged one that
+    // is not the only one, and damaged ones next to the match.
     #[test]
     fn the_check_wants_the_slot_of_every_damaged_candidate() {
-        let (mut rig, keys, old) = cold_keys(3, 4);
-        rig.send(dput(&keys[3], b"new", 0));
-        for addr in &old[..2] {
-            for _ in 0..2 {
-                let at = read_pos(&rig, *addr);
-                rig.read_done_at(at, Err(IoError::ShortRead));
+        for matches in [false, true] {
+            let (mut rig, keys, old) = cold_keys(4, 5);
+            let target = if matches { &keys[2] } else { &keys[4] };
+            rig.send(dput(target, b"new", 0));
+            for addr in &old[..2] {
+                for _ in 0..2 {
+                    let at = read_pos(&rig, *addr);
+                    rig.read_done_at(at, Err(IoError::ShortRead));
+                }
             }
-        }
-        rig.check();
-        for addr in &old[..2] {
-            let p = probe(&keys[3]);
-            assert!(rig.shard.index.remove(p, *addr));
-            for result in [
-                rig.shard.check_invariants(&rig.disk),
-                rig.shard.check_quick(&rig.disk),
-            ] {
-                let text = result.expect_err("a slot is gone");
-                assert!(text.starts_with("INV-24:"), "{text}");
+            // The read of old[3] stays out, so the operation keeps waiting.
+            let at = read_pos(&rig, old[2]);
+            rig.step_at(at);
+            rig.check();
+            let remembered = if matches { &old[..3] } else { &old[..2] };
+            for addr in remembered {
+                let p = probe(target);
+                assert!(rig.shard.index.remove(p, *addr));
+                for result in [
+                    rig.shard.check_invariants(&rig.disk),
+                    rig.shard.check_quick(&rig.disk),
+                ] {
+                    let text = result.expect_err("a slot is gone");
+                    assert!(text.starts_with("INV-24:"), "{text}");
+                }
+                rig.shard.index.insert(p, *addr, 0, 0).expect("room");
             }
-            rig.shard.index.insert(p, *addr, 0, 0).expect("room");
+            rig.check();
         }
-        rig.check();
     }
 
     // A write that waits for its read does not hold up the ones behind it, in
