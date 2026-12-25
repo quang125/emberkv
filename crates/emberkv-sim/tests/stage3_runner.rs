@@ -307,7 +307,7 @@ fn measure_many(sc: &Scenario, seeds: u64) -> Vec<(RunStats, Tally)> {
 
 // Acceptance 1 (a few seeds; the gate itself is `emberkv-sim --seeds 0..5000 --scenario
 // durable-basic`), and the shape of a run: 1 to 5 crashes, and every element the
-// scenario promises (T-3.5, and the "Rủi ro" section of stage 3) happens in the
+// scenario promises (T-3.5, and the "Risks" section of stage 3) happens in the
 // seeds, so that changing a probability or a mode to nothing fails here.
 #[test]
 fn every_element_of_durable_basic_happens() {

@@ -1,86 +1,86 @@
 # Review T-1.9
 
 - **Commit:** `0c9151a172921582d985c3fe60e4ae6742464de5`
-- **Cổng chạy lại:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` và `scripts/lint-core.sh` đều qua. Cargo ghi nhận 268 test qua và 1 test `#[ignore]` dùng để sinh bảng key trùng tag.
-- **Kết luận:** CHẶN
+- **Gates rerun:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` and `scripts/lint-core.sh` all pass. Cargo records 268 passing tests and 1 `#[ignore]` test used to generate the duplicate-tag key table.
+- **Verdict:** BLOCK
 
-## Phát hiện
+## Findings
 
-| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+| # | Level (BLOCKER, SHOULD FIX, NOTE) | File:line | Problem | How to reproduce |
 |---|---|---|---|---|
-| 1 | CHẶN | [toy.rs:405](crates/emberkv-sim/src/toy.rs:405) | Lần mở lại thứ hai có thể đọc phần còn sót của một bản ghi rách thành một bản ghi riêng và làm mất dữ liệu đã xác nhận. CRC hợp lệ vẫn có thể xuất hiện trong phần value còn sót. Vi phạm INV-1 và nghiệm thu 2. | Ghi bền `keep`. Ghi tiếp một PUT hai khối có value chứa byte của một bản ghi DELETE `keep` tại ranh giới khối. Crash rách phần đầu với seed `3`. Lần mở lại đầu vẫn đọc được `keep`. Ghi bền một PUT một khối vào đuôi vừa khôi phục, crash rồi mở lại. GET `keep` trả `NotFound`. |
-| 2 | CHẶN | [runner.rs:458](crates/emberkv-sim/src/runner.rs:458) | Runner đưa mọi GET quan sát vào `waiting` trước khi gửi. Reply cho một GET chưa tới máy được chấm như hợp lệ, bỏ lọt INV-22. | Dùng một key mỗi nhóm. Khi nhận GET quan sát `0`, máy giả trả `NotFound` cho cả `0` và `1`, rồi im lặng khi thật sự nhận GET `1`. `Runner::run` trả `Ok`. |
-| 3 | CHẶN | [runner.rs:421](crates/emberkv-sim/src/runner.rs:421) | Chuyển sang `Ready`, kiểm cấu trúc và gửi toàn bộ GET quan sát diễn ra trước lần xét crash tiếp theo. Runner có thể crash khi còn chờ I/O hoặc Reply đến muộn, nhưng thiếu điểm crash ngay sau kiểm cấu trúc và giữa các GET trả ngay như Hợp đồng yêu cầu. | Đặt `crash = Chance::ALWAYS`, dùng máy giả mở lại qua một `WakeAt` và trả GET ngay. Nhật ký mỗi lần mở lại luôn là `Ready` → kiểm cấu trúc → cả hai GET → kiểm trước crash → mở máy mới. |
-| 4 | CHẶN | [runner.rs:340](crates/emberkv-sim/src/runner.rs:340) | Ngân sách chờ Reply cuối lần chạy cũng cắt ngang quá trình mở lại. Runner báo INV-19 dù hàng vẫn còn `WakeAt` và lần mở lại đang tiến triển bình thường. | Đặt `steps = 2`, `crash = Chance::ALWAYS`. Máy đầu sẵn sàng ngay, các máy mở lại cần ba `WakeAt` để sang `Ready`. Runner báo INV-19 ở bước 4 khi lần mở lại cuối còn đúng một `WakeAt`. |
-| 5 | NÊN SỬA | [tests/toy.rs:633](crates/emberkv-sim/tests/toy.rs:633) | Test đếm số GET trên kết nối riêng nhưng chưa kiểm cặp `(nhóm, key)`. | Trên bản sao, thay danh sách GET của mỗi nhóm bằng cùng số lần đọc key đầu tiên. `check_invariants_once_at_ready_after_each_reopen` vẫn qua. |
-| 6 | NÊN SỬA | [workload.rs:414](crates/emberkv-sim/src/workload.rs:414) | Assert TTL mới phù hợp với `toy`, nhưng `src/workload.rs` nằm ngoài phạm vi T-1.9. Tỷ lệ cấu hình 20% đã có assert trong `scenario.rs`. | Đối chiếu `git show HEAD` với mục “Chạm file” của T-1.9 và danh sách “Luôn thuộc phạm vi”. |
+| 1 | BLOCKER | [toy.rs:405](crates/emberkv-sim/src/toy.rs:405) | The second reopen can read the leftover part of a torn record as a separate record and lose confirmed data. A valid CRC can still appear in the leftover value part. This violates INV-1 and acceptance 2. | Durably write `keep`. Then write a two-block PUT whose value contains the bytes of a DELETE record for `keep` at the block boundary. Crash with a torn head at seed `3`. The first reopen still reads `keep`. Durably write a one-block PUT into the tail just recovered, crash, and reopen. GET `keep` returns `NotFound`. |
+| 2 | BLOCKER | [runner.rs:458](crates/emberkv-sim/src/runner.rs:458) | The Runner puts every observed GET into `waiting` before sending it. A reply to a GET that has not reached the machine is judged as valid, so INV-22 is missed. | Use one key per group. When it receives observed GET `0`, the fake machine returns `NotFound` for both `0` and `1`, then stays silent when it actually receives GET `1`. `Runner::run` returns `Ok`. |
+| 3 | BLOCKER | [runner.rs:421](crates/emberkv-sim/src/runner.rs:421) | Switching to `Ready`, checking the structure, and sending all observed GETs all happen before the next crash decision. The Runner can crash while it is still waiting on I/O or a late Reply, but it lacks the crash point right after the structure check and between the immediately returned GETs, as the Contract requires. | Set `crash = Chance::ALWAYS`, and use a fake machine that reopens through one `WakeAt` and returns GETs immediately. The log of each reopen is always `Ready` → structure check → both GETs → check before crash → open a new machine. |
+| 4 | BLOCKER | [runner.rs:340](crates/emberkv-sim/src/runner.rs:340) | The budget for the final Reply of the run also cuts short the reopen process. The Runner reports INV-19 although the queue still has a `WakeAt` and the reopen is progressing normally. | Set `steps = 2`, `crash = Chance::ALWAYS`. The first machine is ready immediately, and the reopen machines need three `WakeAt`s to reach `Ready`. The Runner reports INV-19 at step 4, when the last reopen still has exactly one `WakeAt`. |
+| 5 | SHOULD FIX | [tests/toy.rs:633](crates/emberkv-sim/tests/toy.rs:633) | The test counts GETs on a separate connection but does not check the (group, key) pair. | On a copy, replace each group's GET list with the same number of reads of the first key. `check_invariants_once_at_ready_after_each_reopen` still passes. |
+| 6 | SHOULD FIX | [workload.rs:414](crates/emberkv-sim/src/workload.rs:414) | The new TTL assert fits `toy`, but `src/workload.rs` lies outside the T-1.9 scope. The 20% config ratio is already asserted in `scenario.rs`. | Compare `git show HEAD` with the "Files touched" section of T-1.9 and the "Always in scope" list. |
 
-## Đã kiểm những gì
+## What was checked
 
-- Đọc `git log --oneline -5` và `git show HEAD`, chỉ đánh giá commit cuối. Soát R4 bằng mắt theo D-21 từ `5119b64`, kể cả đường gọi qua kiểu suy luận và macro. Diff chỉ chạm `emberkv-sim`. Worktree vẫn sạch.
-- Đối chiếu sáu tiêu chí nghiệm thu. Các ca gốc về PUT đã `SyncDone`, PUT chưa bền, ghi rách phần đầu, rách lỗ chỗ và `check_seed` của `toy` với seed `0..49` đều qua. Kiểm thêm đọc qua ranh giới lô, CRC sai, bản ghi vượt cuối đĩa và thử lại `ReadDone` lỗi. Ca ghi rách ở phát hiện 1 mở rộng tình huống nghiệm thu 2.
-- Ép đủ bốn số phận ghi chưa bền qua `Runner` và đối chiếu từng mảnh 512 byte qua nhiều lần mở lại. Xác nhận `Fatal`, hàng rỗng khi còn `Booting` và `Stopped` khi mở lại đều báo INV-19. Máy thiếu Reply quan sát khi hàng rỗng báo INV-22. Máy giả ghi đúng một lần gọi `check_invariants` trước GET đầu tiên khi sang `Ready`. Crash trong lúc đợi Reply quan sát đến muộn bỏ được hàng cũ và mở lại tiếp.
-- Đối chiếu đường chấm sau crash với `sim.md` §6.2 và đường chấm sau tắt êm với §6.3. Kiểm INV-13 bằng cách đổi riêng một hành động phát từ `open` lúc mở lại, từ `tick` lúc khởi động và từ GET quan sát. Cả ba lần đều báo khác biệt ngay tại hành động đó.
-- Quét seed `0..199` cho cả năm lỗi cấy. Trong lượt quét, seed trượt đầu tiên lần lượt là `0` → INV-3, `0` → INV-2, `1` → INV-1, `0` → INV-5 và `0` → INV-13. Mọi lỗi thấy trong dải đều mang đúng ID dự kiến. Chạy lại các seed trượt của bốn lỗi tất định cho cùng `Failure`, gồm bước, thông báo và trace.
-- Thử bảy biến thể trên bản sao. Test bắt được việc bỏ kiểm cấu trúc khi `Ready`, đổi nhãn `Fatal` lúc mở lại, bỏ CRC, tắt TTL mặc định và nuốt `Failure`. Cả 21 test tích hợp vẫn qua khi chỉ cho crash trong `Running`. Biến thể lặp key cũng lọt qua như phát hiện 5. Bản sửa `check_seed_returns_the_failure` giữ đúng ý test T-1.8. Test bắt được việc nuốt lỗi và vẫn đối chiếu toàn bộ `Failure` với `run_seed`.
+- Read `git log --oneline -5` and `git show HEAD`, and assessed only the last commit. Reviewed R4 by eye against D-21 from `5119b64`, including call paths through type inference and macros. The diff only touches `emberkv-sim`. The worktree is still clean.
+- Checked against the six acceptance criteria. The original cases for PUT with `SyncDone`, unsynced PUT, torn-head writes, hole-torn writes, and `check_seed` of `toy` with seeds `0..49` all pass. Also checked reads across a batch boundary, wrong CRC, a record that goes past the end of the disk, and retrying a failed `ReadDone`. The torn-write case in finding 1 extends the scenario of acceptance 2.
+- Forced all four fates of non-durable writes through the `Runner`, and compared each 512-byte piece across several reopens. Confirmed that `Fatal`, an empty queue while still `Booting`, and `Stopped` on reopen all report INV-19. A fake machine that misses an observed Reply when the queue is empty reports INV-22. A fake machine records exactly one call to `check_invariants` before the first GET when it moves to `Ready`. A crash while waiting for a late observed Reply drops the old queue and continues reopening.
+- Compared the scoring path after a crash with `sim.md` §6.2, and the scoring path after a graceful shutdown with §6.3. Checked INV-13 by changing one action alone: from `open` on reopen, from `tick` on startup, and from an observed GET. All three report a difference right at that action.
+- Scanned seeds `0..199` for all five planted bugs. In the scan, the first failing seed was `0` → INV-3, `0` → INV-2, `1` → INV-1, `0` → INV-5 and `0` → INV-13, respectively. Every error seen in the range carries the expected ID. Reran the failing seeds of the four deterministic bugs and got the same `Failure`, including step, message and trace.
+- Tried seven variants on a copy. The tests catch removing the structure check at `Ready`, changing the `Fatal` label on reopen, dropping the CRC, turning off the default TTL, and swallowing a `Failure`. All 21 integration tests still pass when crashes are allowed only in `Running`. The key-repeat variant also gets through, as in finding 5. The fix to `check_seed_returns_the_failure` keeps the intent of the T-1.8 test. The test catches swallowing the error and still compares the whole `Failure` with `run_seed`.
 
-## Chưa kiểm được
+## Not checked
 
-- `scripts/check.sh` và `scripts/sim.sh quick` chưa có trên nhánh.
-- Đường chạy đầu cuối `Shutdown` → `Stopped` → mở lại theo `sim.md` §6.3 thuộc chặng 6. Lượt này kiểm quy tắc chấm qua các test `Model` hiện có.
-## Review lại lần 2
+- `scripts/check.sh` and `scripts/sim.sh quick` are not on the branch yet.
+- The end-to-end run `Shutdown` → `Stopped` → reopen under `sim.md` §6.3 belongs to Stage 6. This pass checked the scoring rules through the existing `Model` tests.
+## Re-review 2
 
 - **Commit:** `e4ff64632ac7133df9b903707d1bcc33381f9c7e` (`T-1.9: fix review round 1 (wipe past the log tail, observation one GET per step, own bound for opening) [INV-1, INV-2, INV-19, INV-22]`)
-- **Cổng chạy lại:** `cargo fmt --all -- --check` qua. `cargo clippy --workspace --all-targets -- -D warnings` qua. `cargo test --workspace` qua: 290 test qua, 0 trượt, 1 `#[ignore]` (test sinh bảng key trùng tag). `scripts/lint-core.sh` in `LINT OK`.
-- **Kết luận:** ĐẠT
+- **Gates rerun:** `cargo fmt --all -- --check` passes. `cargo clippy --workspace --all-targets -- -D warnings` passes. `cargo test --workspace` passes: 290 tests pass, 0 fail, and 1 `#[ignore]` (the key-table test for duplicate tags). `scripts/lint-core.sh` prints `LINT OK`.
+- **Verdict:** PASS
 
-### Phát hiện
+### Findings
 
-| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+| # | Level (BLOCKER, SHOULD FIX, NOTE) | File:line | Problem | How to reproduce |
 |---|---|---|---|---|
-| 1 | NÊN SỬA | [scenario.rs:114](crates/emberkv-sim/src/scenario.rs:114) | Mỗi GET quan sát giờ tốn một bước, nhưng `steps` của `toy` vẫn là 3 000, nên mỗi seed kiểm ít hơn hẳn. Trung bình một seed còn 831 request của workload (trước 1 931), và còn 6,3 crash rơi vào lúc chạy workload (trước 14,8). 8,5 crash khác rơi vào lúc quan sát, khi `ToyStore` không có lần ghi nào đang chờ. Chú thích "About 15 crashes in a seed; a durable write is in flight at a good share of them" không còn đúng. Đây là lý do toy-AckBeforeSync giảm từ 189 xuống 156. Không vi phạm nghiệm thu, nhưng cổng `sim-full: 2000 toy` yếu đi. Nên tăng `steps` (cỡ 7 000) và sửa chú thích. | Trên bản sao của `be2e119` và `e4ff646`, in một dòng ở mỗi request của workload và ở đầu `Runner::crash` (kèm `mode`), rồi chạy `run_seed` của `toy` với seed 0 đến 199. |
-| 2 | NÊN SỬA | [tests/toy.rs:839](crates/emberkv-sim/tests/toy.rs:839) | Không test nào bắt được việc bỏ crash trong lúc mở lại (bước 4 của Hợp đồng: "Crash cũng có thể rơi vào bước 4, 5 hoặc 6"). Test mới chỉ canh bước 5 và 6. Code hiện tại đúng, chỉ thiếu test. | Trên bản sao, đổi `may_crash` thành `!matches!(self.mode, Mode::Opening { .. }) && self.feeding && ...`. Toàn bộ test của `emberkv-sim` vẫn qua. |
-| 3 | NÊN SỬA | [toy.rs:452](crates/emberkv-sim/src/toy.rs:452) | Lúc mở, kho phát thêm `Write`, `Sync`, `Trim` trước `Ready`. Spec T-1.9 mục "`ToyStore` đọc lại log" chỉ nói phát `Read`, rồi "đuôi log là offset của khối đó, và máy sang `Ready`". Hành vi mới là cần thiết để đạt nghiệm thu 2, nhưng spec chưa được cập nhật (R2). `OPEN_STEPS` và việc không tính bước mở lại, bước gửi GET vào ngân sách cuối lần chạy cũng chưa có ở `sim.md` mục 6.6. Cần người đồng ý thêm vài câu vào hai tài liệu. | Đối chiếu spec T-1.9 và `sim.md` mục 6.6 với `finish_boot`, `on_wipe_written`, `on_wipe_synced`, `Runner::run`. |
-| 4 | GHI CHÚ | [runner.rs:476](crates/emberkv-sim/src/runner.rs:476) | Bước chờ Reply của GET quan sát vẫn tính vào ngân sách cuối lần chạy, nên INV-22 có thể được báo khi hàng còn `WakeAt` và máy vẫn đang trả lời. Bước 6 của Hợp đồng chỉ nêu "hàng rỗng", còn `sim.md` mục 6.6 cho phép cắt theo ngân sách, nên không tính là lỗi. `toy` không tới được đường này vì trả GET ngay. Cần nhớ khi thêm kịch bản đọc nguội có nhiều key. | `keys_per_class = 4`, không ép trùng tag, `crash = Chance::ALWAYS`, máy giả trả mỗi GET qua một `WakeAt` riêng. `steps = 2` và `4` báo INV-22, `steps = 8` trở lên trả `Ok`. |
-| 5 | GHI CHÚ | [runner.rs:685](crates/emberkv-sim/src/runner.rs:685) | Không test nào canh việc đặt lại `open_steps` về 0 khi crash. Thiếu dòng này, số bước mở cộng dồn qua các lần crash và có thể báo sai INV-19 ở lần chạy rất dài. | Trên bản sao, xoá dòng `self.open_steps = 0;` trong `crash`. Mọi test vẫn qua. |
-| 6 | GHI CHÚ | [workload.rs:414](crates/emberkv-sim/src/workload.rs:414) | `src/workload.rs` vẫn bị sửa ngoài "Chạm file". Thay đổi chỉ nằm trong unit test và khó tránh: `toy` giờ có TTL 20% nên assert cũ chắc chắn trượt. Người điều phối nên ghi nhận ngoại lệ này. | `git diff 9410845 HEAD -- crates/emberkv-sim/src/workload.rs` |
+| 1 | SHOULD FIX | [scenario.rs:114](crates/emberkv-sim/src/scenario.rs:114) | Each observed GET now costs one step, but `steps` for `toy` is still 3,000, so each seed checks noticeably less. On average a seed has 831 workload requests (previously 1,931), and 6.3 crashes land during the workload run (previously 14.8). Another 8.5 crashes land during observation, when `ToyStore` has no write in flight. The comment "About 15 crashes in a seed; a durable write is in flight at a good share of them" is no longer accurate. This is why toy-AckBeforeSync drops from 189 to 156. This does not violate the acceptance, but the `sim-full: 2000 toy` gate is weaker. Increase `steps` (to about 7,000) and fix the comment. | On copies of `be2e119` and `e4ff646`, print one line for each workload request and at the start of `Runner::crash` (with `mode`), then run `run_seed` of `toy` with seeds 0 to 199. |
+| 2 | SHOULD FIX | [tests/toy.rs:839](crates/emberkv-sim/tests/toy.rs:839) | No test catches removing the crash during reopen (step 4 of the Contract: "Crash may also land on step 4, 5 or 6"). The new test only covers steps 5 and 6. The current code is correct, only the test is missing. | On a copy, change `may_crash` to `!matches!(self.mode, Mode::Opening { .. }) && self.feeding && ...`. All `emberkv-sim` tests still pass. |
+| 3 | SHOULD FIX | [toy.rs:452](crates/emberkv-sim/src/toy.rs:452) | On opening, the store issues extra `Write`, `Sync`, `Trim` before `Ready`. The T-1.9 spec section "`ToyStore` reads the log again" only says to issue `Read`, then "the log tail is that block's offset, and the machine moves to `Ready`". The new behavior is needed to pass acceptance 2, but the spec has not been updated (R2). `OPEN_STEPS`, not counting reopen steps, and counting the GET-sending step against the run's final budget are also not in `sim.md` section 6.6. The human needs to approve adding a few sentences to the two documents. | Compare the T-1.9 spec and `sim.md` section 6.6 with `finish_boot`, `on_wipe_written`, `on_wipe_synced`, `Runner::run`. |
+| 4 | NOTE | [runner.rs:476](crates/emberkv-sim/src/runner.rs:476) | The wait for the observed GET's Reply also counts toward the final run budget, so INV-22 can be reported while the queue still has a `WakeAt` and the machine is still replying. Step 6 of the Contract only says "empty queue", while section 6.6 of `sim.md` allows cutting by budget, so this is not counted as a bug. `toy` does not reach this path because it answers GET immediately. Keep this in mind when adding cold-read scenarios with many keys. | `keys_per_class = 4`, no forced tag collisions, `crash = Chance::ALWAYS`, and the fake machine returns each GET through its own `WakeAt`. `steps = 2` and `4` report INV-22, and `steps = 8` and above return `Ok`. |
+| 5 | NOTE | [runner.rs:685](crates/emberkv-sim/src/runner.rs:685) | No test checks that `open_steps` is reset to 0 on a crash. Without this line, opening steps accumulate across crashes and can report INV-19 wrongly in a very long run. | On a copy, delete the line `self.open_steps = 0;` in `crash`. All tests still pass. |
+| 6 | NOTE | [workload.rs:414](crates/emberkv-sim/src/workload.rs:414) | `src/workload.rs` is still edited outside "Files touched". The change is only in a unit test and is hard to avoid: `toy` now has a 20% TTL, so the old assert would certainly fail. The coordinator should record this exception. | `git diff 9410845 HEAD -- crates/emberkv-sim/src/workload.rs` |
 
-### Đã kiểm những gì
+### What was checked
 
-**Sáu phát hiện của lần 1**
+**The six findings of round 1**
 
-- **#1 (log rách):** đã sửa. Test mới dựng đúng ca `DELETE keep` giấu trong value. Bỏ bước xoá, hoặc chỉ xoá một khối, thì test trượt.
-- **#2 (Reply cho GET chưa gửi):** đã sửa. GET chỉ vào `waiting` khi được gửi. Đưa mọi GET vào `waiting` từ đầu thì `reply_to_an_unsent_observation_get_is_inv_22` trượt.
-- **#3 (điểm crash):** đã sửa. Có crash ngay sau kiểm cấu trúc và giữa các GET. Cấm crash lúc quan sát thì test trượt.
-- **#4 (ngân sách cắt ngang mở lại):** đã sửa. Tính bước mở vào ngân sách thì `reopen_at_the_end_of_the_run_is_not_cut_short` trượt.
-- **#5 (cặp nhóm, key):** đã sửa. Lặp key đầu tiên thì `check_invariants_once_at_ready_after_each_reopen` trượt.
-- **#6 (`workload.rs`):** assert gốc `ttl_s == 0` được giữ, chạy trên `toy` với `ttl_pct = 0`. Xem phát hiện 6.
+- **#1 (torn log):** fixed. The new test builds the exact case of a `DELETE keep` hidden in a value. Removing the erase step, or erasing only one block, makes the test fail.
+- **#2 (Reply for an unsent GET):** fixed. A GET enters `waiting` only when it is sent. If every GET enters `waiting` from the start, `reply_to_an_unsent_observation_get_is_inv_22` fails.
+- **#3 (crash point):** fixed. Crashes are possible right after the structure check and between GETs. Forbidding crashes during observation makes the test fail.
+- **#4 (budget cuts across reopen):** fixed. Counting opening steps toward the budget makes `reopen_at_the_end_of_the_run_is_not_cut_short` fail.
+- **#5 (group, key pair):** fixed. Repeating the first key makes `check_invariants_once_at_ready_after_each_reopen` fail.
+- **#6 (`workload.rs`):** the original assert `ttl_s == 0` is kept and runs on `toy` with `ttl_pct = 0`. See finding 6.
 
-**Các điểm được yêu cầu xem kỹ**
+**Points the coordinator asked to check closely**
 
-- **(a) Quan sát từng bước:** đúng `sim.md` mục 2, 6.2 và Hợp đồng. `check_now` chạy ngay khi `Ready`, trước GET đầu tiên. Workload không sinh request cho tới khi quan sát xong. Crash giữa chừng xoá hàng và làm lại từ đầu. Kiểm định kỳ có thể rơi vào giữa lúc `Ready` và GET đầu tiên; mục 6.4 yêu cầu lần kiểm đó. Mục 6.3 (tắt êm) chưa có đường chạy ở việc này.
-- **(b) Chạy vô hạn hoặc báo sai:** đọc code không thấy đường chạy vô hạn. Vòng chính bị chặn bởi `steps`, mỗi lần mở bởi `OPEN_STEPS`, số bước gửi GET bởi số key, phần chờ còn lại bởi `steps`. Sau khi ngừng workload không còn crash nên chỉ còn tối đa một lần mở lại. Theo kích thước đĩa và lô đọc, `toy` mở log đầy trong chưa tới 100 bước, cách xa giới hạn. Đường báo INV-22 sớm duy nhất tìm thấy là phát hiện 4.
-- **(c) Xoá sau đuôi log:** thử ngẫu nhiên 6 000 seed, mỗi seed 8 lần mở, đĩa 3 đến 16 khối, value giấu bản ghi PUT và DELETE hợp lệ ở mọi ranh giới khối. Crash rơi trước `ReadDone` (5 882 lần), khi `Write` xoá chưa hoàn tất (4 023) và khi `Sync` chưa hoàn tất (4 126). Không mất dữ liệu đã xác nhận, không có trạng thái lạ, không vi phạm INV-10, kể cả khi đuôi sát cuối đĩa. Cùng bài thử trượt khi bỏ bước xoá hoặc chỉ xoá một khối. Bỏ `Trim` thì nhiều test trượt.
-- **(d) Hai test bị sửa:** giữ đúng ý cũ. `check_seed_returns_the_failure` vẫn cho một PUT không có trả lời (3 bước mở, 4 PUT, 7 bước chờ, INV-22 ở bước 14) và vẫn so toàn bộ `Failure` với `run_seed`; nuốt lỗi thì test trượt. `mix_follows_the_scenario` trượt khi workload bỏ qua `ttl_pct`.
-- **(e) Biên phát hiện:** không vi phạm nghiệm thu 4. Seed trượt đầu tiên của cả năm lỗi đều là 0. Nguyên nhân giảm ở phát hiện 1.
+- **(a) Step-by-step observation:** matches `sim.md` sections 2 and 6.2 and the Contract. `check_now` runs right at `Ready`, before the first GET. The workload generates no request until observation is done. A crash in the middle erases the queue and starts over. A periodic check may fall between `Ready` and the first GET; section 6.4 requires that check. Section 6.3 (graceful shutdown) has no run path in this task yet.
+- **(b) Infinite runs or false reports:** reading the code shows no infinite run path. The main loop is bounded by `steps`, each open by `OPEN_STEPS`, the number of GET-sending steps by the number of keys, and the remaining wait by `steps`. After the workload stops there are no more crashes, so at most one reopen is left. Given the disk size and read batch, `toy` opens a full log in under 100 steps, far from the limit. The only early INV-22 path found is finding 4.
+- **(c) Erasing past the log tail:** randomly tried 6,000 seeds, each with 8 reopens, disks of 3 to 16 blocks, and values hiding valid PUT and DELETE records at every block boundary. Crashes landed before `ReadDone` (5,882 times), while the `Write` erase was not complete (4,023), and while `Sync` was not complete (4,126). No confirmed data was lost, no strange state appeared, and INV-10 was not violated, even when the tail is right at the end of the disk. The same test fails when the erase step is removed or only one block is erased. Removing `Trim` makes many tests fail.
+- **(d) Two tests that were changed:** the original intent is kept. `check_seed_returns_the_failure` still uses one PUT with no reply (3 open steps, 4 PUTs, 7 wait steps, INV-22 at step 14), and still compares the whole `Failure` with `run_seed`. Swallowing the error makes the test fail. `mix_follows_the_scenario` fails when the workload ignores `ttl_pct`.
+- **(e) Detection margin:** acceptance 4 is not violated. The first failing seed for all five bugs is 0. The drop is caused by finding 1.
 
-| Kịch bản | Trượt trong 200 seed, `be2e119` | Trượt trong 200 seed, `e4ff646` | Trượt trong 3 000 seed, `e4ff646` | ID được báo |
+| Scenario | Failures in 200 seeds, `be2e119` | Failures in 200 seeds, `e4ff646` | Failures in 3,000 seeds, `e4ff646` | IDs reported |
 |---|---|---|---|---|
-| `toy` | 0 | 0 | 0 | không có |
-| `toy-StaleRead` | 198 | 185 | 2 756 | chỉ INV-3 |
-| `toy-WrongKey` | 200 | 200 | 3 000 | chỉ INV-2 |
-| `toy-AckBeforeSync` | 189 | 156 | 2 328 | chỉ INV-1 |
-| `toy-IgnoreTtl` | 200 | 200 | 3 000 | chỉ INV-5 |
-| `toy-NonDeterministic` | 200 | 200 | 3 000 | chỉ INV-13 |
+| `toy` | 0 | 0 | 0 | none |
+| `toy-StaleRead` | 198 | 185 | 2,756 | only INV-3 |
+| `toy-WrongKey` | 200 | 200 | 3,000 | only INV-2 |
+| `toy-AckBeforeSync` | 189 | 156 | 2,328 | only INV-1 |
+| `toy-IgnoreTtl` | 200 | 200 | 3,000 | only INV-5 |
+| `toy-NonDeterministic` | 200 | 200 | 3,000 | only INV-13 |
 
-**Cập nhật tài liệu v6:** `toy-WrongKey` chỉ chọn value còn hạn và `toy-StaleRead` không dựng value cũ từ log. Đảo từng điều kiện thì có test trượt.
+**Document update v6:** `toy-WrongKey` picks only values that are still within TTL, and `toy-StaleRead` does not rebuild an old value from the log. Reversing each condition makes a test fail.
 
-**Độ nhạy của test:** thử 19 biến thể trên bản sao ở `/tmp`. 17 biến thể bị bắt, 2 biến thể lọt là phát hiện 2 và 5.
+**Test sensitivity:** tried 19 variants on a copy in `/tmp`. 17 variants were caught, and 2 variants got through, namely findings 2 and 5.
 
-**Phạm vi và R4:** diff chỉ chạm `emberkv-sim` và báo cáo review, không chạm `emberkv-core`. Worktree vẫn sạch sau khi review, các bản sao đã xoá.
+**Scope and R4:** the diff only touches `emberkv-sim` and the review report, not `emberkv-core`. The worktree is still clean after the review, and the copies have been deleted.
 
-### Chưa kiểm được
+### Not checked
 
-- `scripts/check.sh`, `scripts/sim.sh` và dòng lệnh `emberkv-sim` chưa có trên nhánh (T-1.10). Các dải seed ở trên chạy bằng test tạm gọi `check_seed`.
-- Đường `Shutdown`, `Stopped` rồi mở lại qua `Runner` (`sim.md` mục 6.3) thuộc chặng 6.
-- `Trim` không có tác dụng (`trim_noop`) chưa được `Runner` tiêm ở chặng này. Chỉ suy luận từ code: vùng đã là byte 0 bền trước `Trim` nên kết quả không đổi.
+- `scripts/check.sh`, `scripts/sim.sh` and the `emberkv-sim` command line are not on the branch yet (T-1.10). The seed ranges above were run with temporary tests that call `check_seed`.
+- The `Shutdown`, `Stopped`, then reopen path through `Runner` (`sim.md` section 6.3) belongs to Stage 6.
+- The no-op `Trim` (`trim_noop`) is not injected by `Runner` at this stage. This is only inferred from the code: the region is already durable byte 0 before `Trim`, so the result does not change.

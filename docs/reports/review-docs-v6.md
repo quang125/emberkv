@@ -1,57 +1,57 @@
-# Review commit 9410845, phần code (lần 1)
+# Review commit 9410845, code part (round 1)
 
-**Kết luận: ĐẠT**
+**Verdict: PASS**
 
-Không có phát hiện mức CHẶN. Code đúng spec ở mọi trường hợp đã thử. Bốn phát hiện NÊN SỬA gồm ba chỗ test chưa giữ được hành vi mà code đang làm đúng, và một trường hợp `Debug` vượt 300 ký tự.
+No BLOCKER findings. The code matches the spec in every case tested. The four SHOULD FIX findings are three places where tests do not yet pin down behavior the code does correctly, and one case where `Debug` output exceeds 300 characters.
 
-## Phát hiện
+## Findings
 
-| Mức | file:line | Vấn đề | Cách tái hiện |
+| Level | file:line | Problem | How to reproduce |
 |---|---|---|---|
-| NÊN SỬA | `crates/emberkv-core/src/api.rs:287` | T-1.4 viết chuỗi của một `Event` hay `Action` "luôn ngắn hơn 300 ký tự", nhưng `Debug` của `Action::Fatal` in trọn `reason`, không có giới hạn. Không xếp CHẶN vì: hợp đồng chỉ nêu cách làm cho `Op` và `Response`; nghiệm thu 5 đạt; mọi `reason` hiện có trong repo đều ngắn; và `Fatal` là `Action` nên không vào vết của `Runner`. Cách sửa: cắt `reason` trong `Debug` (`Runner` lấy `reason` trực tiếp nên báo cáo trượt không mất gì), hoặc ghi ngoại lệ vào spec. | `format!("{:?}", Action::Fatal { reason: "r".repeat(400) })` dài 420 ký tự. 100 ký tự `\u{1}` cho 520 ký tự, vì bị escape. |
-| NÊN SỬA | `crates/emberkv-sim/src/checker.rs:339`, `:356` | Không test nào giữ việc `after_step` vẫn đếm bước khi máy `Booting` hoặc `Stopped`. Comment ở dòng 356 nói "the step count kept running meanwhile", nhưng mỗi pha chạy 8 bước với `check_every = 4`, nên đếm hay không cho cùng kết quả. | Đột biến: thêm `if !checkable(m) { return Ok(()); }` trước `self.steps += 1`. Cả workspace vẫn xanh. Sửa: cho pha `Booting` chạy số bước không phải bội của chu kỳ, ví dụ 6. |
-| NÊN SỬA | `crates/emberkv-core/src/api.rs:126` | `Debug` viết tay của `Response` có thể ghi sai tên mã lỗi mà không test nào biết. Trước đây derive bảo đảm điều này. Test của `toy.rs` so chuỗi `Debug` ở cả hai vế, nên cũng không thấy. | Đột biến: `ErrFull` in `"ErrTooLarge"`, hoặc `NotFound` in `"Ok"`. Cả hai sống sót. Sửa: một test liệt kê mọi biến thể với chuỗi mong đợi. |
-| NÊN SỬA | `crates/emberkv-sim/src/model.rs:801` | Không test nào giữ phép so độ dài value, trong khi spec đòi so cả độ dài lẫn CRC32C. | Đột biến: bỏ dòng `p.value_len == value.len()`. Cả workspace vẫn xanh. Test có thể dựng: nối vào value 4 byte được tính sao cho CRC không đổi. Tôi đã dựng cặp 28 và 32 byte như vậy; code hiện tại báo đúng `INV-2`. |
-| GHI CHÚ | `crates/emberkv-sim/src/harness.rs:122` | `action_log` giờ chỉ có độ dài và 16 byte đầu của value. Hai trả lời khác nhau từ byte 17 cho cùng một dòng. Test hiện có không bị ảnh hưởng, nhưng test sau này không nên dùng log để so nội dung hay tính tất định; hãy dùng `take_replies` hoặc `Action::digest`. Nên ghi điều này vào comment. | Đọc code. |
-| GHI CHÚ | `crates/emberkv-sim/src/runner.rs:82` | T-1.8 kể "key" rồi mới tới "độ dài và 16 byte đầu của value". Vết cắt cả key ở 16 byte. Cắt là cần thiết để dưới 300 ký tự (key 255 byte dạng hex đã là 510), và key của workload hiện dài 8 hoặc 11 byte nên hiện đủ. Kịch bản nào dùng key dài có chung 16 byte đầu thì vết không phân biệt được. | Đọc code và `workload.rs`. |
-| GHI CHÚ | `crates/emberkv-core/src/api.rs:451`, `:468` | Comment của `DiskView` chỉ nhắc `check_invariants`, giờ `check_quick` cũng nhận nó. Comment của `check_quick` không nói chuỗi lỗi phải bắt đầu bằng ID bất biến, dù `Checker` dựa vào điều đó. | Đọc code. |
+| SHOULD FIX | `crates/emberkv-core/src/api.rs:287` | T-1.4 says the string of an `Event` or `Action` is "always shorter than 300 characters", but `Debug` of `Action::Fatal` prints the whole `reason` with no limit. Not rated BLOCKER because: the contract only says how to do it for `Op` and `Response`; acceptance 5 passes; every existing `reason` in the repo is short; and `Fatal` is an `Action`, so it does not enter the `Runner` trace. Fix: truncate `reason` in `Debug` (`Runner` takes `reason` directly, so the failure report loses nothing), or record the exception in the spec. | `format!("{:?}", Action::Fatal { reason: "r".repeat(400) })` is 420 characters long. 100 `\u{1}` characters give 520 characters, because they are escaped. |
+| SHOULD FIX | `crates/emberkv-sim/src/checker.rs:339`, `:356` | No test holds that `after_step` still counts steps while the machine is `Booting` or `Stopped`. The comment at line 356 says "the step count kept running meanwhile", but each phase runs 8 steps with `check_every = 4`, so counting or not counting gives the same result. | Mutant: add `if !checkable(m) { return Ok(()); }` before `self.steps += 1`. The whole workspace stays green. Fix: let the `Booting` phase run a number of steps that is not a multiple of the cycle, for example 6. |
+| SHOULD FIX | `crates/emberkv-core/src/api.rs:126` | The hand-written `Debug` of `Response` can print a wrong error code name, and no test catches it. Before, derive guaranteed this. The `toy.rs` test compares the `Debug` string on both sides, so it does not see it either. | Mutant: `ErrFull` prints `"ErrTooLarge"`, or `NotFound` prints `"Ok"`. Both survive. Fix: one test that lists every variant with its expected string. |
+| SHOULD FIX | `crates/emberkv-sim/src/model.rs:801` | No test holds the value-length comparison, although the spec requires comparing both length and CRC32C. | Mutant: remove the line `p.value_len == value.len()`. The whole workspace stays green. A test can be built: append 4 bytes to a value, computed so the CRC does not change. I built a pair of 28- and 32-byte values like that; the current code correctly reports `INV-2`. |
+| NOTE | `crates/emberkv-sim/src/harness.rs:122` | `action_log` now holds only the length and the first 16 bytes of the value. Two replies that differ from byte 17 on give the same line. Existing tests are not affected, but later tests should not use the log to compare content or determinism; use `take_replies` or `Action::digest`. This should be noted in a comment. | Reading the code. |
+| NOTE | `crates/emberkv-sim/src/runner.rs:82` | T-1.8 lists "key" and then "the length and first 16 bytes of the value". The trace cuts the key at 16 bytes too. The cut is needed to stay under 300 characters (a 255-byte key in hex form already takes 510 characters), and the keys of the current workload are 8 or 11 bytes long, so they fit. A scenario with long keys that share the first 16 bytes would give a trace that cannot tell them apart. | Reading the code and `workload.rs`. |
+| NOTE | `crates/emberkv-core/src/api.rs:451`, `:468` | The `DiskView` comment mentions only `check_invariants`, but `check_quick` now also receives it. The `check_quick` comment does not say that the error string must start with the invariant ID, although `Checker` depends on that. | Reading the code. |
 
-## Đã kiểm
+## Checked
 
-**Cổng.**
+**Gates.**
 - `scripts/check.sh`: `CHECK OK` (fmt, clippy `-D warnings`, test, lint-core).
-- `scripts/sim.sh quick`: `SIM OK 0`. Ở commit này script chỉ chạy `--regressions` và danh sách rỗng, nên kết quả này không chứng minh gì về seed.
-- Bù lại, tôi chạy `run_seed` cho seed 0 đến 299 của `toy` trên cả 9410845 và e40064a: 300 seed đều qua, digest giống hệt nhau.
+- `scripts/sim.sh quick`: `SIM OK 0`. At this commit the script only runs `--regressions` and the list is empty, so this result proves nothing about seeds.
+- To compensate, I ran `run_seed` for seeds 0 to 299 of `toy` on both 9410845 and e40064a: all 300 seeds passed, and the digests were identical.
 
-**Độ dài chuỗi, với giá trị số lớn nhất.**
-- `Event` dài nhất là PUT: 226 ký tự với key 255 và value 8 192 byte.
-- `Action` dài nhất, trừ `Fatal`, là `Write` với `IoBuf::Shared`: 196 ký tự. `Reply` mang `Value`: 124. `Read`: 86.
-- Dòng vết dài nhất tính ra 287 ký tự, kể cả `step=`, `t=` ở mức `u64::MAX` và `bad: false`. Đây là phép cộng từ số đo trên; test có sẵn chạy với `step` là `u32::MAX`.
+**String lengths, at the largest numeric values.**
+- The longest `Event` is PUT: 226 characters with a 255-byte key and an 8,192-byte value.
+- The longest `Action`, excluding `Fatal`, is `Write` with `IoBuf::Shared`: 196 characters. `Reply` carrying a `Value`: 124. `Read`: 86.
+- The longest trace line works out to 287 characters, including `step=`, `t=` at `u64::MAX`, and `bad: false`. This is the sum of the measurements above; the existing test runs with `step` at `u32::MAX`.
 
 **CRC32C.**
-- So với bản tính từng bit tự viết và crate `crc32c`: mọi độ dài 0 đến 130 ở 9 vị trí bắt đầu, và gần 1,4 triệu cách chia làm ba phần.
-- So với bản tính từng bit: thông điệp một bit bật, độ dài 255, 4096, 8192, 8205 (lấy mẫu vị trí bit).
-- Không có `unsafe`. Tốc độ bản release: khoảng 2 300 MB/s, bản cũ 540 MB/s (đo một lần).
+- Compared with a bit-by-bit implementation written by hand and the `crc32c` crate: every length from 0 to 130 at 9 start positions, and nearly 1.4 million ways to split into three parts.
+- Compared with the bit-by-bit version: a message with one bit set, lengths 255, 4096, 8192, 8205 (sampling bit positions).
+- No `unsafe`. Release build speed: about 2,300 MB/s, the old version 540 MB/s (measured once).
 
-**`after_step`.** So với cách tính độc lập qua 20 000 bước, với 9 độ dài `Booting` và 6 giá trị `check_every` (1, 7, 64, 256, 4096, 5000), có đoạn `Stopped`, `Booting` lại và `Draining`. Số lần gọi đúng ở mọi bước. Bước trùng hai chu kỳ chỉ gọi `check_invariants`.
+**`after_step`.** Compared with an independent calculation over 20,000 steps, with 9 `Booting` lengths and 6 `check_every` values (1, 7, 64, 256, 4096, 5000), with segments of `Stopped`, `Booting` again, and `Draining`. The number of calls is correct at every step. A step that coincides with two cycles calls only `check_invariants`.
 
-**Đột biến.** 26 đột biến, 22 bị bắt. Bốn cái sống sót nằm ở ba dòng NÊN SỬA về test ở trên. Các nhóm bị bắt: bảng và vòng lặp CRC; gọi cả hai hàm ở bước trùng; bỏ bản đầy đủ; bỏ bản nhẹ; kiểm khi `Booting`; bản mặc định của `check_quick`; cỡ 16 byte; `ttl_s`; `bad`; đổi chỗ key và value; bỏ CRC hoặc key trong `Model`; `check_every` không lấy từ kịch bản.
+**Mutants.** 26 mutants, 22 caught. The four that survived are in the three SHOULD FIX findings above. The caught groups: the CRC table and loop; calling both functions at a coinciding step; dropping the full check; dropping the quick check; checking while `Booting`; the default of `check_quick`; the 16-byte size; `ttl_s`; `bad`; swapping key and value; dropping the CRC or key in `Model`; `check_every` not taken from the scenario.
 
-**Đọc và đối chiếu.**
-- `[profile.dev] opt-level = 1` có, phần release giữ nguyên.
-- Các hằng mới và hằng đổi giá trị khớp `formats.md` mục 1.
-- `Model` không còn giữ value ở chỗ nào.
-- `Runner` chỉ đổi sự kiện ra chuỗi khi trượt.
-- `Harness` không gọi hàm kiểm nào, trước và sau commit đều vậy.
-- Nghiệm thu 9 mới của T-1.8 đã có test sẵn: `shutdown_drains_then_stops` trong `toy.rs`.
-- R4: phần thêm vào lõi chỉ là hằng, `Debug` và một hàm mặc định.
-- Báo cáo trượt: thông báo của `Model` không đổi; vết vẫn có loại, kết nối, số request, nhóm, TTL, cờ `bad` và chữ ký của value (8 byte đầu).
+**Reading and cross-checking.**
+- `[profile.dev] opt-level = 1` is present; the release profile is unchanged.
+- The new constants and the constants with changed values match `formats.md` section 1.
+- `Model` no longer keeps the value anywhere.
+- `Runner` converts events to strings only when a check fails.
+- `Harness` calls no check function, before and after the commit alike.
+- Acceptance 9, newly added to T-1.8, already has a test: `shutdown_drains_then_stops` in `toy.rs`.
+- R4: the additions to the core are only constants, `Debug`, and one default function.
+- Failure report: the `Model` message is unchanged; the trace still has the type, connection, request count, class, TTL, the `bad` flag, and the value signature (first 8 bytes).
 
-## Không kiểm được
+## Not checked
 
-- `check_quick` bản riêng của `Shard`: thuộc T-2.6, chưa có ở commit này.
-- `check_every = 256` cho các kịch bản từ `cold-read`: chưa có kịch bản nào như vậy.
-- Dòng `FAIL` và phần in vết ra màn hình: thuộc T-1.10. Tôi chỉ kiểm `Failure::trace`.
-- Crash, mở lại và năm lỗi cấy của kho đồ chơi: thuộc T-1.9.
-- Hai value cùng độ dài và cùng CRC32C nhưng khác nội dung sẽ không bị phát hiện. Spec đã chấp nhận điều này.
-- Không soát phần `docs/` của commit, và không soát các nhánh `task/*` khác.
+- The `Shard`'s own `check_quick`: belongs to T-2.6, not yet present at this commit.
+- `check_every = 256` for scenarios from `cold-read`: no such scenario exists yet.
+- The `FAIL` line and the printing of the trace to the screen: belong to T-1.10. I checked only `Failure::trace`.
+- Crashes, reopens, and the five planted bugs of the toy store: belong to T-1.9.
+- Two values with the same length and the same CRC32C but different content will not be detected. The spec accepts this.
+- Did not review the `docs/` part of the commit, nor the other `task/*` branches.
