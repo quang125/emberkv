@@ -374,10 +374,12 @@ fn a_seed_runs_twice_with_the_same_digest() {
     }
 }
 
-// The stage-3 scenario is the default one, so the quick gate runs it.
+// `durable-basic` was the default scenario from T-3.5 to T-4.3; from T-4.4 it is `cold-read`
+// (`stage4_runner.rs`), and this one stays a scenario of the full gate.
 #[test]
-fn durable_basic_is_the_default_scenario() {
-    assert_eq!(emberkv_sim::scenario::DEFAULT_SCENARIO, "durable-basic");
+fn durable_basic_is_not_the_default_scenario_any_more() {
+    assert_eq!(emberkv_sim::scenario::DEFAULT_SCENARIO, "cold-read");
+    assert_eq!(durable_basic().name, "durable-basic");
 }
 
 // Acceptance 6, through the public API: a written and durable range stays readable after

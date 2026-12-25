@@ -1,8 +1,8 @@
 //! Named scenarios: the parameter sets a seed runs with (`docs/sim.md` section 8).
 //!
 //! T-1.8 creates `toy`; T-1.9 turns on its crashes, TTLs and clock jumps and
-//! adds the five `toy-*` scenarios. T-2.6 adds `cache-ram`. Later tasks add their
-//! scenarios, and their parameters, here.
+//! adds the five `toy-*` scenarios. T-2.6 adds `cache-ram`, T-3.5 `durable-basic`
+//! and T-4.4 `cold-read`. Later tasks add their scenarios, and their parameters, here.
 
 use emberkv_core::api::ShardConfig;
 use emberkv_core::consts::{
@@ -10,14 +10,14 @@ use emberkv_core::consts::{
 };
 use emberkv_core::superblock::FormatConfig;
 
-use crate::checker::CHECK_EVERY;
+use crate::checker::{CHECK_EVERY, CHECK_FULL_EVERY};
 use crate::disk::CrashProfile;
 use crate::rng::Rng;
 use crate::toy::ToyBug;
 use crate::workload::{COLLIDE_HASH_SEED, COLLIDE_NBUCKETS, COLLIDE_SETS, COLLIDE_SET_LEN};
 
 /// Scenario used when the command line names none (`docs/sim.md` section 7).
-pub const DEFAULT_SCENARIO: &str = "durable-basic";
+pub const DEFAULT_SCENARIO: &str = "cold-read";
 
 /// The machine a scenario runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +85,14 @@ pub struct HotMode {
     pub recent: u32,
     /// Percent of the GETs that pick one of the `recent` keys; the others are uniform.
     pub recent_pct: u8,
+    /// Write skew (T-4.4): percent of the PUTs and DELETEs that pick one of the
+    /// first `head_keys` keys of the class; the others are uniform. 0 draws
+    /// nothing, so the scenarios without it keep their digests. With the writes
+    /// on few keys the rest of the keys stay as they are and a hot copy of
+    /// one of them lives long enough to be sent home.
+    pub head_pct: u8,
+    /// How many keys of a class the skewed writes go to.
+    pub head_keys: u32,
     /// Chance that `wall_s` jumps forward after a step, in this mode.
     pub clock_jump: Chance,
     /// A jump moves `wall_s` forward by `1..=clock_jump_max_s` seconds, in this mode.
@@ -152,6 +160,9 @@ pub struct Scenario {
     /// Steps between two periodic checks of the machine's structure
     /// (`docs/sim.md` section 6.4).
     pub check_every: u32,
+    /// Steps between two calls of `check_invariants`, which reads every live
+    /// record and computes its CRC.
+    pub check_full_every: u32,
 
     // Workload (docs/sim.md section 5).
     /// Fewest generated keys of each class. A seed draws its count from
@@ -229,9 +240,27 @@ pub struct Scenario {
     /// Chance that a `Trim` of the machine is carried out as `SimDisk::trim_noop`
     /// (`docs/sim.md` section 4).
     pub trim_noop: Chance,
+    /// Chance that a `Read` of the machine returns its buffer with one bit flipped
+    /// (T-4.4, `docs/sim.md` section 4). Drawn only for a `Read` none of whose blocks
+    /// is in the runner's set of blocks already read: a fault is transient.
+    pub read_flip: Chance,
+    /// Chance that such a `Read` completes with `IoError::Os(EIO)` (tried before `read_flip`).
+    pub read_err: Chance,
+    /// Chance, drawn independently for every `Read`, that its latency comes from
+    /// `slow_lat_min_ns..=slow_lat_max_ns` instead of the usual range.
+    pub read_slow: Chance,
+    /// Shortest latency of a slow `Read`, in virtual nanoseconds.
+    pub slow_lat_min_ns: u64,
+    /// Longest latency of a slow `Read`.
+    pub slow_lat_max_ns: u64,
 }
 
 impl Scenario {
+    /// True when a `Read` of the machine can fail (`read_flip` or `read_err`).
+    pub fn injects_read_faults(&self) -> bool {
+        self.read_flip.num > 0 || self.read_err.num > 0
+    }
+
     /// The configuration of the real shard of a scenario that runs it; `None`
     /// for the toy store. One shard of one, with the hash seed of the forced
     /// tag collision table; RAM only for `MachineKind::Shard`, with a file
@@ -300,6 +329,7 @@ fn toy() -> Scenario {
         // the observation took steps.
         steps: 7_000,
         check_every: CHECK_EVERY,
+        check_full_every: CHECK_FULL_EVERY,
         keys_min: 64,
         keys_per_class: 64,
         collide_tags: true,
@@ -347,6 +377,11 @@ fn toy() -> Scenario {
         hot: None,
         durable: None,
         trim_noop: Chance::NEVER,
+        read_flip: Chance::NEVER,
+        read_err: Chance::NEVER,
+        read_slow: Chance::NEVER,
+        slow_lat_min_ns: 0,
+        slow_lat_max_ns: 0,
     }
 }
 
@@ -416,6 +451,7 @@ fn cache_ram() -> Scenario {
         // the RAM round at least three times (`ram_turns_over_three_times`).
         steps: 40_000,
         check_every: CHECK_EVERY,
+        check_full_every: CHECK_FULL_EVERY,
         keys_min: CACHE_RAM_KEYS_MIN - COLLIDE_KEYS_PER_CLASS,
         keys_per_class: CACHE_RAM_KEYS_MAX - COLLIDE_KEYS_PER_CLASS,
         collide_tags: true,
@@ -461,6 +497,8 @@ fn cache_ram() -> Scenario {
             keys_min: HOT_KEYS_MIN,
             recent: HOT_RECENT,
             recent_pct: HOT_RECENT_PCT,
+            head_pct: 0,
+            head_keys: 0,
             clock_jump: Chance {
                 num: 1,
                 den: HOT_JUMP_EVERY,
@@ -469,6 +507,11 @@ fn cache_ram() -> Scenario {
         }),
         durable: None,
         trim_noop: Chance::NEVER,
+        read_flip: Chance::NEVER,
+        read_err: Chance::NEVER,
+        read_slow: Chance::NEVER,
+        slow_lat_min_ns: 0,
+        slow_lat_max_ns: 0,
     }
 }
 
@@ -534,6 +577,82 @@ fn durable_basic() -> Scenario {
     }
 }
 
+/// Most keys of a class in `cold-read`, collision table included.
+const COLD_READ_KEYS_MAX: u32 = 8192;
+/// Fewest keys of a class in `cold-read`'s reading mode, collision table included.
+const COLD_READ_HOT_KEYS_MIN: u32 = 6000;
+/// Keys written last that a GET of that mode picks from: fewer than the keys.
+const COLD_READ_HOT_RECENT: u32 = 2500;
+
+/// The cold read path under injected read faults (T-4.4): `durable-basic` with
+/// 60% of the commands on the durable class, a data set that turns the 32 RAM
+/// segments over several times so that most durable GETs go to the SSD, 1 to 3 crashes,
+/// and every kind of read fault (bit flips, `EIO`, slow reads) on every `Read` of the
+/// machine, while `Booting` as well.
+///
+/// A read fault only strikes a block that no `Read` has read since it was last written
+/// (`docs/sim.md` section 4), and the reopening reads whole D0 segments, so after a
+/// crash a fault can only fall on what the machine wrote since: hence the
+/// high chances.
+///
+/// Measured over seeds 0 to 23 (`stage4_runner.rs`, `measure_cold_read_rates`; rates are
+/// seeds out of 100 that have the element): the RAM turns over 4 to 5 times (mean 4.9);
+/// 200 000 steps, 70% GET, 22% PUT, 8% DELETE and 8192 keys per class put 11 900 cold GET
+/// reads, 2 400 verification reads and 420 retries in a seed on average, make 5 700
+/// hot copies from the new area and send about 180 home (every seed sends some: a hot copy
+/// goes home on its second lap of the hot area, and a PUT of its key mostly comes
+/// first, hence the write skew `head_pct`: 10% of the writes on the first 500 keys);
+/// the faults strike 79% of the seeds while `Booting` and every seed while `Ready`
+/// (about 350 flips, 180 `EIO` and 730 slow reads per seed); 1 to 3 crashes, and never
+/// `full_ssd`, `ERR_CORRUPT` or a failed retry. One run of a seed
+/// takes about 1.6 s of CPU in release, against 0.6 s for `durable-basic`: the RAM has to
+/// turn over three times, which takes 200 000 steps. For the same reason the two periodic
+/// checks are further apart than in the other scenarios.
+fn cold_read() -> Scenario {
+    Scenario {
+        name: "cold-read",
+        steps: 200_000,
+        check_every: 2048,
+        check_full_every: 32_768,
+        durable_pct: 60,
+        get_pct: 70,
+        put_pct: 22,
+        delete_pct: 8,
+        keys_min: CACHE_RAM_KEYS_MIN - COLLIDE_KEYS_PER_CLASS,
+        keys_per_class: COLD_READ_KEYS_MAX - COLLIDE_KEYS_PER_CLASS,
+        hot: Some(HotMode {
+            seed_pct: 100,
+            keys_min: COLD_READ_HOT_KEYS_MIN,
+            recent: COLD_READ_HOT_RECENT,
+            recent_pct: 80,
+            head_pct: 10,
+            head_keys: 500,
+            clock_jump: Chance {
+                num: 1,
+                den: HOT_JUMP_EVERY,
+            },
+            clock_jump_max_s: HOT_JUMP_MAX_S,
+        }),
+        durable: Some(DurableModes {
+            crashes_min: 1,
+            crashes_max: 3,
+            small_ssd_pct: 0,
+            heavy_pct: 0,
+            ..durable_basic()
+                .durable
+                .expect("durable-basic has the durable modes")
+        }),
+        trim_noop: Chance { num: 1, den: 2 },
+        crash: Chance::NEVER,
+        read_flip: Chance { num: 1, den: 20 },
+        read_err: Chance { num: 1, den: 40 },
+        read_slow: Chance { num: 1, den: 20 },
+        slow_lat_min_ns: 1_000_000,
+        slow_lat_max_ns: 5_000_000,
+        ..durable_basic()
+    }
+}
+
 /// Every scenario, in the order `scenario_names` lists them.
 const SCENARIOS: &[fn() -> Scenario] = &[
     toy,
@@ -544,6 +663,7 @@ const SCENARIOS: &[fn() -> Scenario] = &[
     toy_non_deterministic,
     cache_ram,
     durable_basic,
+    cold_read,
 ];
 
 /// The scenario called `name`, if there is one.
@@ -564,7 +684,7 @@ mod tests {
     // Acceptance 8.
     #[test]
     fn lookup_by_name() {
-        assert_eq!(DEFAULT_SCENARIO, "durable-basic");
+        assert_eq!(DEFAULT_SCENARIO, "cold-read");
         let toy = scenario("toy").expect("toy exists");
         assert_eq!(toy.name, "toy");
         assert_eq!(scenario("khong-co"), None);
@@ -581,7 +701,8 @@ mod tests {
                 "toy-IgnoreTtl",
                 "toy-NonDeterministic",
                 "cache-ram",
-                "durable-basic"
+                "durable-basic",
+                "cold-read"
             ]
         );
     }
@@ -757,8 +878,9 @@ mod tests {
                 < u64::from(s.clock_jump.num) * u64::from(h.clock_jump.den)
         );
         assert!(h.clock_jump_max_s > 0 && h.clock_jump_max_s < s.ttl_max_s);
+        // Only the scenarios with the mode have it: `cache-ram` and `cold-read`.
         for name in scenario_names() {
-            if name != "cache-ram" {
+            if !["cache-ram", "cold-read"].contains(&name) {
                 assert_eq!(scenario(name).expect("exists").hot, None, "{name}");
             }
         }
@@ -772,7 +894,7 @@ mod tests {
     #[test]
     fn durable_basic_parameters() {
         let s = scenario("durable-basic").expect("durable-basic exists");
-        assert_eq!(DEFAULT_SCENARIO, s.name);
+        assert_eq!(s.name, "durable-basic");
         assert_eq!(
             s.machine,
             MachineKind::ShardFile {
@@ -822,9 +944,68 @@ mod tests {
         // turn `Trim` into a no-op.
         for name in scenario_names() {
             let other = scenario(name).expect("exists");
-            if name != "durable-basic" {
+            if !["durable-basic", "cold-read"].contains(&name) {
                 assert_eq!(other.durable, None, "{name}");
                 assert_eq!(other.trim_noop, Chance::NEVER, "{name}");
+            }
+        }
+    }
+
+    // cold-read (T-4.4): `durable-basic` with 60% durable commands, 8 192 keys at most, a
+    // reading mode in every seed, 1 to 3 crashes, and read faults on every read: flips,
+    // `EIO` and slow reads. The other scenarios inject nothing.
+    #[test]
+    fn cold_read_parameters() {
+        let s = scenario("cold-read").expect("cold-read exists");
+        assert_eq!(DEFAULT_SCENARIO, s.name);
+        assert_eq!(
+            s.machine,
+            MachineKind::ShardFile {
+                ram_segs: 32,
+                nbuckets: 64,
+                ssd_segs: 256
+            }
+        );
+        assert_eq!(s.format_config().expect("a file").ssd_segs, 256);
+        assert_eq!((s.steps, s.check_every), (200_000, 2048));
+        assert_eq!(
+            (s.durable_pct, s.get_pct, s.put_pct, s.delete_pct),
+            (60, 70, 22, 8)
+        );
+        assert_eq!((s.value_min, s.value_max), (2 * 1024, 8 * 1024));
+        assert_eq!(s.value_small_pct, 10);
+        assert_eq!(s.keys_per_class + COLLIDE_KEYS_PER_CLASS, 8192);
+        assert!(s.collide_tags);
+        let h = s.hot.expect("a reading mode");
+        assert_eq!(h.seed_pct, 100);
+        assert!(h.recent > 0 && h.recent < h.keys_min);
+        assert_eq!((h.head_pct, h.head_keys), (10, 500));
+        assert_eq!(
+            (s.read_flip, s.read_err, s.read_slow),
+            (
+                Chance { num: 1, den: 20 },
+                Chance { num: 1, den: 40 },
+                Chance { num: 1, den: 20 }
+            )
+        );
+        assert!(s.injects_read_faults());
+        assert_eq!(
+            (s.slow_lat_min_ns, s.slow_lat_max_ns),
+            (1_000_000, 5_000_000)
+        );
+        assert!(s.slow_lat_min_ns > s.io_lat_max_ns);
+        let d = s.durable.expect("the durable modes");
+        assert_eq!((d.crashes_min, d.crashes_max), (1, 3));
+        assert_eq!((d.small_ssd_pct, d.heavy_pct), (0, 0));
+        assert_eq!(s.crash, Chance::NEVER);
+        assert_eq!(s.trim_noop, Chance { num: 1, den: 2 });
+        assert!(s.checks_durable_puts());
+        // Every other scenario injects no read fault and has no slow read.
+        for name in scenario_names() {
+            if name != "cold-read" {
+                let o = scenario(name).expect("exists");
+                assert!(!o.injects_read_faults(), "{name}");
+                assert_eq!(o.read_slow, Chance::NEVER, "{name}");
             }
         }
     }

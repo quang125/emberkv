@@ -1723,8 +1723,9 @@ mod tests {
         assert_eq!(f.step, 0);
     }
 
-    // T-3.5: a panic of the real shard while it opens again after a crash of
-    // `durable-basic` is found, and fails at the step of that opening, not at 0.
+    // T-3.5: a panic of the real shard while it opens again after a crash of the default
+    // scenario (`durable-basic`, then `cold-read` from T-4.4) is found, and fails at the step
+    // of that opening, not at 0.
     #[test]
     fn guard_locates_a_panic_when_reopening_after_a_crash() {
         let sc = Scenario {
@@ -1876,11 +1877,16 @@ mod tests {
         }
     }
 
-    /// Short `durable-basic` scenario that still sends durable PUTs and reopens
+    /// Short version of the default scenario that still sends durable PUTs and reopens
     /// the machine, so 100 seeds run quickly with the real shard.
     fn short_durable_sc() -> Scenario {
         let mut sc = default_scenario();
         sc.steps = 600;
+        sc.check_every = 64;
+        // Few keys: after a crash every key is read once before the commands go on.
+        sc.keys_min = 100;
+        sc.keys_per_class = 200;
+        sc.hot = None;
         sc.bad_cmd = Chance::NEVER;
         if let Some(d) = sc.durable.as_mut() {
             d.crashes_min = 1;

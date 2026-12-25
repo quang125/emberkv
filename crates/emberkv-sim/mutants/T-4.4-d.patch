@@ -1,0 +1,20 @@
+# scenario: cold-read
+# seeds: 1000
+# expect: INV-24, INV-7, INV-8, INV-3, INV-6
+diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
+index e2e0fc7..1766c77 100644
+--- a/crates/emberkv-core/src/ram.rs
++++ b/crates/emberkv-core/src/ram.rs
+@@ -566,12 +566,6 @@ impl Shard {
+         else {
+             return Inspect::Dead;
+         };
+-        if self
+-            .locks
+-            .is_held(lock_key(h.bucket(self.cfg.nbuckets), h.tag(), rec.class))
+-        {
+-            return Inspect::Held;
+-        }
+         Inspect::Live {
+             h,
+             probe,
