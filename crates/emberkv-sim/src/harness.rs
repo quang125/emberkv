@@ -119,7 +119,9 @@ impl<M: Machine> Harness<M> {
         std::mem::take(&mut self.replies)
     }
 
-    /// `Debug` of every action, in emitted order.
+    /// `Debug` of every action, in emitted order. It shows only the length and
+    /// first bytes of keys and values: compare contents with `take_replies` or
+    /// `Action::digest`.
     pub fn action_log(&self) -> &[String] {
         &self.log
     }
