@@ -5,6 +5,7 @@ language = "en"
 src = "src"
 
 [output.html]
+site-url = "/emberkv/"
 git-repository-url = "https://github.com/quang125/emberkv"
 additional-js = ["mermaid.min.js", "mermaid-init.js"]
 
