@@ -696,6 +696,10 @@ mod tests {
         RewriteThenBadWindowAtOpen,
         /// The opening emits a `Write` then a `Sync`; replies `Stats`.
         WriteSyncAtOpen,
+        /// The opening emits a `WakeAt`; replies `Stats`.
+        WakeAtOpen,
+        /// The opening emits a valid `Write`, then `Fatal`.
+        WriteFatalAtOpen,
     }
 
     const DELAY_NS: u64 = 5_000_000;
@@ -793,6 +797,19 @@ mod tests {
                     out.extend(write_then_sync());
                     Phase::Ready
                 }
+                Mode::WakeAtOpen => {
+                    out.push(Action::WakeAt {
+                        mono_ns: now.mono_ns + BOOT_WAKE_NS,
+                    });
+                    Phase::Ready
+                }
+                Mode::WriteFatalAtOpen => {
+                    out.push(block_write(1));
+                    out.push(Action::Fatal {
+                        reason: "after the write".to_string(),
+                    });
+                    Phase::Ready
+                }
                 _ => Phase::Ready,
             };
             let instance = if mode == Mode::Counter {
@@ -835,9 +852,11 @@ mod tests {
                     assert_eq!(op, Op::Stats);
                     let block = SEG_BASE + u64::from(n) * u64::from(BLOCK);
                     match self.mode {
-                        Mode::Stats | Mode::Booting(_) | Mode::Broken | Mode::WriteSyncAtOpen => {
-                            out.push(stats(conn, req_id, String::new()))
-                        }
+                        Mode::Stats
+                        | Mode::Booting(_)
+                        | Mode::Broken
+                        | Mode::WriteSyncAtOpen
+                        | Mode::WakeAtOpen => out.push(stats(conn, req_id, String::new())),
                         Mode::Counter => out.push(stats(conn, req_id, self.instance.to_string())),
                         Mode::NeverReply | Mode::WakeForever => {}
                         Mode::FatalAt(k) if k == n => out.push(Action::Fatal {
@@ -1348,6 +1367,54 @@ mod tests {
 
     // Review 1, finding 4: the two runners check_seed builds are compared; a
     // reply that differs at step 7 of the second run is INV-13 at step 7.
+    // Review 3, finding 1: check_seed hands the failure of its runs back to
+    // the caller. One step, every request a durable PUT, no closing: the
+    // Write and the Sync take two more steps, but the wait after the run
+    // allows one, so the PUT is left without reply (INV-22 at step 2).
+    #[test]
+    fn check_seed_returns_the_failure() {
+        let sc = Scenario {
+            steps: 1,
+            durable_pct: 100,
+            get_pct: 0,
+            put_pct: 100,
+            delete_pct: 0,
+            close_conn: Chance::NEVER,
+            ..scenario("toy").expect("toy exists")
+        };
+        let f = check_seed(&sc, SEED).expect_err("the PUT has no reply");
+        assert_eq!(f.violation.inv, INV_22, "{f:?}");
+        assert_eq!((f.seed, f.scenario.as_str(), f.step), (SEED, "toy", 2));
+        assert_eq!(run_seed(&sc, SEED), Err(f));
+    }
+
+    // Review 3, finding 2: each action is compared as soon as it is digested,
+    // before it is carried out. The second run writes where the first asked
+    // for a wake-up: INV-13 at that Write, not the FATAL that follows it.
+    #[test]
+    fn differing_action_is_caught_before_it_runs() {
+        let sc = stats_sc();
+        let f = check_pair(
+            runner(&sc, Mode::WakeAtOpen).0,
+            runner(&sc, Mode::WriteFatalAtOpen).0,
+        )
+        .expect_err("differs");
+        assert_failure(&f, INV_13, 0);
+        assert!(f.violation.detail.contains("end: false"), "{f:?}");
+    }
+
+    // Review 3, finding 2: the end of every step is compared too. The second
+    // run emits nothing where the first emitted a WakeAt: INV-13 at the end
+    // of step 0, not later.
+    #[test]
+    fn missing_action_is_caught_at_the_end_of_its_step() {
+        let sc = stats_sc();
+        let f = check_pair(runner(&sc, Mode::WakeAtOpen).0, runner(&sc, Mode::Stats).0)
+            .expect_err("differs");
+        assert_failure(&f, INV_13, 0);
+        assert!(f.violation.detail.contains("end: true"), "{f:?}");
+    }
+
     #[test]
     fn second_run_differing_at_step_7_is_inv_13() {
         let sc = stats_sc();
