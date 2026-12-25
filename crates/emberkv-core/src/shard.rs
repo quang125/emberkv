@@ -1,13 +1,14 @@
 //! The shard state machine (`docs/architecture.md` sections 4.1 and 4.2).
 //!
 //! Stage 2 runs only RAM-only shards: `open` goes straight to `Ready`, every
-//! request is answered within the `handle` call that brings it, and
-//! `Shutdown` stops the shard at once.
+//! request is answered within the `handle` call that brings it, `tick` runs
+//! eviction from RAM (`sched`, `ram`), and `Shutdown` stops the shard at once.
 
 use crate::api::{Action, DiskView, Event, Machine, Phase, Response, ShardConfig};
 use crate::consts::{RAM_SEGS_MIN, RAM_SEG_BASE, SEG_ID_BITS};
 use crate::index::Index;
 use crate::ops::{Ghost, KeyLocks};
+use crate::ram::Evictor;
 use crate::segtab::{Fifo, SegTab};
 use crate::stats::Stats;
 use crate::types::{SegId, Time};
@@ -33,12 +34,19 @@ pub struct Shard {
     pub(crate) segs: SegTab,
     /// The open `RAM_NEW` segment, if any.
     pub(crate) open_new: Option<SegId>,
-    /// Sealed `RAM_NEW` segments, oldest first.
+    /// Sealed `RAM_NEW` segments, oldest first: the new area.
     pub(crate) new_area: Fifo,
-    #[allow(dead_code)] // T-2.5
+    /// The open `RAM_HOT` segment, if any.
+    pub(crate) open_hot: Option<SegId>,
+    /// Sealed `RAM_HOT` segments, oldest first: the hot area.
+    pub(crate) hot_area: Fifo,
+    /// Eviction from RAM in progress.
+    pub(crate) evict: Evictor,
     pub(crate) locks: KeyLocks,
     pub(crate) ghost: Ghost,
     pub(crate) stats: Stats,
+    /// Scratch buffer for copying a record between segments.
+    pub(crate) copy_buf: Vec<u8>,
 }
 
 impl Shard {
@@ -82,9 +90,13 @@ impl Shard {
             segs,
             open_new: None,
             new_area: Fifo::new(),
+            open_hot: None,
+            hot_area: Fifo::new(),
+            evict: Evictor::new(),
             locks: KeyLocks::new(),
             ghost: Ghost::new(),
             stats: Stats::default(),
+            copy_buf: Vec::new(),
         };
         shard.advance_wall(now);
         shard.refresh_gauges();
@@ -122,10 +134,17 @@ impl Shard {
         self.refresh_gauges();
     }
 
-    /// Advances background work. Stage 2 before T-2.5 has none.
-    pub fn tick(&mut self, now: Time, _out: &mut Vec<Action>) {
+    /// Advances background work (`docs/architecture.md` section 15). Only a
+    /// `Ready` shard does any.
+    pub fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
         if self.phase == Phase::Ready {
-            self.advance_wall(now);
+            let wall = self.advance_wall(now);
+            let store_now = Time {
+                mono_ns: now.mono_ns,
+                wall_s: wall,
+            };
+            self.run_background(store_now, out);
+            self.refresh_gauges();
         }
     }
 
@@ -247,7 +266,8 @@ pub(crate) mod testkit {
         }
 
         /// Sends `op` and returns its reply; asserts that the step emitted
-        /// exactly one action, a `Reply` to this request.
+        /// exactly one `Reply`, to this request, followed by at most the
+        /// tick's `WakeAt`.
         pub fn req(&mut self, op: Op) -> Response {
             let req_id = self.next_req;
             self.next_req += 1;
@@ -261,9 +281,50 @@ pub(crate) mod testkit {
                     conn: CONN,
                     req_id: r,
                     resp,
+                }]
+                | [Action::Reply {
+                    conn: CONN,
+                    req_id: r,
+                    resp,
+                }, Action::WakeAt { .. }]
+                    if *r == req_id =>
+                {
+                    resp.clone()
+                }
+                other => panic!("request {req_id}: expected one reply, got {other:?}"),
+            }
+        }
+
+        /// Sends `op` through `handle` only, without the tick; returns the reply.
+        pub fn req_no_tick(&mut self, op: Op) -> Response {
+            let req_id = self.next_req;
+            self.next_req += 1;
+            let mut out = Vec::new();
+            Machine::handle(
+                &mut self.shard,
+                self.now,
+                Event::Request {
+                    conn: CONN,
+                    req_id,
+                    op,
+                },
+                &mut out,
+            );
+            match out.as_slice() {
+                [Action::Reply {
+                    conn: CONN,
+                    req_id: r,
+                    resp,
                 }] if *r == req_id => resp.clone(),
                 other => panic!("request {req_id}: expected one reply, got {other:?}"),
             }
+        }
+
+        /// One tick alone; returns its actions.
+        pub fn tick(&mut self) -> Vec<Action> {
+            let mut out = Vec::new();
+            Machine::tick(&mut self.shard, self.now, &mut out);
+            out
         }
 
         pub fn put(&mut self, key: &[u8], value: &[u8], ttl_s: u32) -> Response {
@@ -286,6 +347,16 @@ pub(crate) mod testkit {
             self.req(Op::Delete {
                 class: Class::Cache,
                 key: key.to_vec(),
+            })
+        }
+
+        /// A cache PUT through `handle` only, without the tick.
+        pub fn put_no_tick(&mut self, key: &[u8], value: &[u8], ttl_s: u32) -> Response {
+            self.req_no_tick(Op::Put {
+                class: Class::Cache,
+                key: key.to_vec(),
+                value: value.to_vec(),
+                ttl_s,
             })
         }
     }
@@ -320,8 +391,19 @@ mod tests {
             .map(|i| s.segs.meta(SegId(RAM_SEG_BASE + i)).cloned())
             .collect();
         format!(
-            "{:?} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
-            s.phase, s.wall_floor, s.open_new, s.new_area, s.locks, s.ghost, s.stats, slots, metas
+            "{:?} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            s.phase,
+            s.wall_floor,
+            s.open_new,
+            s.new_area,
+            s.open_hot,
+            s.hot_area,
+            s.evict,
+            s.locks,
+            s.ghost,
+            s.stats,
+            slots,
+            metas
         )
     }
 
