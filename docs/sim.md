@@ -237,7 +237,7 @@ INV-19 không nằm trong bộ kiểm cấu trúc: `Runner` kiểm nó trên đ�
 Tại hai thời điểm, mọi request đã gửi phải có đúng một trả lời (INV-22):
 
 - khi máy phát `Stopped`;
-- ở cuối mỗi lần chạy. Lúc đó `Runner` ngừng sinh request và xử lý tiếp các sự kiện còn trong hàng, cho tới khi mọi request có trả lời, hoặc hàng rỗng, hoặc đã thêm số bước bằng số bước của kịch bản.
+- ở cuối mỗi lần chạy. Lúc đó `Runner` ngừng sinh request và xử lý tiếp các sự kiện còn trong hàng, cho tới khi mọi request có trả lời, hoặc hàng rỗng, hoặc đã thêm số bước bằng số bước của kịch bản. Bước của một lần mở máy và bước gửi GET quan sát sau mở lại (mục 6.2) không tính vào số bước thêm này. Mỗi lần mở máy có giới hạn riêng là `OPEN_STEPS` bước: quá số đó mà máy chưa `Ready` thì lần chạy trượt với `INV-19`.
 
 Không tính request của kết nối đã đóng và request đang chờ lúc crash. Một request nhận hai trả lời, hoặc một `Reply` không ứng với request nào đang chờ trên một kết nối còn mở, cũng là vi phạm INV-22. `Reply` cho request của một kết nối đã đóng bị bỏ qua.
 

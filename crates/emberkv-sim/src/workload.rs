@@ -411,8 +411,12 @@ mod tests {
             with_ttl * 10 > kinds[1] && with_ttl * 3 < kinds[1],
             "{with_ttl}"
         );
-        // The toy itself has no TTL in T-1.8.
-        for (_, item) in items(&toy(), 9, ITEMS) {
+        // Without ttl_pct, no TTL.
+        let no_ttl = Scenario {
+            ttl_pct: 0,
+            ..toy()
+        };
+        for (_, item) in items(&no_ttl, 9, ITEMS) {
             if let WorkItem::Request {
                 op: Op::Put { ttl_s, .. },
                 ..

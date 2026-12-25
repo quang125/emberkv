@@ -532,7 +532,7 @@ impl<M: Machine> Harness<M> {
     7. Cho workload chạy tiếp.
 
     Crash cũng có thể rơi vào bước 4, 5 hoặc 6; khi đó làm lại từ bước 1.
-  - **`ToyStore` đọc lại log.** `open` đặt `phase()` là `Booting` và phát `Read` lần lượt từ `SEG_BASE`. Bản ghi hợp lệ được áp vào `BTreeMap` nhóm bền, rồi đọc tiếp. Gặp khối không chứa bản ghi hợp lệ, hoặc hết đĩa: đuôi log là offset của khối đó, và máy sang `Ready`. Nhóm cache bắt đầu rỗng. Request tới khi `Booting` nhận `ERR_NOT_READY`.
+  - **`ToyStore` đọc lại log.** `open` đặt `phase()` là `Booting` và phát `Read` lần lượt từ `SEG_BASE`. Bản ghi hợp lệ được áp vào `BTreeMap` nhóm bền, rồi đọc tiếp. Gặp khối không chứa bản ghi hợp lệ, hoặc hết đĩa: đuôi log là offset của khối đó. Vẫn ở `Booting`, kho ghi byte 0 lên `RECORD_MAX` byte (độ dài lớn nhất của một bản ghi) tính từ đuôi, ít hơn nếu gần hết đĩa, `Sync`, rồi `Trim` vùng đó để được ghi lại (INV-10); chỉ khi đó máy mới sang `Ready`. Lý do: sau đuôi có thể còn phần sót của lần ghi cuối bị rách; một bản ghi ngắn hơn ghi sau đó chỉ phủ phần đầu, và sau crash kế tiếp phần còn lại có thể được đọc như một bản ghi hợp lệ, làm mất dữ liệu đã xác nhận. Crash giữa lúc xoá để lại cùng đuôi, nên lần mở sau xoá lại. Nhóm cache bắt đầu rỗng. Request tới khi `Booting` nhận `ERR_NOT_READY`.
   - **Năm lỗi.** `ToyConfig::bug` chọn lỗi. Chữ "đôi khi" dùng một `Rng` riêng của kho, khởi tạo từ `ToyConfig::seed`, với xác suất do việc này chọn sao cho nghiệm thu 4 đạt.
 
 | `ToyBug` | Hành vi | Bất biến phải bị báo |
