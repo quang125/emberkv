@@ -21,8 +21,8 @@ pub struct D0Record<'a> {
 }
 
 /// `chain_seq` of the first D0 segment of a store, and the first LSN.
-const FIRST_CHAIN_SEQ: u64 = 1;
-const FIRST_LSN: Lsn = 1;
+pub(crate) const FIRST_CHAIN_SEQ: u64 = 1;
+pub(crate) const FIRST_LSN: Lsn = 1;
 
 /// The commit in flight. A shard has at most one (INV-17).
 #[derive(Debug)]

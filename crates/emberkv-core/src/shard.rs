@@ -7,14 +7,17 @@
 
 use std::collections::VecDeque;
 
+use emberkv_buf::AlignedBuf;
+
 use crate::api::{Action, DiskView, Event, IoError, IoId, Machine, Phase, Response, ShardConfig};
 use crate::check;
 use crate::commit::D0Log;
-use crate::consts::{RAM_SEGS_MIN, RAM_SEG_BASE, SEG_ID_BITS};
+use crate::consts::{RAM_SEGS_MIN, RAM_SEGS_MIN_SSD, RAM_SEG_BASE, SEG_ID_BITS};
 use crate::index::Index;
 use crate::io::{IoPurpose, IoTable};
 use crate::ops::{Ghost, KeyLocks, OpId, OpTable};
 use crate::ram::Evictor;
+use crate::recover::Boot;
 use crate::segtab::{Fifo, SegTab};
 use crate::stats::Stats;
 use crate::types::{Lsn, SegId, Time};
@@ -41,6 +44,10 @@ pub struct Shard {
     pub(crate) phase: Phase,
     /// Largest store time seen; store time is `max(now.wall_s, wall_floor)`.
     pub(crate) wall_floor: u32,
+    /// The opening of the store in progress, while `Booting`.
+    pub(crate) boot: Option<Boot>,
+    /// `Shutdown` came while `Booting`.
+    pub(crate) shutdown_seen: bool,
     /// Epoch of this run, written into new cache records. `segs` and `d0` hold
     /// the same value for the segment headers and the durable records.
     pub(crate) epoch: u32,
@@ -80,17 +87,18 @@ pub struct Shard {
 
 impl Shard {
     /// Opens a shard. A RAM-only shard is `Ready` on return and emits nothing.
+    /// A shard with a file is `Booting` and reads its superblocks (`recover`).
     /// A configuration the shard cannot run emits `Fatal` and leaves it
-    /// `Stopped`: `ram_segs` below `RAM_SEGS_MIN` or above what an address can
-    /// name, or a store with a file (from stage 3).
+    /// `Stopped`: `ram_segs` below `RAM_SEGS_MIN` (`RAM_SEGS_MIN_SSD` with a
+    /// file) or above what an address can name.
     pub fn open(cfg: ShardConfig, now: Time, out: &mut Vec<Action>) -> Shard {
-        let fatal = if !cfg.ram_only {
-            Some("store with a file is not supported before stage 3".to_string())
-        } else if cfg.ram_segs < RAM_SEGS_MIN {
-            Some(format!(
-                "ram_segs {} below RAM_SEGS_MIN {RAM_SEGS_MIN}",
-                cfg.ram_segs
-            ))
+        let (least, name) = if cfg.ram_only {
+            (RAM_SEGS_MIN, "RAM_SEGS_MIN")
+        } else {
+            (RAM_SEGS_MIN_SSD, "RAM_SEGS_MIN_SSD")
+        };
+        let fatal = if cfg.ram_segs < least {
+            Some(format!("ram_segs {} below {name} {least}", cfg.ram_segs))
         } else if cfg.ram_segs > RAM_SEGS_ADDRESSABLE {
             Some(format!(
                 "ram_segs {} above {RAM_SEGS_ADDRESSABLE}, the most an address can name",
@@ -104,6 +112,8 @@ impl Shard {
                 out.push(Action::Fatal { reason });
                 (Phase::Stopped, Index::new(0), SegTab::new(0, 0, 0))
             }
+            // The superblock says how large both are.
+            None if !cfg.ram_only => (Phase::Booting, Index::new(0), SegTab::new(0, 0, 0)),
             None => (
                 Phase::Ready,
                 Index::new(cfg.nbuckets),
@@ -114,6 +124,8 @@ impl Shard {
             cfg,
             phase,
             wall_floor: 0,
+            boot: None,
+            shutdown_seen: false,
             epoch: RAM_ONLY_EPOCH,
             index,
             segs,
@@ -135,6 +147,9 @@ impl Shard {
             copy_buf: Vec::new(),
         };
         shard.advance_wall(now);
+        if shard.phase == Phase::Booting {
+            shard.start_boot(out);
+        }
         shard.refresh_gauges();
         shard
     }
@@ -183,19 +198,38 @@ impl Shard {
                     None => self.submit_request(conn, req_id, op, now, out),
                 }
             }
-            Event::Shutdown => {
-                if self.phase == Phase::Ready {
-                    self.phase = Phase::Draining;
-                }
-            }
+            Event::Shutdown => match self.phase {
+                Phase::Booting => self.shutdown_seen = true,
+                Phase::Ready => self.phase = Phase::Draining,
+                Phase::Draining | Phase::Stopped => {}
+            },
             Event::ConnClosed { conn } => self.forget_conn(conn),
-            // Nothing is read yet.
-            Event::ReadDone { .. } => {}
+            Event::ReadDone { io, result } => self.read_done(io, result, now, out),
             Event::WriteDone { io, result } => self.io_done(Done::Write, io, result, now, out),
             Event::SyncDone { io, result } => self.io_done(Done::Sync, io, result, now, out),
         }
         self.stop_if_drained(out);
         self.refresh_gauges();
+    }
+
+    /// A `Read` completed. An id this shard is not waiting for is ignored.
+    fn read_done(
+        &mut self,
+        io: IoId,
+        result: Result<AlignedBuf, IoError>,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(purpose) = self.io.take(io) else {
+            return;
+        };
+        let now = self.store_time(now);
+        match purpose {
+            IoPurpose::BootRead { item, reread } => {
+                self.boot_read_done(item, reread, result, now, out);
+            }
+            _ => self.fail(&format!("{purpose:?} completed as a read"), out),
+        }
     }
 
     /// A `Write` or `Sync` completed. An id this shard is not waiting for is
@@ -226,6 +260,8 @@ impl Shard {
                     self.pump_commit(out);
                 }
             }
+            (Done::Write, IoPurpose::SbWrite, _) => self.superblock_written(out),
+            (Done::Sync, IoPurpose::SbSync, _) => self.superblock_synced(out),
             _ => self.fail(&format!("{purpose:?} completed as {done:?}"), out),
         }
     }
@@ -276,6 +312,11 @@ impl Shard {
     /// The counters, current values included.
     pub fn stats(&self) -> &Stats {
         &self.stats
+    }
+
+    /// The segment table, for tests and tools that look at the store.
+    pub fn segtab(&self) -> &SegTab {
+        &self.segs
     }
 
     /// Store time at `now`: `max(now.wall_s, wall_floor)`, which also becomes
@@ -820,14 +861,40 @@ mod tests {
         assert_eq!(shard.phase(), Phase::Stopped);
     }
 
+    // T-3.4, acceptance 24.
     #[test]
-    fn open_with_a_file_is_fatal_in_stage_2() {
-        let mut c = cfg(RAM_SEGS_MIN);
+    fn open_with_a_file_needs_ram_segs_min_ssd() {
+        let mut c = cfg(RAM_SEGS_MIN_SSD - 1);
         c.ram_only = false;
         let mut out = Vec::new();
-        let shard = Shard::open(c, at(1000), &mut out);
-        assert!(matches!(out.as_slice(), [Action::Fatal { .. }]), "{out:?}");
+        let shard = Shard::open(c.clone(), at(1000), &mut out);
+        assert!(
+            matches!(out.as_slice(), [Action::Fatal { reason }] if reason.contains("RAM_SEGS_MIN_SSD")),
+            "{out:?}"
+        );
         assert_eq!(shard.phase(), Phase::Stopped);
+        c.ram_segs = RAM_SEGS_MIN_SSD;
+        out.clear();
+        let shard = Shard::open(c, at(1000), &mut out);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [
+                    Action::Read {
+                        offset: 0,
+                        len: 4096,
+                        ..
+                    },
+                    Action::Read {
+                        offset: 4096,
+                        len: 4096,
+                        ..
+                    }
+                ]
+            ),
+            "{out:?}"
+        );
+        assert_eq!(shard.phase(), Phase::Booting);
     }
 
     #[test]

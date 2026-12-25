@@ -1650,6 +1650,7 @@ mod tests {
                 "client_bytes_cache",
                 "client_bytes_durable",
                 "ssd_bytes_d0",
+                "ssd_bytes_ckpt",
                 "segs_opened",
                 "segs_freed",
                 "segs_free",
@@ -1664,6 +1665,7 @@ mod tests {
                 "index_used_slots",
                 "index_overflow_buckets",
                 "index_bytes",
+                "recover_replayed",
             ]
         );
         let get = |n: &str| lines.iter().find(|l| l.0 == n).expect("listed").1;

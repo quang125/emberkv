@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::api::{DiskView, Phase};
 use crate::commit::D0Log;
 use crate::consts::{BLOCK, KEY_MAX, KEY_MIN, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX};
+use crate::io::IoPurpose;
 use crate::ops::{key_hash_of, Pending, Verify};
 use crate::record::{decode, decode_seg_header, encoded_len, RecordRef};
 use crate::segtab::{ssd_offset, SegMeta, SegState};
@@ -146,6 +147,14 @@ fn check_reserves(shard: &Shard) -> Result<(), String> {
 /// the records past `durable_lsn` are exactly the ones whose write has no reply
 /// yet, and a write not past it waits only for its verification.
 fn check_waiting_writes(shard: &Shard, d0: &D0Log) -> Result<(), String> {
+    let purposes = shard.io.purposes();
+    let commits = purposes.filter(|&p| p == IoPurpose::CommitSync).count();
+    if commits != usize::from(d0.in_flight()) {
+        return Err(format!(
+            "INV-17: {commits} commits wait for their Sync, the log says {}",
+            u8::from(d0.in_flight())
+        ));
+    }
     let (durable, next) = (d0.durable_lsn(), d0.next_lsn());
     if durable >= next {
         return Err(format!("INV-11: durable_lsn {durable}, next_lsn {next}"));
@@ -1477,6 +1486,18 @@ mod durable_tests {
         assert_both(&rig, "INV-17");
         let mut rig = rig3();
         meta(&mut rig, 0).durable += BLOCK;
+        assert_both(&rig, "INV-17");
+    }
+
+    #[test]
+    fn a_second_commit_in_flight_is_inv_17() {
+        let mut rig = rig3();
+        rig.shard.io.alloc(IoPurpose::CommitSync);
+        assert_both(&rig, "INV-17");
+        let mut rig = rig3();
+        rig.send(dput(b"d", b"value", 0));
+        rig.tick();
+        rig.shard.io.alloc(IoPurpose::CommitSync);
         assert_both(&rig, "INV-17");
     }
 

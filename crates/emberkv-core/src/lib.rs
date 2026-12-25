@@ -11,6 +11,7 @@ pub mod io;
 pub mod ops;
 pub mod ram;
 pub mod record;
+pub mod recover;
 pub mod sched;
 pub mod segtab;
 pub mod shard;
