@@ -111,7 +111,11 @@ const TOY_LOG_BYTES: u64 = 16 * 1024 * 1024;
 fn toy() -> Scenario {
     Scenario {
         name: "toy",
-        steps: 3_000,
+        // A reopen takes a few steps, and its observation one step per key
+        // (176 keys). 7 000 steps give a seed about the workload (some 1 860
+        // requests) and the crashes during it that 3 000 steps gave before
+        // the observation took steps.
+        steps: 7_000,
         check_every: CHECK_EVERY,
         keys_per_class: 64,
         collide_tags: true,
@@ -136,8 +140,9 @@ fn toy() -> Scenario {
         disk_bytes: SEG_BASE + TOY_LOG_BYTES,
         io_lat_min_ns: 10_000,
         io_lat_max_ns: 90_000,
-        // About 15 crashes in a seed; a durable write is in flight at a good
-        // share of them.
+        // Measured over seeds 0 to 199: about 35 crashes in a seed. About 14
+        // come while the workload runs, 6 of them with a durable write in
+        // flight; the others come while reopening (1) or observing (20).
         crash: Chance { num: 1, den: 200 },
         // All four fates: lost, torn prefix, torn with holes, and (the rest,
         // 25%) applied whole.
@@ -146,7 +151,7 @@ fn toy() -> Scenario {
             torn_pct: 25,
             holes_pct: 25,
         },
-        // About 60 jumps of up to two minutes in a seed: TTLs of 1 to 60
+        // About 140 jumps of up to two minutes in a seed: TTLs of 1 to 60
         // seconds expire, though a seed lasts well under one virtual second.
         clock_jump: Chance { num: 1, den: 50 },
         clock_jump_max_s: 120,

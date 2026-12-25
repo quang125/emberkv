@@ -835,11 +835,12 @@ fn reply_to_an_unsent_observation_get_is_inv_22() {
 
 // Review 1, finding 3: a crash may come right after the check at Ready
 // (before the first GET), and between two GETs that are answered at once.
+// Review 2, finding 2: also while reopening, before Ready.
 #[test]
 fn crash_points_after_the_ready_check_and_between_gets() {
     let sc = crashy_get_only();
     let n = all_keys(&sc).len();
-    let (mut after_check, mut between_gets) = (0, 0);
+    let (mut during_reopen, mut after_check, mut between_gets) = (0, 0, 0);
     for seed in 0..3 {
         let (r, log) = run_fake(Reopen::Normal, seed);
         assert!(r.is_ok(), "seed {seed}: {r:?}");
@@ -848,6 +849,11 @@ fn crash_points_after_the_ready_check_and_between_gets() {
         for (i, run) in runs.iter().enumerate() {
             let checks = run.iter().filter(|&&s| s == "check").count();
             let gets0 = run.iter().filter(|&&s| s == "get0").count();
+            // Nothing logged after the opening: crashed while Booting (the
+            // check before a crash is skipped then).
+            if i < last && run.is_empty() {
+                during_reopen += 1;
+            }
             // check_invariants runs only once Ready: at Ready, then before
             // the crash.
             if i < last && checks > 0 && gets0 == 0 {
@@ -860,6 +866,7 @@ fn crash_points_after_the_ready_check_and_between_gets() {
             }
         }
     }
+    assert!(during_reopen > 0, "no crash while reopening");
     assert!(after_check > 0, "no crash right after the check at Ready");
     assert!(between_gets > 0, "no crash between two GETs");
 }

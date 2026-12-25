@@ -352,8 +352,10 @@ pub struct Runner<M: Machine> {
     jump_s: u32,
     /// Steps processed so far.
     step: u64,
-    /// Steps of the current opening so far (bounded by `OPEN_STEPS`).
+    /// Steps of the current opening so far (bounded by `open_steps_max`).
     open_steps: u64,
+    /// Bound of one opening: `OPEN_STEPS`, smaller in some unit tests.
+    open_steps_max: u64,
     /// The last step was the runner's own: an opening step or an
     /// observation GET. Those do not use the reply budget at the end of a run.
     own_step: bool,
@@ -416,6 +418,7 @@ impl<M: Machine> Runner<M> {
             jump_s: 0,
             step: 0,
             open_steps: 0,
+            open_steps_max: OPEN_STEPS,
             own_step: false,
             digest: Crc32c::new(),
             trace: VecDeque::with_capacity(TRACE_LEN),
@@ -551,7 +554,7 @@ impl<M: Machine> Runner<M> {
                         let detail = "the machine is not Ready and no event is pending".to_string();
                         return Err(self.fail(INV_19, detail));
                     }
-                    if self.open_steps >= OPEN_STEPS {
+                    if self.open_steps >= self.open_steps_max {
                         let detail = format!(
                             "the machine is not Ready after {} steps of opening",
                             self.open_steps
@@ -2000,5 +2003,74 @@ mod tests {
         assert_eq!((FATAL, IO, PANIC), ("FATAL", "IO", "PANIC"));
         assert_eq!((INV_10, INV_13, INV_19), ("INV-10", "INV-13", "INV-19"));
         assert_eq!(TRACE_LEN, 50);
+    }
+
+    /// Gets Ready after `BOOT_WAKES` wake-ups; answers every GET `NotFound`.
+    struct SlowBoot {
+        phase: Phase,
+        wakes: u32,
+    }
+
+    const BOOT_WAKES: u32 = 2;
+
+    impl Machine for SlowBoot {
+        fn handle(&mut self, _now: Time, ev: Event, out: &mut Vec<Action>) {
+            if let Event::Request { conn, req_id, .. } = ev {
+                out.push(Action::Reply {
+                    conn,
+                    req_id,
+                    resp: Response::NotFound,
+                });
+            }
+        }
+        fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
+            if self.phase != Phase::Booting {
+                return;
+            }
+            if self.wakes == BOOT_WAKES {
+                self.phase = Phase::Ready;
+            } else {
+                self.wakes += 1;
+                out.push(Action::WakeAt {
+                    mono_ns: now.mono_ns + 1_000,
+                });
+            }
+        }
+        fn check_invariants(&self, _disk: &dyn DiskView) -> Result<(), String> {
+            Ok(())
+        }
+        fn phase(&self) -> Phase {
+            self.phase
+        }
+    }
+
+    // Review 2, finding 5: the step count of an opening starts over at each
+    // crash. A reopening takes BOOT_WAKES + 2 steps (the reopen, then
+    // BOOT_WAKES + 1 wake-ups), and the bound lets exactly that pass. With a
+    // crash after one step in three, many openings are cut short; if their
+    // steps added up, the bound would be reached.
+    #[test]
+    fn opening_steps_start_over_at_each_crash() {
+        let sc = Scenario {
+            name: "unit",
+            steps: 400,
+            get_pct: 100,
+            put_pct: 0,
+            delete_pct: 0,
+            keys_per_class: 2,
+            collide_tags: false,
+            close_conn: Chance::NEVER,
+            crash: Chance { num: 1, den: 3 },
+            ..scenario("toy").expect("toy exists")
+        };
+        let mut r = Runner::new(&sc, SEED, |_now, out| {
+            out.push(Action::WakeAt { mono_ns: 0 });
+            SlowBoot {
+                phase: Phase::Booting,
+                wakes: 0,
+            }
+        });
+        r.open_steps_max = u64::from(BOOT_WAKES) + 2;
+        assert_eq!(r.run().map(|_| ()), Ok(()));
     }
 }
