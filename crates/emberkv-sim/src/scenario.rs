@@ -273,6 +273,18 @@ impl Scenario {
             MachineKind::Toy | MachineKind::Shard { .. } => None,
         }
     }
+
+    /// True when the scenario sends durable PUT commands and reopens the
+    /// machine after crashes (`docs/sim.md` section 7).
+    pub fn checks_durable_puts(&self) -> bool {
+        let sends_durable_puts = self.put_pct > 0
+            && (self.durable_pct > 0
+                || self
+                    .durable
+                    .is_some_and(|d| d.heavy_pct > 0 && d.heavy_durable_pct > 0));
+        let reopens = self.crash.num > 0 || self.durable.is_some_and(|d| d.crashes_max > 0);
+        sends_durable_puts && reopens
+    }
 }
 
 /// Bytes of the toy store's file past `SEG_BASE`.
@@ -824,5 +836,48 @@ mod tests {
             assert!(!Chance::NEVER.hit(&mut rng));
             assert!(Chance::ALWAYS.hit(&mut rng));
         }
+    }
+
+    #[test]
+    fn checks_durable_puts_uses_scenario_fields_not_name() {
+        let db = scenario("durable-basic").expect("exists");
+        let toy = scenario("toy").expect("exists");
+        let cache = scenario("cache-ram").expect("exists");
+        assert!(db.checks_durable_puts());
+        assert!(toy.checks_durable_puts());
+        assert!(!cache.checks_durable_puts());
+
+        // Turning off durable PUTs or reopens disables the check, whatever the name.
+        let mut no_durable = db.clone();
+        no_durable.durable_pct = 0;
+        if let Some(d) = no_durable.durable.as_mut() {
+            d.heavy_pct = 0;
+        }
+        assert!(!no_durable.checks_durable_puts());
+        assert!(!Scenario {
+            put_pct: 0,
+            ..db.clone()
+        }
+        .checks_durable_puts());
+        assert!(!Scenario {
+            crash: Chance::NEVER,
+            durable: None,
+            ..db.clone()
+        }
+        .checks_durable_puts());
+        let mut zero_crashes = db.clone();
+        if let Some(d) = zero_crashes.durable.as_mut() {
+            d.crashes_min = 0;
+            d.crashes_max = 0;
+        }
+        assert!(!zero_crashes.checks_durable_puts());
+
+        // Turning both on enables the check even when named "cache-ram".
+        assert!(Scenario {
+            durable_pct: 10,
+            crash: Chance { num: 1, den: 100 },
+            ..cache
+        }
+        .checks_durable_puts());
     }
 }

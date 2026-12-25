@@ -44,6 +44,23 @@ fn first_line(o: &Output) -> String {
     stdout(o).lines().next().unwrap_or_default().to_string()
 }
 
+/// Parses `durable puts ok: <a>, after a reopen: <b>` from the line before `PASS <n>`.
+fn parse_pass_summary(o: &Output, expected_seeds: usize) -> (u64, u64) {
+    let text = stdout(o);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    let rest = lines[0]
+        .strip_prefix("durable puts ok: ")
+        .unwrap_or_else(|| panic!("missing counts line: {text}"));
+    let (a, b) = rest
+        .split_once(", after a reopen: ")
+        .unwrap_or_else(|| panic!("bad counts line: {text}"));
+    let a = a.parse::<u64>().expect("durable puts ok count");
+    let b = b.parse::<u64>().expect("after reopen count");
+    assert_eq!(lines[1], format!("PASS {expected_seeds}"), "{text}");
+    (a, b)
+}
+
 /// The `inv=` field of a FAIL line.
 fn inv_of(fail: &str) -> &str {
     fail.split(' ')
@@ -61,19 +78,24 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-// Acceptance 1 (short range): every seed passes, the last line is
-// `PASS <seeds>`, exit code 0. Without --scenario the default one runs.
+// Acceptance 1 (short range): every seed passes, the summary prints the durable
+// PUT counts then `PASS <seeds>`, exit code 0. Without --scenario the default one runs.
 #[test]
 fn seeds_pass() {
     let o = sim("--seeds 0..6 --scenario toy");
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert_eq!(stdout(&o), "PASS 6\n");
+    let (a, b) = parse_pass_summary(&o, 6);
+    assert!(a > 0 && b > 0 && a >= b, "{a} {b}");
     let o = sim("--seeds 10..13");
     assert_eq!(o.status.code(), Some(0));
-    assert_eq!(stdout(&o), "PASS 3\n");
+    let (a, b) = parse_pass_summary(&o, 3);
+    assert!(a > 0 && b > 0 && a >= b, "{a} {b}");
     let o = sim("--seeds 4..4");
     assert_eq!(o.status.code(), Some(0));
-    assert_eq!(stdout(&o), "PASS 0\n");
+    assert_eq!(
+        stdout(&o),
+        "durable puts ok: 0, after a reopen: 0\nPASS 0\n"
+    );
 }
 
 // Acceptance 2: each planted bug fails `--seeds 0..200` with exit code 1 and
@@ -144,7 +166,7 @@ fn steps_cuts_a_seed() {
     assert!(step > 20, "{step}");
     let cut = sim(&format!("{run} --steps 10"));
     assert_eq!(cut.status.code(), Some(0), "{}", stdout(&cut));
-    assert_eq!(stdout(&cut), "PASS 1\n");
+    parse_pass_summary(&cut, 1);
 }
 
 // Acceptance 4: --jobs does not change the result: same output, same exit
@@ -204,10 +226,25 @@ fn jobs_do_not_change_the_result() {
     // More jobs than seeds.
     let o = sim("--seeds 3..5 --scenario toy --jobs 16");
     assert_eq!(o.status.code(), Some(0));
-    assert_eq!(stdout(&o), "PASS 2\n");
+    parse_pass_summary(&o, 2);
     let o = sim("--seeds 3..3 --jobs 16");
     assert_eq!(o.status.code(), Some(0));
-    assert_eq!(stdout(&o), "PASS 0\n");
+    assert_eq!(
+        stdout(&o),
+        "durable puts ok: 0, after a reopen: 0\nPASS 0\n"
+    );
+}
+
+// Durable PUT counts with --jobs 1 and --jobs 4 are equal on the real core.
+#[test]
+fn durable_counts_match_between_jobs_1_and_jobs_4() {
+    let one = sim("--seeds 0..8 --scenario durable-basic --jobs 1");
+    let four = sim("--seeds 0..8 --scenario durable-basic --jobs 4");
+    assert_eq!(one.status.code(), Some(0), "{}", stderr(&one));
+    assert_eq!(four.status.code(), Some(0), "{}", stderr(&four));
+    assert_eq!(stdout(&one), stdout(&four));
+    let (a, b) = parse_pass_summary(&one, 8);
+    assert!(a > 0 && b > 0 && a >= b, "{a} {b}");
 }
 
 // Acceptance 5: bad arguments and unknown scenarios print the usage and exit
@@ -245,7 +282,7 @@ fn regressions_pass_count() {
         .count();
     let o = sim("--regressions");
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    assert_eq!(stdout(&o), format!("PASS {seed_lines}\n"));
+    parse_pass_summary(&o, seed_lines);
 }
 
 /// Runs `scripts/sim.sh` with `args` and the environment `env`, from the

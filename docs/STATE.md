@@ -6,8 +6,8 @@ File này là nơi duy nhất ghi "đang ở đâu". Agent sửa file này theo 
 
 | Mục | Giá trị |
 |---|---|
-| Chặng đang mở | 3 |
-| Chặng đã đóng | 2 |
+| Chặng đang mở | 4 |
+| Chặng đã đóng | 3 |
 
 Ô "Chặng đang mở" giữ số chặng vừa đóng cho tới khi chặng sau được mở. Ô "Chặng đã đóng" ghi số chặng đã đóng gần nhất. Hai ô bằng nhau nghĩa là chưa có chặng nào đang mở. Trạng thái spec của một chặng nằm ở dòng đầu của `docs/stages/stage-N.md`.
 
@@ -19,12 +19,13 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 
 | Việc | Trạng thái | Ghi chú |
 |---|---|---|
-| T-3.1 | DONE | ĐẠT ở review lần 1; NÊN SỬA đã sửa |
-| T-3.2 | DONE | ĐẠT ở review lần 1 (chung báo cáo review-T-3.1.md) |
-| T-3.3 | DONE | ĐẠT ở review lần 1 |
-| T-3.4 | DONE | ĐẠT ở review lần 1 (chung báo cáo review-T-3.3.md); phát hiện 1 thành D-25 |
-| T-3.5 | DONE | ĐẠT ở review lần 1 (chung với D-24, D-25); NÊN SỬA đã sửa |
-| T-3.6 | DONE | tests/stage3_groups.rs |
+| T-4.1 | TODO | |
+| T-4.2 | TODO | |
+| T-4.3 | TODO | |
+| T-4.4 | TODO | |
+| T-4.5 | DONE | ĐẠT ở review lần 1; NÊN SỬA đã sửa |
+| T-4.6 | DONE | không cần review; kill -9 200 vòng qua, chạy lại sau T-4.3 |
+| T-4.7 | TODO | |
 
 ## Bug đang mở
 
@@ -50,5 +51,5 @@ Agent ghi vào đây khi tài liệu thiếu hoặc mâu thuẫn (luật R8), v�
 
 | Loại | Số kế tiếp |
 |---|---|
-| BUG | 2 |
+| BUG | 3 |
 | D | 26 |

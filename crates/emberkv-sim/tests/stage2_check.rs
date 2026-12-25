@@ -434,11 +434,11 @@ fn run_seed_runs_the_scenarios_shard() {
     };
     let cfg = sc.shard_config().expect("a shard scenario");
     for seed in 0..3 {
-        let direct = Runner::new(&sc, seed, {
+        let mut runner = Runner::new(&sc, seed, {
             let cfg = cfg.clone();
             move |now, out| Shard::open(cfg.clone(), now, out)
-        })
-        .run();
+        });
+        let direct = runner.run().map(|d| (d, runner.counts()));
         assert!(direct.is_ok(), "{direct:?}");
         assert_eq!(run_seed(&sc, seed), direct, "seed {seed}");
     }
@@ -454,8 +454,8 @@ fn cache_ram_seeds_are_deterministic() {
     let mut digests = Vec::new();
     for seed in 0..4 {
         check_seed(&sc, seed).unwrap_or_else(|f| panic!("{f:?}"));
-        let d = run_seed(&sc, seed).unwrap_or_else(|f| panic!("{f:?}"));
-        assert_eq!(run_seed(&sc, seed), Ok(d));
+        let (d, counts) = run_seed(&sc, seed).unwrap_or_else(|f| panic!("{f:?}"));
+        assert_eq!(run_seed(&sc, seed), Ok((d, counts)));
         digests.push(d);
     }
     digests.sort_unstable();
