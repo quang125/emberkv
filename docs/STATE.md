@@ -29,7 +29,7 @@ The table records no hashes. Look up the commit of a task with `git log --onelin
 
 ## Open bugs
 
-- **BUG-3** (minor, a test): `accept_pauses_on_fd_shortage_and_recovers` in `crates/emberkv-uring/tests/net.rs` failed 1 of 84 runs under load. Not analysed yet; the code may be right and the test too strict.
+None.
 
 ## Open questions
 
