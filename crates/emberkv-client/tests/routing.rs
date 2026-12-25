@@ -118,7 +118,6 @@ struct FakeShard {
 
 struct FakeCluster {
     base: u16,
-    seed: u64,
     shards: Vec<FakeShard>,
 }
 
@@ -177,7 +176,7 @@ impl FakeCluster {
                 handle: Some(handle),
             });
         }
-        FakeCluster { base, seed, shards }
+        FakeCluster { base, shards }
     }
 }
 
@@ -289,12 +288,18 @@ fn serve_shard(
                                 Opcode::Put => {
                                     if matches!(mode, ShardMode::Normal { echo_miss: true }) {
                                         resp.payload = req.value.clone();
+                                    } else if matches!(mode, ShardMode::ReverseBatch { .. }) {
+                                        resp.payload = req.key.clone();
                                     } else {
                                         st.lock().expect("store lock").insert(req.key, req.value);
                                     }
                                 }
                                 Opcode::Delete => {
-                                    st.lock().expect("store lock").remove(&req.key);
+                                    if matches!(mode, ShardMode::ReverseBatch { .. }) {
+                                        resp.payload = req.key.clone();
+                                    } else {
+                                        st.lock().expect("store lock").remove(&req.key);
+                                    }
                                 }
                                 Opcode::Hello | Opcode::Stats => unreachable!(),
                             }
@@ -349,7 +354,11 @@ fn find_key_for_shard(seed: u64, class: Class, nshards: u16, target: u16) -> Vec
 
 #[test]
 fn connect_sends_hello_to_every_shard() {
-    let cluster = FakeCluster::start(4, 0xCAFE_BABE_1234_5678, ShardMode::Normal { echo_miss: true });
+    let cluster = FakeCluster::start(
+        4,
+        0xCAFE_BABE_1234_5678,
+        ShardMode::Normal { echo_miss: true },
+    );
     let mut client = Client::connect("127.0.0.1", cluster.base).expect("connect");
     for (i, shard) in cluster.shards.iter().enumerate() {
         assert_eq!(
@@ -380,7 +389,8 @@ fn connect_refuses_disagreeing_nshards() {
         HelloSpec::normal(1, 2, seed),
         HelloSpec::normal(2, 3, seed),
     ];
-    let cluster = FakeCluster::start_custom(hellos, seed, vec![ShardMode::Normal { echo_miss: true }; 3]);
+    let cluster =
+        FakeCluster::start_custom(hellos, seed, vec![ShardMode::Normal { echo_miss: true }; 3]);
     let err = Client::connect("127.0.0.1", cluster.base)
         .err()
         .expect("must refuse disagreeing nshards");
@@ -396,7 +406,8 @@ fn connect_refuses_disagreeing_hash_seed() {
         HelloSpec::normal(1, 3, seed),
         HelloSpec::normal(2, 3, seed ^ 1),
     ];
-    let cluster = FakeCluster::start_custom(hellos, seed, vec![ShardMode::Normal { echo_miss: true }; 3]);
+    let cluster =
+        FakeCluster::start_custom(hellos, seed, vec![ShardMode::Normal { echo_miss: true }; 3]);
     let err = Client::connect("127.0.0.1", cluster.base)
         .err()
         .expect("must refuse disagreeing hash_seed");
@@ -413,7 +424,8 @@ fn connect_refuses_mismatched_shard_id() {
         HelloSpec::normal(2, 3, seed),
         HelloSpec::normal(2, 3, seed),
     ];
-    let cluster = FakeCluster::start_custom(hellos, seed, vec![ShardMode::Normal { echo_miss: true }; 3]);
+    let cluster =
+        FakeCluster::start_custom(hellos, seed, vec![ShardMode::Normal { echo_miss: true }; 3]);
     let err = Client::connect("127.0.0.1", cluster.base)
         .err()
         .expect("must refuse mismatched shard_id");
@@ -422,7 +434,8 @@ fn connect_refuses_mismatched_shard_id() {
 
     // Base port claims to be shard 1.
     let hellos = vec![HelloSpec::normal(1, 2, seed), HelloSpec::normal(1, 2, seed)];
-    let cluster = FakeCluster::start_custom(hellos, seed, vec![ShardMode::Normal { echo_miss: true }; 2]);
+    let cluster =
+        FakeCluster::start_custom(hellos, seed, vec![ShardMode::Normal { echo_miss: true }; 2]);
     let err = Client::connect("127.0.0.1", cluster.base)
         .err()
         .expect("must refuse base shard_id != 0");
@@ -654,7 +667,10 @@ fn wrong_shard_returns_err_wrong_shard_without_storing() {
     assert_eq!(resp.status, Status::ErrWrongShard);
     assert_eq!(resp.req_id, 99);
     assert!(cluster.shards[1].store.lock().expect("lock").is_empty());
-    assert_eq!(cluster.shards[1].wrong_shard_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        cluster.shards[1].wrong_shard_count.load(Ordering::SeqCst),
+        1
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -682,9 +698,7 @@ fn pipeline_multi_shard_out_of_order_returns_queued_order() {
             delay: Duration::from_millis(5),
         },
     ];
-    let hellos = (0..4)
-        .map(|i| HelloSpec::normal(i, 4, seed))
-        .collect();
+    let hellos = (0..4).map(|i| HelloSpec::normal(i, 4, seed)).collect();
     let cluster = FakeCluster::start_custom(hellos, seed, modes);
     let mut client = Client::connect("127.0.0.1", cluster.base).expect("connect");
 
@@ -765,9 +779,7 @@ fn pipeline_closed_shard_errors_without_wrong_pairing() {
         ShardMode::CloseAfter(0),
         ShardMode::Normal { echo_miss: true },
     ];
-    let hellos = (0..4)
-        .map(|i| HelloSpec::normal(i, 4, seed))
-        .collect();
+    let hellos = (0..4).map(|i| HelloSpec::normal(i, 4, seed)).collect();
     let cluster = FakeCluster::start_custom(hellos, seed, modes);
     let mut client = Client::connect("127.0.0.1", cluster.base).expect("connect");
 
@@ -780,7 +792,7 @@ fn pipeline_closed_shard_errors_without_wrong_pairing() {
     p.get(Class::Cache, &k0);
     p.get(Class::Cache, &k2);
     p.get(Class::Cache, &k3);
-    let err = p.finish().err().expect("closed shard must error");
+    let err = p.finish().expect_err("closed shard must error");
     assert!(
         matches!(
             err.kind(),
@@ -821,9 +833,7 @@ fn pipeline_broken_shard_refuses_batch_without_touching_healthy_shards() {
         ShardMode::Normal { echo_miss: true },
         ShardMode::CloseAfter(0),
     ];
-    let hellos = (0..2)
-        .map(|i| HelloSpec::normal(i, 2, seed))
-        .collect();
+    let hellos = (0..2).map(|i| HelloSpec::normal(i, 2, seed)).collect();
     let cluster = FakeCluster::start_custom(hellos, seed, modes);
     let mut client = Client::connect("127.0.0.1", cluster.base).expect("connect");
 

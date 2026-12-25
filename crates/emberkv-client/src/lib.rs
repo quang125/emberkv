@@ -8,7 +8,8 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
+use std::thread;
 
 use emberkv_hash::{key_hash, KeyHash};
 use emberkv_proto::{
@@ -21,6 +22,11 @@ pub use emberkv_proto::Status;
 
 /// Bytes read from a socket at a time.
 const READ_CHUNK: usize = 64 * 1024;
+
+/// Pipeline batches up to this size are written on the calling thread; larger
+/// batches write on a scoped thread while reading so full socket buffers on
+/// both sides cannot deadlock.
+const DIRECT_WRITE_MAX: usize = 32 * 1024;
 
 /// One answer of a [`Pipeline`]: the status and the payload of the response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +142,82 @@ impl Conn {
             })
         })
     }
+
+    /// Writes `out` and reads responses until `waiting` is empty, matching
+    /// each reply by `req_id`. Batches larger than `DIRECT_WRITE_MAX` write
+    /// on a scoped thread concurrently with reading to prevent deadlock when
+    /// socket buffers fill on both sides.
+    fn send_and_recv(
+        &mut self,
+        out: &[u8],
+        waiting: &mut BTreeMap<u32, usize>,
+        replies: &mut [Option<Reply>],
+    ) -> io::Result<()> {
+        let mut read_all = |c: &mut Conn| -> io::Result<()> {
+            while !waiting.is_empty() {
+                let resp = c.read_response()?;
+                let Some(pos) = waiting.remove(&resp.req_id) else {
+                    return Err(invalid_data(format!(
+                        "unexpected response id {}",
+                        resp.req_id
+                    )));
+                };
+                replies[pos] = Some(Reply {
+                    status: resp.status,
+                    payload: resp.payload,
+                });
+            }
+            Ok(())
+        };
+
+        if out.len() <= DIRECT_WRITE_MAX {
+            self.stream.write_all(out)?;
+            return read_all(self);
+        }
+
+        let mut writer_stream = self.stream.try_clone()?;
+        thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                let res = writer_stream.write_all(out);
+                if res.is_err() {
+                    let _ = writer_stream.shutdown(Shutdown::Both);
+                }
+                res
+            });
+            let read_res = read_all(self);
+            if read_res.is_err() {
+                let _ = self.stream.shutdown(Shutdown::Both);
+            }
+            let write_res = writer
+                .join()
+                .map_err(|_| io::Error::other("pipeline writer thread panicked"))?;
+            read_res?;
+            write_res
+        })
+    }
+}
+
+/// Sends `HELLO` on `conn` and validates status, payload shape, and `PROTO_VER`.
+fn handshake(conn: &mut Conn) -> io::Result<Hello> {
+    let id = conn.take_req_id();
+    let reply = conn.call(&request(Opcode::Hello, Class::Cache, id, 0, &[], &[]))?;
+    if reply.status != Status::Ok {
+        return Err(io::Error::other(format!(
+            "HELLO answered {:?}",
+            reply.status
+        )));
+    }
+    let hello = Hello::decode(&reply.payload).ok_or_else(|| invalid_data("bad HELLO payload"))?;
+    if hello.proto_ver != PROTO_VER {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "server speaks protocol {}, this client speaks {PROTO_VER}",
+                hello.proto_ver
+            ),
+        ));
+    }
+    Ok(hello)
 }
 
 /// True when a request with this key and value fits one frame.
@@ -174,30 +256,14 @@ pub struct Client {
 
 impl Client {
     /// Connects to `host:port_base`, learns `nshards` and `hash_seed` with
-    /// `HELLO`, and opens a connection to every other shard. A `proto_ver`
-    /// other than `PROTO_VER`, a `HELLO` that is not `OK`, or an answer from
-    /// a shard other than 0, is an error.
+    /// `HELLO`, and when `nshards > 1` opens a connection to every other shard
+    /// and verifies its `HELLO` matches. A `proto_ver` other than `PROTO_VER`,
+    /// a `HELLO` that is not `OK`, `nshards == 0`, a port above 65535, a
+    /// `shard_id` that does not match its port, or shards that disagree on
+    /// `nshards` or `hash_seed` is an error.
     pub fn connect(host: &str, port_base: u16) -> io::Result<Client> {
         let mut first = Conn::new(TcpStream::connect((host, port_base))?)?;
-        let id = first.take_req_id();
-        let reply = first.call(&request(Opcode::Hello, Class::Cache, id, 0, &[], &[]))?;
-        if reply.status != Status::Ok {
-            return Err(io::Error::other(format!(
-                "HELLO answered {:?}",
-                reply.status
-            )));
-        }
-        let hello =
-            Hello::decode(&reply.payload).ok_or_else(|| invalid_data("bad HELLO payload"))?;
-        if hello.proto_ver != PROTO_VER {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "server speaks protocol {}, this client speaks {PROTO_VER}",
-                    hello.proto_ver
-                ),
-            ));
-        }
+        let hello = handshake(&mut first)?;
         if hello.nshards == 0 {
             return Err(invalid_data("server reports zero shards"));
         }
@@ -207,12 +273,37 @@ impl Client {
                 hello.shard_id
             )));
         }
-        let mut conns = vec![first];
-        for shard in 1..hello.nshards {
-            let port = port_base.checked_add(shard).ok_or_else(|| {
-                invalid_data(format!("shard {shard} would need a port above 65535"))
+        let mut conns = Vec::with_capacity(usize::from(hello.nshards));
+        conns.push(first);
+        if hello.nshards > 1 {
+            let last_shard = hello.nshards - 1;
+            port_base.checked_add(last_shard).ok_or_else(|| {
+                invalid_data(format!("shard {last_shard} would need a port above 65535"))
             })?;
-            conns.push(Conn::new(TcpStream::connect((host, port))?)?);
+            for shard in 1..hello.nshards {
+                let port = port_base + shard;
+                let mut conn = Conn::new(TcpStream::connect((host, port))?)?;
+                let shard_hello = handshake(&mut conn)?;
+                if shard_hello.nshards != hello.nshards {
+                    return Err(invalid_data(format!(
+                        "shard {shard} reports {} shards, expected {}",
+                        shard_hello.nshards, hello.nshards
+                    )));
+                }
+                if shard_hello.hash_seed != hello.hash_seed {
+                    return Err(invalid_data(format!(
+                        "shard {shard} reports hash_seed {}, expected {}",
+                        shard_hello.hash_seed, hello.hash_seed
+                    )));
+                }
+                if shard_hello.shard_id != shard {
+                    return Err(invalid_data(format!(
+                        "shard {shard} answered as shard {}, expected {shard}",
+                        shard_hello.shard_id
+                    )));
+                }
+                conns.push(conn);
+            }
         }
         Ok(Client {
             hash_seed: hello.hash_seed,
@@ -377,37 +468,33 @@ impl Pipeline<'_> {
             return Err(invalid_input("a request is larger than one frame"));
         }
         let Pipeline { client, queued, .. } = self;
-        let mut replies: Vec<Option<Reply>> = vec![None; queued.len()];
-        for shard in 0..client.conns.len() {
-            // req_id -> position in the batch, for this connection.
-            let mut waiting: BTreeMap<u32, usize> = BTreeMap::new();
-            let mut out = Vec::new();
-            for (pos, q) in queued.iter().enumerate().filter(|(_, q)| q.shard == shard) {
-                out.extend_from_slice(&q.bytes);
-                if waiting.insert(q.req_id, pos).is_some() {
-                    return Err(invalid_input("batch reuses a request id"));
-                }
+        if queued.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut batches: Vec<(Vec<u8>, BTreeMap<u32, usize>)> = (0..client.conns.len())
+            .map(|_| (Vec::new(), BTreeMap::new()))
+            .collect();
+        for (pos, q) in queued.iter().enumerate() {
+            let (out, waiting) = &mut batches[q.shard];
+            out.extend_from_slice(&q.bytes);
+            if waiting.insert(q.req_id, pos).is_some() {
+                return Err(invalid_input("batch reuses a request id"));
             }
+        }
+        for (shard, (_, waiting)) in batches.iter().enumerate() {
+            if !waiting.is_empty() && client.conns[shard].broken {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "connection failed earlier and must not be reused",
+                ));
+            }
+        }
+        let mut replies: Vec<Option<Reply>> = vec![None; queued.len()];
+        for (shard, (out, mut waiting)) in batches.into_iter().enumerate() {
             if waiting.is_empty() {
                 continue;
             }
-            client.conns[shard].guarded(|c| {
-                c.stream.write_all(&out)?;
-                while !waiting.is_empty() {
-                    let resp = c.read_response()?;
-                    let Some(pos) = waiting.remove(&resp.req_id) else {
-                        return Err(invalid_data(format!(
-                            "unexpected response id {}",
-                            resp.req_id
-                        )));
-                    };
-                    replies[pos] = Some(Reply {
-                        status: resp.status,
-                        payload: resp.payload,
-                    });
-                }
-                Ok(())
-            })?;
+            client.conns[shard].guarded(|c| c.send_and_recv(&out, &mut waiting, &mut replies))?;
         }
         replies
             .into_iter()
