@@ -1,0 +1,83 @@
+# scenario: cold-read
+# seeds: 1000
+# expect: INV-23, INV-3, INV-1, INV-6, INV-19
+diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
+index 22fe226..b83be72 100644
+--- a/crates/emberkv-core/src/ops.rs
++++ b/crates/emberkv-core/src/ops.rs
+@@ -722,7 +722,7 @@ impl Shard {
+         };
+         let read = self.judge_read(&result, cur, slot.span(), probe.class, key);
+         match read {
+-            ColdRead::Failed | ColdRead::Invalid if !reread => {
++            ColdRead::Failed | ColdRead::Invalid if false => {
+                 if let Some(Pending::GetCold { reread, .. }) = self.ops.get_mut(op) {
+                     *reread = true;
+                 }
+@@ -1145,7 +1145,7 @@ impl Shard {
+         };
+         // The old record known now, and the candidate that has to go for it.
+         let (found, dropped) = match self.judge_read(&result, addr, span, probe.class, key) {
+-            ColdRead::Failed | ColdRead::Invalid if !reread => {
++            ColdRead::Failed | ColdRead::Invalid if false => {
+                 self.stats.read_retries += 1;
+                 return self.issue_verify_read(op, addr, span, true, out);
+             }
+diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recover.rs
+index cf0d07a..1edb360 100644
+--- a/crates/emberkv-core/src/recover.rs
++++ b/crates/emberkv-core/src/recover.rs
+@@ -284,7 +284,7 @@ impl Shard {
+                     .filter(|b| decode_superblock(b.as_slice()).is_ok());
+                 match &valid {
+                     Some(_) => {}
+-                    None if !reread => {
++                    None if false => {
+                         self.boot = Some(Boot::Superblocks { copies, waiting });
+                         return self.boot_read(item, true, out);
+                     }
+@@ -311,7 +311,7 @@ impl Shard {
+             (BootItem::D0(seg), Some(Boot::Replay(mut replay))) => {
+                 let buf = match result {
+                     Ok(buf) if buf.len() == SEG_SIZE as usize => buf,
+-                    _ if !reread => {
++                    _ if false => {
+                         replay.reread = true;
+                         self.boot = Some(Boot::Replay(replay));
+                         return self.boot_read(item, true, out);
+@@ -409,7 +409,7 @@ impl Shard {
+                 }
+                 Err(_) => {
+                     let blank = image.iter().take(SEG_HDR as usize).all(|&b| b == 0);
+-                    if !blank && !r.reread {
++                    if false {
+                         return self.read_again(replay, 0, out);
+                     }
+                     false
+@@ -421,7 +421,7 @@ impl Shard {
+             // A later segment is in the chain only if its first record is the
+             // next one; the first segment needs no record.
+             match r.look(image, SEG_HDR) {
+-                Seen::Damaged if !r.reread => return self.read_again(replay, SEG_HDR, out),
++                Seen::Damaged if false => return self.read_again(replay, SEG_HDR, out),
+                 Seen::Accepted(_) => {}
+                 _ if first => {}
+                 _ => return self.leave_chain(replay, now, out),
+@@ -469,7 +469,7 @@ impl Shard {
+                     r.want += 1;
+                     r.prev_epoch = epoch;
+                 }
+-                Seen::Damaged if !r.reread => {
++                Seen::Damaged if false => {
+                     let at = r.at;
+                     return self.read_again(replay, at, out);
+                 }
+@@ -575,7 +575,7 @@ impl Shard {
+         from: u32,
+         out: &mut Vec<Action>,
+     ) {
+-        if !replay.reread {
++        if false {
+             return self.read_again(replay, from, out);
+         }
+         let reason = format!(
