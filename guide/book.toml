@@ -1,0 +1,12 @@
+[book]
+title = "emberkv"
+description = "A RAM + SSD key-value store in Rust, and how a team of coding agents built it"
+language = "en"
+src = "src"
+
+[output.html]
+git-repository-url = "https://github.com/quang125/emberkv"
+additional-js = ["mermaid.min.js", "mermaid-init.js"]
+
+[preprocessor.mermaid]
+command = "mdbook-mermaid"

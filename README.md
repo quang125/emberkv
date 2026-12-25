@@ -10,6 +10,8 @@ Every key belongs to one of two classes. A write to the **durable** class is ack
 - **Thread per shard.** Each shard has one thread, one file and one `io_uring` loop, with direct I/O and group commit.
 - **Few dependencies.** At run time the only external crates are `io-uring` and `libc`.
 
+New here? The [guide](guide/src/introduction.md) explains the problem, the design and the testing in a few short pages, and how a team of AI agents builds the project.
+
 ## Status
 
 Work in progress, not ready for real data. The project is built in ten stages; `docs/STATE.md` says which one is open.
