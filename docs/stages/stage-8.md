@@ -64,7 +64,7 @@ Một tiến trình chạy nhiều shard, mỗi shard một luồng, một file,
   1. `SIGTERM`: mọi shard nhận `Shutdown`, tiến trình thoát với mã 0 sau khi shard cuối cùng phát `Stopped`.
   2. `SIGTERM` lần thứ hai trong lúc đang tắt: thoát ngay với mã khác 0. Lần mở sau, shard nào chưa tắt xong sẽ đi đường khôi phục sau crash, shard đã tắt xong đi đường ấm.
   3. Test tích hợp 4 shard: ghi lẫn hai nhóm, `SIGTERM`, mở lại, kiểm mọi key bền và key cache đã ở trên SSD.
-  4. Test `kill -9` 100 vòng với 4 shard: không mất key bền đã xác nhận ở bất kỳ shard nào.
+  4. Test `kill -9` 100 vòng với 4 shard: không mất key bền đã xác nhận ở bất kỳ shard nào. Bản 100 vòng là test có `#[ignore]`, như ở `stage-4.md` mục "Phạm vi".
 - **Bất biến liên quan:** INV-1, INV-4, INV-20.
 - **Review:** không cần.
 - **Phụ thuộc:** T-8.3.

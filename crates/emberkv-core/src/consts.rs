@@ -71,6 +71,8 @@ pub const REPLAY_READS_MAX: usize = 256;
 pub const CKPT_PAGES_PER_TICK: u32 = 64;
 /// Most overflow slots in one type-2 checkpoint entry.
 pub const CKPT_OVF_SLOTS_MAX: u32 = 8192;
+/// Most segments in one type-3 checkpoint entry.
+pub const CKPT_SEGTAB_MAX: u32 = 1024;
 
 /// Reserve for D1 and D2 above the checkpoint threshold.
 pub const RESERVE_CLEAN_SEGS: u32 = 4;
@@ -80,10 +82,22 @@ pub const RESERVE_DELETE_SEGS: u32 = 2;
 pub const RESERVE_PUT_SEGS: u32 = 2;
 /// Fixed part of `LOW_WATER`.
 pub const LOW_WATER_MIN_SEGS: u32 = 16;
-/// Proportional part of `LOW_WATER` (percent of the SSD segments).
-pub const LOW_WATER_PCT: u32 = 2;
-/// Reclaim stops once the free count exceeds `LOW_WATER` plus this.
+/// Proportional part of `LOW_WATER` (percent of the SSD segments, rounded down).
+pub const LOW_WATER_PCT: u32 = 6;
+/// Eviction of cache segments stops once the free count exceeds `LOW_WATER` plus this.
 pub const LOW_WATER_SLACK: u32 = 8;
+/// A checkpoint for lack of space is considered once the free count is at most
+/// `RESERVE_PUT` plus the margin divided by this.
+pub const CKPT_FREE_DIV: u32 = 4;
+/// Such a checkpoint then runs if at least the margin divided by this many
+/// segments are `PendingFree`.
+pub const CKPT_YIELD_DIV: u32 = 2;
+/// Once the free count is at most `RESERVE_PUT`, a checkpoint runs if at least
+/// the margin divided by this many segments are `PendingFree`.
+pub const CKPT_URGENT_DIV: u32 = 4;
+/// Garbage percentage of the durable group above which the cleaner runs while
+/// cache segments are being evicted.
+pub const DURABLE_GARBAGE_PCT: u32 = 33;
 
 /// Most unanswered requests of one connection.
 pub const CONN_PENDING_MAX: usize = 1024;
@@ -141,12 +155,17 @@ mod tests {
         assert_eq!(REPLAY_READS_MAX, 256);
         assert_eq!(CKPT_PAGES_PER_TICK, 64);
         assert_eq!(CKPT_OVF_SLOTS_MAX, 8192);
+        assert_eq!(CKPT_SEGTAB_MAX, 1024);
         assert_eq!(RESERVE_CLEAN_SEGS, 4);
         assert_eq!(RESERVE_DELETE_SEGS, 2);
         assert_eq!(RESERVE_PUT_SEGS, 2);
         assert_eq!(LOW_WATER_MIN_SEGS, 16);
-        assert_eq!(LOW_WATER_PCT, 2);
+        assert_eq!(LOW_WATER_PCT, 6);
         assert_eq!(LOW_WATER_SLACK, 8);
+        assert_eq!(CKPT_FREE_DIV, 4);
+        assert_eq!(CKPT_YIELD_DIV, 2);
+        assert_eq!(CKPT_URGENT_DIV, 4);
+        assert_eq!(DURABLE_GARBAGE_PCT, 33);
         assert_eq!(CONN_PENDING_MAX, 1024);
         assert_eq!(TICK_WAKE_NS, 1_000_000);
         assert_eq!(NONE_U32, 0xFFFF_FFFF);

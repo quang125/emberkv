@@ -57,7 +57,7 @@ Năm quyết định định hình thiết kế:
 |---|---|---|
 | Luồng | Mỗi lõi một shard, không dùng chung gì; client băm key để chọn shard | Thua khi tải dồn vào một shard |
 | Chỉ mục | Bảng băm trong RAM, ô 8 byte, không giữ key | Phải đọc bản ghi mới chắc đúng key |
-| Bố cục SSD | Log chia segment, nhiều dòng ghi tách theo nhóm và tuổi thọ | Phải chừa 20 đến 25% SSD cho việc dọn |
+| Bố cục SSD | Log chia segment, nhiều dòng ghi tách theo nhóm và tuổi thọ | Phải chừa 25% SSD cho việc dọn |
 | Đường đi dữ liệu | Cache vào RAM trước, chỉ xuống SSD khi được đọc lại. Bền ghi thẳng vào log, một lần | Crash thì nhóm cache về rỗng |
 | I/O và độ bền | io_uring với O_DIRECT; mỗi shard tự commit log của mình | fsync trên ổ phổ thông chậm |
 
@@ -75,6 +75,7 @@ Năm quyết định định hình thiết kế:
 - Một shard nóng không mượn được CPU của shard khác.
 - Không quét dải. Bản ghi trung bình dưới khoảng 300 byte làm chỉ mục chiếm quá nhiều RAM.
 - Không có thao tác nguyên tử trên nhiều key.
+- Dữ liệu bền còn sống nên giữ dưới 75% SSD. Trên mức đó bộ dọn chép ngày càng nhiều, và từ khoảng 80% PUT bền có thể nhận `ERR_FULL` từng đợt.
 - Không chống client ác ý cố tình dựng byte trong value để giả một bản ghi log sau một lần ghi rách.
 
 ## 6. Giả thuyết phải đo

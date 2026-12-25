@@ -5,6 +5,7 @@
 
 #![deny(missing_docs)]
 
+use std::fmt;
 use std::rc::Rc;
 
 use emberkv_buf::AlignedBuf;
@@ -17,7 +18,7 @@ use crate::types::{Class, Time};
 // ---------------------------------------------------------------------------
 
 /// A client operation carried by [`Event::Request`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Op {
     /// Read the value of `key`.
     Get {
@@ -49,7 +50,7 @@ pub enum Op {
 }
 
 /// Reply status of `docs/protocol.md` section 3, with `OK` split into `Ok`, `Value`, `Stats`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Response {
     /// `OK` with an empty payload.
     Ok,
@@ -73,6 +74,71 @@ pub enum Response {
     ErrShuttingDown,
     /// `ERR_NOT_READY`: the request arrived before the shard was ready.
     ErrNotReady,
+}
+
+/// Leading bytes of a key or value shown by the `Debug` of [`Op`] and [`Response`].
+const DEBUG_HEAD_BYTES: usize = 16;
+
+/// Shows a byte string as its length and its first bytes in hex, so that the
+/// text of an event or action stays short whatever it carries.
+struct Brief<'a>(&'a [u8]);
+
+impl fmt::Debug for Brief<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{{ len: {}, head: ", self.0.len())?;
+        for b in self.0.iter().take(DEBUG_HEAD_BYTES) {
+            write!(f, "{b:02x}")?;
+        }
+        write!(f, " }}")
+    }
+}
+
+impl fmt::Debug for Op {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Op::Get { class, key } => f
+                .debug_struct("Get")
+                .field("class", class)
+                .field("key", &Brief(key))
+                .finish(),
+            Op::Put {
+                class,
+                key,
+                value,
+                ttl_s,
+            } => f
+                .debug_struct("Put")
+                .field("class", class)
+                .field("key", &Brief(key))
+                .field("value", &Brief(value))
+                .field("ttl_s", ttl_s)
+                .finish(),
+            Op::Delete { class, key } => f
+                .debug_struct("Delete")
+                .field("class", class)
+                .field("key", &Brief(key))
+                .finish(),
+            Op::Stats => f.write_str("Stats"),
+        }
+    }
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Response::Ok => f.write_str("Ok"),
+            Response::Value(v) => f.debug_tuple("Value").field(&Brief(v)).finish(),
+            Response::NotFound => f.write_str("NotFound"),
+            Response::Stats(s) => write!(f, "Stats({{ len: {} }})", s.len()),
+            Response::ErrFull => f.write_str("ErrFull"),
+            Response::ErrTooLarge => f.write_str("ErrTooLarge"),
+            Response::ErrBadRequest => f.write_str("ErrBadRequest"),
+            Response::ErrWrongShard => f.write_str("ErrWrongShard"),
+            Response::ErrCorrupt => f.write_str("ErrCorrupt"),
+            Response::ErrShuttingDown => f.write_str("ErrShuttingDown"),
+            Response::ErrNotReady => f.write_str("ErrNotReady"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -399,6 +465,11 @@ pub trait Machine {
     /// Checks the structural invariants; an error starts with the invariant id,
     /// for example `INV-7: ...`.
     fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String>;
+    /// Light version of `check_invariants`: reads no value and computes no
+    /// record CRC (`docs/sim.md` section 6.4).
+    fn check_quick(&self, disk: &dyn DiskView) -> Result<(), String> {
+        self.check_invariants(disk)
+    }
     /// Current lifecycle stage.
     fn phase(&self) -> Phase;
 }
@@ -755,6 +826,55 @@ mod tests {
                 offset: 4096,
                 buf: IoBuf::Owned(patterned(0)),
             })
+        );
+    }
+
+    // Criterion 5: the text of a request or reply is short and shows the first
+    // bytes, whatever the size of the key and value.
+    #[test]
+    fn debug_text_is_short() {
+        const LIMIT: usize = 300;
+        let value: Vec<u8> = (0..emberkv_hash::VAL_MAX).map(|i| i as u8 ^ 0xA5).collect();
+        let head: String = value[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let put = Event::Request {
+            conn: u64::MAX,
+            req_id: u32::MAX,
+            op: Op::Put {
+                class: Class::Durable,
+                key: vec![0xEE; emberkv_hash::KEY_MAX],
+                value: value.clone(),
+                ttl_s: u32::MAX,
+            },
+        };
+        let text = format!("{put:?}");
+        assert!(text.len() < LIMIT, "{} chars: {text}", text.len());
+        assert!(text.contains(&head), "{text}");
+        assert!(
+            text.contains("len: 255") && text.contains("len: 8192"),
+            "{text}"
+        );
+
+        let reply = |resp| Action::Reply {
+            conn: u64::MAX,
+            req_id: u32::MAX,
+            resp,
+        };
+        let text = format!("{:?}", reply(Response::Value(value)));
+        assert!(text.len() < LIMIT, "{} chars: {text}", text.len());
+        assert!(text.contains(&head), "{text}");
+
+        // STATS text shows only its length.
+        let text = format!("{:?}", reply(Response::Stats("puts=1\n".repeat(1000))));
+        assert!(text.len() < LIMIT && text.contains("len: 7000"), "{text}");
+        assert!(!text.contains("puts"), "{text}");
+        // A short key is shown whole.
+        let get = Op::Get {
+            class: Class::Cache,
+            key: vec![1, 2],
+        };
+        assert_eq!(
+            format!("{get:?}"),
+            "Get { class: Cache, key: { len: 2, head: 0102 } }"
         );
     }
 

@@ -39,12 +39,17 @@ Mỗi hằng số khai báo đúng một lần. Phần lớn ở `crates/emberkv
 | `REPLAY_READS_MAX` | 256 | Số lần đọc xác minh đồng thời tối đa khi chạy lại D0 |
 | `CKPT_PAGES_PER_TICK` | 64 | Số trang chỉ mục checkpoint chép tối đa mỗi tick |
 | `CKPT_OVF_SLOTS_MAX` | 8192 | Số ô tràn tối đa trong một mục checkpoint loại 2 |
+| `CKPT_SEGTAB_MAX` | 1024 | Số segment tối đa trong một mục checkpoint loại 3 |
 | `RESERVE_CLEAN_SEGS` | 4 | Phần dự trữ cho D1, D2 trên mức của checkpoint |
 | `RESERVE_DELETE_SEGS` | 2 | Phần dự trữ cho bản ghi xoá trên mức của bộ dọn |
 | `RESERVE_PUT_SEGS` | 2 | Khoảng cách giữa ngưỡng nhận DELETE bền và ngưỡng nhận PUT bền |
 | `LOW_WATER_MIN_SEGS` | 16 | Phần cố định của `LOW_WATER` |
-| `LOW_WATER_PCT` | 2 | Phần theo tỷ lệ của `LOW_WATER` (phần trăm số segment SSD) |
-| `LOW_WATER_SLACK` | 8 | Việc thu hồi dừng khi số rỗi vượt `LOW_WATER` cộng số này |
+| `LOW_WATER_PCT` | 6 | Phần theo tỷ lệ của `LOW_WATER` (phần trăm số segment SSD, làm tròn xuống) |
+| `LOW_WATER_SLACK` | 8 | Việc đẩy segment cache dừng khi số rỗi vượt `LOW_WATER` cộng số này |
+| `CKPT_FREE_DIV` | 4 | Checkpoint vì thiếu chỗ được xét khi số rỗi không lớn hơn `RESERVE_PUT` cộng phần đệm chia số này |
+| `CKPT_YIELD_DIV` | 2 | Khi đó, checkpoint chạy nếu số segment `PendingFree` từ phần đệm chia số này trở lên |
+| `CKPT_URGENT_DIV` | 4 | Khi số rỗi không lớn hơn `RESERVE_PUT`, checkpoint chạy nếu số segment `PendingFree` từ phần đệm chia số này trở lên |
+| `DURABLE_GARBAGE_PCT` | 33 | Tỷ lệ rác của nhóm bền mà trên mức đó bộ dọn chạy khi đang phải đẩy segment cache |
 | `CONN_PENDING_MAX` | 1024 | Số request chưa trả lời tối đa của một kết nối |
 | `TICK_WAKE_NS` | 1 000 000 | Khoảng hẹn `WakeAt` khi còn việc nền dang dở |
 | `NONE_U32` | 0xFFFF_FFFF | "Không có" cho trường u32 |
@@ -213,7 +218,7 @@ Phép chia ở bước 2 là chia nguyên, nên vị trí mới luôn là đầu
 
 Quy tắc này dựa vào byte 0 ở những chỗ chưa ghi: ảnh của một segment được xoá trắng mỗi lần cấp, kể cả khi dùng lại bộ đệm cũ.
 
-Hai trường hợp không dùng quy tắc này. Việc chạy lại D0 lúc khôi phục dùng luật ở mục 7.6. Việc bộ dọn duyệt một segment D0, D1, D2 dùng cách duyệt khoan dung ở `architecture.md` mục 7.4: gặp bản ghi không hợp lệ thì nhảy tới đầu khối kế tiếp và duyệt tiếp tới hết segment, vì vết rách của một lô bị mất nằm lại trong segment D0 vĩnh viễn.
+Hai trường hợp không dùng quy tắc này. Việc chạy lại D0 lúc khôi phục dùng luật ở mục 7.6. Việc bộ dọn duyệt một segment D0, D1, D2 dùng cách duyệt khoan dung ở `architecture.md` mục 7.4: gặp bản ghi không hợp lệ thì nhảy tới đầu khối kế tiếp và duyệt tiếp tới hết segment, vì vết rách của một lô bị mất nằm lại trong segment D0 vĩnh viễn. Cách duyệt đó còn coi `total_len = 0` mà phần còn lại của khối khác 0 là một vùng không hợp lệ, điều mà bước 2 ở trên bỏ qua.
 
 ### 7.5 Chuỗi D0
 
@@ -284,7 +289,7 @@ Tên file: `shard-NNN.dat`, với `NNN` là số shard ba chữ số. Lúc tạo
 | 76 | 4 | `d0_first_seg` | Segment D0 đầu tiên của kho |
 | 80 | 8 | `ckpt_lsn` | Mốc LSN của checkpoint mới nhất. 0 nếu chưa có |
 | 88 | 4 | `wall_floor` | Giây Unix lớn nhất kho từng thấy |
-| 92 | 4 | `epoch` | Số lần kho đã được mở thành công |
+| 92 | 4 | `epoch` | Epoch của lần mở kho gần nhất, xem quy tắc ở dưới |
 | 96 | 3996 | dự trữ | Bằng 0 |
 | 4092 | 4 | `crc` | CRC32C của byte 0 đến 4091 |
 
@@ -293,7 +298,7 @@ Quy tắc:
 - Ghi luân phiên: lần ghi có `sb_seq` lẻ vào bản A, chẵn vào bản B. Mỗi lần ghi kèm fsync.
 - Đọc: lấy bản có `crc` đúng và `sb_seq` lớn nhất. Cả hai bản hỏng thì kho không mở được.
 - Tạo kho: `format` ghi cả hai bản rồi `Sync`. Bản A có `sb_seq = 1`, bản B có `sb_seq = 2`; hai bản giống nhau ở mọi trường khác: `epoch = 0`, `clean = 0`, `ckpt_first_seg = NONE_U32`, `d0_first_seg = 0`, `ckpt_lsn = 0`.
-- `epoch`: mỗi lần mở kho thành công (khôi phục sau crash hoặc khởi động ấm), `epoch` tăng 1 và được ghi trong superblock cuối của quá trình mở, fsync trước khi shard sang `Ready`. Bản ghi và phần đầu segment ghi trong lần chạy đó mang giá trị mới này.
+- `epoch`: mỗi lần mở kho thành công (khôi phục sau crash hoặc khởi động ấm), epoch mới bằng giá trị lớn nhất giữa `epoch` của superblock được chọn và epoch lớn nhất gặp khi chạy lại, cộng 1 (`architecture.md` mục 13.1). Nó được ghi trong superblock cuối của quá trình mở, fsync trước khi shard sang `Ready`. Bản ghi và phần đầu segment ghi trong lần chạy đó mang giá trị mới này.
 - `wall_floor` được ghi lại ở mỗi lần ghi superblock (`architecture.md` mục 4.1).
 
 ## 9. Checkpoint
@@ -325,6 +330,8 @@ Quy tắc đọc khi mục không vừa segment: nếu số byte còn lại củ
 | 5 | Rỗng |
 
 Mỗi mục loại 2 chứa tối đa `CKPT_OVF_SLOTS_MAX` ô; nhiều hơn thì thành nhiều mục loại 2 liên tiếp. Các mục loại 2 của trang `p` đứng ngay sau mục loại 1 của trang đó. Trang không có ô tràn thì không có mục loại 2. Ở trang cuối của bảng chính, phần bucket còn thiếu (mục 5) được ghi bằng byte 0.
+
+Mỗi mục loại 3 chứa tối đa `CKPT_SEGTAB_MAX` mục 32 byte, theo `seg_id` tăng dần. `id` của khúc đầu tiên là 0, các khúc sau tăng 1.
 
 Một trang chính cùng toàn bộ ô tràn của nó được chép trong một bước không bị chen (cùng một lần `tick`), nên mỗi chuỗi nhất quán tại thời điểm chép.
 

@@ -2,7 +2,7 @@
 //! (T-1.9 adds them).
 //!
 //! The runner owns a `SimDisk` sized by the scenario, a `Checker` with
-//! `CHECK_EVERY`, and a `Workload`. From `Rng::new(seed)` it forks, in this
+//! its `check_every`, and a `Workload`. From `Rng::new(seed)` it forks, in this
 //! order, the child streams of the workload, of the disk latencies and of the
 //! injected faults. Each step takes the earliest event, feeds it to the
 //! machine, calls `tick`, digests and carries out the emitted actions, then
@@ -12,11 +12,11 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 
 use emberkv_buf::AlignedBuf;
-use emberkv_core::api::{Action, Event, IoBuf, IoId, Machine, Phase};
-use emberkv_core::types::Time;
+use emberkv_core::api::{Action, Event, IoBuf, IoId, Machine, Op, Phase};
+use emberkv_core::types::{Class, Time};
 use emberkv_hash::Crc32c;
 
-use crate::checker::{Checker, CHECK_EVERY};
+use crate::checker::Checker;
 use crate::disk::{SimDisk, SyncToken, WriteToken};
 use crate::model::{Model, ModelConfig, Violation, INV_22, INV_IDS};
 use crate::queue::EventQueue;
@@ -52,7 +52,7 @@ pub struct Failure {
     pub step: u64,
     /// Invariant id, or one of the labels `FATAL`, `IO`, `PANIC`.
     pub violation: Violation,
-    /// `Debug` of the last `TRACE_LEN` events, oldest first.
+    /// The last `TRACE_LEN` events as text, oldest first; each under 300 characters.
     pub trace: Vec<String>,
 }
 
@@ -78,21 +78,121 @@ enum Ev {
     },
 }
 
-/// What the trace keeps of an event.
+/// Leading bytes of a key or value kept in the trace.
+const HEAD_LEN: usize = 16;
+
+/// What the trace keeps of a key or value: its length and first bytes.
+#[derive(Clone, Copy)]
+struct Head {
+    len: usize,
+    bytes: [u8; HEAD_LEN],
+}
+
+impl Head {
+    fn of(data: &[u8]) -> Head {
+        let mut bytes = [0; HEAD_LEN];
+        for (to, from) in bytes.iter_mut().zip(data) {
+            *to = *from;
+        }
+        Head {
+            len: data.len(),
+            bytes,
+        }
+    }
+}
+
+impl fmt::Display for Head {
+    /// The form `Op` uses in its `Debug`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{{ len: {}, head: ", self.len)?;
+        for b in self.bytes.iter().take(self.len) {
+            write!(f, "{b:02x}")?;
+        }
+        write!(f, " }}")
+    }
+}
+
+/// What the trace keeps of an operation.
+#[derive(Clone, Copy)]
+enum SeenOp {
+    Get(Class, Head),
+    Put(Class, Head, Head, u32),
+    Delete(Class, Head),
+    Stats,
+}
+
+impl SeenOp {
+    fn of(op: &Op) -> SeenOp {
+        match op {
+            Op::Get { class, key } => SeenOp::Get(*class, Head::of(key)),
+            Op::Put {
+                class,
+                key,
+                value,
+                ttl_s,
+            } => SeenOp::Put(*class, Head::of(key), Head::of(value), *ttl_s),
+            Op::Delete { class, key } => SeenOp::Delete(*class, Head::of(key)),
+            Op::Stats => SeenOp::Stats,
+        }
+    }
+}
+
+impl fmt::Display for SeenOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SeenOp::Get(class, key) => write!(f, "Get {{ class: {class:?}, key: {key} }}"),
+            SeenOp::Put(class, key, value, ttl_s) => write!(
+                f,
+                "Put {{ class: {class:?}, key: {key}, value: {value}, ttl_s: {ttl_s} }}"
+            ),
+            SeenOp::Delete(class, key) => write!(f, "Delete {{ class: {class:?}, key: {key} }}"),
+            SeenOp::Stats => f.write_str("Stats"),
+        }
+    }
+}
+
+/// What the trace keeps of an event; turned into text only when the run fails.
 #[derive(Clone)]
 enum Seen {
-    Work(WorkItem),
-    ReadDone { io: IoId, offset: u64, len: u32 },
-    WriteDone { io: IoId },
-    SyncDone { io: IoId },
-    Wake { at: u64 },
+    Request {
+        conn: u64,
+        req_id: u32,
+        op: SeenOp,
+        bad: bool,
+    },
+    CloseConn {
+        conn: u64,
+    },
+    ReadDone {
+        io: IoId,
+        offset: u64,
+        len: u32,
+    },
+    WriteDone {
+        io: IoId,
+    },
+    SyncDone {
+        io: IoId,
+    },
+    Wake {
+        at: u64,
+    },
 }
 
 impl fmt::Display for Seen {
     /// The `Debug` form of the event.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Seen::Work(item) => write!(f, "{item:?}"),
+            Seen::Request {
+                conn,
+                req_id,
+                op,
+                bad,
+            } => write!(
+                f,
+                "Request {{ conn: {conn}, req_id: {req_id}, op: {op}, bad: {bad} }}"
+            ),
+            Seen::CloseConn { conn } => write!(f, "CloseConn {{ conn: {conn} }}"),
             Seen::ReadDone { io, offset, len } => {
                 write!(f, "ReadDone {{ io: {io:?}, offset: {offset}, len: {len} }}")
             }
@@ -106,7 +206,18 @@ impl fmt::Display for Seen {
 impl Ev {
     fn seen(&self) -> Seen {
         match self {
-            Ev::Work(item) => Seen::Work(item.clone()),
+            Ev::Work(WorkItem::Request {
+                conn,
+                req_id,
+                op,
+                bad,
+            }) => Seen::Request {
+                conn: *conn,
+                req_id: *req_id,
+                op: SeenOp::of(op),
+                bad: *bad,
+            },
+            Ev::Work(WorkItem::CloseConn { conn }) => Seen::CloseConn { conn: *conn },
             Ev::ReadDone { io, offset, len } => Seen::ReadDone {
                 io: *io,
                 offset: *offset,
@@ -223,7 +334,7 @@ impl<M: Machine> Runner<M> {
             open: Box::new(open),
             machine: None,
             disk: SimDisk::new(sc.disk_bytes),
-            checker: Checker::new(Model::new(ModelConfig::default()), CHECK_EVERY),
+            checker: Checker::new(Model::new(ModelConfig::default()), sc.check_every),
             workload: Workload::new(sc, workload_rng),
             lat_rng,
             fault_rng,
@@ -631,6 +742,7 @@ mod tests {
     use emberkv_core::consts::{BLOCK, SEG_BASE};
 
     use super::*;
+    use crate::checker::CHECK_EVERY;
     use crate::scenario::{scenario, Chance};
 
     const SEED: u64 = 11;
@@ -1096,7 +1208,73 @@ mod tests {
         assert!(f.violation.detail.contains("Stopped"));
     }
 
-    // The checker runs check_invariants every CHECK_EVERY steps.
+    // Section 7: a trace line stays under 300 characters and shows what the
+    // `Debug` of the event shows, for the largest key and value.
+    #[test]
+    fn trace_lines_are_short() {
+        let item = WorkItem::Request {
+            conn: u64::MAX,
+            req_id: u32::MAX,
+            op: Op::Put {
+                class: Class::Durable,
+                key: vec![0xEE; emberkv_core::consts::KEY_MAX],
+                value: vec![0xA5; emberkv_core::consts::VAL_MAX],
+                ttl_s: u32::MAX,
+            },
+            bad: false,
+        };
+        let line = format!(
+            "step={} t={} {}",
+            u32::MAX,
+            u64::MAX,
+            Ev::Work(item.clone()).seen()
+        );
+        assert!(line.len() < 300, "{} chars: {line}", line.len());
+        for op in [
+            Op::Get {
+                class: Class::Cache,
+                key: b"short".to_vec(),
+            },
+            Op::Delete {
+                class: Class::Durable,
+                key: vec![7; 40],
+            },
+            Op::Stats,
+        ] {
+            let item = WorkItem::Request {
+                conn: 1,
+                req_id: 2,
+                op,
+                bad: true,
+            };
+            assert_eq!(
+                Ev::Work(item.clone()).seen().to_string(),
+                format!("{item:?}")
+            );
+        }
+        assert_eq!(
+            Ev::Work(item.clone()).seen().to_string(),
+            format!("{item:?}")
+        );
+        let close = WorkItem::CloseConn { conn: 3 };
+        assert_eq!(
+            Ev::Work(close.clone()).seen().to_string(),
+            format!("{close:?}")
+        );
+    }
+
+    // The scenario sets how often the checker looks at the machine.
+    #[test]
+    fn check_every_comes_from_the_scenario() {
+        let sc = Scenario {
+            check_every: 10,
+            ..stats_sc()
+        };
+        let f = runner(&sc, Mode::Broken).0.run().expect_err("INV-7");
+        assert_failure(&f, "INV-7", 10);
+    }
+
+    // The checker looks at the machine every CHECK_EVERY steps by default.
     #[test]
     fn structural_checks_run_every_check_every_steps() {
         let f = fail(Mode::Broken);

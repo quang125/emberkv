@@ -3,7 +3,8 @@
 //!
 //! The checker numbers requests in arrival order, maps (`conn`, `req_id`) to
 //! that number for the [`Model`], tracks which connections are closed, and
-//! calls `Machine::check_invariants` every `check_every` steps.
+//! calls `Machine::check_quick` every `check_every` steps and
+//! `Machine::check_invariants` every `CHECK_FULL_EVERY` steps.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,13 +13,16 @@ use emberkv_core::types::{Class, Time};
 
 use crate::model::{Model, Violation, INV_22, INV_IDS};
 
-/// Default number of steps between two calls of `check_invariants` (`docs/sim.md` section 6.4).
+/// Default number of steps between two periodic checks (`docs/sim.md` section 6.4).
 pub const CHECK_EVERY: u32 = 64;
+/// Steps between two full checks (`check_invariants`); the other periodic
+/// checks call `check_quick`.
+pub const CHECK_FULL_EVERY: u32 = 4096;
 
-/// Label of a `check_invariants` error that does not start with a known invariant id.
+/// Label of a structural error that does not start with a known invariant id.
 const INV_UNKNOWN: &str = "INV-?";
 
-/// The invariant id a `check_invariants` error starts with, or `INV-?`.
+/// The invariant id a structural error starts with, or `INV-?`.
 /// `INV-10: …` is INV-10, not INV-1: the id must not be followed by a digit.
 fn inv_of(msg: &str) -> &'static str {
     INV_IDS
@@ -31,13 +35,26 @@ fn inv_of(msg: &str) -> &'static str {
         .unwrap_or(INV_UNKNOWN)
 }
 
+/// False while the machine has no complete structure to check.
+fn checkable(m: &dyn Machine) -> bool {
+    !matches!(m.phase(), Phase::Booting | Phase::Stopped)
+}
+
+/// The result of a structural check, with its invariant id.
+fn structural(r: Result<(), String>) -> Result<(), Violation> {
+    r.map_err(|detail| Violation {
+        inv: inv_of(&detail),
+        detail,
+    })
+}
+
 /// Compares the machine's replies with the reference model and runs its structural checks.
 #[derive(Debug, Clone)]
 pub struct Checker {
     model: Model,
     check_every: u32,
-    /// Steps since the last periodic check.
-    since_check: u32,
+    /// Steps counted by `after_step`.
+    steps: u64,
     /// Number given to the next request.
     next_req_no: u64,
     /// Requests waiting for a reply: (`conn`, `req_id`) to request number.
@@ -55,7 +72,7 @@ impl Checker {
         Checker {
             model,
             check_every,
-            since_check: 0,
+            steps: 0,
             next_req_no: 0,
             pending: BTreeMap::new(),
             open: BTreeSet::new(),
@@ -151,25 +168,30 @@ impl Checker {
         self.pending.keys().copied().collect()
     }
 
-    /// Counts a step; every `check_every` steps runs [`Checker::check_now`].
+    /// Counts a step. Every [`CHECK_FULL_EVERY`] steps runs
+    /// [`Checker::check_now`]; at the other multiples of `check_every` calls
+    /// `m.check_quick(disk)`, unless the machine is `Booting` or `Stopped`.
     pub fn after_step(&mut self, m: &dyn Machine, disk: &dyn DiskView) -> Result<(), Violation> {
-        self.since_check = self.since_check.saturating_add(1);
-        if self.since_check < self.check_every {
+        self.steps += 1;
+        if self.steps.is_multiple_of(u64::from(CHECK_FULL_EVERY)) {
+            return self.check_now(m, disk);
+        }
+        if !self
+            .steps
+            .is_multiple_of(u64::from(self.check_every.max(1)))
+            || !checkable(m)
+        {
             return Ok(());
         }
-        self.since_check = 0;
-        self.check_now(m, disk)
+        structural(m.check_quick(disk))
     }
 
     /// Calls `m.check_invariants(disk)` now, unless the machine is `Booting` or `Stopped`.
     pub fn check_now(&mut self, m: &dyn Machine, disk: &dyn DiskView) -> Result<(), Violation> {
-        if matches!(m.phase(), Phase::Booting | Phase::Stopped) {
+        if !checkable(m) {
             return Ok(());
         }
-        m.check_invariants(disk).map_err(|detail| Violation {
-            inv: inv_of(&detail),
-            detail,
-        })
+        structural(m.check_invariants(disk))
     }
 
     fn close_all(&mut self) {
@@ -262,6 +284,45 @@ mod tests {
         }
     }
 
+    /// A machine with its own `check_quick`: counts (quick, full) calls.
+    struct TwoLevels {
+        phase: Cell<Phase>,
+        quick: Cell<u32>,
+        full: Cell<u32>,
+        quick_result: Result<(), String>,
+    }
+
+    impl Machine for TwoLevels {
+        fn handle(&mut self, _now: Time, _ev: Event, _out: &mut Vec<Action>) {}
+        fn tick(&mut self, _now: Time, _out: &mut Vec<Action>) {}
+        fn check_invariants(&self, _disk: &dyn DiskView) -> Result<(), String> {
+            self.full.set(self.full.get() + 1);
+            Ok(())
+        }
+        fn check_quick(&self, _disk: &dyn DiskView) -> Result<(), String> {
+            self.quick.set(self.quick.get() + 1);
+            self.quick_result.clone()
+        }
+        fn phase(&self) -> Phase {
+            self.phase.get()
+        }
+    }
+
+    impl TwoLevels {
+        fn new(quick_result: Result<(), String>) -> TwoLevels {
+            TwoLevels {
+                phase: Cell::new(Phase::Ready),
+                quick: Cell::new(0),
+                full: Cell::new(0),
+                quick_result,
+            }
+        }
+
+        fn calls(&self) -> (u32, u32) {
+            (self.quick.get(), self.full.get())
+        }
+    }
+
     struct NoDisk;
 
     impl DiskView for NoDisk {
@@ -298,6 +359,45 @@ mod tests {
             assert_eq!(c.after_step(&m, &NoDisk), Ok(()));
         }
         assert_eq!(m.calls.get(), 4);
+    }
+
+    // 19. With its own check_quick: 8192 steps at check_every = 64 make 126
+    // quick checks and 2 full ones; neither runs while Booting.
+    #[test]
+    fn quick_and_full_checks_alternate() {
+        assert_eq!(CHECK_FULL_EVERY, 4096);
+        let m = TwoLevels::new(Ok(()));
+        let mut c = checker(CHECK_EVERY);
+        for _ in 1..CHECK_FULL_EVERY {
+            assert_eq!(c.after_step(&m, &NoDisk), Ok(()));
+        }
+        assert_eq!(m.calls(), (63, 0));
+        assert_eq!(c.after_step(&m, &NoDisk), Ok(()));
+        assert_eq!(m.calls(), (63, 1));
+        for _ in 0..CHECK_FULL_EVERY {
+            assert_eq!(c.after_step(&m, &NoDisk), Ok(()));
+        }
+        assert_eq!(m.calls(), (126, 2));
+        // check_now is always the full check.
+        assert_eq!(c.check_now(&m, &NoDisk), Ok(()));
+        assert_eq!(m.calls(), (126, 3));
+        for phase in [Phase::Booting, Phase::Stopped] {
+            m.phase.set(phase);
+            for _ in 0..CHECK_FULL_EVERY {
+                assert_eq!(c.after_step(&m, &NoDisk), Ok(()));
+            }
+        }
+        assert_eq!(m.calls(), (126, 3));
+        // The full check comes at its step even when check_every does not divide it.
+        let m = TwoLevels::new(Ok(()));
+        let mut c = checker(1000);
+        for _ in 0..CHECK_FULL_EVERY {
+            assert_eq!(c.after_step(&m, &NoDisk), Ok(()));
+        }
+        assert_eq!(m.calls(), (4, 1));
+        // An error of check_quick is a Violation with its id.
+        let m = TwoLevels::new(Err("INV-7: x".to_string()));
+        assert_eq!(inv(checker(1).after_step(&m, &NoDisk)), "INV-7");
     }
 
     #[test]

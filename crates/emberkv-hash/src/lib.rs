@@ -188,11 +188,14 @@ const CRC32C_POLY_REFLECTED: u32 = 0x82F6_3B78;
 const CRC32C_INIT: u32 = u32::MAX;
 /// One table entry per byte value.
 const CRC32C_TABLE_LEN: usize = 1 << u8::BITS;
-/// Byte-at-a-time lookup table, built at compile time.
-const CRC32C_TABLE: [u32; CRC32C_TABLE_LEN] = crc32c_table();
+/// Bytes handled by one round of the slicing-by-8 loop; also the number of tables.
+const CRC32C_SLICES: usize = 8;
+/// Slicing-by-8 lookup tables, built at compile time. Entry `b` of table `k`
+/// is the register after byte `b` followed by `k` zero bytes.
+static CRC32C_TABLES: [[u32; CRC32C_TABLE_LEN]; CRC32C_SLICES] = crc32c_tables();
 
-const fn crc32c_table() -> [u32; CRC32C_TABLE_LEN] {
-    let mut table = [0u32; CRC32C_TABLE_LEN];
+const fn crc32c_tables() -> [[u32; CRC32C_TABLE_LEN]; CRC32C_SLICES] {
+    let mut tables = [[0u32; CRC32C_TABLE_LEN]; CRC32C_SLICES];
     let mut index = 0;
     while index < CRC32C_TABLE_LEN {
         let mut crc = index as u32;
@@ -205,10 +208,20 @@ const fn crc32c_table() -> [u32; CRC32C_TABLE_LEN] {
             };
             bit += 1;
         }
-        table[index] = crc;
+        tables[0][index] = crc;
         index += 1;
     }
-    table
+    let mut slice = 1;
+    while slice < CRC32C_SLICES {
+        let mut index = 0;
+        while index < CRC32C_TABLE_LEN {
+            let prev = tables[slice - 1][index];
+            tables[slice][index] = tables[0][(prev & u8::MAX as u32) as usize] ^ (prev >> u8::BITS);
+            index += 1;
+        }
+        slice += 1;
+    }
+    tables
 }
 
 /// CRC32C (Castagnoli) of `data`.
@@ -232,11 +245,27 @@ impl Crc32c {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        for &byte in data {
-            // `as u8` keeps the low byte of the register on purpose.
-            let index = usize::from(self.state as u8 ^ byte);
-            self.state = CRC32C_TABLE[index] ^ (self.state >> u8::BITS);
+        let t = &CRC32C_TABLES;
+        let mut state = self.state;
+        let (rounds, rest) = data.as_chunks::<CRC32C_SLICES>();
+        for c in rounds {
+            let [s0, s1, s2, s3] = state.to_le_bytes();
+            // The first byte of the round still has seven bytes after it.
+            state = t[7][usize::from(c[0] ^ s0)]
+                ^ t[6][usize::from(c[1] ^ s1)]
+                ^ t[5][usize::from(c[2] ^ s2)]
+                ^ t[4][usize::from(c[3] ^ s3)]
+                ^ t[3][usize::from(c[4])]
+                ^ t[2][usize::from(c[5])]
+                ^ t[1][usize::from(c[6])]
+                ^ t[0][usize::from(c[7])];
         }
+        for &byte in rest {
+            // `as u8` keeps the low byte of the register on purpose.
+            let index = usize::from(state as u8 ^ byte);
+            state = t[0][index] ^ (state >> u8::BITS);
+        }
+        self.state = state;
     }
 
     /// CRC of everything fed so far. Does not reset the state.

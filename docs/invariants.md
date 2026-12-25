@@ -2,7 +2,7 @@
 
 Bất biến là điều phải luôn đúng. Mỗi bất biến có một ID không đổi, một cách kiểm bằng máy, và chặng mà từ đó nó có hiệu lực. Thêm, sửa hay nới một bất biến cần một `D-n`. Hiện có 24 bất biến, INV-1 đến INV-24.
 
-Cột "Kiểm bằng" dùng các từ: **mô hình** (so trả lời với mô hình tham chiếu, `sim.md` mục 6.1 đến 6.3 và 6.7), **cấu trúc** (`check_invariants`, `sim.md` mục 6.4), **đĩa giả** (`SimDisk` tự kiểm và `Runner` kiểm nội dung đĩa, `sim.md` mục 3), **tất định** (mỗi seed chạy hai lần cho cùng `digest`, `sim.md` mục 6.5), **đủ trả lời** (`sim.md` mục 6.6), **lint** (`scripts/lint-core.sh`), **test** (unit test hoặc test tích hợp).
+Cột "Kiểm bằng" dùng các từ: **mô hình** (so trả lời với mô hình tham chiếu, `sim.md` mục 6.1 đến 6.3 và 6.7), **cấu trúc** (`check_invariants` và `check_quick`, `sim.md` mục 6.4), **đĩa giả** (`SimDisk` tự kiểm và `Runner` kiểm nội dung đĩa, `sim.md` mục 3), **tất định** (mỗi seed chạy hai lần cho cùng `digest`, `sim.md` mục 6.5), **đủ trả lời** (`sim.md` mục 6.6), **lint** (`scripts/lint-core.sh`), **test** (unit test hoặc test tích hợp).
 
 ## Nhóm A: điều người dùng thấy
 
@@ -12,8 +12,8 @@ Cột "Kiểm bằng" dùng các từ: **mô hình** (so trả lời với mô h
 | INV-2 | GET không bao giờ trả value của một key khác hoặc của nhóm khác | mô hình | 2 |
 | INV-3 | GET không bao giờ trả một bản cũ hơn bản mới nhất đã tới shard trước nó trên cùng key | mô hình | 2 |
 | INV-4 | Khi kho mở lại bằng đường khôi phục sau crash, mọi key nhóm cache là `NOT_FOUND` cho tới khi được ghi lại | mô hình | 3 |
-| INV-5 | GET không bao giờ trả một bản ghi đã hết hạn theo `wall_s` của shard | mô hình | 2 |
-| INV-6 | Các lệnh trên cùng một key có hiệu lực theo đúng thứ tự tới. Sau crash, trạng thái mỗi key bền là kết quả của lệnh đã xác nhận gần nhất hoặc của một lệnh tới sau nó | mô hình: báo khi GET trả value của một lệnh ghi tới sau nó, hoặc khi trạng thái sau crash không ứng với lệnh ghi nào được phép (ví dụ value của một lệnh đã nhận mã lỗi) | 3 |
+| INV-5 | GET không bao giờ trả một bản ghi đã hết hạn theo thời gian của kho (`architecture.md` mục 4.1) | mô hình | 2 |
+| INV-6 | Các lệnh trên cùng một key có hiệu lực theo đúng thứ tự tới. Sau crash, trạng thái mỗi key bền là kết quả của lệnh đã xác nhận gần nhất hoặc của một lệnh tới sau nó | mô hình: báo khi GET trả value của một lệnh ghi tới sau nó, hoặc khi trạng thái sau crash không ứng với lệnh ghi nào được phép (ví dụ value của một lệnh đã nhận mã lỗi) | 2 cho phần GET, 3 cho phần sau crash |
 | INV-22 | Mỗi request hợp lệ về khung nhận đúng một response, trừ khi kết nối đóng trước | đủ trả lời (`sim.md` mục 6.6) | 2 |
 | INV-23 | Shard chỉ trả một mã lỗi trong đúng hoàn cảnh cho phép, và mỗi lệnh nhận đúng loại trả lời của nó (`sim.md` mục 6.7) | mô hình | 2 |
 
@@ -38,7 +38,7 @@ Cột "Kiểm bằng" dùng các từ: **mô hình** (so trả lời với mô h
 | INV-11 | LSN của các bản ghi liên tiếp trong chuỗi D0 tăng đúng 1 và `epoch` không giảm; `ckpt_lsn <= install_mark <= durable_lsn < next_lsn`; segment kế tiếp của segment D0 đang mở ở trạng thái `Reserved`; mọi segment D0 từ segment chạy lại trở đi không ở `PendingFree` hay `Free` | cấu trúc, test | 3 (`install_mark` có từ chặng 6) |
 | INV-12 | Trong một lần chạy, một segment D0, D1, D2 chỉ rời trạng thái `Sealed` qua thủ tục dọn; nó chỉ vào `PendingFree` khi `last_lsn` không lớn hơn `ckpt_lsn` của checkpoint bền gần nhất; không ô nào và không `home` nào trỏ vào segment `PendingFree`; và nó chỉ được dùng lại sau khi có một checkpoint bền bắt đầu sau lúc nó vào `PendingFree` | cấu trúc | 7 |
 | INV-17 | Mỗi shard có tối đa một commit đang chạy. Lệnh bền chỉ được trả `OK` sau `SyncDone` phủ LSN của nó | cấu trúc, mô hình | 3 |
-| INV-19 | Luôn có ít nhất một superblock hợp lệ trên đĩa. Một checkpoint chỉ có hiệu lực sau khi superblock trỏ tới nó đã được fsync | đĩa giả (trước mỗi crash và sau mỗi `SyncDone`, `Runner` giải mã hai superblock trên phần đã bền và đòi ít nhất một bản hợp lệ; máy phát `Fatal` trong lúc mở lại sau crash cũng là vi phạm), mô hình | 3 cho vế đầu, 6 cho vế sau |
+| INV-19 | Luôn có ít nhất một superblock hợp lệ trên đĩa. Một checkpoint chỉ có hiệu lực sau khi superblock trỏ tới nó đã được fsync | đĩa giả (trước mỗi crash và sau mỗi `SyncDone`, `Runner` giải mã hai superblock trên phần đã bền và đòi ít nhất một bản hợp lệ; máy phát `Fatal` trong lúc mở lại, sau crash hay sau tắt êm, cũng là vi phạm), mô hình | 3 cho vế đầu, 6 cho vế sau |
 | INV-20 | Sau khởi động ấm, superblock với `clean = 0` được fsync trước khi shard nhận request | cấu trúc, mô hình | 6 |
 
 ## Nhóm D: tính chất của code

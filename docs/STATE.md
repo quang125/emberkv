@@ -39,7 +39,7 @@ Chưa có.
 Agent ghi vào đây khi tài liệu thiếu hoặc mâu thuẫn (luật R8), và khi người đồng ý sửa spec giữa chặng. Câu trả lời của người được ghi ngay dưới câu hỏi.
 
 - **Trước khi mở chặng 3:** người phải xác nhận tài liệu của chặng 3 trở đi đã qua lượt soát cuối (có thể có bản cập nhật cho `docs/architecture.md`, `docs/formats.md` và `docs/stages/stage-3.md` đến `stage-9.md`). Chặng 0, 1, 2 không phụ thuộc điều này.
-  Trả lời: chưa có.
+  Trả lời (người, 2026-12-25): đã gộp bản cập nhật 2026-12-25, tài liệu chặng 3 trở đi đã qua lượt soát cuối.
 - **Ai chạy các bước của người ở chặng 0 đến 2?** (P0, 2026-12-25)
   Trả lời (người): Agent được uỷ quyền tự mở, duyệt spec và đóng chặng 0, 1, 2. Việc có "Review: bắt buộc" được soát bởi một agent con có ngữ cảnh mới, theo đúng mục 5 "review T-N.x". Agent chỉ dừng hỏi khi tài liệu thiếu hoặc mâu thuẫn (R8), khi cần thư viện mới, nới bất biến hay đổi định dạng hoặc giao thức, hoặc khi cổng không qua sau ba lần sửa. Không mở chặng 3.
 - T-2.6: chuyển các test nhiều sự kiện của T-2.4 (Rig) sang Harness trong crates/emberkv-sim/tests/ khi mở chặng 2 (quyết định của người điều phối ở review T-2.4 lần 2)

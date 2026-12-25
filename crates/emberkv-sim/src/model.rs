@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use emberkv_core::api::{Op, Phase, Response};
 use emberkv_core::consts::{KEY_MAX, KEY_MIN, VAL_MAX};
 use emberkv_core::types::{Class, Time};
+use emberkv_hash::crc32c;
 
 /// Every invariant id of `docs/invariants.md`, in order.
 pub(crate) const INV_IDS: [&str; 24] = [
@@ -135,7 +136,10 @@ struct PutRec {
     req_no: u64,
     class: Class,
     key: Vec<u8>,
-    value: Vec<u8>,
+    /// Length and CRC32C of the value. The value itself is not kept: a long
+    /// seed writes hundreds of MB.
+    value_len: usize,
+    value_crc: u32,
     deadline: Option<u32>,
     /// Number of crashes before this PUT arrived.
     epoch: u64,
@@ -445,7 +449,8 @@ impl Model {
                             req_no,
                             class: *class,
                             key: key.clone(),
-                            value: value.clone(),
+                            value_len: value.len(),
+                            value_crc: crc32c(value),
                             deadline,
                             epoch: self.crashes,
                         },
@@ -787,11 +792,15 @@ impl Model {
             }
         };
 
-        // Row 1: the PUT that carries the signature, with the very same value,
-        // on the same class and key.
+        // Row 1: the PUT that carries the signature, with the very same value
+        // (length and CRC32C), on the same class and key.
         let put = signature(value).and_then(|sig| self.puts.get(&sig));
-        let Some(put) = put.filter(|p| p.value == *value && p.class == class && p.key == key)
-        else {
+        let Some(put) = put.filter(|p| {
+            p.class == class
+                && p.key == key
+                && p.value_len == value.len()
+                && p.value_crc == crc32c(value)
+        }) else {
             return Err(violation(
                 INV_2,
                 format!(

@@ -64,7 +64,7 @@ Thứ mới của chặng này trong bố cục repo (`architecture.md` mục 3)
 - **Mục tiêu:** So độ trễ ghi bền với giới hạn vật lý của ổ.
 - **Đọc trước:** `architecture.md` mục 3 (ranh giới `unsafe`, module `emberkv_uring::sys`), 10.
 - **Nghiệm thu:**
-  1. `emberkv-bench fsync-floor`: ghi 4 KiB bằng `O_DIRECT` rồi `fdatasync`, lặp 100 000 lần trên cùng ổ, in p50, p99, p99,9. Lệnh con này dùng bộ đệm căn lề của `emberkv-buf` và các hàm an toàn của `emberkv_uring::sys`; `emberkv-bench` không gọi `libc` và không có `unsafe`.
+  1. `emberkv-bench fsync-floor`: ghi 4 KiB bằng `O_DIRECT` rồi `fdatasync`, lặp 100 000 lần trên cùng ổ, in p50, p99, p99,9. Chạy hai lần: trên vùng đã được ghi trước đó, và trên vùng vừa cấp chỗ bằng `fallocate` mà chưa ghi. D0 ghi vào vùng loại thứ hai, nên H6 so với số của lần thứ hai; báo cáo nêu cả hai. Lệnh con này dùng bộ đệm căn lề của `emberkv-buf` và các hàm an toàn của `emberkv_uring::sys`; `emberkv-bench` không gọi `libc` và không có `unsafe`.
   2. Đo p99 của PUT bền ở ba mức tải: 1 kết nối, 64 kết nối, và mức tải bằng nửa thông lượng tối đa (vòng mở).
   3. H6 lấy ở mức tải thứ ba: p99 của PUT bền chia p99 của phép đo ở nghiệm thu 1.
   4. Báo cáo ghi ổ có bảo vệ mất điện hay không, vì điều đó đổi con số fsync hàng chục lần.

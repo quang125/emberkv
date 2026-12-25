@@ -5,6 +5,7 @@
 
 use emberkv_core::consts::SEG_BASE;
 
+use crate::checker::CHECK_EVERY;
 use crate::disk::CrashProfile;
 use crate::rng::Rng;
 use crate::toy::ToyBug;
@@ -41,6 +42,9 @@ pub struct Scenario {
     pub name: &'static str,
     /// Steps of one seed.
     pub steps: u32,
+    /// Steps between two periodic checks of the machine's structure
+    /// (`docs/sim.md` section 6.4).
+    pub check_every: u32,
 
     // Workload (docs/sim.md section 5).
     /// Generated keys of each class, on top of the tag collision table.
@@ -107,6 +111,7 @@ fn toy() -> Scenario {
     Scenario {
         name: "toy",
         steps: 3_000,
+        check_every: CHECK_EVERY,
         keys_per_class: 64,
         collide_tags: true,
         conns: 8,
@@ -194,6 +199,7 @@ mod tests {
             );
             assert!(s.durable_pct <= 100 && s.ttl_pct <= 100, "{name}");
             assert!(s.keys_per_class > 0 && s.conns > 0, "{name}");
+            assert!(s.check_every > 0, "{name}");
             assert!(s.gap_min_ns <= s.gap_max_ns, "{name}");
             assert!(s.value_min <= s.value_max, "{name}");
             assert!(s.value_max as usize <= VAL_MAX, "{name}");
