@@ -35,6 +35,7 @@ fn cfg(ram_segs: u32) -> ShardConfig {
         ckpt_d0_bytes: CKPT_D0_BYTES,
         ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
         ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+        no_ttl_classes: false,
     }
 }
 

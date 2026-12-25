@@ -733,6 +733,7 @@ fn a_superblock_with_shard_id_at_or_above_nshards_is_refused() {
         ckpt_d0_bytes: CKPT_D0_BYTES,
         ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
         ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+        no_ttl_classes: false,
     };
     let now = Time {
         mono_ns: 0,

@@ -13,6 +13,7 @@ use crate::api::{Action, DiskView, Event, IoError, IoId, Machine, Phase, Respons
 use crate::check;
 use crate::commit::D0Log;
 use crate::consts::{RAM_SEGS_MIN, RAM_SEGS_MIN_SSD, RAM_SEG_BASE, SEG_ID_BITS};
+use crate::cstream::CacheStreams;
 use crate::index::Index;
 use crate::io::{IoPurpose, IoTable};
 use crate::ops::{Ghost, KeyLocks, OpId, OpTable};
@@ -80,6 +81,7 @@ pub struct Shard {
     /// D0 records not submitted yet.
     pub(crate) d0_unsubmitted: u64,
     pub(crate) ghost: Ghost,
+    pub(crate) cstreams: CacheStreams,
     pub(crate) stats: Stats,
     /// Scratch buffer for copying a record between segments.
     pub(crate) copy_buf: Vec<u8>,
@@ -143,6 +145,7 @@ impl Shard {
             d0_closing: VecDeque::new(),
             d0_unsubmitted: 0,
             ghost: Ghost::new(),
+            cstreams: CacheStreams::default(),
             stats: Stats::default(),
             copy_buf: Vec::new(),
         };
@@ -326,6 +329,11 @@ impl Shard {
         &self.segs
     }
 
+    /// Open cache streams, for tests and tools that look at the store.
+    pub fn cstreams(&self) -> &CacheStreams {
+        &self.cstreams
+    }
+
     /// Store time at `now`: `max(now.wall_s, wall_floor)`, which also becomes
     /// the new `wall_floor` (`docs/architecture.md` section 4.1).
     pub(crate) fn advance_wall(&mut self, now: Time) -> u32 {
@@ -403,6 +411,7 @@ pub(crate) mod testkit {
             ckpt_d0_bytes: CKPT_D0_BYTES,
             ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
             ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+            no_ttl_classes: false,
         }
     }
 
@@ -549,10 +558,44 @@ pub(crate) mod testkit {
             }
         }
 
-        /// Both structural checks.
+        /// Both structural checks, plus that every C segment in use sits in
+        /// exactly one place (`docs/stages/stage-5.md`, "Life of a C segment").
         pub fn check(&self) {
             assert_eq!(self.shard.check_invariants(&self.disk), Ok(()));
             assert_eq!(self.shard.check_quick(&self.disk), Ok(()));
+            self.check_cstreams();
+        }
+
+        fn check_cstreams(&self) {
+            let mut in_open = BTreeSet::new();
+            for (class, slot) in self.shard.cstreams.open.iter().enumerate() {
+                if let Some(seg) = *slot {
+                    assert!(
+                        in_open.insert(seg),
+                        "C segment {} appears twice in cstreams.open",
+                        seg.0
+                    );
+                    let meta = self
+                        .shard
+                        .segs
+                        .meta(seg)
+                        .expect("open C segment must be in use");
+                    assert_eq!(meta.state, crate::segtab::SegState::Open);
+                    assert_eq!(meta.stream, crate::types::Stream::C(class as u8));
+                }
+            }
+            for seg in self.shard.segs.ssd_ids_in_use() {
+                if let Some(meta) = self.shard.segs.meta(seg) {
+                    if matches!(meta.stream, crate::types::Stream::C(_)) {
+                        assert!(
+                            in_open.contains(&seg),
+                            "C segment {} of {:?} is in use but in no C stream place",
+                            seg.0,
+                            meta.stream
+                        );
+                    }
+                }
+            }
         }
 
         /// `handle` alone.
