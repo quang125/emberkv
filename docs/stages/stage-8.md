@@ -19,6 +19,34 @@ One process runs several shards, each with its own thread, file and port. The cl
 
 - **Goal:** `format` creates `n` files; `run` opens all `n` files and rejects an inconsistent store.
 - **Read first:** `architecture.md` section 17; `formats.md` section 8.
+- **Files touched:** `crates/emberkv-server/src/lib.rs`, `crates/emberkv-server/src/store.rs`, `crates/emberkv-server/tests/store.rs`.
+- **Contract:**
+
+```rust
+// lib.rs, argument types unchanged from T-4.6
+pub fn parse_args(args: &[String]) -> Result<Command, UsageError>;
+pub fn execute(cmd: &Command) -> i32;
+
+// store.rs
+pub fn shard_path(dir: &Path, shard_id: u16) -> PathBuf;
+pub fn format_store(args: &FormatArgs) -> Result<(), String>;
+pub struct OpenedShard { pub file: File, pub cfg: ShardConfig, pub hello: Hello }
+pub fn open_store(args: &StoreArgs) -> Result<Vec<OpenedShard>, String>;  // locked, in shard_id order
+pub(crate) fn open_store_until(args: &StoreArgs, deadline: Instant) -> Result<Vec<OpenedShard>, String>;
+pub fn run_store(args: &StoreArgs) -> i32;
+```
+
+  - **Command line:** drop the one-shard limit that `format` had in T-4.6. A file name has exactly three digits (`formats.md` section 8), so `--shards` is from 1 to 1 000 and shard numbers run from 000 to 999. A value outside this range is a usage error, code 2. `--shard-gb` and `--max-keys` are **per shard**; `--ram-gb` is for **the whole store**. `run --ram-only` is unchanged.
+  - **`format`, in order:**
+    1. Check the shard count and call `plan_format` as in T-4.6, before anything in the directory changes. Call `draw_ids` exactly once for the whole store, reading the 16 bytes of `store_id` and the 8 bytes of `hash_seed` separately from `/dev/urandom`. A failed read stops the command. Never print, log or send `store_id` or any value derived from it, not even in an error message (D-24).
+    2. Create the directory if it is missing. Lock the directory until the command is done, so that two `format` commands never see each other's half-made file list. List every `shard-*.dat`. If old files exist and `--force` is missing, refuse. With `--force`, lock every old file in name order, within the same `RETRY_FOR` (5 seconds) as the directory lock, and check that each locked file is still the one its name points to. If any lock is missing, delete nothing. Then delete all the locked files, even when the shard count shrinks, and leave every other name alone. Delete the leftover temporary files of a killed `format` that can be locked.
+    3. For each `i` from 0 to `n - 1`, build the shard file as in T-4.6 (temporary name, `create_new` with mode `0600`, lock, allocate, write, `sync_all`, `std::fs::hard_link` to `shard_path(dir, i)`, remove the temporary name), with `FormatConfig { shard_id: i, nshards: n, ssd_segs, nbuckets }` and the one pair of ids just drawn. Keep all the locks until every shard is done. The two superblock copies have `sb_seq` 1 and 2. Do not write the segment area.
+    4. `sync_all` the directory after the last shard is linked, before reporting success. An error while creating, allocating, writing, syncing or linking stops the command at once: remove the temporary file and every shard file made in this run (while their locks are still held), return the first error, code 1 (D-15).
+  - **`run --dir`, in order:**
+    1. List and sort the `shard-*.dat` names; the number of files is `n`. An empty directory is reported as needing `format`. For each file, use `lock_and_read` as in T-4.6, within one 5-second limit shared by all locks and the port. The lock is taken on the very file that goes to the `Driver`; the first 8 192 bytes are read through another `std::fs::File` whose device and inode were compared with the locked file.
+    2. Pick the copy with `pick_superblock` and check **each file** as in T-4.6 (including `seg_size`, `block` and the file length). The name must be `shard_path(dir, i)`, `shard_id == i` and `nshards == n`. Compare the full 16 bytes of `store_id` and the `hash_seed` with those of the first shard. On an error, release every lock, give the reason on stderr, return code 1, and open no port and start no shard thread.
+    3. Divide `floor(ram_gb × GiB / SEG_SIZE)` by `n`, dropping the remainder. If a shard would get fewer than `RAM_SEGS_MIN_SSD` segments, report an error, code 1. Build `ShardConfig` and `Hello` from the superblock of each shard as in T-4.6, with the same `ram_segs`. Return all `n` elements, each holding its lock through its `File`. Every `ShardConfig` field that stage 5 added (for example `no_ttl_classes`) is set to the value T-4.6 gives it.
+    4. A store of one shard runs on as in T-4.6. Until T-8.2, a valid store of several shards cannot be served: report that it is not supported yet and return code 2 **after** the whole store is checked, before any port is opened. `--pin` is still a usage error.
 - **Acceptance:**
   1. `format --shards 4` creates four files `shard-000.dat` to `shard-003.dat`, with the same `store_id`, the same `hash_seed`, the same `nshards`, and different `shard_id`.
   2. `run` reads the superblock of each file with `std::fs` before spawning the shard threads, and refuses to start when: a file is missing; two files differ in `store_id` or `hash_seed`; the `shard_id` in a superblock does not match the file name; `nshards` does not match the number of files; `seg_size` or `block` is wrong.

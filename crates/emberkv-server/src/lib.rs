@@ -70,7 +70,7 @@ pub struct StoreArgs {
 pub struct FormatArgs {
     /// Directory of the shard files (`--dir`); made when missing.
     pub dir: PathBuf,
-    /// Number of shards (`--shards`); only 1 is supported before stage 8.
+    /// Number of shard files to create (`--shards`).
     pub shards: u16,
     /// Size of the file of each shard in GiB (`--shard-gb`).
     pub shard_gb: f64,
@@ -237,12 +237,7 @@ fn parse_format(args: &[String]) -> Result<Command, UsageError> {
     let flags = Flags::scan(&FORMAT_GRAMMAR, args)?;
     let dir = flags.required("--dir")?;
     let shards: u16 = flags.number("--shards")?;
-    if shards == 0 {
-        return usage_err("--shards must be at least 1");
-    }
-    if shards != 1 {
-        return usage_err("--shards above 1 is not supported yet (more shards come with stage 8)");
-    }
+    store::check_shard_count(shards).map_err(UsageError)?;
     let shard_gb = parse_gib("--shard-gb", flags.required("--shard-gb")?)?;
     let max_keys: u64 = flags.number("--max-keys")?;
     if max_keys == 0 {
@@ -276,7 +271,7 @@ fn parse_gib(flag: &str, text: &str) -> Result<f64, UsageError> {
 pub fn execute(cmd: &Command) -> i32 {
     match cmd {
         Command::RunRam(args) => run(args),
-        Command::RunStore(args) => finish(store::run_store(args)),
+        Command::RunStore(args) => store::run_store(args),
         Command::Format(args) => match store::format_store(args) {
             Ok(()) => {
                 // No `store_id`, ever (D-24).
@@ -717,16 +712,19 @@ mod tests {
     }
 
     #[test]
-    fn format_refuses_more_than_one_shard_saying_so() {
-        let mut v = FORMAT.to_vec();
-        v[4] = "2";
-        let msg = usage_of(&v);
-        assert!(
-            msg.contains("--shards") && msg.contains("not supported yet"),
-            "{msg}"
-        );
-        v[4] = "0";
-        assert!(parse_args(&args(&v)).is_err());
+    fn format_accepts_counts_that_fit_three_digit_shard_names() {
+        let mut v = FORMAT;
+        for count in ["2", "4", "1000"] {
+            v[4] = count;
+            let Ok(Command::Format(format)) = parse_args(&args(&v)) else {
+                panic!("rejected {count} shards");
+            };
+            assert_eq!(format.shards.to_string(), count);
+        }
+        for bad in ["0", "1001", "65536"] {
+            v[4] = bad;
+            assert!(usage_of(&v).contains("--shards"));
+        }
     }
 
     #[test]

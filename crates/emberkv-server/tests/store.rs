@@ -1,4 +1,4 @@
-//! T-4.6 acceptance: `emberkv-server format` and `run --dir` on real files,
+//! T-4.6 and T-8.1 acceptance: `emberkv-server format` and `run --dir` on real files,
 //! the lock on the file, the checks of the superblock, and `kill -9` of a
 //! server under write load.
 //!
@@ -64,6 +64,8 @@ const NBUCKETS: u32 = 143;
 // Byte offsets of the superblock fields (`docs/formats.md` section 8.1).
 const SB_AT_SHARD_ID: usize = 12;
 const SB_AT_NSHARDS: usize = 14;
+const SB_AT_STORE_ID: usize = 16;
+const SB_AT_HASH_SEED: usize = 32;
 const SB_AT_SEG_SIZE: usize = 40;
 const SB_AT_BLOCK: usize = 44;
 const SB_AT_SSD_SEGS: usize = 48;
@@ -415,29 +417,25 @@ fn format_refuses_too_many_segments_and_does_nothing() {
 }
 
 #[test]
-fn format_refuses_what_stage_8_will_do() {
+fn only_serving_multiple_shards_and_pinning_are_still_unsupported() {
     let dir = TestDir::new("format-unsupported");
     let target = dir.path().join("s");
     let t = target.to_str().expect("utf-8");
-    for args in [
-        &[
-            "format",
-            "--dir",
-            t,
-            "--shards",
-            "2",
-            "--shard-gb",
-            SMALL_GB,
-            "--max-keys",
-            "10",
-        ][..],
-        &["run", "--dir", t, "--port", "7", "--ram-gb", "1", "--pin"][..],
-    ] {
-        let out = run_to_end(args);
-        assert_eq!(out.code, Some(2), "{}", out.stderr);
-        assert!(out.stderr.contains("not supported yet"), "{}", out.stderr);
-    }
+    let out = run_to_end(&["run", "--dir", t, "--port", "7", "--ram-gb", "1", "--pin"]);
+    assert_eq!(out.code, Some(2), "{}", out.stderr);
+    assert!(out.stderr.contains("not supported yet"), "{}", out.stderr);
     assert!(!target.exists());
+    let mut args = format_args(&target, SMALL_GB, &[]);
+    args[4] = "1001";
+    let out = run_to_end(&args);
+    assert_eq!(out.code, Some(2), "{}", out.stderr);
+    assert!(out.stderr.contains("--shards"));
+    assert!(!target.exists());
+    args[4] = "2";
+    assert_eq!(run_to_end(&args).code, Some(0));
+    let out = run_to_end(&["run", "--dir", t, "--port", "7", "--ram-gb", "1"]);
+    assert_eq!(out.code, Some(2), "{}", out.stderr);
+    assert!(out.stderr.contains("not supported yet"), "{}", out.stderr);
 }
 
 // Acceptance 2.
@@ -593,7 +591,10 @@ fn an_unchanged_store_opens_with_its_own_config_and_hello() {
     // A child forked by another test while the file is open holds the lock too
     // until its `exec`, so nothing may be spawned meanwhile.
     let _no_spawn = spawn_lock();
-    let opened = open_store(&store_args(dir.path(), RAM_SEGS_MIN_SSD)).expect("opens");
+    let [opened]: [_; 1] = open_store(&store_args(dir.path(), RAM_SEGS_MIN_SSD))
+        .expect("opens")
+        .try_into()
+        .expect("one shard");
     assert_eq!(opened.cfg.shard_id, 0);
     assert_eq!(opened.cfg.nshards, 1);
     assert!(!opened.cfg.ram_only);
@@ -811,14 +812,17 @@ fn nshards_must_be_the_number_of_files() {
         reason.contains("1 shards") && reason.contains("2 "),
         "{reason}"
     );
-    // Equal counts of more than one shard: not supported yet.
+    // The counts match, but the second file claims to be shard 0.
     let dir = run_store_dir("open-two-shards");
     patch_superblocks(&dir.file(), |b| {
         b[SB_AT_NSHARDS..SB_AT_NSHARDS + 2].copy_from_slice(&2u16.to_le_bytes());
     });
     fs::copy(dir.file(), shard_path(dir.path(), 1)).expect("copy");
     let reason = refusal(&dir, 64);
-    assert!(reason.contains("not supported yet"), "{reason}");
+    assert!(
+        reason.contains("shard 0") && reason.contains("file name"),
+        "{reason}"
+    );
 }
 
 #[test]
@@ -859,7 +863,7 @@ fn ram_gb_must_give_at_least_the_minimum_of_segments() {
     // A fraction of a segment is not a segment: 32.99 segments are 32.
     let mut args = store_args(dir.path(), RAM_SEGS_MIN_SSD);
     args.ram_gb = 32.99 / 1024.0;
-    assert_eq!(open_store(&args).expect("opens").cfg.ram_segs, 32);
+    assert_eq!(open_store(&args).expect("opens")[0].cfg.ram_segs, 32);
     args.ram_gb = 31.99 / 1024.0;
     assert!(open_store(&args).is_err());
 }
@@ -885,6 +889,196 @@ fn run_refuses_a_bad_store_with_a_reason_and_exit_code_1() {
     let out = run_to_end(&["run", "--dir", e, "--port", &port, "--ram-gb", "1"]);
     assert_eq!(out.code, Some(1), "{}", out.stderr);
     assert!(out.stderr.contains("format"), "{}", out.stderr);
+}
+
+// === T-8.1: multi-shard stores ================================================
+
+fn format_shards(dir: &TestDir, count: &str, extra: &[&str]) -> Output {
+    let mut args = format_args(dir.path(), SMALL_GB, extra);
+    args[4] = count;
+    run_to_end(&args)
+}
+
+fn four_shards(name: &str) -> TestDir {
+    let dir = TestDir::new(name);
+    let out = format_shards(&dir, "4", &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let (sb, _) = superblocks(&dir);
+    assert!(!shows_store_id(&out.stdout, &sb.store_id));
+    assert!(!shows_store_id(&out.stderr, &sb.store_id));
+    dir
+}
+
+fn run_shards(dir: &TestDir, segments: u32) -> Output {
+    let ram = store_args(dir.path(), segments).ram_gb.to_string();
+    let out = run_to_end(&[
+        "run",
+        "--dir",
+        dir.path().to_str().unwrap(),
+        "--port",
+        &free_port().to_string(),
+        "--ram-gb",
+        &ram,
+    ]);
+    let (sb, _) = superblocks(dir);
+    assert!(!shows_store_id(&out.stdout, &sb.store_id));
+    assert!(!shows_store_id(&out.stderr, &sb.store_id));
+    out
+}
+
+#[test]
+fn format_four_shards() {
+    let dir = four_shards("layout-four");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+    let (first, _) = superblocks(&dir);
+    for id in 0..4 {
+        let path = dir.path().join(format!("shard-{id:03}.dat"));
+        let file = File::open(path).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), segs_len(SMALL_SEGS));
+        for (offset, seq) in [(0, 1), (SB_SIZE, 2)] {
+            let sb = sb_at(&file, offset).unwrap();
+            assert_eq!((sb.shard_id, sb.nshards, sb.sb_seq), (id, 4, seq));
+            assert_eq!((sb.ssd_segs, sb.nbuckets), (SMALL_SEGS, NBUCKETS));
+            assert!(sb.store_id == first.store_id);
+            assert_eq!(sb.hash_seed, first.hash_seed);
+        }
+    }
+}
+
+#[test]
+fn open_locks_every_shard() {
+    let dir = four_shards("open-four");
+    let (first, _) = superblocks(&dir);
+    let _no_spawn = spawn_lock();
+    let opened = open_store(&store_args(dir.path(), 128)).expect("opens");
+    assert_eq!(opened.len(), 4);
+    for (id, shard) in (0u16..4).zip(&opened) {
+        let other = File::open(shard_path(dir.path(), id)).unwrap();
+        assert_eq!(
+            shard.file.metadata().unwrap().ino(),
+            other.metadata().unwrap().ino()
+        );
+        assert!(matches!(
+            other.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        assert_eq!((shard.cfg.shard_id, shard.cfg.nshards), (id, 4));
+        assert_eq!((shard.hello.shard_id, shard.hello.nshards), (id, 4));
+        assert_eq!(shard.cfg.hash_seed, first.hash_seed);
+        assert_eq!(shard.hello.hash_seed, first.hash_seed);
+        assert_eq!(shard.cfg.nbuckets, NBUCKETS);
+    }
+    drop(opened);
+    for id in 0..4 {
+        File::open(shard_path(dir.path(), id))
+            .unwrap()
+            .try_lock()
+            .unwrap();
+    }
+}
+
+#[test]
+fn split_ram_per_shard() {
+    let dir = four_shards("ram-four");
+    let min = 4 * RAM_SEGS_MIN_SSD;
+    for total in [min, min + 3, min + 4] {
+        let mut args = store_args(dir.path(), total);
+        args.ram_gb += 0.75 / 1024.0;
+        let shards = open_store(&args).unwrap();
+        assert_eq!(shards.len(), 4);
+        assert!(shards.iter().all(|s| s.cfg.ram_segs == total / 4));
+    }
+    let out = run_shards(&dir, min - 1);
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("--ram-gb"), "{}", out.stderr);
+    let out = run_shards(&dir, min);
+    assert_eq!(out.code, Some(2));
+    assert!(out.stderr.contains("not supported yet"), "{}", out.stderr);
+}
+
+#[test]
+fn reject_inconsistent_last_shard() {
+    let dir = four_shards("bad-last");
+    let last = shard_path(dir.path(), 3);
+    for (at, reason) in [
+        (SB_AT_STORE_ID, "store_id"),
+        (SB_AT_STORE_ID + 15, "store_id"),
+        (SB_AT_HASH_SEED, "hash_seed"),
+        (SB_AT_SHARD_ID, "file name"),
+        (SB_AT_NSHARDS, "shards"),
+        (SB_AT_SEG_SIZE, "seg_size or block"),
+        (SB_AT_BLOCK, "seg_size or block"),
+    ] {
+        patch_superblocks(&last, |b| b[at] ^= 1);
+        let out = run_shards(&dir, 128);
+        assert_eq!(out.code, Some(1), "{}", out.stderr);
+        assert!(
+            out.stderr.contains("shard-003.dat") && out.stderr.contains(reason),
+            "offset {at}: {}",
+            out.stderr
+        );
+        patch_superblocks(&last, |b| b[at] ^= 1);
+    }
+    File::options()
+        .write(true)
+        .open(last)
+        .unwrap()
+        .set_len(segs_len(SMALL_SEGS) - 1)
+        .unwrap();
+    assert!(refusal(&dir, 128).contains("bytes long"));
+}
+
+#[test]
+fn reject_missing_shard() {
+    let dir = four_shards("missing");
+    let middle = shard_path(dir.path(), 1);
+    let extra = shard_path(dir.path(), 4);
+    fs::rename(middle, &extra).unwrap();
+    patch_superblocks(&extra, |b| b[SB_AT_SHARD_ID] = 4);
+    // Matching names and counts still leave a hole at shard 1.
+    assert_eq!(run_shards(&dir, 128).code, Some(1));
+    fs::remove_file(extra).unwrap();
+    let out = run_shards(&dir, 128);
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("4 shards") && out.stderr.contains("3 "));
+}
+
+#[test]
+fn force_changes_shard_count() {
+    let dir = four_shards("force-count");
+    let keep = dir.path().join("notes.dat");
+    fs::write(&keep, b"keep").unwrap();
+    fs::write(dir.path().join("shard-extra.dat"), b"old").unwrap();
+    let (old, _) = superblocks(&dir);
+    assert_eq!(format_shards(&dir, "2", &[]).code, Some(1));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 6);
+    for (count, n) in [("2", 2), ("3", 3)] {
+        let out = format_shards(&dir, count, &["--force"]);
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        assert_eq!(fs::read(&keep).unwrap(), b"keep");
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            usize::from(n) + 1
+        );
+        for id in 0..n {
+            let file = File::open(shard_path(dir.path(), id)).unwrap();
+            let sb = sb_at(&file, 0).unwrap();
+            assert_eq!((sb.shard_id, sb.nshards), (id, n));
+            assert!(sb.store_id != old.store_id);
+        }
+    }
+}
+
+#[test]
+fn force_waits_for_the_last_lock_before_removing_any_file() {
+    let dir = four_shards("force-locked");
+    let last = File::open(shard_path(dir.path(), 3)).unwrap();
+    last.try_lock().unwrap();
+    let out = format_shards(&dir, "2", &["--force"]);
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("in use"), "{}", out.stderr);
+    drop(last);
+    assert_eq!(open_store(&store_args(dir.path(), 128)).unwrap().len(), 4);
 }
 
 // === acceptance 5: HELLO, and D-24 on the wire ================================
