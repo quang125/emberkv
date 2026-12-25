@@ -274,7 +274,7 @@ impl D0Log {
 |---|---|---|
 | `T-3.5-a.patch` | Trả `OK` ngay sau `WriteDone`, trước `SyncDone` | `INV-17, INV-1` |
 | `T-3.5-b.patch` | Commit ghi lại khối cuối của lô trước thay vì bắt đầu khối mới | `INV-10` |
-| `T-3.5-c.patch` | Khi chạy lại, sau một bản ghi không được nhận ở giữa khối, đọc tiếp tại `p + total_len` đọc được thay vì nhảy tới đầu khối kế | `INV-1, INV-6, INV-11` |
+| `T-3.5-c.patch` | Khi chạy lại, sau một bản ghi không được nhận ở giữa khối, đọc tiếp tại `p + total_len` đọc được thay vì nhảy tới đầu khối kế | `INV-1, INV-6, INV-11, INV-19` (D-25 thấy trước: lần chạy lại nhảy qua các lô đã bền, và lần mở sau thấy chúng ở phía sau) |
 | `T-3.5-d.patch` | Cài đặt ô trước khi commit xong | `INV-18` |
 | `T-3.5-e.patch` | Bỏ kiểm LSN liên tiếp khi chạy lại | `INV-11` |
 | `T-3.5-f.patch` | Chạy lại bỏ kiểm `epoch` | `INV-11, INV-1, INV-6` |

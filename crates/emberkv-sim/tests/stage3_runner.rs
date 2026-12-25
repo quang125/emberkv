@@ -582,28 +582,43 @@ fn garbage_over_both_superblocks_is_inv_19() {
 // Acceptance 4, the other way round: the check counts what is durable and valid.
 #[test]
 fn one_valid_superblock_is_enough() {
-    for copies in [[true, false], [false, true]] {
-        let plan = Plan::Garbage { copies, sync: true };
-        let (result, _) = run_fake(plan, 300);
-        assert!(result.is_ok(), "{copies:?}: {result:?}");
-    }
-    // Nothing is destroyed until the garbage is durable: without a `Sync`, the old
-    // copies are what the disk holds... but a copy being overwritten is not counted, so
-    // two copies being overwritten at the same time are INV-19 at the next crash.
+    // Copy 1 is the older one: garbage over it, synced, leaves copy 2 valid.
+    let older = Plan::Garbage {
+        copies: [true, false],
+        sync: true,
+    };
+    let (result, _) = run_fake(older, 300);
+    assert!(result.is_ok(), "{result:?}");
+    // One copy in flight and no crash: fine.
+    let one = Plan::Garbage {
+        copies: [true, false],
+        sync: false,
+    };
+    let (result, _) = run_fake(one, 300);
+    assert!(result.is_ok(), "{result:?}");
+    // Garbage over the newest copy is the write rule of INV-19 (`docs/sim.md` section 3),
+    // before any crash can show the damage.
+    let newest = Plan::Garbage {
+        copies: [false, true],
+        sync: true,
+    };
+    let (result, _) = run_fake(newest, 300);
+    let f = result.expect_err("copy 2 is the newest");
+    assert_eq!(f.violation.inv, INV_19, "{f:?}");
+    assert!(
+        f.violation.detail.contains("the newest durable one"),
+        "{f:?}"
+    );
+    // Two copies overwritten one after the other: the second write comes while the
+    // first is not durable (the check at a crash, `superblock_problem`, has its own unit
+    // tests in `runner.rs`).
     let both = Plan::Garbage {
         copies: [true, true],
         sync: false,
     };
     let (result, _) = run_fake(both, 300);
-    let f = result.expect_err("both copies are being overwritten at the crash");
+    let f = result.expect_err("both copies are being overwritten");
     assert_eq!(f.violation.inv, INV_19, "{f:?}");
-    // One copy in flight and no crash: fine.
-    let one = Plan::Garbage {
-        copies: [false, true],
-        sync: false,
-    };
-    let (result, _) = run_fake(one, 300);
-    assert!(result.is_ok(), "{result:?}");
 }
 
 // Acceptance 5: `Fatal` when opened after a crash is INV-19; in the middle of a normal

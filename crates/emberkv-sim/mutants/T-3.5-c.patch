@@ -1,6 +1,6 @@
 # scenario: durable-basic
 # seeds: 1000
-# expect: INV-1, INV-6, INV-11
+# expect: INV-1, INV-6, INV-11, INV-19
 diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recover.rs
 index b332c62..5103d38 100644
 --- a/crates/emberkv-core/src/recover.rs

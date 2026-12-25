@@ -63,7 +63,7 @@ h = XXH64(seed = hash_seed, data = [class_byte] ++ key)
 class_byte: 0 = cache, 1 = bền
 ```
 
-`hash_seed` sinh ngẫu nhiên lúc tạo kho và nằm trong superblock. Shard thuần RAM không có superblock và lấy `hash_seed` từ dòng lệnh (`architecture.md` mục 17).
+`hash_seed` sinh ngẫu nhiên lúc tạo kho và nằm trong superblock. `store_id` không được suy ra từ `hash_seed` (mục 8.1). Shard thuần RAM không có superblock và lấy `hash_seed` từ dòng lệnh (`architecture.md` mục 17).
 
 | Bit của `h` | Tên | Dùng để |
 |---|---|---|
@@ -124,7 +124,7 @@ Dùng chung cho mọi segment, trong RAM lẫn trên SSD.
 
 | Offset | Cỡ | Trường | Ý nghĩa |
 |---|---|---|---|
-| 0 | 4 | `crc` | CRC32C của 8 byte thấp của `store_id` (đúng 8 byte ở offset 40 của phần đầu segment, mục 7.1), nối tiếp là các byte của bản ghi từ offset 4 đến hết `total_len` |
+| 0 | 4 | `crc` | CRC32C của 8 byte thấp của `store_id` (8 byte đầu của trường 16 byte, tức offset 16 đến 23 của superblock, mục 8.1; đúng 8 byte ở offset 40 của phần đầu segment, mục 7.1), nối tiếp là các byte của bản ghi từ offset 4 đến hết `total_len` |
 | 4 | 4 | `total_len` | Tổng độ dài kể cả phần đầu và phần đệm. Bội của 8. Bằng 0 nghĩa là không còn bản ghi trong khối này |
 | 8 | 8 | `lsn` | Số thứ tự của shard. Bản ghi cache dùng 0 |
 | 16 | 4 | `expire_at` | Giây Unix lúc hết hạn. 0 là không hết hạn |
@@ -287,7 +287,7 @@ Tên file: `shard-NNN.dat`, với `NNN` là số shard ba chữ số. Lúc tạo
 | 8 | 4 | `ver` | Bằng 1 |
 | 12 | 2 | `shard_id` | |
 | 14 | 2 | `nshards` | |
-| 16 | 16 | `store_id` | Mã kho, sinh ngẫu nhiên lúc tạo |
+| 16 | 16 | `store_id` | Mã kho, lấy từ nguồn ngẫu nhiên của hệ điều hành lúc tạo, độc lập với `hash_seed` (D-24) |
 | 32 | 8 | `hash_seed` | |
 | 40 | 4 | `seg_size` | Phải bằng `SEG_SIZE` |
 | 44 | 4 | `block` | Phải bằng `BLOCK` |
