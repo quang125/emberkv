@@ -810,6 +810,69 @@ fn a_bad_first_read_of_a_middle_segment_loses_nothing() {
     }
 }
 
+// Damage right behind the log looks like a torn batch, and one more read of the
+// segment settles that. A segment that has had its second read gets no third
+// one, also when the walk stopped for a verification read in between.
+#[test]
+fn a_pause_does_not_give_a_segment_a_third_read() {
+    let mut disk = with_history(b"k", vec![put(b"k", b"1"), put(b"k", b"2")]);
+    let seg = ssd_offset(SegId(1), 0);
+    let used = disk.read(seg, SEG_SIZE);
+    let used = 1 + used.iter().rposition(|&b| b != 0).expect("records");
+    let fill = used.next_multiple_of(BLOCK as usize) as u64;
+    disk.poke(seg + fill, &[0xA5; BLOCK as usize]);
+
+    let mut d = Driver::start(disk, WALL);
+    let mut hit = 0;
+    while let Some(at) = d.io.iter().position(|io| !io.is_record()) {
+        let first = hit == 0 && matches!(d.io[at], Io::Boot { offset, .. } if offset == seg);
+        hit += u32::from(first);
+        d.complete_with(at, if first { failed } else { Ok });
+    }
+    // The second record of `k` waits for the first one.
+    assert_eq!((d.shard.phase(), hit), (Phase::Booting, 1));
+    assert_eq!((d.reads(), d.io.len()), (1, 1));
+    assert_eq!(d.shard.stats().read_retries, 1);
+    d.settle();
+    assert_eq!(d.shard.phase(), Phase::Ready, "{:?}", d.fatal);
+    d.check();
+    let s = d.shard.stats();
+    assert_eq!((s.read_retries, s.err_read, s.err_corrupt), (1, 0, 0));
+    d.assert_model(&Model::from([
+        (b"k".to_vec(), Some(b"2".to_vec())),
+        (b"last".to_vec(), Some(b"last".to_vec())),
+    ]));
+}
+
+// A record that has to wait at the limit of the reads is looked at once more for
+// every read that comes back, and counts in its segment only once.
+#[test]
+fn a_record_that_waits_at_the_limit_is_counted_once() {
+    let (disk, model) = overwritten(700);
+    let mut d = Driver::start(disk, WALL);
+    d.hold_records();
+    assert_eq!(d.shard.phase(), Phase::Booting);
+    assert_eq!(
+        (d.reads(), d.io.len()),
+        (REPLAY_READS_MAX, REPLAY_READS_MAX)
+    );
+    d.settle();
+    assert_eq!(d.shard.phase(), Phase::Ready, "{:?}", d.fatal);
+    d.check();
+    let segs = d.shard.segtab();
+    let mut records = 0;
+    for seg in segs.ssd_ids_in_use() {
+        let meta = segs.meta(seg).expect("in use");
+        if meta.rec_total > 0 {
+            let lsns = meta.last_lsn - meta.first_lsn + 1;
+            assert_eq!(u64::from(meta.rec_total), lsns, "{seg:?}");
+        }
+        records += u64::from(meta.rec_total);
+    }
+    assert_eq!(records, d.shard.stats().recover_replayed);
+    d.assert_model(&model);
+}
+
 // The same log gives the same store in whatever order its reads come back, one
 // of ten of them bad the first time.
 #[test]
