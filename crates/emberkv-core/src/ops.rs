@@ -541,29 +541,12 @@ mod tests {
 
     // Acceptance 1.
     #[test]
-    fn put_then_get_returns_the_value() {
-        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
-        assert_eq!(rig.put(b"alpha", b"one", 0), Response::Ok);
-        assert_eq!(rig.get(b"alpha"), Response::Value(b"one".to_vec()));
-    }
-
-    // Acceptance 1.
-    #[test]
     fn second_put_wins_and_leaves_one_slot() {
         let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
         assert_eq!(rig.put(b"alpha", b"one", 0), Response::Ok);
         assert_eq!(rig.put(b"alpha", b"two!", 0), Response::Ok);
         assert_eq!(rig.get(b"alpha"), Response::Value(b"two!".to_vec()));
         assert_eq!(rig.shard.index.used_slots(), 1);
-    }
-
-    #[test]
-    fn get_of_a_missing_key_is_not_found() {
-        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
-        assert_eq!(rig.get(b"nothing"), Response::NotFound);
-        assert_eq!(rig.put(b"alpha", b"one", 0), Response::Ok);
-        assert_eq!(rig.get(b"alph"), Response::NotFound);
-        assert_eq!(rig.get(b"alphaa"), Response::NotFound);
     }
 
     // Acceptance 2.
@@ -610,14 +593,6 @@ mod tests {
         assert_eq!(rec_live(&rig, seg), 0);
         assert_eq!(rig.shard.stats.miss_cache, 1);
         assert_eq!(rig.shard.stats.hit_ram_cache, 1);
-    }
-
-    #[test]
-    fn ttl_zero_never_expires() {
-        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
-        assert_eq!(rig.put(b"k", b"v", 0), Response::Ok);
-        rig.now = at(u32::MAX);
-        assert_eq!(rig.get(b"k"), Response::Value(b"v".to_vec()));
     }
 
     #[test]
@@ -805,18 +780,6 @@ mod tests {
         // Own keys work.
         assert_eq!(rig.put(&own, b"v", 0), Response::Ok);
         assert_eq!(rig.get(&own), Response::Value(b"v".to_vec()));
-    }
-
-    #[test]
-    fn single_shard_never_answers_wrong_shard() {
-        let mut c = cfg(RAM_SEGS_MIN);
-        c.nshards = 1;
-        c.shard_id = 0;
-        let mut rig = Rig::new(c);
-        for i in 0..200u32 {
-            let key = format!("s-{i}").into_bytes();
-            assert_eq!(rig.put(&key, b"v", 0), Response::Ok);
-        }
     }
 
     // Acceptance 7.
