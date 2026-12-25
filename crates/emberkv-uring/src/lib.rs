@@ -7,5 +7,6 @@ use emberkv_proto as _;
 
 mod conn;
 pub mod driver;
+pub mod sys;
 
 pub use driver::Driver;

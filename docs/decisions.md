@@ -185,3 +185,12 @@ D-1 đến D-19 được chốt lúc viết gói tài liệu ban đầu (2026-12
 - **Cái giá:** Một mã lỗi nữa phải xử lý ở mọi chỗ gọi `insert`. PUT phải sắp thứ tự sao cho hoàn tác được lần ghi segment khi chỉ mục đầy.
 - **Ảnh hưởng:** `architecture.md` mục 6.1, 9.2, 13.2; T-2.2, T-2.4.
 
+## D-23: Khung driver tự trả lời cũng tính vào giới hạn gửi dồn
+
+- **Trạng thái:** ĐÃ DUYỆT
+- **Bối cảnh:** `architecture.md` mục 16 và `protocol.md` mục 5 quy tắc 4 chỉ tính request "đã đưa vào máy". `HELLO` và khung bị từ chối ở lớp khung do driver tự trả lời, không vào máy. Nếu không tính chúng, một client gửi dồn `HELLO` hay khung hỏng mà không đọc làm bộ đệm gửi của server phình không giới hạn.
+- **Phương án:** Chỉ tính request vào máy (đúng chữ tài liệu); tính mọi khung có response, cho tới khi byte cuối của response được ghi.
+- **Chọn:** Tính mọi khung có response. Giới hạn chặt hơn: client có tối đa `CONN_PENDING_MAX` khung chờ trả lời không bao giờ bị ngừng đọc, và cận "máy nhận ≤ đã ghi + `CONN_PENDING_MAX`" vẫn giữ.
+- **Cái giá:** Client gửi nhiều `HELLO` liền nhau có thể bị ngừng đọc sớm hơn một chút so với chữ cũ.
+- **Ảnh hưởng:** `architecture.md` mục 16; `protocol.md` mục 5; T-2.9.
+

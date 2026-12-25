@@ -869,7 +869,7 @@ Hiện thực: chặng 2 (mạng), chặng 4 (file).
 - `Driver::new` và `Driver::run` phải được gọi trên cùng một luồng (ràng buộc của cờ `SINGLE_ISSUER`).
 - Mạng: mỗi shard nghe ở cổng `port_base + shard_id`, bằng một socket có `SO_REUSEADDR` (`std::net::TcpListener::bind` đặt sẵn cờ này). Thiếu cờ đó thì sau khi server bị giết lúc còn kết nối, cổng bị từ chối cả phút. Nhận kết nối, đọc vào bộ đệm của kết nối, cắt khung bằng `emberkv-proto`, tạo `Event::Request`.
 - `HELLO` do lớp này trả lời từ `Hello` mà `emberkv-server` truyền vào; lõi không tham gia.
-- Mỗi kết nối tối đa `CONN_PENDING_MAX` request chưa trả lời. Request "chưa trả lời" của một kết nối là request đã đưa vào máy mà byte cuối của response chưa được ghi vào socket. Vượt thì ngừng đọc kết nối đó cho tới khi vơi.
+- Mỗi kết nối tối đa `CONN_PENDING_MAX` request chưa trả lời. Request "chưa trả lời" của một kết nối là request đã đưa vào máy mà byte cuối của response chưa được ghi vào socket. Khung mà driver tự trả lời (`HELLO`, khung bị từ chối ở lớp khung) cũng tính là chưa trả lời cho tới khi byte cuối của response được ghi (D-23). Vượt thì ngừng đọc kết nối đó cho tới khi vơi.
 - Đồng hồ: lớp này đưa đồng hồ thô vào `Time` (`CLOCK_MONOTONIC` cho `mono_ns`, `CLOCK_REALTIME` cho `wall_s`). Việc kẹp theo `wall_floor` do lõi làm (mục 4.1).
 - File: mở bằng `O_RDWR | O_DIRECT`. Hệ file không hỗ trợ `O_DIRECT` trả `EINVAL` lúc mở: khi đó mở lại không có cờ này nếu có `--allow-buffered`, ngược lại báo lỗi.
 - `Read` cấp một `AlignedBuf` đúng độ dài, trả nó trong `ReadDone`. Đọc thiếu byte là lỗi `IoError::ShortRead`; lỗi của hệ điều hành là `IoError::Os`.

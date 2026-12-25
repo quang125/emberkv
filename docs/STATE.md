@@ -27,7 +27,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 | T-2.6 | TODO | |
 | T-2.7 | DONE | ĐẠT ở review lần 2 |
 | T-2.8 | DONE | ĐẠT ở review lần 2; NÊN SỬA đã sửa |
-| T-2.9 | TODO | |
+| T-2.9 | DONE | ĐẠT ở review lần 2; NÊN SỬA đã sửa; D-23 |
 | T-2.10 | TODO | |
 | T-2.11 | TODO | |
 
@@ -54,4 +54,4 @@ Agent ghi vào đây khi tài liệu thiếu hoặc mâu thuẫn (luật R8), v�
 | Loại | Số kế tiếp |
 |---|---|
 | BUG | 1 |
-| D | 23 |
+| D | 24 |
