@@ -28,7 +28,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 | T-1.7 | DONE | ĐẠT ở review lần 5 (4 lần sửa, vượt quy tắc dừng; người điều phối cho làm tiếp); NÊN SỬA đã sửa |
 | T-1.8 | DONE | ĐẠT ở review lần 3; NÊN SỬA đã sửa |
 | T-1.9 | DONE | ĐẠT ở review lần 2; NÊN SỬA đã sửa |
-| T-1.10 | TODO | |
+| T-1.10 | DONE | cli.rs: --seed, --seeds, --regressions, --jobs (worker processes), PANIC; sim.sh quick and full |
 
 ## Bug đang mở
 
