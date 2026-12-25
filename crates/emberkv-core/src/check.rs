@@ -137,33 +137,24 @@ fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String>
 /// held by its operation. Replay uses the same locks during boot.
 fn check_pending_slots(shard: &Shard) -> Result<(), String> {
     for pending in shard.ops.iter() {
-        let (probe, addr) = match pending {
+        let (probe, addr, damaged) = match pending {
             Pending::Queued(_) => continue,
-            Pending::GetCold { probe, cur, .. } => (*probe, Some(*cur)),
+            Pending::GetCold { probe, cur, .. } => (*probe, Some(*cur), &[][..]),
             Pending::WriteDur(WriteDur { probe, verify, .. })
-            | Pending::Replay { probe, verify, .. } => {
-                let addr = match verify {
-                    Verify::Pending { found, .. } => *found,
-                    Verify::Done { old } => *old,
-                };
-                (*probe, addr)
-            }
-        };
-        let Some(addr) = addr else {
-            continue;
+            | Pending::Replay { probe, verify, .. } => match verify {
+                Verify::Pending { found, damaged, .. } => (*probe, *found, &damaged[..]),
+                Verify::Done { old } => (*probe, *old, &[][..]),
+            },
         };
         let bucket = KeyHash(u64::from(probe.hm) << u16::BITS).bucket(shard.cfg.nbuckets);
         let lock = lock_key(bucket, probe.tag, probe.class);
-        if !shard.locks.is_held(lock)
-            || !shard
-                .index
-                .candidates(probe)
-                .iter()
-                .any(|slot| slot.addr() == addr)
-        {
-            return Err(format!(
-                "INV-24: missing slot at {addr:?} for key lock {lock:#x}"
-            ));
+        let candidates = shard.index.candidates(probe);
+        for &addr in addr.iter().chain(damaged) {
+            if !shard.locks.is_held(lock) || !candidates.iter().any(|slot| slot.addr() == addr) {
+                return Err(format!(
+                    "INV-24: missing slot at {addr:?} for key lock {lock:#x}"
+                ));
+            }
         }
     }
     Ok(())
