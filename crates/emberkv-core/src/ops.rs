@@ -3379,7 +3379,7 @@ mod cold_tests {
     use crate::consts::{
         BLOCK, RAM_FREE_MIN, RAM_SEGS_MIN_SSD, REC_HDR, SEG_BASE, SEG_HDR, VAL_MAX,
     };
-    use crate::record::{encoded_len, RecordSpec};
+    use crate::record::{encode, encoded_len, RecordSpec};
     use crate::segtab::{ssd_offset, SegImage};
     use crate::shard::testkit::*;
     use crate::stats::Stats;
@@ -3707,6 +3707,25 @@ mod cold_tests {
         );
         assert!(rig.shard.ops.is_empty() && rig.shard.locks.queues.is_empty());
         rig.check();
+    }
+
+    // Acceptance 5: the next GET can reply immediately when the lock is released.
+    #[test]
+    fn a_cold_get_replies_before_a_queued_ram_hit() {
+        let keys = colliding(2);
+        let mut rig = cold_rig(&[(&keys[0], b"cold", 0)]);
+        put(&mut rig, &keys[1], b"in RAM", 0);
+
+        let cold = rig.send(dget(&keys[0]));
+        let warm = rig.send(dget(&keys[1]));
+        assert!(rig.take_replies().is_empty());
+        assert_eq!(rig.reads().len(), 1);
+        assert!(rig.step());
+        assert_eq!(
+            rig.take_replies(),
+            [(cold, value_of(b"cold")), (warm, value_of(b"in RAM"))]
+        );
+        assert_idle(&rig);
     }
 
     fn dput_of(key: &[u8], value: &[u8]) -> Op {
@@ -4245,6 +4264,73 @@ mod cold_tests {
         let addrs =
             |key: &[u8]| -> Vec<Addr> { slots(&rig, key).iter().map(|s| s.addr()).collect() };
         assert!(addrs(&keys[0]).contains(&a.addr()) && addrs(&keys[1]).contains(&b.addr()));
+    }
+
+    // Acceptance 7: damage found in RAM carries over to the cold scan.
+    #[test]
+    fn a_cold_get_preserves_damage_seen_in_an_ssd_image() {
+        let keys = colliding(3);
+        let mut rig = cold_rig(&[(&keys[0], b"cold", 0)]);
+        let in_ram = put(&mut rig, &keys[1], b"in RAM", 0).addr();
+        rig.unchecked = true;
+        damage_image(&mut rig, in_ram);
+        let before = stats(&rig);
+
+        for (key, response) in [
+            (&keys[2], Response::ErrCorrupt),
+            (&keys[0], value_of(b"cold")),
+        ] {
+            let id = rig.send(dget(key));
+            assert!(rig.take_replies().is_empty());
+            assert_eq!(rig.reads().len(), 1);
+            assert!(rig.step());
+            assert_eq!(rig.take_replies(), [(id, response)]);
+            assert!(rig.io.is_empty());
+        }
+        let after = stats(&rig);
+        assert_eq!(after.err_corrupt - before.err_corrupt, 2);
+        assert_eq!(after.hit_ssd_durable - before.hit_ssd_durable, 1);
+        assert_eq!(after.miss_durable, before.miss_durable);
+        assert_eq!(after.read_retries, before.read_retries);
+        damage_image(&mut rig, in_ram);
+        assert_idle(&rig);
+    }
+
+    // Acceptance 3: matching key bytes in another group are a nonmatch.
+    #[test]
+    fn a_cold_get_rejects_a_valid_record_of_the_wrong_class() {
+        let key = b"alpha";
+        let mut rig = cold_rig(&[(key, b"durable", 0)]);
+        let slot = slots(&rig, key)[0];
+        let before = stats(&rig);
+        let id = rig.send(dget(key));
+        read_of(&rig, slot, key, b"durable".len());
+        let (_, _, len) = rig.reads()[0];
+        let mut buf = AlignedBuf::zeroed(len as usize).expect("a read buffer");
+        let spec = RecordSpec {
+            lsn: 0,
+            epoch: EPOCH,
+            expire_at: 0,
+            class: Class::Cache,
+            tombstone: false,
+            home: None,
+            key,
+            value: b"cached!",
+        };
+        let at = (slot.addr().offset() % BLOCK) as usize;
+        encode(
+            &spec,
+            rig.shard.segs.record_crc(),
+            &mut buf.as_mut_slice()[at..],
+        );
+        rig.read_done_at(0, Ok(buf));
+
+        assert_eq!(rig.take_replies(), [(id, Response::NotFound)]);
+        assert_idle(&rig);
+        let after = stats(&rig);
+        assert_eq!(after.miss_durable - before.miss_durable, 1);
+        assert_eq!(after.hit_ssd_durable, before.hit_ssd_durable);
+        assert_eq!(after.read_retries, before.read_retries);
     }
 
     // The same damage in a RAM_HOT image is no damaged candidate: the record

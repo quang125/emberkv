@@ -219,7 +219,7 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
     let reserved = d0.reserved_seg();
     let mut chain: BTreeSet<SegId> = BTreeSet::new();
     let mut seg = shard.d0_first;
-    // LSN and epoch of the last record seen, and `chain_seq` of the last segment.
+    // Last LSN, lower bound on the last epoch, and `chain_seq` of the last segment.
     let mut last: Option<(Lsn, u32)> = None;
     let mut chain_seq: Option<u64> = None;
     while seg != reserved {
@@ -268,7 +268,7 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
         // reads no CRC, and lead it astray: only the full walk can blame.
         let crc = shard.segs.record_crc();
         let walked = if cold {
-            skip_cold(meta, last)
+            skip_cold(meta, last, header.epoch)
         } else {
             check_records(meta, image, crc, last, d0.durable_lsn(), depth)
                 .or_else(|_| check_records(meta, image, crc, last, d0.durable_lsn(), Depth::Full))
@@ -338,12 +338,13 @@ fn check_synced(seg: SegId, meta: &SegMeta, disk: &dyn DiskView) -> Result<(), S
 /// The LSNs of a D0 segment with no image, which is not walked: its records
 /// are not changed any more, and the ones a slot points at are checked through
 /// the slot. Its first LSN follows the last one of the segment before, and it
-/// holds as many records as its LSN range says. Returns the last LSN and epoch
-/// seen, with the epoch of the segment before, as the records are not read.
+/// holds as many records as its LSN range says. The epoch lower bound is the
+/// larger of the previous bound and the epoch when this segment opened.
 #[allow(clippy::type_complexity)]
 fn skip_cold(
     meta: &SegMeta,
     last: Option<(Lsn, u32)>,
+    header_epoch: u32,
 ) -> Result<Option<(Lsn, u32)>, (&'static str, String)> {
     if meta.rec_total == 0 {
         return Ok(last);
@@ -371,7 +372,8 @@ fn skip_cold(
             ),
         ));
     }
-    Ok(Some((meta.last_lsn, last.map_or(0, |(_, epoch)| epoch))))
+    let epoch = last.map_or(header_epoch, |(_, epoch)| epoch.max(header_epoch));
+    Ok(Some((meta.last_lsn, epoch)))
 }
 
 /// The records of one D0 segment by the replay rule (`docs/formats.md` section
@@ -1756,6 +1758,8 @@ mod cold_tests {
     use crate::api::Response;
     use crate::index::Probe;
     use crate::ops::probe_of;
+    use crate::record::{encode, RecordSpec};
+    use crate::segtab::SegImage;
     use crate::shard::testkit::*;
     use crate::types::Addr;
 
@@ -1829,6 +1833,28 @@ mod cold_tests {
             2,
             "the record spans three blocks"
         );
+    }
+
+    #[test]
+    fn a_cold_record_that_ends_past_fill_is_inv_7() {
+        let mut rig = cold_rig();
+        let mut last = None;
+        rig.shard.index.for_each_slot(|_, slot| {
+            if slot.addr().seg() == SegId(0)
+                && last.is_none_or(|s: Slot| s.addr().offset() < slot.addr().offset())
+            {
+                last = Some(slot);
+            }
+        });
+        let last = last.expect("a slot in the cold segment");
+        let addr = last.addr();
+        let (offset, len) = cold_range(addr, last.span());
+        let bytes = rig.disk.read_at(offset, len as usize);
+        let record = decode_cold(&bytes, addr, rig.shard.segs.record_crc()).expect("valid record");
+        // Only the last record extends past fill. Its bytes and slot span still agree.
+        let meta = rig.shard.segs.meta_mut(addr.seg()).expect("cold segment");
+        meta.fill = addr.offset() + record.total_len - 1;
+        assert_both(&rig, "INV-7");
     }
 
     #[test]
@@ -1972,6 +1998,36 @@ mod cold_tests {
             rig.disk.flip(ssd_offset(SegId(0), 0) + at);
             assert_both(&rig, "INV-11");
         }
+    }
+
+    #[test]
+    fn an_epoch_below_the_cold_d0_header_is_inv_11() {
+        let mut rig = cold_rig();
+        let header = rig.disk.read_at(ssd_offset(SegId(0), 0), SEG_HDR as usize);
+        assert_eq!(decode_seg_header(&header).expect("cold D0 header").epoch, 5);
+
+        let seg = SegId(1);
+        let crc = rig.shard.segs.record_crc().clone();
+        let meta = rig.shard.segs.meta_mut(seg).expect("next D0 segment");
+        assert_eq!(meta.rec_total, 1);
+        let Some(SegImage::Mutable(image)) = meta.image.as_mut() else {
+            panic!("the next D0 segment has a mutable image");
+        };
+        let room = meta.fill - SEG_HDR;
+        let bytes = rig.disk.read_at(ssd_offset(seg, SEG_HDR), room as usize);
+        let record = decode(&bytes, room, &crc).expect("durable record");
+        let spec = RecordSpec {
+            lsn: record.lsn,
+            epoch: 3,
+            expire_at: record.expire_at,
+            class: record.class,
+            tombstone: record.tombstone,
+            home: record.home,
+            key: record.key,
+            value: record.value,
+        };
+        encode(&spec, &crc, &mut image.as_mut_slice()[SEG_HDR as usize..]);
+        assert_both(&rig, "INV-11");
     }
 
     #[test]
