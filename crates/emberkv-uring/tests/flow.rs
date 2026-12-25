@@ -521,6 +521,127 @@ fn c1_a_paused_connection_does_not_block_others() {
 }
 
 // ---------------------------------------------------------------------------
+// A client that goes away while its requests wait (T-4.5)
+// ---------------------------------------------------------------------------
+
+/// Key whose GET is answered at once; every other reply is held.
+const AT_ONCE: &[u8] = b"now";
+
+/// Holds replies and sends them from `tick` up to a total of `release`.
+struct SlowDisk {
+    requests: Arc<AtomicUsize>,
+    release: Arc<AtomicUsize>,
+    released: usize,
+    held: std::collections::VecDeque<Action>,
+    /// Connections of the `ConnClosed` events, in order.
+    closed: Arc<Mutex<Vec<u64>>>,
+}
+
+impl Machine for SlowDisk {
+    fn handle(&mut self, _now: Time, ev: Event, out: &mut Vec<Action>) {
+        if stop_at_once(&ev, out) {
+            return;
+        }
+        match ev {
+            Event::Request { conn, req_id, op } => {
+                let resp = Response::NotFound;
+                let reply = Action::Reply { conn, req_id, resp };
+                if matches!(&op, Op::Get { key, .. } if key == AT_ONCE) {
+                    out.push(reply);
+                } else {
+                    self.held.push_back(reply);
+                    self.requests.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            Event::ConnClosed { conn } => self.closed.lock().expect("lock").push(conn),
+            _ => {}
+        }
+    }
+    fn tick(&mut self, _now: Time, out: &mut Vec<Action>) {
+        while self.released < self.release.load(Ordering::SeqCst) {
+            let Some(reply) = self.held.pop_front() else {
+                break;
+            };
+            self.released += 1;
+            out.push(reply);
+        }
+    }
+    fn check_invariants(&self, _disk: &dyn DiskView) -> Result<(), String> {
+        Ok(())
+    }
+    fn phase(&self) -> Phase {
+        Phase::Ready
+    }
+}
+
+/// A client sends 100 GETs whose replies are held, and closes its socket for
+/// good. The connection stays until the machine has answered, released up to
+/// each total of `steps` in turn; then it is gone, the machine got exactly one
+/// `ConnClosed`, and another connection was served all along.
+fn client_closes_while_requests_wait(steps: &[usize]) {
+    const GETS: usize = 100;
+    let requests = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(Mutex::new(Vec::new()));
+    let shared = (requests.clone(), release.clone(), closed.clone());
+    let server = start(move || SlowDisk {
+        requests: shared.0,
+        release: shared.1,
+        released: 0,
+        held: Default::default(),
+        closed: shared.2,
+    });
+    let mut other = Client::connect(server.addr);
+    let mut ask_other = |req_id| {
+        other.send(&[get(req_id, AT_ONCE)]);
+        assert_eq!(other.recv().req_id, req_id);
+    };
+    ask_other(1);
+
+    let mut client = Client::connect(server.addr);
+    let client_addr = client.stream.local_addr().expect("local addr");
+    let reqs: Vec<RequestFrame> = (0..GETS as u32).map(|i| get(i, b"cold")).collect();
+    client.send(&reqs);
+    wait_until("the requests", || requests.load(Ordering::SeqCst) == GETS);
+    drop(client);
+    ask_other(2);
+    // Well past the idle wait of the loop: still there, still owed replies.
+    thread::sleep(Duration::from_millis(250));
+    assert!(closed.lock().expect("lock").is_empty(), "closed while owed");
+    assert!(socket_queues(server.addr, client_addr).is_some());
+
+    for &total in steps {
+        release.store(total, Ordering::SeqCst);
+        // Time for the reset that answers a reply to a closed socket.
+        thread::sleep(Duration::from_millis(250));
+        ask_other(3);
+    }
+    wait_until("ConnClosed", || !closed.lock().expect("lock").is_empty());
+    wait_until("the socket to go", || {
+        socket_queues(server.addr, client_addr).is_none()
+    });
+    // Later replies and turns bring no second ConnClosed.
+    release.store(GETS, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(250));
+    ask_other(4);
+    assert_eq!(closed.lock().expect("lock").len(), 1);
+    server.stop().expect("run");
+}
+
+// The connection closes once every reply is written.
+#[test]
+fn client_gone_while_waiting_is_closed_after_the_last_reply() {
+    client_closes_while_requests_wait(&[100]);
+}
+
+// The first replies draw a reset; the next send fails and closes the connection
+// while replies are still owed.
+#[test]
+fn client_gone_while_waiting_is_closed_by_a_failed_send() {
+    client_closes_while_requests_wait(&[10, 20]);
+}
+
+// ---------------------------------------------------------------------------
 // Criterion 2: WakeAt
 // ---------------------------------------------------------------------------
 

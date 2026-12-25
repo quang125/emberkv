@@ -1,13 +1,17 @@
 //! Safe wrappers around every `libc` call of the project
 //! (`docs/architecture.md` sections 3 and 16).
 //!
-//! Stage 2 has two: the raw clock fed to the core, and the stop flag set by
-//! `SIGINT` and `SIGTERM`. Other crates that need a signal or a clock call
-//! these instead of `libc`.
+//! The raw clock fed to the core, the stop flag set by `SIGINT` and `SIGTERM`,
+//! opening the file of a shard with `O_DIRECT`, and allocating its space. Other
+//! crates call these instead of `libc`.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
@@ -106,6 +110,62 @@ fn install(signal: libc::c_int) -> Result<(), i32> {
     Ok(())
 }
 
+/// Opens the file of a shard with `O_RDWR | O_DIRECT | O_CLOEXEC`. A file
+/// system without `O_DIRECT` refuses with `EINVAL`: then the file is opened
+/// without that flag if `allow_buffered`, else the error names `O_DIRECT`.
+pub fn open_shard_file(path: &Path, allow_buffered: bool) -> io::Result<File> {
+    open_direct_or(allow_buffered, |flags| {
+        // std always adds O_CLOEXEC.
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(flags)
+            .open(path)
+    })
+}
+
+/// The decision of [`open_shard_file`]; `open` gets the flags to add.
+fn open_direct_or<F>(
+    allow_buffered: bool,
+    mut open: impl FnMut(i32) -> io::Result<F>,
+) -> io::Result<F> {
+    match open(libc::O_DIRECT) {
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+            if allow_buffered {
+                return open(0);
+            }
+            Err(io::Error::new(
+                err.kind(),
+                format!("the file system does not support O_DIRECT: {err}"),
+            ))
+        }
+        other => other,
+    }
+}
+
+/// Allocates the first `len` bytes of `file` (`fallocate`, mode 0): the file is
+/// at least that long afterwards, and bytes never written read as 0.
+pub fn allocate(file: &File, len: u64) -> io::Result<()> {
+    let len = libc::off_t::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cannot allocate {len} bytes: past the largest file offset"),
+        )
+    })?;
+    loop {
+        // SAFETY: the call takes no pointer, and `file` keeps the fd open for
+        // the whole call.
+        let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(err);
+        }
+    }
+}
+
 /// `errno` of the last failed call.
 fn last_errno() -> i32 {
     io::Error::last_os_error()
@@ -141,6 +201,60 @@ mod tests {
                 "wall_s {wall} vs {before}..={after}"
             );
         }
+    }
+
+    fn os<F>(errno: i32) -> io::Result<F> {
+        Err(io::Error::from_raw_os_error(errno))
+    }
+
+    // Criterion 4: a file system that refuses O_DIRECT is opened again without
+    // it only if that is allowed; the error names O_DIRECT otherwise.
+    #[test]
+    fn c4_open_falls_back_only_when_buffered_io_is_allowed() {
+        let mut flags = Vec::new();
+        let mut refuse = |f: i32| {
+            flags.push(f);
+            if f & libc::O_DIRECT != 0 {
+                return os(libc::EINVAL);
+            }
+            Ok("buffered")
+        };
+        assert_eq!(open_direct_or(true, &mut refuse).expect("open"), "buffered");
+        let err = open_direct_or(false, &mut refuse).expect_err("refused");
+        assert!(err.to_string().contains("O_DIRECT"), "{err}");
+        assert_eq!(flags, [libc::O_DIRECT, 0, libc::O_DIRECT]);
+    }
+
+    #[test]
+    fn open_does_not_fall_back_on_success_or_on_other_errors() {
+        for allow in [false, true] {
+            let mut calls = 0;
+            let direct = open_direct_or(allow, |f| {
+                calls += 1;
+                Ok(f)
+            });
+            assert_eq!((direct.expect("open"), calls), (libc::O_DIRECT, 1));
+            let mut calls = 0;
+            let err = open_direct_or::<()>(allow, |_| {
+                calls += 1;
+                os(libc::ENOENT)
+            })
+            .expect_err("missing");
+            assert_eq!((err.raw_os_error(), calls), (Some(libc::ENOENT), 1));
+        }
+        // The second try may fail too.
+        let err = open_direct_or::<()>(true, |_| os(libc::EINVAL)).expect_err("refused twice");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+    }
+
+    #[test]
+    fn allocate_reports_errors() {
+        let file = File::open("/dev/null").expect("open");
+        let err = allocate(&file, u64::MAX).expect_err("no file is that long");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // Read-only: the error of the kernel comes through.
+        let err = allocate(&file, 4096).expect_err("read-only");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
     }
 
     // mono_ns counts nanoseconds of CLOCK_MONOTONIC: it advances with real

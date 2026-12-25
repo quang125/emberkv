@@ -1,5 +1,5 @@
-//! The io_uring control layer: runs a [`Machine`] over the network
-//! (`docs/architecture.md` sections 4.3 and 16).
+//! The io_uring control layer: runs a [`Machine`] over the network and on the
+//! file of its shard (`docs/architecture.md` sections 4.3 and 16).
 //!
 //! One driver is one thread and one ring. It listens on a TCP address, accepts
 //! connections, receives into each connection's buffer, cuts request frames
@@ -14,7 +14,13 @@
 //! completion has been reaped. [`Conn`] enforces "untouched" with its
 //! in-flight flags; the driver enforces "allocated" by dropping a connection
 //! only when nothing of it is in flight, and by draining the ring (or leaking
-//! the buffers) when it is dropped itself.
+//! the buffers) when it is dropped itself. The buffer of a file operation is
+//! owned by its [`FileOp`], which stays in the table of [`FileOps`] just as
+//! long.
+//!
+//! File operations are submitted in the order of the actions, except that a
+//! write waits for the earlier `Trim`s it touches (`file.rs`). None is ever
+//! tried again: that is up to the machine.
 //!
 //! Flow control (`docs/protocol.md` section 5 rule 4): a connection with
 //! `CONN_PENDING_MAX` unanswered requests is neither parsed further nor read
@@ -25,6 +31,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io;
 use std::marker::PhantomData;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -33,10 +40,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use emberkv_core::api::{Action, Event, Machine, Op, Response};
+use emberkv_core::types::Time;
 use emberkv_proto::{Hello, Opcode, Parsed, RequestFrame, ResponseFrame, Status};
 use io_uring::{opcode, squeue, types, IoUring};
 
 use crate::conn::{Answer, Conn};
+use crate::file::{read_result, sync_result, window, write_result, FileOp, FileOps};
 use crate::sys;
 
 /// Submission queue size of the ring. The completion queue is twice this; the
@@ -58,14 +67,21 @@ const DROP_DRAIN_STEP: Duration = Duration::from_millis(10);
 /// up the stop; the contract asks for a return within 1 s of `Stopped`).
 const STOP_FLUSH_WAIT: Duration = Duration::from_millis(500);
 
+/// How a `Trim` is done: the range reads as 0 and the file keeps its space.
+/// `PUNCH_HOLE` would give the space back, and a later write could then find
+/// the file system full.
+const TRIM_MODE: i32 = libc::FALLOC_FL_ZERO_RANGE | libc::FALLOC_FL_KEEP_SIZE;
+
 // ---------------------------------------------------------------------------
-// user_data: kind of operation in the top byte, connection id below
+// user_data: kind of operation in the top byte, id below: the connection's, or
+// the sequence number of a file operation (an `IoId` needs all 64 bits)
 // ---------------------------------------------------------------------------
 
 /// Bit position of the operation kind in `user_data`.
 const KIND_SHIFT: u32 = 56;
-/// Mask of the connection id in `user_data`; connection ids stay below it.
-const CONN_ID_MASK: u64 = (1 << KIND_SHIFT) - 1;
+/// Mask of the id in `user_data`; connection ids and the sequence numbers of
+/// file operations do not exceed it.
+pub(crate) const ID_MASK: u64 = (1 << KIND_SHIFT) - 1;
 /// First connection id. Ids are never reused within a driver, so a late reply
 /// to a closed connection cannot reach a newer one.
 const FIRST_CONN_ID: u64 = 1;
@@ -80,33 +96,46 @@ enum Kind {
     Recv = 2,
     Send = 3,
     Cancel = 4,
+    Read = 5,
+    Write = 6,
+    Sync = 7,
+    Trim = 8,
 }
 
 impl Kind {
-    const ALL: [Kind; 4] = [Kind::Accept, Kind::Recv, Kind::Send, Kind::Cancel];
+    const ALL: [Kind; 8] = [
+        Kind::Accept,
+        Kind::Recv,
+        Kind::Send,
+        Kind::Cancel,
+        Kind::Read,
+        Kind::Write,
+        Kind::Sync,
+        Kind::Trim,
+    ];
 
     fn from_code(code: u8) -> Option<Kind> {
         Kind::ALL.into_iter().find(|k| *k as u8 == code)
     }
 }
 
-/// Packs an operation kind and a connection id into `user_data`.
-fn pack(kind: Kind, conn: u64) -> u64 {
-    debug_assert!(conn <= CONN_ID_MASK, "connection id {conn} too large");
-    (u64::from(kind as u8) << KIND_SHIFT) | (conn & CONN_ID_MASK)
+/// Packs an operation kind and an id into `user_data`.
+fn pack(kind: Kind, id: u64) -> u64 {
+    debug_assert!(id <= ID_MASK, "id {id} too large");
+    (u64::from(kind as u8) << KIND_SHIFT) | (id & ID_MASK)
 }
 
 /// Inverse of [`pack`]; `None` for a kind this driver never submits.
 fn unpack(user_data: u64) -> Option<(Kind, u64)> {
     // The shift leaves at most 8 bits.
     let kind = Kind::from_code((user_data >> KIND_SHIFT) as u8)?;
-    Some((kind, user_data & CONN_ID_MASK))
+    Some((kind, user_data & ID_MASK))
 }
 
-/// The connection id after `id`, staying in `FIRST_CONN_ID..=CONN_ID_MASK`.
+/// The connection id after `id`, staying in `FIRST_CONN_ID..=ID_MASK`.
 fn next_conn_id(id: u64) -> u64 {
     match id.checked_add(1) {
-        Some(next) if next <= CONN_ID_MASK => next,
+        Some(next) if next <= ID_MASK => next,
         // Only after 2^56 connections.
         _ => FIRST_CONN_ID,
     }
@@ -164,12 +193,46 @@ fn response_frame(req_id: u32, resp: Response) -> ResponseFrame {
     }
 }
 
-/// The error `run` returns for an action this stage cannot carry out.
+/// The error `run` returns for a file action when the driver has no file.
 fn unsupported(action: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        format!("action {action} is not supported yet: the stage-2 driver has no file I/O"),
+        format!("action {action} is not supported: the driver was opened without a file"),
     )
+}
+
+/// The ring entry of a file operation, with its kind. The entry points into
+/// the buffer `op` owns.
+fn file_entry(fd: types::Fd, op: &mut FileOp) -> (Kind, squeue::Entry) {
+    match op {
+        FileOp::Read { offset, buf, .. } => {
+            let len = op_len(buf.len());
+            let entry = opcode::Read::new(fd, buf.as_mut_ptr(), len).offset(*offset);
+            (Kind::Read, entry.build())
+        }
+        FileOp::Write { offset, buf, .. } => {
+            let bytes = window(buf).unwrap_or_default();
+            let len = op_len(bytes.len());
+            let entry = opcode::Write::new(fd, bytes.as_ptr(), len).offset(*offset);
+            (Kind::Write, entry.build())
+        }
+        FileOp::Sync { .. } => {
+            let entry = opcode::Fsync::new(fd).flags(types::FsyncFlags::DATASYNC);
+            (Kind::Sync, entry.build())
+        }
+        FileOp::Trim { offset, len } => {
+            let entry = opcode::Fallocate::new(fd, *len)
+                .offset(*offset)
+                .mode(TRIM_MODE);
+            (Kind::Trim, entry.build())
+        }
+    }
+}
+
+/// Length of a buffer as the kernel takes it. [`FileOps`] refuses longer ones,
+/// so nothing is cut off here.
+fn op_len(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
 }
 
 /// The error `run` returns for `Action::Fatal`; its message holds the reason.
@@ -193,9 +256,9 @@ fn wait_time(now_ns: u64, wake_ns: Option<u64>) -> Duration {
 /// Opens the ring with `SINGLE_ISSUER` and `DEFER_TASKRUN`; if the kernel
 /// refuses, opens it again without them and prints a warning
 /// (`docs/architecture.md` section 16). The flag is true when the two flags
-/// are on.
+/// are on. Fails if the kernel lacks a feature the loop needs.
 fn open_ring() -> io::Result<(IoUring, bool)> {
-    open_ring_with(
+    let (ring, flags_on) = open_ring_with(
         || {
             IoUring::builder()
                 .setup_single_issuer()
@@ -203,7 +266,14 @@ fn open_ring() -> io::Result<(IoUring, bool)> {
                 .build(RING_ENTRIES)
         },
         || IoUring::new(RING_ENTRIES),
-    )
+    )?;
+    if !ring.params().is_feature_ext_arg() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "io_uring lacks IORING_FEAT_EXT_ARG (kernel 5.11 or later is required)",
+        ));
+    }
+    Ok((ring, flags_on))
 }
 
 /// The fallback logic of [`open_ring`], with the two ways to open passed in.
@@ -259,12 +329,13 @@ fn is_resource_shortage(res: i32) -> bool {
 // Driver
 // ---------------------------------------------------------------------------
 
-/// Runs one [`Machine`] over the network on one io_uring.
+/// Runs one [`Machine`] over the network, and on a file if it has one, on one
+/// io_uring.
 ///
-/// `new` and `run` must be called on the same thread (the ring is opened with
+/// `new` or `with_file`, and `run`, must be called on the same thread (the ring is opened with
 /// `SINGLE_ISSUER`); the driver is neither `Send` nor `Sync`, so the compiler
-/// enforces that. Dropping the driver closes every connection and the
-/// listening socket.
+/// enforces that. Dropping the driver closes every connection, the listening
+/// socket and the file.
 pub struct Driver<M: Machine> {
     machine: M,
     /// Encoded `HELLO` payload, sent as is.
@@ -274,6 +345,10 @@ pub struct Driver<M: Machine> {
     local_addr: SocketAddr,
     conns: BTreeMap<u64, Conn>,
     next_conn: u64,
+    /// The file of the shard; without one, file actions are errors.
+    file: Option<File>,
+    /// File operations that wait or are with the kernel; owns their buffers.
+    files: FileOps,
     /// Operations pushed to the ring whose completion has not been reaped.
     /// Every operation this driver submits has exactly one completion.
     in_flight: u64,
@@ -305,14 +380,20 @@ pub struct Driver<M: Machine> {
     /// Which receives and sends are with the kernel, for the tests.
     #[cfg(test)]
     ledger: std::rc::Rc<std::cell::RefCell<Ledger>>,
+    /// For the tests: handing over a full submission queue fails with this
+    /// errno; the second field counts how often it was tried.
+    #[cfg(test)]
+    submit_fault: Option<(i32, u32)>,
 }
 
-/// What `Drop` saw: operations in flight when it started and when it let the
-/// connections go, and whether it leaked them.
+/// What `Drop` saw: operations in flight when it started (and how many of them
+/// were file operations) and when it let the buffers go, and whether it leaked
+/// them.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DropRecord {
     in_flight_at_start: u64,
+    files_at_start: usize,
     in_flight_at_release: u64,
     leaked: bool,
 }
@@ -320,7 +401,8 @@ struct DropRecord {
 /// Test-only record of the buffers lent to the kernel. A receive or send is
 /// counted from the moment it is pushed until its completion is reaped; each
 /// `Conn` carries a [`FreeProbe`](crate::conn::FreeProbe) that, when the
-/// `Conn` is freed, notes whether one of its operations was still counted.
+/// `Conn` is freed, notes whether one of its operations was still counted. File
+/// operations are recorded the same way, by sequence number.
 #[cfg(test)]
 #[derive(Debug, Default)]
 struct Ledger {
@@ -330,24 +412,53 @@ struct Ledger {
     freed: Vec<u64>,
     /// Connections freed while one of their operations was with the kernel.
     freed_too_early: Vec<u64>,
+    /// File operations in the order they were pushed.
+    files_pushed: Vec<(Kind, u64)>,
+    /// File operations with the kernel, by sequence number.
+    files_with_kernel: BTreeSet<u64>,
+    /// File operations whose table entry was let go.
+    files_freed: Vec<u64>,
+    /// Those let go while they were with the kernel.
+    files_freed_too_early: Vec<u64>,
 }
 
 #[cfg(test)]
 impl Ledger {
     /// Notes that the operation with this `user_data` is with the kernel.
     fn lent(&mut self, user_data: u64) {
-        if let Some((Kind::Recv | Kind::Send, id)) = unpack(user_data) {
-            *self.with_kernel.entry(id).or_default() += 1;
+        match unpack(user_data) {
+            Some((Kind::Recv | Kind::Send, id)) => {
+                *self.with_kernel.entry(id).or_default() += 1;
+            }
+            Some((kind @ (Kind::Read | Kind::Write | Kind::Sync | Kind::Trim), seq)) => {
+                self.files_pushed.push((kind, seq));
+                assert!(self.files_with_kernel.insert(seq), "number {seq} reused");
+            }
+            _ => {}
         }
     }
 
     /// Notes that the completion of the operation with this `user_data` has
     /// been reaped.
     fn returned(&mut self, user_data: u64) {
-        if let Some((Kind::Recv | Kind::Send, id)) = unpack(user_data) {
-            if let Some(count) = self.with_kernel.get_mut(&id) {
-                *count = count.saturating_sub(1);
+        match unpack(user_data) {
+            Some((Kind::Recv | Kind::Send, id)) => {
+                if let Some(count) = self.with_kernel.get_mut(&id) {
+                    *count = count.saturating_sub(1);
+                }
             }
+            Some((Kind::Read | Kind::Write | Kind::Sync | Kind::Trim, seq)) => {
+                self.files_with_kernel.remove(&seq);
+            }
+            _ => {}
+        }
+    }
+
+    /// Notes that file operation `seq` left the table.
+    fn file_freed(&mut self, seq: u64) {
+        self.files_freed.push(seq);
+        if self.files_with_kernel.contains(&seq) {
+            self.files_freed_too_early.push(seq);
         }
     }
 
@@ -362,21 +473,48 @@ impl Ledger {
 
 impl<M: Machine> Driver<M> {
     /// Opens the ring, listens on `listen` and arms the first accept.
-    /// `hello` is the payload of every `HELLO` answer.
+    /// `hello` is the payload of every `HELLO` answer. The driver has no file:
+    /// `run` fails on `Read`, `Write`, `Sync` and `Trim`.
     pub fn new(machine: M, listen: SocketAddr, hello: Hello) -> io::Result<Self> {
         // Without the two flags the ring works the same, only slower; the
         // warning has been printed.
         let (ring, _flags_on) = open_ring()?;
-        if !ring.params().is_feature_ext_arg() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "io_uring lacks IORING_FEAT_EXT_ARG (kernel 5.11 or later is required)",
-            ));
-        }
         // On Unix, std sets SO_REUSEADDR before binding, so a restarted server
         // gets its port back while old connections linger
         // (`docs/architecture.md` section 16).
         let listener = TcpListener::bind(listen)?;
+        Self::assemble(ring, listener, hello, None, machine, Vec::new())
+    }
+
+    /// Like [`Driver::new`], for a machine that works on `file`, on a listening
+    /// socket opened by the caller. `open` makes the machine: it is called
+    /// once, on this thread, when the ring and the file are ready, and the
+    /// actions it emits are carried out at once (`Fatal` becomes the error
+    /// returned). Clients can connect while the machine is still booting.
+    ///
+    /// `file` may be open with `O_DIRECT` or without; see
+    /// [`sys::open_shard_file`].
+    pub fn with_file(
+        listener: TcpListener,
+        hello: Hello,
+        file: File,
+        open: impl FnOnce(Time, &mut Vec<Action>) -> M,
+    ) -> io::Result<Self> {
+        let (ring, _flags_on) = open_ring()?;
+        let mut actions = Vec::new();
+        let machine = open(sys::now(), &mut actions);
+        Self::assemble(ring, listener, hello, Some(file), machine, actions)
+    }
+
+    /// Builds the driver, arms the first accept and carries out `actions`.
+    fn assemble(
+        ring: IoUring,
+        listener: TcpListener,
+        hello: Hello,
+        file: Option<File>,
+        machine: M,
+        actions: Vec<Action>,
+    ) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let mut hello_payload = Vec::new();
         hello.encode(&mut hello_payload);
@@ -388,12 +526,14 @@ impl<M: Machine> Driver<M> {
             local_addr,
             conns: BTreeMap::new(),
             next_conn: FIRST_CONN_ID,
+            file,
+            files: FileOps::default(),
             in_flight: 0,
             wakes: BTreeSet::new(),
             shutdown_sent: false,
             stopped: false,
             events: Vec::new(),
-            actions: Vec::new(),
+            actions,
             completions: Vec::new(),
             to_flush: Vec::new(),
             accept_paused_until: None,
@@ -402,8 +542,12 @@ impl<M: Machine> Driver<M> {
             drop_record: Default::default(),
             #[cfg(test)]
             ledger: Default::default(),
+            #[cfg(test)]
+            submit_fault: None,
         };
         driver.arm_accept()?;
+        driver.perform_actions()?;
+        driver.submit_files()?;
         Ok(driver)
     }
 
@@ -426,9 +570,12 @@ impl<M: Machine> Driver<M> {
     /// for up to `STOP_FLUSH_WAIT`, and `run` returns `Ok(())`. A machine that
     /// emits `Stopped` without being asked has stopped too.
     ///
-    /// `Action::Fatal` makes `run` return an error holding its reason; `Read`,
-    /// `Write`, `Sync` and `Trim` an `Unsupported` error. Actions after the
-    /// failing one are not carried out.
+    /// `Action::Fatal` makes `run` return an error holding its reason; so does
+    /// a file action that breaks the alignment rules, or any file action
+    /// (`Unsupported`) if the driver has no file. Actions after the failing one
+    /// are not carried out. A file operation that fails is not an error of
+    /// `run`: the machine gets the result. `Trim`s still unfinished when the
+    /// machine stops are not waited for.
     ///
     /// A peer that shuts down its sending side still gets every reply to the
     /// requests already handed to the machine; the connection is closed (and
@@ -447,6 +594,7 @@ impl<M: Machine> Driver<M> {
         loop {
             self.wait(wait_time(sys::now().mono_ns, self.wakes.first().copied()))?;
             self.reap()?;
+            self.submit_files()?;
             self.resume_accept()?;
             let now = sys::now();
             // Every deadline up to now is served by this turn's tick.
@@ -462,6 +610,7 @@ impl<M: Machine> Driver<M> {
             self.events = events;
             self.machine.tick(now, &mut self.actions);
             self.perform_actions()?;
+            self.submit_files()?;
             self.flush()?;
             if self.stopped {
                 return self.finish_sends();
@@ -471,7 +620,8 @@ impl<M: Machine> Driver<M> {
 
     /// After `Stopped`: writes out the queued responses, but gives up after
     /// `STOP_FLUSH_WAIT`. Nothing reaches the machine any more; new
-    /// connections are closed and no connection is read.
+    /// connections are closed, no connection is read and no waiting file
+    /// operation (only `Trim`s can be left) is submitted.
     fn finish_sends(&mut self) -> io::Result<()> {
         let deadline = Instant::now() + STOP_FLUSH_WAIT;
         loop {
@@ -532,6 +682,130 @@ impl<M: Machine> Driver<M> {
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    /// Like [`Driver::push`], but gives up when the queue is full and the
+    /// kernel takes nothing for now: `Ok(false)`, and the kernel never sees the
+    /// entry.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Driver::push`]; nothing is asked of the caller after
+    /// `Ok(false)` or an error.
+    unsafe fn try_push(&mut self, entry: &squeue::Entry) -> io::Result<bool> {
+        // SAFETY: forwarded from this function's contract.
+        let mut pushed = unsafe { self.ring.submission().push(entry) }.is_ok();
+        if !pushed {
+            match self.submit_full_queue() {
+                Ok(_) => {}
+                Err(err) if is_transient_enter_error(&err) => return Ok(false),
+                Err(err) => return Err(err),
+            }
+            // SAFETY: forwarded from this function's contract; the first push
+            // failed, so the entry is in the queue at most once.
+            pushed = unsafe { self.ring.submission().push(entry) }.is_ok();
+        }
+        if pushed {
+            self.in_flight += 1;
+            #[cfg(test)]
+            self.ledger.borrow_mut().lent(entry.get_user_data());
+        }
+        Ok(pushed)
+    }
+
+    /// Hands the entries of a full submission queue to the kernel.
+    fn submit_full_queue(&mut self) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some((errno, tries)) = &mut self.submit_fault {
+            *tries += 1;
+            return Err(io::Error::from_raw_os_error(*errno));
+        }
+        self.ring.submit()
+    }
+
+    /// Submits waiting file operations, in order, as far as the limits of
+    /// [`FileOps`] and the submission queue allow. What does not fit waits for
+    /// the next turn.
+    fn submit_files(&mut self) -> io::Result<()> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        let fd = types::Fd(file.as_raw_fd());
+        while let Some((seq, op)) = self.files.start_next() {
+            let (kind, entry) = file_entry(fd, op);
+            let entry = entry.user_data(pack(kind, seq));
+            // SAFETY: a sync or a `Trim` points to no memory of ours. The
+            // buffer of a read or a write is a heap allocation owned by its
+            // `FileOp` (for a shared write, by the `Rc` it holds), which
+            // `start_next` has already moved into the table `self.files`;
+            // moving the `FileOp` does not move the allocation. What keeps it
+            // allocated, in place and untouched until the completion is reaped:
+            // - an entry leaves the table only in `on_file`, that is after its
+            //   completion was reaped, whether the operation succeeded or
+            //   failed, or by `put_back` below, when the kernel never saw it;
+            // - nothing reads or changes the buffer of an entry in the table. A
+            //   machine that keeps another `Rc` of a shared buffer can only
+            //   read it, and the kernel only reads it too;
+            // - when `run` returns, on a stop, by error or by panic,
+            //   `self.files` is left as it is, so the buffers live on until the
+            //   driver is dropped;
+            // - `Drop` cancels every operation and waits until none is in
+            //   flight before `self.files` is dropped; if they do not all
+            //   complete within `DROP_DRAIN_WAIT`, it leaks `self.files`
+            //   instead of freeing it.
+            // The fd belongs to `self.file`, which is never replaced and is
+            // closed only when the driver is dropped; an entry that is still
+            // not submitted then never will be.
+            match unsafe { self.try_push(&entry) } {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.files.put_back(seq);
+                    return Ok(());
+                }
+                Err(err) => {
+                    self.files.put_back(seq);
+                    return Err(err);
+                }
+            }
+            #[cfg(test)]
+            {
+                let ledger = self.ledger.clone();
+                let probe = crate::conn::FreeProbe(Box::new(move || {
+                    ledger.borrow_mut().file_freed(seq);
+                }));
+                self.files.set_probe(seq, probe);
+            }
+        }
+        Ok(())
+    }
+
+    /// A file operation completed: tell the machine, unless it has stopped.
+    /// The result of a `Trim` chunk is ignored.
+    fn on_file(&mut self, seq: u64, res: i32) {
+        let Some(op) = self.files.finish(seq) else {
+            return;
+        };
+        if self.stopped {
+            return;
+        }
+        self.events.push(match op {
+            FileOp::Read { io, buf, .. } => Event::ReadDone {
+                io,
+                result: read_result(res, op_len(buf.len())).map(|()| buf),
+            },
+            FileOp::Write { io, buf, .. } => {
+                let len = op_len(window(&buf).unwrap_or_default().len());
+                Event::WriteDone {
+                    io,
+                    result: write_result(res, len),
+                }
+            }
+            FileOp::Sync { io } => Event::SyncDone {
+                io,
+                result: sync_result(res),
+            },
+            FileOp::Trim { .. } => return,
+        });
     }
 
     /// Arms one accept on the listening socket.
@@ -777,6 +1051,10 @@ impl<M: Machine> Driver<M> {
             }
             Some((Kind::Recv, id)) => self.on_recv(id, res),
             Some((Kind::Send, id)) => self.on_send(id, res),
+            Some((Kind::Read | Kind::Write | Kind::Sync | Kind::Trim, seq)) => {
+                self.on_file(seq, res);
+                Ok(())
+            }
             Some((Kind::Cancel, _)) | None => Ok(()),
         }
     }
@@ -947,10 +1225,12 @@ impl<M: Machine> Driver<M> {
         Ok(())
     }
 
-    /// Carries out the actions of this batch in emitted order.
+    /// Carries out the actions of this batch in emitted order. File actions are
+    /// queued; [`Driver::submit_files`] submits them.
     fn perform_actions(&mut self) -> io::Result<()> {
         let mut actions = std::mem::take(&mut self.actions);
         let mut result = Ok(());
+        let has_file = self.file.is_some();
         for action in actions.drain(..) {
             match action {
                 Action::Reply { conn, req_id, resp } => {
@@ -961,10 +1241,14 @@ impl<M: Machine> Driver<M> {
                 }
                 Action::Stopped => self.stopped = true,
                 Action::Fatal { reason } => result = Err(fatal(&reason)),
-                Action::Read { .. } => result = Err(unsupported("Read")),
-                Action::Write { .. } => result = Err(unsupported("Write")),
-                Action::Sync { .. } => result = Err(unsupported("Sync")),
-                Action::Trim { .. } => result = Err(unsupported("Trim")),
+                Action::Read { .. } if !has_file => result = Err(unsupported("Read")),
+                Action::Write { .. } if !has_file => result = Err(unsupported("Write")),
+                Action::Sync { .. } if !has_file => result = Err(unsupported("Sync")),
+                Action::Trim { .. } if !has_file => result = Err(unsupported("Trim")),
+                Action::Read { io, offset, len } => result = self.files.read(io, offset, len),
+                Action::Write { io, offset, buf } => result = self.files.write(io, offset, buf),
+                Action::Sync { io } => result = self.files.sync(io),
+                Action::Trim { offset, len } => result = self.files.trim(offset, len),
             }
             if result.is_err() {
                 break;
@@ -992,13 +1276,15 @@ impl<M: Machine> Driver<M> {
 }
 
 impl<M: Machine> Drop for Driver<M> {
-    /// Closes every connection. Before any buffer is freed, waits for the
-    /// kernel to finish or cancel every operation in flight; if it does not
-    /// within `DROP_DRAIN_WAIT`, leaks the connections rather than free memory
+    /// Closes every connection and forgets the file operations not submitted.
+    /// Before any buffer is freed, waits for the kernel to finish or cancel
+    /// every operation in flight; if it does not within `DROP_DRAIN_WAIT`,
+    /// leaks the connections and the file operations rather than free memory
     /// the kernel may still write to.
     fn drop(&mut self) {
         #[cfg(test)]
-        let in_flight_at_start = self.in_flight;
+        let (in_flight_at_start, files_at_start) = (self.in_flight, self.files.in_kernel());
+        self.files.drop_waiting();
         for conn in self.conns.values() {
             let _ = conn.stream().shutdown(Shutdown::Both);
         }
@@ -1036,11 +1322,13 @@ impl<M: Machine> Drop for Driver<M> {
         #[cfg(test)]
         self.drop_record.set(Some(DropRecord {
             in_flight_at_start,
+            files_at_start,
             in_flight_at_release: self.in_flight,
             leaked: leak,
         }));
         if leak {
             std::mem::forget(std::mem::take(&mut self.conns));
+            std::mem::forget(std::mem::take(&mut self.files));
         }
     }
 }
@@ -1115,7 +1403,7 @@ mod tests {
     #[test]
     fn user_data_roundtrips_and_kinds_are_distinct() {
         for kind in Kind::ALL {
-            for id in [NO_CONN, FIRST_CONN_ID, 12345, CONN_ID_MASK] {
+            for id in [NO_CONN, FIRST_CONN_ID, 12345, ID_MASK] {
                 assert_eq!(unpack(pack(kind, id)), Some((kind, id)));
             }
         }
@@ -1131,8 +1419,8 @@ mod tests {
     #[test]
     fn connection_ids_are_never_zero_and_wrap_inside_the_mask() {
         assert_eq!(next_conn_id(FIRST_CONN_ID), FIRST_CONN_ID + 1);
-        assert_eq!(next_conn_id(CONN_ID_MASK - 1), CONN_ID_MASK);
-        assert_eq!(next_conn_id(CONN_ID_MASK), FIRST_CONN_ID);
+        assert_eq!(next_conn_id(ID_MASK - 1), ID_MASK);
+        assert_eq!(next_conn_id(ID_MASK), FIRST_CONN_ID);
         assert_ne!(FIRST_CONN_ID, NO_CONN);
     }
 
@@ -1305,6 +1593,7 @@ mod tests {
             record.get(),
             Some(DropRecord {
                 in_flight_at_start: 3,
+                files_at_start: 0,
                 in_flight_at_release: 0,
                 leaked: false,
             })
@@ -1332,6 +1621,7 @@ mod tests {
             record.get(),
             Some(DropRecord {
                 in_flight_at_start: 4,
+                files_at_start: 0,
                 in_flight_at_release: 1,
                 leaked: true,
             })
@@ -1369,6 +1659,7 @@ mod tests {
             record.get(),
             Some(DropRecord {
                 in_flight_at_start: expected_in_flight,
+                files_at_start: 0,
                 in_flight_at_release: 0,
                 leaked: false,
             })
@@ -1507,5 +1798,415 @@ mod tests {
             "accept resumed before its deadline"
         );
         assert_eq!(d.in_flight, accepts_before + 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // File I/O (T-4.5)
+    // -----------------------------------------------------------------------
+
+    use crate::file::{FILE_OPS_MAX, TRIM_CHUNK, TRIM_OPS_MAX};
+    use emberkv_buf::AlignedBuf;
+    use emberkv_core::api::{IoBuf, IoError, IoId};
+    use emberkv_core::consts::BLOCK;
+    use std::os::unix::fs::FileExt;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    const MIB: u32 = 1 << 20;
+
+    /// A file in a directory of its own, removed when dropped.
+    struct TestFile {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TestFile {
+        /// A file of `len` allocated bytes, next to the test program: on the
+        /// file system of cargo's target directory, like the integration tests
+        /// (unit tests are not told `CARGO_TARGET_TMPDIR`).
+        fn new(len: u64) -> TestFile {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let exe = std::env::current_exe().expect("test program");
+            let dir = exe.with_file_name(format!("emberkv-driver-{}-{n}", std::process::id()));
+            std::fs::create_dir(&dir).expect("test directory");
+            let path = dir.join("shard.dat");
+            let file = File::create(&path).expect("create");
+            if len > 0 {
+                sys::allocate(&file, len).expect("allocate");
+            }
+            TestFile { dir, path }
+        }
+
+        fn open(&self) -> File {
+            sys::open_shard_file(&self.path, true).expect("open")
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn file_driver<M: Machine>(file: File, machine: M, first: Vec<Action>) -> Driver<M> {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        Driver::with_file(listener, hello(), file, |_, out| {
+            out.extend(first);
+            machine
+        })
+        .expect("with_file")
+    }
+
+    fn write_of(io: u64, offset: u64, len: u32, byte: u8) -> Action {
+        let mut buf = AlignedBuf::zeroed(len as usize).expect("buffer");
+        buf.as_mut_slice().fill(byte);
+        let buf = IoBuf::Owned(buf);
+        Action::Write {
+            io: IoId(io),
+            offset,
+            buf,
+        }
+    }
+
+    fn read_of(io: u64, offset: u64, len: u32) -> Action {
+        Action::Read {
+            io: IoId(io),
+            offset,
+            len,
+        }
+    }
+
+    fn kinds_pushed<M: Machine>(d: &Driver<M>) -> Vec<Kind> {
+        let ledger = d.ledger.borrow();
+        ledger.files_pushed.iter().map(|&(kind, _)| kind).collect()
+    }
+
+    /// Turns the loop (submitting files after each reap, as `run` does) until
+    /// `n` events have come.
+    fn turn_until_events(d: &mut Driver<Idle>, n: usize) {
+        let deadline = Instant::now() + SCENARIO_TIMEOUT;
+        while d.events.len() < n {
+            assert!(
+                Instant::now() < deadline,
+                "{} of {n} events",
+                d.events.len()
+            );
+            turn(d);
+            d.submit_files().expect("submit");
+        }
+    }
+
+    // Criterion 2: the ring gets the operations in the order of the actions.
+    #[test]
+    fn c2_file_operations_are_pushed_in_action_order() {
+        let f = TestFile::new(u64::from(MIB));
+        let sync = |io| Action::Sync { io: IoId(io) };
+        let mut d = file_driver(
+            f.open(),
+            Idle,
+            vec![
+                write_of(9, 0, BLOCK, 1),
+                sync(3),
+                read_of(8, 0, BLOCK),
+                write_of(1, u64::from(BLOCK), BLOCK, 2),
+                sync(2),
+            ],
+        );
+        use Kind::{Read, Sync, Write};
+        assert_eq!(kinds_pushed(&d), [Write, Sync, Read, Write, Sync]);
+        let seqs: Vec<u64> = d.ledger.borrow().files_pushed.iter().map(|p| p.1).collect();
+        assert_eq!(seqs, [0, 1, 2, 3, 4]);
+        turn_until_events(&mut d, 5);
+        assert_eq!(d.files.in_kernel(), 0);
+        assert_eq!(d.ledger.borrow().files_freed.len(), 5);
+        assert_eq!(d.ledger.borrow().files_freed_too_early, Vec::<u64>::new());
+    }
+
+    // The kernel never has more than the limits, and the rest follows.
+    #[test]
+    fn c5_no_more_than_the_limits_are_with_the_kernel() {
+        const READS: usize = 3 * FILE_OPS_MAX;
+        let f = TestFile::new(u64::from(MIB));
+        let mut first: Vec<Action> = (0..READS as u64).map(|i| read_of(i, 0, BLOCK)).collect();
+        first.push(Action::Trim {
+            offset: 0,
+            len: (TRIM_OPS_MAX as u64 + 2) * TRIM_CHUNK,
+        });
+        let mut d = file_driver(f.open(), Idle, first);
+        assert_eq!(d.files.in_kernel(), FILE_OPS_MAX + TRIM_OPS_MAX);
+        assert_eq!(d.files.waiting(), (READS - FILE_OPS_MAX, 0, 2));
+        turn_until_events(&mut d, READS);
+        assert_eq!(d.files.waiting(), (0, 0, 0));
+    }
+
+    // Criterion 6: a write into a range being trimmed reaches the ring only
+    // after the Trim's completion was reaped, whatever its result.
+    #[test]
+    fn c6_write_is_pushed_after_the_trim_it_touches() {
+        let f = TestFile::new(TRIM_CHUNK);
+        let at = TRIM_CHUNK / 2;
+        let trim = || Action::Trim {
+            offset: 0,
+            len: TRIM_CHUNK,
+        };
+        let mut d = file_driver(f.open(), Idle, vec![trim(), write_of(1, at, BLOCK, 7)]);
+        assert_eq!(kinds_pushed(&d), [Kind::Trim]);
+        assert_eq!(d.files.waiting(), (0, 1, 0));
+        turn_until_events(&mut d, 1);
+        assert_eq!(kinds_pushed(&d), [Kind::Trim, Kind::Write]);
+        assert!(matches!(
+            d.events[..],
+            [Event::WriteDone {
+                io: IoId(1),
+                result: Ok(())
+            }]
+        ));
+        let mut block = vec![0; BLOCK as usize];
+        File::open(&f.path)
+            .expect("open")
+            .read_exact_at(&mut block, at)
+            .expect("read");
+        assert!(block.iter().all(|&b| b == 7));
+
+        // A failed Trim, made up here: no event, and the write goes on.
+        d.events.clear();
+        d.files.trim(0, TRIM_CHUNK).expect("trim");
+        let (seq, _) = d.files.start_next().expect("trim");
+        d.actions.push(write_of(2, at, BLOCK, 8));
+        d.perform_actions().expect("actions");
+        d.submit_files().expect("submit");
+        assert_eq!(d.files.waiting(), (0, 1, 0));
+        d.complete(pack(Kind::Trim, seq), -libc::EOPNOTSUPP)
+            .expect("a failed Trim is not an error");
+        assert!(d.events.is_empty());
+        d.submit_files().expect("submit");
+        turn_until_events(&mut d, 1);
+        assert!(matches!(
+            d.events[..],
+            [Event::WriteDone { io: IoId(2), .. }]
+        ));
+    }
+
+    // With the submission queue full and a kernel that takes nothing for now,
+    // file operations stay queued, in order, for the next turn: no error, and
+    // one try per call. Any other failure is an error.
+    #[test]
+    fn full_ring_leaves_file_operations_for_the_next_turn() {
+        let f = TestFile::new(u64::from(MIB));
+        let mut d = file_driver(f.open(), Idle, Vec::new());
+        let nop = opcode::Nop::new().build();
+        while !d.ring.submission().is_full() {
+            // SAFETY: a no-op points to no memory of ours and names no fd.
+            unsafe { d.push(&nop) }.expect("push");
+        }
+        d.actions = (0..3)
+            .map(|i| read_of(i, 0, BLOCK))
+            .chain([Action::Trim {
+                offset: 0,
+                len: u64::from(BLOCK),
+            }])
+            .collect();
+        d.perform_actions().expect("actions");
+        let in_flight = d.in_flight;
+        for errno in [libc::EBUSY, libc::EAGAIN, libc::EINTR] {
+            d.submit_fault = Some((errno, 0));
+            d.submit_files().expect("transient");
+            assert_eq!(d.submit_fault, Some((errno, 1)), "tries");
+            assert_eq!(d.files.waiting(), (3, 0, 1));
+            assert_eq!((d.files.in_kernel(), d.in_flight), (0, in_flight));
+        }
+        d.submit_fault = Some((libc::EBADF, 0));
+        let err = d.submit_files().expect_err("not transient");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        assert_eq!((d.files.in_kernel(), d.in_flight), (0, in_flight));
+        assert!(d.ledger.borrow().files_pushed.is_empty());
+
+        d.submit_fault = None;
+        d.submit_files().expect("submit");
+        use Kind::{Read, Trim};
+        assert_eq!(kinds_pushed(&d), [Trim, Read, Read, Read]);
+        turn_until_events(&mut d, 3);
+    }
+
+    // Once the machine has stopped, a completion makes no event, and neither
+    // queued Trims nor those with the kernel are waited for.
+    #[test]
+    fn after_stopped_no_event_and_no_wait_for_trims() {
+        let f = TestFile::new(u64::from(MIB));
+        let trim = Action::Trim {
+            offset: 0,
+            len: (TRIM_OPS_MAX as u64 + 3) * TRIM_CHUNK,
+        };
+        let sync = Action::Sync { io: IoId(1) };
+        let mut d = file_driver(f.open(), Idle, vec![trim, sync, Action::Stopped]);
+        assert!(d.stopped);
+        assert_eq!(d.files.in_kernel(), TRIM_OPS_MAX + 1);
+        d.finish_sends().expect("finish");
+        assert_eq!(d.files.in_kernel(), TRIM_OPS_MAX + 1, "waited");
+        assert_eq!(d.files.waiting(), (0, 0, 3));
+        let deadline = Instant::now() + SCENARIO_TIMEOUT;
+        while d.files.in_kernel() > 0 {
+            assert!(Instant::now() < deadline, "operations never completed");
+            turn(&mut d);
+            assert!(d.events.is_empty());
+        }
+    }
+
+    /// `Fatal` at the first tick.
+    struct FatalOnTick;
+    impl Machine for FatalOnTick {
+        fn handle(&mut self, _: Time, _: Event, _: &mut Vec<Action>) {}
+        fn tick(&mut self, _: Time, out: &mut Vec<Action>) {
+            out.push(Action::Fatal {
+                reason: "INV-1: test".to_string(),
+            });
+        }
+        fn check_invariants(&self, _: &dyn emberkv_core::api::DiskView) -> Result<(), String> {
+            Ok(())
+        }
+        fn phase(&self) -> emberkv_core::api::Phase {
+            emberkv_core::api::Phase::Ready
+        }
+    }
+
+    const BIG_OPS: usize = 64;
+
+    /// 64 operations of 1 MiB: a read, a write of an owned buffer, a read, a
+    /// write of `shared`, and so on.
+    fn big_ops(shared: &Rc<AlignedBuf>) -> Vec<Action> {
+        (0..BIG_OPS as u64)
+            .map(|i| {
+                let offset = i * u64::from(MIB);
+                match i % 4 {
+                    0 | 2 => read_of(i, offset, MIB),
+                    1 => write_of(i, offset, MIB, 5),
+                    _ => Action::Write {
+                        io: IoId(i),
+                        offset,
+                        buf: IoBuf::Shared {
+                            buf: shared.clone(),
+                            start: 0,
+                            len: MIB,
+                        },
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Drops `d` and checks that no buffer went before its operation was over.
+    /// Returns how many file operations were with the kernel at the start.
+    fn drop_and_check<M: Machine>(d: Driver<M>, shared: &Rc<AlignedBuf>) -> usize {
+        let (record, ledger) = (d.drop_record.clone(), d.ledger.clone());
+        drop(d);
+        let record = record.get().expect("record");
+        let ledger = ledger.borrow();
+        assert_eq!(ledger.files_freed_too_early, Vec::<u64>::new());
+        assert_eq!(record.leaked, record.in_flight_at_release > 0);
+        if record.leaked {
+            eprintln!("note: the disk was too slow, buffers were leaked: {record:?}");
+        } else {
+            assert_eq!(ledger.files_freed.len(), ledger.files_pushed.len());
+            assert!(ledger.files_with_kernel.is_empty());
+            assert_eq!(Rc::strong_count(shared), 1);
+        }
+        record.files_at_start
+    }
+
+    /// Criterion 8, `rounds` times: the driver is dropped, or `run` fails and
+    /// then the driver is dropped, with reads and writes of 1 MiB in flight.
+    fn end_with_big_operations_in_flight(rounds: u32) {
+        let f = TestFile::new(BIG_OPS as u64 * u64::from(MIB));
+        let shared = Rc::new(AlignedBuf::zeroed(MIB as usize).expect("buffer"));
+        let mut left_by_fatal = 0;
+        for round in 0..rounds {
+            let d = file_driver(f.open(), Idle, big_ops(&shared));
+            if round % 2 == 0 {
+                // With the kernel, not just in the submission queue.
+                d.ring.submit().expect("submit");
+            }
+            assert_eq!(drop_and_check(d, &shared), BIG_OPS);
+
+            let mut d = file_driver(f.open(), FatalOnTick, big_ops(&shared));
+            let err = d.run(&AtomicBool::new(false)).expect_err("fatal");
+            assert!(err.to_string().contains("INV-1: test"), "{err}");
+            left_by_fatal += drop_and_check(d, &shared);
+        }
+        println!("c8: {rounds} rounds, {left_by_fatal} operations in flight after Fatal");
+        assert!(left_by_fatal > 0, "Fatal never came with one in flight");
+    }
+
+    #[test]
+    fn c8_no_buffer_is_freed_before_its_operation_ends() {
+        end_with_big_operations_in_flight(5);
+    }
+
+    #[test]
+    #[ignore = "100 rounds; run with --release -- --ignored"]
+    fn c8_no_buffer_is_freed_before_its_operation_ends_100_rounds() {
+        end_with_big_operations_in_flight(100);
+    }
+
+    // Criterion 8, the last resort: if an operation does not end in time, the
+    // buffers of file operations are leaked, not freed. Operations not
+    // submitted are dropped: the kernel never saw them.
+    #[test]
+    fn c8_drop_leaks_file_buffers_when_an_operation_never_completes() {
+        let f = TestFile::new(u64::from(MIB));
+        let shared = Rc::new(AlignedBuf::zeroed(BLOCK as usize).expect("buffer"));
+        let write = |io| Action::Write {
+            io: IoId(io),
+            offset: 0,
+            buf: IoBuf::Shared {
+                buf: shared.clone(),
+                start: 0,
+                len: BLOCK,
+            },
+        };
+        let waiting = 10;
+        let writes = (0..(FILE_OPS_MAX + waiting) as u64).map(write).collect();
+        let mut d = file_driver(f.open(), Idle, writes);
+        assert_eq!(Rc::strong_count(&shared), 1 + FILE_OPS_MAX + waiting);
+        // One more than was pushed: it never completes.
+        d.in_flight += 1;
+        let (record, ledger) = (d.drop_record.clone(), d.ledger.clone());
+        drop(d);
+        let record = record.get().expect("record");
+        assert_eq!((record.leaked, record.in_flight_at_release), (true, 1));
+        assert_eq!(record.files_at_start, FILE_OPS_MAX);
+        assert_eq!(ledger.borrow().files_freed, Vec::<u64>::new());
+        assert_eq!(Rc::strong_count(&shared), 1 + FILE_OPS_MAX);
+    }
+
+    // The driver hands a failed or short write to the machine and does not
+    // write again (D-15).
+    #[test]
+    fn failed_write_is_reported_and_not_retried() {
+        for (res, errno) in [
+            (-libc::EINTR, libc::EINTR),
+            (-libc::EAGAIN, libc::EAGAIN),
+            (-libc::ECANCELED, libc::ECANCELED),
+            (BLOCK as i32, libc::EIO),
+            (0, libc::EIO),
+        ] {
+            let f = TestFile::new(u64::from(MIB));
+            let mut d = file_driver(f.open(), Idle, Vec::new());
+            let Action::Write { io, offset, buf } = write_of(4, 0, 2 * BLOCK, 1) else {
+                unreachable!();
+            };
+            d.files.write(io, offset, buf).expect("write");
+            let (seq, _) = d.files.start_next().expect("write");
+            d.complete(pack(Kind::Write, seq), res).expect("complete");
+            d.submit_files().expect("submit");
+            match &d.events[..] {
+                [Event::WriteDone { io, result }] => {
+                    assert_eq!((io.0, result), (4, &Err(IoError::Os(errno))), "{res}");
+                }
+                other => panic!("{res}: {other:?}"),
+            }
+            assert_eq!((d.files.in_kernel(), d.files.waiting()), (0, (0, 0, 0)));
+            assert!(d.ledger.borrow().files_pushed.is_empty(), "{res}: retried");
+        }
     }
 }
