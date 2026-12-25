@@ -179,6 +179,7 @@
                 <div id="content" class="content">
                     <main>
                         <h1 id="architecture"><a class="header" href="#architecture">Architecture</a></h1>
+<p>Words used on this page: a record is <strong>cold</strong> when it is only on the SSD and <strong>hot</strong> when it is read often. A <strong>group commit</strong> writes many records with one sync, the call that makes the SSD keep them for good.</p>
 <h2 id="one-shard"><a class="header" href="#one-shard">One shard</a></h2>
 <p>A server is a set of shards. A shard has one thread, one file on the SSD and its own index, and shares nothing with the others. The client hashes the key and talks directly to the right shard. (Up to stage 7 the server runs one shard.)</p>
 <pre class="mermaid">flowchart TB
@@ -195,9 +196,9 @@
     SSD --&gt;|second read| HOT
 </pre>
 <ul>
-<li><strong>Index.</strong> Every key costs one 8-byte slot: a tag, a class, a read counter and an address. The key itself is not stored, so a slot is only a <em>candidate</em> until the record has been read and its key compared.</li>
-<li><strong>RAM.</strong> New records enter the new region, a FIFO queue. Records that are read again move to the hot region.</li>
-<li><strong>SSD.</strong> One preallocated file cut into 1 MiB segments. Durable writes are appended to a log, and that log is also where the data lives: it is written once.</li>
+<li><strong>Index.</strong> Every key costs one 8-byte slot: a tag, a class, a read counter, the number of blocks it spans and an address. The key itself is not stored, so a slot is only a <em>candidate</em> until the record has been read and its key compared.</li>
+<li><strong>RAM.</strong> New cache records enter the new region, a first-in first-out queue. Images of full log segments wait in the same queue. Records that are read often move to the hot region.</li>
+<li><strong>SSD.</strong> One preallocated file: a 1 MiB superblock area, then 1 MiB segments. Durable writes are appended to a log, and that log is also where the data lives, so there is no second copy to write.</li>
 <li><strong>Hot copies.</strong> A durable record that is read often gets a copy in RAM that remembers its home on the SSD. Evicting the copy points the slot back home, with no write.</li>
 </ul>
 <h2 id="a-pure-core"><a class="header" href="#a-pure-core">A pure core</a></h2>
@@ -211,7 +212,7 @@
     S --&gt; E
 </pre>
 <p>The core receives events and returns actions. It never touches a disk, a clock or a socket. In production the driver executes the actions with <code>io_uring</code>. In tests the simulator executes the same actions on a fake disk. The code that is crash-tested is therefore the code that ships, and a run is fully determined by its seed.</p>
-<p><code>scripts/lint-core.sh</code> enforces the rule: no <code>unsafe</code>, no standard hash maps with random order, no I/O in that crate.</p>
+<p><code>scripts/lint-core.sh</code> enforces the rule: no <code>unsafe</code>, no standard hash maps with random order, no I/O, clock, threads or randomness in that crate.</p>
 <h2 id="decisions-and-what-they-cost"><a class="header" href="#decisions-and-what-they-cost">Decisions and what they cost</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Decision</th><th>Benefit</th><th>Cost</th></tr></thead><tbody>
 <tr><td>One thread per shard, nothing shared</td><td>No locks between cores</td><td>One hot shard cannot borrow CPU from another</td></tr>

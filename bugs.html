@@ -183,15 +183,15 @@
 <p><strong>Found by</strong> an agent that was checking the argument for another rule, before any test had failed.</p>
 <p>When a store opens after a crash, it may have to read at the start of a disk block without knowing whether a record begins there. A client could send a value containing the bytes of a valid record. If a crash tore the outer record in the right place, the inner bytes were replayed as a command nobody had sent, overwriting acknowledged data. A variant needed no crash at all and made the store impossible to open.</p>
 <p>The checksum proved that the bytes were <em>intact</em>, not that the store had <em>written them as a record</em>.</p>
-<p><strong>Fix (D-24):</strong> the checksum also covers eight bytes of a random store ID that is never sent to clients.</p>
+<p><strong>Fix (D-24):</strong> the checksum also covers the low eight bytes of a random store ID that is never sent to clients.</p>
 <h2 id="bug-2-deleting-a-file-somebody-else-is-using"><a class="header" href="#bug-2-deleting-a-file-somebody-else-is-using">BUG-2: deleting a file somebody else is using</a></h2>
 <p><strong>Found by</strong> a reviewer from another vendor, in a task the plan had marked "review not needed".</p>
 <p><code>format --force</code> waits for the lock of the old store file and then deletes the file by name. If the file was replaced while it waited, it held the lock of the old file and deleted the new one, even though a running server had it open.</p>
-<p><strong>Fix:</strong> after taking the lock, compare the inode of the open file with the inode the path names now. The store is also built under a temporary name and gets its real name only when it is complete.</p>
+<p><strong>Fix:</strong> after taking the lock, compare the device and inode of the open file with the device and inode the path names now. The store is also built under a temporary name and gets its real name only when it is complete.</p>
 <p><strong>Consequence for the process:</strong> every task that touches data files is now reviewed, whatever the plan says.</p>
 <h2 id="a-hole-in-the-simulator"><a class="header" href="#a-hole-in-the-simulator">A hole in the simulator</a></h2>
-<p>A reviewer planted a crude bug: the store refuses <em>every</em> durable write. The simulator passed it. Nothing had been acknowledged, so nothing could be lost, and every rule held.</p>
-<p><strong>Fix:</strong> the simulator counts acknowledged durable writes, in total and after a reopen, and a long run without any fails.</p>
+<p>A reviewer planted a crude bug: the store refuses <em>every</em> durable write. The simulation gate passed it, however many seeds it ran; only one small test noticed. Nothing had been acknowledged, so nothing could be lost, and every rule held.</p>
+<p><strong>Fix:</strong> the simulator counts acknowledged durable PUTs, in total and after a reopen, and a run of 100 or more seeds without any fails.</p>
 <p>Safety checks alone are not enough. Something must also check that the system does its job.</p>
 
                     </main>

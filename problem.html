@@ -187,9 +187,9 @@
 <p>A common setup runs two systems, a RAM cache and a durable store. Each has its own memory, tuning and failure modes, and hot data is often held twice. RAM is also the expensive part: once data is ten times larger than RAM, keeping everything in memory stops being an option.</p>
 <p>emberkv puts both kinds in one process, with one index and one pool of RAM and SSD.</p>
 <div class="table-wrapper"><table><thead><tr><th></th><th>Cache class</th><th>Durable class</th></tr></thead><tbody>
-<tr><td>Acknowledged when</td><td>It is in RAM</td><td>It is on the SSD (<code>fdatasync</code> finished)</td></tr>
+<tr><td>Acknowledged when</td><td>It is in RAM</td><td>It is on the SSD and synced (<code>fdatasync</code>), so a power loss cannot undo it</td></tr>
 <tr><td>RAM is full</td><td>Moves to the SSD if it is worth it, otherwise dropped</td><td>Only the RAM copy is dropped</td></tr>
-<tr><td>SSD is full</td><td>The oldest segment is dropped</td><td>The write is refused with an error</td></tr>
+<tr><td>SSD is full</td><td>The oldest cache segment is dropped</td><td>The write is refused with an error</td></tr>
 <tr><td>After a crash</td><td>Empty</td><td>Every acknowledged write is there</td></tr>
 </tbody></table>
 </div>
@@ -200,8 +200,8 @@
 <p>Range scans, replication to other machines, transactions over several keys, and billions of tiny records. There is no authentication or encryption either.</p>
 <h2 id="why-both-classes-together"><a class="header" href="#why-both-classes-together">Why both classes together</a></h2>
 <ul>
-<li>Overwriting a cold cache key needs no SSD read, because the cache class may lose data.</li>
-<li>Cache space on the SSD is reclaimed by dropping whole segments. Copying is needed only for the durable class.</li>
+<li>Overwriting a cache key that is only on the SSD needs no read, because the cache class may lose data.</li>
+<li>Cache space on the SSD is reclaimed by dropping whole segments. Expired ones need no copying at all; when a segment is dropped early, at most a limited amount of its hot records is kept.</li>
 <li>Hot durable records and hot cache records compete for the same RAM, so RAM goes where the reads are.</li>
 </ul>
 

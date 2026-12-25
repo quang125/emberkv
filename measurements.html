@@ -180,6 +180,7 @@
                     <main>
                         <h1 id="measurements"><a class="header" href="#measurements">Measurements</a></h1>
 <p>The design makes eight claims that can be measured. Each has a threshold written down before the measurement, and the result is published as <code>MET</code>, <code>MISSED</code> or <code>INCONCLUSIVE</code>. A missed threshold is not adjusted afterwards.</p>
+<p><em>Write amplification</em> is the number of bytes written to the SSD for each byte the client sent. <em>p99</em> is the time within which 99% of the requests finish.</p>
 <div class="table-wrapper"><table><thead><tr><th>ID</th><th>Claim</th><th>Threshold</th><th>Result</th></tr></thead><tbody>
 <tr><td>H1</td><td>Index RAM per key</td><td>at most 13 bytes</td><td><strong>MET</strong>, 12.87 bytes with 10 million keys</td></tr>
 <tr><td>H2</td><td>SSD bytes written per client byte, cache class</td><td>at most 0.6</td><td>stage 5</td></tr>
@@ -192,7 +193,7 @@
 </tbody></table>
 </div>
 <h2 id="throughput-so-far"><a class="header" href="#throughput-so-far">Throughput so far</a></h2>
-<p>RAM only, one shard, 16 connections, 90% reads, on a laptop with an AMD Ryzen AI 9 365 under WSL2: <strong>33,226 operations per second</strong>, p99 756 microseconds.</p>
+<p>RAM only, one shard, 16 connections, 90% reads, on a machine with an AMD Ryzen AI 9 365 under WSL2: <strong>33,226 operations per second</strong>, p99 756 microseconds.</p>
 <p>That is below the 100,000 the plan had hoped for. A minimal echo server on the same machine reached 34,675, so the limit there is the TCP loopback of WSL2 and not the store. Batched writes reached about 400,000 commands per second. These numbers say little about real hardware and will be measured again on native Linux.</p>
 
                     </main>

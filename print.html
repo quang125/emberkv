@@ -200,9 +200,9 @@
 <p>A common setup runs two systems, a RAM cache and a durable store. Each has its own memory, tuning and failure modes, and hot data is often held twice. RAM is also the expensive part: once data is ten times larger than RAM, keeping everything in memory stops being an option.</p>
 <p>emberkv puts both kinds in one process, with one index and one pool of RAM and SSD.</p>
 <div class="table-wrapper"><table><thead><tr><th></th><th>Cache class</th><th>Durable class</th></tr></thead><tbody>
-<tr><td>Acknowledged when</td><td>It is in RAM</td><td>It is on the SSD (<code>fdatasync</code> finished)</td></tr>
+<tr><td>Acknowledged when</td><td>It is in RAM</td><td>It is on the SSD and synced (<code>fdatasync</code>), so a power loss cannot undo it</td></tr>
 <tr><td>RAM is full</td><td>Moves to the SSD if it is worth it, otherwise dropped</td><td>Only the RAM copy is dropped</td></tr>
-<tr><td>SSD is full</td><td>The oldest segment is dropped</td><td>The write is refused with an error</td></tr>
+<tr><td>SSD is full</td><td>The oldest cache segment is dropped</td><td>The write is refused with an error</td></tr>
 <tr><td>After a crash</td><td>Empty</td><td>Every acknowledged write is there</td></tr>
 </tbody></table>
 </div>
@@ -213,11 +213,12 @@
 <p>Range scans, replication to other machines, transactions over several keys, and billions of tiny records. There is no authentication or encryption either.</p>
 <h2 id="why-both-classes-together"><a class="header" href="#why-both-classes-together">Why both classes together</a></h2>
 <ul>
-<li>Overwriting a cold cache key needs no SSD read, because the cache class may lose data.</li>
-<li>Cache space on the SSD is reclaimed by dropping whole segments. Copying is needed only for the durable class.</li>
+<li>Overwriting a cache key that is only on the SSD needs no read, because the cache class may lose data.</li>
+<li>Cache space on the SSD is reclaimed by dropping whole segments. Expired ones need no copying at all; when a segment is dropped early, at most a limited amount of its hot records is kept.</li>
 <li>Hot durable records and hot cache records compete for the same RAM, so RAM goes where the reads are.</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="architecture"><a class="header" href="#architecture">Architecture</a></h1>
+<p>Words used on this page: a record is <strong>cold</strong> when it is only on the SSD and <strong>hot</strong> when it is read often. A <strong>group commit</strong> writes many records with one sync, the call that makes the SSD keep them for good.</p>
 <h2 id="one-shard"><a class="header" href="#one-shard">One shard</a></h2>
 <p>A server is a set of shards. A shard has one thread, one file on the SSD and its own index, and shares nothing with the others. The client hashes the key and talks directly to the right shard. (Up to stage 7 the server runs one shard.)</p>
 <pre class="mermaid">flowchart TB
@@ -234,9 +235,9 @@
     SSD --&gt;|second read| HOT
 </pre>
 <ul>
-<li><strong>Index.</strong> Every key costs one 8-byte slot: a tag, a class, a read counter and an address. The key itself is not stored, so a slot is only a <em>candidate</em> until the record has been read and its key compared.</li>
-<li><strong>RAM.</strong> New records enter the new region, a FIFO queue. Records that are read again move to the hot region.</li>
-<li><strong>SSD.</strong> One preallocated file cut into 1 MiB segments. Durable writes are appended to a log, and that log is also where the data lives: it is written once.</li>
+<li><strong>Index.</strong> Every key costs one 8-byte slot: a tag, a class, a read counter, the number of blocks it spans and an address. The key itself is not stored, so a slot is only a <em>candidate</em> until the record has been read and its key compared.</li>
+<li><strong>RAM.</strong> New cache records enter the new region, a first-in first-out queue. Images of full log segments wait in the same queue. Records that are read often move to the hot region.</li>
+<li><strong>SSD.</strong> One preallocated file: a 1 MiB superblock area, then 1 MiB segments. Durable writes are appended to a log, and that log is also where the data lives, so there is no second copy to write.</li>
 <li><strong>Hot copies.</strong> A durable record that is read often gets a copy in RAM that remembers its home on the SSD. Evicting the copy points the slot back home, with no write.</li>
 </ul>
 <h2 id="a-pure-core"><a class="header" href="#a-pure-core">A pure core</a></h2>
@@ -250,7 +251,7 @@
     S --&gt; E
 </pre>
 <p>The core receives events and returns actions. It never touches a disk, a clock or a socket. In production the driver executes the actions with <code>io_uring</code>. In tests the simulator executes the same actions on a fake disk. The code that is crash-tested is therefore the code that ships, and a run is fully determined by its seed.</p>
-<p><code>scripts/lint-core.sh</code> enforces the rule: no <code>unsafe</code>, no standard hash maps with random order, no I/O in that crate.</p>
+<p><code>scripts/lint-core.sh</code> enforces the rule: no <code>unsafe</code>, no standard hash maps with random order, no I/O, clock, threads or randomness in that crate.</p>
 <h2 id="decisions-and-what-they-cost"><a class="header" href="#decisions-and-what-they-cost">Decisions and what they cost</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Decision</th><th>Benefit</th><th>Cost</th></tr></thead><tbody>
 <tr><td>One thread per shard, nothing shared</td><td>No locks between cores</td><td>One hot shard cannot borrow CPU from another</td></tr>
@@ -284,20 +285,20 @@
 </pre>
 <ol>
 <li><strong>Append.</strong> The record goes to the end of the open log segment in RAM and receives a log sequence number (LSN).</li>
-<li><strong>Commit.</strong> All records that arrived while the previous commit was running are written together and synced once. More load means larger batches, not more syncs.</li>
+<li><strong>Commit.</strong> (Also called a group commit.) All records that arrived while the previous commit was running are written together and synced once. More load means larger batches, not more syncs.</li>
 <li><strong>Verify.</strong> The index holds no keys, so an existing slot with the same tag may belong to another key. If that record is only on the SSD, it is read and compared.</li>
 <li><strong>Install.</strong> The slot changes only after the record is durable. Until then readers see the old value.</li>
 <li><strong>Reply.</strong> <code>OK</code> is sent last. A client that has seen <code>OK</code> can rely on it.</li>
 </ol>
 <h2 id="after-a-crash"><a class="header" href="#after-a-crash">After a crash</a></h2>
-<p>The shard rebuilds its state from the log. Two superblocks, written in turn, say where it starts. The shard walks the segments in order and accepts a record only if its LSN is the next one, its run number (epoch) fits and its checksum is right.</p>
+<p>The shard rebuilds its state from the log. Two superblocks, written in turn, say where it starts. The shard walks the segments in order and accepts a valid durable record only if its LSN is the next one, its run number (epoch) fits and its checksum is right.</p>
 <p>The difficult part is deciding where the log ends:</p>
 <ul>
 <li><strong>A torn last batch is normal.</strong> Power failed in the middle of a write that was never acknowledged. The log ends there.</li>
 <li><strong>Damage in the middle is not.</strong> If a later batch proves that the damaged record was already durable, the shard refuses to open instead of silently dropping acknowledged data (decision D-25).</li>
 <li><strong>Bytes can lie.</strong> A value may contain bytes that look like a record. The checksum therefore covers a secret of the store that clients never see (decision D-24, found as <a href="bugs.html">BUG-1</a>).</li>
 </ul>
-<p>One limit remains and is written down in D-25: damage in the last one or two commits cannot be told apart from a torn write.</p>
+<p>One kind of damage still goes unnoticed, and D-25 says so: when nothing readable after the damaged spot proves that later commits happened, it looks exactly like a torn write. This is mostly damage in the last one or two commits.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="testing-by-simulation"><a class="header" href="#testing-by-simulation">Testing by simulation</a></h1>
 <p>Crash bugs hide in rare timing. Ordinary tests seldom reach them, and a failure on real hardware can rarely be repeated. emberkv follows the approach known from systems such as TigerBeetle: run the real core in a simulated world and make bad things happen often.</p>
 <h2 id="the-simulated-world"><a class="header" href="#the-simulated-world">The simulated world</a></h2>
@@ -306,17 +307,17 @@
 <li><strong>The disk</strong> remembers which writes are durable. On a crash, each write that was not synced is lost, kept, cut short or torn with holes, in pieces of 512 bytes.</li>
 <li><strong>Time</strong> is a number the simulator moves forward.</li>
 <li><strong>A reference model</strong> knows for each key which values are allowed. After a crash an acknowledged write must be there, and a write without a reply may or may not be.</li>
-<li><strong>24 invariants</strong> are checked by machine, for example "at most one slot per key" or "a block is never overwritten within a run".</li>
+<li><strong>24 invariants</strong> describe what must always hold, for example "at most one slot per key" or "a block is never overwritten within a run". Most are checked by the simulator, the others by the lint or by tests. A few belong to stages that are not built yet.</li>
 </ul>
-<p>Every seed runs twice and must give the same digest. A failure is reported with its seed and step, so it can be replayed exactly.</p>
+<p>The first 1,000 seeds of a run are executed twice and must give the same digest, which proves that a run depends on nothing but its seed. A failure is reported with its seed and step, so it can be replayed exactly.</p>
 <h2 id="does-the-simulator-catch-anything"><a class="header" href="#does-the-simulator-catch-anything">Does the simulator catch anything?</a></h2>
 <p>A test suite that never fails proves little, so the project tests its tests. Known bugs are stored as patch files, such as "reply before the sync" or "accept a record with a gap before it". <code>scripts/mutants.sh</code> applies each one to a copy and requires the simulator to find it, with the expected invariant.</p>
 <p>Reviewers do the same by hand: they plant bugs of their own and report which survive. Several tests in the repository exist because a reviewer's bug got through.</p>
 <h2 id="the-gates"><a class="header" href="#the-gates">The gates</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Gate</th><th>What it runs</th></tr></thead><tbody>
-<tr><td><code>check.sh</code></td><td>Format, clippy without warnings, about 950 tests, the core lint</td></tr>
+<tr><td><code>check.sh</code></td><td>Format, clippy without warnings, about 1,040 tests, the core lint</td></tr>
 <tr><td><code>sim.sh quick</code></td><td>Regression seeds plus 200 seeds, on every change</td></tr>
-<tr><td><code>sim.sh full</code></td><td>100,000 to 140,000 seeds, when a stage closes</td></tr>
+<tr><td><code>sim.sh full</code></td><td>The full seed set of the stage when it closes: 120,000 seeds in stage 3, 140,000 in stage 4</td></tr>
 <tr><td><code>mutants.sh all</code></td><td>All planted bugs</td></tr>
 <tr><td>Kill test</td><td>A real server on a real file, killed with <code>kill -9</code> 200 times under write load, then checked for lost keys</td></tr>
 </tbody></table>
@@ -327,18 +328,19 @@
 <p><strong>Found by</strong> an agent that was checking the argument for another rule, before any test had failed.</p>
 <p>When a store opens after a crash, it may have to read at the start of a disk block without knowing whether a record begins there. A client could send a value containing the bytes of a valid record. If a crash tore the outer record in the right place, the inner bytes were replayed as a command nobody had sent, overwriting acknowledged data. A variant needed no crash at all and made the store impossible to open.</p>
 <p>The checksum proved that the bytes were <em>intact</em>, not that the store had <em>written them as a record</em>.</p>
-<p><strong>Fix (D-24):</strong> the checksum also covers eight bytes of a random store ID that is never sent to clients.</p>
+<p><strong>Fix (D-24):</strong> the checksum also covers the low eight bytes of a random store ID that is never sent to clients.</p>
 <h2 id="bug-2-deleting-a-file-somebody-else-is-using"><a class="header" href="#bug-2-deleting-a-file-somebody-else-is-using">BUG-2: deleting a file somebody else is using</a></h2>
 <p><strong>Found by</strong> a reviewer from another vendor, in a task the plan had marked "review not needed".</p>
 <p><code>format --force</code> waits for the lock of the old store file and then deletes the file by name. If the file was replaced while it waited, it held the lock of the old file and deleted the new one, even though a running server had it open.</p>
-<p><strong>Fix:</strong> after taking the lock, compare the inode of the open file with the inode the path names now. The store is also built under a temporary name and gets its real name only when it is complete.</p>
+<p><strong>Fix:</strong> after taking the lock, compare the device and inode of the open file with the device and inode the path names now. The store is also built under a temporary name and gets its real name only when it is complete.</p>
 <p><strong>Consequence for the process:</strong> every task that touches data files is now reviewed, whatever the plan says.</p>
 <h2 id="a-hole-in-the-simulator"><a class="header" href="#a-hole-in-the-simulator">A hole in the simulator</a></h2>
-<p>A reviewer planted a crude bug: the store refuses <em>every</em> durable write. The simulator passed it. Nothing had been acknowledged, so nothing could be lost, and every rule held.</p>
-<p><strong>Fix:</strong> the simulator counts acknowledged durable writes, in total and after a reopen, and a long run without any fails.</p>
+<p>A reviewer planted a crude bug: the store refuses <em>every</em> durable write. The simulation gate passed it, however many seeds it ran; only one small test noticed. Nothing had been acknowledged, so nothing could be lost, and every rule held.</p>
+<p><strong>Fix:</strong> the simulator counts acknowledged durable PUTs, in total and after a reopen, and a run of 100 or more seeds without any fails.</p>
 <p>Safety checks alone are not enough. Something must also check that the system does its job.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="measurements"><a class="header" href="#measurements">Measurements</a></h1>
 <p>The design makes eight claims that can be measured. Each has a threshold written down before the measurement, and the result is published as <code>MET</code>, <code>MISSED</code> or <code>INCONCLUSIVE</code>. A missed threshold is not adjusted afterwards.</p>
+<p><em>Write amplification</em> is the number of bytes written to the SSD for each byte the client sent. <em>p99</em> is the time within which 99% of the requests finish.</p>
 <div class="table-wrapper"><table><thead><tr><th>ID</th><th>Claim</th><th>Threshold</th><th>Result</th></tr></thead><tbody>
 <tr><td>H1</td><td>Index RAM per key</td><td>at most 13 bytes</td><td><strong>MET</strong>, 12.87 bytes with 10 million keys</td></tr>
 <tr><td>H2</td><td>SSD bytes written per client byte, cache class</td><td>at most 0.6</td><td>stage 5</td></tr>
@@ -351,7 +353,7 @@
 </tbody></table>
 </div>
 <h2 id="throughput-so-far"><a class="header" href="#throughput-so-far">Throughput so far</a></h2>
-<p>RAM only, one shard, 16 connections, 90% reads, on a laptop with an AMD Ryzen AI 9 365 under WSL2: <strong>33,226 operations per second</strong>, p99 756 microseconds.</p>
+<p>RAM only, one shard, 16 connections, 90% reads, on a machine with an AMD Ryzen AI 9 365 under WSL2: <strong>33,226 operations per second</strong>, p99 756 microseconds.</p>
 <p>That is below the 100,000 the plan had hoped for. A minimal echo server on the same machine reached 34,675, so the limit there is the TCP loopback of WSL2 and not the store. Batched writes reached about 400,000 commands per second. These numbers say little about real hardware and will be measured again on native Linux.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="who-does-what"><a class="header" href="#who-does-what">Who does what</a></h1>
 <p>One person directs the project. The agents come from three vendors, and each has a role that suits its strengths and its price.</p>
@@ -384,7 +386,7 @@
 <li><strong>Separate budgets.</strong> When one quota runs out, the work moves to another.</li>
 <li><strong>Comparison.</strong> The same process shows which model handles which kind of task.</li>
 </ul>
-<p>A typical chain in stage 4: Sonnet wrote the cold read path (T-4.1), Gemini reviewed it, GPT fixed the findings and Opus built the next task on top.</p>
+<p>A typical chain in stage 4: Sonnet wrote the cold read path (T-4.1), Gemini reviewed it, GPT fixed the findings, and Opus built T-4.2 on top.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="the-workflow"><a class="header" href="#the-workflow">The workflow</a></h1>
 <h2 id="one-task"><a class="header" href="#one-task">One task</a></h2>
 <pre class="mermaid">flowchart TD
@@ -424,8 +426,8 @@
 <p>Counted from the git history and the review reports on 25 December 2026, in the middle of stage 4:</p>
 <div class="table-wrapper"><table><thead><tr><th></th><th></th></tr></thead><tbody>
 <tr><td>Stages closed</td><td>4 (stages 0 to 3), in about 18 hours from the first commit</td></tr>
-<tr><td>Rust in the repository, tests included</td><td>about 54,000 lines</td></tr>
-<tr><td>Tests</td><td>about 950</td></tr>
+<tr><td>Rust in the repository, tests included</td><td>about 59,000 lines (55,000 non-blank)</td></tr>
+<tr><td>Tests</td><td>about 1,040</td></tr>
 <tr><td>Review reports on tasks</td><td>21, up to T-4.6</td></tr>
 <tr><td>Blocked at the first review</td><td>10 of 21</td></tr>
 <tr><td>Most review rounds for one task</td><td>10 (T-0.3, the lint that guards the core)</td></tr>
