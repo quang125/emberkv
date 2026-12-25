@@ -4,6 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,16 @@ const WAIT: Duration = Duration::from_secs(20);
 /// Acceptance 3: exit within this long after `SIGTERM`.
 const STOP_WITHIN: Duration = Duration::from_secs(2);
 
+/// Held while a child process is started and while [`free_port`] has its
+/// listener open. The tests run on several threads: a child forked by one in
+/// that moment inherits the listener of another until its `exec`, and a
+/// connection to the port would reach it instead of the server.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+fn spawn_lock() -> MutexGuard<'static, ()> {
+    SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// A running server that is stopped (by its own handle) when dropped.
 struct Server {
     child: Child,
@@ -27,6 +38,7 @@ struct Server {
 impl Server {
     fn start(extra: &[&str]) -> Server {
         let port = free_port();
+        let lock = spawn_lock();
         let child = Command::new(SERVER)
             .args(["run", "--ram-only", "--port", &port.to_string()])
             .args(["--ram-gb", "0.25", "--max-keys", "100000"])
@@ -34,6 +46,7 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn server");
+        drop(lock);
         let mut server = Server { child, port };
         server.wait_listening();
         server
@@ -80,6 +93,7 @@ impl Drop for Server {
 
 /// `kill -<sig> <pid>` of exactly this child.
 fn signal(child: &Child, sig: &str) {
+    let _lock = spawn_lock();
     let status = Command::new("kill")
         .arg(format!("-{sig}"))
         .arg(child.id().to_string())
@@ -90,6 +104,7 @@ fn signal(child: &Child, sig: &str) {
 
 /// A port nobody listens on right now.
 fn free_port() -> u16 {
+    let _lock = spawn_lock();
     let l = TcpListener::bind("127.0.0.1:0").expect("bind");
     l.local_addr().expect("addr").port()
 }
@@ -310,11 +325,17 @@ fn a_mixed_pipeline_on_one_key_is_applied_in_order() {
 }
 
 fn run_bad(args: &[&str]) -> (Option<i32>, String) {
-    let out = Command::new(SERVER)
+    let lock = spawn_lock();
+    let child = Command::new(SERVER)
         .args(args)
         .stdin(Stdio::null())
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("run server");
+    drop(lock);
+    let out = child.wait_with_output().expect("wait for server");
     (
         out.status.code(),
         String::from_utf8_lossy(&out.stderr).into(),
