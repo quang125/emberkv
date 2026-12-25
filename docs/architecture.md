@@ -1,63 +1,63 @@
-# Thiết kế chi tiết
+# Detailed design
 
-File này mô tả cấu trúc code và thuật toán. Định dạng từng byte nằm ở `formats.md`. Mỗi mục ghi chặng nào hiện thực nó.
+This file describes the code structure and the algorithms. The byte-level formats are in `formats.md`. Each section says which stage implements it.
 
-## 1. Nguyên tắc
+## 1. Principles
 
-1. **Lõi là máy trạng thái thuần.** Lõi nhận sự kiện và trả ra hành động. Nó không gọi hệ điều hành, không đọc đồng hồ, không sinh số ngẫu nhiên. Cùng một chuỗi sự kiện luôn cho cùng một chuỗi hành động.
-2. **Một shard, một luồng.** Không có khoá, không có biến dùng chung giữa các shard.
-3. **Không tin dữ liệu ngoài.** Mọi byte đọc từ SSD hoặc từ mạng đều được kiểm trước khi dùng.
-4. **Lỗi ghi là lỗi chết.** Ghi hoặc fsync trả lỗi thì shard dừng. Không thử lại (D-15).
-5. **Bộ đếm chỉ để ước lượng.** Không quyết định nào về xoá dữ liệu bền được dựa vào bộ đếm.
+1. **The core is a pure state machine.** The core takes events and returns actions. It does not call the operating system, read a clock, or generate random numbers. The same sequence of events always produces the same sequence of actions.
+2. **One shard, one thread.** There are no locks and no variables shared between shards.
+3. **Do not trust outside data.** Every byte read from the SSD or from the network is checked before use.
+4. **A write error is a fatal error.** If a write or fsync returns an error, the shard stops. It does not retry (D-15).
+5. **Counters are for estimates only.** No decision to delete durable data is made from a counter.
 
-## 2. Công nghệ
+## 2. Technology
 
-| Hạng mục | Chọn | Ghi chú |
+| Item | Choice | Notes |
 |---|---|---|
-| Ngôn ngữ | Rust stable, edition 2021 | Phiên bản ghim trong `rust-toolchain.toml` ở chặng 0 |
-| Hệ điều hành | Linux x86-64, kernel từ 6.1 | WSL2 dùng được cho phát triển và mô phỏng |
-| I/O | io_uring, file mở bằng `O_DIRECT` | Mỗi shard một ring |
+| Language | Rust stable, edition 2021 | Version pinned in `rust-toolchain.toml` at stage 0 |
+| Operating system | Linux x86-64, kernel 6.1 or later | WSL2 can be used for development and simulation |
+| I/O | io_uring, files opened with `O_DIRECT` | One ring per shard |
 | Build | Cargo workspace | |
-| Kiểm | `cargo fmt`, `cargo clippy`, `cargo test`, bộ mô phỏng tự viết | |
+| Checks | `cargo fmt`, `cargo clippy`, `cargo test`, a hand-written simulator | |
 
-Thư viện ngoài được phép:
+External libraries allowed:
 
-| Crate | Dòng trong `Cargo.toml` | Dùng ở | Loại | Vì sao |
+| Crate | Line in `Cargo.toml` | Used in | Kind | Why |
 |---|---|---|---|---|
-| `io-uring` | `io-uring = "0.7"` | `emberkv-uring` | chạy | Lớp gọi io_uring mỏng |
-| `libc` | `libc = "0.2"` | `emberkv-uring` | chạy | Cờ mở file, `fallocate`, tín hiệu, ghim lõi, đồng hồ |
-| `xxhash-rust` | `xxhash-rust = { version = "0.8", features = ["xxh64"] }` | `emberkv-hash`, chỉ `[dev-dependencies]` | chỉ khi test | Đối chiếu XXH64 tự viết |
-| `crc32c` | `crc32c = "0.6"` | `emberkv-hash`, chỉ `[dev-dependencies]` | chỉ khi test | Đối chiếu CRC32C tự viết |
+| `io-uring` | `io-uring = "0.7"` | `emberkv-uring` | runtime | Thin wrapper over io_uring calls |
+| `libc` | `libc = "0.2"` | `emberkv-uring` | runtime | File open flags, `fallocate`, signals, core pinning, clock |
+| `xxhash-rust` | `xxhash-rust = { version = "0.8", features = ["xxh64"] }` | `emberkv-hash`, `[dev-dependencies]` only | test only | Cross-check for the hand-written XXH64 |
+| `crc32c` | `crc32c = "0.6"` | `emberkv-hash`, `[dev-dependencies]` only | test only | Cross-check for the hand-written CRC32C |
 
-Ngoài bảng này là cần `D-n`. Không dùng Tokio, không dùng runtime async nào, không dùng thư viện lưu trữ nào.
+Anything outside this table needs a `D-n`. Do not use Tokio, do not use any async runtime, and do not use any storage library.
 
-## 3. Bố cục workspace
+## 3. Workspace layout
 
 ```
 Cargo.toml                 workspace
-Cargo.lock                 được commit
+Cargo.lock                 committed
 rust-toolchain.toml
-scripts/                   check.sh, lint-core.sh, sim.sh, bench.sh, mutants.sh (chặng 9 thêm bench-env.sh)
-docs/                      gói tài liệu; thêm reports/, bugs/, và bench/ (chặng 9)
+scripts/                   check.sh, lint-core.sh, sim.sh, bench.sh, mutants.sh (stage 9 adds bench-env.sh)
+docs/                      documentation set; adds reports/, bugs/, and bench/ (stage 9)
 crates/
-  emberkv-buf/              bộ đệm căn 4096 byte; hằng ALIGN
-  emberkv-hash/             XXH64 và CRC32C tự viết; Class, KeyHash, giới hạn key và value
-  emberkv-core/             máy trạng thái của shard; không I/O; cấm unsafe
-  emberkv-proto/            mã hoá và giải mã giao thức; thuần
-  emberkv-sim/              bộ mô phỏng tất định, mô hình tham chiếu, bộ kiểm
-  emberkv-uring/            vòng lặp io_uring: socket, file, hẹn giờ; module sys bọc mọi lời gọi libc
-  emberkv-server/           chương trình chạy: tạo kho, mở kho, sinh luồng shard
-  emberkv-client/           thư viện client đồng bộ, có định tuyến theo shard
-  emberkv-bench/            máy phát tải và phát lại trace
+  emberkv-buf/              4096-byte aligned buffer; constant ALIGN
+  emberkv-hash/             hand-written XXH64 and CRC32C; Class, KeyHash, key and value limits
+  emberkv-core/             shard state machine; no I/O; unsafe forbidden
+  emberkv-proto/            protocol encoding and decoding; pure
+  emberkv-sim/              deterministic simulator, reference model, checkers
+  emberkv-uring/            io_uring loop: socket, file, timer; module sys wraps every libc call
+  emberkv-server/           the executable: creates the store, opens the store, spawns shard threads
+  emberkv-client/           synchronous client library, with routing by shard
+  emberkv-bench/            load generator and trace replayer
 ```
 
-Mọi crate có `Cargo.toml` và `src/lib.rs`. Ba crate chương trình (`emberkv-sim`, `emberkv-server`, `emberkv-bench`) có thêm `src/main.rs`: `lib.rs` chứa mọi module (`pub mod …`), còn `main.rs` chỉ phân tích dòng lệnh rồi gọi vào thư viện. Nhờ vậy test tích hợp gọi được vào cả ba.
+Every crate has a `Cargo.toml` and `src/lib.rs`. The three executable crates (`emberkv-sim`, `emberkv-server`, `emberkv-bench`) also have `src/main.rs`: `lib.rs` holds all modules (`pub mod …`), and `main.rs` only parses the command line and calls into the library. This lets integration tests call into all three.
 
-Phụ thuộc được phép giữa các crate. Mũi tên nghĩa là "dùng".
+Allowed dependencies between crates. An arrow means "uses".
 
 ```
-emberkv-buf    → (không gì)
-emberkv-hash   → (không gì)
+emberkv-buf    → (nothing)
+emberkv-hash   → (nothing)
 emberkv-core   → emberkv-buf, emberkv-hash
 emberkv-proto  → emberkv-hash
 emberkv-sim    → emberkv-core, emberkv-proto, emberkv-buf, emberkv-hash
@@ -65,55 +65,55 @@ emberkv-uring  → emberkv-core, emberkv-proto, emberkv-buf
 emberkv-server → emberkv-uring, emberkv-core, emberkv-proto, emberkv-buf
 emberkv-client → emberkv-proto, emberkv-hash
 emberkv-bench  → emberkv-client, emberkv-proto, emberkv-hash
-                (từ chặng 9 thêm emberkv-uring, emberkv-core, emberkv-buf cho chế độ nhúng và fsync-floor)
+                (from stage 9 adds emberkv-uring, emberkv-core, emberkv-buf for embedded mode and fsync-floor)
 ```
 
-- `emberkv-core` không bao giờ phụ thuộc `emberkv-uring`, `emberkv-sim` hay `emberkv-proto`.
-- `[dev-dependencies]`: `emberkv-uring`, `emberkv-server`, `emberkv-bench` được dùng `emberkv-client` để viết test tích hợp.
-- Test cần đĩa giả hoặc cần chạy lõi qua nhiều sự kiện đặt ở `crates/emberkv-sim/tests/` (lõi không phụ thuộc `emberkv-sim`). Test đơn vị thuần hàm ở lại trong `emberkv-core`.
-- `unsafe` chỉ có ở `emberkv-buf` và `emberkv-uring`. Mọi lời gọi `libc` (tín hiệu, ghim lõi, `fallocate`, đồng hồ) nằm trong module `emberkv_uring::sys` và được bọc thành hàm an toàn. `emberkv-server` có `#![forbid(unsafe_code)]`.
-- Module `emberkv_uring::sys` gồm các hàm an toàn bọc `libc`: cờ dừng theo tín hiệu và đồng hồ (chặng 2), cấp chỗ file (chặng 4), ghim lõi (chặng 8).
+- `emberkv-core` never depends on `emberkv-uring`, `emberkv-sim` or `emberkv-proto`.
+- `[dev-dependencies]`: `emberkv-uring`, `emberkv-server` and `emberkv-bench` may use `emberkv-client` to write integration tests.
+- Tests that need a fake disk or need to run the core through many events go in `crates/emberkv-sim/tests/` (the core does not depend on `emberkv-sim`). Unit tests of pure functions stay in `emberkv-core`.
+- `unsafe` appears only in `emberkv-buf` and `emberkv-uring`. Every `libc` call (signals, core pinning, `fallocate`, clock) is in the module `emberkv_uring::sys` and is wrapped as a safe function. `emberkv-server` has `#![forbid(unsafe_code)]`.
+- The module `emberkv_uring::sys` consists of safe functions that wrap `libc`: the signal-driven stop flag and the clock (stage 2), file space allocation (stage 4), core pinning (stage 8).
 
-Hằng số và kiểu dùng chung nằm ở crate đáy, vì crate ở trên không được kéo ngược lõi:
+Shared constants and types live in the bottom crate, because a crate higher up must not pull the core in backwards:
 
-- `emberkv-buf`: `pub const ALIGN: usize = 4096;`. Trong lõi: `pub const BLOCK: u32 = emberkv_buf::ALIGN as u32;`.
-- `emberkv-hash` chứa: `xxh64`, `key_hash`, `crc32c`, `Crc32c`, `Class`, `KeyHash` (với `shard`, `bucket`, `tag`, `hm`, `hs`), và `KEY_MIN`, `KEY_MAX`, `VAL_MAX`. `emberkv-core` xuất lại (`pub use`) các thứ này ở `types` và `consts`. `emberkv-proto` và `emberkv-client` lấy chúng từ `emberkv-hash`.
-- Hằng của giao thức (`PROTO_VER`, `FRAME_REQ_MIN`, `FRAME_REQ_MAX`, `FRAME_RESP_MIN`) khai báo ở `emberkv-proto`; giá trị ở `protocol.md` mục 1.
+- `emberkv-buf`: `pub const ALIGN: usize = 4096;`. In the core: `pub const BLOCK: u32 = emberkv_buf::ALIGN as u32;`.
+- `emberkv-hash` contains: `xxh64`, `key_hash`, `crc32c`, `Crc32c`, `Class`, `KeyHash` (with `shard`, `bucket`, `tag`, `hm`, `hs`), and `KEY_MIN`, `KEY_MAX`, `VAL_MAX`. `emberkv-core` re-exports (`pub use`) these in `types` and `consts`. `emberkv-proto` and `emberkv-client` take them from `emberkv-hash`.
+- The protocol constants (`PROTO_VER`, `FRAME_REQ_MIN`, `FRAME_REQ_MAX`, `FRAME_RESP_MIN`) are declared in `emberkv-proto`; the values are in `protocol.md` section 1.
 
-Module trong `emberkv-core`. Mỗi module là một file `crates/emberkv-core/src/<tên>.rs`.
+Modules in `emberkv-core`. Each module is a file `crates/emberkv-core/src/<name>.rs`.
 
-| Module | Trách nhiệm | Chặng |
+| Module | Responsibility | Stage |
 |---|---|---|
-| `consts` | Hằng số ở `formats.md` mục 1; `BLOCK`; xuất lại `KEY_MIN`, `KEY_MAX`, `VAL_MAX` | 1 |
-| `types` | `SegId`, `Addr`, `Slot`, `Lsn`, `Time`, `Stream`, `ttl_class`, `span_of`; xuất lại `Class`, `KeyHash` | 1 |
+| `consts` | Constants from `formats.md` section 1; `BLOCK`; re-exports `KEY_MIN`, `KEY_MAX`, `VAL_MAX` | 1 |
+| `types` | `SegId`, `Addr`, `Slot`, `Lsn`, `Time`, `Stream`, `ttl_class`, `span_of`; re-exports `Class`, `KeyHash` | 1 |
 | `api` | `Event`, `Action`, `Op`, `Response`, `IoBuf`, `IoId`, `IoError`, `ShardConfig`, `Machine`, `Phase`, `DiskView` | 1 |
-| `record` | Mã hoá, giải mã, kiểm bản ghi; duyệt segment | 2 |
-| `index` | Bảng chính, vùng tràn, tra, chèn, thay, gỡ | 2 |
-| `segtab` | Bảng segment, cấp phát, trạng thái, hàng FIFO | 2, 3 |
-| `ram` | Vùng mới, vùng nóng, bộ lọc "vừa bị bỏ", đẩy khỏi RAM | 2, 4, 5 |
-| `ops` | Xử lý GET, PUT, DELETE; bảng thao tác đang chờ; khoá theo key | 2, 3, 4 |
-| `shard` | Struct `Shard`, vòng đời, `handle`, `tick` | 2 trở đi |
-| `io` | Bảng I/O đang chờ `IoTable` | 3 |
-| `superblock` | Mã hoá, chọn bản, `format` | 3 |
-| `commit` | Log D0, commit theo lô | 3 |
-| `recover` | Khởi động, chạy lại D0, nạp checkpoint | 3, 4, 6 |
-| `cstream` | Dòng cache trên SSD: nhận vào, ghi, hết hạn, đẩy | 5 |
+| `record` | Encode, decode and check records; walk a segment | 2 |
+| `index` | Main table, overflow area, lookup, insert, replace, remove | 2 |
+| `segtab` | Segment table, allocation, state, FIFO queue | 2, 3 |
+| `ram` | New region, hot region, the "recently dropped" filter, evicting from RAM | 2, 4, 5 |
+| `ops` | Handling of GET, PUT, DELETE; the pending operation table; per-key locks | 2, 3, 4 |
+| `shard` | The `Shard` struct, lifecycle, `handle`, `tick` | 2 onward |
+| `io` | The pending I/O table `IoTable` | 3 |
+| `superblock` | Encode, choose a copy, `format` | 3 |
+| `commit` | D0 log, batched commit | 3 |
+| `recover` | Startup, D0 replay, loading a checkpoint | 3, 4, 6 |
+| `cstream` | Cache stream on the SSD: intake, write, expiry, eviction | 5 |
 | `ckpt` | Checkpoint | 6 |
-| `cleaner` | Bộ dọn nhóm bền | 7 |
-| `sched` | Lịch việc nền trong `tick` | 2 trở đi |
-| `stats` | Bộ đếm | 2 trở đi |
-| `check` | `check_invariants()` cho bộ mô phỏng | 2 trở đi |
+| `cleaner` | Durable class cleaner | 7 |
+| `sched` | Background task schedule inside `tick` | 2 onward |
+| `stats` | Counters | 2 onward |
+| `check` | `check_invariants()` for the simulator | 2 onward |
 
-## 4. Mô hình lõi
+## 4. Core model
 
-Hiện thực: chặng 1 (kiểu), chặng 2 trở đi (hành vi).
+Implemented in: stage 1 (types), stage 2 onward (behavior).
 
-### 4.1 Kiểu chính
+### 4.1 Main types
 
 ```rust
 pub struct Time { pub mono_ns: u64, pub wall_s: u32 }      // module types
 
-pub enum Class { Cache = 0, Durable = 1 }                  // emberkv-hash; lõi xuất lại
+pub enum Class { Cache = 0, Durable = 1 }                  // emberkv-hash; re-exported by the core
 
 pub enum Op {
     Get    { class: Class, key: Vec<u8> },
@@ -147,7 +147,7 @@ pub enum IoBuf {
     Shared { buf: Rc<AlignedBuf>, start: u32, len: u32 },
 }
 
-pub struct Shard { /* riêng tư */ }
+pub struct Shard { /* private */ }
 
 impl Shard {
     pub fn open(cfg: ShardConfig, now: Time, out: &mut Vec<Action>) -> Shard;
@@ -159,25 +159,25 @@ impl Shard {
 }
 ```
 
-Các kiểu còn lại của module `api`:
+The remaining types of module `api`:
 
 ```rust
 pub struct IoId(pub u64);
-pub enum IoError { Os(i32), ShortRead }          // errno của hệ điều hành; đọc thiếu byte
+pub enum IoError { Os(i32), ShortRead }          // OS errno; fewer bytes read than requested
 pub enum Phase { Booting, Ready, Draining, Stopped }
 
 pub struct ShardConfig {
     pub shard_id: u16,
     pub ram_segs: u32,
     pub ram_only: bool,
-    // Chỉ dùng khi ram_only = true. Kho có file lấy ba giá trị này từ superblock:
+    // Used only when ram_only = true. A file-backed store takes these three values from the superblock:
     pub nshards: u16,
     pub hash_seed: u64,
     pub nbuckets: u32,
-    // Núm chỉnh của checkpoint (chặng 6). Mặc định: CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S:
+    // Checkpoint tuning parameters (stage 6). Defaults: CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S:
     pub ckpt_d0_bytes: u64,
     pub ckpt_max_interval_s: u32,
-    pub ckpt_pages_per_tick: u32,   // mặc định CKPT_PAGES_PER_TICK
+    pub ckpt_pages_per_tick: u32,   // default CKPT_PAGES_PER_TICK
 }
 
 pub trait DiskView {
@@ -189,7 +189,7 @@ pub trait Machine {
     fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>);
     fn tick(&mut self, now: Time, out: &mut Vec<Action>);
     fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String>;
-    /// Bản nhẹ của check_invariants: không đọc value, không tính CRC của bản ghi (sim.md mục 6.4).
+    /// Light version of check_invariants: does not read values, does not compute record CRCs (sim.md section 6.4).
     fn check_quick(&self, disk: &dyn DiskView) -> Result<(), String> { self.check_invariants(disk) }
     fn phase(&self) -> Phase;
 }
@@ -200,74 +200,74 @@ pub enum Response {
 }
 ```
 
-- `Shard` hiện thực trait `Machine`: bốn hàm bắt buộc `handle`, `tick`, `check_invariants`, `phase`, và `check_quick` (từ T-2.6). Máy khác được dùng bản mặc định của `check_quick`. Lớp điều khiển chỉ biết tới `Machine`, nhờ vậy bộ mô phỏng chạy được cả shard thật lẫn kho đồ chơi ở chặng 1.
-- `Response` ứng với bảng trạng thái ở `protocol.md` mục 3, riêng `OK` tách thành `Ok`, `Value(Vec<u8>)`, `Stats(String)`.
-- `DiskView`: `read_at` trả phần đã bền phủ bởi các lần ghi đã hoàn tất; `is_stable` cho biết cả vùng đã được fsync. `check_invariants` dùng `is_stable` cho INV-17 và INV-18.
-- Chuỗi lỗi của `check_invariants` bắt đầu bằng ID bất biến, ví dụ `INV-7: …`.
-- `ShardConfig` của kho có file: sau khi đọc superblock, lõi kiểm `shard_id` khớp rồi lấy `nshards`, `hash_seed`, `nbuckets`, `ssd_segs` từ đó. `shard_id` không khớp thì `Fatal`.
-- `ram_segs` nhỏ hơn `RAM_SEGS_MIN` (thuần RAM) hoặc `RAM_SEGS_MIN_SSD` (có SSD) thì `Shard::open` phát `Fatal`.
+- `Shard` implements the trait `Machine`: the four required functions `handle`, `tick`, `check_invariants`, `phase`, and `check_quick` (from T-2.6). Other machines use the default `check_quick`. The control layer knows only `Machine`, so the simulator can run both the real shard and the toy store of stage 1.
+- `Response` corresponds to the status table in `protocol.md` section 3, except that `OK` is split into `Ok`, `Value(Vec<u8>)` and `Stats(String)`.
+- `DiskView`: `read_at` returns the durable content covered by the completed writes; `is_stable` tells whether the whole range has been fsynced. `check_invariants` uses `is_stable` for INV-17 and INV-18.
+- The error string of `check_invariants` starts with the invariant ID, for example `INV-7: …`.
+- `ShardConfig` of a file-backed store: after reading the superblock, the core checks that `shard_id` matches, then takes `nshards`, `hash_seed`, `nbuckets`, `ssd_segs` from it. If `shard_id` does not match, it emits `Fatal`.
+- If `ram_segs` is smaller than `RAM_SEGS_MIN` (RAM-only) or `RAM_SEGS_MIN_SSD` (with SSD), `Shard::open` emits `Fatal`.
 
-Quy ước:
+Conventions:
 
-- `offset` và `len` của `Read` và `Write` luôn là bội của `BLOCK`. `offset` tính trong file của shard.
-- Mỗi `Read`, `Write`, `Sync` được đáp lại bằng đúng một sự kiện `...Done` mang cùng `io`. `Trim` không có sự kiện đáp lại.
-- `IoId` do lõi cấp, không dùng lại khi hành động còn đang chờ.
-- Một `Sync` chỉ bảo đảm cho các `Write` đã có `WriteDone` trước khi `Sync` được phát. Lõi không bao giờ phát `Sync` cho một việc khi còn `Write` của việc đó chưa có `WriteDone`.
-- Lõi không giữ tham chiếu nào ra ngoài. Mọi bộ đệm chuyển qua lại bằng quyền sở hữu hoặc `Rc`.
+- `offset` and `len` of `Read` and `Write` are always multiples of `BLOCK`. `offset` is counted within the shard's file.
+- Each `Read`, `Write`, `Sync` is answered by exactly one `...Done` event carrying the same `io`. `Trim` has no reply event.
+- `IoId` is issued by the core and is not reused while the action is still pending.
+- A `Sync` guarantees only the `Write`s that already had `WriteDone` before the `Sync` was emitted. The core never emits `Sync` for a task while a `Write` of that task still has no `WriteDone`.
+- The core holds no reference to the outside. Every buffer is passed back and forth by ownership or by `Rc`.
 
-Thời gian của kho:
+Store time:
 
-- Lớp điều khiển đưa đồng hồ thô vào `Time`. Lõi tự kẹp: mọi phép tính hạn và so hạn dùng `wall = max(now.wall_s, wall_floor)`.
-- `wall_floor` được nạp từ superblock (và mục trạng thái của checkpoint) lúc mở, tăng theo `wall` lớn nhất từng thấy, và được ghi ra ở mỗi lần ghi superblock. Shard thuần RAM bắt đầu với `wall_floor = 0`.
-- Hệ quả: trong một lần chạy `wall` không bao giờ lùi. Khi đồng hồ hệ thống bị vặn lùi giữa hai lần chạy, thời gian của kho đứng yên ở `wall_floor` cho tới khi đồng hồ thật vượt qua nó.
-- Ở các mục sau, "thời gian của kho" và `wall` đều chỉ giá trị này.
+- The control layer puts the raw clock into `Time`. The core clamps it itself: every computation of a deadline and every comparison with a deadline uses `wall = max(now.wall_s, wall_floor)`.
+- `wall_floor` is loaded from the superblock (and from the state entry of the checkpoint) at open, rises with the largest `wall` ever seen, and is written out on every superblock write. A RAM-only shard starts with `wall_floor = 0`.
+- Consequence: within one run, `wall` never goes backwards. When the system clock is set backwards between two runs, store time stays still at `wall_floor` until the real clock passes it.
+- In the later sections, "store time" and `wall` both mean this value.
 
-### 4.2 Vòng đời của shard
+### 4.2 Shard lifecycle
 
 ```
-Booting ──nạp xong──▶ Ready ──Shutdown──▶ Draining ──xong──▶ Stopped
+Booting ──loaded──▶ Ready ──Shutdown──▶ Draining ──done──▶ Stopped
    │                                                            ▲
-   └──────────────── lỗi không khôi phục được: Fatal ───────────┘
+   └──────────────── unrecoverable error: Fatal ────────────────┘
 ```
 
-- `Booting`: `open` phát các lệnh đọc superblock. Mọi `Request` tới lúc này nhận `ERR_NOT_READY`. `Shutdown` tới lúc này được ghi nhớ, và shard chuyển sang `Draining` ngay khi tới `Ready`. Shard thuần RAM (`ram_only = true`) sang `Ready` ngay trong `open`, không phát hành động nào.
-- `Ready`: phục vụ bình thường.
-- `Draining`: request tới từ lúc này nhận `ERR_SHUTTING_DOWN`. Request đã tới trước `Shutdown`, kể cả request đang xếp hàng sau một khoá, được làm xong và trả lời bình thường. Sau đó shard làm các bước tắt êm ở mục 13.3.
-- `Stopped`: phát `Action::Stopped`. Sau đó lõi bỏ qua mọi sự kiện.
-- `Fatal`: lõi phát `Action::Fatal`, sang `Stopped` mà không phát `Action::Stopped`, và bỏ qua mọi sự kiện về sau.
-- `phase()` trả giai đoạn hiện tại.
+- `Booting`: `open` emits the commands that read the superblock. Every `Request` arriving during this phase gets `ERR_NOT_READY`. A `Shutdown` arriving during this phase is remembered, and the shard moves to `Draining` as soon as it reaches `Ready`. A RAM-only shard (`ram_only = true`) goes to `Ready` inside `open`, emitting no action.
+- `Ready`: serves normally.
+- `Draining`: a request arriving from now on gets `ERR_SHUTTING_DOWN`. A request that arrived before `Shutdown`, including a request queued behind a lock, is completed and answered normally. After that the shard performs the clean shutdown steps in section 13.3.
+- `Stopped`: emits `Action::Stopped`. After that the core ignores every event.
+- `Fatal`: the core emits `Action::Fatal`, goes to `Stopped` without emitting `Action::Stopped`, and ignores every later event.
+- `phase()` returns the current phase.
 
-`Shutdown` theo chặng. Chặng 2: không có thao tác nào chờ, nên `Stopped` được phát ngay trong lần `handle` nhận `Shutdown`. Chặng 3 đến 5: làm bước 1 và 2 của mục 13.3 rồi phát `Stopped`. Từ chặng 6: đủ sáu bước.
+`Shutdown` by stage. Stage 2: no operation waits, so `Stopped` is emitted right in the `handle` call that receives `Shutdown`. Stages 3 to 5: do steps 1 and 2 of section 13.3, then emit `Stopped`. From stage 6: all six steps.
 
-### 4.3 Lớp điều khiển phải làm gì
+### 4.3 What the control layer must do
 
-Lớp điều khiển là `emberkv-uring` hoặc `emberkv-sim`. Vòng lặp của nó:
+The control layer is `emberkv-uring` or `emberkv-sim`. Its loop:
 
-1. Lấy các sự kiện đã sẵn sàng. Với mỗi sự kiện gọi `handle`.
-2. Gọi `tick` một lần.
-3. Thực hiện mọi hành động trong `out` theo đúng thứ tự phát ra.
-4. Ngủ tới khi có sự kiện mới hoặc tới mốc `WakeAt` sớm nhất.
+1. Take the events that are ready. Call `handle` for each event.
+2. Call `tick` once.
+3. Perform every action in `out` in the exact order emitted.
+4. Sleep until a new event arrives or the earliest `WakeAt` time.
 
-- `emberkv-uring` gọi `tick` sau mỗi lô sự kiện. `emberkv-sim` gọi `tick` sau từng sự kiện (`sim.md` mục 2).
-- Khi còn việc nền dang dở, `tick` phát `WakeAt` sau `TICK_WAKE_NS` (mục 15), nên `tick` được gọi lại ít nhất mỗi mili giây khi shard không rảnh.
-- Lớp điều khiển đưa đồng hồ thô vào `Time`. Việc kẹp theo `wall_floor` do lõi làm (mục 4.1).
+- `emberkv-uring` calls `tick` after each batch of events. `emberkv-sim` calls `tick` after each event (`sim.md` section 2).
+- While a background task is unfinished, `tick` emits `WakeAt` after `TICK_WAKE_NS` (section 15), so `tick` is called again at least every millisecond when the shard is not idle.
+- The control layer puts the raw clock into `Time`. Clamping by `wall_floor` is done by the core (section 4.1).
 
-## 5. Định danh
+## 5. Identity
 
-Băm và cách chia bit: `formats.md` mục 2. Địa chỉ: `formats.md` mục 3. `KeyHash` và `Class` nằm ở `emberkv-hash`, để lõi, `emberkv-proto` và client dùng chung một bản.
+Hashing and the bit split: `formats.md` section 2. Addresses: `formats.md` section 3. `KeyHash` and `Class` live in `emberkv-hash`, so that the core, `emberkv-proto` and the client share one copy.
 
-Shard kiểm mọi request: nếu `shard` tính từ băm khác `shard_id` của mình thì trả `ERR_WRONG_SHARD`. Client lấy `nshards` và `hash_seed` qua lệnh `HELLO` (`protocol.md` mục 4).
+The shard checks every request: if the `shard` computed from the hash differs from its own `shard_id`, it returns `ERR_WRONG_SHARD`. The client gets `nshards` and `hash_seed` through the `HELLO` command (`protocol.md` section 4).
 
-## 6. Chỉ mục
+## 6. Index
 
-Hiện thực: chặng 2. Cấu trúc: `formats.md` mục 4 và 5.
+Implemented in: stage 2. Structure: `formats.md` sections 4 and 5.
 
-### 6.1 Thao tác
+### 6.1 Operations
 
 ```rust
 pub struct Probe { pub hm: u32, pub tag: u16, pub class: Class }
 
-pub fn candidates(&self, p: Probe) -> Candidates;      // mọi ô khớp tag và nhóm, theo thứ tự duyệt
+pub fn candidates(&self, p: Probe) -> Candidates;      // every slot matching tag and class, in walk order
 pub fn insert(&mut self, p: Probe, addr: Addr, span: u8, freq: u8) -> Result<(), IndexFull>; // D-22
 pub fn replace(&mut self, p: Probe, old: Addr, new: Addr, span: u8) -> bool;
 pub fn remove(&mut self, p: Probe, addr: Addr) -> bool;
@@ -276,108 +276,108 @@ pub fn set_freq(&mut self, p: Probe, addr: Addr, freq: u8);
 pub fn remove_where(&mut self, f: impl FnMut(u32, Slot) -> bool) -> u64;
 ```
 
-- Bảy thao tác trên, `Probe`, `Index`, `SegTab`, `SegMeta` đều `pub`.
-- `Candidates` là kiểu tự viết, giữ 8 ô trên ngăn xếp và tràn sang `Vec`; có `len`, `is_empty`, `iter`.
-- Mọi thao tác sửa xác định ô bằng cặp (vị trí băm, địa chỉ). Không giữ con trỏ tới ô qua một lần chờ I/O, vì vùng tràn có thể đổi.
-- `insert` tìm ô rỗng đầu tiên theo thứ tự duyệt. Hết chỗ thì lấy một bucket tràn từ danh sách rỗi, hoặc mở rộng vùng tràn thêm một trang.
-- `remove` làm rỗng ô. Nếu bucket tràn trở nên rỗng hẳn thì gỡ nó khỏi chuỗi và trả về danh sách rỗi.
-- `remove_where`: đối số đầu của `f` là số bucket chính. Hàm gỡ mọi ô mà `f` trả `true` và trả số ô đã gỡ; bucket tràn trở nên rỗng được gỡ khỏi chuỗi như ở `remove`. Dùng cho hai việc: gỡ mọi ô nhóm cache khi khôi phục (mục 13.2), và quét chỉ mục khi một segment cache có bản ghi hỏng (mục 7.4).
-- Bucket tràn nằm trong danh sách rỗi luôn toàn byte 0, kể cả word 7. Danh sách rỗi được giữ bằng một cấu trúc riêng, không xâu qua word 7.
-- Checkpoint đọc và nạp chỉ mục theo trang bằng `export_page` và `import_page` (mục 12.3, 13.1).
+- The seven operations above, `Probe`, `Index`, `SegTab` and `SegMeta` are all `pub`.
+- `Candidates` is a hand-written type that keeps 8 slots on the stack and spills into a `Vec`; it has `len`, `is_empty`, `iter`.
+- Every modifying operation identifies a slot by the pair (hash position, address). Do not keep a pointer to a slot across an I/O wait, because the overflow area may change.
+- `insert` finds the first empty slot in walk order. If there is no room, it takes an overflow bucket from the free list, or grows the overflow area by one page.
+- `remove` empties the slot. If an overflow bucket becomes completely empty, it is unlinked from the chain and returned to the free list.
+- `remove_where`: the first argument of `f` is the main bucket number. The function removes every slot for which `f` returns `true` and returns the number of slots removed; an overflow bucket that becomes empty is unlinked from the chain as in `remove`. It is used for two tasks: removing every cache class slot during recovery (section 13.2), and sweeping the index when a cache segment has a corrupt record (section 7.4).
+- An overflow bucket in the free list is always all 0 bytes, including word 7. The free list is kept in a separate structure, not threaded through word 7.
+- The checkpoint reads and loads the index page by page with `export_page` and `import_page` (sections 12.3, 13.1).
 
-### 6.2 Quy tắc khi trùng tag
+### 6.2 Rules on tag collision
 
-So tag không chứng minh được đúng key. Chỉ so key trên bản ghi mới chắc. Ở mọi chỗ trong tài liệu này, "so key" nghĩa là so cả byte của key lẫn bit nhóm trong `flags` của bản ghi với nhóm của ô. Bảng dưới áp cho mỗi ô ứng viên khi PUT hoặc DELETE:
+A tag match does not prove the key is right. Only comparing the key on the record is certain. Everywhere in this document, "compare the key" means comparing both the bytes of the key and the class bit in the record's `flags` with the class of the slot. The table below applies to each candidate slot on PUT or DELETE:
 
-| Ô ứng viên | Bản ghi đang ở | Xử lý |
+| Candidate slot | Record is in | Handling |
 |---|---|---|
-| Nhóm cache | RAM | So key. Bằng nhau thì đây là bản cũ của key. Khác thì bỏ qua ô này |
-| Nhóm cache | Chỉ trên SSD | Gỡ ô mà không đọc (D-13). Nếu đó là key khác thì key ấy bị bỏ, điều nhóm cache cho phép |
-| Nhóm bền | RAM | So key như trên |
-| Nhóm bền | Chỉ trên SSD | Đọc bản ghi để so key. Lần đọc chạy song song với commit. Lần đọc hỏng: mục 18 |
-| Khác nhóm với lệnh | bất kỳ | Không phải ứng viên; bộ lọc `class` đã loại |
+| Cache class | RAM | Compare the key. If equal, this is the old version of the key. If different, skip this slot |
+| Cache class | SSD only | Remove the slot without reading (D-13). If it was a different key, that key is dropped, which the cache class allows |
+| Durable class | RAM | Compare the key as above |
+| Durable class | SSD only | Read the record to compare the key. The read runs in parallel with the commit. A bad read: section 18 |
+| Class differs from the command | any | Not a candidate; the `class` filter already excluded it |
 
-Hệ quả cần nhớ: một lệnh ghi hoặc xoá nhóm cache gỡ **mọi** ô cache nguội cùng tag trong chuỗi bucket, không chỉ ô đầu tiên. Nhờ vậy không bao giờ còn sót một bản cũ của chính key đó (INV-3). Ô cache nguội chỉ có từ chặng 5.
+A consequence to remember: a cache class write or delete removes **every** cold cache slot with the same tag in the bucket chain, not only the first one. This way an old version of that very key is never left behind (INV-3). Cold cache slots exist only from stage 5.
 
-Khi GET, mọi ứng viên đều được so key. GET không bao giờ trả value của key khác (INV-2).
+On GET, every candidate is compared by key. GET never returns the value of a different key (INV-2).
 
-### 6.3 Khoá theo key
+### 6.3 Per-key locks
 
-Hiện thực: bảng khoá ở chặng 2, thao tác giữ khoá từ chặng 3, quy tắc cho việc nền từ chặng 4.
+Implemented in: the lock table in stage 2, operations holding locks from stage 3, rules for background tasks from stage 4.
 
-Thao tác cần chờ I/O phải giữ thứ tự với các thao tác khác trên cùng key.
+An operation that must wait for I/O must keep its order with the other operations on the same key.
 
-- Khoá là bộ ba (số bucket chính, tag, nhóm), gói thành một `u64`.
-- Bảng khoá là `BTreeMap<u64, VecDeque<OpId>>`.
-- Một thao tác tới: nếu khoá đang bị giữ thì xếp vào hàng. Ngược lại thì chạy. Nếu nó phải chờ I/O thì giữ khoá cho tới khi trả lời xong.
-- Khi nhả khoá: lấy thao tác đầu hàng ra chạy lại từ đầu, lặp tới khi hàng rỗng hoặc có thao tác giữ khoá.
-- Thao tác xếp hàng sau khoá giữ `Time` lúc nó tới. `expire_at` luôn tính từ thời gian của kho lúc request tới shard, không phải lúc nó được chạy lại.
+- The lock is the triple (main bucket number, tag, class), packed into a `u64`.
+- The lock table is a `BTreeMap<u64, VecDeque<OpId>>`.
+- When an operation arrives: if the lock is held, it is placed in the queue. Otherwise it runs. If it has to wait for I/O, it holds the lock until the reply is sent.
+- When the lock is released: take the operation at the head of the queue and run it again from the start, repeating until the queue is empty or an operation holds the lock.
+- An operation queued behind a lock keeps the `Time` at which it arrived. `expire_at` is always computed from the store time at which the request reached the shard, not the time it was run again.
 
-Mọi thao tác chờ I/O đều giữ khoá: GET nguội, PUT bền, DELETE bền. PUT và DELETE nhóm cache không bao giờ chờ I/O nên không giữ khoá, nhưng vẫn phải xếp hàng nếu khoá đang bị giữ. Khoá gồm cả nhóm, nên lệnh nhóm cache không bao giờ chờ lệnh nhóm bền.
+Every operation that waits for I/O holds the lock: cold GET, durable PUT, durable DELETE. Cache class PUT and DELETE never wait for I/O, so they do not hold the lock, but they still must queue if the lock is held. The lock includes the class, so a cache class command never waits for a durable class command.
 
-**Việc nền và khoá.** Trong lúc một khoá bị giữ, chỉ thao tác đang giữ khoá được đổi, gỡ hay chuyển các ô thuộc khoá đó (mọi ô cùng bucket chính, tag, nhóm). Việc nền (đẩy khỏi RAM, hết hạn segment cache, đẩy segment cache, bộ dọn) khi gặp một bản ghi còn sống mà khoá của nó đang bị giữ thì bỏ qua bản ghi đó và quay lại sau; segment chứa nó chưa được giải phóng cho tới khi mọi bản ghi như vậy đã được xử lý. Khoá chỉ bị giữ trong lúc chờ I/O nên việc nền chỉ chậm vài tick. Nhờ quy tắc này, kết quả đọc xác minh và địa chỉ ứng viên mà một thao tác đang chờ ghi nhớ luôn còn đúng khi nó chạy tiếp (INV-24).
+**Background tasks and locks.** While a lock is held, only the operation holding the lock may change, remove or move the slots that belong to that lock (every slot with the same main bucket, tag and class). When a background task (evicting from RAM, expiring a cache segment, evicting a cache segment, the cleaner) meets a live record whose lock is held, it skips that record and comes back later; the segment containing it is not released until every such record has been handled. The lock is held only while waiting for I/O, so the background task is delayed by only a few ticks. Thanks to this rule, the result of a verification read and the candidate address that a waiting operation remembers are still correct when it resumes (INV-24).
 
-## 7. Segment và dòng ghi
+## 7. Segments and write streams
 
-Hiện thực: chặng 2 (RAM), 3 (D0), 5 (dòng cache), 6 (CKPT), 7 (D1, D2).
+Implemented in: stage 2 (RAM), 3 (D0), 5 (cache streams), 6 (CKPT), 7 (D1, D2).
 
-### 7.1 Bảng segment
+### 7.1 Segment table
 
-Một mục cho mỗi mã segment đang dùng:
+One entry for each segment ID in use:
 
 ```rust
 pub struct SegMeta {
     pub state: SegState,
     pub stream: Stream,
-    pub image: Option<SegImage>,  // ảnh trong RAM
-    pub fill: u32,                // byte đã nối vào
-    pub flushed: u32,             // byte đã nộp lệnh ghi (dòng D và CKPT)
-    pub durable: u32,             // byte đã được fsync xác nhận
-    pub rec_total: u32,           // số bản ghi đã nối vào
-    pub rec_live: u32,            // ước lượng
-    pub max_expire: u32,          // hạn xa nhất; 0 nếu có bản ghi không hạn
+    pub image: Option<SegImage>,  // image in RAM
+    pub fill: u32,                // bytes appended so far
+    pub flushed: u32,             // bytes submitted for writing (D and CKPT streams)
+    pub durable: u32,             // bytes confirmed by fsync
+    pub rec_total: u32,           // number of records appended
+    pub rec_live: u32,            // estimate
+    pub max_expire: u32,          // farthest expiry; 0 if any record has no expiry
     pub seg_seq: u64,
     pub first_lsn: u64, pub last_lsn: u64,
-    pub bad: bool,                // segment bị cách ly (mục 7.4)
-    pub free_at_alloc: u32,       // số segment rỗi lúc cấp (INV-16)
-    pub reserve_at_alloc: u32,    // mức dự trữ áp cho dòng của nó lúc cấp (INV-16)
+    pub bad: bool,                // segment is quarantined (section 7.4)
+    pub free_at_alloc: u32,       // number of free segments at allocation (INV-16)
+    pub reserve_at_alloc: u32,    // reserve level that applied to its stream at allocation (INV-16)
 }
 
-pub enum SegState { Free = 0, Reserved = 1, Open = 2, Sealed = 3, PendingFree = 4 }   // mã số trùng mã trong checkpoint
+pub enum SegState { Free = 0, Reserved = 1, Open = 2, Sealed = 3, PendingFree = 4 }   // numeric codes equal the codes in the checkpoint
 pub enum SegImage { Mutable(AlignedBuf), Frozen(Rc<AlignedBuf>) }
 ```
 
-- Segment SSD dùng mảng theo `seg_id`. Segment chỉ trong RAM dùng mảng thứ hai theo `seg_id - RAM_SEG_BASE`.
-- Một địa chỉ đọc được từ RAM khi segment của nó có `image`.
-- Ảnh của một segment được xoá trắng mỗi lần cấp, kể cả khi bộ đệm được dùng lại.
-- `seg_seq` là bộ đếm chung của shard cho mọi dòng, kể cả segment RAM, bắt đầu từ 1. Mỗi segment nhận số kế tiếp lúc được mở.
-- `rec_live` đếm bản ghi còn sống theo nghĩa ở mục 14.3 bước 4: có ô trỏ thẳng vào nó, hoặc có ô trỏ tới bản sao nóng của nó. Nó giảm khi ô như vậy bị gỡ hoặc bị thay bằng một bản ghi khác. Chép một bản ghi bền thành bản sao nóng, và trỏ ô về `home` khi bản sao bị đẩy, không đổi `rec_live` của segment chứa bản gốc. Nó chỉ dùng để quyết khi nào dọn và chọn segment nào, không bao giờ để trả segment.
-- `free_at_alloc` và `reserve_at_alloc` được ghi lúc segment SSD được lấy khỏi danh sách rỗi. `free_at_alloc` là số segment rỗi ngay trước khi lấy, tính theo đúng cách đã dùng để quyết việc cấp (mục 7.2). `reserve_at_alloc` theo dòng: CKPT là 0; D1, D2 là `RESERVE_CKPT`; D0 là `RESERVE_CLEAN`; dòng C là `RESERVE_PUT`. Bộ kiểm cấu trúc đòi `free_at_alloc > reserve_at_alloc` với mọi segment SSD đang dùng (INV-16).
-- Segment RAM, và mọi segment được dựng lại lúc mở kho (mục 13.5), có `bad = false`, `free_at_alloc = NONE_U32`, `reserve_at_alloc = 0`.
+- SSD segments use an array indexed by `seg_id`. RAM-only segments use a second array indexed by `seg_id - RAM_SEG_BASE`.
+- An address can be read from RAM when its segment has an `image`.
+- The image of a segment is zeroed on every allocation, including when the buffer is reused.
+- `seg_seq` is the shard-wide counter for all streams, including RAM segments, starting from 1. Each segment gets the next number when it is opened.
+- `rec_live` counts live records in the sense of section 14.3 step 4: a slot points directly at it, or a slot points at its hot copy. It decreases when such a slot is removed or replaced by another record. Copying a durable record into a hot copy, and pointing the slot back to `home` when the copy is evicted, do not change the `rec_live` of the segment holding the original. It is used only to decide when to sweep and which segment to choose, never to release a segment.
+- `free_at_alloc` and `reserve_at_alloc` are recorded when an SSD segment is taken from the free list. `free_at_alloc` is the number of free segments just before the take, counted the same way as in the allocation decision (section 7.2). `reserve_at_alloc` depends on the stream: CKPT is 0; D1, D2 are `RESERVE_CKPT`; D0 is `RESERVE_CLEAN`; the C streams are `RESERVE_PUT`. The structure checker requires `free_at_alloc > reserve_at_alloc` for every SSD segment in use (INV-16).
+- RAM segments, and every segment rebuilt when the store is opened (section 13.5), have `bad = false`, `free_at_alloc = NONE_U32`, `reserve_at_alloc = 0`.
 
-### 7.2 Cấp phát segment SSD
+### 7.2 Allocating SSD segments
 
-- Danh sách rỗi là `BTreeSet<SegId>`. Luôn lấy mã nhỏ nhất. Số segment rỗi là số segment ở trạng thái `Free`.
-- Gọi `N` là số segment một checkpoint cần. Ở chặng 3 đến 5, `N = 0`. Từ chặng 6: `N = ceil((n_main_pages × 4128 + n_overflow_slots × 8 + n_segs_in_use × 32 + 4096) / (SEG_SIZE − 64)) + 1`, tính lại từ cỡ chỉ mục hiện tại mỗi khi cần quyết việc cấp phát. `n_segs_in_use` là số segment SSD khác `Free`.
-- Các mức dự trữ, tính theo số segment rỗi:
+- The free list is a `BTreeSet<SegId>`. Always take the smallest ID. The number of free segments is the number of segments in state `Free`.
+- Let `N` be the number of segments a checkpoint needs. In stages 3 to 5, `N = 0`. From stage 6: `N = ceil((n_main_pages × 4128 + n_overflow_slots × 8 + n_segs_in_use × 32 + 4096) / (SEG_SIZE − 64)) + 1`, recomputed from the current index size every time an allocation decision needs it. `n_segs_in_use` is the number of SSD segments not in state `Free`.
+- The reserve levels, counted in free segments:
 
-| Tên | Giá trị | Khi số segment rỗi không lớn hơn mức này |
+| Name | Value | When the number of free segments is not greater than this level |
 |---|---|---|
-| `RESERVE_CKPT` | `2 × N + 2` | Chỉ dòng CKPT được cấp segment |
-| `RESERVE_CLEAN` | `RESERVE_CKPT + RESERVE_CLEAN_SEGS` | Thêm D1, D2 (bộ dọn) |
-| `RESERVE_DELETE` | `RESERVE_CLEAN + RESERVE_DELETE_SEGS` | Thêm D0; lệnh DELETE bền bị từ chối bằng `ERR_FULL` |
-| `RESERVE_PUT` | `RESERVE_DELETE + RESERVE_PUT_SEGS` | Lệnh PUT bền bị từ chối bằng `ERR_FULL`; dòng C không được cấp segment |
-| `LOW_WATER` | `RESERVE_PUT + max(LOW_WATER_MIN_SEGS, LOW_WATER_PCT% số segment)` | Mọi dòng vẫn được cấp, nhưng việc thu hồi chạy |
+| `RESERVE_CKPT` | `2 × N + 2` | Only the CKPT stream is given segments |
+| `RESERVE_CLEAN` | `RESERVE_CKPT + RESERVE_CLEAN_SEGS` | Adds D1, D2 (the cleaner) |
+| `RESERVE_DELETE` | `RESERVE_CLEAN + RESERVE_DELETE_SEGS` | Adds D0; a durable DELETE is rejected with `ERR_FULL` |
+| `RESERVE_PUT` | `RESERVE_DELETE + RESERVE_PUT_SEGS` | A durable PUT is rejected with `ERR_FULL`; the C streams are not given segments |
+| `LOW_WATER` | `RESERVE_PUT + max(LOW_WATER_MIN_SEGS, LOW_WATER_PCT% of the number of segments)` | Every stream is still given segments, but reclamation runs |
 
-- Phần đệm là `LOW_WATER − RESERVE_PUT`. Bộ dọn cần nó, vì chỗ bộ dọn thu được chỉ dùng lại được sau một checkpoint: từ lúc bắt đầu dọn tới lúc checkpoint có hiệu lực, lệnh bền và bản chép của bộ dọn đều lấy segment từ phần đệm.
-- Bảng đọc từ trên xuống: mỗi dòng thêm quyền so với dòng trên nó. Một dòng ghi được cấp segment khi số rỗi lớn hơn mức của nó: CKPT lớn hơn 0; D1, D2 lớn hơn `RESERVE_CKPT`; D0 lớn hơn `RESERVE_CLEAN`; dòng C lớn hơn `RESERVE_PUT`.
-- Khi so với `RESERVE_CLEAN`, `RESERVE_DELETE`, `RESERVE_PUT` và `LOW_WATER`, số segment rỗi được cộng thêm số segment mà checkpoint đang chạy đã lấy. Các segment đó được bù lại khi checkpoint có hiệu lực và checkpoint cũ được trả, nên một checkpoint đang chạy không làm lệnh bền nhận `ERR_FULL` oan.
-- Việc nhận lệnh bền được quyết khi lệnh bắt đầu chạy (ngay lúc nó tới, hoặc lúc nó được lấy khỏi hàng của một khoá), trước khi nối bản ghi và trước khi cấp LSN: PUT bền bắt đầu khi số rỗi không lớn hơn `RESERVE_PUT` thì nhận `ERR_FULL`; DELETE bền bắt đầu khi số rỗi không lớn hơn `RESERVE_DELETE` thì nhận `ERR_FULL`.
-- D0 chỉ cần cấp segment khi số rỗi lớn hơn `RESERVE_CLEAN`; với hai ngưỡng trên điều đó luôn đúng. Nếu vẫn không cấp được thì lệnh nhận `ERR_FULL`.
-- Dòng C không cấp được segment thì bản ghi đang được nhận bị bỏ (`ram_drop_no_space`); không lệnh nào phải chờ.
-- Khi lệnh bền đang nhận `ERR_FULL`, việc thu hồi vẫn chạy theo đúng các điều kiện ở mục 11.3, 12.1 và 14.1. Không có chế độ thu hồi riêng cho lúc này.
+- The margin is `LOW_WATER − RESERVE_PUT`. The cleaner needs it, because space the cleaner recovers can be reused only after a checkpoint: from the moment sweeping starts until the checkpoint takes effect, durable commands and the cleaner's copies both take segments from the margin.
+- Read the table from top to bottom: each row adds a right over the row above it. A write stream is given a segment when the number of free segments is greater than its level: CKPT greater than 0; D1, D2 greater than `RESERVE_CKPT`; D0 greater than `RESERVE_CLEAN`; the C streams greater than `RESERVE_PUT`.
+- When comparing with `RESERVE_CLEAN`, `RESERVE_DELETE`, `RESERVE_PUT` and `LOW_WATER`, the number of free segments is increased by the number of segments the running checkpoint has taken. Those segments are made up for when the checkpoint takes effect and the old checkpoint is returned, so a running checkpoint does not wrongly make durable commands get `ERR_FULL`.
+- Whether to accept a durable command is decided when the command starts to run (right when it arrives, or when it is taken from the queue of a lock), before the record is appended and before an LSN is assigned: a durable PUT that starts when the number of free segments is not greater than `RESERVE_PUT` gets `ERR_FULL`; a durable DELETE that starts when the number of free segments is not greater than `RESERVE_DELETE` gets `ERR_FULL`.
+- D0 needs to be given a segment only when the number of free segments is greater than `RESERVE_CLEAN`; with the two thresholds above, that is always true. If a segment still cannot be given, the command gets `ERR_FULL`.
+- If the C stream cannot be given a segment, the record being admitted is dropped (`ram_drop_no_space`); no command has to wait.
+- While durable commands are getting `ERR_FULL`, reclamation still runs under exactly the conditions in sections 11.3, 12.1 and 14.1. There is no separate reclamation mode for this situation.
 
-### 7.3 Trạng thái segment
+### 7.3 Segment states
 
 ```
 D0:       Free ─▶ Reserved ─▶ Open ─▶ Sealed ─▶ PendingFree ─▶ Free
@@ -386,609 +386,609 @@ CKPT:     Free ─▶ Reserved ─▶ Open ─▶ Sealed ─▶ Free
 C0..C7:   Free ─▶ Open ─▶ Sealed ─▶ Free
 ```
 
-- `Reserved`: segment D0 hoặc CKPT kế tiếp đã đặt trước.
-- `PendingFree` chỉ áp cho segment D0, D1, D2: segment đã dọn xong nhưng chưa được dùng lại, chờ checkpoint kế tiếp (mục 12.4).
-- Segment CKPT về `Free` khi checkpoint kế tiếp có hiệu lực, hoặc khi checkpoint của nó bị huỷ (mục 12.3).
-- Segment bền bị cách ly ở lại `Sealed` với `bad = true` (mục 7.4).
-- Mỗi lần một segment SSD chuyển về `Free`, lõi phát `Trim` cho cả segment. Khi trả nhiều segment liền nhau trong cùng một bước (lúc khôi phục, lúc checkpoint có hiệu lực), các dải liền nhau theo `seg_id` tăng dần được gộp thành một `Trim`.
-- Segment không được chuyển về `Free` khi còn `Write` đang bay vào nó hoặc còn `Read` của việc nền đang đọc nó. Mục I/O ghi segment nhớ `seg_seq`; một `WriteDone` hay `ReadDone` về cho segment đã mang `seg_seq` khác bị bỏ qua.
+- `Reserved`: the next D0 or CKPT segment, reserved in advance.
+- `PendingFree` applies only to D0, D1, D2 segments: a segment that has been swept but not yet reused, waiting for the next checkpoint (section 12.4).
+- A CKPT segment goes back to `Free` when the next checkpoint takes effect, or when its own checkpoint is cancelled (section 12.3).
+- A quarantined durable segment stays `Sealed` with `bad = true` (section 7.4).
+- Every time an SSD segment goes back to `Free`, the core emits `Trim` for the whole segment. When several consecutive segments are returned in the same step (during recovery, when a checkpoint takes effect), ranges adjacent by increasing `seg_id` are merged into one `Trim`.
+- A segment must not go back to `Free` while a `Write` into it is still in flight or a `Read` by a background task is still reading it. The I/O entry that names a segment also remembers `seg_seq`; a `WriteDone` or `ReadDone` that comes back for a segment that now carries a different `seg_seq` is ignored.
 
-### 7.4 Thu hồi một segment có bản ghi hỏng
+### 7.4 Reclaiming a segment that has a corrupt record
 
-Trước khi duyệt một segment vừa đọc từ SSD, việc nền đặt về 0 mọi byte của bộ đệm từ `fill` của segment trở đi. Phần đó có thể còn nội dung của lần dùng trước, khi một `Trim` không có tác dụng (mục 16) hoặc mất theo một lần mất điện.
+Before walking a segment just read from the SSD, the background task sets to 0 every byte of the buffer from the segment's `fill` onward. That part may still hold content from an earlier use, when a `Trim` had no effect (section 16) or was lost in a power loss.
 
-Thu hồi một segment đã đóng (hết hạn hoặc đẩy một segment cache, dọn một segment bền) cần tìm mọi ô còn trỏ vào nó, bằng cách duyệt bản ghi của nó. Quy tắc duyệt ở `formats.md` mục 7.4 dừng ở bản ghi không hợp lệ đầu tiên, và sau đó ranh giới các bản ghi không còn biết.
+Reclaiming a closed segment (expiring or evicting a cache segment, sweeping a durable segment) requires finding every slot that still points into it, by walking its records. The walk rule in `formats.md` section 7.4 stops at the first invalid record, and after that the record boundaries are no longer known.
 
-**Segment cache.** Việc duyệt là đủ khi số bản ghi đã thăm bằng `rec_total` của segment. Số bản ghi đã thăm nhỏ hơn `rec_total` (kể cả khi lượt duyệt tới hết segment mà không gặp bản ghi hỏng nào) hoặc `ReadDone` mang lỗi thì đọc lại đúng một lần (mục 18) và duyệt lại từ offset 64 trên bộ đệm mới, đếm lại từ đầu. Bản ghi đã xử lý ở lượt trước không còn ô trỏ vào nên bị bỏ qua. Vẫn thiếu sau khi đã đọc lại: gọi `remove_where` gỡ mọi ô nhóm cache có mã segment trong địa chỉ bằng segment này, rồi mới trả segment. Ô có khoá đang bị giữ thì chờ khoá nhả rồi mới gỡ (mục 6.3). Bộ đếm: `err_corrupt` tăng nếu nguyên nhân là dữ liệu không hợp lệ, `err_read` tăng nếu là `ReadDone` mang lỗi.
+**Cache segment.** The walk is sufficient when the number of records visited equals the segment's `rec_total`. If the number of records visited is smaller than `rec_total` (including when the walk reaches the end of the segment without meeting any corrupt record), or the `ReadDone` carries an error, read again exactly once (section 18) and walk again from offset 64 on the new buffer, counting from the start. A record handled in the earlier pass has no slot pointing at it, so it is skipped. If it is still short after the second read: call `remove_where` to remove every cache class slot whose segment ID in the address equals this segment, and only then return the segment. A slot whose lock is held waits for the lock to be released before it is removed (section 6.3). Counters: `err_corrupt` increases if the cause is invalid data, `err_read` increases if it is a `ReadDone` that carries an error.
 
-**Segment bền (D0, D1, D2).** Phần rách còn sót của một lô bị mất nằm lại vĩnh viễn trong segment D0 (luật ở `formats.md` mục 7.6 nhảy qua nó), nên bộ dọn không được dừng ở bản ghi không hợp lệ đầu tiên:
+**Durable segment (D0, D1, D2).** The torn remainder of a lost batch stays permanently in the D0 segment (the rule in `formats.md` section 7.6 jumps over it), so the cleaner must not stop at the first invalid record:
 
-1. Bộ dọn duyệt khoan dung: gặp bản ghi không hợp lệ tại vị trí `p` thì đặt `p = (p / BLOCK + 1) × BLOCK` và duyệt tiếp, cho tới hết segment. Mọi bản ghi hợp lệ tìm được đều được xét sống chết theo địa chỉ như thường. Bản ghi cũ còn sót không có ô nào trỏ tới nên bị coi là chết. Hai thứ được tính là vùng không hợp lệ: một bản ghi không hợp lệ theo `formats.md` mục 6; và `total_len = 0` tại `p` trong khi các byte từ `p` tới hết khối không toàn byte 0. Loại thứ hai phải được kiểm riêng: một lần đọc lật bit có thể biến `total_len` từ 2048 thành 0, và quy tắc duyệt ở `formats.md` mục 7.4 (hàm `walk_segment`) nhảy qua chỗ đó mà không báo gì. Bỏ phép kiểm này thì một bản ghi còn sống bị coi như không có, segment bị trả, và dữ liệu bền mất.
-2. Lượt duyệt không gặp vùng không hợp lệ nào: segment sang `PendingFree` như ở mục 14.3.
-3. Lượt duyệt đã gặp ít nhất một vùng không hợp lệ: trước khi đưa segment sang `PendingFree`, bộ dọn quét chỉ mục và các bản sao nóng để tìm mọi ô và mọi `home` còn trỏ vào segment này. Không còn tham chiếu nào: segment sạch, sang `PendingFree`.
-4. Còn tham chiếu: cứu từng bản ghi theo đúng địa chỉ trong ô hoặc trong `home`. Kiểm bản ghi tại địa chỉ đó theo `formats.md` mục 6; hợp lệ thì chép đi và sửa ô hoặc `home` như bước 6 của mục 14.3. Tham chiếu thuộc một khoá đang bị giữ thì chờ khoá nhả (mục 6.3).
-5. Một tham chiếu trỏ tới bản ghi không hợp lệ: đọc lại segment đúng một lần rồi kiểm lại. Vẫn không hợp lệ thì **cách ly** segment: nó giữ trạng thái `Sealed` với `bad = true`, không bao giờ được chọn dọn nữa; các bản ghi đã chép giữ nguyên kết quả; các ô còn trỏ vào nó giữ nguyên; `clean_quarantined` và `err_corrupt` tăng.
-6. `ReadDone` của lần đọc segment vẫn mang lỗi sau khi đã đọc lại: không dọn segment ở lượt này; `err_read` tăng.
+1. The cleaner walks leniently: on meeting an invalid record at position `p`, it sets `p = (p / BLOCK + 1) × BLOCK` and keeps walking, until the end of the segment. Every valid record found is judged live or dead by address as usual. An old leftover record has no slot pointing at it, so it is treated as dead. Two things count as an invalid region: a record that is invalid under `formats.md` section 6; and `total_len = 0` at `p` while the bytes from `p` to the end of the block are not all 0. The second kind must be checked separately: a read that flips a bit can turn `total_len` from 2048 into 0, and the walk rule in `formats.md` section 7.4 (function `walk_segment`) jumps over that place without reporting anything. Without this check, a live record is treated as absent, the segment is returned, and durable data is lost.
+2. The walk met no invalid region: the segment goes to `PendingFree` as in section 14.3.
+3. The walk met at least one invalid region: before moving the segment to `PendingFree`, the cleaner scans the index and the hot copies to find every slot and every `home` that still points into this segment. No reference remains: the segment is clean and goes to `PendingFree`.
+4. References remain: rescue each record at the exact address in the slot or in `home`. Check the record at that address under `formats.md` section 6; if valid, copy it away and fix the slot or `home` as in step 6 of section 14.3. A reference that belongs to a lock that is held waits for the lock to be released (section 6.3).
+5. A reference points at an invalid record: read the segment again exactly once and check again. If it is still invalid, **quarantine** the segment: it keeps state `Sealed` with `bad = true` and is never chosen for sweeping again; records already copied keep their result; slots that still point into it are left unchanged; `clean_quarantined` and `err_corrupt` increase.
+6. The `ReadDone` of the segment read still carries an error after the second read: do not sweep the segment in this pass; `err_read` increases.
 
-`bad` không nằm trong checkpoint. Sau một lần mở lại, segment bị cách ly có `bad = false` (mục 13.5) và sẽ bị cách ly lần nữa nếu bộ dọn gặp lại đúng lỗi đó.
+`bad` is not in the checkpoint. After a reopen, a quarantined segment has `bad = false` (section 13.5) and will be quarantined again if the cleaner meets exactly the same error.
 
 ## 8. RAM
 
-Hiện thực: chặng 2 (vùng mới, vùng nóng), chặng 4 (đẩy ảnh của segment D0, bản sao nóng), chặng 5 (các dòng "kho có SSD").
+Implemented in: stage 2 (new region, hot region), stage 4 (evicting images of D0 segments, hot copies), stage 5 (the streams of "store with SSD").
 
-### 8.1 Ngân sách
+### 8.1 Budget
 
-`ram_segs` là số segment RAM tối đa cho ảnh bản ghi, lấy từ cấu hình. Nó không nhỏ hơn `RAM_SEGS_MIN` với shard thuần RAM và `RAM_SEGS_MIN_SSD` với shard có SSD (mục 4.1). Nó gồm:
+`ram_segs` is the maximum number of RAM segments for record images, taken from the configuration. It is not smaller than `RAM_SEGS_MIN` for a RAM-only shard and `RAM_SEGS_MIN_SSD` for a shard with SSD (section 4.1). It consists of:
 
-- **Vùng mới:** hàng FIFO các segment đã đóng. Chứa segment `RAM_NEW` và ảnh của segment D0 đã bền. Hạn mức: `max(1, ram_segs × NEW_AREA_PCT / 100)` segment (chia nguyên).
-- **Vùng nóng:** hàng FIFO các segment `RAM_HOT` đã đóng. Hạn mức: phần còn lại.
-- **Bộ đệm đang mở:** một `RAM_NEW`, một `RAM_HOT`, một D0, và từ các chặng sau mỗi dòng SSD đang hoạt động một cái.
+- **New region:** a FIFO queue of closed segments. It holds `RAM_NEW` segments and the images of durable D0 segments. Limit: `max(1, ram_segs × NEW_AREA_PCT / 100)` segments (integer division).
+- **Hot region:** a FIFO queue of closed `RAM_HOT` segments. Limit: the remainder.
+- **Open buffers:** one `RAM_NEW`, one `RAM_HOT`, one D0, and, in the later stages, one for each active SSD stream.
 
-Cách đếm (INV-15):
+How to count (INV-15):
 
-- `ram_segs` đếm: segment `RAM_NEW` và `RAM_HOT` (đang mở và trong hàng), ảnh của segment D0 (đang mở và chưa bị đẩy), bộ đệm đang mở của các dòng C, D1, D2. Ảnh của một segment dòng C, D1, D2 đã đóng mà chưa ghi xong vẫn được đếm cho tới khi ảnh bị bỏ.
-- Không tính vào `ram_segs` và INV-15 (phần cố định ngoài ngân sách, mỗi shard tối đa một cái mỗi loại): bộ đệm dựng segment CKPT, bộ đệm đọc của việc thu hồi segment cache, bộ đệm đọc của bộ dọn, bộ đệm đọc lúc khởi động.
-- Một dòng SSD mở segment mới cần cả một segment SSD rỗi (mục 7.2) lẫn một segment RAM rỗi cho ảnh, trừ dòng CKPT. Thiếu một trong hai là không cấp được.
+- `ram_segs` counts: the `RAM_NEW` and `RAM_HOT` segments (open and in the queue), the images of D0 segments (open and not yet evicted), the open buffers of the C, D1, D2 streams. The image of a closed C, D1, D2 stream segment whose write has not finished is still counted until the image is dropped.
+- Not counted in `ram_segs` and INV-15 (a fixed part outside the budget, at most one of each kind per shard): the buffer that builds a CKPT segment, the read buffer for cache segment reclamation, the cleaner's read buffer, the read buffer used at startup.
+- An SSD stream that opens a new segment needs both a free SSD segment (section 7.2) and a free RAM segment for the image, except the CKPT stream. Missing either one means it cannot be given a segment.
 
-Việc đẩy:
+Eviction:
 
-- Khi số segment RAM rỗi xuống dưới `RAM_FREE_MIN`, việc đẩy chạy: lấy đầu hàng của vùng mới nếu vùng mới vượt hạn mức, ngược lại lấy đầu hàng của vùng nóng. Hàng được chọn để đẩy mà rỗng thì lấy hàng kia.
-- Không cấp được chỗ đích trong RAM thì bản ghi được xử lý như có `freq = 0`: bản ghi cache được nhận xuống SSD nếu đủ điều kiện, không thì bị bỏ; bản sao nóng thì ô về `home`; GET nguội thì không tạo bản chép trong RAM.
-- Số segment RAM rỗi bằng 0 mà cả hai hàng đều không có segment nào giải phóng được: đóng và ghi sớm bộ đệm dòng C có `fill` lớn nhất (bằng nhau thì dòng có mã nhỏ hơn). `Write` phủ `[0, round_up(fill, BLOCK))`; segment thành `Sealed` với `fill` hiện có, và ảnh bị bỏ khi `WriteDone` về như ở mục 11.1 bước 4.
-- Ở chặng 3 (chưa có đường đọc SSD), bộ đẩy bỏ qua ảnh D0 trong hàng vùng mới.
-- Đẩy khẩn: khi một lệnh không cấp được segment RAM, lõi đẩy trọn một segment ngay trong `handle` rồi thử lại một lần. Nếu việc đẩy theo `tick` đang dở một segment thì đẩy khẩn làm tiếp chính segment đó tới hết rồi mới xét segment kế trong hàng. Segment còn bản ghi có khoá đang bị giữ thì bị bỏ qua, và đẩy khẩn thử segment kế trong hàng. Không giải phóng được segment nào thì lệnh nhận `ERR_FULL`.
+- When the number of free RAM segments falls below `RAM_FREE_MIN`, eviction runs: take the head of the new region's queue if the new region exceeds its limit, otherwise take the head of the hot region's queue. If the queue chosen for eviction is empty, take the other queue.
+- If no destination space can be given in RAM, the record is handled as if it had `freq = 0`: a cache record is admitted to the SSD if it qualifies, otherwise it is dropped; a hot copy has its slot point back to `home`; a cold GET does not create a copy in RAM.
+- The number of free RAM segments is 0 and neither queue has any segment that can be released: close and write early the C stream buffer with the largest `fill` (if equal, the stream with the smaller ID). The `Write` covers `[0, round_up(fill, BLOCK))`; the segment becomes `Sealed` with the `fill` it has, and the image is dropped when `WriteDone` returns, as in section 11.1 step 4.
+- In stage 3 (no SSD read path yet), the evictor skips D0 images in the new region's queue.
+- Urgent eviction: when a command cannot be given a RAM segment, the core evicts one whole segment right inside `handle` and then tries once more. If eviction by `tick` is in the middle of a segment, urgent eviction continues with that same segment to the end before considering the next segment in the queue. A segment that still has records whose lock is held is skipped, and urgent eviction tries the next segment in the queue. If no segment can be released, the command gets `ERR_FULL`.
 
-### 8.2 Bộ đếm đọc
+### 8.2 Read counter
 
-- Bản ghi mới ghi có `freq = 0`. Nếu băm của key có trong bộ lọc "vừa bị bỏ" thì `freq = 1`.
-- Mỗi lần GET trúng, `freq` tăng 1, tối đa `FREQ_MAX`.
-- Bản ghi được chép sang nơi khác nhận `freq` theo bảng ở 8.3 và 8.4.
-- `replace` giữ nguyên `freq` cũ của ô, nên lệnh ghi phải đặt lại: PUT nhóm cache đặt theo gạch đầu dòng thứ nhất (mục 9.2); bước cài đặt của lệnh bền đặt `freq` bằng 0 (mục 9.3).
+- A newly written record has `freq = 0`. If the hash of the key is in the "recently dropped" filter, then `freq = 1`.
+- Each GET hit increases `freq` by 1, up to `FREQ_MAX`.
+- A record copied elsewhere gets `freq` according to the tables in 8.3 and 8.4.
+- `replace` keeps the slot's old `freq`, so the write must set it again: a cache class PUT sets it according to the first bullet (section 9.2); the install step of a durable command sets `freq` to 0 (section 9.3).
 
-### 8.3 Đẩy một segment khỏi vùng mới
+### 8.3 Evicting a segment from the new region
 
-Duyệt bản ghi theo `formats.md` mục 7.4. Với mỗi bản ghi, tra chỉ mục. Bản ghi còn sống khi có ô trỏ đúng địa chỉ của nó.
+Walk the records under `formats.md` section 7.4. For each record, look up the index. A record is live when a slot points at exactly its address.
 
-**Segment `RAM_NEW`** (bản ghi cache, chưa có trên SSD):
+**`RAM_NEW` segment** (cache records, not yet on the SSD):
 
-| Điều kiện, xét từ trên xuống | Xử lý |
+| Condition, checked from top to bottom | Handling |
 |---|---|
-| Còn sống và khoá của nó đang bị giữ | Để lại; segment chưa được giải phóng, xét lại ở tick sau |
-| Không còn sống | Bỏ qua |
-| Đã hết hạn | Gỡ ô |
-| `freq = 0` | Gỡ ô, ghi băm vào bộ lọc "vừa bị bỏ" |
-| `freq >= 2` | Chép sang vùng nóng, `freq` mới bằng 1 |
-| `freq = 1`, kho có SSD, hạn còn lại từ `MIN_SSD_TTL` hoặc không hạn | Nhận xuống dòng cache theo lớp TTL, `freq` mới bằng 0 (mục 11) |
-| `freq = 1`, các trường hợp còn lại | Gỡ ô, ghi băm vào bộ lọc |
+| Live and its lock is held | Leave it; the segment is not released yet, consider it again on the next tick |
+| Not live | Skip |
+| Expired | Remove the slot |
+| `freq = 0` | Remove the slot, write the hash into the "recently dropped" filter |
+| `freq >= 2` | Copy to the hot region, new `freq` is 1 |
+| `freq = 1`, store has SSD, remaining expiry at least `MIN_SSD_TTL` or no expiry | Admit to the cache stream by TTL class, new `freq` is 0 (section 11) |
+| `freq = 1`, all other cases | Remove the slot, write the hash into the filter |
 
-Bản ghi có `freq >= 2` mà không cấp được segment `RAM_HOT` thì được xử lý theo hai dòng cuối của bảng ở mục 8.4.
+A record with `freq >= 2` for which no `RAM_HOT` segment can be given is handled under the last two rows of the table in section 8.4.
 
-**Ảnh của segment D0** (bản ghi bền, đã có trên SSD):
+**Image of a D0 segment** (durable records, already on the SSD):
 
-| Điều kiện, xét từ trên xuống | Xử lý |
+| Condition, checked from top to bottom | Handling |
 |---|---|
-| Còn sống và khoá của nó đang bị giữ | Để lại; segment chưa được giải phóng, xét lại ở tick sau |
-| Còn sống và `freq >= 2` | Chép sang vùng nóng làm bản sao nóng: bật cờ bản sao, `home` là địa chỉ hiện tại, `freq` mới bằng 1. Ô trỏ sang bản sao |
-| Còn lại | Không làm gì |
+| Live and its lock is held | Leave it; the segment is not released yet, consider it again on the next tick |
+| Live and `freq >= 2` | Copy to the hot region as a hot copy: set the copy flag, `home` is the current address, new `freq` is 1. The slot points to the copy |
+| Otherwise | Do nothing |
 
-Sau đó bỏ ảnh. Segment D0 vẫn nằm trên SSD; các ô trỏ vào nó giờ là ô nguội. Ảnh của segment D0 có thể chứa phần rách còn sót sau một lần crash; việc duyệt nhảy qua nó như ở mục 7.4.
+After that, drop the image. The D0 segment stays on the SSD; the slots pointing into it are now cold slots. The image of a D0 segment may contain a torn remainder left after a crash; the walk jumps over it as in section 7.4.
 
-Ở chặng 3 ảnh D0 không được đẩy (mục 8.1). RAM hết chỗ thì PUT bền nhận `ERR_FULL`.
+In stage 3 the D0 image is not evicted (section 8.1). When RAM is full, a durable PUT gets `ERR_FULL`.
 
-### 8.4 Đẩy một segment khỏi vùng nóng
+### 8.4 Evicting a segment from the hot region
 
-| Điều kiện, xét từ trên xuống | Xử lý |
+| Condition, checked from top to bottom | Handling |
 |---|---|
-| Còn sống và khoá của nó đang bị giữ | Để lại; segment chưa được giải phóng, xét lại ở tick sau |
-| Không còn sống | Bỏ qua |
-| Đã hết hạn | Gỡ ô |
-| `freq >= 1` | Chép sang segment `RAM_HOT` đang mở, `freq` giảm 1, giữ nguyên `home` |
-| `freq = 0`, là bản sao nóng | Trỏ ô về `home`, `freq` bằng 0. `span` được tính lại cho bản gốc: `span_of(offset của home, total_len của bản sao − 8)`. Không ghi gì |
-| `freq = 0`, bản ghi cache, kho có SSD, hạn còn lại từ `MIN_SSD_TTL` hoặc không hạn | Nhận xuống dòng cache theo lớp TTL (mục 11) |
-| `freq = 0`, còn lại | Gỡ ô, ghi băm vào bộ lọc |
+| Live and its lock is held | Leave it; the segment is not released yet, consider it again on the next tick |
+| Not live | Skip |
+| Expired | Remove the slot |
+| `freq >= 1` | Copy to the open `RAM_HOT` segment, `freq` decreases by 1, keep `home` unchanged |
+| `freq = 0`, is a hot copy | Point the slot back to `home`, `freq` becomes 0. `span` is recomputed for the original: `span_of(offset of home, total_len of the copy − 8)`. Write nothing |
+| `freq = 0`, cache record, store has SSD, remaining expiry at least `MIN_SSD_TTL` or no expiry | Admit to the cache stream by TTL class (section 11) |
+| `freq = 0`, otherwise | Remove the slot, write the hash into the filter |
 
-- Dòng "`freq = 0`, là bản sao nóng" chỉ gặp ở nhóm bền: nhóm cache không có bản sao nóng (mục 9.1 bước 8).
-- Bản sao nóng đã hết hạn bị gỡ ô thì bản gốc ở `home` của nó cũng không còn sống.
-- Vì `freq` giảm mỗi lượt, một bản ghi không được đọc được chép lại tối đa ba lần; nó rời vùng nóng chậm nhất ở lượt đẩy thứ tư.
+- The row "`freq = 0`, is a hot copy" occurs only in the durable class: the cache class has no hot copies (section 9.1 step 8).
+- When an expired hot copy has its slot removed, the original at its `home` is no longer live either.
+- Because `freq` decreases on every pass, a record that is not read is copied back at most three times; it leaves the hot region at the fourth eviction pass at the latest.
 
-Bộ đếm của hai mục 8.3 và 8.4: gỡ ô vì hết hạn tăng `ram_drop_expired`; gỡ ô vì `freq` thấp hoặc vì kho không có SSD tăng `ram_drop_cold`; gỡ ô vì hạn còn lại dưới `MIN_SSD_TTL` tăng `ram_drop_short_ttl`; không cấp được segment cho dòng C tăng `ram_drop_no_space`; chép một bản ghi từ vùng mới sang vùng nóng tăng `ram_to_hot`; nhận xuống dòng C tăng `ram_to_ssd`.
+Counters for sections 8.3 and 8.4: removing a slot because of expiry increases `ram_drop_expired`; removing a slot because of low `freq` or because the store has no SSD increases `ram_drop_cold`; removing a slot because the remaining expiry is below `MIN_SSD_TTL` increases `ram_drop_short_ttl`; failing to give a segment to the C stream increases `ram_drop_no_space`; copying a record from the new region to the hot region increases `ram_to_hot`; admitting to the C stream increases `ram_to_ssd`.
 
-### 8.5 Bộ lọc "vừa bị bỏ"
+### 8.5 The "recently dropped" filter
 
-Mảng `GHOST_SLOTS` số `u32`. Vị trí: `hm % GHOST_SLOTS`. Giá trị lưu: `(tag << 16) | (hs)`, và 0 nghĩa là rỗng (nếu giá trị tính ra bằng 0 thì lưu 1). Ghi đè khi trùng vị trí. Trúng khi giá trị bằng nhau. Bộ lọc chỉ ảnh hưởng tới hiệu năng, không ảnh hưởng tới tính đúng.
+An array of `GHOST_SLOTS` values of type `u32`. Position: `hm % GHOST_SLOTS`. Stored value: `(tag << 16) | (hs)`, and 0 means empty (if the computed value is 0, store 1). Overwrite on position collision. A hit is when the values are equal. The filter affects only performance, not correctness.
 
-## 9. Đường đi của từng thao tác
+## 9. The path of each operation
 
-Mọi thao tác bắt đầu bằng: kiểm giới hạn độ dài, tính băm, kiểm shard, kiểm khoá theo key.
+Every operation starts with: check the length limits, compute the hash, check the shard, check the per-key lock.
 
-Hạn: `expire_at` của một lệnh PUT tính từ thời gian của kho lúc request tới shard (mục 4.1, 6.3): `wall + ttl_s` với phép cộng bão hoà khi `ttl_s > 0`, ngược lại 0. Một bản ghi hết hạn khi `expire_at` khác 0 và `expire_at <= wall` tại lúc xét. GET xét hạn trong chính lần `handle` phát `Reply`.
+Expiry: the `expire_at` of a PUT is computed from the store time at which the request reached the shard (sections 4.1, 6.3): `wall + ttl_s` with saturating addition when `ttl_s > 0`, otherwise 0. A record has expired when `expire_at` is not 0 and `expire_at <= wall` at the moment it is checked. GET checks expiry in the same `handle` call that emits `Reply`.
 
-### 9.1 GET (chặng 2; phần nguội ở chặng 4)
+### 9.1 GET (stage 2; cold part in stage 4)
 
-1. Lấy các ô ứng viên.
-2. Với mỗi ứng viên có bản ghi trong RAM: so key. Khớp thì: nếu hết hạn, gỡ ô và trả `NOT_FOUND`; ngược lại tăng `freq` và trả value.
-3. Không ứng viên nào trong RAM khớp, và không còn ứng viên nguội: trả `NOT_FOUND`.
-4. Còn ứng viên nguội: giữ khoá, phát `Read` cho ứng viên nguội đầu tiên theo thứ tự duyệt và ghi nhớ địa chỉ của nó (`cur`). Độ dài đọc là `(span + 1) * BLOCK`, bắt đầu ở khối chứa bản ghi.
-5. Khi `ReadDone` về, ô ứng viên chắc chắn còn nguyên (mục 6.3).
-6. Kiểm bản ghi theo `formats.md` mục 6. Bản ghi hỏng hoặc `ReadDone` mang lỗi: đọc lại ứng viên đó đúng một lần (mục 18). Lần đọc lại vẫn hỏng: nhóm cache thì gỡ ô và coi như không khớp; nhóm bền thì giữ nguyên ô, coi như không khớp, và ghi nhớ rằng thao tác đã gặp một ứng viên hỏng.
-7. So key (mục 6.2). Không khớp thì sang ứng viên nguội kế tiếp, tức ứng viên nguội đầu tiên đứng sau ô có địa chỉ `cur` theo thứ tự duyệt, rồi phát `Read` cho nó như ở bước 4. Ở nhánh gỡ ô của bước 6, ứng viên kế tiếp được xác định trước khi gỡ. Hết ứng viên: GET nhóm bền đã gặp ứng viên hỏng thì trả `ERR_CORRUPT`, ngược lại trả `NOT_FOUND`; nhả khoá.
-8. Khớp: xét hạn như bước 2. Tăng `freq`. Nếu `freq` sau khi tăng từ 2 trở lên thì bản ghi được chép vào vùng nóng:
-   - Bản ghi bền được chép thành bản sao nóng: bật cờ bản sao, `home` là địa chỉ trên SSD. Ô trỏ sang bản sao, `freq` bằng 1.
-   - Bản ghi cache được chép như một bản ghi cache thường (không có cờ bản sao, không có `home`). Ô trỏ sang bản mới với `freq` bằng 1. Bản trên SSD thành rác.
-   - Không cấp được segment `RAM_HOT` thì không chép; ô giữ nguyên địa chỉ (mục 8.1).
-9. Trả value, nhả khoá.
+1. Get the candidate slots.
+2. For each candidate whose record is in RAM: compare the key. On a match: if it has expired, remove the slot and return `NOT_FOUND`; otherwise increase `freq` and return the value.
+3. No candidate in RAM matches, and no cold candidate remains: return `NOT_FOUND`.
+4. A cold candidate remains: hold the lock, emit `Read` for the first cold candidate in walk order and remember its address (`cur`). The read length is `(span + 1) * BLOCK`, starting at the block that holds the record.
+5. When `ReadDone` returns, the candidate slot is certain to be unchanged (section 6.3).
+6. Check the record under `formats.md` section 6. A corrupt record or a `ReadDone` that carries an error: read that candidate again exactly once (section 18). If the second read is still bad: for the cache class, remove the slot and treat it as no match; for the durable class, leave the slot unchanged, treat it as no match, and remember that the operation has met a bad candidate.
+7. Compare the key (section 6.2). If it does not match, go to the next cold candidate, that is, the first cold candidate after the slot with address `cur` in walk order, and emit `Read` for it as in step 4. In the slot-removal branch of step 6, the next candidate is determined before the removal. Out of candidates: a durable class GET that met a bad candidate returns `ERR_CORRUPT`, otherwise it returns `NOT_FOUND`; release the lock.
+8. On a match: check expiry as in step 2. Increase `freq`. If `freq` after the increase is 2 or more, the record is copied into the hot region:
+   - A durable record is copied as a hot copy: set the copy flag, `home` is the address on the SSD. The slot points to the copy, `freq` is 1.
+   - A cache record is copied as an ordinary cache record (no copy flag, no `home`). The slot points to the new copy with `freq` 1. The version on the SSD becomes garbage.
+   - If no `RAM_HOT` segment can be given, do not copy; the slot keeps its address (section 8.1).
+9. Return the value, release the lock.
 
-### 9.2 PUT nhóm cache (chặng 2)
+### 9.2 Cache class PUT (stage 2)
 
-PUT bị từ chối không để lại dấu vết (D-22), nên mọi thứ có thể từ chối nó chạy trước khi trạng thái đổi.
+A rejected PUT leaves no trace (D-22), so everything that can reject it runs before any state changes.
 
-1. Chỉ đọc: tìm ô cũ của chính key trong các ứng viên; xem segment `RAM_NEW` đang mở, hoặc một segment RAM rỗi, có đủ chỗ cho bản ghi không. Không đủ thì tìm segment mà đẩy khẩn (mục 8.1) sẽ giải phóng; không có segment nào thì trả `ERR_FULL`.
-2. Key chưa có ô thì chèn một ô với địa chỉ giữ chỗ (một địa chỉ không bản ghi nào bắt đầu ở đó). `IndexFull` thì trả `ERR_FULL`.
-3. Chạy đẩy khẩn nếu bước 1 cần. Nối bản ghi vào segment `RAM_NEW` đang mở. Đầy thì đóng nó, đưa vào hàng vùng mới, mở segment mới.
-4. Duyệt ứng viên theo bảng 6.2. Ô cũ của chính key (nếu thấy trong RAM) bị thay bằng địa chỉ mới. Mọi ô cache nguội cùng tag bị gỡ. Ô giữ chỗ nhận địa chỉ mới. Đẩy khẩn vừa gỡ ô cũ của chính key thì chèn ô mới; việc gỡ đó đã để lại chỗ trong chuỗi. Đặt `freq` của ô theo mục 8.2 (0, hoặc 1 nếu trúng bộ lọc).
-5. Trả `OK`.
+1. Read only: find the old slot of the key itself among the candidates; see whether the open `RAM_NEW` segment, or a free RAM segment, has enough room for the record. If not, look for a segment that urgent eviction (section 8.1) would release; if there is none, return `ERR_FULL`.
+2. If the key has no slot yet, insert a slot with a placeholder address (an address at which no record starts). `IndexFull`: return `ERR_FULL`.
+3. Run urgent eviction if step 1 needs it. Append the record to the open `RAM_NEW` segment. If it is full, close it, put it in the new region's queue, and open a new segment.
+4. Walk the candidates by the table in 6.2. The old slot of the key itself (if found in RAM) is replaced by the new address. Every cold cache slot with the same tag is removed. The placeholder slot receives the new address. If urgent eviction has just removed the old slot of the key itself, insert the new slot; that removal has left room in the chain. Set the slot's `freq` according to section 8.2 (0, or 1 on a filter hit).
+5. Return `OK`.
 
-Không có I/O.
+No I/O.
 
-### 9.3 PUT nhóm bền (chặng 3; phần đọc xác minh ở chặng 4)
+### 9.3 Durable class PUT (stage 3; verification read in stage 4)
 
-1. Kiểm ngưỡng nhận lệnh (mục 7.2). Giữ khoá. Nối bản ghi vào đuôi D0 (mục 10); LSN chỉ được cấp khi nối thành công. Không nối được thì trả `ERR_FULL` và nhả khoá.
-2. Xác minh: duyệt ứng viên nhóm bền. Ứng viên trong RAM thì so key ngay. Ứng viên nguội thì phát `Read` cho từng cái. Kết quả là "bản cũ ở địa chỉ X" hoặc "không có bản cũ".
-3. Chờ cả hai: commit phủ LSN của bản ghi, và xác minh xong.
-4. Cài đặt: có bản cũ thì `replace` ô của nó sang địa chỉ mới; không có thì `insert`. `freq` của ô bằng 0. Ô của bản cũ chắc chắn còn trỏ đúng địa chỉ đã xác minh (mục 6.3). Nếu bản cũ là bản sao nóng thì bản gốc ở `home` của nó chết theo, và `rec_live` của segment chứa bản gốc giảm.
-5. Ghi LSN vào tập đã cài đặt (mục 12.2; mốc cài đặt: từ chặng 6). Trả `OK`. Nhả khoá.
+1. Check the admission threshold (section 7.2). Hold the lock. Append the record to the D0 tail (section 10); an LSN is assigned only when the append succeeds. If it cannot be appended, return `ERR_FULL` and release the lock.
+2. Verify: walk the durable class candidates. For a candidate in RAM, compare the key immediately. For a cold candidate, emit `Read` for each one. The result is either "old version at address X" or "no old version".
+3. Wait for both: the commit covering the record's LSN, and the verification finished.
+4. Install: if there is an old version, `replace` its slot with the new address; if not, `insert`. The slot's `freq` is 0. The slot of the old version is certain to still point at the verified address (section 6.3). If the old version is a hot copy, the original at its `home` dies with it, and the `rec_live` of the segment holding the original decreases.
+5. Record the LSN in the installed set (section 12.2; install mark: from stage 6). Return `OK`. Release the lock.
 
-Ô nhóm bền chỉ được tạo ở bước 4, tức là sau khi bản ghi đã bền (INV-18).
+A durable class slot is created only in step 4, that is, after the record has become durable (INV-18).
 
-Lần đọc xác minh hỏng (bản ghi không hợp lệ hoặc `ReadDone` mang lỗi) được đọc lại đúng một lần (mục 18). Lần đọc lại vẫn hỏng thì ứng viên đó được coi là bản cũ của key: nó sẽ bị thay hoặc gỡ, và lệnh vẫn trả `OK`. Thao tác chỉ ghi nhớ một địa chỉ bản cũ (`found`), theo ba quy tắc:
+A bad verification read (an invalid record or a `ReadDone` that carries an error) is read again exactly once (section 18). If the second read is still bad, that candidate is treated as the old version of the key: it will be replaced or removed, and the command still returns `OK`. The operation remembers only one old-version address (`found`), under three rules:
 
-- Ứng viên khớp key luôn là `found`.
-- Ứng viên hỏng là `found` khi `found` còn trống.
-- Ứng viên hỏng không được làm `found` (vì `found` đã có), hoặc phải nhường `found` cho một ứng viên khớp key, thì bị gỡ ô ngay. Thao tác đang giữ khoá nên được phép gỡ ô thuộc khoá (mục 6.3).
+- A candidate that matches the key is always `found`.
+- A bad candidate is `found` when `found` is still empty.
+- A bad candidate that cannot become `found` (because `found` is already set), or that must yield `found` to a candidate matching the key, has its slot removed immediately. The operation holds the lock, so it is allowed to remove slots that belong to the lock (section 6.3).
 
 ### 9.4 DELETE
 
-**Nhóm cache (chặng 2):** gỡ ô của key nếu thấy trong RAM, gỡ mọi ô cache nguội cùng tag. Trả `OK`. Không ghi gì.
+**Cache class (stage 2):** remove the key's slot if found in RAM, and remove every cold cache slot with the same tag. Return `OK`. Write nothing.
 
-**Nhóm bền (chặng 3, 4):** như PUT bền, với bản ghi xoá (`flags` bit 1, không có value). Ngưỡng nhận lệnh ở bước 1 là `RESERVE_DELETE` (mục 7.2). Ở bước cài đặt: có bản cũ thì `remove`, không thì không làm gì. Ngoài trường hợp `ERR_FULL` ở bước 1, DELETE bền trả `OK` dù key có tồn tại hay không.
+**Durable class (stages 3, 4):** the same as a durable PUT, with a delete record (`flags` bit 1, no value). The admission threshold in step 1 is `RESERVE_DELETE` (section 7.2). In the install step: if there is an old version, `remove`; otherwise do nothing. Apart from the `ERR_FULL` case in step 1, a durable DELETE returns `OK` whether or not the key exists.
 
-### 9.5 Bảng thao tác đang chờ
+### 9.5 Pending operation table
 
-Hiện thực: chặng 3 (`GetCold` và các lần đọc từ chặng 4).
+Implemented in: stage 3 (`GetCold`, and the reads from stage 4).
 
 ```rust
 enum Pending {
-    Queued   { conn, req_id, op, arrived: Time },                       // đang xếp hàng sau một khoá
+    Queued   { conn, req_id, op, arrived: Time },                       // queued behind a lock
     GetCold  { conn, req_id, probe, key, cur: Addr, reread: bool, bad_seen: bool, arrived: Time },
     WriteDur { conn, req_id, probe, key, is_delete, lsn, new_addr, verify: Verify, committed: bool, arrived: Time },
-    Replay   { probe, key, is_delete, lsn, new_addr, verify: Verify },  // chỉ khi khôi phục
+    Replay   { probe, key, is_delete, lsn, new_addr, verify: Verify },  // only during recovery
 }
 enum Verify { Pending { waiting: u32, found: Option<Addr> }, Done { old: Option<Addr> } }
 ```
 
-- Bảng là một slab: `Vec<Option<Pending>>` kèm danh sách chỉ số rỗi. `OpId` là chỉ số 32 bit cộng số thế hệ 32 bit.
-- `arrived` là `Time` lúc request tới shard. Hạn của PUT tính từ đó (mục 6.3).
-- `GetCold`: `cur` là địa chỉ ứng viên nguội đang được đọc. Ứng viên kế tiếp là ứng viên nguội đầu tiên đứng sau ô có địa chỉ `cur` theo thứ tự duyệt. `reread` ghi nhận đã đọc lại một lần cho ứng viên hiện tại. `bad_seen` ghi nhận thao tác đã gặp một ứng viên vẫn hỏng sau khi đọc lại (mục 9.1 bước 6, 7).
-- `Verify`: `waiting` là số `Read` xác minh chưa về; `found` là địa chỉ bản cũ tìm được tới lúc này (mục 9.3); `old` là kết quả cuối, dùng ở bước cài đặt.
-- `Replay` đi qua cùng bước xác minh và cài đặt, không có bước commit và không trả lời ai. Bản ghi đã hết hạn được áp dụng như một bản ghi xoá (mục 13.2).
-- Kết quả xác minh và `cur` còn đúng cho tới khi thao tác chạy tiếp, nhờ quy tắc ở mục 6.3 (INV-24).
-- Bảng I/O đang chờ (`IoTable`, module `io`) cũng là slab. Mỗi mục ghi mục đích (`IoPurpose`): ghi commit, sync commit, đọc khi khởi động, ghi và sync superblock, đọc cho GET, đọc xác minh, ghi segment, đọc cho việc nền, ghi và sync checkpoint.
-- Mục I/O của một lần đọc xác minh ghi địa chỉ ứng viên và việc nó có phải lần đọc lại hay không.
-- Khi `ConnClosed` tới, thao tác đang chờ của kết nối đó vẫn chạy tới cùng. Chỉ có `Reply` bị bỏ.
+- The table is a slab: a `Vec<Option<Pending>>` with a list of free indexes. `OpId` is a 32-bit index plus a 32-bit generation number.
+- `arrived` is the `Time` at which the request reached the shard. The expiry of a PUT is computed from it (section 6.3).
+- `GetCold`: `cur` is the address of the cold candidate being read. The next candidate is the first cold candidate after the slot with address `cur` in walk order. `reread` records that one reread has been done for the current candidate. `bad_seen` records that the operation has met a candidate that was still bad after the reread (section 9.1 steps 6, 7).
+- `Verify`: `waiting` is the number of verification `Read`s that have not returned; `found` is the old-version address found so far (section 9.3); `old` is the final result, used in the install step.
+- `Replay` goes through the same verification and install steps, with no commit step, and replies to nobody. An expired record is applied as a delete record (section 13.2).
+- The verification results and `cur` stay correct until the operation resumes, thanks to the rule in section 6.3 (INV-24).
+- The pending I/O table (`IoTable`, module `io`) is also a slab. Each entry records the purpose (`IoPurpose`): commit write, commit sync, read at startup, superblock write and sync, read for GET, verification read, segment write, read for a background task, checkpoint write and sync.
+- The I/O entry of a verification read records the candidate's address and whether it is a reread.
+- When `ConnClosed` arrives, the pending operations of that connection still run to the end. Only the `Reply` is dropped.
 
-## 10. Commit log D0
+## 10. D0 commit log
 
-Hiện thực: chặng 3.
+Implemented in: stage 3.
 
-### 10.1 Nối bản ghi
+### 10.1 Appending a record
 
-- Segment D0 đang mở có ảnh `Mutable`. Phần đầu segment được ghi vào ảnh lúc mở: `next_seg` đã đặt trước, `chain_seq` bằng `chain_seq` của segment D0 trước cộng 1 (segment D0 đầu tiên của kho là 1), `epoch` hiện tại.
-- Phần đầu của mọi segment D0, kể cả segment đầu tiên của kho, xuống đĩa cùng lần commit đầu tiên vào segment đó.
-- Bản ghi nối tại `fill` và mang `epoch` hiện tại. LSN chỉ được cấp khi nối thành công.
-- Nếu `fill + total_len > SEG_SIZE` thì đóng segment hiện tại, chuyển sang segment đã đặt trước, đặt trước segment kế tiếp nữa, rồi nối ở offset 64.
-- Mở segment đã đặt trước mà không đặt trước được segment kế tiếp thì không mở: segment hiện tại giữ nguyên, bản ghi không được nối, và lệnh nhận `ERR_FULL`.
-- Khi D0 chưa có segment đang mở (kho vừa tạo, hoặc sau một lần mở kho mà segment chứa đuôi chưa có phần đầu hợp lệ, mục 13.2), segment sẽ nhận bản ghi kế tiếp đang ở trạng thái `Reserved`. Lần nối đầu tiên mở nó theo đúng các quy tắc trên.
-- Epoch của bản ghi: bản ghi bền mới mang `epoch` của lần chạy hiện tại. Bản ghi cache ghi `epoch` hiện tại. Bản chép của bộ dọn giữ nguyên `epoch` gốc.
+- The open D0 segment has a `Mutable` image. The segment header is written into the image when it is opened: the reserved `next_seg`, `chain_seq` equal to the `chain_seq` of the previous D0 segment plus 1 (the first D0 segment of the store is 1), and the current `epoch`.
+- The header of every D0 segment, including the first segment of the store, goes to disk together with the first commit into that segment.
+- A record is appended at `fill` and carries the current `epoch`. An LSN is assigned only when the append succeeds.
+- If `fill + total_len > SEG_SIZE`, close the current segment, switch to the reserved segment, reserve the next segment after it, and then append at offset 64.
+- If, when opening the reserved segment, the next segment cannot be reserved, do not open it: the current segment stays as it is, the record is not appended, and the command gets `ERR_FULL`.
+- When D0 has no open segment (the store has just been created, or after a store open in which the segment holding the tail has no valid header, section 13.2), the segment that will receive the next record is in state `Reserved`. The first append opens it under the rules above.
+- Epoch of a record: a new durable record carries the `epoch` of the current run. A cache record writes the current `epoch`. A copy made by the cleaner keeps the original `epoch`.
 
-### 10.2 Một lần commit
+### 10.2 One commit
 
-Mỗi shard chỉ có một commit đang chạy tại một thời điểm.
+Each shard has only one commit running at a time.
 
-1. Điều kiện bắt đầu: không có commit đang chạy, và có ít nhất một bản ghi chưa nộp.
-2. Với mỗi segment có byte chưa nộp: chép đoạn `[flushed, round_up(fill, BLOCK))` sang một bộ đệm mới, phát `Write`. Đặt `flushed` bằng đầu trên của đoạn. Với segment đang mở, đặt luôn `fill = flushed`, tức là bản ghi kế tiếp bắt đầu ở một khối mới.
-3. Ghi nhớ LSN cuối của lô.
-4. Khi mọi `WriteDone` của lô về: phát `Sync`.
-5. Khi `SyncDone` về: `durable_lsn` bằng LSN cuối của lô; `durable` của các segment bằng `flushed` lúc nộp. Đánh dấu "đã commit" cho mọi thao tác có LSN không lớn hơn `durable_lsn`. Nếu còn bản ghi chưa nộp thì bắt đầu commit kế tiếp ngay.
+1. Start condition: no commit is running, and there is at least one record not yet submitted.
+2. For each segment with bytes not yet submitted: copy the range `[flushed, round_up(fill, BLOCK))` into a new buffer and emit `Write`. Set `flushed` to the upper end of the range. For the open segment, also set `fill = flushed`, so the next record starts in a new block.
+3. Remember the last LSN of the batch.
+4. When every `WriteDone` of the batch has returned: emit `Sync`.
+5. When `SyncDone` returns: `durable_lsn` becomes the last LSN of the batch; `durable` of the segments becomes the `flushed` at submission. Mark "committed" for every operation whose LSN is not greater than `durable_lsn`. If records not yet submitted remain, start the next commit immediately.
 
-Bất kỳ lỗi nào ở bước 4 hoặc 5: phát `Fatal`.
+Any error in step 4 or 5: emit `Fatal`.
 
-Ba điều suy ra từ bước 1 và 2:
+Three things follow from steps 1 and 2:
 
-- Trong một lần chạy, một khối đã nộp không bao giờ được nộp lại (INV-10). Phần đệm cuối lô là byte 0, và trình duyệt segment nhảy qua nó.
-- Bản ghi đầu tiên của mỗi lô nằm ở đầu một khối, hoặc ở offset 64 của một segment vừa mở. Luật chạy lại ở `formats.md` mục 7.6 dựa vào điều này.
-- Lô lớn dần theo tải: bản ghi tới trong lúc một commit đang chạy sẽ vào lô kế tiếp.
+- Within one run, a submitted block is never submitted again (INV-10). The padding at the end of a batch is 0 bytes, and the segment walker jumps over it.
+- The first record of each batch lies at the start of a block, or at offset 64 of a freshly opened segment. The replay rule in `formats.md` section 7.6 relies on this.
+- Batches grow with load: records arriving while a commit is running go into the next batch.
 
-### 10.3 Sau khi một segment D0 đã bền hết
+### 10.3 After a D0 segment is fully durable
 
-Ảnh chuyển sang `Frozen` và vào cuối hàng vùng mới. Ở chặng 3 ảnh nằm trong hàng nhưng không bị đẩy (mục 8.1).
+The image changes to `Frozen` and goes to the end of the new region's queue. In stage 3 the image sits in the queue but is not evicted (section 8.1).
 
-## 11. Dòng cache trên SSD
+## 11. Cache stream on the SSD
 
-Hiện thực: chặng 5.
+Implemented in: stage 5.
 
-### 11.1 Nhận vào
+### 11.1 Admission
 
-Việc đẩy khỏi RAM (mục 8.3, 8.4) quyết định bản ghi nào được nhận. Khi nhận:
+Evicting from RAM (sections 8.3, 8.4) decides which records are admitted. On admission:
 
-1. Tính hạn còn lại, chọn dòng theo `formats.md` mục 7.3.
-2. Nối bản ghi vào bộ đệm của segment đang mở của dòng đó. Chưa có thì cấp một segment (mục 7.2, 8.1). Không cấp được thì bỏ bản ghi: gỡ ô và ghi băm vào bộ lọc "vừa bị bỏ", như dòng cuối của bảng ở mục 8.3; `ram_drop_no_space` tăng.
-3. Cập nhật ô sang địa chỉ mới, `freq` bằng 0. Cập nhật `max_expire` của segment.
-4. Bộ đệm đầy: đóng segment, chuyển ảnh sang `Frozen`, phát một `Write` cho cả segment. Không fsync. Ảnh ở lại RAM tới khi `WriteDone` về, sau đó bị bỏ.
+1. Compute the remaining expiry, and choose the stream by `formats.md` section 7.3.
+2. Append the record to the buffer of that stream's open segment. If there is none, allocate a segment (sections 7.2, 8.1). If it cannot be allocated, drop the record: remove the slot and write the hash into the "recently dropped" filter, like the last row of the table in section 8.3; `ram_drop_no_space` increases.
+3. Update the slot to the new address, `freq` is 0. Update the segment's `max_expire`.
+4. The buffer is full: close the segment, change the image to `Frozen`, and emit one `Write` for the whole segment. No fsync. The image stays in RAM until `WriteDone` returns, and is dropped after that.
 
-Bản ghi trong bộ đệm chưa ghi vẫn đọc được từ RAM. Mất nó khi crash là được phép.
+A record in a buffer that has not been written can still be read from RAM. Losing it in a crash is allowed.
 
-### 11.2 Hết hạn
+### 11.2 Expiry
 
-Segment đã đóng của C0 đến C6 có `max_expire <= wall` thì hết hạn. Nó được xử lý ngay trong `tick`, không chờ thiếu chỗ SSD (mục 15).
+A closed segment of C0 to C6 whose `max_expire <= wall` has expired. It is handled right inside `tick`, without waiting for SSD space to run short (section 15).
 
-- Segment dòng C chỉ được xét hết hạn hoặc bị đẩy sau khi `WriteDone` của nó đã về. Khi đó ảnh đã bị bỏ, nên việc duyệt luôn bắt đầu bằng một `Read` cả segment.
-- Xử lý: đọc segment, duyệt bản ghi, gỡ mọi ô còn trỏ vào nó, rồi đưa segment về `Free` và phát `Trim` (mục 7.3). Không ghi byte nào. `cseg_freed_expired` tăng.
-- Bản ghi còn sống mà khoá của nó đang bị giữ thì bị bỏ qua và được xét lại sau. Segment chỉ về `Free` sau khi mọi bản ghi như vậy đã được xử lý (mục 6.3).
-- Việc duyệt là đủ khi số bản ghi đã thăm bằng `rec_total` của segment. Thiếu thì theo mục 7.4.
+- A C stream segment is considered for expiry or eviction only after its `WriteDone` has returned. By then the image has been dropped, so the walk always starts with a `Read` of the whole segment.
+- Handling: read the segment, walk the records, remove every slot still pointing into it, then put the segment back to `Free` and emit `Trim` (section 7.3). Write no bytes. `cseg_freed_expired` increases.
+- A live record whose lock is held is skipped and considered again later. The segment goes to `Free` only after every such record has been handled (section 6.3).
+- The walk is sufficient when the number of records visited equals the segment's `rec_total`. If it falls short, follow section 7.4.
 
-### 11.3 Đẩy khi thiếu chỗ
+### 11.3 Eviction when space is short
 
-Khi số segment rỗi không lớn hơn `LOW_WATER`:
+When the number of free segments is not greater than `LOW_WATER`:
 
-1. Xử lý hết các segment đã hết hạn.
-2. Vẫn thiếu: lấy segment cache đã đóng có `seg_seq` nhỏ nhất trong mọi dòng C. Đọc nó. Bản ghi còn sống, chưa hết hạn, có `freq >= 1` được chép sang segment đang mở của dòng tương ứng với hạn còn lại hiện tại, `freq` giảm 1. Hạn còn lại dưới `MIN_SSD_TTL`: không chép, gỡ ô. Dừng chép khi lượng chép đạt `REINSERT_MAX_PCT` phần trăm của segment. Mọi ô còn lại trỏ vào segment bị gỡ. Segment về `Free`, kèm `Trim`. `cseg_freed_evicted` tăng; `cseg_reinsert_bytes` tăng theo số byte đã chép.
-3. Lặp tới khi số segment rỗi vượt `LOW_WATER + LOW_WATER_SLACK`, hoặc không còn segment cache đã đóng nào.
+1. Handle all the expired segments.
+2. Still short: take the closed cache segment with the smallest `seg_seq` across all C streams. Read it. A record that is live, not expired, and has `freq >= 1` is copied to the open segment of the stream matching its current remaining expiry, `freq` decreases by 1. Remaining expiry below `MIN_SSD_TTL`: do not copy, remove the slot. Stop copying when the amount copied reaches `REINSERT_MAX_PCT` percent of the segment. Every remaining slot pointing into the segment is removed. The segment goes to `Free`, with `Trim`. `cseg_freed_evicted` increases; `cseg_reinsert_bytes` increases by the number of bytes copied.
+3. Repeat until the number of free segments exceeds `LOW_WATER + LOW_WATER_SLACK`, or no closed cache segment remains.
 
-- Số segment rỗi ở mục này không tính segment `PendingFree`: chúng chỉ dùng lại được sau checkpoint kế tiếp.
-- Dòng đích không cấp được segment (mục 7.2) thì bản ghi không được chép và ô của nó bị gỡ.
-- Quy tắc về khoá và về số bản ghi đã thăm ở mục 11.2 áp nguyên cho bước 2.
+- The number of free segments in this section does not count `PendingFree` segments: they can be reused only after the next checkpoint.
+- If the target stream cannot be given a segment (section 7.2), the record is not copied and its slot is removed.
+- The rules about locks and about the number of records visited in section 11.2 apply unchanged to step 2.
 
 ## 12. Checkpoint
 
-Hiện thực: chặng 6. Bước 1 của mục 12.3, tập được trả, và điều kiện thứ tư của mục 12.1 có hiệu lực từ chặng 7. Định dạng: `formats.md` mục 9.
+Implemented in: stage 6. Step 1 of section 12.3, the returned set, and the fourth condition of section 12.1 take effect from stage 7. Format: `formats.md` section 9.
 
-### 12.1 Khi nào
+### 12.1 When
 
-Một checkpoint được kích hoạt khi một trong bốn điều kiện sau đúng:
+A checkpoint is triggered when one of the following four conditions holds:
 
-1. D0 đã ghi thêm `ckpt_d0_bytes` kể từ checkpoint trước.
-2. Đã quá `ckpt_max_interval_s` kể từ checkpoint trước và D0 có thay đổi.
-3. Tắt êm.
-4. Từ chặng 7, thiếu chỗ. Gọi `r` là số segment rỗi (tính như ở mục 7.2), `p` là số segment `PendingFree`, `d` là phần đệm (mục 7.2). Điều kiện này đúng khi một trong bốn dòng sau đúng:
+1. D0 has written another `ckpt_d0_bytes` since the previous checkpoint.
+2. More than `ckpt_max_interval_s` has passed since the previous checkpoint and D0 has changed.
+3. Clean shutdown.
+4. From stage 7, space is short. Let `r` be the number of free segments (counted as in section 7.2), `p` the number of `PendingFree` segments, `d` the margin (section 7.2). This condition holds when one of the four rows below holds:
 
-| Dòng | Số rỗi | Vế còn lại |
+| Row | Free count | Other condition |
 |---|---|---|
-| a | Bất kỳ | `p >= d` |
+| a | Any | `p >= d` |
 | b | `r <= RESERVE_PUT + d / CKPT_FREE_DIV` | `p >= d / CKPT_YIELD_DIV` |
 | c | `r <= RESERVE_PUT` | `p >= d / CKPT_URGENT_DIV` |
-| d | `r <= RESERVE_PUT + d / CKPT_FREE_DIV` | Bộ dọn không tiến được, và hoặc `p >= 1`, hoặc có segment bền `Sealed` chưa đủ điều kiện dọn chỉ vì `last_lsn` lớn hơn `ckpt_lsn` |
+| d | `r <= RESERVE_PUT + d / CKPT_FREE_DIV` | The cleaner cannot make progress, and either `p >= 1`, or a durable `Sealed` segment is not yet eligible for sweeping only because its `last_lsn` is greater than `ckpt_lsn` |
 
-- `ckpt_d0_bytes` và `ckpt_max_interval_s` lấy từ `ShardConfig`; mặc định là `CKPT_D0_BYTES` và `CKPT_MAX_INTERVAL_S`.
-- Các phép chia ở điều kiện 4 là chia nguyên. "Bộ dọn không tiến được" nghĩa là ở lượt thử gần nhất (bước 5 của mục 15) nó không chọn được segment nào để dọn (mục 14.1, 14.2), hoặc phải dừng giữa một segment vì dòng đích không cấp được segment. "Chưa đủ điều kiện dọn chỉ vì `last_lsn`" nghĩa là segment thoả mọi điều kiện khác ở mục 14.2.
-- Dòng b và c đòi một số segment `PendingFree` tối thiểu, vì mỗi checkpoint ghi lại cả chỉ mục (D-12). Chạy checkpoint chỉ để trả một hai segment làm lượng ghi tăng nhiều lần. Dòng a cần cho lúc hai nhóm cùng chạy: việc đẩy segment cache giữ số rỗi quanh `LOW_WATER`, nên dòng b và c không đúng, trong khi `PendingFree` vẫn tích lại.
-- Nếu chỉ có lệnh nhóm cache thì không có checkpoint định kỳ nào.
-- `Shutdown` tới khi một checkpoint định kỳ đang chạy: để nó xong rồi mới chạy checkpoint tắt êm.
+- `ckpt_d0_bytes` and `ckpt_max_interval_s` are taken from `ShardConfig`; the defaults are `CKPT_D0_BYTES` and `CKPT_MAX_INTERVAL_S`.
+- The divisions in condition 4 are integer divisions. "The cleaner cannot make progress" means that in its latest attempt (step 5 of section 15) it could not choose any segment to sweep (sections 14.1, 14.2), or had to stop in the middle of a segment because the target stream could not be given a segment. "Not yet eligible only because of `last_lsn`" means that the segment meets every other condition in section 14.2.
+- Rows b and c require a minimum number of `PendingFree` segments, because each checkpoint rewrites the whole index (D-12). Running a checkpoint just to return one or two segments multiplies the amount written several times. Row a is needed for when both classes are running: evicting cache segments keeps the free count around `LOW_WATER`, so rows b and c do not hold, while `PendingFree` keeps accumulating.
+- If there are only cache class commands, there is no periodic checkpoint.
+- `Shutdown` arriving while a periodic checkpoint is running: let it finish, and only then run the clean shutdown checkpoint.
 
-### 12.2 Mốc cài đặt
+### 12.2 Install mark
 
-Các thao tác bền cài đặt không theo đúng thứ tự LSN, vì lần đọc xác minh về lúc nào tuỳ ý.
+Durable operations install out of LSN order, because a verification read can return at any moment.
 
-- `installed`: `BTreeSet<Lsn>` các LSN đã cài đặt mà lớn hơn mốc.
-- `install_mark`: LSN lớn nhất sao cho mọi LSN không lớn hơn nó đều đã cài đặt. Sau mỗi lần cài đặt, đẩy mốc lên chừng nào LSN kế tiếp còn nằm trong `installed`.
-- Lõi giữ thêm một `BTreeMap<Lsn, Addr>` các LSN đã cấp mà chưa cài đặt, mỗi LSN kèm địa chỉ bản ghi của nó. Phần tử nhỏ nhất của bảng, nếu có, luôn là LSN `install_mark + 1`.
-- Luôn có `ckpt_lsn <= install_mark <= durable_lsn < next_lsn` (INV-11).
+- `installed`: a `BTreeSet<Lsn>` of the installed LSNs that are greater than the mark.
+- `install_mark`: the largest LSN such that every LSN not greater than it has been installed. After each install, advance the mark as long as the next LSN is in `installed`.
+- The core keeps one more `BTreeMap<Lsn, Addr>` of the LSNs that have been assigned but not yet installed, each LSN with the address of its record. The smallest element of the table, if any, is always LSN `install_mark + 1`.
+- Always `ckpt_lsn <= install_mark <= durable_lsn < next_lsn` (INV-11).
 
-### 12.3 Các bước
+### 12.3 Steps
 
-Checkpoint chạy rải qua nhiều `tick`. Trong lúc nó chạy, bộ dọn nghỉ.
+A checkpoint runs spread over many `tick`s. While it runs, the cleaner rests.
 
-1. Chờ D1 và D2 ghi và fsync xong mọi byte đã nối vào chúng (từ chặng 7). `Sync` của bước này chỉ được phát khi mọi `WriteDone` của D1 và D2 đã về.
-2. Ghi nhớ `ckpt_lsn = install_mark`. Ghi nhớ điểm chạy lại: địa chỉ của phần tử nhỏ nhất trong bảng các LSN chưa cài đặt (mục 12.2), tức bản ghi có LSN bằng `ckpt_lsn + 1`. Bảng rỗng thì điểm chạy lại là đuôi D0: `fill` của segment D0 đang mở; hoặc offset 64 của segment `Reserved` sẽ nhận bản ghi kế tiếp khi `fill` bằng `SEG_SIZE` hoặc khi D0 chưa có segment đang mở (mục 10.1). Ghi nhớ `replay_chain_seq`: `chain_seq` của segment chứa điểm chạy lại.
-3. Ghi nhớ danh sách segment đang `PendingFree` tại thời điểm này. Gọi là tập được trả.
-4. Chép chỉ mục theo trang chính, số trang tăng dần, mỗi `tick` tối đa `ckpt_pages_per_tick` trang chính. Một trang chính cùng toàn bộ ô tràn của 64 chuỗi bucket thuộc trang đó được chép trong một bước không bị chen (cùng một lần `tick`), bằng `export_page`. Áp ba quy tắc ghi ô ở `formats.md` mục 9.2 cho cả ô chính lẫn ô tràn, rồi nối mục loại 1 và các mục loại 2 của trang vào bộ đệm CKPT.
-5. Nối các khúc bảng segment (mỗi khúc tối đa `CKPT_SEGTAB_MAX` mục), mục trạng thái, mục kết thúc.
-6. Mỗi segment CKPT được ghi bằng đúng một `Write` phủ `[0, min(SEG_SIZE, round_up(fill + 16, BLOCK)))` từ một ảnh đã xoá trắng: lúc nó đầy, hoặc sau bước 5 với segment cuối. Khi mọi `WriteDone` của các segment CKPT đã về mới phát `Sync`.
-7. Khi `SyncDone` về: ghi superblock mới trỏ tới checkpoint này, `clean = 0` (hoặc 1 nếu đang tắt êm). Khi `WriteDone` của superblock về mới phát `Sync`.
-8. Khi `SyncDone` về: checkpoint có hiệu lực. Các segment CKPT của checkpoint trước và mọi segment trong tập được trả chuyển về `Free`, kèm `Trim` (mục 7.3).
+1. Wait for D1 and D2 to finish writing and fsyncing every byte appended to them (from stage 7). The `Sync` of this step is emitted only when every `WriteDone` of D1 and D2 has returned.
+2. Record `ckpt_lsn = install_mark`. Record the replay point: the address of the smallest element in the table of uninstalled LSNs (section 12.2), that is, the record whose LSN equals `ckpt_lsn + 1`. If the table is empty, the replay point is the D0 tail: the `fill` of the open D0 segment; or offset 64 of the `Reserved` segment that will receive the next record when `fill` equals `SEG_SIZE` or when D0 has no open segment (section 10.1). Record `replay_chain_seq`: the `chain_seq` of the segment that holds the replay point.
+3. Record the list of segments that are `PendingFree` at this moment. Call it the returned set.
+4. Copy the index by main page, in increasing page number, at most `ckpt_pages_per_tick` main pages per `tick`. A main page together with all the overflow slots of the 64 bucket chains belonging to that page is copied in one uninterrupted step (within one `tick`), with `export_page`. Apply the three slot writing rules of `formats.md` section 9.2 to both main slots and overflow slots, then append the type 1 entry and the type 2 entries of the page to the CKPT buffer.
+5. Append the segment table chunks (each chunk at most `CKPT_SEGTAB_MAX` entries), the state entry, the end entry.
+6. Each CKPT segment is written by exactly one `Write` covering `[0, min(SEG_SIZE, round_up(fill + 16, BLOCK)))` from a zeroed image: when it is full, or after step 5 for the last segment. `Sync` is emitted only when every `WriteDone` of the CKPT segments has returned.
+7. When `SyncDone` returns: write a new superblock pointing at this checkpoint, with `clean = 0` (or 1 if shutting down cleanly). `Sync` is emitted only when the `WriteDone` of the superblock has returned.
+8. When `SyncDone` returns: the checkpoint takes effect. The CKPT segments of the previous checkpoint and every segment in the returned set go back to `Free`, with `Trim` (section 7.3).
 
-Ở checkpoint định kỳ, `has_cache = 0`. Ở checkpoint tắt êm, `has_cache = 1`.
+In a periodic checkpoint, `has_cache = 0`. In a clean shutdown checkpoint, `has_cache = 1`.
 
-Chi tiết của từng bước:
+Details of each step:
 
-- Bước 4 dùng hai hàm của chỉ mục, khai báo từ chặng 2. `n_main_pages = ceil(nbuckets / 64)`.
+- Step 4 uses two index functions, declared from stage 2. `n_main_pages = ceil(nbuckets / 64)`.
 
 ```rust
 pub fn export_page(&self, page: u32, primary: &mut [u64; 512], overflow: &mut Vec<u64>);
 pub fn import_page(&mut self, page: u32, primary: &[u64; 512], overflow: &[u64]);
 ```
 
-- Bước 5, bảng segment: chỉ ghi segment SSD khác `Free`. Không ghi: segment CKPT của chính checkpoint này; segment CKPT của checkpoint trước; segment trong tập được trả (chúng rỗi khi checkpoint có hiệu lực).
-- Bước 5, mục trạng thái: `next_lsn` và `next_seg_seq` lấy lúc ghi mục này; `epoch` là epoch của lần chạy; `wall_floor` là giá trị hiện tại.
-- Bước 6: segment CKPT nối nhau qua `next_seg`, với `chain_seq` là 1, 2, 3… trong một checkpoint. Segment kế tiếp được đặt trước (`Reserved`) trước khi segment hiện tại được ghi, để `next_seg` trong phần đầu của nó đã đúng lúc ghi. Chỉ có một bộ đệm dựng segment CKPT (mục 8.1): nó đầy thì được ghi, và việc chép trang tạm nghỉ tới khi `WriteDone` của lần ghi đó về. Phần `+ 16` của vùng ghi bảo đảm 16 byte 0 ngay sau mục cuối cùng của segment nằm trong vùng đã ghi (quy tắc đọc ở `formats.md` mục 9.1).
-- Bước 7: superblock mới mang `sb_seq` tăng 1, `ckpt_first_seg`, `ckpt_lsn`, `epoch` và `wall_floor` hiện tại.
-- Huỷ: không cấp được segment CKPT thì checkpoint bị huỷ. `ckpt_aborted` tăng, các segment CKPT đã lấy cho nó về `Free` (kèm `Trim`, theo mục 7.3), kho chạy tiếp với checkpoint cũ và superblock không đổi. Lần thử kế tiếp bắt đầu ở một `tick` sau, khi một điều kiện ở mục 12.1 còn đúng.
+- Step 5, segment table: write only SSD segments that are not `Free`. Do not write: the CKPT segments of this checkpoint itself; the CKPT segments of the previous checkpoint; segments in the returned set (they are free when the checkpoint takes effect).
+- Step 5, state entry: `next_lsn` and `next_seg_seq` are taken when this entry is written; `epoch` is the epoch of the run; `wall_floor` is the current value.
+- Step 6: CKPT segments are linked through `next_seg`, with `chain_seq` 1, 2, 3… within one checkpoint. The next segment is reserved (`Reserved`) before the current segment is written, so that `next_seg` in its header is already correct when written. There is only one buffer that builds a CKPT segment (section 8.1): when it is full it is written, and page copying pauses until the `WriteDone` of that write returns. The `+ 16` part of the write range guarantees that the 16 bytes of 0 right after the last entry of the segment lie inside the written range (the read rule in `formats.md` section 9.1).
+- Step 7: the new superblock carries `sb_seq` increased by 1, `ckpt_first_seg`, `ckpt_lsn`, the current `epoch` and `wall_floor`.
+- Cancel: if a CKPT segment cannot be given, the checkpoint is cancelled. `ckpt_aborted` increases, the CKPT segments already taken for it go back to `Free` (with `Trim`, per section 7.3), the store keeps running with the old checkpoint and the superblock is unchanged. The next attempt starts on a later `tick`, when a condition in section 12.1 still holds.
 
-Checkpoint này "mờ": các trang được chép ở những thời điểm khác nhau trong khi lệnh ghi vẫn chạy. Nó vẫn đúng vì hai điều. Một, mọi chuỗi bucket đều được chép sau bước 2 và mỗi chuỗi được chép trọn trong một bước, nên chuỗi nào cũng nhất quán và đã chứa hiệu lực của mọi LSN không lớn hơn `ckpt_lsn`; mỗi key chỉ thuộc đúng một chuỗi. Hai, khôi phục chạy lại **mọi** bản ghi có LSN lớn hơn `ckpt_lsn` theo đúng thứ tự, và việc áp dụng lại một chuỗi lệnh ghi theo thứ tự luôn đưa mỗi key về đúng trạng thái cuối, dù chuỗi đã chứa sẵn một phần của các lệnh đó hay chưa.
+This checkpoint is "fuzzy": the pages are copied at different moments while write commands keep running. It is still correct for two reasons. One, every bucket chain is copied after step 2 and each chain is copied whole in one step, so every chain is consistent and already contains the effect of every LSN not greater than `ckpt_lsn`; each key belongs to exactly one chain. Two, recovery replays **every** record with an LSN greater than `ckpt_lsn` in order, and reapplying a sequence of writes in order always brings each key to its correct final state, whether or not the chain already contained part of those commands.
 
-### 12.4 Vì sao phải chờ mới trả segment bền
+### 12.4 Why a durable segment must wait before it is returned
 
-Chỉ mục trong checkpoint bền gần nhất có thể còn trỏ vào một segment bền mà sau đó mọi bản ghi đã chết. Nếu crash, khôi phục nạp checkpoint ấy rồi chạy lại D0, và lúc chạy lại phải đọc chính các bản ghi cũ đó để so key. Vì vậy một segment bền chỉ được dùng lại sau khi có một checkpoint bền bắt đầu sau lúc segment vào `PendingFree` (INV-12).
+The index in the latest durable checkpoint may still point into a durable segment in which every record has since died. If a crash happens, recovery loads that checkpoint and then replays D0, and during the replay it must read those same old records to compare keys. So a durable segment can be reused only after a durable checkpoint that began after the segment went to `PendingFree` (INV-12).
 
-Segment cache không cần chờ: sau crash mọi ô nhóm cache đều bị bỏ. Segment CKPT của checkpoint trước cũng không cần chờ thêm: nó về `Free` ngay khi checkpoint mới có hiệu lực (bước 8).
+A cache segment does not need to wait: after a crash every cache class slot is dropped. The CKPT segment of the previous checkpoint does not need to wait any longer either: it goes to `Free` as soon as the new checkpoint takes effect (step 8).
 
-## 13. Khởi động, khôi phục, tắt êm
+## 13. Startup, recovery, clean shutdown
 
-Hiện thực: chặng 3 (không có checkpoint), chặng 4 (đọc xác minh khi chạy lại), chặng 6 (đầy đủ).
+Implemented in: stage 3 (no checkpoint), stage 4 (verification reads during replay), stage 6 (complete).
 
-### 13.1 Khởi động
+### 13.1 Startup
 
-1. Đọc hai superblock. Chọn bản hợp lệ có `sb_seq` lớn nhất. Không có bản nào thì `Fatal`.
-2. Nếu `ckpt_first_seg` khác `NONE_U32`: đọc chuỗi segment CKPT, nạp các trang chỉ mục bằng `import_page`, bảng segment, mục trạng thái. Checkpoint không hợp lệ thì `Fatal`; không có đường lùi về checkpoint cũ hơn ở bản đầu.
-3. Nếu không có checkpoint: chỉ mục rỗng, `ckpt_lsn` bằng 0, điểm chạy lại là offset 64 của `d0_first_seg`, `chain_seq` mong đợi là 1.
-4. Nếu `clean = 1` và mục trạng thái có `has_cache = 1`: đi đường khởi động ấm (13.4). Ngược lại đi đường khôi phục sau crash (13.2).
+1. Read the two superblocks. Choose the valid copy with the largest `sb_seq`. If there is none, `Fatal`.
+2. If `ckpt_first_seg` is not `NONE_U32`: read the chain of CKPT segments, load the index pages with `import_page`, the segment table, and the state entry. If the checkpoint is not valid, `Fatal`; in the first version there is no fallback to an older checkpoint.
+3. If there is no checkpoint: the index is empty, `ckpt_lsn` is 0, the replay point is offset 64 of `d0_first_seg`, and the expected `chain_seq` is 1.
+4. If `clean = 1` and the state entry has `has_cache = 1`: take the warm startup path (13.4). Otherwise take the crash recovery path (13.2).
 
-- Mọi lần đọc lúc khởi động theo quy tắc đọc lại một lần ở mục 18.
-- `wall_floor` lúc mở là giá trị lớn hơn giữa `wall_floor` của superblock được chọn và của mục trạng thái (mục 4.1).
-- Epoch: epoch của lần chạy mới bằng `max(epoch trong superblock được chọn, epoch lớn nhất gặp khi chạy lại) + 1`. Nó được ghi vào superblock cuối của quá trình mở và fsync trước `Ready`. Mọi bản ghi của lần chạy này mang epoch đó (mục 10.1).
+- Every read at startup follows the rule of one reread in section 18.
+- `wall_floor` at open is the larger of the `wall_floor` of the chosen superblock and that of the state entry (section 4.1).
+- Epoch: the epoch of the new run equals `max(epoch in the chosen superblock, largest epoch met during replay) + 1`. It is written into the last superblock of the open process and fsynced before `Ready`. Every record of this run carries that epoch (section 10.1).
 
-### 13.2 Khôi phục sau crash
+### 13.2 Crash recovery
 
-1. Gỡ mọi ô nhóm cache khỏi chỉ mục vừa nạp, bằng `remove_where`.
-2. Chạy lại D0 từ điểm chạy lại, theo luật ở `formats.md` mục 7.6. Mỗi segment được đọc bằng một `Read` 1 MiB.
-3. Với mỗi bản ghi được nhận: áp dụng như bước xác minh và cài đặt của PUT hoặc DELETE bền (mục 9.3, 9.4), không có bước commit và không trả lời ai. Bản ghi đã hết hạn chỉ cần gỡ bản cũ nếu có. Nếu ô của key đã trỏ đúng địa chỉ của bản ghi đang áp dụng thì không đổi gì.
-4. Các bản ghi được áp dụng qua bảng thao tác đang chờ với khoá theo key, nên thứ tự theo từng key được giữ. Số lần đọc xác minh chạy đồng thời tối đa `REPLAY_READS_MAX`.
-5. Khi chuỗi kết thúc, xác định đuôi D0:
-   - Có ít nhất một bản ghi được nhận: đuôi là bội kế tiếp của `BLOCK` sau bản ghi được nhận cuối cùng (nếu bản ghi kết thúc đúng ở bội của `BLOCK` thì là chính vị trí đó), trong segment `S` chứa bản ghi đó. `S` thành `Open` với `fill = flushed = durable = đuôi`. Segment đặt trước là `next_seg` trong phần đầu của `S`; nội dung đang có trên đĩa của segment đó bị bỏ qua và sẽ bị ghi đè.
-   - Đuôi tính ra bằng đúng `SEG_SIZE`: `S` thành `Sealed`, và đuôi là offset 64 của segment đặt trước, đang ở `Reserved`, với `chain_seq` bằng của `S` cộng 1. D0 mở nó ở lần nối đầu tiên (mục 10.1).
-   - Không bản ghi nào được nhận: đuôi là điểm chạy lại. Nếu phần đầu của segment đó hợp lệ (đúng `chain_seq` mong đợi) thì giữ nguyên phần đầu và `next_seg` của nó: segment thành `Open` với `fill` bằng đuôi, còn `flushed` và `durable` bằng bội của `BLOCK` lớn nhất không vượt đuôi. Nếu không hợp lệ thì segment được mở mới với `chain_seq` mong đợi, và phần đầu của nó sẽ xuống đĩa cùng commit đầu tiên: nó ở trạng thái `Reserved` cho tới lần nối đầu tiên (mục 10.1).
-   - Ảnh của segment chứa đuôi lấy từ lần đọc khi chạy lại, và mọi byte của ảnh từ cuối bản ghi được nhận cuối cùng (hoặc từ đuôi, khi không bản ghi nào được nhận) tới hết segment được đặt về 0. Không làm vậy thì phần đệm của các commit sau mang theo byte cũ còn sót trên đĩa.
-   - Khi segment chứa đuôi cũng là segment chạy lại, phần nằm trước điểm chạy lại không đi qua luật chạy lại, trong khi GET đọc thẳng từ ảnh. Vì vậy phần đó được duyệt từ offset 64 tới điểm chạy lại theo cách khoan dung ở mục 7.4 trước khi bộ đệm được giữ làm ảnh. Gặp vùng không hợp lệ thì đọc lại segment (vẫn theo giới hạn một lần đọc lại cho mỗi segment) và dùng bộ đệm mới. Vùng vẫn không hợp lệ sau khi đã đọc lại thường là vết rách còn sót của một lần crash trước: giữ nguyên, không `Fatal`, không tăng `err_corrupt`. Nếu có ô trỏ đúng vào đó thì áp dòng "ảnh dựng từ SSD" ở mục 18.
-   - Sau crash, các khối từ đuôi D0 trở đi được phép ghi lại. INV-10 được kiểm trong từng lần chạy.
-6. Dựng lại bảng segment theo mục 13.5.
-7. `next_lsn` bằng LSN của bản ghi được nhận cuối cùng cộng 1, và `install_mark` bằng LSN đó (mốc cài đặt: từ chặng 6). Không bản ghi nào được nhận: `next_lsn = ckpt_lsn + 1` và `install_mark = ckpt_lsn`. `next_seg_seq` là giá trị lớn nhất giữa `next_seg_seq` trong mục trạng thái (hoặc 1) và `seg_seq` lớn nhất gặp trong mọi phần đầu segment đã đọc cộng 1.
-8. Khi mọi bản ghi được nhận đã cài đặt: ghi superblock với `sb_seq` tăng 1, `clean = 0`, `epoch` mới (mục 13.1) và `wall_floor` hiện tại. Khi `WriteDone` của superblock về mới phát `Sync`. Chỉ sau `SyncDone` shard mới sang `Ready`.
+1. Remove every cache class slot from the loaded index, with `remove_where`.
+2. Replay D0 from the replay point, under the rule in `formats.md` section 7.6. Each segment is read with one 1 MiB `Read`.
+3. For each accepted record: apply it as the verification and install steps of a durable PUT or DELETE (sections 9.3, 9.4), with no commit step and no reply to anyone. An expired record only needs to remove the old version if there is one. If the key's slot already points at exactly the address of the record being applied, change nothing.
+4. The records are applied through the pending operation table with per-key locks, so the order per key is kept. The number of verification reads running at the same time is at most `REPLAY_READS_MAX`.
+5. When the chain ends, determine the D0 tail:
+   - At least one record was accepted: the tail is the next multiple of `BLOCK` after the last accepted record (if the record ends exactly at a multiple of `BLOCK`, that very position), in the segment `S` that holds that record. `S` becomes `Open` with `fill = flushed = durable = tail`. The reserved segment is the `next_seg` in the header of `S`; the content currently on disk in that segment is ignored and will be overwritten.
+   - The computed tail equals exactly `SEG_SIZE`: `S` becomes `Sealed`, and the tail is offset 64 of the reserved segment, which is `Reserved`, with `chain_seq` equal to that of `S` plus 1. D0 opens it at the first append (section 10.1).
+   - No record was accepted: the tail is the replay point. If the header of that segment is valid (the expected `chain_seq`), keep the header and its `next_seg` unchanged: the segment becomes `Open` with `fill` equal to the tail, and `flushed` and `durable` equal to the largest multiple of `BLOCK` not exceeding the tail. If it is not valid, the segment is opened fresh with the expected `chain_seq`, and its header will go to disk with the first commit: it is in state `Reserved` until the first append (section 10.1).
+   - The image of the segment holding the tail comes from the read done during replay, and every byte of the image from the end of the last accepted record (or from the tail, when no record was accepted) to the end of the segment is set to 0. Without this, the padding of later commits would carry old bytes left on the disk.
+   - When the segment holding the tail is also the replay segment, the part before the replay point does not go through the replay rule, while GET reads straight from the image. So that part is walked from offset 64 to the replay point in the lenient way of section 7.4 before the buffer is kept as the image. On meeting an invalid region, read the segment again (still within the limit of one reread per segment) and use the new buffer. A region that is still invalid after the reread is usually the leftover tear of an earlier crash: leave it as it is, no `Fatal`, no increase of `err_corrupt`. If a slot points right into it, apply the row "image built from the SSD" in section 18.
+   - After a crash, the blocks from the D0 tail onward may be written again. INV-10 is checked within each run.
+6. Rebuild the segment table per section 13.5.
+7. `next_lsn` equals the LSN of the last accepted record plus 1, and `install_mark` equals that LSN (install mark: from stage 6). If no record was accepted: `next_lsn = ckpt_lsn + 1` and `install_mark = ckpt_lsn`. `next_seg_seq` is the larger of `next_seg_seq` in the state entry (or 1) and the largest `seg_seq` met in all segment headers read, plus 1.
+8. When every accepted record has been installed: write a superblock with `sb_seq` increased by 1, `clean = 0`, the new `epoch` (section 13.1) and the current `wall_floor`. `Sync` is emitted only when the `WriteDone` of the superblock has returned. Only after `SyncDone` does the shard go to `Ready`.
 
-Áp dụng lại một bản ghi đã có trong chỉ mục là vô hại: ô đã trỏ đúng địa chỉ đó thì không đổi gì. Khôi phục không ghi gì trước bước 8, nên crash giữa lúc khôi phục rồi khôi phục lại cho cùng kết quả.
+Reapplying a record that is already in the index is harmless: if the slot already points at that address, nothing changes. Recovery writes nothing before step 8, so a crash during recovery followed by another recovery gives the same result.
 
-Lỗi đọc khi chạy lại D0:
+Read errors when replaying D0:
 
-- Một lần đọc segment D0 được coi là hỏng khi `ReadDone` mang lỗi, hoặc khi việc duyệt gặp dữ liệu không hợp lệ mà không phải vùng trống: phần đầu segment không hợp lệ và không toàn byte 0, hoặc một bản ghi không hợp lệ theo `formats.md` mục 6 mà các byte từ vị trí của nó tới hết khối không toàn byte 0.
-- Lần đọc hỏng được đọc lại đúng một lần; việc duyệt làm tiếp từ vị trí đó với bộ đệm mới. Mỗi segment được đọc lại nhiều nhất một lần.
-- `ReadDone` vẫn mang lỗi sau khi đã đọc lại: `Fatal`. Dữ liệu vẫn không hợp lệ sau khi đã đọc lại: xử lý theo luật ở `formats.md` mục 7.6, như một bản ghi không được nhận hoặc một phần đầu không qua kiểm. Vết rách của lô cuối là bình thường, nên trường hợp này không tăng `err_corrupt`.
-- Có dấu hiệu thiếu dữ liệu bền (`formats.md` mục 7.6, D-25): đọc lại segment mang dấu hiệu nếu nó chưa được đọc lại, và duyệt tiếp từ cuối bản ghi được nhận cuối cùng của nó. Vẫn còn dấu hiệu thì `Fatal`. Lúc đó chưa có gì được ghi và chưa có `Trim`, nên phần còn lại của log còn nguyên trên đĩa.
-- Lần đọc xác minh khi chạy lại theo đúng quy tắc của lệnh bền (mục 9.3).
+- A read of a D0 segment is considered bad when `ReadDone` carries an error, or when the walk meets invalid data that is not an empty region: an invalid segment header that is not all 0 bytes, or a record that is invalid under `formats.md` section 6 where the bytes from its position to the end of the block are not all 0.
+- A bad read is read again exactly once; the walk continues from that position with the new buffer. Each segment is reread at most once.
+- `ReadDone` still carries an error after the reread: `Fatal`. Data still invalid after the reread: handle it under the rule in `formats.md` section 7.6, as a record not accepted or a header that fails the check. A tear in the last batch is normal, so this case does not increase `err_corrupt`.
+- A sign of missing durable data (`formats.md` section 7.6, D-25): reread the segment that carries the sign if it has not been reread, and continue the walk from the end of its last accepted record. If the sign is still there, `Fatal`. At that point nothing has been written and there has been no `Trim`, so the rest of the log is intact on the disk.
+- A verification read during replay follows exactly the rule of a durable command (section 9.3).
 
-Ảnh khi chạy lại: bộ đệm đọc của việc chạy lại không tính vào `ram_segs` (mục 8.1), và mỗi lúc chỉ có một bộ đệm như vậy. Segment chứa đuôi lấy bộ đệm của nó làm ảnh. Ở chặng 3, mọi segment D0 đã chạy lại cũng được giữ làm ảnh, nên bước xác minh luôn so key trong RAM.
+Images during replay: the read buffer of the replay does not count toward `ram_segs` (section 8.1), and there is only one such buffer at any time. The segment holding the tail takes its buffer as the image. In stage 3, every replayed D0 segment is also kept as an image, so the verification step always compares keys in RAM.
 
-### 13.3 Tắt êm
+### 13.3 Clean shutdown
 
-1. Từ chối request mới bằng `ERR_SHUTTING_DOWN`. Request đã tới trước `Shutdown`, kể cả request đang xếp hàng sau một khoá, được làm xong và trả lời bình thường. Chờ mọi thao tác đang chờ xong.
-2. Commit lần cuối. Nếu một checkpoint định kỳ đang chạy thì chờ nó xong.
-3. Ghi mọi bộ đệm đang mở của dòng C xuống SSD, kể cả segment chưa đầy: mỗi bộ đệm một `Write` phủ `[0, round_up(fill, BLOCK))`. Chờ mọi `WriteDone` của dòng C trước khi sang bước 5. Từ bước này trở đi việc đẩy khỏi RAM không nhận thêm bản ghi nào xuống dòng C, và việc hết hạn, đẩy segment cache không chạy nữa.
-4. Bản ghi cache chỉ nằm trong RAM bị bỏ. Quy tắc ghi ô của checkpoint tự lo việc này.
-5. Chạy checkpoint với `has_cache = 1` và `clean = 1`.
-6. Phát `Stopped`.
+1. Reject new requests with `ERR_SHUTTING_DOWN`. A request that arrived before `Shutdown`, including a request queued behind a lock, is completed and answered normally. Wait for every pending operation to finish.
+2. Do a last commit. If a periodic checkpoint is running, wait for it to finish.
+3. Write every open buffer of the C streams to the SSD, including segments that are not full: one `Write` per buffer covering `[0, round_up(fill, BLOCK))`. Wait for every `WriteDone` of the C streams before going to step 5. From this step on, evicting from RAM admits no more records to the C streams, and expiry and eviction of cache segments no longer run.
+4. A cache record that is only in RAM is dropped. The slot writing rule of the checkpoint takes care of this.
+5. Run the checkpoint with `has_cache = 1` and `clean = 1`.
+6. Emit `Stopped`.
 
-- `Shutdown` tới khi shard đang `Booting`: được ghi nhớ, và shard chuyển sang `Draining` ngay khi tới `Ready`.
-- `Sync` của checkpoint ở bước 5 phủ luôn các `Write` của dòng C ở bước 3, vì chúng đã có `WriteDone` trước đó (mục 4.1).
-- Việc hết hạn và đẩy segment cache phải nghỉ từ bước 3: nếu một segment cache bị trả sau khi chuỗi bucket của nó đã được chép, checkpoint có `has_cache = 1` sẽ giữ ô trỏ vào segment đã trả.
-- Theo chặng: ở chặng 3 đến 5 chỉ có bước 1, 2 và 6 (mục 4.2).
+- `Shutdown` arriving while the shard is `Booting`: it is remembered, and the shard moves to `Draining` as soon as it reaches `Ready`.
+- The `Sync` of the checkpoint in step 5 also covers the `Write`s of the C streams from step 3, because they already had `WriteDone` before it (section 4.1).
+- Expiry and eviction of cache segments must rest from step 3: if a cache segment were returned after the bucket chain pointing into it had been copied, the checkpoint with `has_cache = 1` would keep a slot that points into a returned segment.
+- By stage: in stages 3 to 5 there are only steps 1, 2 and 6 (section 4.2).
 
-### 13.4 Khởi động ấm
+### 13.4 Warm startup
 
-1. Dùng nguyên chỉ mục trong checkpoint. Không gỡ ô nhóm cache. Bảng segment được dựng theo mục 13.5.
-2. Đọc segment D0 chứa điểm chạy lại để dựng ảnh của segment đang mở. Không chạy lại gì: sau tắt êm, điểm chạy lại trùng với đuôi D0, và đuôi được đặt như trường hợp "không bản ghi nào được nhận" ở mục 13.2 bước 5, kể cả việc đặt về 0 phần ảnh từ đuôi trở đi và việc kiểm phần ảnh nằm trước điểm chạy lại. Nếu tại điểm chạy lại có một bản ghi được nhận theo `formats.md` mục 7.6 thì superblock này không phải bản mới nhất: shard bỏ đường ấm và đi đường khôi phục sau crash (mục 13.2).
-3. Ghi superblock với `clean = 0` và `epoch` mới (mục 13.1), rồi fsync **trước khi** chuyển sang `Ready` (INV-20). Nhờ vậy một lần crash sau đó không bị nhận nhầm là tắt êm.
+1. Use the index in the checkpoint as it is. Do not remove cache class slots. The segment table is rebuilt per section 13.5.
+2. Read the D0 segment that holds the replay point to build the image of the open segment. Replay nothing: after a clean shutdown, the replay point coincides with the D0 tail, and the tail is set as in the case "no record was accepted" in section 13.2 step 5, including setting to 0 the part of the image from the tail onward and checking the part of the image before the replay point. If at the replay point there is a record accepted under `formats.md` section 7.6, then this superblock is not the latest: the shard abandons the warm path and takes the crash recovery path (section 13.2).
+3. Write a superblock with `clean = 0` and the new `epoch` (section 13.1), then fsync it **before** moving to `Ready` (INV-20). This way a later crash is not mistaken for a clean shutdown.
 
-### 13.5 Dựng lại bảng segment
+### 13.5 Rebuilding the segment table
 
-Khi mở kho, trạng thái của từng segment SSD được dựng theo thứ tự ưu tiên sau, cái trước thắng cái sau:
+When the store is opened, the state of each SSD segment is rebuilt in the following order of priority, where an earlier item wins over a later one:
 
-1. Các segment của chuỗi CKPT đang nạp: `Sealed`, dòng CKPT.
-2. Chuỗi D0 tìm được khi chạy lại, từ segment chạy lại trở đi: các segment đã đi qua là `Sealed`; segment chứa đuôi là `Open` (ảnh của nó được giữ từ lần đọc khi chạy lại); `next_seg` của segment chứa đuôi là `Reserved` cho D0. Mục của các segment này trong bảng của checkpoint bị bỏ qua.
-3. Từ bảng segment của checkpoint: segment D0 nằm trước segment chạy lại, segment D1, D2, và segment `PendingFree`. Segment D1, D2 đang `Open` trong bảng thành `Sealed` (các khối sau `fill` có thể đã bị lần chạy trước ghi).
-4. Mọi mục dòng C trong bảng: về `Free` khi khôi phục sau crash; giữ nguyên khi khởi động ấm, riêng segment đang `Open` thành `Sealed`.
-5. Mọi segment còn lại: `Free`, kèm `Trim` (gộp dải liền nhau).
+1. The segments of the CKPT chain being loaded: `Sealed`, CKPT stream.
+2. The D0 chain found during replay, from the replay segment onward: the segments passed are `Sealed`; the segment holding the tail is `Open` (its image is kept from the read done during replay); the `next_seg` of the segment holding the tail is `Reserved` for D0. The entries of these segments in the checkpoint's table are ignored.
+3. From the checkpoint's segment table: D0 segments located before the replay segment, D1 and D2 segments, and `PendingFree` segments. D1, D2 segments that are `Open` in the table become `Sealed` (the blocks after `fill` may have been written by the previous run).
+4. Every C stream entry in the table: goes to `Free` on crash recovery; kept unchanged on warm startup, except that a segment that is `Open` becomes `Sealed`.
+5. Every remaining segment: `Free`, with `Trim` (adjacent ranges merged).
 
-Chi tiết:
+Details:
 
-- Dòng 2, khi segment chứa đuôi chưa có phần đầu hợp lệ: nó là `Reserved` cho D0, không có ảnh và chưa có segment đặt trước (mục 13.2 bước 5).
-- Dòng 3, "nằm trước segment chạy lại": segment D0 trong bảng có `seg_seq` nhỏ hơn `seg_seq` của segment chạy lại. `seg_seq` của segment chạy lại lấy từ phần đầu của nó trên đĩa khi phần đầu đó qua được các kiểm ở `formats.md` mục 7.6, không thì lấy từ mục của nó trong bảng khi mục đó khác `Reserved`. Không có cả hai nghĩa là segment chạy lại chưa từng được mở: mọi segment D0 đã mở trong bảng đều nằm trước nó. Mục D0 khác trong bảng mà chuỗi không đi tới thì rơi vào dòng 5.
-- Segment về `Free` ở dòng 4 cũng được `Trim`, gộp chung với dòng 5.
-- Giá trị nạp từ bảng: `flushed = durable = fill`. Segment D0 nằm trước segment chạy lại và mọi segment D1, D2 có `last_lsn = ckpt_lsn` và `first_lsn = 0`.
-- Segment D0 từ segment chạy lại trở đi lấy `first_lsn`, `last_lsn`, `fill` từ lần duyệt khi chạy lại: chuỗi tìm thấy khi chạy lại thắng bảng segment. `rec_total` của chúng là số bản ghi hợp lệ từ offset 64 tới `fill` (với segment chạy lại, phần nằm trước điểm chạy lại cũng được đếm, nhưng không được áp dụng lại). `rec_live` chỉ là ước lượng (mục 7.1): segment chạy lại lấy giá trị trong bảng của checkpoint làm gốc rồi cập nhật khi chạy lại; các segment sau nó được tính lại khi chạy lại.
-- Mọi segment được dựng lại lúc mở kho có `bad = false`, `reserve_at_alloc = 0`, `free_at_alloc = NONE_U32`. Nhờ vậy phép kiểm INV-16 (`free_at_alloc > reserve_at_alloc`) không báo oan sau khi mở lại.
-- Khởi động ấm đi qua cùng danh sách. Chuỗi D0 ở dòng 2 khi đó chỉ gồm segment chứa đuôi và segment đặt trước của nó.
+- Item 2, when the segment holding the tail has no valid header yet: it is `Reserved` for D0, has no image and has no reserved segment yet (section 13.2 step 5).
+- Item 3, "located before the replay segment": a D0 segment in the table with a `seg_seq` smaller than the `seg_seq` of the replay segment. The `seg_seq` of the replay segment is taken from its header on the disk when that header passes the checks in `formats.md` section 7.6; otherwise from its entry in the table when that entry is not `Reserved`. Having neither means the replay segment has never been opened: every D0 segment opened in the table lies before it. Another D0 entry in the table that the chain does not reach falls under item 5.
+- A segment that goes to `Free` under item 4 also gets `Trim`, merged together with item 5.
+- Values loaded from the table: `flushed = durable = fill`. A D0 segment located before the replay segment, and every D1, D2 segment, has `last_lsn = ckpt_lsn` and `first_lsn = 0`.
+- A D0 segment from the replay segment onward takes `first_lsn`, `last_lsn`, `fill` from the walk during replay: the chain found during replay wins over the segment table. Their `rec_total` is the number of valid records from offset 64 to `fill` (for the replay segment, the part before the replay point is also counted, but not applied again). `rec_live` is only an estimate (section 7.1): the replay segment takes the value in the checkpoint's table as the base and then updates it during replay; the segments after it are recomputed during replay.
+- Every segment rebuilt when the store is opened has `bad = false`, `reserve_at_alloc = 0`, `free_at_alloc = NONE_U32`. This way the INV-16 check (`free_at_alloc > reserve_at_alloc`) does not report falsely after a reopen.
+- Warm startup goes through the same list. The D0 chain in item 2 then consists only of the segment holding the tail and its reserved segment.
 
-## 14. Bộ dọn nhóm bền
+## 14. Durable class cleaner
 
-Hiện thực: chặng 7.
+Implemented in: stage 7.
 
-### 14.1 Khi nào chạy
+### 14.1 When it runs
 
-Bộ dọn bắt đầu dọn một segment khi không có checkpoint đang chạy, và một trong hai điều kiện sau đúng:
+The cleaner starts sweeping a segment when no checkpoint is running, and one of the following two conditions holds:
 
-1. **Thiếu chỗ.** Số segment rỗi cộng số segment `PendingFree` không lớn hơn `LOW_WATER`.
-2. **Nhường chỗ cho cache.** Số segment rỗi không lớn hơn `LOW_WATER + LOW_WATER_SLACK`, đang có segment cache đã đóng trên SSD, và rác của nhóm bền vượt `DURABLE_GARBAGE_PCT` phần trăm.
+1. **Space is short.** The number of free segments plus the number of `PendingFree` segments is not greater than `LOW_WATER`.
+2. **Make room for the cache.** The number of free segments is not greater than `LOW_WATER + LOW_WATER_SLACK`, there are closed cache segments on the SSD, and the garbage of the durable class exceeds `DURABLE_GARBAGE_PCT` percent.
 
-- Segment `PendingFree` được tính ở điều kiện 1 vì checkpoint kế tiếp sẽ trả chúng. Không tính thì số rỗi không tăng trong lúc dọn, và bộ dọn chép mãi cho tới khi dùng hết phần đệm, rồi PUT bền nhận `ERR_FULL`.
-- Điều kiện 2 cần vì việc đẩy segment cache trả chỗ ngay, nên khi hai nhóm cùng chạy số rỗi luôn được giữ quanh `LOW_WATER` và điều kiện 1 hiếm khi đúng. Không có điều kiện 2 thì rác của nhóm bền lấn dần tới khi hết chỗ của cache trên SSD.
-- Rác của nhóm bền là `(T − L) / T`, với `T` và `L` là tổng `rec_total` và tổng `rec_live` của mọi segment D0, D1, D2 ở trạng thái `Sealed` có `bad = false`. `SegTab` giữ sẵn hai tổng này và cập nhật khi segment đổi trạng thái hoặc `rec_live` đổi; không quét bảng segment ở mỗi `tick`.
-- Hai điều kiện chỉ được xét lúc chọn segment. Segment đã bắt đầu thì được dọn tới hết. Checkpoint bắt đầu giữa chừng thì bộ dọn nghỉ ở vị trí đang duyệt và làm tiếp khi checkpoint xong hoặc bị huỷ.
+- `PendingFree` segments are counted in condition 1 because the next checkpoint will return them. If they were not counted, the free count would not rise during sweeping, and the cleaner would keep copying until the margin is used up, and then durable PUT would get `ERR_FULL`.
+- Condition 2 is needed because evicting cache segments gives space back at once, so when both classes run, the free count is kept around `LOW_WATER` and condition 1 rarely holds. Without condition 2, the garbage of the durable class would grow until the cache's space on the SSD runs out.
+- The garbage of the durable class is `(T − L) / T`, where `T` and `L` are the sum of `rec_total` and the sum of `rec_live` over every D0, D1, D2 segment in state `Sealed` with `bad = false`. `SegTab` keeps these two sums ready and updates them when a segment changes state or `rec_live` changes; it does not scan the segment table on every `tick`.
+- The two conditions are examined only when choosing a segment. A segment that has started is swept to the end. If a checkpoint starts midway, the cleaner rests at the position it is walking and continues when the checkpoint finishes or is cancelled.
 
-Bộ dọn không bắt đầu dọn một segment khi chỗ còn lại ở đích (segment đang mở của dòng đích cộng số segment mà D1, D2 còn được cấp theo mục 7.2) nhỏ hơn lượng sống ước tính của nó.
+The cleaner does not start sweeping a segment when the space remaining at the target (the open segment of the target stream plus the number of segments D1, D2 can still be given under section 7.2) is smaller than its estimated live amount.
 
-- Lượng sống ước tính của một segment là `fill × rec_live / rec_total` byte.
-- Chỗ còn lại ở đích, tính bằng byte: phần chưa dùng của segment đang mở của dòng đích, cộng `SEG_SIZE` cho mỗi segment mà D1, D2 còn được cấp (số rỗi trừ `RESERVE_CKPT`, khi hiệu đó dương).
+- The estimated live amount of a segment is `fill × rec_live / rec_total` bytes.
+- The space remaining at the target, in bytes: the unused part of the open segment of the target stream, plus `SEG_SIZE` for each segment that D1, D2 can still be given (the free count minus `RESERVE_CKPT`, when that difference is positive).
 
-### 14.2 Chọn segment
+### 14.2 Choosing a segment
 
-Ứng viên: segment D0, D1, D2 ở trạng thái `Sealed`, có `bad = false`, có `last_lsn <= ckpt_lsn` của checkpoint bền gần nhất. Điều kiện LSN bảo đảm mọi bản ghi xoá trong segment đã hết tác dụng, và mọi bản ghi của nó đã qua bước cài đặt.
+Candidates: D0, D1, D2 segments in state `Sealed`, with `bad = false`, with `last_lsn <= ckpt_lsn` of the latest durable checkpoint. The LSN condition guarantees that every delete record in the segment has ceased to matter, and that every record of the segment has passed the install step.
 
-Điểm: `(1 - u) * tuổi / u`, với `u = rec_live / rec_total` và tuổi tính bằng `seg_seq` hiện tại trừ `seg_seq` của segment. Nếu `u = 0` (hoặc `rec_total = 0`) thì điểm là vô cùng. Segment có `u = 1` (điểm 0) không bao giờ được chọn. Chọn điểm cao nhất; bằng nhau thì chọn `seg_id` nhỏ hơn.
+Score: `(1 - u) * age / u`, with `u = rec_live / rec_total` and age being the current `seg_seq` minus the `seg_seq` of the segment. If `u = 0` (or `rec_total = 0`) the score is infinite. A segment with `u = 1` (score 0) is never chosen. Choose the highest score; on a tie, choose the smaller `seg_id`.
 
-### 14.3 Dọn một segment
+### 14.3 Sweeping one segment
 
-1. Đọc cả segment (một `Read` 1 MiB), trừ khi còn ảnh trong RAM.
-2. Duyệt bản ghi theo cách khoan dung ở mục 7.4, mỗi `tick` tối đa `TICK_BUDGET` bản ghi.
-3. Bản ghi xoá: bỏ.
-4. Bản ghi còn lại: nó còn sống khi có ô trỏ đúng địa chỉ của nó, hoặc có ô trỏ tới một bản sao nóng mà `home` là địa chỉ của nó. Không sống thì bỏ.
-5. Bản ghi sống mà khoá của nó đang bị giữ: bỏ qua, và quay lại sau khi khoá nhả (mục 6.3). Bản ghi sống đã hết hạn: gỡ ô của nó, dù ô trỏ thẳng vào nó hay trỏ tới bản sao nóng của nó.
-6. Bản ghi sống còn lại: nối bản chép vào dòng nguội hơn (D0 sang D1, D1 sang D2, D2 ở lại D2), giữ nguyên `lsn`, `expire_at`, `flags`, `epoch`. Sau đó hoặc `replace` ô sang địa chỉ mới, với `span` tính cho vị trí mới, hoặc sửa trường `home` trong ảnh RAM của bản sao nóng.
-7. Hết segment, và mọi bản ghi bị bỏ qua vì khoá đã được xử lý: nếu lượt duyệt không gặp vùng không hợp lệ nào thì chuyển segment sang `PendingFree`. Nếu có gặp thì làm tiếp theo mục 7.4 (quét tham chiếu, cứu bản ghi, và chỉ cách ly khi một tham chiếu trỏ tới bản ghi không hợp lệ).
+1. Read the whole segment (one 1 MiB `Read`), unless the image is still in RAM.
+2. Walk the records leniently as in section 7.4, at most `TICK_BUDGET` records per `tick`.
+3. A delete record: drop it.
+4. Any other record: it is live when a slot points at exactly its address, or a slot points to a hot copy whose `home` is its address. If not live, drop it.
+5. A live record whose lock is held: skip it, and come back after the lock is released (section 6.3). A live record that has expired: remove its slot, whether the slot points straight at it or at its hot copy.
+6. Any other live record: append a copy to the colder stream (D0 to D1, D1 to D2, D2 stays in D2), keeping `lsn`, `expire_at`, `flags`, `epoch` unchanged. Then either `replace` the slot with the new address, with `span` computed for the new position, or fix the `home` field in the RAM image of the hot copy.
+7. End of the segment, and every record skipped because of a lock has been handled: if the walk met no invalid region, move the segment to `PendingFree`. If it did, continue under section 7.4 (sweep the references, rescue records, and quarantine only when a reference points at an invalid record).
 
-Dòng đích không cấp được segment giữa chừng: bộ dọn dừng ở bản ghi đó và thử lại ở `tick` sau. Segment đang dọn vẫn là `Sealed`.
+If the target stream cannot be given a segment midway: the cleaner stops at that record and tries again on a later `tick`. The segment being swept is still `Sealed`.
 
-Một segment bền chỉ rời trạng thái `Sealed` qua thủ tục này. Không bao giờ dựa vào `rec_live` để trả segment (INV-12).
+A durable segment leaves state `Sealed` only through this procedure. Never rely on `rec_live` to return a segment (INV-12).
 
-D1 và D2 ghi giống D0 về mặt khối: mỗi lần ghi bắt đầu ở một khối mới và không ghi lại khối đã ghi. Chúng không cần fsync theo từng lần ghi; mục 12.3 bước 1 lo việc fsync trước mỗi checkpoint. Ô được trỏ sang bản chép trước khi bản chép được fsync; điều đó an toàn vì bản ghi nguồn còn nguyên trong segment cũ cho tới khi một checkpoint kế tiếp có hiệu lực (mục 12.4, INV-18).
+D1 and D2 write like D0 as far as blocks are concerned: each write starts at a new block and does not rewrite a block that has been written. They do not need an fsync per write; step 1 of section 12.3 takes care of the fsync before each checkpoint. The slot is pointed at the copy before the copy is fsynced; this is safe because the source record stays intact in the old segment until a later checkpoint takes effect (section 12.4, INV-18).
 
-## 15. Lịch việc nền
+## 15. Background task schedule
 
-Hiện thực: chặng 2 (bước 2 và 6), chặng 3 (bước 1), chặng 5 (bước 3), chặng 6 (bước 4), chặng 7 (bước 5).
+Implemented in: stage 2 (steps 2 and 6), stage 3 (step 1), stage 5 (step 3), stage 6 (step 4), stage 7 (step 5).
 
-Mỗi lần `tick` làm theo thứ tự cố định sau, mỗi mục có ngân sách riêng:
+Each `tick` works in the following fixed order, each item with its own budget:
 
-1. Bơm commit: bắt đầu commit nếu đủ điều kiện (mục 10.2).
-2. Đẩy khỏi RAM nếu số segment RAM rỗi dưới `RAM_FREE_MIN` (mục 8.1): tối đa `TICK_BUDGET` bản ghi.
-3. Xử lý segment cache hết hạn; và đẩy segment cache nếu số segment SSD rỗi không lớn hơn `LOW_WATER`: tối đa `TICK_BUDGET` bản ghi.
-4. Một bước checkpoint nếu đang chạy hoặc một điều kiện ở mục 12.1 đúng.
-5. Một bước dọn nếu đủ điều kiện ở 14.1: tối đa `TICK_BUDGET` bản ghi.
-6. Nếu còn việc nền dang dở: phát `WakeAt` sau `TICK_WAKE_NS`.
+1. Commit pump: start a commit if the conditions are met (section 10.2).
+2. Evict from RAM if the number of free RAM segments is below `RAM_FREE_MIN` (section 8.1): at most `TICK_BUDGET` records.
+3. Handle expired cache segments; and evict cache segments if the number of free SSD segments is not greater than `LOW_WATER`: at most `TICK_BUDGET` records.
+4. One checkpoint step if one is running or a condition in section 12.1 holds.
+5. One sweeping step if the conditions in 14.1 are met: at most `TICK_BUDGET` records.
+6. If a background task is unfinished: emit `WakeAt` after `TICK_WAKE_NS`.
 
-- Việc nền bỏ qua bản ghi có khoá đang bị giữ (mục 6.3). Một segment còn bản ghi như vậy tính là việc dang dở ở bước 6.
-- Một bước checkpoint chép tối đa `ckpt_pages_per_tick` trang chính (mục 12.3 bước 4).
-- Khi shard đang `Booting`, `tick` không làm việc nền nào. Khi `Draining`, áp thêm các giới hạn ở mục 13.3.
-- Thứ tự và ngân sách là một phần của hành vi tất định. Đổi chúng cần `D-n`.
+- Background tasks skip records whose lock is held (section 6.3). A segment that still has such records counts as unfinished work at step 6.
+- One checkpoint step copies at most `ckpt_pages_per_tick` main pages (section 12.3 step 4).
+- While the shard is `Booting`, `tick` does no background task. While `Draining`, the limits in section 13.3 also apply.
+- The order and the budgets are part of the deterministic behavior. Changing them needs a `D-n`.
 
-## 16. Lớp I/O thật
+## 16. The real I/O layer
 
-Hiện thực: chặng 2 (mạng), chặng 4 (file).
+Implemented in: stage 2 (network), stage 4 (file).
 
-- Mỗi shard một luồng, một ring. Cờ mở ring: `SINGLE_ISSUER` và `DEFER_TASKRUN`; kernel không nhận thì mở lại không có hai cờ này và ghi cảnh báo.
-- `Driver::new` và `Driver::run` phải được gọi trên cùng một luồng (ràng buộc của cờ `SINGLE_ISSUER`).
-- Mạng: mỗi shard nghe ở cổng `port_base + shard_id`, bằng một socket có `SO_REUSEADDR` (`std::net::TcpListener::bind` đặt sẵn cờ này). Thiếu cờ đó thì sau khi server bị giết lúc còn kết nối, cổng bị từ chối cả phút. Nhận kết nối, đọc vào bộ đệm của kết nối, cắt khung bằng `emberkv-proto`, tạo `Event::Request`.
-- `HELLO` do lớp này trả lời từ `Hello` mà `emberkv-server` truyền vào; lõi không tham gia.
-- Mỗi kết nối tối đa `CONN_PENDING_MAX` request chưa trả lời. Request "chưa trả lời" của một kết nối là request đã đưa vào máy mà byte cuối của response chưa được ghi vào socket. Khung mà driver tự trả lời (`HELLO`, khung bị từ chối ở lớp khung) cũng tính là chưa trả lời cho tới khi byte cuối của response được ghi (D-23). Vượt thì ngừng đọc kết nối đó cho tới khi vơi.
-- Đồng hồ: lớp này đưa đồng hồ thô vào `Time` (`CLOCK_MONOTONIC` cho `mono_ns`, `CLOCK_REALTIME` cho `wall_s`). Việc kẹp theo `wall_floor` do lõi làm (mục 4.1).
-- File: mở bằng `O_RDWR | O_DIRECT`. Hệ file không hỗ trợ `O_DIRECT` trả `EINVAL` lúc mở: khi đó mở lại không có cờ này nếu có `--allow-buffered`, ngược lại báo lỗi.
-- `Read` cấp một `AlignedBuf` đúng độ dài, trả nó trong `ReadDone`. Đọc thiếu byte là lỗi `IoError::ShortRead`; lỗi của hệ điều hành là `IoError::Os`.
-- `Write` chỉ thành công khi kernel báo đã ghi đúng bằng độ dài yêu cầu. Ghi thiếu byte, kể cả 0 byte, được trả về thành `WriteDone` mang `IoError::Os` với mã `EIO`, và lõi phát `Fatal` (D-15). Coi một kết quả dương nhỏ hơn độ dài là thành công thì lệnh bền được xác nhận trong khi một phần bản ghi chưa xuống đĩa.
-- Lời gọi chờ của ring trả về lỗi `EINTR` khi một tín hiệu tới giữa lúc chờ. Đó không phải lỗi: vòng lặp xét cờ dừng rồi chạy tiếp như khi không có sự kiện nào.
-- Tuổi thọ của bộ đệm: mọi bộ đệm đã trao cho kernel (đọc, ghi file; nhận, gửi trên socket) phải sống và không bị dời chỗ cho tới khi lệnh của nó hoàn tất. Điều này đúng cả khi `run` trả về sớm vì lỗi và khi `Driver` bị huỷ: `Driver` huỷ các lệnh còn đang chạy rồi chờ chúng hoàn tất, hoặc cố ý không giải phóng các bộ đệm đó. Giải phóng sớm thì kernel ghi vào vùng nhớ đã thuộc về thứ khác.
-- `Sync` dùng `fdatasync`.
-- `Trim` dùng `fallocate` với `ZERO_RANGE | KEEP_SIZE`: vùng đọc ra byte 0 mà file vẫn giữ chỗ đã cấp. Không dùng `PUNCH_HOLE`: nó trả chỗ về cho hệ file, và một lần ghi sau đó có thể gặp hết chỗ của hệ file, tức là `Fatal`. Lỗi của `Trim` bị bỏ qua. Lõi không được dựa vào việc một vùng đã `Trim` đọc ra byte 0.
-- Thứ tự giữa `Trim` và `Write`: `Trim` chạy bất đồng bộ và không có sự kiện về máy, trong khi lõi được cấp lại segment và ghi vào nó ngay sau khi phát `Trim`. io_uring không giữ thứ tự giữa hai lệnh đã nộp, nên một `fallocate` chạy muộn sẽ xoá dữ liệu vừa ghi. Vì vậy lớp điều khiển giữ danh sách các `Trim` chưa hoàn tất, và chỉ nộp một `Write` có vùng chạm một `Trim` như vậy sau khi `Trim` đó hoàn tất, dù thành công hay lỗi. Một `Trim` dài hơn 64 MiB được chia thành nhiều lệnh `fallocate`, mỗi lệnh tối đa 64 MiB, để một `Write` chỉ phải chờ đúng khúc nó chạm: lúc mở lại sau crash, một `Trim` gộp có thể phủ gần hết ổ. Bộ mô phỏng không thấy được lỗi này, vì ở đó `Trim` có hiệu lực ngay.
-- `Action::Fatal`: `Driver::run` trả `Err` kèm lý do; `emberkv-server` in ra stderr và thoát với mã khác 0.
-- `user_data` của mỗi lệnh gói loại lệnh và mã kết nối, hoặc, với lệnh file, số thứ tự do `Driver` cấp riêng cho lệnh đó; `Driver` tra bảng từ số này ra `IoId`. `IoId` dùng đủ 64 bit nên không gói được cùng loại lệnh.
-- Lớp này không chứa logic của kho. Nó chỉ dịch hành động thành lệnh io_uring và kết quả thành sự kiện. Ngoại lệ duy nhất là `HELLO`.
-- Mọi lời gọi `libc` nằm trong module `emberkv_uring::sys` (mục 3).
+- One thread and one ring per shard. Ring open flags: `SINGLE_ISSUER` and `DEFER_TASKRUN`; if the kernel does not accept them, reopen without these two flags and log a warning.
+- `Driver::new` and `Driver::run` must be called on the same thread (a constraint of the `SINGLE_ISSUER` flag).
+- Network: each shard listens on port `port_base + shard_id`, with a socket that has `SO_REUSEADDR` (`std::net::TcpListener::bind` sets this flag already). Without that flag, after the server is killed while connections exist, the port is refused for a whole minute. Accept connections, read into the connection's buffer, cut frames with `emberkv-proto`, create `Event::Request`.
+- `HELLO` is answered by this layer from the `Hello` that `emberkv-server` passes in; the core does not take part.
+- Each connection has at most `CONN_PENDING_MAX` unanswered requests. An "unanswered" request of a connection is a request that has been put into the machine and whose last response byte has not been written to the socket. A frame that the driver answers itself (`HELLO`, a frame rejected at the framing layer) also counts as unanswered until the last byte of the response is written (D-23). When the limit is exceeded, stop reading that connection until it drains.
+- Clock: this layer puts the raw clock into `Time` (`CLOCK_MONOTONIC` for `mono_ns`, `CLOCK_REALTIME` for `wall_s`). Clamping by `wall_floor` is done by the core (section 4.1).
+- File: opened with `O_RDWR | O_DIRECT`. A file system that does not support `O_DIRECT` returns `EINVAL` at open: in that case, reopen without this flag if `--allow-buffered` is given, otherwise report an error.
+- `Read` allocates an `AlignedBuf` of exactly the right length and returns it in `ReadDone`. A short read is the error `IoError::ShortRead`; an error from the operating system is `IoError::Os`.
+- `Write` succeeds only when the kernel reports that exactly the requested length was written. A short write, including 0 bytes, is returned as a `WriteDone` carrying `IoError::Os` with code `EIO`, and the core emits `Fatal` (D-15). If a positive result smaller than the length were treated as success, a durable command would be acknowledged while part of the record has not reached the disk.
+- The ring's wait call returns the error `EINTR` when a signal arrives during the wait. That is not an error: the loop checks the stop flag and then continues as if no event had arrived.
+- Buffer lifetime: every buffer handed to the kernel (file reads and writes; socket receives and sends) must stay alive and must not be moved until its command completes. This holds also when `run` returns early because of an error and when the `Driver` is dropped: the `Driver` cancels the commands still running and then waits for them to complete, or deliberately does not free those buffers. If freed early, the kernel writes into memory that already belongs to something else.
+- `Sync` uses `fdatasync`.
+- `Trim` uses `fallocate` with `ZERO_RANGE | KEEP_SIZE`: the range reads back as 0 bytes while the file keeps the space already allocated. Do not use `PUNCH_HOLE`: it returns the space to the file system, and a later write could meet a full file system, which is `Fatal`. An error from `Trim` is ignored. The core must not rely on a range that has been `Trim`med reading back as 0 bytes.
+- Order between `Trim` and `Write`: `Trim` runs asynchronously and has no event back to the machine, while the core is given the segment again and writes into it right after emitting `Trim`. io_uring does not keep order between two submitted commands, so a `fallocate` that runs late would erase data just written. Therefore the control layer keeps a list of `Trim`s that have not completed, and submits a `Write` whose range touches such a `Trim` only after that `Trim` has completed, whether with success or an error. A `Trim` longer than 64 MiB is split into several `fallocate` commands, each at most 64 MiB, so that a `Write` has to wait only for the piece it touches: on reopen after a crash, a merged `Trim` can cover almost the whole drive. The simulator cannot see this bug, because there `Trim` takes effect immediately.
+- `Action::Fatal`: `Driver::run` returns `Err` with the reason; `emberkv-server` prints it to stderr and exits with a code other than 0.
+- The `user_data` of each command packs the command kind and the connection ID, or, for a file command, a sequence number issued by the `Driver` for that command alone; the `Driver` looks up `IoId` from this number in a table. `IoId` uses all 64 bits, so it cannot be packed together with the command kind.
+- This layer holds no store logic. It only translates actions into io_uring commands and results into events. The only exception is `HELLO`.
+- Every `libc` call is in the module `emberkv_uring::sys` (section 3).
 
-## 17. Server, client, cấu hình
+## 17. Server, client, configuration
 
-Hiện thực: chặng 2 (thuần RAM, một shard), chặng 3 (`format` trong lõi), chặng 4 (`format` và `run` trên file), chặng 8 (nhiều shard).
+Implemented in: stage 2 (RAM-only, one shard), stage 3 (`format` in the core), stage 4 (`format` and `run` on files), stage 8 (multiple shards).
 
 ```
-emberkv-server format --dir <thư mục> --shards <n> --shard-gb <g> --max-keys <k mỗi shard> [--force]
-emberkv-server run    --dir <thư mục> --port <cổng gốc> --ram-gb <tổng RAM cho ảnh bản ghi> [--pin] [--allow-buffered]
-emberkv-server run    --ram-only --port <cổng gốc> --ram-gb <g> --max-keys <k> [--hash-seed <s>]
-emberkv-bench  <lệnh con> --host <máy, mặc định 127.0.0.1> --port <cổng gốc> …
+emberkv-server format --dir <directory> --shards <n> --shard-gb <g> --max-keys <k per shard> [--force]
+emberkv-server run    --dir <directory> --port <base port> --ram-gb <total RAM for record images> [--pin] [--allow-buffered]
+emberkv-server run    --ram-only --port <base port> --ram-gb <g> --max-keys <k> [--hash-seed <s>]
+emberkv-bench  <subcommand> --host <host, default 127.0.0.1> --port <base port> …
 ```
 
-Tạo kho:
+Creating a store:
 
-- `emberkv-server format` tạo file từng shard và cấp chỗ. File luôn được tạo mới hoàn toàn (có `--force` thì xoá file cũ, tạo lại, `fallocate`), nên vùng segment của một kho vừa tạo toàn byte 0. Thư mục đã có kho mà không có `--force` thì `format` từ chối.
-- Nội dung do hàm `format` của lõi ghi (module `superblock`): chỉ hai superblock rồi `Sync`; không ghi gì vào vùng segment. Bản A có `sb_seq = 1`, bản B có `sb_seq = 2`; hai bản giống nhau ở mọi trường khác: `epoch = 0`, `clean = 0`, `ckpt_first_seg = NONE_U32`, `d0_first_seg = 0`, `ckpt_lsn = 0`.
-- Trước khi báo xong, `emberkv-server format` gọi `sync_all` cho từng file rồi cho thư mục chứa chúng. Thiếu bước thứ hai thì tên file có thể mất sau một lần mất điện, kéo theo cả kho.
-- `format` từ chối `ssd_segs` lớn hơn `MAX_SSD_SEGS`. `nbuckets = ceil(max_keys / 7)` (`formats.md` mục 5).
-- Phần đầu của segment D0 đầu tiên không được ghi lúc tạo kho. Nó xuống đĩa cùng lần commit đầu tiên (mục 10.1).
+- `emberkv-server format` creates the file of each shard and allocates space. The file is always created completely new (with `--force`, delete the old file, create it again, `fallocate`), so the segment area of a freshly created store is all 0 bytes. If the directory already holds a store and there is no `--force`, `format` refuses.
+- The content is written by the `format` function of the core (module `superblock`): only the two superblocks, then `Sync`; nothing is written into the segment area. Copy A has `sb_seq = 1`, copy B has `sb_seq = 2`; the two copies are identical in every other field: `epoch = 0`, `clean = 0`, `ckpt_first_seg = NONE_U32`, `d0_first_seg = 0`, `ckpt_lsn = 0`.
+- Before reporting done, `emberkv-server format` calls `sync_all` on each file and then on the directory that holds them. Without the second step, the file names may be lost after a power loss, taking the whole store with them.
+- `format` refuses an `ssd_segs` larger than `MAX_SSD_SEGS`. `nbuckets = ceil(max_keys / 7)` (`formats.md` section 5).
+- The header of the first D0 segment is not written when the store is created. It goes to disk with the first commit (section 10.1).
 
-Chạy:
+Running:
 
-- `emberkv-server run` trên file: đọc superblock của từng file bằng `std::fs` lúc khởi động để kiểm kho (đúng `store_id`, `nshards`, `shard_id`, `seg_size`, `block`) và để dựng `Hello` cho từng shard, rồi mới sinh luồng shard.
-- `run` khoá độc quyền file của từng shard bằng `std::fs::File::try_lock` trước khi đọc superblock, và giữ khoá tới khi thoát. `format --force` cũng phải lấy được khoá của file cũ trước khi xoá nó. Chưa lấy được khoá thì thử lại, tối đa 5 giây, rồi mới báo kho đang được dùng và thoát với mã khác 0. Phải thử lại vì sau `kill -9`, kernel có thể còn giữ file thêm một lúc cho các lệnh io_uring đang bay của tiến trình cũ. Cổng nghe còn bận cũng được thử lại trong cùng khoảng đó. Hai tiến trình cùng ghi một file sẽ làm hỏng kho.
-- `--ram-only` chạy không có file: chỉ nhóm cache, không có SSD. Nó luôn chạy đúng một shard (`nshards = 1`); `--hash-seed` mặc định 0; `nbuckets` tính từ `--max-keys`.
-- `ShardConfig`: mục 4.1. `--ram-gb` được đổi ra số segment 1 MiB rồi chia đều cho các shard thành `ram_segs`. Mỗi shard phải nhận ít nhất `RAM_SEGS_MIN_SSD` segment (`RAM_SEGS_MIN` khi `--ram-only`); không đủ thì `run` báo lỗi.
-- `HELLO` do lớp điều khiển (`emberkv-uring`) trả lời từ `Hello` mà `emberkv-server` truyền vào; lõi không tham gia.
-- `Action::Fatal` ở lớp điều khiển thật: `Driver::run` trả `Err` kèm lý do; `emberkv-server` in ra stderr và thoát với mã khác 0.
-- `SIGINT` và `SIGTERM` bật cờ dừng; lớp điều khiển đưa `Event::Shutdown` vào máy và chạy tới khi nhận `Action::Stopped`.
+- `emberkv-server run` on files: at startup, reads the superblock of each file with `std::fs` to check the store (correct `store_id`, `nshards`, `shard_id`, `seg_size`, `block`) and to build the `Hello` for each shard, and only then spawns the shard threads.
+- `run` takes an exclusive lock on the file of each shard with `std::fs::File::try_lock` before reading the superblock, and holds the lock until exit. `format --force` must also obtain the lock of the old file before deleting it. If the lock cannot be obtained, retry for at most 5 seconds, and only then report that the store is in use and exit with a code other than 0. The retry is needed because after `kill -9`, the kernel may keep the file a little longer for the in-flight io_uring commands of the old process. A listening port that is still busy is also retried within the same period. Two processes writing the same file would corrupt the store.
+- `--ram-only` runs without files: cache class only, no SSD. It always runs exactly one shard (`nshards = 1`); `--hash-seed` defaults to 0; `nbuckets` is computed from `--max-keys`.
+- `ShardConfig`: section 4.1. `--ram-gb` is converted into a number of 1 MiB segments and then divided evenly among the shards as `ram_segs`. Each shard must receive at least `RAM_SEGS_MIN_SSD` segments (`RAM_SEGS_MIN` with `--ram-only`); if not enough, `run` reports an error.
+- `HELLO` is answered by the control layer (`emberkv-uring`) from the `Hello` that `emberkv-server` passes in; the core does not take part.
+- `Action::Fatal` in the real control layer: `Driver::run` returns `Err` with the reason; `emberkv-server` prints it to stderr and exits with a code other than 0.
+- `SIGINT` and `SIGTERM` set the stop flag; the control layer feeds `Event::Shutdown` into the machine and runs until it receives `Action::Stopped`.
 
-Hai cờ chỉ để đo của `emberkv-server run` (chặng 5), chỉ dùng trên kho tạo riêng cho phép đo:
+Two measurement-only flags of `emberkv-server run` (stage 5), used only on a store created specially for the measurement:
 
-- `--wall-scale <k>`: `wall_s` đưa vào lõi tiến nhanh gấp `k` lần kể từ lúc khởi động.
-- `--no-ttl-classes`: mọi bản ghi cache được nhận vào C7. Chặng 5 thêm trường `no_ttl_classes: bool` vào `ShardConfig` cho cờ này; mặc định `false`.
+- `--wall-scale <k>`: the `wall_s` fed into the core advances `k` times as fast from the moment of startup.
+- `--no-ttl-classes`: every cache record is admitted to C7. Stage 5 adds a field `no_ttl_classes: bool` to `ShardConfig` for this flag; the default is `false`.
 
-Máy phát tải: `emberkv-bench trace --file <đường dẫn> [--speed <k>]` phát lại một trace, nhanh gấp `k` lần theo cột thời điểm. H2 và H3 đo với cùng `k` ở server và ở máy phát, và ghi `k` vào báo cáo.
+Load generator: `emberkv-bench trace --file <path> [--speed <k>]` replays a trace, `k` times as fast according to the timestamp column. H2 and H3 are measured with the same `k` at the server and at the generator, and `k` is recorded in the report.
 
-Client: thư viện đồng bộ. `Client::connect(host, port_base)` gọi `HELLO` tới cổng gốc để lấy `nshards` và `hash_seed`, rồi mở một kết nối tới mỗi shard. Mỗi lệnh tính băm và gửi tới đúng shard. Client hỗ trợ gửi dồn nhiều request trước khi đọc trả lời.
+Client: a synchronous library. `Client::connect(host, port_base)` calls `HELLO` on the base port to get `nshards` and `hash_seed`, then opens one connection to each shard. Each command computes the hash and is sent to the correct shard. The client supports sending many requests in a burst before reading the replies.
 
-## 18. Lỗi
+## 18. Errors
 
-Lỗi của request:
+Request errors:
 
-| Tình huống | Xử lý |
+| Situation | Handling |
 |---|---|
-| Request sai định dạng, sai độ dài | `ERR_BAD_REQUEST`, giữ kết nối |
-| Key hoặc value quá giới hạn | `ERR_TOO_LARGE` |
-| Key không thuộc shard | `ERR_WRONG_SHARD` |
-| Hết chỗ RAM hoặc SSD cho lệnh ghi | `ERR_FULL` |
-| Request tới khi shard đang `Booting` | `ERR_NOT_READY` |
-| Request tới khi shard đã `Draining` | `ERR_SHUTTING_DOWN` |
+| Request is malformed, wrong length | `ERR_BAD_REQUEST`, keep the connection |
+| Key or value over the limit | `ERR_TOO_LARGE` |
+| Key does not belong to the shard | `ERR_WRONG_SHARD` |
+| Out of RAM or SSD space for a write command | `ERR_FULL` |
+| Request arrives while the shard is `Booting` | `ERR_NOT_READY` |
+| Request arrives while the shard is `Draining` | `ERR_SHUTTING_DOWN` |
 
-Lỗi đọc. Quy tắc chung: mọi lần đọc SSD mà kết quả hỏng (bản ghi, phần đầu segment, superblock hoặc mục checkpoint không hợp lệ) hoặc `ReadDone` mang lỗi được **đọc lại đúng một lần** (`read_retries` tăng). Chỉ khi lần thứ hai vẫn hỏng mới áp bảng dưới.
+Read errors. General rule: every SSD read whose result is bad (an invalid record, segment header, superblock or checkpoint entry) or whose `ReadDone` carries an error is **read again exactly once** (`read_retries` increases). Only if the second attempt is still bad does the table below apply.
 
-| Tình huống sau khi đã đọc lại | Xử lý |
+| Situation after the reread | Handling |
 |---|---|
-| GET nhóm bền | Ô giữ nguyên; xét tiếp các ứng viên còn lại. Có ứng viên khớp key thì trả nó; không ứng viên nào khớp thì trả `ERR_CORRUPT` (mục 9.1) |
-| GET nhóm cache | Gỡ ô; coi như không có |
-| Ứng viên nhóm bền nằm trong một ảnh dựng từ SSD lúc mở kho (mục 13.2 bước 5) mà bản ghi không hợp lệ | Như một ứng viên nguội vẫn hỏng sau khi đã đọc lại: GET theo dòng đầu của bảng này, đọc xác minh theo dòng dưới. Không phát thêm `Read` |
-| Đọc xác minh cho PUT, DELETE bền, hoặc khi chạy lại D0 | Coi ứng viên đó là bản cũ của key (nó sẽ bị thay hoặc gỡ, mục 9.3). Lệnh vẫn trả `OK` |
-| Bộ dọn đọc một segment bền | Duyệt khoan dung, cứu bản ghi theo tham chiếu, rồi mới cách ly (mục 7.4) |
-| Hết hạn hoặc đẩy một segment cache | Quét toàn bộ chỉ mục bằng `remove_where` (mục 7.4) |
-| Superblock | Dùng bản còn lại; cả hai hỏng thì `Fatal` |
+| Durable class GET | The slot stays; continue with the remaining candidates. If a candidate matches the key, return it; if no candidate matches, return `ERR_CORRUPT` (section 9.1) |
+| Cache class GET | Remove the slot; treat as absent |
+| A durable class candidate inside an image built from the SSD at store open (section 13.2 step 5) whose record is invalid | Like a cold candidate that is still bad after the reread: for GET, follow the first row of this table; for a verification read, follow the row below. Emit no extra `Read` |
+| Verification read for a durable PUT, DELETE, or when replaying D0 | Treat that candidate as the old version of the key (it will be replaced or removed, section 9.3). The command still returns `OK` |
+| The cleaner reads a durable segment | Walk leniently, rescue records by reference, and only then quarantine (section 7.4) |
+| Expiry or eviction of a cache segment | Scan the whole index with `remove_where` (section 7.4) |
+| Superblock | Use the other copy; if both are bad, `Fatal` |
 | Checkpoint | `Fatal` |
-| Segment D0 khi chạy lại | `ReadDone` mang lỗi: `Fatal`. Dữ liệu không hợp lệ: theo luật ở `formats.md` mục 7.6 (mục 13.2); có dấu hiệu thiếu dữ liệu bền thì `Fatal` (D-25) |
-| `Write` hoặc `Sync` lỗi | `Fatal` (không đọc lại, không thử lại) |
+| D0 segment during replay | `ReadDone` carries an error: `Fatal`. Invalid data: follow the rule in `formats.md` section 7.6 (section 13.2); a sign of missing durable data is `Fatal` (D-25) |
+| `Write` or `Sync` fails | `Fatal` (no reread, no retry) |
 
-- Bộ đếm: `ReadDone` vẫn mang lỗi sau khi đã đọc lại thì tăng `err_read`; bản ghi vẫn không hợp lệ sau khi đã đọc lại thì tăng `err_corrupt`, trừ segment D0 đọc lúc mở kho (mục 13.2). Hai bộ đếm không tăng cùng lúc cho một sự cố.
-- Trong mô phỏng, lỗi đọc được tiêm là thoáng qua (`sim.md` mục 4), nên lần đọc lại luôn thành công và `ERR_CORRUPT` không bao giờ là trả lời hợp lệ ở đó. Nhánh "vẫn hỏng sau khi đọc lại" được phủ bằng test với đĩa giả dựng tay.
+- Counters: a `ReadDone` that still carries an error after the reread increases `err_read`; a record that is still invalid after the reread increases `err_corrupt`, except for a D0 segment read when the store is opened (section 13.2). The two counters do not both increase for one incident.
+- In simulation, an injected read error is transient (`sim.md` section 4), so the reread always succeeds and `ERR_CORRUPT` is never a valid reply there. The branch "still bad after the reread" is covered by tests with a hand-built fake disk.
 
-## 19. Bộ đếm
+## 19. Counters
 
-`Stats` là struct có các trường `pub u64` sau. Lệnh `STATS` trả mỗi trường một dòng `tên=giá trị`, theo đúng thứ tự bảng. Thêm bộ đếm mới không cần `D-n`; đổi tên thì cần.
+`Stats` is a struct with the following `pub u64` fields. The `STATS` command returns one line per field, `name=value`, in exactly the order of the table. Adding a new counter does not need a `D-n`; renaming one does.
 
-| Tên | Ý nghĩa | Từ chặng |
+| Name | Meaning | From stage |
 |---|---|---|
-| `get_cache`, `get_durable` | Số lệnh GET theo nhóm | 2, 3 |
-| `put_cache`, `put_durable` | Số lệnh PUT được nhận | 2, 3 |
-| `delete_cache`, `delete_durable` | Số lệnh DELETE được nhận | 2, 3 |
-| `hit_ram_cache`, `hit_ram_durable` | GET trả value từ RAM | 2, 3 |
-| `hit_ssd_cache`, `hit_ssd_durable` | GET trả value sau khi đọc SSD | 5, 4 |
-| `miss_cache`, `miss_durable` | GET trả `NOT_FOUND` | 2, 3 |
-| `client_bytes_cache`, `client_bytes_durable` | Tổng byte key cộng value của các PUT được nhận | 2, 3 |
-| `ssd_bytes_d0`, `ssd_bytes_d1`, `ssd_bytes_d2` | Byte đã nộp lệnh ghi xuống từng dòng bền, kể cả phần đệm | 3, 7, 7 |
-| `ssd_bytes_c` | Byte đã nộp lệnh ghi xuống các dòng C | 5 |
-| `ssd_bytes_ckpt` | Byte đã nộp lệnh ghi cho checkpoint và superblock | 3 |
-| `segs_opened`, `segs_freed` | Số segment SSD đã mở, đã trả | 3 |
-| `segs_free`, `ram_segs_used` | Giá trị hiện thời: segment SSD rỗi, segment RAM đang dùng | 3, 2 |
-| `full_ssd` | Lệnh bền nhận `ERR_FULL` vì thiếu segment SSD (mục 7.2) | 3 |
-| `segs_pending` | Giá trị hiện thời: segment `PendingFree` | 7 |
-| `ram_drop_cold`, `ram_drop_expired`, `ram_drop_short_ttl`, `ram_drop_no_space` | Bản ghi cache rời RAM mà không xuống SSD, theo lý do | 2, 2, 5, 5 |
-| `ram_to_hot`, `ram_to_ssd` | Bản ghi được chép sang vùng nóng; được nhận xuống dòng C | 2, 5 |
-| `cseg_freed_expired`, `cseg_freed_evicted` | Segment cache được trả vì hết hạn; vì bị đẩy | 5 |
-| `cseg_reinsert_bytes` | Byte được chép lại khi đẩy segment cache | 5 |
-| `clean_segs`, `clean_read_bytes`, `clean_copy_bytes`, `clean_quarantined` | Bộ dọn: segment đã dọn, byte đọc, byte chép, segment bị cách ly | 7 |
-| `commits`, `commit_records`, `commit_pad_bytes` | Commit D0: số lần, số bản ghi, byte đệm | 3 |
-| `ssd_reads_get`, `ssd_reads_verify`, `ssd_reads_bg` | Lần đọc SSD cho GET, cho đọc xác minh, cho việc nền | 4 |
-| `read_retries` | Lần đọc lại sau một lần đọc hỏng | 4 |
-| `err_corrupt`, `err_read` | Bản ghi hỏng sau khi đã đọc lại; `ReadDone` lỗi sau khi đã đọc lại | 4 |
-| `index_used_slots`, `index_overflow_buckets`, `index_bytes` | Chỉ mục: ô đang dùng, bucket tràn đang dùng, tổng byte của bảng chính và vùng tràn | 2 |
-| `ckpt_count`, `ckpt_aborted` | Checkpoint hoàn tất; bị huỷ | 6 |
-| `recover_replayed`, `recover_verify_reads` | Lần khôi phục gần nhất: bản ghi D0 đã chạy lại, lần đọc xác minh | 3, 4 |
+| `get_cache`, `get_durable` | Number of GET commands by class | 2, 3 |
+| `put_cache`, `put_durable` | Number of PUT commands accepted | 2, 3 |
+| `delete_cache`, `delete_durable` | Number of DELETE commands accepted | 2, 3 |
+| `hit_ram_cache`, `hit_ram_durable` | GET returned a value from RAM | 2, 3 |
+| `hit_ssd_cache`, `hit_ssd_durable` | GET returned a value after reading the SSD | 5, 4 |
+| `miss_cache`, `miss_durable` | GET returned `NOT_FOUND` | 2, 3 |
+| `client_bytes_cache`, `client_bytes_durable` | Total key plus value bytes of the PUTs accepted | 2, 3 |
+| `ssd_bytes_d0`, `ssd_bytes_d1`, `ssd_bytes_d2` | Bytes submitted for writing to each durable stream, including padding | 3, 7, 7 |
+| `ssd_bytes_c` | Bytes submitted for writing to the C streams | 5 |
+| `ssd_bytes_ckpt` | Bytes submitted for writing for checkpoints and superblocks | 3 |
+| `segs_opened`, `segs_freed` | Number of SSD segments opened, returned | 3 |
+| `segs_free`, `ram_segs_used` | Current values: free SSD segments, RAM segments in use | 3, 2 |
+| `full_ssd` | Durable commands that got `ERR_FULL` because SSD segments ran short (section 7.2) | 3 |
+| `segs_pending` | Current value: `PendingFree` segments | 7 |
+| `ram_drop_cold`, `ram_drop_expired`, `ram_drop_short_ttl`, `ram_drop_no_space` | Cache records that leave RAM without going to the SSD, by reason | 2, 2, 5, 5 |
+| `ram_to_hot`, `ram_to_ssd` | Records copied to the hot region; admitted to a C stream | 2, 5 |
+| `cseg_freed_expired`, `cseg_freed_evicted` | Cache segments returned because of expiry; because of eviction | 5 |
+| `cseg_reinsert_bytes` | Bytes copied again when evicting cache segments | 5 |
+| `clean_segs`, `clean_read_bytes`, `clean_copy_bytes`, `clean_quarantined` | Cleaner: segments swept, bytes read, bytes copied, segments quarantined | 7 |
+| `commits`, `commit_records`, `commit_pad_bytes` | D0 commits: count, records, padding bytes | 3 |
+| `ssd_reads_get`, `ssd_reads_verify`, `ssd_reads_bg` | SSD reads for GET, for verification reads, for background tasks | 4 |
+| `read_retries` | Rereads after a bad read | 4 |
+| `err_corrupt`, `err_read` | Corrupt records after the reread; `ReadDone` errors after the reread | 4 |
+| `index_used_slots`, `index_overflow_buckets`, `index_bytes` | Index: slots in use, overflow buckets in use, total bytes of the main table and overflow area | 2 |
+| `ckpt_count`, `ckpt_aborted` | Checkpoints completed; cancelled | 6 |
+| `recover_replayed`, `recover_verify_reads` | Latest recovery: D0 records replayed, verification reads | 3, 4 |
 
-Công thức của các giả thuyết: H1 = `index_bytes / index_used_slots`; H2 = `ssd_bytes_c / client_bytes_cache`; H3 = `cseg_freed_expired / (cseg_freed_expired + cseg_freed_evicted)`; H4 = `(ssd_bytes_d0 + ssd_bytes_d1 + ssd_bytes_d2 + ssd_bytes_ckpt) / client_bytes_durable`, tính trên hiệu số bộ đếm của giai đoạn đo.
+Formulas of the hypotheses: H1 = `index_bytes / index_used_slots`; H2 = `ssd_bytes_c / client_bytes_cache`; H3 = `cseg_freed_expired / (cseg_freed_expired + cseg_freed_evicted)`; H4 = `(ssd_bytes_d0 + ssd_bytes_d1 + ssd_bytes_d2 + ssd_bytes_ckpt) / client_bytes_durable`, computed on the counter differences over the measurement period.

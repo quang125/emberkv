@@ -82,7 +82,7 @@ full_pairs() {
         return
     fi
     local stage spec
-    stage="$(sed -n 's/^| Chặng đang mở | \([0-9][0-9]*\) |$/\1/p' docs/STATE.md)"
+    stage="$(sed -n 's/^| Open stage | \([0-9][0-9]*\) |$/\1/p' docs/STATE.md)"
     if [ -z "$stage" ]; then
         echo "$0: no open stage in docs/STATE.md" >&2
         exit 2

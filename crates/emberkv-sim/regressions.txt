@@ -1,1 +1,1 @@
-# <seed> <kịch bản> # <BUG-n hoặc ghi chú>
+# <seed> <scenario> # <BUG-n or a note>

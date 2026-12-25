@@ -1,62 +1,62 @@
-# Review D-24, D-25, T-3.5 (kèm T-3.6)
+# Review D-24, D-25, T-3.5 (with T-3.6)
 
-- **Commit:** `64f05c0` (BUG-1, D-24), `1a2906a` (D-25), `a482b05` (T-3.5), `9e3ee8f` (T-3.6). Phạm vi `git diff stage/3..task/T-3.5`, đầu nhánh `9e3ee8f`.
-- **Cổng chạy lại:** không chạy lại, theo yêu cầu (tác giả đã chạy qua; lần chạy 100.000 seed vẫn đang chạy lúc review).
-- **Kết luận:** D-24 ĐẠT. D-25 ĐẠT. T-3.5 ĐẠT. T-3.6 không có phát hiện (spec ghi "không cần review", chỉ đọc lướt). Không có `CHẶN`.
+- **Commit:** `64f05c0` (BUG-1, D-24), `1a2906a` (D-25), `a482b05` (T-3.5), `9e3ee8f` (T-3.6). Scope `git diff stage/3..task/T-3.5`, branch head `9e3ee8f`.
+- **Gates rerun:** not rerun, as requested (the author ran them; the 100,000-seed run was still going at the time of review).
+- **Verdict:** D-24 PASS. D-25 PASS. T-3.5 PASS. T-3.6 has no findings (the spec says "review not needed", so it was only skimmed). No `BLOCK`.
 
-## Phát hiện
+## Findings
 
-| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+| # | Level (BLOCKER, SHOULD FIX, NOTE) | File:line | Problem | How to reproduce |
 |---|---|---|---|---|
-| 1 | NÊN SỬA (T-3.5) | [T-3.5-c.patch:3](crates/emberkv-sim/mutants/T-3.5-c.patch:3) | Từ khi có D-25, lỗi cấy `c` phần lớn bị bắt bằng `INV-19` (`Fatal` "the D0 log is damaged" lúc mở lại), nhưng `# expect:` chỉ có `INV-1, INV-6, INV-11`. Cổng 6/6 qua được vì seed trượt đầu tiên (59) tình cờ là `INV-1`. Đổi bất cứ thứ gì làm lệch dòng ngẫu nhiên là cổng có thể trượt dù lỗi vẫn bị bắt. `INV-19` là hệ quả đúng của lỗi cấy: chạy lại nhảy qua các lô đã bền, và D-25 thấy chúng ở phía sau. Theo `sim.md` mục 10: thêm `INV-19` vào `expect` kèm một câu giải thích, không cần `D-n`. | Áp file vá, chạy năm dải seed. `0..1000`: seed 59, `INV-1`. `1000..1100`, `2000..2100`, `3000..3100`, `4000..4100`: seed 1019, 2026, 3011, 4008, đều `INV-19`. Đã chạy. |
-| 2 | NÊN SỬA (T-3.5, trước chặng 6) | [runner.rs:1387](crates/emberkv-sim/src/runner.rs:1387) | Bộ mô phỏng không thấy hai lỗi về superblock: (a) lõi ghi đè đúng bản mới nhất thay vì bản kia (trái `formats.md` 8.1); (b) shard sang `Ready` trước khi superblock của lần chạy đã sync. Phép kiểm INV-19 chỉ đòi "có một bản hợp lệ", và bản `format` ghi lúc đầu luôn thoả điều đó. Ở chặng 3 hai lỗi này gần như vô hại, vì superblock chỉ mang `epoch`. Từ chặng 6 nó trỏ tới checkpoint, và lùi về bản cũ là mất dữ liệu. Test có sẵn bắt được cả hai, nên đây là lỗ hổng của mô phỏng, không phải của lõi. Đề xuất cho `Runner`: khi nộp `Write` vào vùng superblock, bản còn lại phải bền, hợp lệ và có `sb_seq` lớn nhất trong các bản đang bền; khi máy sang `Ready`, bản có `sb_seq` lớn nhất phải đã bền. | Mutant `superblock_offset(sb_seq + 1)` ở `recover.rs:573`: `PASS 1000`; 9 test trượt. Mutant gọi `superblock_synced` ngay khi `WriteDone` về: `PASS 1000`; 2 test trượt. |
-| 3 | NÊN SỬA (D-24, tài liệu) | [formats.md:290](docs/formats.md:290), [formats.md:66](docs/formats.md:66) | An toàn của D-24 dựa hẳn vào việc client không đoán được `store_id`, nhưng tài liệu chỉ ghi "sinh ngẫu nhiên lúc tạo". `hash_seed` cũng "sinh ngẫu nhiên lúc tạo" và được gửi cho client qua `HELLO`. Nếu lệnh `format` sau này lấy cả hai từ một bộ sinh có hạt giống đoán được, client suy ra được `store_id` và BUG-1 quay lại. Nên ghi vào mục 8.1 và D-24: `store_id` lấy từ nguồn ngẫu nhiên của hệ điều hành, độc lập với `hash_seed`. Hiện chưa có code nào sinh `store_id` ngoài test. | Đọc tài liệu; tìm "ngẫu nhiên", `getrandom`, `urandom` trong `docs/`: không có yêu cầu nào về nguồn. |
-| 4 | GHI CHÚ (T-3.5) | [model.rs:376](crates/emberkv-sim/src/model.rs:376) | Một shard trả `ERR_FULL` cho mọi lệnh bền vẫn qua `emberkv-sim --scenario durable-basic`, vì `sim.md` 6.7 luôn cho phép mã này. Chỉ `cargo test` bắt được, nhờ `every_element_of_durable_basic_happens` (36 seed). Vậy lần chạy 5.000 hay 100.000 seed tự nó không chứng minh có lệnh bền nào được xác nhận. Có thể cho CLI in tổng số PUT bền đã `OK`, và đòi số đó khác 0 sau lần mở lại. | `ERR_FULL` luôn luôn: `PASS 1000`. Chỉ từ lần mở thứ hai: `PASS 1000`. Cả hai đều làm test trên và `stage3_recover` trượt. |
-| 5 | GHI CHÚ (D-24) | [formats.md:127](docs/formats.md:127) | "8 byte thấp của `store_id`" chưa nói đó là byte nào của trường 16 byte trong superblock. Code lấy 8 byte đầu, tức offset 16 đến 23 của superblock. Nên ghi thẳng con số này. Phần còn lại của mục 6 đủ chính xác để viết lại. | Viết lại CRC bằng Python chỉ theo `formats.md`: khớp mẫu byte `GOLDEN_CACHE` (`0xEAA16A76`). |
-| 6 | GHI CHÚ (D-24) | [decisions.md D-24](docs/decisions.md) | Giới hạn "mỗi lần đoán mò trúng với xác suất 2^-32" đúng, nhưng các lần đoán cộng dồn: mỗi đầu khối trong log là một lần đoán, nên value 8 KiB cho tới hai lần, và mọi khối đều được thử ở mỗi lần mở kho (`note_epochs`). Log dài 1 TiB toàn byte của kẻ tấn công cho khoảng 6% khả năng kho không mở được. Từ chặng 6 log được checkpoint cắt ngắn nên con số này nhỏ đi nhiều. Chỉ nên thêm một câu vào D-24. | Tính tay: 2^28 khối chia 2^32. |
-| 7 | GHI CHÚ (quy trình) | [STATE.md](docs/STATE.md) | T-3.5 và T-3.6 còn ghi `TODO` dù đã có commit (phải là `REVIEW`). Dòng T-3.4 ghi "phát hiện 1 thành D-24", đúng ra là D-25. T-3.5 sửa `cli.rs`, không có trong "Chạm file" (chỉ thêm một test). | Đọc file. |
+| 1 | SHOULD FIX (T-3.5) | [T-3.5-c.patch:3](crates/emberkv-sim/mutants/T-3.5-c.patch:3) | Since D-25 was added, planted bug `c` is mostly caught by `INV-19` (`Fatal` "the D0 log is damaged" on reopen), but `# expect:` lists only `INV-1, INV-6, INV-11`. The 6/6 gate passes because the first failing seed (59) happens to be `INV-1`. Changing anything that shifts the random sequence could make the gate fail even though the bug is still caught. `INV-19` is the correct consequence of this bug: replay skips over durable batches, and D-25 sees them later on. Following `sim.md` section 10: add `INV-19` to `expect` with a one-line explanation; no `D-n` needed. | Apply the patch file, run five seed ranges. `0..1000`: seed 59, `INV-1`. `1000..1100`, `2000..2100`, `3000..3100`, `4000..4100`: seeds 1019, 2026, 3011, 4008, all `INV-19`. Run. |
+| 2 | SHOULD FIX (T-3.5, before stage 6) | [runner.rs:1387](crates/emberkv-sim/src/runner.rs:1387) | The simulator does not see two superblock errors: (a) the core overwrites the newest copy instead of the other one (against `formats.md` 8.1); (b) the shard goes to `Ready` before the superblock of the run has been synced. The INV-19 check requires only "one valid copy exists", and the copy written at `format` time always meets that. At stage 3 these two errors are nearly harmless, because the superblock carries only `epoch`. From stage 6 it points to the checkpoint, and falling back to the old copy loses data. The existing tests catch both, so this is a gap in the simulator, not in the core. Proposal for `Runner`: when a `Write` is submitted into the superblock area, the other copy must be durable, valid and have the largest `sb_seq` among durable copies; when the machine goes to `Ready`, the copy with the largest `sb_seq` must already be durable. | Mutant `superblock_offset(sb_seq + 1)` at `recover.rs:573`: `PASS 1000`; 9 tests fail. Mutant that calls `superblock_synced` as soon as `WriteDone` returns: `PASS 1000`; 2 tests fail. |
+| 3 | SHOULD FIX (D-24, document) | [formats.md:290](docs/formats.md:290), [formats.md:66](docs/formats.md:66) | The safety of D-24 relies entirely on clients not being able to guess `store_id`, but the documents say only "generated randomly at creation". `hash_seed` is also "generated randomly at creation" and is sent to the client through `HELLO`. If the `format` command later takes both from a predictable seed generator, a client can derive `store_id` and BUG-1 returns. Sections 8.1 and D-24 should state: `store_id` comes from the operating system's random source, independent of `hash_seed`. No code generates `store_id` outside tests yet. | Read the documents; search `docs/` for "random", `getrandom`, `urandom`: no requirement on the source. |
+| 4 | NOTE (T-3.5) | [model.rs:376](crates/emberkv-sim/src/model.rs:376) | A shard returning `ERR_FULL` for every durable command still passes `emberkv-sim --scenario durable-basic`, because `sim.md` 6.7 always allows this code. Only `cargo test` catches it, through `every_element_of_durable_basic_happens` (36 seeds). So a run of 5,000 or 100,000 seeds by itself does not prove that any durable command was confirmed. The CLI could print the total number of durable PUTs that returned `OK`, and require that number to be different from 0 after reopening. | Always `ERR_FULL`: `PASS 1000`. Only from the second open: `PASS 1000`. Both make the test above and `stage3_recover` fail. |
+| 5 | NOTE (D-24) | [formats.md:127](docs/formats.md:127) | "The low 8 bytes of `store_id`" does not say which bytes of the 16-byte field in the superblock they are. The code takes the first 8 bytes, that is, offsets 16 to 23 of the superblock. The number should be stated directly. The rest of section 6 is precise enough to rewrite the code from it. | Rewrite the CRC in Python from `formats.md` alone: matches the byte pattern `GOLDEN_CACHE` (`0xEAA16A76`). |
+| 6 | NOTE (D-24) | [decisions.md D-24](docs/decisions.md) | The limit "each blind guess succeeds with probability 2^-32" is correct, but the guesses add up: each block start in the log is one guess, so an 8 KiB value gives up to two guesses, and every block is tried on each store open (`note_epochs`). A 1 TiB log made entirely of the attacker's bytes gives about a 6% chance that the store cannot be opened. From stage 6, the log is cut short by checkpoints, so this number becomes much smaller. Only one sentence should be added to D-24. | Calculated by hand: 2^28 blocks divided by 2^32. |
+| 7 | NOTE (process) | [STATE.md](docs/STATE.md) | T-3.5 and T-3.6 still say `TODO` although they have commits (it should be `REVIEW`). The T-3.4 line says "finding 1 became D-24", but it should be D-25. T-3.5 changes `cli.rs`, which is not in "Files touched" (it only adds one test). | Read the file. |
 
-## Các điểm đã soát kỹ
+## Points checked closely
 
-- **D-25 không báo oan.** Không tìm được lịch sử hợp lệ nào phá được lập luận:
-  - Hai bản ghi cùng `epoch` thuộc một lần chạy. `epoch` mới bền trong superblock trước khi có bản ghi nào mang nó, nên crash lúc đang mở không làm hai lần chạy có bản ghi cùng `epoch`.
-  - Mỗi lần chạy để lại nhiều nhất một lô chưa sync. Phần của lô đó trong mỗi segment là một dãy liền nhau, nên không bao giờ có `L` kết thúc giữa khối và `L + 1` ở đầu khối kế. Điều này đúng cả với lô vắt qua hai segment và khi phần đầu của lô mất.
-  - Byte cũ trong segment đặt trước, trong segment có `Trim` không tác dụng hay segment dùng lại: mọi cặp thật có `L` đã bền, và mọi lần chạy lại sau đó đều đi qua `L`, nên `L < want`.
-  - Bản ghi kết thúc đúng cuối khối bị bỏ qua, tức chỉ có thể bỏ sót, không báo oan.
-- **D-25 khi có dấu hiệu:** đọc lại đúng một lần, làm tiếp từ cuối bản ghi được nhận cuối (hoặc từ byte 0 khi segment chưa vào chuỗi). `Write` và `Trim` đầu tiên chỉ có ở `end_replay` và `superblock_synced`, đều sau phép kiểm. Các trường hợp bỏ sót đúng như D-25 đã ghi; không thấy loại nào khác trong phạm vi lỗi của nó.
-- **D-24:** mọi `encode`, `decode`, `walk_segment` trong lõi nhận `RecordCrc` từ `SegTab` hoặc `Replay`, cả hai dựng từ cùng `short_store_id(&sb)`. Segment RAM dùng chung `SegTab::append`. `set_home` kiểm rồi tính lại bằng cùng giá trị. `check_quick` không tính CRC, đúng `sim.md` 6.4. Chi phí là chép 4 byte trạng thái cho mỗi bản ghi. `store_id` không có trong `HELLO`, `STATS`, trả lời lỗi hay lý do `Fatal`. Việc giữ `ver = 1` trái mục 10 của `formats.md` nhưng D-24 đã nêu và được duyệt.
-- **SimDisk** khớp `sim.md` mục 3: `Sync` chỉ phủ lần ghi hoàn tất trước lúc nộp; mỗi lần ghi chưa bền nhận độc lập một trong bốn số phận, cắt ở 512 byte; `trim_noop` chỉ gỡ dấu INV-10.
-- **Runner và Checker:** sau mỗi lần mở lại, `check_invariants` chạy rồi GET **mọi** key của cả hai nhóm, so theo 6.2. Kho không mở được, dừng hoặc treo lúc mở lại đều là `INV-19`. Crash rơi vào lúc đang mở và đang quan sát cũng được sinh ra.
-- **Lỗi cấy của tác giả** (năm dải seed mỗi lỗi): `a` ra `INV-17`, `b` ra `INV-10`, `d` ra `INV-18`, `e` ra `INV-11` ở mọi dải; `f` ra `INV-11` ở bốn dải và lọt ở dải `4000..4100` (100 seed), nên cần nhiều seed như spec đã cảnh báo. Tất cả đúng nguyên nhân. `c`: xem phát hiện 1.
+- **D-25 does not raise false alarms.** No valid history was found that breaks the argument:
+  - Two records with the same `epoch` belong to one run. The new `epoch` becomes durable in the superblock before any record carries it, so a crash during opening does not give two runs records with the same `epoch`.
+  - Each run leaves at most one unsynced batch. That batch's part in each segment is a contiguous range, so there is never an `L` ending in the middle of a block with `L + 1` at the start of the next block. This holds even for a batch spanning two segments and when the start of the batch is lost.
+  - Old bytes in a reserved segment, in a segment where `Trim` had no effect, or in a reused segment: every real pair has `L` durable, and every later replay passes through `L`, so `L < want`.
+  - A record that ends exactly at the end of a block is skipped, so the check can only miss data, not raise false alarms.
+- **D-25 when it triggers:** reread exactly once, then continue from the end of the last record received (or from byte 0 when the segment is not yet in the chain). The first `Write` and `Trim` happen only in `end_replay` and `superblock_synced`, both after the check. The cases of missed data are as D-25 states; no other kind was found within its error scope.
+- **D-24:** every `encode`, `decode` and `walk_segment` in the core takes a `RecordCrc` from `SegTab` or `Replay`, and both are built from the same `short_store_id(&sb)`. The RAM segments share `SegTab::append`. `set_home` checks and recomputes with the same value. `check_quick` does not compute the CRC, as `sim.md` 6.4 requires. The cost is copying 4 state bytes per record. `store_id` is not in `HELLO`, `STATS`, error replies or `Fatal` reasons. Keeping `ver = 1` goes against section 10 of `formats.md`, but D-24 states this and was approved.
+- **SimDisk** matches `sim.md` section 3: `Sync` covers only writes that completed before submission; each unfinished write independently gets one of four fates, cut at 512 bytes; `trim_noop` only removes the INV-10 flag.
+- **Runner and checker:** after each reopen, `check_invariants` runs and then GET runs on **every** key in both classes, compared as in 6.2. A store that cannot be opened, stops, or hangs on reopen is `INV-19`. Crashes that land during opening and during observation are also generated.
+- **The author's planted bugs** (five seed ranges per bug): `a` gives `INV-17`, `b` gives `INV-10`, `d` gives `INV-18`, `e` gives `INV-11` in every range; `f` gives `INV-11` in four ranges and escapes in range `4000..4100` (100 seeds), so many seeds are needed, as the spec warned. All give the right cause. `c`: see finding 1.
 
-## Đã kiểm những gì
+## What was checked
 
-16 mutant tự viết, mỗi cái tới 1.000 seed `durable-basic`:
+16 self-written mutants, each up to 1,000 seeds of `durable-basic`:
 
-| Mutant | Kết quả mô phỏng | Test có sẵn |
+| Mutant | Simulation result | Existing test |
 |---|---|---|
-| Trả `OK` cho DELETE bền sau `WriteDone`, trước `Sync` | `INV-1`, seed 9 | |
-| Lô vắt hai segment: `Sync` chỉ chờ lần ghi cuối | `INV-17`, seed 3 | |
-| Sau mở lại, ghi tiếp vào khối bền cuối cùng | `INV-17`, seed 0 | |
-| `next_lsn` thấp hơn 1 sau lô rách | `INV-11`, seed 1 | |
-| PUT đã hết hạn khi chạy lại không gỡ bản cũ | `INV-1`, seed 0 | |
-| DELETE của lần chạy cũ bị bỏ qua khi chạy lại | `INV-1`, seed 0 | |
-| `prev_epoch` về 0 khi sang segment kế | `INV-11`, seed 17 | |
-| `ERR_FULL` sau khi đã nối bản ghi | `INV-17`, seed 29 | |
-| `Trim` segment đặt trước, phát muộn ở `SyncDone` đầu tiên | `INV-18`, seed 1 | |
-| D-25 báo với mọi bản ghi có `lsn > want` | `INV-19`, seed 0 | |
-| **Ghi đè nhầm bản superblock** | **sống, `PASS 1000`** | bắt được (9 test) |
-| **`Ready` trước `Sync` của superblock** | **sống, `PASS 1000`** | bắt được (2 test) |
-| **`ERR_FULL` cho mọi lệnh bền** | **sống, `PASS 1000`** | bắt được |
-| **`ERR_FULL` cho lệnh bền từ lần mở thứ hai** | **sống, `PASS 1000`** | bắt được |
-| Tắt phép kiểm D-25 | sống, đúng dự kiến (`sim.md` mục 9: đĩa giả không hỏng dữ liệu bền) | bắt được (3 test ở `stage3_recover`) |
-| `Trim` segment đặt trước ngay lúc `Ready` | sống, tương đương: lúc đó chưa có gì được ghi vào nó | bắt được (1 test) |
+| Returns `OK` for a durable DELETE after `WriteDone`, before `Sync` | `INV-1`, seed 9 | |
+| Two-segment batch: `Sync` waits only for the last write | `INV-17`, seed 3 | |
+| After reopen, keeps writing into the last durable block | `INV-17`, seed 0 | |
+| `next_lsn` lower by 1 after a torn batch | `INV-11`, seed 1 | |
+| An expired PUT during replay does not remove the old copy | `INV-1`, seed 0 | |
+| A DELETE from an old run is skipped during replay | `INV-1`, seed 0 | |
+| `prev_epoch` reset to 0 when moving to the next segment | `INV-11`, seed 17 | |
+| `ERR_FULL` after a record was already appended | `INV-17`, seed 29 | |
+| `Trim` of a reserved segment, issued late at the first `SyncDone` | `INV-18`, seed 1 | |
+| D-25 reports every record with `lsn > want` | `INV-19`, seed 0 | |
+| **Writes to the wrong superblock copy** | **survives, `PASS 1000`** | caught (9 tests) |
+| **`Ready` before the superblock `Sync`** | **survives, `PASS 1000`** | caught (2 tests) |
+| **`ERR_FULL` for every durable command** | **survives, `PASS 1000`** | caught |
+| **`ERR_FULL` for durable commands from the second open** | **survives, `PASS 1000`** | caught |
+| D-25 check turned off | survives, as expected (`sim.md` section 9: the fake disk does not corrupt durable data) | caught (3 tests in `stage3_recover`) |
+| `Trim` of a reserved segment right at `Ready` | survives, equivalent: nothing has been written into it yet at that point | caught (1 test) |
 
-Ô trống ở cột cuối: không chạy, vì mô phỏng đã bắt.
+Blank cells in the last column: not run, because the simulation already caught the bug.
 
-## Chưa kiểm được
+## Not checked
 
-- Không viết bộ ngẫu nhiên riêng cho D-25. Kết luận "không báo oan" dựa trên lập luận ở trên và trên các lần chạy `durable-basic` không có `Fatal`: 100 seed trên code gốc, và cùng 1.000 seed trên ba mutant superblock và `Trim` còn sống, với phép kiểm còn bật.
-- Tương tác của D-25 với checkpoint, bộ dọn và bản chép D1, D2: chỉ suy luận trên tài liệu, chưa có code. Cần soát lại ở chặng 6 và 7.
-- Superblock mới nhất hỏng thật làm `epoch` bị dùng lại (giới hạn D-25 đã nêu): không thử.
-- Trong lúc review, một test chạy trên mutant `ERR_FULL` của tôi chiếm tới khoảng 6 GB RAM; cùng lúc đó WSL không nhận kết nối mới trong khoảng mười phút. Đã dừng đúng tiến trình đó. Tiến trình mô phỏng 100.000 seed vẫn chạy sau đó, nhưng có thể bị chậm.
+- The random test for D-25 was not written separately. The conclusion "no false alarms" rests on the argument above and on `durable-basic` runs with no `Fatal`: 100 seeds on the original code, and the same 1,000 seeds on the three surviving superblock and `Trim` mutants, with the check still on.
+- How D-25 interacts with checkpoints, the cleaner, and the D1 and D2 copies: reasoned from the documents only; there is no code yet. Must be reviewed again in stages 6 and 7.
+- A newest superblock that is really corrupt, which makes `epoch` get reused (the limit of D-25 already noted): not tried.
+- During the review, one test running on my `ERR_FULL` mutant used about 6 GB of RAM; for about ten minutes WSL accepted no new connections. I stopped that one process. The 100,000-seed simulation kept running afterward, but may be slower.

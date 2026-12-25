@@ -1,134 +1,134 @@
-# Chặng 7: Bộ dọn nhóm bền
+# Stage 7: Durable-class cleaner
 
-Trạng thái spec: NHÁP. Khi mở chặng, agent viết thêm "Chạm file" và "Hợp đồng" cho từng việc.
+Spec status: DRAFT. When the stage opens, the agent adds "Files touched" and "Contract" for each task.
 
-## Mục tiêu
+## Goal
 
-Chỗ của bản ghi bền đã bị ghi đè hoặc xoá được thu hồi. Bản ghi còn sống được chép sang dòng nguội hơn, segment cũ được trả sau checkpoint kế tiếp. Kho chạy được vô hạn với SSD đầy 75%.
+The space of durable records that were overwritten or deleted is reclaimed. Live records are copied to a colder stream, and old segments are returned after the next checkpoint. The store runs indefinitely with the SSD 75% full.
 
-## Phạm vi
+## Scope
 
-- Làm: đường ghi của D1 và D2, chọn segment, thủ tục dọn, cách ly segment có bản ghi hỏng, trả segment sau checkpoint, điều kiện kích hoạt checkpoint thứ tư, kịch bản `cleaner` và `all`, phép đo H4, chạy thử 24 giờ.
-- Không làm: nhiều shard, dọn chạy song song với checkpoint.
+- In: the write path of D1 and D2, segment selection, the sweep procedure, quarantine of segments with corrupt records, returning segments after a checkpoint, the trigger condition for the fourth checkpoint, the `cleaner` and `all` scenarios, the H4 measurement, the 24-hour run.
+- Out: multiple shards, a sweep running in parallel with a checkpoint.
 
-Các bộ đếm ghi "Từ chặng 7" trong bảng ở `architecture.md` mục 19 được thêm ở chặng này, trong việc đầu tiên dùng tới chúng.
+The write counters marked "From stage 7" in the table in `architecture.md` section 19 are added in this stage, in the first task that uses them.
 
-Test cần đĩa giả đặt ở `crates/emberkv-sim/tests/` và dùng `Harness`. "Đĩa giả dựng tay" có nghĩa như ở `stage-4.md`: test ghi thẳng byte vào đĩa giả bằng `SimDisk::poke`, hoặc tự đưa một `ReadDone` mang lỗi vào máy.
+Tests that need a fake disk live in `crates/emberkv-sim/tests/` and use `Harness`. "Hand-built fake disk" means the same as in `stage-4.md`: the test writes bytes straight into the fake disk with `SimDisk::poke`, or feeds a `ReadDone` carrying an error into the machine itself.
 
-## Việc
+## Tasks
 
-### T-7.1 Dòng D1 và D2
+### T-7.1 Streams D1 and D2
 
-- **Mục tiêu:** Hai dòng ghi mới cho bản ghi bền được chép bởi bộ dọn.
-- **Đọc trước:** `architecture.md` mục 7, 12.3 (bước 1), 13.5, 14.3 (đoạn cuối); `formats.md` mục 7.
-- **Nghiệm thu:**
-  1. Mỗi dòng có tối đa một segment đang mở; mỗi lần ghi bắt đầu ở một khối mới; không khối nào bị ghi lại.
-  2. Bản ghi được chép giữ nguyên `lsn`, `expire_at`, `flags` và `epoch` gốc; `walk_segment` đọc lại đúng.
-  3. Bước 1 của checkpoint chờ cho tới khi mọi byte đã nối vào D1 và D2 được ghi và fsync. `Sync` của bước này chỉ được phát khi mọi `WriteDone` của D1 và D2 đã về.
-  4. Bản ghi vừa nối vào D1 đọc được từ ảnh trong RAM trước khi `WriteDone` về.
-  5. D1 và D2 chỉ được cấp segment khi số segment rỗi lớn hơn `RESERVE_CKPT` (bảng ở `architecture.md` mục 7.2). Ở mức không lớn hơn `RESERVE_CLEAN`, D1 và D2 vẫn được cấp trong khi D0 và dòng C thì không. Segment D1, D2 được cấp với `reserve_at_alloc = RESERVE_CKPT` (INV-16).
-  6. Sau khôi phục, segment D1, D2 đang `Open` trong bảng segment của checkpoint thành `Sealed` (`architecture.md` mục 13.5); bản chép kế tiếp vào một segment mới.
-- **Bất biến liên quan:** INV-10, INV-16.
-- **Review:** không cần.
+- **Goal:** Two new write streams for durable records copied by the cleaner.
+- **Read first:** `architecture.md` sections 7, 12.3 (step 1), 13.5, 14.3 (last paragraph); `formats.md` section 7.
+- **Acceptance:**
+  1. Each stream has at most one open segment; each write starts at a new block; no block is written twice.
+  2. A copied record keeps its original `lsn`, `expire_at`, `flags` and `epoch`; `walk_segment` reads it back correctly.
+  3. Step 1 of the checkpoint waits until every byte appended to D1 and D2 has been written and fsynced. The `Sync` of this step is issued only when every `WriteDone` of D1 and D2 has arrived.
+  4. A record just appended to D1 can be read from the image in RAM before its `WriteDone` arrives.
+  5. D1 and D2 are given a segment only when the number of free segments is greater than `RESERVE_CKPT` (table in `architecture.md` section 7.2). At a level not greater than `RESERVE_CLEAN`, D1 and D2 are still given segments while D0 and stream C are not. D1 and D2 segments are allocated with `reserve_at_alloc = RESERVE_CKPT` (INV-16).
+  6. After recovery, the D1 and D2 segments that are `Open` in the checkpoint's segment table become `Sealed` (`architecture.md` section 13.5); the next copy goes into a new segment.
+- **Invariants:** INV-10, INV-16.
+- **Review:** not needed.
 
-### T-7.2 Chọn segment
+### T-7.2 Segment selection
 
-- **Mục tiêu:** Chọn đúng segment đáng dọn nhất, và không bao giờ chọn segment chưa được phép.
-- **Đọc trước:** `architecture.md` mục 7.2, 7.4, 14.1, 14.2.
-- **Nghiệm thu:**
-  1. Segment có `last_lsn` lớn hơn `ckpt_lsn` của checkpoint bền gần nhất không bao giờ là ứng viên.
-  2. Segment đang `Open`, `Reserved`, `PendingFree`, hoặc thuộc dòng C, CKPT không bao giờ là ứng viên. Segment có `bad = true` cũng vậy.
-  3. Với các bộ (`rec_live`, `rec_total`, tuổi) cho trước trong test, segment được chọn đúng theo công thức điểm; bằng điểm thì `seg_id` nhỏ hơn thắng.
-  4. Segment không còn bản ghi sống (`u = 0`) có điểm cao nhất. Segment có `u = 1` (điểm 0) không bao giờ được chọn.
-  5. Bộ dọn chỉ bắt đầu một segment khi một trong hai điều kiện ở `architecture.md` mục 14.1 đúng và không có checkpoint đang chạy. Test từng trường hợp: số rỗi không lớn hơn `LOW_WATER` nhưng cộng thêm số `PendingFree` thì lớn hơn, và không có segment cache nào: không bắt đầu; số rỗi cộng `PendingFree` không lớn hơn `LOW_WATER`: bắt đầu; số rỗi trong khoảng tới `LOW_WATER + LOW_WATER_SLACK`, có segment cache đã đóng, rác nhóm bền trên `DURABLE_GARBAGE_PCT`: bắt đầu; cũng vậy nhưng rác không vượt mức đó: không bắt đầu.
-  6. Hai tổng `rec_total` và `rec_live` của nhóm bền mà `SegTab` giữ sẵn luôn bằng tổng tính lại bằng cách quét bảng segment (unit test qua một chuỗi thao tác ngẫu nhiên, và một lần nữa sau khi mở lại kho).
-  7. Bộ dọn không bắt đầu dọn một segment khi chỗ còn lại ở đích (segment đang mở của dòng đích cộng số segment mà D1, D2 còn được cấp theo `architecture.md` mục 7.2) nhỏ hơn lượng sống ước tính của nó.
-- **Bất biến liên quan:** INV-12.
-- **Review:** không cần.
-- **Phụ thuộc:** T-7.1.
+- **Goal:** Choose the most worthwhile segment to sweep, and never choose a segment that is not allowed.
+- **Read first:** `architecture.md` sections 7.2, 7.4, 14.1, 14.2.
+- **Acceptance:**
+  1. A segment whose `last_lsn` is greater than the `ckpt_lsn` of the latest durable checkpoint is never a candidate.
+  2. A segment that is `Open`, `Reserved` or `PendingFree`, or that belongs to stream C or CKPT, is never a candidate. Neither is a segment with `bad = true`.
+  3. For the tuples (`rec_live`, `rec_total`, age) given in the test, the chosen segment matches the score formula; on equal scores the smaller `seg_id` wins.
+  4. A segment with no live record (`u = 0`) has the highest score. A segment with `u = 1` (score 0) is never chosen.
+  5. The cleaner starts a segment only when one of the two conditions in `architecture.md` section 14.1 holds and no checkpoint is running. Test each case: the free count is not greater than `LOW_WATER` but adding the `PendingFree` count makes it greater, and there is no cache segment: does not start; free plus `PendingFree` is not greater than `LOW_WATER`: starts; the free count is within `LOW_WATER + LOW_WATER_SLACK`, a closed cache segment exists, and durable garbage is above `DURABLE_GARBAGE_PCT`: starts; the same but garbage does not exceed that level: does not start.
+  6. The two durable-class totals `rec_total` and `rec_live` that `SegTab` keeps always equal the totals recomputed by scanning the segment table (unit test over a random sequence of operations, and once more after reopening the store).
+  7. The cleaner does not start sweeping a segment when the space left at the destination (the open segment of the destination stream plus the number of segments D1 and D2 may still be given under `architecture.md` section 7.2) is smaller than its estimated live amount.
+- **Invariants:** INV-12.
+- **Review:** not needed.
+- **Depends on:** T-7.1.
 
-### T-7.3 Dọn một segment
+### T-7.3 Sweeping one segment
 
-- **Mục tiêu:** Chép bản ghi sống đi, sửa ô, đưa segment sang `PendingFree`.
-- **Đọc trước:** `architecture.md` mục 6.3, 7.4, 8.4, 14.3, 15, 18; `invariants.md` INV-9, INV-12, INV-18, INV-24.
-- **Nghiệm thu:**
-  1. Bản ghi có ô trỏ đúng địa chỉ của nó được chép; ô trỏ sang địa chỉ mới, với `span` tính cho vị trí mới; GET trả đúng value.
-  2. Bản ghi có bản sao nóng: bản gốc được chép, trường `home` của bản sao nóng trong RAM được sửa và `crc` của nó vẫn đúng; ô vẫn trỏ tới bản sao nóng. Khi bản sao nóng đó bị đẩy sau này, ô trỏ về `home` mới với `span` tính lại cho bản chép: `span_of(offset của home, total_len của bản sao − 8)`.
-  3. Bản ghi đã bị ghi đè, bản ghi xoá, bản ghi hết hạn: không được chép.
-  4. Lệnh PUT hoặc DELETE bền tới giữa lúc dọn, trên một key có bản ghi trong segment đang dọn: lệnh giữ khoá, nên bộ dọn bỏ qua bản ghi đó và quay lại sau khi khoá nhả. Kết quả cuối đúng theo thứ tự tới; key có tối đa một ô; không ô nào trỏ vào bản đã bị thay.
-  5. Lệnh đang giữ khoá theo key (PUT hoặc DELETE bền đang chờ đọc xác minh, GET nguội đang chờ `Read`) khi bộ dọn tới bản ghi của key đó: bộ dọn bỏ qua bản ghi, không chép và không đổi ô; lệnh hoàn tất đúng; sau khi khoá nhả bộ dọn quay lại và xử lý bản ghi theo trạng thái lúc đó. Segment chỉ sang `PendingFree` sau khi mọi bản ghi bị bỏ qua đã được xử lý.
-  6. Việc dọn tôn trọng `TICK_BUDGET` và ghi nhớ vị trí giữa các `tick`.
-  7. Bộ dọn đặt về 0 phần bộ đệm từ `fill` trở đi, rồi duyệt khoan dung (`architecture.md` mục 7.4): gặp bản ghi không hợp lệ thì nhảy tới đầu khối kế tiếp và duyệt tiếp tới hết segment. `total_len = 0` mà phần còn lại của khối khác 0 cũng là vùng không hợp lệ; `walk_segment` không báo chỗ này nên bộ dọn phải tự kiểm. Test: lần đọc của bộ dọn trả về một segment có `total_len` của một bản ghi còn sống dài 2 048 byte bị lật thành 0, và khối kế tiếp bắt đầu bằng một bản ghi hợp lệ (test tự đưa `ReadDone`); segment được đọc lại, bản ghi đó được chép, và GET trả đúng value. Test: một segment D0 có vết rách của một lô bị mất ở giữa được dọn hết, sang `PendingFree`, không bị cách ly, và mọi bản ghi sống của nó được chép. Khi lượt duyệt đã gặp vùng không hợp lệ, bộ dọn quét chỉ mục và các bản sao nóng tìm ô và `home` còn trỏ vào segment; còn tham chiếu thì cứu bản ghi theo đúng địa chỉ trong ô. Chỉ khi một tham chiếu trỏ tới bản ghi không hợp lệ sau khi đã đọc lại segment một lần (đĩa giả dựng tay) thì segment mới bị cách ly: nó giữ trạng thái `Sealed` với `bad = true`, không bao giờ được chọn dọn nữa, các ô còn trỏ vào nó giữ nguyên, `clean_quarantined` tăng 1. `ReadDone` mang lỗi sau khi đã đọc lại: không dọn segment ở lượt này, `err_read` tăng 1.
-  8. Đích của bản chép theo đúng thang D0 sang D1, D1 sang D2, D2 ở lại D2.
-  9. Thứ tự việc nền trong một `tick` đúng `architecture.md` mục 15. Test dựng một `tick` có việc cho bơm commit, đẩy khỏi RAM, thu hồi segment cache và một bước dọn, rồi so thứ tự các hành động trong `Harness::action_log` với thứ tự ở mục đó. Test thứ hai thay bước dọn bằng một bước checkpoint.
-- **Bất biến liên quan:** INV-7, INV-8, INV-9, INV-12, INV-18, INV-24.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-7.2.
+- **Goal:** Copy live records away, fix the slots, move the segment to `PendingFree`.
+- **Read first:** `architecture.md` sections 6.3, 7.4, 8.4, 14.3, 15, 18; `invariants.md` INV-9, INV-12, INV-18, INV-24.
+- **Acceptance:**
+  1. A record whose slot points at its own address is copied; the slot is repointed to the new address, with `span` computed for the new position; GET returns the correct value.
+  2. A record with a hot copy: the original is copied, the `home` field of the hot copy in RAM is fixed and its `crc` stays correct; the slot still points at the hot copy. When that hot copy is later evicted, the slot points back to the new `home` with `span` recomputed for the copy: `span_of(offset of home, total_len of the hot copy - 8)`.
+  3. A record that was overwritten, a delete record, an expired record: not copied.
+  4. A durable PUT or DELETE arrives in the middle of a sweep, on a key that has a record in the segment being swept: the command holds the lock, so the cleaner skips that record and returns to it after the lock is released. The final result is correct in arrival order; the key has at most one slot; no slot points at a replaced record.
+  5. A command is holding the per-key lock (a durable PUT or DELETE waiting for a verification read, a cold GET waiting for a `Read`) when the cleaner reaches a record of that key: the cleaner skips the record, does not copy it and does not change the slot; the command completes correctly; after the lock is released the cleaner returns and handles the record according to its state at that time. The segment moves to `PendingFree` only after every skipped record has been handled.
+  6. The sweep respects `TICK_BUDGET` and remembers its position between `tick`s.
+  7. The cleaner zeroes the part of the buffer from `fill` onward, then walks tolerantly (`architecture.md` section 7.4): on an invalid record it jumps to the start of the next block and keeps walking to the end of the segment. `total_len = 0` while the rest of the block is non-zero is also an invalid region; `walk_segment` does not report this, so the cleaner must check it itself. Test: the cleaner's read returns a segment in which the `total_len` of a live 2,048-byte record is flipped to 0, and the next block starts with a valid record (the test feeds the `ReadDone` itself); the segment is read again, that record is copied, and GET returns the correct value. Test: a D0 segment with the tear of a lost batch in the middle is swept completely, moves to `PendingFree`, is not quarantined, and all its live records are copied. When the walk has met an invalid region, the cleaner scans the index and the hot copies for slots and `home`s that still point into the segment; for each remaining reference it rescues the record at the exact address in the slot. Only when a reference points at an invalid record after the segment has been read again once (hand-built fake disk) is the segment quarantined: it stays `Sealed` with `bad = true`, is never chosen for sweeping again, the slots that still point into it are left unchanged, and `clean_quarantined` increases by 1. A `ReadDone` carrying an error after the re-read: the segment is not swept in this round, and `err_read` increases by 1.
+  8. The destination of a copy follows the ladder D0 to D1, D1 to D2, D2 stays in D2.
+  9. The order of background work in a `tick` matches `architecture.md` section 15. The test builds a `tick` with work for the commit pump, eviction from RAM, reclaiming cache segments and one sweep step, then compares the order of actions in `Harness::action_log` with the order in that section. A second test replaces the sweep step with a checkpoint step.
+- **Invariants:** INV-7, INV-8, INV-9, INV-12, INV-18, INV-24.
+- **Review:** required.
+- **Depends on:** T-7.2.
 
-Ghi chú cho người viết hợp đồng lúc mở chặng: ảnh của segment `RAM_HOT` phải sửa được tại chỗ để cập nhật `home`. Chỗ này cần đọc lại `architecture.md` mục 7.1 về `SegImage`.
+Note for whoever writes the contract when the stage opens: the image of a `RAM_HOT` segment must be modifiable in place so that `home` can be updated. This needs a re-read of `architecture.md` section 7.1 on `SegImage`.
 
-### T-7.4 Trả segment và checkpoint vì thiếu chỗ
+### T-7.4 Returning segments and checkpoint for lack of space
 
-- **Mục tiêu:** Segment đã dọn chỉ được dùng lại khi an toàn, và được trả kịp trước khi lệnh bền bị từ chối.
-- **Đọc trước:** `architecture.md` mục 7.2, 7.3, 12.1, 12.3 (bước 3 và 8), 12.4, 14.1.
-- **Nghiệm thu:**
-  1. Segment `PendingFree` không được cấp lại trước khi một checkpoint bắt đầu sau lúc nó vào trạng thái đó trở nên bền.
-  2. Segment vào `PendingFree` trong lúc một checkpoint đang chạy không nằm trong tập được trả của checkpoint ấy. (Bộ dọn nghỉ trong lúc checkpoint, nên test dựng tình huống này bằng tay.)
-  3. Sau khi checkpoint có hiệu lực, tập được trả chuyển về `Free` và có `Trim`. Các dải liền nhau theo `seg_id` tăng dần, kể cả segment CKPT của checkpoint trước, gộp thành một `Trim`.
-  4. Điều kiện kích hoạt checkpoint thứ tư (`architecture.md` mục 12.1). Test dựng riêng từng dòng a, b, c, d của bảng ở mục đó, mỗi dòng hai lần: đúng ngưỡng thì một checkpoint được kích hoạt ngay, dù chưa tới ngưỡng D0; kém ngưỡng một segment, và các dòng khác đều sai, thì không. Dòng d có hai test: một với `PendingFree`, một với segment chưa đủ điều kiện dọn chỉ vì `last_lsn` lớn hơn `ckpt_lsn`.
-  5. PUT bền tới khi số segment rỗi không lớn hơn `RESERVE_PUT`: nhận `ERR_FULL` ngay, không bản ghi nào được nối và không LSN nào được cấp; `full_ssd` tăng 1. Sau khi bộ dọn và checkpoint đưa số rỗi lên trên `RESERVE_PUT`, PUT bền kế tiếp thành công.
-  6. Kho đầy dữ liệu bền còn sống thật sự (không còn gì để dọn): PUT bền nhận `ERR_FULL` lặp lại; GET vẫn chạy; DELETE bền vẫn được nhận theo ngưỡng ở nghiệm thu 7. DELETE một nửa số key, chạy tới khi rảnh để bộ dọn và checkpoint chạy, rồi PUT bền lại thành công.
-  7. DELETE bền khi kho đầy: lệnh tới khi số rỗi lớn hơn `RESERVE_DELETE` ghi được bản ghi xoá và trả `OK`, kể cả khi PUT bền đang nhận `ERR_FULL`. Lệnh tới khi số rỗi không lớn hơn `RESERVE_DELETE` nhận `ERR_FULL`.
-  8. Bảng mức dự trữ ở `architecture.md` mục 7.2 đúng ở cả bốn tầng. Test đặt số segment rỗi lần lượt ở từng mức: không lớn hơn `RESERVE_CKPT` thì chỉ dòng CKPT được cấp; không lớn hơn `RESERVE_CLEAN` thì thêm D1, D2; không lớn hơn `RESERVE_DELETE` thì thêm D0, và DELETE bền bị từ chối; không lớn hơn `RESERVE_PUT` thì PUT bền bị từ chối và dòng C không được cấp; không lớn hơn `LOW_WATER` thì mọi dòng được cấp và việc thu hồi chạy.
-- **Bất biến liên quan:** INV-12, INV-16, INV-23.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-7.3.
+- **Goal:** A swept segment is reused only when that is safe, and is returned in time before a durable command is rejected.
+- **Read first:** `architecture.md` sections 7.2, 7.3, 12.1, 12.3 (steps 3 and 8), 12.4, 14.1.
+- **Acceptance:**
+  1. A `PendingFree` segment is not handed out again before a checkpoint that starts after the segment entered that state becomes durable.
+  2. A segment that enters `PendingFree` while a checkpoint is running is not in that checkpoint's set of segments to return. (The cleaner pauses during a checkpoint, so the test builds this situation by hand.)
+  3. After the checkpoint takes effect, the set to return moves to `Free` and gets a `Trim`. Ranges adjacent in increasing `seg_id`, including the CKPT segment of the previous checkpoint, are merged into one `Trim`.
+  4. The trigger condition for the fourth checkpoint (`architecture.md` section 12.1). The test builds rows a, b, c, d of the table in that section separately, each twice: at exactly the threshold, a checkpoint is triggered immediately, even though the D0 threshold has not been reached; one segment short of the threshold, with the other rows all false, it is not. Row d has two tests: one with `PendingFree`, one with a segment that is not yet eligible for sweeping only because its `last_lsn` is greater than `ckpt_lsn`.
+  5. A durable PUT arrives when the number of free segments is not greater than `RESERVE_PUT`: it gets `ERR_FULL` at once, no record is appended and no LSN is issued; `full_ssd` increases by 1. After the cleaner and a checkpoint raise the free count above `RESERVE_PUT`, the next durable PUT succeeds.
+  6. The store is full of durable data that is really live (nothing left to sweep): a durable PUT gets `ERR_FULL` repeatedly; GET still works; a durable DELETE is still accepted under the threshold in acceptance 7. DELETE half of the keys, run until idle so that the cleaner and a checkpoint run, then a durable PUT succeeds again.
+  7. Durable DELETE when the store is full: a command that arrives when the free count is greater than `RESERVE_DELETE` writes the delete record and returns `OK`, even while durable PUT is getting `ERR_FULL`. A command that arrives when the free count is not greater than `RESERVE_DELETE` gets `ERR_FULL`.
+  8. The reserve-level table in `architecture.md` section 7.2 holds at all four tiers. The test sets the free segment count at each level in turn: not greater than `RESERVE_CKPT`: only stream CKPT is given segments; not greater than `RESERVE_CLEAN`: D1 and D2 are added; not greater than `RESERVE_DELETE`: D0 is added, and durable DELETE is rejected; not greater than `RESERVE_PUT`: durable PUT is rejected and stream C is not given segments; not greater than `LOW_WATER`: every stream is given segments and reclaiming runs.
+- **Invariants:** INV-12, INV-16, INV-23.
+- **Review:** required.
+- **Depends on:** T-7.3.
 
-### T-7.5 Kịch bản mô phỏng
+### T-7.5 Simulation scenarios
 
-- **Mục tiêu:** Dọn liên tục dưới crash, và một kịch bản bật mọi thứ.
-- **Đọc trước:** `sim.md` mục 4, 6.4, 6.7, 8, 10; `invariants.md` INV-12, INV-18.
-- **Nghiệm thu:**
-  1. Kịch bản `cleaner`: 64 segment SSD, `ram_segs = 32`, chủ yếu ghi đè nhóm bền với value phần lớn từ 2 đến 8 KiB, SSD luôn gần đầy, RAM nhỏ hơn dữ liệu và có đọc chậm (để có lệnh giữ khoá trong lúc bộ dọn chạy), lật bit khi đọc và đọc lỗi, crash nhắm vào từng bước của `architecture.md` mục 14.3 và vào khoảng giữa lúc dọn xong và checkpoint kế tiếp, và ép crash ngay trước một lượt dọn để `rec_live` lệch.
-  2. Kịch bản `all`: mọi lỗi và mọi tính năng cùng lúc, tham số lấy ngẫu nhiên theo seed trong các khoảng của những kịch bản trước; `ram_segs` không dưới `RAM_SEGS_MIN_SSD`. Việc này đổi `DEFAULT_SCENARIO` thành `all` trong cùng commit (`sim.md` mục 7).
-  3. `emberkv-sim --seeds 0..5000 --scenario cleaner` và `emberkv-sim --seeds 0..5000 --scenario all` đều in `PASS 5000`.
-  4. Lỗi cấy (`sim.md` mục 10): mỗi lỗi dưới đây là một file vá `crates/emberkv-sim/mutants/T-7.5-<chữ>.patch` với `# scenario: cleaner` và `# seeds: 2000`; các bất biến trong ngoặc là dòng `# expect:` của nó. `scripts/mutants.sh T-7.5` in `MUTANTS OK 7/7`. (a) dùng lại segment `PendingFree` ngay sau khi dọn (INV-12, INV-7 hoặc INV-1); (b) dọn segment có `last_lsn` lớn hơn `ckpt_lsn` (INV-11, INV-12, INV-1 hoặc INV-6); (c) không sửa `home` của bản sao nóng khi chép bản gốc (INV-9 hoặc INV-12); (d) bộ dọn coi bản ghi chỉ còn sống qua bản sao nóng là đã chết (INV-9, INV-12 hoặc INV-1); (e) trả segment bền dựa vào `rec_live = 0` mà không duyệt (INV-7, INV-9, INV-12 hoặc INV-1); (f) checkpoint bắt đầu khi D1 chưa fsync (INV-18, INV-7 hoặc INV-1); (g) bộ dọn chép bản ghi có khoá đang bị giữ (INV-24 hoặc INV-8).
-  5. `check_invariants` thêm INV-12, và kiểm INV-18 theo đúng phát biểu một câu ở `invariants.md`: bản ghi mà ô trỏ tới, đi qua `home` nếu là bản sao nóng, phải có một bản đã fsync (`DiskView::is_stable`), cùng key và cùng `lsn`, nằm trong một segment chưa bị dùng lại.
-- **Bất biến liên quan:** INV-1, 6, 7, 8, 9, 12, 13, 16, 18, 23, 24.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-7.4.
+- **Goal:** Continuous sweeping under crashes, and one scenario that turns everything on.
+- **Read first:** `sim.md` sections 4, 6.4, 6.7, 8, 10; `invariants.md` INV-12, INV-18.
+- **Acceptance:**
+  1. Scenario `cleaner`: 64 SSD segments, `ram_segs = 32`, mostly overwrites of the durable class with values mostly 2 to 8 KiB, the SSD always nearly full, RAM smaller than the data and slow reads (to get commands holding a lock while the cleaner runs), bit flips on read and read errors, crashes aimed at each step of `architecture.md` section 14.3 and at the interval between the end of a sweep and the next checkpoint, and a crash forced right before a sweep so that `rec_live` is off.
+  2. Scenario `all`: every fault and every feature at once, with parameters drawn at random by seed within the ranges of the earlier scenarios; `ram_segs` is not below `RAM_SEGS_MIN_SSD`. This changes `DEFAULT_SCENARIO` to `all` in the same commit (`sim.md` section 7).
+  3. `emberkv-sim --seeds 0..5000 --scenario cleaner` and `emberkv-sim --seeds 0..5000 --scenario all` both print `PASS 5000`.
+  4. Planted bugs (`sim.md` section 10): each bug below is a patch file `crates/emberkv-sim/mutants/T-7.5-<letter>.patch` with `# scenario: cleaner` and `# seeds: 2000`; the invariants in parentheses are its `# expect:` line. `scripts/mutants.sh T-7.5` prints `MUTANTS OK 7/7`. (a) reuse a `PendingFree` segment right after sweeping (INV-12, INV-7 or INV-1); (b) sweep a segment whose `last_lsn` is greater than `ckpt_lsn` (INV-11, INV-12, INV-1 or INV-6); (c) do not fix the `home` of a hot copy when copying the original (INV-9 or INV-12); (d) the cleaner treats a record that is live only through a hot copy as dead (INV-9, INV-12 or INV-1); (e) return a durable segment based on `rec_live = 0` without walking it (INV-7, INV-9, INV-12 or INV-1); (f) a checkpoint starts while D1 has not been fsynced (INV-18, INV-7 or INV-1); (g) the cleaner copies a record whose lock is being held (INV-24 or INV-8).
+  5. `check_invariants` adds INV-12, and checks INV-18 exactly as the one-sentence statement in `invariants.md` says: the record that a slot points to, going through `home` if it is a hot copy, must have a copy that has been fsynced (`DiskView::is_stable`), with the same key and the same `lsn`, located in a segment that has not been reused.
+- **Invariants:** INV-1, 6, 7, 8, 9, 12, 13, 16, 18, 23, 24.
+- **Review:** required.
+- **Depends on:** T-7.4.
 
-### T-7.6 Đo H4 và chạy 24 giờ
+### T-7.6 H4 measurement and the 24-hour run
 
-- **Mục tiêu:** Hệ số khuếch đại ghi của nhóm bền, và bằng chứng kho chạy lâu không rò.
-- **Đọc trước:** `design.md` mục 6; `architecture.md` mục 19.
-- **Nghiệm thu:**
-  1. `scripts/bench.sh h4`: nạp nhóm bền tới 75% dung lượng SSD, rồi ghi đè lượng dữ liệu bằng 3 lần dung lượng SSD. Chạy hai tải: Zipf 0,99 và phân bố đều.
-  2. In hai tỷ số, tính trên hiệu số bộ đếm của giai đoạn ghi đè: `(ssd_bytes_d0 + ssd_bytes_d1 + ssd_bytes_d2) / client_bytes_durable`; và H4 = `(ssd_bytes_d0 + ssd_bytes_d1 + ssd_bytes_d2 + ssd_bytes_ckpt) / client_bytes_durable`.
-  3. Ngưỡng H4 áp cho tỷ số thứ hai với tải Zipf 0,99. Kết quả của tải đều được báo cáo kèm, không dùng để kết luận.
-  4. Chạy 24 giờ tải trộn hai nhóm, dữ liệu bền còn sống chiếm 40% SSD và nhóm cache lấp phần còn lại: không `Fatal`, không `ERR_CORRUPT`; RSS ở giờ thứ 24 không quá 1,05 lần RSS ở giờ thứ 2; trong 12 giờ cuối `full_ssd` không tăng, và nhóm cache vẫn còn segment trên SSD ở mọi lần lấy mẫu. Sau đó chạy thêm 2 giờ chỉ với nhóm bền trên một kho mới, dữ liệu còn sống chiếm 75% SSD: `full_ssd` không tăng. RSS của tiến trình, `segs_free` và `segs_pending` được lấy mẫu mỗi phút, lưu vào báo cáo.
-  5. Sau 24 giờ: `kill -9`, khởi động lại, kiểm một mẫu 1 triệu key bền với bản ghi của client.
-- **Bất biến liên quan:** INV-1.
-- **Review:** không cần.
-- **Phụ thuộc:** T-7.5.
+- **Goal:** The write amplification factor of the durable class, and evidence that a long-running store does not leak.
+- **Read first:** `design.md` section 6; `architecture.md` section 19.
+- **Acceptance:**
+  1. `scripts/bench.sh h4`: load the durable class to 75% of the SSD capacity, then overwrite an amount of data equal to 3 times the SSD capacity. Run two workloads: Zipf 0.99 and uniform distribution.
+  2. Print two ratios, computed on the difference of the counters over the overwrite phase: `(ssd_bytes_d0 + ssd_bytes_d1 + ssd_bytes_d2) / client_bytes_durable`; and H4 = `(ssd_bytes_d0 + ssd_bytes_d1 + ssd_bytes_d2 + ssd_bytes_ckpt) / client_bytes_durable`.
+  3. The H4 threshold applies to the second ratio with the Zipf 0.99 workload. The result of the uniform workload is reported alongside and is not used to reach a conclusion.
+  4. A 24-hour run with a mixed workload of both classes, live durable data taking 40% of the SSD and the cache class filling the rest: no `Fatal`, no `ERR_CORRUPT`; RSS at hour 24 is no more than 1.05 times RSS at hour 2; in the last 12 hours `full_ssd` does not increase, and the cache class still has segments on the SSD at every sample. After that, run 2 more hours with the durable class only on a fresh store, live data taking 75% of the SSD: `full_ssd` does not increase. The process RSS, `segs_free` and `segs_pending` are sampled every minute and saved in the report.
+  5. After 24 hours: `kill -9`, restart, and check a sample of 1 million durable keys against the client's records.
+- **Invariants:** INV-1.
+- **Review:** not needed.
+- **Depends on:** T-7.5.
 
-## Cổng chặng
+## Stage gates
 
-- `scripts/check.sh` in `CHECK OK`.
-- `scripts/sim.sh full` qua với các dòng dưới.
+- `scripts/check.sh` prints `CHECK OK`.
+- `scripts/sim.sh full` passes with the lines below.
 - sim-full: 200000 all
 - sim-full: 100000 cleaner
-- `scripts/mutants.sh T-7.5` in `MUTANTS OK 7/7`.
-- Phép đo H4 đã chạy và có trong báo cáo đóng chặng (ngưỡng: không lớn hơn 2, với tải Zipf 0,99, có tính byte checkpoint).
-- Chạy 24 giờ đạt T-7.6 nghiệm thu 4 và 5.
-- Review T-7.3, T-7.4, T-7.5 đạt.
+- `scripts/mutants.sh T-7.5` prints `MUTANTS OK 7/7`.
+- The H4 measurement has been run and is in the stage close report (threshold: not greater than 2, with the Zipf 0.99 workload, counting checkpoint bytes).
+- The 24-hour run meets T-7.6 acceptance 4 and 5.
+- Review of T-7.3, T-7.4, T-7.5 passes.
 
-## Rủi ro và điều cần người quyết
+## Risks and decisions for the human
 
-- **Tải của H4.** Việc tính byte checkpoint vào H4 đã chốt ở D-12. Phần còn mở là tải: spec này đề xuất Zipf 0,99. Người quyết lúc mở chặng; nếu chọn khác thì ghi `D-n`. H4 `TRƯỢT` hay `CHƯA KẾT LUẬN` không chặn việc đóng chặng; người ghi quyết định vào báo cáo đóng chặng, và không đổi ngưỡng sau khi đã thấy số.
-- **H4 có khả năng `TRƯỢT` ở mức đầy 75%.** Một mô hình đơn giản của việc cấp phát, dọn và checkpoint (bản ghi 1 KB, Zipf 0,99) cho khoảng 2,3 khi không tính checkpoint và 3,0 khi tính; ở mức đầy 60% là khoảng 1,5 và 2,1. Value lớn hơn thì phần của checkpoint nhỏ đi. Muốn đổi mức đầy hay ngưỡng thì phải mở `D-n` lúc mở chặng, trước khi đo.
-- **Các hằng của việc thu hồi** (`LOW_WATER_PCT`, `CKPT_FREE_DIV`, `CKPT_YIELD_DIV`, `CKPT_URGENT_DIV`, `DURABLE_GARBAGE_PCT`) chọn từ cùng mô hình đó: PUT bền không bị từ chối khi dữ liệu còn sống tới 75% SSD, với cả Zipf 0,99 lẫn tải đều; ở 80% với tải đều thì có. T-7.6 kiểm lại trên code thật.
-- **Dọn và khoá theo key.** Đây là chỗ tương tác phức tạp nhất của cả dự án (nghiệm thu 4 và 5 của T-7.3). Quy tắc đã chốt ở `architecture.md` mục 6.3: bộ dọn bỏ qua bản ghi có khoá đang bị giữ và quay lại sau (INV-24). Nếu lúc mở chặng thấy mục 14.3 chưa đủ để viết hợp đồng, dừng lại và mở `D-n` thay vì tự chọn.
-- **INV-18 và bản chép chưa fsync.** Bản chép của bộ dọn được ô trỏ tới trước khi nó được fsync. Điều này an toàn vì bản gốc còn nguyên cho tới checkpoint kế tiếp. INV-18 ở `invariants.md` phát biểu bằng một câu phủ cả trường hợp này, kể cả bản chép của một bản chép (D1 sang D2) và bản sao nóng có `home` vừa được sửa; bộ kiểm phải hiện thực đúng câu đó.
-- **Cổng mô phỏng đầy đủ của chặng này chạy lâu.** Seed của `cleaner` và `all` dài hơn mọi kịch bản trước, vì phải ghi vài lần dung lượng SSD giả. Ở 2,5 giây mỗi seed trên 8 lõi, 300 000 seed mất khoảng 26 giờ. Xếp nó chạy nền qua đêm, cùng lượt với phép chạy 24 giờ nếu máy đủ lõi. Muốn bớt số seed thì người quyết lúc mở chặng, không phải lúc cổng đang chạy.
-- **Chạy 24 giờ trên WSL2** là đủ để tìm rò rỉ, không đủ để kết luận về hiệu năng.
+- **The H4 workload.** Counting checkpoint bytes in H4 was settled in D-12. What is still open is the workload: this spec proposes Zipf 0.99. The human decides when the stage opens; if a different one is chosen, record a `D-n`. H4 `MISSED` or `INCONCLUSIVE` does not block closing the stage; the human writes the decision into the stage close report, and the threshold is not changed after the numbers have been seen.
+- **H4 may well be `MISSED` at 75% full.** A simple model of allocation, sweeping and checkpointing (1 KB records, Zipf 0.99) gives about 2.3 without counting the checkpoint and 3.0 with it; at 60% full it is about 1.5 and 2.1. With larger values the checkpoint's share is smaller. To change the fill level or the threshold, a `D-n` must be opened when the stage opens, before measuring.
+- **The reclaiming constants** (`LOW_WATER_PCT`, `CKPT_FREE_DIV`, `CKPT_YIELD_DIV`, `CKPT_URGENT_DIV`, `DURABLE_GARBAGE_PCT`) were chosen from the same model: a durable PUT is not rejected when live data reaches 75% of the SSD, with both Zipf 0.99 and the uniform workload; at 80% with the uniform workload it is. T-7.6 checks again on the real code.
+- **Sweeping and per-key locks.** This is the most complex interaction in the whole project (acceptance 4 and 5 of T-7.3). The rule is settled in `architecture.md` section 6.3: the cleaner skips a record whose lock is held and returns later (INV-24). If, when the stage opens, section 14.3 turns out to be insufficient for writing the contract, stop and open a `D-n` instead of choosing alone.
+- **INV-18 and a copy that is not yet fsynced.** The cleaner's copy is pointed to by the slot before it is fsynced. This is safe because the original stays intact until the next checkpoint. INV-18 in `invariants.md` is stated in one sentence that covers this case, including a copy of a copy (D1 to D2) and a hot copy whose `home` has just been fixed; the checker must implement exactly that sentence.
+- **The full simulation gate of this stage runs for a long time.** Seeds of `cleaner` and `all` are longer than in every earlier scenario, because they must write several times the capacity of the simulated SSD. At 2.5 seconds per seed on 8 cores, 300,000 seeds take about 26 hours. Queue it to run in the background overnight, in the same pass as the 24-hour run if the machine has enough cores. To reduce the number of seeds, the human decides when the stage opens, not while the gate is running.
+- **A 24-hour run on WSL2** is enough to find leaks, not enough to draw conclusions about performance.
