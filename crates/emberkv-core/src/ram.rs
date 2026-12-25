@@ -4,9 +4,9 @@
 //! segments in the hot area, two FIFO queues. When free RAM segments run low,
 //! eviction takes the oldest segment of one area and walks its records by the
 //! rule of `docs/formats.md` section 7.4: a live record is dropped, or copied
-//! to the open `RAM_HOT` segment when it has been read often enough (tables of
-//! sections 8.3 and 8.4, without the rows for stores with SSD and for hot
-//! copies, which come in later stages).
+//! to the open `RAM_HOT` segment when it has been read often enough. Durable
+//! records keep an original on SSD. A hot copy can move back to its `home`
+//! when it leaves RAM.
 //!
 //! The walk of a segment can span several ticks (`Cursor`). A live record whose
 //! key lock is held is left in place (section 6.3); a walked segment that still
@@ -19,28 +19,27 @@
 //! only once nothing can refuse it any more, so a refused PUT has no effect.
 //!
 //! The new area also holds the images of D0 segments that are sealed and
-//! durable (section 10.3). There is no way yet to read a record back from SSD
-//! (stage 4), so eviction passes over them: they stay queued, and a queue that
-//! holds nothing else counts as empty.
+//! durable (section 10.3). Eviction walks those images tolerantly, then drops
+//! them and leaves the SSD segment in place.
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use crate::consts::{NEW_AREA_PCT, RAM_FREE_MIN, SEG_HDR};
+use crate::consts::{BLOCK, NEW_AREA_PCT, RAM_FREE_MIN, SEG_HDR};
 use crate::index::Probe;
 use crate::ops::{is_expired, key_hash_of, lock_key, probe_of};
-use crate::record::{encoded_len, walk_segment, RecordSpec, WalkStop};
+use crate::record::{decode, encoded_len, walk_segment, RecordRef, RecordSpec, WalkStop};
 use crate::segtab::{Fifo, SegImage, SegState};
 use crate::shard::Shard;
-use crate::types::{span_of, Addr, Class, KeyHash, SegId, Stream, Time};
+use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Stream, Time};
 
 /// Divisor of a percentage.
 const PERCENT: u64 = 100;
 /// Read counter from which a record leaving the new area is copied to the hot
 /// area (section 8.3).
-const HOT_ENTRY_FREQ: u8 = 2;
+pub(crate) const HOT_ENTRY_FREQ: u8 = 2;
 /// Read counter of a record just copied from the new area to the hot area.
-const HOT_ENTRY_NEW_FREQ: u8 = 1;
+pub(crate) const HOT_ENTRY_NEW_FREQ: u8 = 1;
 /// Read counter from which a record leaving the hot area is copied again
 /// (section 8.4); the copy gets one less.
 const HOT_KEEP_FREQ: u8 = 1;
@@ -154,13 +153,46 @@ enum Inspect {
         probe: Probe,
         freq: u8,
         expire_at: u32,
+        home: Option<Addr>,
+        total_len: u32,
     },
+}
+
+/// Record fields detached from the image or read buffer before appending to
+/// the hot area. The reusable buffer stores the key immediately before value.
+pub(crate) struct OwnedRec {
+    pub lsn: Lsn,
+    pub epoch: u32,
+    pub expire_at: u32,
+    pub class: Class,
+    pub home: Option<Addr>,
+    pub key_len: usize,
+    pub data: Vec<u8>,
+}
+
+impl OwnedRec {
+    pub(crate) fn copy(rec: &RecordRef<'_>, home: Option<Addr>, mut data: Vec<u8>) -> Self {
+        data.clear();
+        data.extend_from_slice(rec.key);
+        data.extend_from_slice(rec.value);
+        Self {
+            lsn: rec.lsn,
+            epoch: rec.epoch,
+            expire_at: rec.expire_at,
+            class: rec.class,
+            home,
+            key_len: rec.key.len(),
+            data,
+        }
+    }
 }
 
 /// Next step of a segment walk.
 enum Step {
     /// A valid record at `addr`; the walk goes on at `next`.
     Record { addr: Addr, next: u32 },
+    /// Padding or a torn record in D0. This jump also spends tick budget.
+    Skip { next: u32 },
     /// No more records.
     End,
     /// A record that does not decode, or no image to walk.
@@ -239,7 +271,8 @@ impl Shard {
             Area::Hot => [Area::Hot, Area::New],
         };
         order.into_iter().find_map(|area| {
-            self.evictable(area)
+            self.area(area)
+                .ids()
                 .into_iter()
                 .find(|&s| !self.walk_blocked(s, SEG_HDR, 0, &BTreeSet::new()))
                 .map(|seg| Urgent::Queued(area, seg))
@@ -284,25 +317,10 @@ impl Shard {
         }
     }
 
-    /// The segments of `area` that eviction may take, oldest first: all but the
-    /// D0 images.
-    fn evictable(&self, area: Area) -> Vec<SegId> {
-        let mut ids = self.area(area).ids();
-        ids.retain(|&s| self.segs.meta(s).map(|m| m.stream) != Some(Stream::D0));
-        ids
-    }
-
-    /// The area eviction takes its next segment from (`pick_area`). D0 images
-    /// count towards the quota of the new area, but a new area with nothing
-    /// else is empty here. `None` when neither area has a segment to take.
+    /// The area eviction takes its next segment from.
     fn next_area(&self) -> Option<Area> {
-        let new_len = if self.evictable(Area::New).is_empty() {
-            0
-        } else {
-            self.new_area.len()
-        };
         let quota = new_area_quota(self.cfg.ram_segs);
-        pick_area(new_len, self.hot_area.len(), quota)
+        pick_area(self.new_area.len(), self.hot_area.len(), quota)
     }
 
     /// Takes `seg` out of the queue of `area`, whose order is kept.
@@ -341,10 +359,9 @@ impl Shard {
         let Some(area) = self.next_area() else {
             return false;
         };
-        let Some(&seg) = self.evictable(area).first() else {
+        let Some(seg) = self.area_mut(area).pop_front() else {
             return false;
         };
-        self.unqueue(area, seg);
         self.evict.cursor = Some(Cursor::new(seg));
         true
     }
@@ -372,20 +389,49 @@ impl Shard {
                         }
                     }
                 }
+                Step::Skip { next } => {
+                    if !spend(&mut budget) {
+                        return 0;
+                    }
+                    if let Some(cur) = self.evict.cursor.as_mut() {
+                        cur.next = next;
+                    }
+                }
                 Step::End => return self.finish_cursor(false),
                 Step::Invalid => return self.finish_cursor(true),
             }
         }
     }
 
-    /// The record of `seg` at `from` or after it, by the rule of
-    /// `docs/formats.md` section 7.4.
+    /// Next step of a strict RAM walk or a tolerant D0 walk, bounded by fill.
     fn next_record(&self, seg: SegId, from: u32) -> Step {
-        let Some(image) = self.segs.meta(seg).and_then(|m| m.image.as_ref()) else {
+        let Some(meta) = self.segs.meta(seg) else {
             return Step::Invalid;
         };
-        let mut found = None;
+        let Some(image) = &meta.image else {
+            return Step::Invalid;
+        };
         let crc = self.segs.record_crc();
+        if meta.stream == Stream::D0 {
+            if from >= meta.fill {
+                return Step::End;
+            }
+            let rec = image
+                .bytes()
+                .get(from as usize..meta.fill as usize)
+                .and_then(|bytes| decode(bytes, meta.fill - from, crc).ok());
+            if let Some((rec, addr)) = rec.zip(Addr::new(seg, from)) {
+                return Step::Record {
+                    addr,
+                    next: from.saturating_add(rec.total_len),
+                };
+            }
+            return Step::Skip {
+                next: from.saturating_add(BLOCK - from % BLOCK),
+            };
+        }
+
+        let mut found = None;
         match walk_segment(image_bytes(image), from, crc, |offset, _| {
             found = Some(offset);
             false
@@ -408,7 +454,7 @@ impl Shard {
             return 0;
         };
         let rec_total = self.segs.meta(cur.seg).map_or(0, |m| m.rec_total);
-        let swept = invalid || cur.visited != rec_total;
+        let swept = !self.is_d0(cur.seg) && (invalid || cur.visited != rec_total);
         if swept {
             cur.left = self.sweep_segment(cur.seg);
         }
@@ -418,7 +464,7 @@ impl Shard {
     /// Frees `seg` when nothing is left in it, otherwise parks it.
     fn settle(&mut self, seg: SegId, left: BTreeSet<u32>, swept: bool) -> u32 {
         if left.is_empty() {
-            self.segs.free_ram(seg);
+            self.release_image(seg);
             1
         } else {
             self.evict.parked.push(Parked { seg, left, swept });
@@ -481,8 +527,27 @@ impl Shard {
             return (false, out_of_budget);
         }
         self.evict.parked.remove(i);
-        self.segs.free_ram(seg);
+        self.release_image(seg);
         (true, out_of_budget)
+    }
+
+    fn is_d0(&self, seg: SegId) -> bool {
+        self.segs
+            .meta(seg)
+            .is_some_and(|meta| meta.stream == Stream::D0)
+    }
+
+    /// Eviction owns the image of a sealed segment. D0 also has an SSD copy.
+    fn release_image(&mut self, seg: SegId) {
+        if seg.is_ram_only() {
+            self.segs.free_ram(seg);
+        } else {
+            let dropped = self.segs.drop_image(seg);
+            debug_assert!(
+                dropped,
+                "an eviction victim must have a fully durable image"
+            );
+        }
     }
 
     /// What eviction finds at `addr`. Read-only.
@@ -512,6 +577,8 @@ impl Shard {
             probe,
             freq: slot.freq(),
             expire_at: rec.expire_at,
+            home: rec.home,
+            total_len: rec.total_len,
         }
     }
 
@@ -520,7 +587,7 @@ impl Shard {
     fn record_blocked(&self, addr: Addr) -> bool {
         match self.inspect(addr) {
             Inspect::Held => true,
-            Inspect::Unreadable => self.held_slot_where(|a| a == addr),
+            Inspect::Unreadable => !self.is_d0(addr.seg()) && self.held_slot_where(|a| a == addr),
             Inspect::Dead | Inspect::Live { .. } => false,
         }
     }
@@ -547,7 +614,8 @@ impl Shard {
                     offset = next;
                     seen = seen.saturating_add(1);
                 }
-                Step::End if seen == rec_total => return false,
+                Step::Skip { next } => offset = next,
+                Step::End if self.is_d0(seg) || seen == rec_total => return false,
                 // The walk would sweep the segment (`finish_cursor`).
                 Step::End | Step::Invalid => return self.held_slot_where(|a| a.seg() == seg),
             }
@@ -564,128 +632,142 @@ impl Shard {
         })
     }
 
-    /// Applies the table of `docs/architecture.md` section 8.3 (segment
-    /// `RAM_NEW`) or 8.4 (segment `RAM_HOT`) to the record at `addr`. Returns
-    /// false when the record is live and its lock is held: it is left as it is.
+    /// Apply sections 8.3 and 8.4. False when the key lock pins a live slot.
     fn evict_record(&mut self, addr: Addr, now: Time) -> bool {
-        let (h, probe, freq, expire_at) = match self.inspect(addr) {
+        let from_d0 = self.is_d0(addr.seg());
+        let (h, probe, freq, expire_at, home, total_len) = match self.inspect(addr) {
             Inspect::Live {
                 h,
                 probe,
                 freq,
                 expire_at,
-            } => (h, probe, freq, expire_at),
-            Inspect::Dead => return true,
+                home,
+                total_len,
+            } => (h, probe, freq, expire_at, home, total_len),
             Inspect::Held => return false,
-            // A RAM image is written only by this shard, so this does not
-            // happen; whatever a slot points at here cannot be read.
-            Inspect::Unreadable => return self.clear_addr(addr),
+            Inspect::Unreadable if !from_d0 => return self.clear_addr(addr),
+            Inspect::Unreadable | Inspect::Dead => return true,
         };
+
+        if from_d0 {
+            if freq >= HOT_ENTRY_FREQ && self.copy_from_image(probe, addr, HOT_ENTRY_NEW_FREQ, now)
+            {
+                self.stats.ram_to_hot += 1;
+            }
+            return true;
+        }
         if is_expired(expire_at, now.wall_s) {
-            self.drop_slot(probe, addr);
+            self.unlink(probe, addr);
             self.stats.ram_drop_expired += 1;
             return true;
         }
-        let from_hot = self.segs.meta(addr.seg()).map(|m| m.stream) == Some(Stream::RamHot);
+
+        let from_hot = self
+            .segs
+            .meta(addr.seg())
+            .is_some_and(|meta| meta.stream == Stream::RamHot);
         if from_hot {
-            // Section 8.4: copied again with one less, while it has reads left.
-            if freq >= HOT_KEEP_FREQ && self.copy_to_hot(probe, addr, freq - HOT_KEEP_FREQ, now) {
+            if freq >= HOT_KEEP_FREQ && self.copy_from_image(probe, addr, freq - HOT_KEEP_FREQ, now)
+            {
                 return true;
             }
-        } else if freq >= HOT_ENTRY_FREQ && self.copy_to_hot(probe, addr, HOT_ENTRY_NEW_FREQ, now) {
-            // Section 8.3.
+            if let Some(home) = home {
+                let original_len = total_len - std::mem::size_of::<u64>() as u32;
+                self.index
+                    .replace(probe, addr, home, span_of(home.offset(), original_len));
+                self.index.set_freq(probe, home, 0);
+                self.lower_live(addr.seg());
+                return true;
+            }
+        } else if freq >= HOT_ENTRY_FREQ
+            && self.copy_from_image(probe, addr, HOT_ENTRY_NEW_FREQ, now)
+        {
             self.stats.ram_to_hot += 1;
             return true;
         }
-        // Read too seldom, or no RAM_HOT segment for the copy (handled as
-        // freq 0), and no SSD to take it.
-        self.drop_slot(probe, addr);
+
+        self.unlink(probe, addr);
         self.ghost.insert(h);
         self.stats.ram_drop_cold += 1;
         true
     }
 
-    /// Removes the slot of `probe` at `addr`.
-    pub(crate) fn drop_slot(&mut self, probe: Probe, addr: Addr) {
-        self.index.remove(probe, addr);
-        self.lower_live(addr.seg());
-    }
-
-    /// Copies the record at `addr` to the open `RAM_HOT` segment and points
-    /// its slot at the copy, with read counter `freq`. Every field of the
-    /// record is kept. False, with nothing changed, when no `RAM_HOT` segment
-    /// has room and none can be allocated.
-    fn copy_to_hot(&mut self, probe: Probe, addr: Addr, freq: u8, now: Time) -> bool {
-        let mut buf = std::mem::take(&mut self.copy_buf);
-        buf.clear();
+    fn copy_from_image(&mut self, probe: Probe, addr: Addr, freq: u8, now: Time) -> bool {
         let Some(Ok(rec)) = self.segs.read(addr) else {
-            self.copy_buf = buf;
             return false;
         };
-        let (lsn, epoch, expire_at, class, tombstone, home) = (
-            rec.lsn,
-            rec.epoch,
-            rec.expire_at,
-            rec.class,
-            rec.tombstone,
-            rec.home,
-        );
-        buf.extend_from_slice(rec.key);
-        buf.extend_from_slice(rec.value);
-        let (key, value) = buf.split_at(rec.key.len());
+        let home = if addr.seg().is_ram_only() {
+            rec.home
+        } else {
+            Some(addr)
+        };
+        let owned = OwnedRec::copy(&rec, home, std::mem::take(&mut self.copy_buf));
+        let copied = self.copy_to_hot(probe, addr, &owned, freq, now);
+        self.copy_buf = owned.data;
+        copied
+    }
+
+    /// Copies a live record to RAM_HOT and points its slot at the copy.
+    /// A durable original remains live at its SSD address.
+    pub(crate) fn copy_to_hot(
+        &mut self,
+        probe: Probe,
+        addr: Addr,
+        rec: &OwnedRec,
+        freq: u8,
+        now: Time,
+    ) -> bool {
+        let (key, value) = rec.data.split_at(rec.key_len);
         let spec = RecordSpec {
-            lsn,
-            epoch,
-            expire_at,
-            class,
-            tombstone,
-            home,
+            lsn: rec.lsn,
+            epoch: rec.epoch,
+            expire_at: rec.expire_at,
+            class: rec.class,
+            tombstone: false,
+            home: rec.home,
             key,
             value,
         };
-        let copied = self.append_hot(&spec, now);
-        let total_len = encoded_len(key.len(), value.len(), home.is_some());
-        self.copy_buf = buf;
-        let Some(new) = copied else {
+        let Some(new) = self.append_hot(&spec, now) else {
             return false;
         };
+        let total_len = encoded_len(key.len(), value.len(), rec.home.is_some());
         self.index
             .replace(probe, addr, new, span_of(new.offset(), total_len));
-        // `replace` keeps the old read counter.
         self.index.set_freq(probe, new, freq);
-        self.lower_live(addr.seg());
+        if addr.seg().is_ram_only() {
+            self.lower_live(addr.seg());
+        }
         self.raise_live(new.seg());
         true
     }
 
-    /// Appends `spec` to the open `RAM_HOT` segment. When it is full, seals it,
-    /// queues it in the hot area and opens another. `None` when no RAM segment
-    /// is free; eviction never evicts to make room for its own copies.
+    /// Appends in the open hot segment or opens a replacement. With no room
+    /// for the replacement, the existing segment and slot stay as they are.
     fn append_hot(&mut self, spec: &RecordSpec, now: Time) -> Option<Addr> {
         if let Some(seg) = self.open_hot {
             if let Some(addr) = self.segs.append(seg, spec) {
                 return Some(addr);
             }
-            self.segs.seal(seg);
-            self.hot_area.push_back(seg);
-            self.open_hot = None;
         }
         let seg = self.segs.alloc_ram(Stream::RamHot, now)?;
-        self.open_hot = Some(seg);
-        // A fresh segment holds any record within the limits.
+        if let Some(old) = self.open_hot.replace(seg) {
+            self.segs.seal(old);
+            self.hot_area.push_back(old);
+        }
         self.segs.append(seg, spec)
     }
 
     /// Removes every slot of `seg` whose lock is not held. Returns the offsets
     /// the remaining slots (lock held) point at.
     fn sweep_segment(&mut self, seg: SegId) -> BTreeSet<u32> {
-        self.clear_where(|a| a.seg() == seg)
+        self.unlink_where(|a| a.seg() == seg)
     }
 
     /// Removes every slot pointing at `addr` whose lock is not held. True
     /// when none is left.
     fn clear_addr(&mut self, addr: Addr) -> bool {
-        self.clear_where(|a| a == addr).is_empty()
+        self.unlink_where(|a| a == addr).is_empty()
     }
 
     /// True when some slot whose address satisfies `hit` has its lock held.
@@ -696,23 +778,6 @@ impl Shard {
             held |= hit(s.addr()) && self.locks.is_held(lock_key(b, s.tag(), s.class()));
         });
         held
-    }
-
-    /// Removes every slot whose address satisfies `hit` and whose lock is not
-    /// held; returns the offsets of the hits that stay. Scans the whole index.
-    fn clear_where(&mut self, hit: impl Fn(Addr) -> bool) -> BTreeSet<u32> {
-        let locks = &self.locks;
-        let held =
-            |bucket: u32, tag: u16, class: Class| locks.is_held(lock_key(bucket, tag, class));
-        self.index
-            .remove_where(|b, s| hit(s.addr()) && !held(b, s.tag(), s.class()));
-        let mut left = BTreeSet::new();
-        self.index.for_each_slot(|_, s| {
-            if hit(s.addr()) {
-                left.insert(s.addr().offset());
-            }
-        });
-        left
     }
 }
 

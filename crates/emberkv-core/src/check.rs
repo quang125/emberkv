@@ -2,13 +2,14 @@
 //!
 //! `check_invariants` is the full check and `check_quick` the light one; both
 //! read the RAM images directly and share their walk, and differ only in what
-//! they read of each record. Stage 3 checks:
+//! they read of each record. Checks:
 //!
 //! - INV-7: every slot points at a valid record, in a segment that is not
 //!   `Free` or `Reserved`, whose key hashes to the slot's bucket, tag and group,
 //!   and whose `span` is the one of its place. The record of a sealed SSD
 //!   segment that has no image is read from the disk (`cold_range`);
 //! - INV-8: no two slots point at records of the same (group, key);
+//! - INV-9: a hot copy points back to a valid SSD original;
 //! - INV-11: along the D0 chain, LSNs go up by 1 and epochs never go down, up to
 //!   the last LSN given out; `durable_lsn < next_lsn`; the segment after the
 //!   open one is `Reserved`, and no segment of the chain is free;
@@ -20,10 +21,9 @@
 //! - INV-17: every record up to `durable_lsn`, and no less than what `durable`
 //!   says of each segment, is synced; every record past it has a durable write
 //!   still waiting for its reply;
-//! - INV-18: the record a durable slot points at is synced, and the disk holds
-//!   the same record there.
-//!
-//! The last two ask the disk (`DiskView`).
+//! - INV-18: a durable slot is backed by a synced original on disk;
+//! - INV-24: slots remembered by pending operations still belong to their
+//!   key lock.
 //!
 //! Every error string starts with the id of the invariant, as `INV-7: ...`.
 //! Whatever structural invariant a later stage adds goes into both checks.
@@ -35,11 +35,11 @@ use crate::api::{DiskView, Phase};
 use crate::commit::D0Log;
 use crate::consts::{BLOCK, KEY_MAX, KEY_MIN, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX};
 use crate::io::IoPurpose;
-use crate::ops::{key_hash_of, Pending, Verify, WriteDur};
+use crate::ops::{key_hash_of, lock_key, Pending, Verify, WriteDur};
 use crate::record::{decode, decode_seg_header, encoded_len, RecordCrc, RecordRef};
 use crate::segtab::{cold_range, decode_cold, ssd_offset, SegMeta, SegState};
 use crate::shard::Shard;
-use crate::types::{span_of, Addr, Class, Lsn, SegId, Slot, Stream};
+use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Slot, Stream};
 
 // ---------------------------------------------------------------------------
 // Record header, as `check_quick` reads it (`docs/formats.md` section 6)
@@ -79,6 +79,7 @@ const _: () = assert!(HEAD_KEY_LEN + 2 <= HEAD_FLAGS && HEAD_EPOCH + 4 <= HEAD_M
 struct Found<'a> {
     class: Class,
     key: Cow<'a, [u8]>,
+    home: Option<Addr>,
     lsn: Lsn,
     epoch: u32,
     total_len: u32,
@@ -89,6 +90,7 @@ impl<'a> Found<'a> {
         Found {
             class: rec.class,
             key: Cow::Borrowed(rec.key),
+            home: rec.home,
             lsn: rec.lsn,
             epoch: rec.epoch,
             total_len: rec.total_len,
@@ -116,8 +118,9 @@ pub fn check_quick(shard: &Shard, disk: &dyn DiskView) -> Result<(), String> {
 }
 
 fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String> {
+    check_pending_slots(shard)?;
     if shard.phase == Phase::Booting {
-        // The structures are still being rebuilt.
+        // Replay has a partial segment table and index.
         return Ok(());
     }
     check_ram_budget(shard)?;
@@ -128,6 +131,42 @@ fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String>
     }
     check_slots(shard, disk, depth)?;
     check_ram_places(shard)
+}
+
+/// INV-24: each saved candidate address is still in the probe of the lock
+/// held by its operation. Replay uses the same locks during boot.
+fn check_pending_slots(shard: &Shard) -> Result<(), String> {
+    for pending in shard.ops.iter() {
+        let (probe, addr) = match pending {
+            Pending::Queued(_) => continue,
+            Pending::GetCold { probe, cur, .. } => (*probe, Some(*cur)),
+            Pending::WriteDur(WriteDur { probe, verify, .. })
+            | Pending::Replay { probe, verify, .. } => {
+                let addr = match verify {
+                    Verify::Pending { found, .. } => *found,
+                    Verify::Done { old } => *old,
+                };
+                (*probe, addr)
+            }
+        };
+        let Some(addr) = addr else {
+            continue;
+        };
+        let bucket = KeyHash(u64::from(probe.hm) << u16::BITS).bucket(shard.cfg.nbuckets);
+        let lock = lock_key(bucket, probe.tag, probe.class);
+        if !shard.locks.is_held(lock)
+            || !shard
+                .index
+                .candidates(probe)
+                .iter()
+                .any(|slot| slot.addr() == addr)
+        {
+            return Err(format!(
+                "INV-24: missing slot at {addr:?} for key lock {lock:#x}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// INV-16: every SSD segment in use was taken while the free segments were
@@ -508,10 +547,12 @@ type Want = (SegState, &'static [Stream]);
 /// segments, the D0 segments closing, the queues of sealed segments, the segment
 /// eviction is walking and the parked ones. The open segments are `Open`,
 /// everything else `Sealed`; the new area holds `RAM_NEW` segments and D0 ones,
-/// the hot area `RAM_HOT` ones, and eviction does not take a D0 segment before
-/// stage 4.
+/// the hot area `RAM_HOT` ones.
 fn ram_places(shard: &Shard) -> Vec<(SegId, &'static str, Want)> {
-    const EVICTED: Want = (SegState::Sealed, &[Stream::RamNew, Stream::RamHot]);
+    const EVICTED: Want = (
+        SegState::Sealed,
+        &[Stream::RamNew, Stream::RamHot, Stream::D0],
+    );
     let mut v: Vec<(SegId, &'static str, Want)> = Vec::new();
     if let Some(seg) = shard.open_new {
         v.push((
@@ -592,52 +633,78 @@ fn check_slots(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), S
             ));
         }
         if found.class == Class::Durable {
-            check_on_disk(disk, shard.segs.record_crc(), depth, slot, &found)
-                .map_err(|why| format!("INV-18: {}: {why}", describe(bucket, slot)))?;
+            check_durable_slot(shard, disk, depth, bucket, slot, &found)?;
         }
     }
     Ok(())
 }
 
-/// INV-18 for the durable slot `slot`, whose record in RAM is `found`: the
-/// place of the record on disk is synced and holds a record of the same key and
-/// LSN.
-fn check_on_disk(
+/// INV-9 and INV-18: locate the original of a durable slot and check its SSD
+/// bytes and sync status.
+fn check_durable_slot(
+    shard: &Shard,
     disk: &dyn DiskView,
-    crc: &RecordCrc,
     depth: Depth,
+    bucket: u32,
     slot: Slot,
-    found: &Found,
+    found: &Found<'_>,
 ) -> Result<(), String> {
-    let addr = slot.addr();
-    if addr.seg().is_ram_only() {
-        return Err("its segment is only in RAM".to_string());
-    }
+    let inv9 = |why: &str| format!("INV-9: {}: {why}", describe(bucket, slot));
+    let inv18 = |why: &str| format!("INV-18: {}: {why}", describe(bucket, slot));
+    let (addr, total_len) = if let Some(home) = found.home {
+        let total_len = found.total_len - HOME_LEN as u32;
+        let valid = !home.seg().is_ram_only()
+            && shard.segs.meta(home.seg()).is_some_and(|meta| {
+                matches!(meta.state, SegState::Open | SegState::Sealed)
+                    && home
+                        .offset()
+                        .checked_add(total_len)
+                        .is_some_and(|end| end <= meta.fill)
+            });
+        if !valid {
+            return Err(inv9(
+                "its home is outside the records of a live SSD segment",
+            ));
+        }
+        (home, total_len)
+    } else {
+        if slot.addr().seg().is_ram_only() {
+            return Err(inv18("its segment is only in RAM"));
+        }
+        (slot.addr(), found.total_len)
+    };
     let offset = ssd_offset(addr.seg(), addr.offset());
-    if !disk.is_stable(offset, found.total_len as usize) {
-        return Err("its record is not synced".to_string());
+    if !disk.is_stable(offset, total_len as usize) {
+        return Err(inv18("its record is not synced"));
     }
+
     let same = |on_disk: Found| {
-        (on_disk.class, &on_disk.key, on_disk.lsn) == (found.class, &found.key, found.lsn)
+        on_disk.home.is_none()
+            && (on_disk.class, &on_disk.key, on_disk.lsn, on_disk.total_len)
+                == (found.class, &found.key, found.lsn, total_len)
     };
     let matches = match depth {
         Depth::Full => {
-            let bytes = disk.read_at(offset, found.total_len as usize);
-            decode(&bytes, found.total_len, crc).is_ok_and(|rec| same(Found::of(&rec)))
+            let bytes = disk.read_at(offset, total_len as usize);
+            decode(&bytes, total_len, shard.segs.record_crc())
+                .is_ok_and(|rec| same(Found::of(&rec)))
         }
         Depth::Quick => {
-            // The header, a possible `home`, and the key: not the value.
             let head = REC_HDR as usize + HOME_LEN + found.key.len();
-            let len = head.min(found.total_len as usize);
-            let bytes = disk.read_at(offset, len);
+            let bytes = disk.read_at(offset, head.min(total_len as usize));
             head_fields(&bytes).is_ok_and(same)
         }
     };
     if !matches {
-        return Err(format!(
+        let why = format!(
             "the disk does not hold the record of LSN {} there",
             found.lsn
-        ));
+        );
+        return Err(if found.home.is_some() {
+            inv9(&why)
+        } else {
+            inv18(&why)
+        });
     }
     Ok(())
 }
@@ -829,9 +896,21 @@ fn head_fields(rest: &[u8]) -> Result<Found<'_>, String> {
     } else {
         Class::Cache
     };
+    let home = if hot {
+        if class != Class::Durable {
+            return Err("a cache record has a hot-copy flag".to_string());
+        }
+        let addr = Addr::from_raw(u64_at(rest, REC_HDR as usize))
+            .filter(|addr| !addr.is_none())
+            .ok_or_else(|| "invalid home address".to_string())?;
+        Some(addr)
+    } else {
+        None
+    };
     Ok(Found {
         class,
         key: Cow::Borrowed(key),
+        home,
         lsn: u64_at(hdr, HEAD_LSN),
         epoch: u32_at(hdr, HEAD_EPOCH),
         total_len,
@@ -1314,6 +1393,7 @@ mod tests {
                 Ok(Found {
                     class,
                     key: Cow::Borrowed(key),
+                    home,
                     lsn,
                     epoch: 4,
                     total_len: total,

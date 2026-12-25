@@ -1105,21 +1105,27 @@ fn a_chain_longer_than_ram_opens_with_every_key() {
         Shard::open(more.clone(), now, out)
     });
     while h.step() {}
+    const VALUE_BYTES: u32 = 8000;
+    const BATCH_SIZE: u32 = 100;
     let value = |i: u32| {
-        let mut value = vec![1u8; 8000];
+        let mut value = vec![1u8; VALUE_BYTES as usize];
         value[..4].copy_from_slice(&i.to_le_bytes());
         value
     };
-    let mut i = 0;
-    while h.machine.segtab().ram_used() <= RAM_SEGS_MIN_SSD {
-        // Many at once: this is about the segments, not about the commits.
-        for _ in 0..100 {
-            h.request(1, 7, put(&key8(i), &value(i)));
-            i += 1;
+    // Write enough payload to cross the reopen budget even as background
+    // eviction keeps the number of resident D0 images below that budget.
+    let i = RAM_SEGS_MIN_SSD * SEG_SIZE / VALUE_BYTES + 1;
+    for start in (0..i).step_by(BATCH_SIZE as usize) {
+        let end = (start + BATCH_SIZE).min(i);
+        for k in start..end {
+            h.request(1, k, put(&key8(k), &value(k)));
         }
         while h.step() {}
+        let replies = h.take_replies();
+        assert_eq!(replies.len(), (end - start) as usize);
+        assert!(replies.iter().all(|r| r.2 == Response::Ok));
     }
-    assert!(h.take_replies().iter().all(|r| r.2 == Response::Ok));
+    assert!(h.machine.stats().segs_opened > u64::from(RAM_SEGS_MIN_SSD));
     let mut h = start(lose(h));
     while h.machine.phase() == Phase::Booting {
         assert!(h.machine.segtab().ram_used() <= 1, "one image at a time");

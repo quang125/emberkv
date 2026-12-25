@@ -10,7 +10,7 @@
 //! covers the record and after every `Read` that looks for the key's old record;
 //! requests on the same lock wait behind it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use emberkv_buf::AlignedBuf;
 
@@ -19,8 +19,9 @@ use crate::commit::D0Record;
 use crate::consts::{GHOST_SLOTS, KEY_MAX, KEY_MIN, REC_ALIGN, SEG_SIZE, VAL_MAX};
 use crate::index::{IndexFull, Probe};
 use crate::io::IoPurpose;
+use crate::ram::{OwnedRec, HOT_ENTRY_FREQ, HOT_ENTRY_NEW_FREQ};
 use crate::record::{encoded_len, RecordRef, RecordSpec};
-use crate::segtab::{cold_range, decode_cold, SegState};
+use crate::segtab::{cold_range, decode_cold, SegState, SegTab};
 use crate::shard::Shard;
 use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Slot, Stream, Time};
 
@@ -595,7 +596,7 @@ impl Shard {
                 Candidate::Same { expire_at } => {
                     let addr = slot.addr();
                     if is_expired(expire_at, now.wall_s) {
-                        self.drop_slot(probe, addr);
+                        self.unlink(probe, addr);
                         return self.answer_miss(conn, req_id, class, out);
                     }
                     let Some(Ok(rec)) = self.segs.read(addr) else {
@@ -741,11 +742,17 @@ impl Shard {
             }
             ColdRead::Match(rec) => {
                 let resp = if is_expired(rec.expire_at, now.wall_s) {
-                    self.drop_slot(probe, cur);
+                    self.unlink(probe, cur);
                     self.stats.miss_durable += 1;
                     Response::NotFound
                 } else {
                     self.index.bump_freq(probe, cur);
+                    if slot.freq().saturating_add(1) >= HOT_ENTRY_FREQ {
+                        let owned =
+                            OwnedRec::copy(&rec, Some(cur), std::mem::take(&mut self.copy_buf));
+                        self.copy_to_hot(probe, cur, &owned, HOT_ENTRY_NEW_FREQ, now);
+                        self.copy_buf = owned.data;
+                    }
                     self.stats.hit_ssd_durable += 1;
                     Response::Value(rec.value.to_vec())
                 };
@@ -890,16 +897,13 @@ impl Shard {
                 Candidate::Same { .. } => {
                     if replaced {
                         // A second slot for the key (INV-8 says there is none) goes.
-                        self.index.remove(probe, old);
+                        self.unlink(probe, old);
                     } else {
-                        self.index.replace(probe, old, addr, span);
+                        self.replace_record(probe, old, addr, span);
                         replaced = true;
                     }
-                    self.lower_live(old.seg());
                 }
-                Candidate::Cold => {
-                    self.index.remove(probe, old);
-                }
+                Candidate::Cold => self.unlink(probe, old),
                 Candidate::Other | Candidate::Damaged => {}
             }
         }
@@ -934,13 +938,7 @@ impl Shard {
         for slot in self.index.candidates(probe).iter() {
             let old = slot.addr();
             match self.candidate(slot, Class::Cache, key) {
-                Candidate::Same { .. } => {
-                    self.index.remove(probe, old);
-                    self.lower_live(old.seg());
-                }
-                Candidate::Cold => {
-                    self.index.remove(probe, old);
-                }
+                Candidate::Same { .. } | Candidate::Cold => self.unlink(probe, old),
                 Candidate::Other | Candidate::Damaged => {}
             }
         }
@@ -965,6 +963,14 @@ impl Shard {
             self.stats.full_ssd += 1;
             return None;
         }
+        // A successful slot probe can reserve an overflow page. Find a
+        // victim read-only first, so a RAM refusal leaves the index alone.
+        let len = encoded_len(rec.key.len(), rec.value.len(), false);
+        let victim = if self.d0_needs_segment(len) && self.segs.ram_free() == 0 {
+            Some(self.urgent_victim()?)
+        } else {
+            None
+        };
         let probe = probe_of(checked.h, Class::Durable);
         // An old record that is cold is not known yet, so it does not count: a
         // full index then refuses a PUT that might have replaced its slot.
@@ -974,10 +980,7 @@ impl Shard {
         {
             return None;
         }
-        let len = encoded_len(rec.key.len(), rec.value.len(), false);
-        if self.d0_needs_segment(len) && self.segs.ram_free() == 0 {
-            // No RAM segment for the image: emergency eviction (section 8.1).
-            let victim = self.urgent_victim()?;
+        if let Some(victim) = victim {
             self.evict_urgent(victim, now);
         }
         let lock = self.lock_of(checked);
@@ -1070,7 +1073,7 @@ impl Shard {
         };
         self.stats.err_corrupt += damaged.len() as u64;
         for &addr in damaged.iter().skip(1) {
-            self.drop_slot(probe, addr);
+            self.unlink(probe, addr);
         }
         let found = damaged.first().copied();
         let verify = if cold.is_empty() {
@@ -1163,7 +1166,7 @@ impl Shard {
         };
         if let Some(dropped) = dropped {
             // The operation holds the lock of this slot (section 6.3).
-            self.drop_slot(probe, dropped);
+            self.unlink(probe, dropped);
         }
         let waiting = waiting.saturating_sub(1);
         let next = if waiting == 0 {
@@ -1337,23 +1340,70 @@ impl Shard {
     ) -> Result<(), IndexFull> {
         match (old, new) {
             (Some(old), Some((addr, span))) => {
-                self.index.replace(probe, old, addr, span);
+                self.replace_record(probe, old, addr, span);
                 // `replace` keeps the old read counter.
                 self.index.set_freq(probe, addr, 0);
             }
             (None, Some((addr, span))) => self.index.insert(probe, addr, span, 0)?,
-            (Some(old), None) => {
-                self.index.remove(probe, old);
-            }
+            (Some(old), None) => self.unlink(probe, old),
             (None, None) => {}
         }
         if let Some((addr, _)) = new {
             self.raise_live(addr.seg());
         }
-        if let Some(old) = old {
-            self.lower_live(old.seg());
-        }
         Ok(())
+    }
+
+    /// The SSD original of a hot copy, while its RAM image still exists.
+    pub(crate) fn home_of(&self, addr: Addr) -> Option<Addr> {
+        hot_home(&self.segs, addr)
+    }
+
+    /// Removes the slot and accounts for the record and its original.
+    pub(crate) fn unlink(&mut self, probe: Probe, addr: Addr) {
+        let home = self.home_of(addr);
+        if self.index.remove(probe, addr) {
+            self.debit_record(addr, home);
+        }
+    }
+
+    /// Replaces a slot with a different logical record (PUT).
+    fn replace_record(&mut self, probe: Probe, old: Addr, new: Addr, span: u8) {
+        let home = self.home_of(old);
+        if self.index.replace(probe, old, new, span) {
+            self.debit_record(old, home);
+        }
+    }
+
+    /// Removes the unlocked slots selected by a RAM sweep and returns the
+    /// offsets that are still pinned by a key lock.
+    pub(crate) fn unlink_where(&mut self, hit: impl Fn(Addr) -> bool) -> BTreeSet<u32> {
+        let mut left = BTreeSet::new();
+        let mut removed = Vec::new();
+        let (locks, segs) = (&self.locks, &self.segs);
+        self.index.remove_where(|bucket, slot| {
+            let addr = slot.addr();
+            if !hit(addr) {
+                return false;
+            }
+            if locks.is_held(lock_key(bucket, slot.tag(), slot.class())) {
+                left.insert(addr.offset());
+                return false;
+            }
+            removed.push((addr, hot_home(segs, addr)));
+            true
+        });
+        for (addr, home) in removed {
+            self.debit_record(addr, home);
+        }
+        left
+    }
+
+    fn debit_record(&mut self, addr: Addr, home: Option<Addr>) {
+        self.lower_live(addr.seg());
+        if let Some(home) = home {
+            self.lower_live(home.seg());
+        }
     }
 
     /// Releases a key lock and runs the requests queued behind it, in arrival
@@ -1444,6 +1494,13 @@ impl Shard {
 }
 
 /// Emits a reply, unless the connection has closed (`conn` is `None`).
+fn hot_home(segs: &SegTab, addr: Addr) -> Option<Addr> {
+    if segs.meta(addr.seg())?.stream != Stream::RamHot {
+        return None;
+    }
+    segs.read(addr)?.ok()?.home
+}
+
 fn reply(conn: Option<u64>, req_id: u32, resp: Response, out: &mut Vec<Action>) {
     if let Some(conn) = conn {
         out.push(Action::Reply { conn, req_id, resp });
@@ -2937,34 +2994,88 @@ mod durable_tests {
 
     // Acceptance 11.
     #[test]
-    fn ram_full_of_d0_images_refuses_only_writes_that_need_a_segment() {
+    fn stage43_full_of_uncommitted_d0_refuses_only_writes_needing_a_segment() {
         let mut rig = D0Rig::new();
         rig.unchecked = true;
         let big = vec![7u8; VAL_MAX];
-        let mut i = 0u32;
-        let refused = loop {
-            let key = format!("key{i:05}");
-            // The room left in the open segment is looked at before the PUT.
-            let lsn = rig.next_lsn();
-            match rig.req(dput(key.as_bytes(), &big, 0)) {
-                Response::Ok => i += 1,
-                Response::ErrFull => {
-                    assert_eq!(rig.next_lsn(), lsn);
-                    break key;
+        let refused = (0..)
+            .find_map(|i| {
+                let key = format!("key{i:05}");
+                let lsn = rig.next_lsn();
+                let id = rig.send(dput(key.as_bytes(), &big, 0));
+                let replies = rig.take_replies();
+                if replies.is_empty() {
+                    return None;
                 }
-                other => panic!("{other:?}"),
-            }
-        };
+                assert_eq!(replies, [(id, Response::ErrFull)]);
+                assert_eq!(rig.next_lsn(), lsn);
+                Some(key)
+            })
+            .unwrap();
         assert_eq!(rig.shard.segs.ram_used(), RAM_SEGS_MIN_SSD);
+        assert_eq!(rig.shard.d0_closing.len(), RAM_SEGS_MIN_SSD as usize - 1);
+        assert!(rig.shard.new_area.is_empty());
         assert!(rig.shard.segs.ssd_free() > rig.shard.segs.reserve_put());
-        assert_eq!(rig.shard.stats.full_ssd, 0, "not for lack of SSD");
-        assert!(rig.shard.locks.queues.is_empty() && rig.shard.ops.is_empty());
+        assert_eq!(rig.shard.stats.full_ssd, 0);
+        let id = rig.send(cput(b"cache", b"v"));
+        assert_eq!(rig.take_replies(), [(id, Response::ErrFull)]);
+        // The open segment can still accept a small record without eviction.
+        let id = rig.send(ddel(refused.as_bytes()));
+        assert!(rig.take_replies().is_empty());
+        assert!(rig.next_lsn() > 1);
+        rig.settle();
+        let replies = rig.take_replies();
+        assert!(replies.iter().all(|(_, resp)| *resp == Response::Ok));
+        assert!(replies.contains(&(id, Response::Ok)));
+        assert_one_epoch(&mut rig);
         rig.unchecked = false;
         assert_eq!(rig.req(dget(refused.as_bytes())), Response::NotFound);
-        assert_eq!(rig.req(cput(b"cache", b"v")), Response::ErrFull);
-        // What is left of the open segment still takes a small record.
-        assert_eq!(rig.req(ddel(refused.as_bytes())), Response::Ok);
-        assert_one_epoch(&mut rig);
+        rig.check();
+    }
+
+    #[test]
+    fn durable_put_refused_for_ram_does_not_allocate_index_overflow() {
+        let mut config = cfg(RAM_SEGS_MIN_SSD);
+        config.nbuckets = 2;
+        let mut rig = D0Rig::with(config, SSD_SEGS);
+        let key_in = |bucket| {
+            (0u32..).map(|i| format!("key-{i:05}")).filter(move |key| {
+                key_hash_of(SEED, Class::Durable, key.as_bytes()).bucket(2) == bucket
+            })
+        };
+
+        // Fill one primary bucket. The other remains empty while it receives
+        // enough uncommitted writes to consume all the RAM.
+        let mut target_keys = key_in(0);
+        for key in target_keys.by_ref().take(crate::consts::SLOTS_PER_BUCKET) {
+            assert_eq!(rig.req(dput(key.as_bytes(), b"v", 0)), Response::Ok);
+        }
+        let initial_bytes = rig.shard.index.memory_bytes();
+        let big = vec![7; VAL_MAX];
+        let mut tags = std::collections::BTreeSet::new();
+        rig.unchecked = true;
+        for key in key_in(1) {
+            if !tags.insert(key_hash_of(SEED, Class::Durable, key.as_bytes()).tag()) {
+                continue;
+            }
+            let req = rig.send(dput(key.as_bytes(), &big, 0));
+            let replies = rig.take_replies();
+            if !replies.is_empty() {
+                assert_eq!(replies, [(req, Response::ErrFull)]);
+                break;
+            }
+        }
+        assert_eq!(rig.shard.segs.ram_free(), 0);
+        assert!(rig.shard.new_area.is_empty());
+        assert!(rig.shard.segs.ssd_free() > rig.shard.segs.reserve_put());
+        assert_eq!(rig.shard.index.memory_bytes(), initial_bytes);
+        let before = rig.next_lsn();
+        let key = target_keys.next().unwrap();
+        let req = rig.send(dput(key.as_bytes(), &big, 0));
+        assert_eq!(rig.take_replies(), [(req, Response::ErrFull)]);
+        assert_eq!(rig.next_lsn(), before);
+        assert_eq!(rig.shard.index.memory_bytes(), initial_bytes);
+        rig.check();
     }
 
     // RAM full of cache records: the PUT that needs a segment evicts one
@@ -3129,41 +3240,43 @@ mod durable_tests {
 
     // Acceptance 15.
     #[test]
-    fn durable_d0_images_wait_in_the_new_area_and_are_never_evicted() {
+    fn stage43_durable_d0_image_is_evicted_without_a_write() {
         let mut rig = D0Rig::new();
-        rig.unchecked = true;
         let big = vec![3u8; VAL_MAX];
-        let mut keys = Vec::new();
-        while rig.shard.new_area.is_empty() {
-            let key = format!("d{:04}", keys.len());
-            assert_eq!(rig.req(dput(key.as_bytes(), &big, 0)), Response::Ok);
-            keys.push(key);
+        rig.fill_first_segment();
+        let origin = SegId(0);
+        let before = rig.shard.segs.meta(origin).unwrap().clone();
+        assert!(matches!(before.image, Some(SegImage::Frozen(_))));
+        assert_eq!(rig.shard.new_area.ids(), [origin]);
+        while rig.shard.segs.ram_free() >= RAM_FREE_MIN {
+            let seg = rig.shard.segs.alloc_ram(Stream::RamNew, rig.now).unwrap();
+            rig.shard.segs.seal(seg);
+            rig.shard.new_area.push_back(seg);
         }
-        assert_eq!(rig.shard.new_area.ids(), [SegId(0)]);
-        let frozen = |rig: &D0Rig| {
-            let image = rig.shard.segs.meta(SegId(0)).and_then(|m| m.image.clone());
-            matches!(image, Some(SegImage::Frozen(_)))
-        };
-        assert!(frozen(&rig));
-        rig.check();
-        for i in 0..6000u32 {
-            assert_eq!(
-                rig.req(cput(format!("c{i:05}").as_bytes(), &big)),
-                Response::Ok
-            );
+        let before_stats = rig.shard.stats.clone();
+        while rig.shard.segs.meta(origin).unwrap().image.is_some() {
+            let mut out = Vec::new();
+            rig.shard.tick(rig.now, &mut out);
+            assert!(out
+                .iter()
+                .all(|action| matches!(action, Action::WakeAt { .. })));
+            assert!(!rig.shard.new_area.ids().contains(&origin));
+            assert!(rig.shard.segs.ram_free() >= RAM_FREE_MIN || rig.shard.eviction_pending());
         }
-        assert!(rig.shard.stats.ram_drop_cold > 0, "nothing was evicted");
-        assert!(rig.shard.segs.ram_free() >= RAM_FREE_MIN);
-        assert!(rig.shard.new_area.ids().contains(&SegId(0)));
-        assert!(frozen(&rig));
-        rig.check();
-        for key in &keys {
-            assert_eq!(
-                rig.req(dget(key.as_bytes())),
-                Response::Value(big.clone()),
-                "{key}"
-            );
-        }
+        let after = rig.shard.segs.meta(origin).unwrap();
+        assert_eq!(
+            (after.state, after.durable, after.rec_live),
+            (SegState::Sealed, before.durable, before.rec_live)
+        );
+        assert_eq!(rig.shard.stats.ram_drop_cold, before_stats.ram_drop_cold);
+        assert_eq!(
+            rig.shard.stats.ram_drop_expired,
+            before_stats.ram_drop_expired
+        );
+        assert_eq!(
+            rig.req(dget(b"fill0000")),
+            Response::Value(vec![9; big.len()])
+        );
         rig.check();
     }
 
@@ -3202,26 +3315,26 @@ mod durable_tests {
         assert_eq!(rig.shard.stats.segs_opened, 3);
     }
 
-    // The new area with D0 images only counts as empty: no eviction to run, no
-    // `WakeAt` for ever. Its length still counts towards the quota.
     #[test]
-    fn a_new_area_of_d0_images_only_is_empty_for_eviction() {
+    fn stage43_a_queue_of_only_d0_images_has_an_eviction_victim() {
         let mut rig = D0Rig::new();
-        rig.unchecked = true;
-        let big = vec![3u8; VAL_MAX];
-        let mut i = 0u32;
-        while rig.shard.segs.ram_free() >= RAM_FREE_MIN {
-            assert_eq!(
-                rig.req(dput(format!("d{i}").as_bytes(), &big, 0)),
-                Response::Ok
-            );
-            i += 1;
-        }
-        let mut out = Vec::new();
-        rig.shard.tick(rig.now, &mut out);
-        assert!(out.is_empty(), "{out:?}");
-        assert!(!rig.shard.eviction_pending());
-        assert_eq!(rig.shard.urgent_victim(), None);
+        rig.fill_first_segment();
+        let origin = SegId(0);
+        let victim = rig
+            .shard
+            .urgent_victim()
+            .expect("a sealed, durable D0 image");
+        assert_eq!(
+            victim,
+            crate::ram::Urgent::Queued(crate::ram::Area::New, origin)
+        );
+        rig.shard.evict_urgent(victim, rig.now);
+        assert!(rig.shard.new_area.is_empty());
+        assert!(rig.shard.segs.meta(origin).unwrap().image.is_none());
+        assert_eq!(
+            rig.req(dget(b"fill0000")),
+            Response::Value(vec![9; VAL_MAX])
+        );
         rig.check();
     }
 
@@ -3638,26 +3751,39 @@ mod cold_tests {
     fn two_cold_keys_with_one_tag_each_get_their_own_value() {
         let (mut rig, order, _) = two_cold_keys();
         assert_ne!(order[0].value, order[1].value);
-        for _ in 0..2 {
+        for pass in 0..2 {
             for (at, target) in order.iter().enumerate() {
                 let before = stats(&rig);
                 let id = rig.send(dget(&target.key));
-                // The first read is for the first cold candidate, whichever key it is.
-                read_of(&rig, order[0].slot, &order[0].key, order[0].value.len());
-                if at == 1 {
+                // Only the second GET of the second key skips the first
+                // candidate: that slot was just promoted to RAM.
+                let first = usize::from(pass == 1 && at == 1);
+                let candidate = &order[first];
+                read_of(&rig, candidate.slot, &candidate.key, candidate.value.len());
+                if first != at {
                     rig.step();
                     assert!(rig.replies.is_empty(), "the first candidate is not the key");
-                    read_of(&rig, order[1].slot, &order[1].key, order[1].value.len());
+                    read_of(&rig, target.slot, &target.key, target.value.len());
                 }
                 rig.step();
                 assert_eq!(rig.take_replies(), [(id, value_of(&target.value))]);
                 let after = stats(&rig);
-                assert_eq!(after.ssd_reads_get - before.ssd_reads_get, at as u64 + 1);
+                assert_eq!(
+                    after.ssd_reads_get - before.ssd_reads_get,
+                    (at - first) as u64 + 1
+                );
                 assert_eq!(after.hit_ssd_durable - before.hit_ssd_durable, 1);
                 assert_eq!((after.read_retries, after.err_corrupt), (0, 0));
                 assert!(rig.shard.ops.is_empty() && rig.reads().is_empty());
             }
         }
+        let before = stats(&rig);
+        for target in &order {
+            assert_eq!(rig.req(dget(&target.key)), value_of(&target.value));
+        }
+        let after = stats(&rig);
+        assert_eq!(after.ssd_reads_get, before.ssd_reads_get);
+        assert_eq!(after.hit_ram_durable - before.hit_ram_durable, 2);
         rig.check();
     }
 
@@ -3771,12 +3897,21 @@ mod cold_tests {
     #[test]
     fn eviction_leaves_a_record_of_the_locked_key_until_the_get_has_replied() {
         let keys = colliding(2);
-        let mut rig = cold_rig(&[(&keys[0], b"cold value", 0)]);
-        rig.unchecked = true;
-        let cold = slots(&rig, &keys[0])[0];
-        // A hot copy of the other key, with the same bucket and tag, at the head
-        // of the hot area; then empty hot segments, until eviction has work.
-        let (hot, copy) = add_hot_copy(&mut rig, &keys[1], b"hot value", cold.addr());
+        let mut rig = cold_rig(&[(&keys[0], b"cold value", 0), (&keys[1], b"hot value", 0)]);
+        let [cold, home] = slots(&rig, &keys[0])[..] else {
+            panic!("two colliding records");
+        };
+        // Promote just the other key, whose slot shares the GET's lock.
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(&keys[1])), value_of(b"hot value"));
+        }
+        let hot = seal_hot(&mut rig);
+        let copy = slots(&rig, &keys[1])
+            .into_iter()
+            .find(|s| s.addr().seg() == hot)
+            .expect("the hot slot");
+        rig.shard.index.set_freq(probe(&keys[1]), copy.addr(), 0);
+        let copy = copy.with_freq(0);
         while rig.shard.segs.ram_free() >= RAM_FREE_MIN {
             let seg = rig
                 .shard
@@ -3819,12 +3954,389 @@ mod cold_tests {
         rig.tick();
         assert!(rig.shard.segs.meta(hot).is_none());
         assert!(rig.shard.evict.parked.is_empty());
-        assert_eq!(slots(&rig, &keys[1]), [slots(&rig, &keys[0])[0]]);
-        assert_eq!(rig.shard.stats().ram_drop_cold, drops + 1);
-        // The cold slot of the GET is still the one it read.
-        assert_eq!(slots(&rig, &keys[0])[0].addr(), cold.addr());
-        rig.unchecked = false;
+        assert_eq!(slots(&rig, &keys[1]), [cold.with_freq(1), home]);
+        assert_eq!(rig.shard.stats().ram_drop_cold, drops);
+        assert_eq!(rig.req(dget(&keys[1])), value_of(b"hot value"));
         rig.check();
+    }
+
+    fn evict_first_d0(rig: &mut D0Rig) {
+        rig.shard.evict_urgent(
+            crate::ram::Urgent::Queued(crate::ram::Area::New, SegId(0)),
+            rig.now,
+        );
+        assert!(rig.shard.segs.meta(SegId(0)).unwrap().image.is_none());
+    }
+
+    fn evict_first_hot(rig: &mut D0Rig) -> SegId {
+        let seg = rig.shard.hot_area.ids()[0];
+        rig.shard.evict_urgent(
+            crate::ram::Urgent::Queued(crate::ram::Area::Hot, seg),
+            rig.now,
+        );
+        assert!(rig.shard.segs.meta(seg).is_none());
+        seg
+    }
+
+    fn seal_hot(rig: &mut D0Rig) -> SegId {
+        let seg = rig.shard.open_hot.take().expect("a hot segment");
+        rig.shard.segs.seal(seg);
+        rig.shard.hot_area.push_back(seg);
+        seg
+    }
+
+    fn stage43_live(rig: &D0Rig, seg: SegId) -> u32 {
+        rig.shard.segs.meta(seg).unwrap().rec_live
+    }
+
+    fn assert_copy(rig: &D0Rig, key: &[u8], home: Slot, freq: u8) -> Slot {
+        let [copy] = slots(rig, key)[..] else {
+            panic!("expected one slot");
+        };
+        let rec = rig.shard.segs.read(copy.addr()).unwrap().unwrap();
+        assert!(copy.addr().seg().is_ram_only());
+        assert_eq!(rec.home, Some(home.addr()));
+        assert_eq!(copy.freq(), freq);
+        copy
+    }
+
+    // Acceptance 2: eviction promotes a frequently read D0 record and does
+    // not debit the original, even if the record's TTL has just elapsed.
+    #[test]
+    fn stage43_d0_eviction_creates_a_hot_copy() {
+        let mut rig = D0Rig::new();
+        let home = put(&mut rig, b"hot", b"value", 1);
+        let origin = home.addr().seg();
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(b"hot")), value_of(b"value"));
+        }
+        rig.fill_first_segment();
+        let originals = stage43_live(&rig, origin);
+        rig.now = at(1001);
+        evict_first_d0(&mut rig);
+        let copy = assert_copy(&rig, b"hot", home, 1);
+        let rec = rig.shard.segs.read(copy.addr()).unwrap().unwrap();
+        assert_eq!((rec.lsn, rec.epoch, rec.expire_at), (1, EPOCH, 1001));
+        assert_eq!(stage43_live(&rig, origin), originals);
+        assert_eq!(stage43_live(&rig, copy.addr().seg()), 1);
+        assert_eq!(rig.shard.stats.ram_to_hot, 1);
+        assert_eq!(rig.shard.stats.ram_drop_expired, 0);
+        rig.check();
+
+        assert_eq!(rig.req(dget(b"hot")), Response::NotFound);
+        assert_eq!(stage43_live(&rig, origin), originals - 1);
+        assert_eq!(stage43_live(&rig, copy.addr().seg()), 0);
+    }
+
+    // Acceptance 3 and 4, including the live-count effect of moving an
+    // existing copy and the absence of a ghost entry on return to home.
+    #[test]
+    fn stage43_second_cold_get_promotes_and_hot_eviction_returns_home() {
+        let mut rig = cold_rig(&[(b"hot", b"value", 0)]);
+        let home = slots(&rig, b"hot")[0];
+        let originals = stage43_live(&rig, home.addr().seg());
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(b"hot")), value_of(b"value"));
+            assert_eq!(slots(&rig, b"hot")[0].freq(), 1);
+        }
+        let first = assert_copy(&rig, b"hot", home, 1);
+        assert_eq!(rig.shard.stats.ssd_reads_get, 2);
+        assert_eq!(rig.shard.stats.ram_to_hot, 0);
+        assert_eq!(rig.req(dget(b"hot")), value_of(b"value"));
+        assert_eq!(rig.shard.stats.ssd_reads_get, 2);
+
+        let hash = key_hash_of(SEED, Class::Durable, b"hot");
+        for freq in [1, 0] {
+            seal_hot(&mut rig);
+            evict_first_hot(&mut rig);
+            let moved = assert_copy(&rig, b"hot", home, freq);
+            assert_eq!(stage43_live(&rig, moved.addr().seg()), 1);
+            assert_eq!(stage43_live(&rig, home.addr().seg()), originals);
+            rig.check();
+        }
+        assert_eq!(slots(&rig, b"hot")[0].freq(), 0);
+        seal_hot(&mut rig);
+        evict_first_hot(&mut rig);
+        assert_eq!(slots(&rig, b"hot"), [home]);
+        assert_eq!(stage43_live(&rig, home.addr().seg()), originals);
+        assert_eq!(rig.shard.stats.ram_drop_cold, 0);
+        assert!(!rig.shard.ghost.contains(hash));
+        assert_eq!(rig.req(dget(b"hot")), value_of(b"value"));
+        assert_eq!(rig.shard.stats.ssd_reads_get, 3);
+        assert!(rig.shard.segs.meta(first.addr().seg()).is_none());
+    }
+
+    // Acceptance 5.
+    #[test]
+    fn stage43_overwrite_debits_hot_copy_and_original() {
+        let mut rig = cold_rig(&[(b"key", b"old", 0)]);
+        let home = slots(&rig, b"key")[0];
+        let originals = stage43_live(&rig, home.addr().seg());
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(b"key")), value_of(b"old"));
+        }
+        let copy = assert_copy(&rig, b"key", home, 1);
+        let new = put(&mut rig, b"key", b"new", 0);
+        assert_eq!(slots(&rig, b"key"), [new]);
+        assert_ne!(new.addr(), home.addr());
+        assert!(!new.addr().seg().is_ram_only());
+        assert_eq!(new.freq(), 0);
+        assert_eq!(stage43_live(&rig, home.addr().seg()), originals - 1);
+        assert_eq!(stage43_live(&rig, copy.addr().seg()), 0);
+        assert_eq!(rig.req(dget(b"key")), value_of(b"new"));
+    }
+
+    fn restored_span(offset: u32, total: u32, span: u8) {
+        let mut rig = D0Rig::new();
+        let key = b"k";
+        let value = vec![7; total as usize - REC_HDR as usize - key.len()];
+        let pad = b"pad";
+        let pad_len = offset - SEG_HDR - REC_HDR - pad.len() as u32;
+        rig.send(dput(pad, &vec![0; pad_len as usize], 0));
+        rig.send(dput(key, &value, 0));
+        rig.settle();
+        assert_eq!(rig.take_replies().len(), 2);
+        let home = slots(&rig, key)[0];
+        assert_eq!(home.addr().offset(), offset);
+        assert_eq!(home.span(), span);
+        rig.fill_first_segment();
+        rig.go_cold(home.addr().seg());
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(key)), value_of(&value));
+        }
+        let copy = assert_copy(&rig, key, home, 1);
+        assert_eq!(copy.addr().offset(), SEG_HDR);
+        assert_eq!(
+            rig.shard.segs.read(copy.addr()).unwrap().unwrap().total_len,
+            total + 8
+        );
+        rig.shard.index.set_freq(probe(key), copy.addr(), 0);
+        seal_hot(&mut rig);
+        evict_first_hot(&mut rig);
+        assert_eq!(slots(&rig, key), [home]);
+        let req = rig.send(dget(key));
+        expect_read(&rig, home.addr(), total);
+        rig.settle();
+        assert_eq!(rig.take_replies(), [(req, value_of(&value))]);
+    }
+
+    // Acceptance 7, both sides of a block boundary.
+    #[test]
+    fn stage43_demotion_restores_a_single_block_span() {
+        restored_span(8096, 96, 0);
+    }
+
+    #[test]
+    fn stage43_demotion_restores_a_two_block_span() {
+        restored_span(4000, 200, 1);
+    }
+
+    fn fill_remaining_ram(rig: &mut D0Rig) {
+        while rig.shard.segs.ram_free() > 0 {
+            let seg = rig.shard.segs.alloc_ram(Stream::RamNew, rig.now).unwrap();
+            rig.shard.segs.seal(seg);
+            rig.shard.new_area.push_back(seg);
+        }
+    }
+
+    // Acceptance 8: a DELETE pins a hot slot through its commit.
+    #[test]
+    fn stage43_delete_pins_a_hot_copy_until_commit() {
+        let mut rig = cold_rig(&[(b"key", b"old", 0)]);
+        let home = slots(&rig, b"key")[0];
+        let originals = stage43_live(&rig, home.addr().seg());
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(b"key")), value_of(b"old"));
+        }
+        let copy = assert_copy(&rig, b"key", home, 1);
+        rig.shard.index.set_freq(probe(b"key"), copy.addr(), 0);
+        let hot = seal_hot(&mut rig);
+        fill_remaining_ram(&mut rig);
+        // Put the hot segment into the current walk so the new-area quota
+        // does not decide which segment this tick sees first.
+        rig.shard.hot_area.pop_front();
+        rig.shard.evict.cursor = Some(crate::ram::Cursor::new(hot));
+
+        let id = rig.send(ddel(b"key"));
+        let get = rig.send(dget(b"key"));
+        rig.tick();
+        assert_eq!(slots(&rig, b"key")[0].addr(), copy.addr());
+        assert_eq!(rig.shard.evict.parked[0].seg, hot);
+        assert!(rig.replies.is_empty());
+        assert!(rig.step());
+        assert_eq!(slots(&rig, b"key")[0].addr(), copy.addr());
+        assert!(rig.step());
+        assert_eq!(
+            rig.take_replies(),
+            [(id, Response::Ok), (get, Response::NotFound)]
+        );
+        assert_eq!(stage43_live(&rig, home.addr().seg()), originals - 1);
+        assert!(
+            rig.shard.segs.meta(hot).is_none(),
+            "the tick after sync frees it"
+        );
+    }
+
+    // Acceptance 8: urgent allocation skips a locked D0 image and uses
+    // the next sealed segment, without changing the pending old address.
+    #[test]
+    fn stage43_urgent_eviction_skips_a_locked_d0_image() {
+        let mut rig = D0Rig::new();
+        let old = put(&mut rig, b"locked", b"old", 0);
+        rig.fill_first_segment();
+        let delete = rig.send(ddel(b"locked"));
+        fill_remaining_ram(&mut rig);
+        let ids = rig.shard.new_area.ids();
+        assert_eq!(ids[0], old.addr().seg());
+        let victim = ids[1];
+        let seq = rig.shard.segs.meta(victim).unwrap().seg_seq;
+        let cache = rig.send(Op::Put {
+            class: Class::Cache,
+            key: b"cache".to_vec(),
+            value: vec![1],
+            ttl_s: 0,
+        });
+        assert_eq!(rig.take_replies(), [(cache, Response::Ok)]);
+        assert_eq!(slots(&rig, b"locked"), [old]);
+        assert!(rig
+            .shard
+            .segs
+            .meta(old.addr().seg())
+            .unwrap()
+            .image
+            .is_some());
+        assert!(
+            rig.shard.segs.meta(victim).unwrap().seg_seq > seq,
+            "reused only the next image"
+        );
+        rig.settle();
+        assert_eq!(rig.take_replies(), [(delete, Response::Ok)]);
+        assert_eq!(rig.req(dget(b"locked")), Response::NotFound);
+        rig.check();
+    }
+
+    // A malformed record may hide part of a D0 image from a walk, but a
+    // later block is still inspected. The unvisited slot becomes cold.
+    #[test]
+    fn stage43_d0_walk_skips_damage_without_sweeping_its_slot() {
+        let mut rig = D0Rig::new();
+        let damaged = put(&mut rig, b"damaged", b"d", 0);
+        let later = put(&mut rig, b"later", b"l", 0);
+        assert_eq!(later.addr().offset(), BLOCK);
+        rig.fill_first_segment();
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(b"later")), value_of(b"l"));
+        }
+        let meta = rig.shard.segs.meta_mut(damaged.addr().seg()).unwrap();
+        let Some(SegImage::Frozen(image)) = &mut meta.image else {
+            panic!("a frozen image");
+        };
+        std::rc::Rc::get_mut(image).unwrap().as_mut_slice()[damaged.addr().offset() as usize] ^= 1;
+        rig.shard.new_area.pop_front();
+        rig.shard.evict.cursor = Some(crate::ram::Cursor::new(damaged.addr().seg()));
+        assert_eq!(rig.shard.evict_tick(1, rig.now), 0);
+        let cursor = rig.shard.evict.cursor.as_ref().unwrap();
+        assert_eq!((cursor.next, cursor.visited), (BLOCK, 0));
+        rig.shard.evict_urgent(crate::ram::Urgent::Cursor, rig.now);
+        assert_copy(&rig, b"later", later, 1);
+        assert_eq!(slots(&rig, b"damaged"), [damaged]);
+        assert_eq!(rig.req(dget(b"damaged")), value_of(b"d"));
+        rig.check();
+    }
+
+    // Acceptance 9: cold GET and D0 eviction can both proceed without a
+    // destination, and hot eviction repoints its slot to the original.
+    #[test]
+    fn stage43_full_ram_skips_promotion_and_demotes_hot_records() {
+        let mut rig = D0Rig::new();
+        let cold = put(&mut rig, b"cold", b"c", 0);
+        let hot = put(&mut rig, b"hot", b"h", 0);
+        rig.fill_first_segment();
+        rig.go_cold(SegId(0));
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(b"hot")), value_of(b"h"));
+        }
+        let copy = assert_copy(&rig, b"hot", hot, 1);
+        seal_hot(&mut rig);
+        fill_remaining_ram(&mut rig);
+        for _ in 0..2 {
+            let req = rig.send(dget(b"cold"));
+            let (io, offset, len) = rig.reads()[0];
+            rig.io.pop_front();
+            rig.event(Event::ReadDone {
+                io,
+                result: Ok(rig.disk_buf(offset, len)),
+            });
+            assert_eq!(rig.take_replies(), [(req, value_of(b"c"))]);
+            assert_eq!(slots(&rig, b"cold")[0].addr(), cold.addr());
+            assert!(rig.shard.open_hot.is_none());
+        }
+        assert_eq!(slots(&rig, b"hot")[0], copy);
+        evict_first_hot(&mut rig);
+        assert_eq!(slots(&rig, b"hot"), [hot]);
+        rig.check();
+
+        let mut rig = D0Rig::new();
+        let home = put(&mut rig, b"hot", b"h", 0);
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(b"hot")), value_of(b"h"));
+        }
+        rig.fill_first_segment();
+        fill_remaining_ram(&mut rig);
+        evict_first_d0(&mut rig);
+        assert_eq!(slots(&rig, b"hot")[0].addr(), home.addr());
+        assert!(rig.shard.open_hot.is_none());
+        assert_eq!(rig.shard.stats.ram_to_hot, 0);
+        rig.check();
+    }
+
+    // Acceptance 10: both modes check the original on disk and the slot an
+    // asynchronous operation has recorded under its lock.
+    #[test]
+    fn stage43_checks_hot_home_and_pending_candidate() {
+        let mut rig = cold_rig(&[(b"key", b"value", 0)]);
+        let home = slots(&rig, b"key")[0];
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(b"key")), value_of(b"value"));
+        }
+        let copy = assert_copy(&rig, b"key", home, 1);
+        rig.check();
+        let id = rig.send(ddel(b"key"));
+        assert!(rig.shard.index.remove(probe(b"key"), copy.addr()));
+        assert!(rig
+            .shard
+            .check_invariants(&rig.disk)
+            .unwrap_err()
+            .starts_with("INV-24:"));
+        assert!(rig
+            .shard
+            .check_quick(&rig.disk)
+            .unwrap_err()
+            .starts_with("INV-24:"));
+        rig.shard
+            .index
+            .insert(probe(b"key"), copy.addr(), copy.span(), copy.freq())
+            .unwrap();
+        rig.settle();
+        assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+
+        let mut rig = cold_rig(&[(b"key", b"value", 0)]);
+        let home = slots(&rig, b"key")[0];
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(b"key")), value_of(b"value"));
+        }
+        rig.disk
+            .flip(ssd_offset(home.addr().seg(), home.addr().offset()) + u64::from(REC_HDR));
+        assert!(rig
+            .shard
+            .check_invariants(&rig.disk)
+            .unwrap_err()
+            .starts_with("INV-9:"));
+        assert!(rig
+            .shard
+            .check_quick(&rig.disk)
+            .unwrap_err()
+            .starts_with("INV-9:"));
     }
 
     // Acceptance 7: a record that is not valid is read once more.

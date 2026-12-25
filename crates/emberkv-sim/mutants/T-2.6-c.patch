@@ -4,13 +4,13 @@
 diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -575,7 +575,8 @@
+@@ -595,7 +595,8 @@
              match self.candidate(slot, class, &key) {
                  Candidate::Same { expire_at } => {
                      let addr = slot.addr();
 -                    if is_expired(expire_at, now.wall_s) {
 +                    // Planted bug: the expiry of the record is not looked at.
 +                    if false && is_expired(expire_at, now.wall_s) {
-                         self.drop_slot(probe, addr);
+                         self.unlink(probe, addr);
                          return self.answer_miss(conn, req_id, class, out);
                      }

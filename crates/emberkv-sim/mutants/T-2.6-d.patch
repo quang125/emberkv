@@ -4,13 +4,23 @@
 diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
 --- a/crates/emberkv-core/src/ram.rs
 +++ b/crates/emberkv-core/src/ram.rs
-@@ -607,7 +607,8 @@
+@@ -657,7 +657,8 @@
+             return true;
+         }
+         if is_expired(expire_at, now.wall_s) {
+-            self.unlink(probe, addr);
++            // Planted bug: the segment is evicted but the slot is not removed.
++            self.lower_live(addr.seg());
+             self.stats.ram_drop_expired += 1;
+             return true;
+         }
+@@ -686,7 +687,8 @@
+             return true;
+         }
  
-     /// Removes the slot of `probe` at `addr`.
-     pub(crate) fn drop_slot(&mut self, probe: Probe, addr: Addr) {
--        self.index.remove(probe, addr);
+-        self.unlink(probe, addr);
 +        // Planted bug: the segment is evicted but the slot is not removed.
-+        let _ = probe;
-         self.lower_live(addr.seg());
-     }
- 
++        self.lower_live(addr.seg());
+         self.ghost.insert(h);
+         self.stats.ram_drop_cold += 1;
+         true
