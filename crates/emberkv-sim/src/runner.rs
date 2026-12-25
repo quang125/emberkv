@@ -607,7 +607,8 @@ impl<M: Machine> Runner<M> {
                     read_faults: sc.injects_read_faults(),
                 }),
                 sc.check_every,
-            ),
+            )
+            .full_every(sc.check_full_every),
             workload: Workload::new(&workload_sc, workload_rng),
             lat_rng,
             fault_rng,
@@ -2335,6 +2336,17 @@ mod tests {
     }
 
     // The checker looks at the machine every CHECK_EVERY steps by default.
+    #[test]
+    fn full_checks_run_every_check_full_every_steps() {
+        for (name, every) in [("durable-basic", CHECK_FULL_EVERY), ("cold-read", 32_768)] {
+            assert_eq!(
+                scenario(name).expect(name).check_full_every,
+                every,
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn structural_checks_run_every_check_every_steps() {
         let f = fail(Mode::Broken);

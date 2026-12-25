@@ -22,7 +22,7 @@ The table records no hashes. Look up the commit of a task with `git log --onelin
 | T-4.1 | DONE | PASS at review 1; findings fixed |
 | T-4.2 | DONE | PASS at review 1; findings fixed; one of them led to D-27 |
 | T-4.3 | DONE | BLOCK at review 1, fixed; PASS |
-| T-4.4 | TODO | |
+| T-4.4 | REVIEW | |
 | T-4.5 | DONE | PASS at review 1; SHOULD FIX fixed |
 | T-4.6 | DONE | review not needed; 200 kill -9 rounds passed, rerun after T-4.3 |
 | T-4.7 | TODO | |

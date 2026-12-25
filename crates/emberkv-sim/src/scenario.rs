@@ -10,7 +10,7 @@ use emberkv_core::consts::{
 };
 use emberkv_core::superblock::FormatConfig;
 
-use crate::checker::CHECK_EVERY;
+use crate::checker::{CHECK_EVERY, CHECK_FULL_EVERY};
 use crate::disk::CrashProfile;
 use crate::rng::Rng;
 use crate::toy::ToyBug;
@@ -160,6 +160,9 @@ pub struct Scenario {
     /// Steps between two periodic checks of the machine's structure
     /// (`docs/sim.md` section 6.4).
     pub check_every: u32,
+    /// Steps between two calls of `check_invariants`, which reads every live
+    /// record and computes its CRC.
+    pub check_full_every: u32,
 
     // Workload (docs/sim.md section 5).
     /// Fewest generated keys of each class. A seed draws its count from
@@ -326,6 +329,7 @@ fn toy() -> Scenario {
         // the observation took steps.
         steps: 7_000,
         check_every: CHECK_EVERY,
+        check_full_every: CHECK_FULL_EVERY,
         keys_min: 64,
         keys_per_class: 64,
         collide_tags: true,
@@ -447,6 +451,7 @@ fn cache_ram() -> Scenario {
         // the RAM round at least three times (`ram_turns_over_three_times`).
         steps: 40_000,
         check_every: CHECK_EVERY,
+        check_full_every: CHECK_FULL_EVERY,
         keys_min: CACHE_RAM_KEYS_MIN - COLLIDE_KEYS_PER_CLASS,
         keys_per_class: CACHE_RAM_KEYS_MAX - COLLIDE_KEYS_PER_CLASS,
         collide_tags: true,
@@ -599,14 +604,16 @@ const COLD_READ_HOT_RECENT: u32 = 2500;
 /// first, hence the write skew `head_pct`: 10% of the writes on the first 500 keys);
 /// the faults strike 79% of the seeds while `Booting` and every seed while `Ready`
 /// (about 350 flips, 180 `EIO` and 730 slow reads per seed); 1 to 3 crashes, and never
-/// `full_ssd`, `ERR_CORRUPT` or a failed retry. A seed takes about 4 s of CPU in release (0.7 s of wall time on 6 jobs),
-/// the double run included, against the target of 1 s: the RAM has to turn over
-/// three times, and cheaper checks (`check_every` 2048) are already used.
+/// `full_ssd`, `ERR_CORRUPT` or a failed retry. One run of a seed
+/// takes about 1.6 s of CPU in release, against 0.6 s for `durable-basic`: the RAM has to
+/// turn over three times, which takes 200 000 steps. For the same reason the two periodic
+/// checks are further apart than in the other scenarios.
 fn cold_read() -> Scenario {
     Scenario {
         name: "cold-read",
         steps: 200_000,
         check_every: 2048,
+        check_full_every: 32_768,
         durable_pct: 60,
         get_pct: 70,
         put_pct: 22,
