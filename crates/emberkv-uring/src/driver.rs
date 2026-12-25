@@ -284,6 +284,9 @@ pub struct Driver<M: Machine> {
     /// What `Drop` saw, for the tests.
     #[cfg(test)]
     drop_record: std::rc::Rc<std::cell::Cell<Option<DropRecord>>>,
+    /// Which receives and sends are with the kernel, for the tests.
+    #[cfg(test)]
+    ledger: std::rc::Rc<std::cell::RefCell<Ledger>>,
 }
 
 /// What `Drop` saw: operations in flight when it started and when it let the
@@ -294,6 +297,49 @@ struct DropRecord {
     in_flight_at_start: u64,
     in_flight_at_release: u64,
     leaked: bool,
+}
+
+/// Test-only record of the buffers lent to the kernel. A receive or send is
+/// counted from the moment it is pushed until its completion is reaped; each
+/// `Conn` carries a [`FreeProbe`](crate::conn::FreeProbe) that, when the
+/// `Conn` is freed, notes whether one of its operations was still counted.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct Ledger {
+    /// Receives and sends with the kernel, by connection id.
+    with_kernel: BTreeMap<u64, u32>,
+    /// Connections freed so far.
+    freed: Vec<u64>,
+    /// Connections freed while one of their operations was with the kernel.
+    freed_too_early: Vec<u64>,
+}
+
+#[cfg(test)]
+impl Ledger {
+    /// Notes that the operation with this `user_data` is with the kernel.
+    fn lent(&mut self, user_data: u64) {
+        if let Some((Kind::Recv | Kind::Send, id)) = unpack(user_data) {
+            *self.with_kernel.entry(id).or_default() += 1;
+        }
+    }
+
+    /// Notes that the completion of the operation with this `user_data` has
+    /// been reaped.
+    fn returned(&mut self, user_data: u64) {
+        if let Some((Kind::Recv | Kind::Send, id)) = unpack(user_data) {
+            if let Some(count) = self.with_kernel.get_mut(&id) {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Notes that connection `id` was freed.
+    fn freed(&mut self, id: u64) {
+        self.freed.push(id);
+        if self.with_kernel.get(&id).is_some_and(|&n| n > 0) {
+            self.freed_too_early.push(id);
+        }
+    }
 }
 
 impl<M: Machine> Driver<M> {
@@ -334,6 +380,8 @@ impl<M: Machine> Driver<M> {
             _one_thread: PhantomData,
             #[cfg(test)]
             drop_record: Default::default(),
+            #[cfg(test)]
+            ledger: Default::default(),
         };
         driver.arm_accept()?;
         Ok(driver)
@@ -361,7 +409,9 @@ impl<M: Machine> Driver<M> {
     /// After `run` returns `Ok(())` it may be called again. After it returns
     /// `Err`, the driver must not be run again, only dropped: the error may
     /// have cut a batch of completions short, leaving some connections that
-    /// never read or write again.
+    /// never read or write again. A connection accepted in the part of the
+    /// batch that was cut off is never taken over: its fd stays open until
+    /// the process exits.
     pub fn run(&mut self, stop: &AtomicBool) -> io::Result<()> {
         loop {
             if stop.load(Ordering::Acquire) {
@@ -410,6 +460,8 @@ impl<M: Machine> Driver<M> {
             let pushed = unsafe { self.ring.submission().push(entry) };
             if pushed.is_ok() {
                 self.in_flight += 1;
+                #[cfg(test)]
+                self.ledger.borrow_mut().lent(entry.get_user_data());
                 return Ok(());
             }
             // The submission queue is full: hand its entries to the kernel.
@@ -429,11 +481,13 @@ impl<M: Machine> Driver<M> {
         .user_data(pack(Kind::Accept, NO_CONN));
         // SAFETY: the accept passes no address buffer (both pointers are null),
         // so the kernel writes no memory of ours. The listening socket is owned
-        // by `self` and closed only when the driver is dropped, and `Drop`
-        // submits every queued entry before the fields are dropped. If `Drop`
-        // gives up waiting, the listener is closed while the accept may still
-        // be with the kernel; that is harmless, since the kernel holds its own
-        // reference to the file and the accept touches no memory of ours.
+        // by `self` and closed only when the driver is dropped. By then the
+        // accept has either been submitted (the kernel holds its own reference
+        // to the file) or it never will be: if `Drop` stops submitting on an
+        // error, entries left in the queue are never seen by the kernel. If
+        // `Drop` gives up waiting, the listener is closed while the accept may
+        // still be with the kernel; that is harmless for the same reason, and
+        // the accept touches no memory of ours.
         unsafe { self.push(&entry) }
     }
 
@@ -602,11 +656,25 @@ impl<M: Machine> Driver<M> {
         let reaped = u64::try_from(done.len()).unwrap_or(u64::MAX);
         self.in_flight = self.in_flight.saturating_sub(reaped);
         let mut result = Ok(());
+        #[cfg(test)]
+        let mut noted = 0;
         for &(user_data, res) in &done {
+            // Each completion is noted just before it is acted on, so the
+            // ledger catches a `Conn` freed while a later completion of the
+            // same batch is still unreaped.
+            #[cfg(test)]
+            {
+                self.ledger.borrow_mut().returned(user_data);
+                noted += 1;
+            }
             result = self.complete(user_data, res);
             if result.is_err() {
                 break;
             }
+        }
+        #[cfg(test)]
+        for &(user_data, _) in &done[noted..] {
+            self.ledger.borrow_mut().returned(user_data);
         }
         done.clear();
         self.completions = done;
@@ -649,7 +717,16 @@ impl<M: Machine> Driver<M> {
             id = next_conn_id(id);
         }
         self.next_conn = next_conn_id(id);
-        self.conns.insert(id, Conn::new(stream));
+        #[allow(unused_mut)]
+        let mut conn = Conn::new(stream);
+        #[cfg(test)]
+        {
+            let ledger = self.ledger.clone();
+            conn.probe = Some(crate::conn::FreeProbe(Box::new(move || {
+                ledger.borrow_mut().freed(id);
+            })));
+        }
+        self.conns.insert(id, conn);
         self.arm_recv(id)
     }
 
@@ -845,10 +922,13 @@ impl<M: Machine> Drop for Driver<M> {
                     break;
                 }
             }
-            let reaped = self.ring.completion().count();
-            self.in_flight = self
-                .in_flight
-                .saturating_sub(u64::try_from(reaped).unwrap_or(u64::MAX));
+            let mut reaped: u64 = 0;
+            for _cqe in self.ring.completion() {
+                reaped += 1;
+                #[cfg(test)]
+                self.ledger.borrow_mut().returned(_cqe.user_data());
+            }
+            self.in_flight = self.in_flight.saturating_sub(reaped);
         }
         let leak = self.in_flight > 0;
         #[cfg(test)]
@@ -1041,13 +1121,24 @@ mod tests {
     /// Longest a white-box scenario may take.
     const SCENARIO_TIMEOUT: Duration = Duration::from_secs(5);
 
-    // Closing a connection whose send is blocked (the peer reads nothing and
-    // stays connected) still frees it: the shutdown and the cancel end the send,
-    // so the `Conn` is dropped without any help from the peer.
+    /// The ledger's findings once every `Conn` is gone: the ids freed, and
+    /// those freed while one of their operations was still with the kernel.
+    fn freed(ledger: &std::rc::Rc<std::cell::RefCell<Ledger>>) -> (Vec<u64>, Vec<u64>) {
+        let ledger = ledger.borrow();
+        (ledger.freed.clone(), ledger.freed_too_early.clone())
+    }
+
     /// A driver with one connection whose peer reads nothing and whose send is
     /// blocked on the full socket. Returns the driver, the peer and the
     /// connection id.
     fn driver_with_blocked_send() -> (Driver<Idle>, TcpStream, u64) {
+        // Built before any deadline starts, so a slow allocation on a loaded
+        // machine does not count against it.
+        let huge = ResponseFrame {
+            status: Status::Ok,
+            req_id: 1,
+            payload: vec![0; BLOCKING_REPLY_LEN],
+        };
         let addr = "127.0.0.1:0".parse().expect("addr");
         let mut d = Driver::new(Idle, addr, hello()).expect("driver");
         let peer = TcpStream::connect(d.local_addr()).expect("connect");
@@ -1057,12 +1148,8 @@ mod tests {
             turn(&mut d);
         }
         let id = *d.conns.keys().next().expect("conn");
-        let huge = ResponseFrame {
-            status: Status::Ok,
-            req_id: 1,
-            payload: vec![0; BLOCKING_REPLY_LEN],
-        };
         d.queue(id, &huge);
+        drop(huge);
         // Turn until the send is with the kernel and a whole wait passes
         // without any completion: the send is blocked on the full socket.
         loop {
@@ -1075,9 +1162,14 @@ mod tests {
         (d, peer, id)
     }
 
+    // Closing a connection whose send is blocked (the peer reads nothing and
+    // stays connected) still frees it: the shutdown and the cancel end the send,
+    // so the `Conn` is dropped without any help from the peer, and only once
+    // both its receive and its send have completed.
     #[test]
     fn closed_connection_with_a_blocked_send_is_dropped() {
         let (mut d, peer, id) = driver_with_blocked_send();
+        assert!(d.conns[&id].recv_in_flight && d.conns[&id].send_in_flight);
         let deadline = Instant::now() + SCENARIO_TIMEOUT;
         d.close_conn(id).expect("close");
         assert!(d
@@ -1089,6 +1181,7 @@ mod tests {
             turn(&mut d);
         }
         assert_eq!(d.in_flight, 1, "only the accept is left");
+        assert_eq!(freed(&d.ledger), (vec![id], vec![]));
         drop(peer);
     }
 
@@ -1102,6 +1195,7 @@ mod tests {
         // The accept, the receive and the send.
         assert_eq!(d.in_flight, 3);
         let record = d.drop_record.clone();
+        let ledger = d.ledger.clone();
         let started = Instant::now();
         drop(d);
         assert!(started.elapsed() < DROP_DRAIN_WAIT, "drop gave up waiting");
@@ -1113,6 +1207,7 @@ mod tests {
                 leaked: false,
             })
         );
+        assert_eq!(freed(&ledger), (vec![id], vec![]));
         drop(peer);
     }
 
@@ -1124,6 +1219,7 @@ mod tests {
         let (mut d, peer, _id) = driver_with_blocked_send();
         d.in_flight += 1;
         let record = d.drop_record.clone();
+        let ledger = d.ledger.clone();
         let started = Instant::now();
         drop(d);
         assert!(
@@ -1138,6 +1234,7 @@ mod tests {
                 leaked: true,
             })
         );
+        assert_eq!(freed(&ledger), (vec![], vec![]), "a Conn was freed");
         drop(peer);
     }
 
@@ -1164,6 +1261,7 @@ mod tests {
         let expected_in_flight = u64::try_from(CONNS).expect("count") + 1;
         assert_eq!(d.in_flight, expected_in_flight);
         let record = d.drop_record.clone();
+        let ledger = d.ledger.clone();
         drop(d);
         assert_eq!(
             record.get(),
@@ -1173,6 +1271,9 @@ mod tests {
                 leaked: false,
             })
         );
+        let (freed_ids, too_early) = freed(&ledger);
+        assert_eq!(freed_ids.len(), CONNS);
+        assert_eq!(too_early, Vec::<u64>::new());
         for peer in &mut peers {
             let _ = peer.write_all(b"more data after the drop");
             peer.set_read_timeout(Some(SCENARIO_TIMEOUT))

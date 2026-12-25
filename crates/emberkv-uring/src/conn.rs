@@ -60,6 +60,22 @@ pub(crate) struct Conn {
     pub(crate) read_closed: bool,
     /// Requests handed to the machine whose reply has not been queued yet.
     pub(crate) awaiting_replies: u64,
+    /// Test-only: runs when this `Conn` is freed (and not when it is leaked).
+    #[cfg(test)]
+    pub(crate) probe: Option<FreeProbe>,
+}
+
+/// Test-only hook that runs its closure when dropped. Held by a [`Conn`], it
+/// tells the tests the moment the connection, and with it its buffers, is
+/// freed.
+#[cfg(test)]
+pub(crate) struct FreeProbe(pub(crate) Box<dyn FnMut()>);
+
+#[cfg(test)]
+impl Drop for FreeProbe {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 impl Conn {
@@ -79,6 +95,8 @@ impl Conn {
             flush_queued: false,
             read_closed: false,
             awaiting_replies: 0,
+            #[cfg(test)]
+            probe: None,
         }
     }
 
@@ -408,6 +426,45 @@ mod tests {
         // SAFETY: `send_window` returned `len` readable bytes at `ptr` inside
         // `c.wbuf`, which is not modified while this copy is made.
         unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+    }
+
+    // A half-closed connection is drained only when no reply is owed by the
+    // machine, none is waiting to be sent and none is being sent. A short send
+    // whose completion arrives in the same batch as the end of stream leaves
+    // bytes unsent with no send in flight: not drained.
+    #[test]
+    fn drained_needs_eof_no_reply_owed_and_every_byte_written() {
+        let (mut c, _peer) = conn();
+        assert!(!c.drained(), "the peer is still sending");
+        c.read_closed = true;
+        assert!(c.drained());
+
+        c.awaiting_replies = 1;
+        assert!(!c.drained(), "a reply is still with the machine");
+        c.awaiting_replies = 0;
+
+        c.queue_response(&ResponseFrame {
+            status: Status::Ok,
+            req_id: 1,
+            payload: b"abcdef".to_vec(),
+        });
+        assert!(!c.send_in_flight);
+        assert!(!c.drained(), "a reply is queued, not yet sent");
+
+        let window = send_bytes(&mut c);
+        c.send_in_flight = true;
+        assert!(!c.drained(), "a send is in flight");
+        assert!(c.on_send(1));
+        c.send_in_flight = false;
+        assert!(c.has_unsent());
+        assert!(!c.drained(), "a short send left bytes unsent");
+
+        let rest = send_bytes(&mut c);
+        assert_eq!(rest.len(), window.len() - 1);
+        c.send_in_flight = true;
+        assert!(c.on_send(rest.len()));
+        c.send_in_flight = false;
+        assert!(c.drained());
     }
 
     #[test]

@@ -131,17 +131,21 @@ impl Machine for TestMachine {
     fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>) {
         match ev {
             Event::Request { conn, req_id, op } => {
-                let reply = Action::Reply {
-                    conn,
-                    req_id,
-                    resp: answer(&op),
-                };
+                // Recorded before the answer is built: a 64 MiB answer can be
+                // slow to allocate on a loaded machine, and tests waiting for
+                // the request must not wait for it too.
+                let resp_op = op.clone();
                 self.record(Seen::Request {
                     conn,
                     req_id,
                     op,
                     now,
                 });
+                let reply = Action::Reply {
+                    conn,
+                    req_id,
+                    resp: answer(&resp_op),
+                };
                 match self.mode {
                     Mode::Echo => out.push(reply),
                     Mode::ReplyInTick => self.held.push((0, reply)),
@@ -851,7 +855,7 @@ fn half_closed_client_gets_every_reply() {
         small.clone(),
     ]);
     client.stream.shutdown(Shutdown::Write).expect("shutdown");
-    let conn = server.conn_of(2);
+    let conn = server.conn_of(1);
 
     let mut all = Vec::new();
     client
@@ -956,24 +960,33 @@ fn accept_shortage_child() {
         return;
     }
     let original = nofile_limit();
-    // Linux gives out the lowest free fd number. The limit leaves room for
-    // exactly the two fds the driver opens (the ring and the listener); after
-    // that no new fd can be made, so every accept fails with EMFILE. The limit
-    // is lowered before the driver starts because the kernel reads it when an
-    // io_uring accept is prepared, not when the fd is made.
+    // The soft limit is lowered before the driver starts, because the kernel
+    // reads it when an io_uring accept is prepared, not when the fd is made.
+    // It leaves FD_HEADROOM numbers above the lowest free one, enough for the
+    // two fds the driver opens (the ring and the listener) wherever inherited
+    // fds sit. Every number still free below the limit is then taken by a
+    // filler, so no new fd can be made and every accept fails with EMFILE.
+    const FD_HEADROOM: i32 = 64;
     let lowest_free = File::open("/dev/null").expect("open").as_raw_fd();
-    let driver_fds = 2;
     set_nofile_limit(&libc::rlimit {
-        rlim_cur: libc::rlim_t::try_from(lowest_free + driver_fds).expect("fd number"),
+        rlim_cur: libc::rlim_t::try_from(lowest_free + FD_HEADROOM).expect("fd number"),
         rlim_max: original.rlim_max,
     });
     let server = start(Mode::Echo);
-    let no_fd_left = File::open("/dev/null").map_err(|e| e.raw_os_error());
-    assert_eq!(
-        no_fd_left.err(),
-        Some(Some(libc::EMFILE)),
-        "an fd is still free"
-    );
+    let mut fillers = Vec::new();
+    let no_fd_left = loop {
+        match File::open("/dev/null") {
+            Ok(file) => {
+                assert!(
+                    fillers.len() < FD_HEADROOM as usize,
+                    "the limit is not enforced"
+                );
+                fillers.push(file);
+            }
+            Err(err) => break err.raw_os_error(),
+        }
+    };
+    assert_eq!(no_fd_left, Some(libc::EMFILE));
     println!("PORT {}", server.addr.port());
     let mut lines = io::stdin().lock().lines();
     let mut next_line = || lines.next().expect("parent line").expect("read stdin");
@@ -988,6 +1001,7 @@ fn accept_shortage_child() {
     let after = ticks(&server.seen());
     println!("TICKS {}", after - before);
     println!("REQUESTS {}", server.requests().len());
+    drop(fillers);
     set_nofile_limit(&original);
     println!("RESTORED");
     assert_eq!(next_line(), "DONE");
