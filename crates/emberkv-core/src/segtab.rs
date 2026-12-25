@@ -269,7 +269,7 @@ impl SegTab {
 
     /// Return a segment set aside by `reserve_ssd` that was never opened, so
     /// nothing was written to it. Segments in any other state are left alone.
-    pub fn cancel_reserved(&mut self, seg: SegId) {
+    pub(crate) fn cancel_reserved(&mut self, seg: SegId) {
         if self
             .meta(seg)
             .is_some_and(|m| m.state == SegState::Reserved)
