@@ -52,3 +52,28 @@
 
 - Nhánh này chưa có `scripts/check.sh` và `scripts/sim.sh`. Bốn lệnh cổng được chạy riêng và dải 200 seed được chạy trực tiếp qua API.
 - Bắt panic và xuất nhãn `PANIC` qua CLI thuộc T-1.10.
+## Review lại lần 3
+
+- **Commit:** `4f8145cb87a59a6ba22d4e333a2b2d90279b5071` (`T-1.8: fix review run_until_idle without round bound, actions checked, digested and run one by one in emitted order, tests for check_seed comparison, digest order and fault stream jumps`)
+- **Cổng chạy lại:** `cargo fmt --all -- --check` qua. `cargo clippy --workspace --all-targets -- -D warnings` qua. `cargo test --workspace` qua 236 test, bỏ qua 1 test sinh bảng key theo mặc định. `scripts/lint-core.sh` qua và in `LINT OK`.
+- **Kết luận:** ĐẠT
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | NÊN SỬA | [runner.rs:1336](crates/emberkv-sim/src/runner.rs:1336) | Test API công khai đếm được hai lượt chạy và một lần gọi hàm so sánh, nhưng chưa kiểm rằng `check_seed` trả lỗi `INV-13` cho bên gọi. | Trong `check_seed`, bỏ kết quả của `check_with(...)` rồi trả `Ok(())`. `cargo test -p emberkv-sim` vẫn qua. Khi dùng máy đồ chơi phát thêm một `WakeAt` lúc mở ở một trong hai lượt, HEAD trả `INV-13` tại bước 0, còn bản đột biến trả `Ok(())`. |
+| 2 | NÊN SỬA | [runner.rs:446](crates/emberkv-sim/src/runner.rs:446) | Bộ test kiểm các mốc digest được ghi, nhưng chưa bắt được việc bỏ so sánh mốc sau từng hành động hoặc mốc cuối bước. | Chạy riêng hai đột biến trong `mark`, một bản chỉ so khi `end` là `true`, một bản chỉ so khi `end` là `false`. `cargo test -p emberkv-sim` đều qua. Với máy giả mà lượt đầu phát `WakeAt` còn lượt hai phát `Write` hợp lệ rồi `Fatal` ngay lúc mở, HEAD báo `INV-13` ở `Write`, bản chỉ so cuối bước báo `FATAL`. Nếu lượt hai không phát gì lúc mở, HEAD phát hiện hành động thiếu ở mốc cuối bước 0, bản chỉ so sau hành động phát hiện muộn hơn khi đếm tổng số mốc. |
+
+### Đã kiểm những gì
+
+- Đọc `git show` của `a8d4048` và `4f8145c`. Soát R4 bằng mắt theo D-21 từ `97fa663` và `5119b64`. Diff của việc và hai commit sửa vừa review không chạm `emberkv-core`.
+- Chạy lại đúng các ca biên của hai báo cáo trước. `run_until_idle` trả về sau cả 1.000.000 và 1.000.001 lượt `WakeAt`. Bỏ giới hạn vòng phù hợp với hợp đồng vì điều kiện trả về là cả hàng I/O và hàng `WakeAt` đều rỗng. Một `Write` có cửa sổ vượt bộ đệm trả `IO`. Khi đứng trước `Write` đó, `Fatal` hoặc lần ghi trùng khối vẫn được báo trước bằng `FATAL` hoặc `INV-10`. Các ca này đều qua ở debug và release.
+- Xác nhận thứ tự kiểm, cập nhật digest, so mốc và thực hiện từng hành động. `check_seed` lưu lịch sử mốc của lượt đầu và đối chiếu từng mốc ở lượt hai. `run_seed` trả CRC32C cuối và không lưu lịch sử mốc. Máy giả đổi `Reply` ở bước 7 báo đúng `INV-13` tại bước 7.
+- Các test hiện bắt được những đột biến cũ khi bỏ giây tròn của `wall_s`, bỏ gộp `WakeAt`, bỏ thực hiện `Trim`, cho `check_seed` chạy một lượt hoặc chạy hai lượt mà bỏ hẳn so sánh, đảo thứ tự đưa hành động vào digest, và dùng luồng RNG độ trễ đĩa để sinh quãng nhảy đồng hồ.
+- Đối chiếu cả tám mục nghiệm thu. Sinh lại bảng va chạm và khớp đủ 48 key. `run_seed` qua seed 0–19, digest lặp lại đúng và seed 0 khác seed 1. `check_seed` qua seed 0–199 ở debug và release. Kiểm thêm `Ready`, metadata và giới hạn trace, thứ tự `Write` → `Sync` → `OK`, TTL tính từ lúc request tới, đóng kết nối, tắt êm và mất ghi chưa bền khi crash. Mọi phép thử chạy trên bản sao trong `/tmp`. Worktree vẫn sạch.
+
+### Chưa kiểm được
+
+- HEAD chưa có `scripts/check.sh` và `scripts/sim.sh`. Bốn lệnh cổng đã được chạy riêng, còn dải 200 seed được chạy trực tiếp qua API.
+- Việc bắt panic và xuất nhãn `PANIC` qua CLI thuộc T-1.10.
