@@ -885,7 +885,7 @@ Hiện thực: chặng 2 (mạng), chặng 4 (file).
 - `Trim` dùng `fallocate` với `ZERO_RANGE | KEEP_SIZE`: vùng đọc ra byte 0 mà file vẫn giữ chỗ đã cấp. Không dùng `PUNCH_HOLE`: nó trả chỗ về cho hệ file, và một lần ghi sau đó có thể gặp hết chỗ của hệ file, tức là `Fatal`. Lỗi của `Trim` bị bỏ qua. Lõi không được dựa vào việc một vùng đã `Trim` đọc ra byte 0.
 - Thứ tự giữa `Trim` và `Write`: `Trim` chạy bất đồng bộ và không có sự kiện về máy, trong khi lõi được cấp lại segment và ghi vào nó ngay sau khi phát `Trim`. io_uring không giữ thứ tự giữa hai lệnh đã nộp, nên một `fallocate` chạy muộn sẽ xoá dữ liệu vừa ghi. Vì vậy lớp điều khiển giữ danh sách các `Trim` chưa hoàn tất, và chỉ nộp một `Write` có vùng chạm một `Trim` như vậy sau khi `Trim` đó hoàn tất, dù thành công hay lỗi. Một `Trim` dài hơn 64 MiB được chia thành nhiều lệnh `fallocate`, mỗi lệnh tối đa 64 MiB, để một `Write` chỉ phải chờ đúng khúc nó chạm: lúc mở lại sau crash, một `Trim` gộp có thể phủ gần hết ổ. Bộ mô phỏng không thấy được lỗi này, vì ở đó `Trim` có hiệu lực ngay.
 - `Action::Fatal`: `Driver::run` trả `Err` kèm lý do; `emberkv-server` in ra stderr và thoát với mã khác 0.
-- `user_data` của mỗi lệnh gói loại lệnh và `IoId` hoặc mã kết nối.
+- `user_data` của mỗi lệnh gói loại lệnh và mã kết nối, hoặc, với lệnh file, số thứ tự do `Driver` cấp riêng cho lệnh đó; `Driver` tra bảng từ số này ra `IoId`. `IoId` dùng đủ 64 bit nên không gói được cùng loại lệnh.
 - Lớp này không chứa logic của kho. Nó chỉ dịch hành động thành lệnh io_uring và kết quả thành sự kiện. Ngoại lệ duy nhất là `HELLO`.
 - Mọi lời gọi `libc` nằm trong module `emberkv_uring::sys` (mục 3).
 
