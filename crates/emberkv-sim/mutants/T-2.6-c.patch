@@ -1,0 +1,21 @@
+# scenario: cache-ram
+# seeds: 500
+# expect: INV-5
+diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
+index 2722df5..4ab48b5 100644
+--- a/crates/emberkv-core/src/ops.rs
++++ b/crates/emberkv-core/src/ops.rs
+@@ -246,11 +246,8 @@ impl Shard {
+                 continue;
+             };
+             let addr = slot.addr();
+-            if is_expired(expire_at, wall) {
+-                self.index.remove(probe, addr);
+-                self.lower_live(addr.seg());
+-                break;
+-            }
++            // Planted bug: the expiry of the record is not looked at.
++            let _ = (expire_at, wall);
+             let Some(Ok(rec)) = self.segs.read(addr) else {
+                 break;
+             };

@@ -7,6 +7,7 @@
 //! the same seed give the same items.
 
 use emberkv_core::api::Op;
+use emberkv_core::consts::{KEY_MAX, VAL_MAX};
 use emberkv_core::types::Class;
 
 use crate::model::SIG_LEN;
@@ -58,6 +59,12 @@ const FIRST_CONN: u64 = 1;
 const FIRST_SEQ: u64 = 1;
 /// Percentages add up to this.
 const PCT: u32 = 100;
+/// Shapes of a wrong request: an empty key (three times as likely, since it
+/// goes with any of the three commands), a key that is too long, a value that
+/// is too long.
+const BAD_KINDS: u64 = 5;
+/// Commands a wrong request without a long value can be: PUT, GET, DELETE.
+const BAD_OPS: u64 = 3;
 /// Index of a class in per-class arrays.
 fn class_index(class: Class) -> usize {
     usize::from(class.code())
@@ -88,10 +95,13 @@ struct Params {
     delete_pct: u32,
     value_min: u64,
     value_max: u64,
+    value_small_pct: u32,
+    value_small_max: u64,
     ttl_pct: u32,
     ttl_min_s: u64,
     ttl_max_s: u64,
     close_conn: Chance,
+    bad_cmd: Chance,
 }
 
 /// An open virtual connection.
@@ -124,10 +134,30 @@ fn uniform(rng: &mut Rng, lo: u64, hi: u64) -> u64 {
     }
 }
 
+/// Generated keys of each class in one seed: `min`, doubled a number of times
+/// drawn from `rng` and capped at `max`, so that both ends are possible. A
+/// scenario with `min >= max` draws nothing.
+fn key_count(rng: &mut Rng, min: u32, max: u32) -> u32 {
+    let max = max.max(1);
+    let mut sizes = vec![min.clamp(1, max)];
+    while let Some(&last) = sizes.last() {
+        if last >= max {
+            break;
+        }
+        sizes.push(last.saturating_mul(2).min(max));
+    }
+    // Every count of `sizes` is a u32 and there are at most 32 of them.
+    match sizes.as_slice() {
+        [only] => *only,
+        _ => sizes[rng.below(sizes.len() as u64) as usize],
+    }
+}
+
 impl Workload {
-    pub fn new(sc: &Scenario, rng: Rng) -> Workload {
+    pub fn new(sc: &Scenario, mut rng: Rng) -> Workload {
+        let generated = key_count(&mut rng, sc.keys_min, sc.keys_per_class);
         let keys = [Class::Cache, Class::Durable].map(|class| {
-            let mut keys: Vec<Vec<u8>> = (0..sc.keys_per_class)
+            let mut keys: Vec<Vec<u8>> = (0..generated)
                 .map(|i| format!("key-{i:04}").into_bytes())
                 .collect();
             if sc.collide_tags {
@@ -146,10 +176,13 @@ impl Workload {
             delete_pct: u32::from(sc.delete_pct),
             value_min: u64::from(sc.value_min).max(SIG_LEN as u64),
             value_max: u64::from(sc.value_max).max(SIG_LEN as u64),
+            value_small_pct: u32::from(sc.value_small_pct),
+            value_small_max: u64::from(sc.value_small_max).max(SIG_LEN as u64),
             ttl_pct: u32::from(sc.ttl_pct),
             ttl_min_s: u64::from(sc.ttl_min_s),
             ttl_max_s: u64::from(sc.ttl_max_s),
             close_conn: sc.close_conn,
+            bad_cmd: sc.bad_cmd,
         };
         let mut w = Workload {
             rng,
@@ -180,7 +213,9 @@ impl Workload {
             self.conns[slot] = self.new_conn();
             return (gap, WorkItem::CloseConn { conn });
         }
-        let op = self.next_op();
+        // A scenario without wrong requests draws nothing for them.
+        let bad = self.params.bad_cmd.num > 0 && self.params.bad_cmd.hit(&mut self.rng);
+        let op = if bad { self.bad_op() } else { self.next_op() };
         let c = &mut self.conns[slot];
         let req_id = c.next_req_id;
         c.next_req_id += 1;
@@ -190,7 +225,7 @@ impl Workload {
                 conn: c.id,
                 req_id,
                 op,
-                bad: false,
+                bad,
             },
         )
     }
@@ -214,6 +249,46 @@ impl Workload {
         Conn { id, next_req_id: 0 }
     }
 
+    /// A request sent wrong on purpose (`docs/sim.md` section 6.7): an empty
+    /// key (`ERR_BAD_REQUEST`), a key past `KEY_MAX` or a value past
+    /// `VAL_MAX` (`ERR_TOO_LARGE`). The shard under test is a single one, so
+    /// no key belongs to another shard.
+    fn bad_op(&mut self) -> Op {
+        let class = if self.rng.chance(self.params.durable_pct, PCT) {
+            Class::Durable
+        } else {
+            Class::Cache
+        };
+        let (key, long_value) = match self.rng.below(BAD_KINDS) {
+            0..=2 => (Vec::new(), false),
+            3 => (vec![b'k'; KEY_MAX + 1], false),
+            _ => (b"key-with-too-long-value".to_vec(), true),
+        };
+        // Only a PUT can carry a value that is too long.
+        let command = if long_value {
+            0
+        } else {
+            self.rng.below(BAD_OPS)
+        };
+        match command {
+            0 => {
+                // A PUT, with a signed value like every other.
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                let mut value = vec![0u8; if long_value { VAL_MAX + 1 } else { SIG_LEN }];
+                value[..SIG_LEN].copy_from_slice(&seq.to_le_bytes());
+                Op::Put {
+                    class,
+                    key,
+                    value,
+                    ttl_s: 0,
+                }
+            }
+            1 => Op::Get { class, key },
+            _ => Op::Delete { class, key },
+        }
+    }
+
     fn next_op(&mut self) -> Op {
         let p = &self.params;
         let class = if self.rng.chance(p.durable_pct, PCT) {
@@ -232,8 +307,15 @@ impl Workload {
             let (ttl_pct, ttl_min, ttl_max) = (p.ttl_pct, p.ttl_min_s, p.ttl_max_s);
             let seq = self.next_seq;
             self.next_seq += 1;
-            // Value lengths are bounded by the scenario (at most VAL_MAX).
-            let len = uniform(&mut self.rng, value_min, value_max) as usize;
+            // Value lengths are bounded by the scenario (at most VAL_MAX). A
+            // scenario without short values draws nothing for them.
+            let (small_pct, small_max) = (p.value_small_pct, p.value_small_max);
+            let (lo, hi) = if small_pct > 0 && self.rng.chance(small_pct, PCT) {
+                (SIG_LEN as u64, small_max)
+            } else {
+                (value_min, value_max)
+            };
+            let len = uniform(&mut self.rng, lo, hi) as usize;
             let mut value = vec![0u8; len];
             value[..SIG_LEN].copy_from_slice(&seq.to_le_bytes());
             self.rng.fill(&mut value[SIG_LEN..]);
@@ -467,6 +549,145 @@ mod tests {
             }
         }
         assert!(seen_table);
+    }
+
+    fn cache_ram() -> Scenario {
+        scenario("cache-ram").expect("cache-ram exists")
+    }
+
+    // T-2.6: a seed of `cache-ram` has 64 to 4096 keys, collision table
+    // included, and over the seeds both ends and the sizes between them occur.
+    #[test]
+    fn key_count_is_drawn_per_seed() {
+        let sc = cache_ram();
+        let table = COLLIDE_SETS * COLLIDE_SET_LEN;
+        let mut counts = BTreeSet::new();
+        for seed in 0..300 {
+            let w = Workload::new(&sc, Rng::new(seed));
+            let n = w.keys(Class::Cache).len();
+            assert!((64..=4096).contains(&n), "{n} keys");
+            assert_eq!(w.keys(Class::Durable).len(), n);
+            counts.insert(n - table);
+        }
+        assert_eq!(
+            counts.into_iter().collect::<Vec<_>>(),
+            vec![40, 80, 160, 320, 640, 1280, 2560, 4072]
+        );
+        // The same seed, the same count.
+        let a = Workload::new(&sc, Rng::new(9));
+        let b = Workload::new(&sc, Rng::new(9));
+        assert_eq!(a.keys(Class::Cache), b.keys(Class::Cache));
+    }
+
+    // A scenario whose key count is fixed draws nothing for it, so the other
+    // draws of its seeds do not move.
+    #[test]
+    fn a_fixed_key_count_draws_nothing() {
+        let mut rng = Rng::new(5);
+        assert_eq!(key_count(&mut rng, 64, 64), 64);
+        assert_eq!(rng.next_u64(), Rng::new(5).next_u64());
+        let mut rng = Rng::new(5);
+        assert_eq!(key_count(&mut rng, 100, 10), 10);
+        assert_eq!(key_count(&mut rng, 0, 0), 1);
+        // Doubling from 0 would never end; it starts from 1.
+        let seen: BTreeSet<u32> = (0..200)
+            .map(|s| key_count(&mut Rng::new(s), 0, 8))
+            .collect();
+        assert_eq!(seen, BTreeSet::from([1, 2, 4, 8]));
+    }
+
+    // T-2.6: wrong requests are marked, and are wrong in the way the model
+    // expects: an empty key, a key past KEY_MAX, a value past VAL_MAX.
+    #[test]
+    fn wrong_requests_are_marked_and_really_wrong() {
+        let sc = cache_ram();
+        let (mut empty, mut long_key, mut long_val, mut good) = (0, 0, 0, 0);
+        let mut commands = BTreeSet::new();
+        for (_, item) in items(&sc, 11, ITEMS) {
+            let WorkItem::Request { op, bad, .. } = item else {
+                continue;
+            };
+            let (key, val_len, name) = match &op {
+                Op::Get { key, .. } => (key, 0, "get"),
+                Op::Delete { key, .. } => (key, 0, "delete"),
+                Op::Put { key, value, .. } => (key, value.len(), "put"),
+                Op::Stats => {
+                    assert!(!bad, "STATS is never sent wrong");
+                    continue;
+                }
+            };
+            let wrong = key.is_empty() || key.len() > KEY_MAX || val_len > VAL_MAX;
+            assert_eq!(wrong, bad, "{op:?}");
+            if let Op::Put { value, .. } = &op {
+                assert!(value.len() >= SIG_LEN && signature(value).is_some());
+            }
+            if !bad {
+                good += 1;
+            } else if key.is_empty() {
+                empty += 1;
+                commands.insert(name);
+            } else if key.len() > KEY_MAX {
+                long_key += 1;
+            } else {
+                long_val += 1;
+                assert_eq!(val_len, VAL_MAX + 1);
+            }
+        }
+        assert!(
+            empty > 100 && long_key > 20 && long_val > 20,
+            "{empty} {long_key} {long_val}"
+        );
+        assert_eq!(commands, BTreeSet::from(["get", "put", "delete"]));
+        // About one request in 40.
+        let bad = empty + long_key + long_val;
+        assert!(
+            bad * 80 > good && bad * 20 < good,
+            "{bad} wrong, {good} right"
+        );
+        // Never in a scenario that does not ask for them.
+        for (_, item) in items(&toy(), 11, ITEMS) {
+            if let WorkItem::Request { bad, .. } = item {
+                assert!(!bad);
+            }
+        }
+    }
+
+    // T-2.6: values are mostly of 2 to 8 KiB, some short.
+    #[test]
+    fn values_are_mostly_2_to_8_kib() {
+        let sc = cache_ram();
+        let (mut big, mut small) = (0, 0);
+        for (_, item) in items(&sc, 3, ITEMS) {
+            if let WorkItem::Request {
+                op: Op::Put { value, .. },
+                bad: false,
+                ..
+            } = item
+            {
+                if value.len() >= 2 * 1024 {
+                    assert!(value.len() <= 8 * 1024);
+                    big += 1;
+                } else {
+                    assert!(value.len() <= 512, "{} bytes", value.len());
+                    small += 1;
+                }
+            }
+        }
+        assert!(
+            small > 0 && small * 20 < big * 5 && small * 20 > big,
+            "{small} short, {big} long"
+        );
+    }
+
+    // `toy` keeps its 64 generated keys plus the table.
+    #[test]
+    fn toy_keeps_its_key_count() {
+        let sc = toy();
+        let w = Workload::new(&sc, Rng::new(0));
+        assert_eq!(
+            w.keys(Class::Cache).len(),
+            64 + COLLIDE_SETS * COLLIDE_SET_LEN
+        );
     }
 
     fn bucket_and_tag(class: Class, key: &[u8]) -> (u32, u16) {

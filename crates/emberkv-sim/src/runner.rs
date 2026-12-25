@@ -27,6 +27,7 @@ use std::fmt;
 
 use emberkv_buf::AlignedBuf;
 use emberkv_core::api::{Action, Event, IoBuf, IoId, Machine, Op, Phase};
+use emberkv_core::shard::Shard;
 use emberkv_core::types::{Class, Time};
 use emberkv_hash::Crc32c;
 
@@ -1029,18 +1030,8 @@ impl<M: Machine> Runner<M> {
     }
 }
 
-/// True for the scenarios run on the toy store.
-fn is_toy(name: &str) -> bool {
-    name == "toy" || name.starts_with("toy-")
-}
-
-/// The runner of one seed, with the machine the scenario names.
-///
-/// # Panics
-///
-/// Panics when no machine is known for the scenario (a programming error).
-fn scenario_runner(sc: &Scenario, seed: u64) -> Runner<ToyStore> {
-    assert!(is_toy(sc.name), "no machine for scenario {}", sc.name);
+/// The runner of one seed of a toy store scenario.
+fn toy_runner(sc: &Scenario, seed: u64) -> Runner<ToyStore> {
     let cfg = ToyConfig {
         bug: sc.toy_bug,
         seed,
@@ -1049,14 +1040,29 @@ fn scenario_runner(sc: &Scenario, seed: u64) -> Runner<ToyStore> {
     Runner::new(sc, seed, move |now, out| ToyStore::open(cfg, now, out))
 }
 
+/// The runner of one seed of a scenario of the real shard; its opening
+/// function is `Shard::open`. `None` when the scenario runs the toy store.
+fn shard_runner(sc: &Scenario, seed: u64) -> Option<Runner<Shard>> {
+    let cfg = sc.shard_config()?;
+    Some(Runner::new(sc, seed, move |now, out| {
+        Shard::open(cfg.clone(), now, out)
+    }))
+}
+
 /// Builds the scenario's machine and runs the seed once; returns the digest.
 pub fn run_seed(sc: &Scenario, seed: u64) -> Result<u32, Failure> {
-    scenario_runner(sc, seed).run()
+    match shard_runner(sc, seed) {
+        Some(mut runner) => runner.run(),
+        None => toy_runner(sc, seed).run(),
+    }
 }
 
 /// Runs the seed twice; different digests are a failure with INV-13.
 pub fn check_seed(sc: &Scenario, seed: u64) -> Result<(), Failure> {
-    check_with(|| scenario_runner(sc, seed))
+    match (shard_runner(sc, seed), shard_runner(sc, seed)) {
+        (Some(first), Some(second)) => check_pair(first, second),
+        _ => check_with(|| toy_runner(sc, seed)),
+    }
 }
 
 /// Builds two runners of one seed with `make` and checks them with `check_pair`.

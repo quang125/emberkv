@@ -41,6 +41,7 @@ use std::sync::Once;
 use std::time::Instant;
 
 use emberkv_core::api::{Action, DiskView, Event, Machine, Phase};
+use emberkv_core::shard::Shard;
 use emberkv_core::types::Time;
 
 use crate::model::Violation;
@@ -944,13 +945,13 @@ fn unlocated_panic(sc: &Scenario, seed: u64, msg: String) -> Failure {
 }
 
 /// Runs the seed once more with the scenario's machine behind a `PanicGuard`,
-/// to find the step and the last events of the panic. `None` when the
-/// scenario has no machine known here or the panic does not recur inside the
-/// machine.
+/// to find the step and the last events of the panic. `None` when the panic
+/// does not recur inside the machine.
 fn locate_panic(sc: &Scenario, seed: u64, _msg: String) -> Option<Failure> {
-    // The same machine as `run_seed` builds: the toy store for `toy` and `toy-*`.
-    if sc.name != "toy" && !sc.name.starts_with("toy-") {
-        return None;
+    // The same machine as `run_seed` builds: the real shard for a scenario
+    // with a shard configuration, the toy store otherwise.
+    if let Some(cfg) = sc.shard_config() {
+        return locate_with(sc, seed, move |now, out| Shard::open(cfg.clone(), now, out));
     }
     let cfg = ToyConfig {
         bug: sc.toy_bug,
@@ -1104,6 +1105,11 @@ mod tests {
         scenario("toy").expect("toy exists")
     }
 
+    /// The scenario the command line takes when it names none.
+    fn default_scenario() -> Scenario {
+        scenario(DEFAULT_SCENARIO).expect("the default scenario exists")
+    }
+
     fn failure(seed: u64, inv: &'static str) -> Failure {
         Failure {
             seed,
@@ -1123,7 +1129,7 @@ mod tests {
         assert_eq!(
             parse_args(&args("--seed 5")),
             Ok(Command::Seed {
-                scenario: toy(),
+                scenario: default_scenario(),
                 seed: 5
             })
         );
@@ -1139,7 +1145,7 @@ mod tests {
         assert_eq!(
             parse_args(&args("--seeds 3..10")),
             Ok(Command::Seeds {
-                scenario: toy(),
+                scenario: default_scenario(),
                 first: 3,
                 end: 10,
                 jobs: 1
@@ -1591,6 +1597,18 @@ mod tests {
             ..toy()
         };
         assert_eq!(locate_panic(&other, 0, String::new()), None);
+    }
+
+    // A scenario of the real shard is located with the real shard: a seed that
+    // does not panic finds nothing, whatever the scenario's name.
+    #[test]
+    fn locate_panic_runs_the_shard_of_a_shard_scenario() {
+        let sc = Scenario {
+            steps: 300,
+            ..default_scenario()
+        };
+        assert!(sc.shard_config().is_some());
+        assert_eq!(locate_panic(&sc, 0, String::new()), None);
     }
 
     // --seed and --regressions through run_with.

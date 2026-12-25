@@ -5,6 +5,7 @@
 //! eviction from RAM (`sched`, `ram`), and `Shutdown` stops the shard at once.
 
 use crate::api::{Action, DiskView, Event, Machine, Phase, Response, ShardConfig};
+use crate::check;
 use crate::consts::{RAM_SEGS_MIN, RAM_SEG_BASE, SEG_ID_BITS};
 use crate::index::Index;
 use crate::ops::{Ghost, KeyLocks};
@@ -148,9 +149,14 @@ impl Shard {
         }
     }
 
-    /// Checks the structural invariants; filled in by T-2.6.
-    pub fn check_invariants(&self, _disk: &dyn DiskView) -> Result<(), String> {
-        Ok(())
+    /// Checks the structural invariants, reading every record whole (`check.rs`).
+    pub fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String> {
+        check::check_invariants(self, disk)
+    }
+
+    /// The same invariants, reading only the header and key of each record (`check.rs`).
+    pub fn check_quick(&self, disk: &dyn DiskView) -> Result<(), String> {
+        check::check_quick(self, disk)
     }
 
     /// Current lifecycle stage.
@@ -190,6 +196,10 @@ impl Machine for Shard {
 
     fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String> {
         Shard::check_invariants(self, disk)
+    }
+
+    fn check_quick(&self, disk: &dyn DiskView) -> Result<(), String> {
+        Shard::check_quick(self, disk)
     }
 
     fn phase(&self) -> Phase {
