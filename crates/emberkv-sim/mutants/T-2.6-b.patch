@@ -2,15 +2,15 @@
 # seeds: 500
 # expect: INV-2
 diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
-index 2722df5..64ba346 100644
+index 807f62d..1654f70 100644
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -240,11 +240,11 @@ impl Shard {
-         self.stats.get_cache += 1;
-         let probe = probe_of(h, Class::Cache);
+@@ -534,11 +534,11 @@ impl Shard {
+         }
+         let probe = probe_of(h, class);
          for slot in self.index.candidates(probe).iter() {
--            let Candidate::Same { expire_at } = self.candidate(slot, Class::Cache, key) else {
--                // Another key with the same tag, or (from stage 5) a cold
+-            let Candidate::Same { expire_at } = self.candidate(slot, class, key) else {
+-                // Another key with the same tag, or (from stage 4) a cold
 -                // candidate, which a later stage reads.
 +            // Planted bug: a slot with the tag is taken for the key's, whatever key its record has.
 +            let Some(Ok(found)) = self.segs.read(slot.addr()) else {
