@@ -29,7 +29,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 | T-2.8 | DONE | ĐẠT ở review lần 2; NÊN SỬA đã sửa |
 | T-2.9 | DONE | ĐẠT ở review lần 2; NÊN SỬA đã sửa; D-23 |
 | T-2.10 | DONE | server một shard --ram-only, thư viện client |
-| T-2.11 | TODO | |
+| T-2.11 | DONE | emberkv-bench fill, mix, stats; scripts/bench.sh h1 |
 
 ## Bug đang mở
 
