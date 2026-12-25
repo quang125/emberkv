@@ -298,6 +298,12 @@ fn settle(list: &mut Vec<Write>, c: Cands, matched: Option<usize>) {
 /// explained only by its own PUT. A NOT_FOUND is explained otherwise when,
 /// with `m` taken out, the candidate set still holds "no write yet" or a
 /// write that reads NOT_FOUND at `wall_s`.
+///
+/// The other writes still waiting count as having taken effect. With two
+/// writes waiting on one key a mark can therefore be too strict (both refused
+/// may explain the GET as well) or missing (only the pair explains it). A
+/// correct machine never shows either: a durable write holds its key lock
+/// until it is answered (`docs/architecture.md` section 6.3).
 fn mark_if_proven(list: &mut [Write], m: usize, rule: Rule, wall_s: u32, by_value: bool) {
     if m >= list.len() {
         return;
@@ -2217,5 +2223,39 @@ mod tests {
             );
             assert_eq!(s.observe(Durable, K1, val(1)), Ok(()), "{phase:?}");
         }
+    }
+
+    // Round 5, finding 1a: a waiting write that an earlier GET confirmed is
+    // still marked once a later GET proves it.
+    #[test]
+    fn round5_1a_settled_pending_write_is_marked_when_proven_later() {
+        let mut s = Sim::new();
+        s.put_ok(Durable, K1, 1);
+        let d1 = s.del(Durable, K1);
+        let d2 = s.del(Durable, K1);
+        // d1 explains this NOT_FOUND as well: d2 is settled but not marked.
+        assert_eq!(s.get(Durable, K1, Response::NotFound), Ok(()));
+        assert_eq!(s.reply(d1, Response::ErrFull), Ok(()));
+        // Now only d2 explains it.
+        assert_eq!(s.get(Durable, K1, Response::NotFound), Ok(()));
+        assert_eq!(inv(s.reply(d2, Response::ErrFull)), "INV-6");
+    }
+
+    // Round 5, finding 1b: with the matched write taken out, the unknown chain
+    // under it and the write before that chain still count.
+    #[test]
+    fn round5_1b_unknown_chain_under_the_matched_write_counts() {
+        let mut s = Sim::new();
+        s.put_ok(Durable, K1, 0);
+        let d0 = s.del(Durable, K1);
+        assert_eq!(s.reply(d0, Response::Ok), Ok(()));
+        let lost1 = s.put(Durable, K1, 1);
+        s.m.on_no_reply(lost1);
+        let d = s.del(Durable, K1);
+        let lost3 = s.put(Durable, K1, 3);
+        s.m.on_no_reply(lost3);
+        // The confirmed DELETE under the lost PUT v1 explains this NOT_FOUND too.
+        assert_eq!(s.get(Durable, K1, Response::NotFound), Ok(()));
+        assert_eq!(s.reply(d, Response::ErrFull), Ok(()));
     }
 }
