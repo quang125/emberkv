@@ -7,11 +7,12 @@ use std::rc::Rc;
 use emberkv_core::api::{Action, DiskView, Event, Machine, Op, Phase, Response};
 use emberkv_core::consts::{BLOCK, SEG_BASE};
 use emberkv_core::types::{Class, Time};
+use emberkv_hash::crc32c;
 use emberkv_sim::clock::Clock;
 use emberkv_sim::disk::{CrashProfile, SimDisk};
 use emberkv_sim::harness::Harness;
 use emberkv_sim::rng::Rng;
-use emberkv_sim::runner::{check_seed, run_seed, Failure, Runner};
+use emberkv_sim::runner::{check_seed, run_seed, Failure, Runner, OPEN_STEPS};
 use emberkv_sim::scenario::{scenario, Chance, Scenario, DEFAULT_SCENARIO};
 use emberkv_sim::toy::{ToyBug, ToyConfig, ToyStore};
 use emberkv_sim::workload::Workload;
@@ -62,7 +63,8 @@ fn opening(disk: SimDisk) -> Harness<ToyStore> {
 }
 
 /// A toy store opened on `disk` and run until it is `Ready`. The opening
-/// only reads.
+/// reads the log, then wipes the blocks past its tail: a `Write`, its
+/// `Sync`, then a `Trim` of the same range.
 fn booted(disk: SimDisk) -> Harness<ToyStore> {
     let mut h = opening(disk);
     assert_eq!(h.machine.phase(), Phase::Booting);
@@ -70,9 +72,25 @@ fn booted(disk: SimDisk) -> Harness<ToyStore> {
     assert_eq!(h.machine.phase(), Phase::Ready);
     assert!(h.take_replies().is_empty());
     let log = h.action_log();
-    assert!(!log.is_empty());
-    assert!(log.iter().all(|a| a.starts_with("Read")), "{log:?}");
+    let n = log.len();
+    assert!(n >= 4, "{log:?}");
+    assert!(
+        log[..n - 3].iter().all(|a| a.starts_with("Read")),
+        "{log:?}"
+    );
+    assert!(log[n - 3].starts_with("Write"), "{log:?}");
+    assert!(log[n - 2].starts_with("Sync"), "{log:?}");
+    assert!(log[n - 1].starts_with("Trim"), "{log:?}");
     h
+}
+
+/// The actions after the opening (after its `Trim`).
+fn after_boot(log: &[String]) -> &[String] {
+    let start = log
+        .iter()
+        .rposition(|a| a.starts_with("Trim"))
+        .map_or(0, |i| i + 1);
+    &log[start..]
 }
 
 fn harness() -> Harness<ToyStore> {
@@ -254,7 +272,7 @@ fn requests_while_booting_are_not_ready() {
     assert_eq!(h.machine.phase(), Phase::Ready);
     // The refused PUT left nothing behind.
     assert_eq!(get(&mut h, b"k"), Response::NotFound);
-    assert!(write_offsets(h.action_log()).is_empty());
+    assert!(write_offsets(after_boot(h.action_log())).is_empty());
 }
 
 // T-1.9 acceptance 1: a synced durable PUT survives a crash that loses every
@@ -291,7 +309,10 @@ fn reopen_after_crash_keeps_synced_and_drops_unsynced() {
     // A synced DELETE survives too; the next record goes right after the
     // last valid one, where the lost writes were.
     synced(&mut h, 5, del(b"k"));
-    assert_eq!(write_offsets(h.action_log()), vec![SEG_BASE + BLOCK_U64]);
+    assert_eq!(
+        write_offsets(after_boot(h.action_log())),
+        vec![SEG_BASE + BLOCK_U64]
+    );
     let disk = h.crash(&mut Rng::new(5), &LOSE_ALL);
     let mut h = booted(disk);
     assert_eq!(get(&mut h, b"k"), Response::NotFound);
@@ -330,7 +351,7 @@ fn torn_last_write(profile: CrashProfile, seed: u64) {
     synced(&mut h, 5, put(b"a", &a2));
     synced(&mut h, 6, del(b"b"));
     assert_eq!(
-        write_offsets(h.action_log()),
+        write_offsets(after_boot(h.action_log())),
         vec![tail, tail + BLOCK_U64, tail + 3 * BLOCK_U64]
     );
     let tail2 = tail + 4 * BLOCK_U64;
@@ -357,6 +378,106 @@ fn torn_prefix_last_write_then_reopen_twice() {
 #[test]
 fn torn_holes_last_write_then_reopen_twice() {
     torn_last_write(HOLES_ALL, 20);
+}
+
+/// The bytes of a toy log record DELETE of `key` (format in `src/toy.rs`),
+/// unpadded.
+fn delete_record(key: &[u8]) -> Vec<u8> {
+    let mut r = Vec::new();
+    r.extend_from_slice(b"TOY1");
+    r.extend_from_slice(&[0; 4]); // CRC, below
+    r.push(2); // DELETE
+    r.push(0);
+    r.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    r.extend_from_slice(&0u32.to_le_bytes()); // value length
+    r.extend_from_slice(&0u32.to_le_bytes()); // no deadline
+    r.extend_from_slice(key);
+    let crc = crc32c(&r[8..]);
+    r[4..8].copy_from_slice(&crc.to_le_bytes());
+    r
+}
+
+/// Review 1, finding 1. `keep` is durable; then a two-block PUT whose value
+/// carries, right at the start of its second block, the bytes of a valid
+/// record DELETE `keep`. That write is torn so that its first block is
+/// broken and its second block is on disk; the store reopens with its tail
+/// at the torn record. Returns that disk and the tail.
+fn torn_over_a_hidden_delete() -> (SimDisk, u64) {
+    let keep = value(1, 100);
+    let hidden = delete_record(b"keep");
+    // The value starts after the 20-byte header and the 1-byte key.
+    let at = BLOCK as usize - 21;
+    let mut v = value(2, BIG);
+    v[at..at + hidden.len()].copy_from_slice(&hidden);
+    let tail = SEG_BASE + BLOCK_U64;
+    for seed in 0..64 {
+        let mut h = harness();
+        synced(&mut h, 1, put(b"keep", &keep));
+        h.request(1, 2, put(b"c", &v));
+        assert!(h.step(), "the write completes");
+        assert_eq!(
+            write_offsets(after_boot(h.action_log())),
+            vec![SEG_BASE, tail]
+        );
+        let disk = h.crash(&mut Rng::new(seed), &TORN_ALL);
+        let second = disk.read(tail + BLOCK_U64, BLOCK);
+        if second[..hidden.len()] == hidden[..] {
+            return (disk, tail);
+        }
+    }
+    panic!("no torn prefix reached the second block");
+}
+
+// Review 1, finding 1: what is left of a torn record past the tail is wiped
+// before Ready, so a later, shorter record at the tail does not uncover it
+// at the next reopen.
+#[test]
+fn torn_leftovers_are_not_replayed_after_a_shorter_record() {
+    let (disk, tail) = torn_over_a_hidden_delete();
+    let keep = value(1, 100);
+    let mut h = booted(disk);
+    assert_eq!(get(&mut h, b"keep"), Response::Value(keep.clone()));
+    assert_eq!(get(&mut h, b"c"), Response::NotFound);
+    // One block at the tail, durable; then a crash that loses nothing.
+    let d = value(3, 100);
+    synced(&mut h, 3, put(b"d", &d));
+    assert_eq!(write_offsets(after_boot(h.action_log())), vec![tail]);
+    let disk = h.crash(&mut Rng::new(1), &LOSE_ALL);
+    let mut h = booted(disk);
+    // Without the wipe, the replay goes on past `d` into the hidden DELETE.
+    assert_eq!(get(&mut h, b"keep"), Response::Value(keep));
+    assert_eq!(get(&mut h, b"d"), Response::Value(d));
+    // The wipe covered the torn record's second block.
+    assert_eq!(
+        h.disk.read(tail + BLOCK_U64, BLOCK),
+        vec![0; BLOCK as usize]
+    );
+}
+
+// A crash during the wipe (its write torn with holes, or lost before its
+// sync) leaves the same tail; the next opening wipes again.
+#[test]
+fn crash_during_the_wipe_wipes_again() {
+    for profile in [HOLES_ALL, LOSE_ALL] {
+        let (disk, tail) = torn_over_a_hidden_delete();
+        let mut h = opening(disk);
+        // Serve the reads until the wipe's write is submitted, complete it,
+        // and crash before its sync completes.
+        while !h.action_log().iter().any(|a| a.starts_with("Write")) {
+            assert!(h.step(), "the opening reads");
+        }
+        assert!(h.step(), "the wipe's write completes");
+        assert_eq!(h.machine.phase(), Phase::Booting);
+        let disk = h.crash(&mut Rng::new(7), &profile);
+        let mut h = booted(disk);
+        assert_eq!(write_offsets(h.action_log()), vec![tail], "{profile:?}");
+        assert_eq!(get(&mut h, b"keep"), Response::Value(value(1, 100)));
+        synced(&mut h, 3, put(b"d", &value(3, 100)));
+        let disk = h.crash(&mut Rng::new(1), &LOSE_ALL);
+        let mut h = booted(disk);
+        assert_eq!(get(&mut h, b"keep"), Response::Value(value(1, 100)));
+        assert_eq!(get(&mut h, b"d"), Response::Value(value(3, 100)));
+    }
 }
 
 // T-1.9 acceptance 3: check_seed of toy passes for seeds 0 to 49.
@@ -436,16 +557,36 @@ fn failing_seeds_replay_exactly() {
     }
 }
 
-/// Only GETs (every reply is NOT_FOUND), crashes after about one step in 20.
+/// Only GETs (every reply is NOT_FOUND), four keys per class, crashes
+/// after about one step in 40: most observations (one GET per step) end,
+/// some are cut by a crash.
 fn crashy_get_only() -> Scenario {
     Scenario {
         name: "crashy-get-only",
         get_pct: 100,
         put_pct: 0,
         delete_pct: 0,
-        crash: Chance { num: 1, den: 20 },
+        keys_per_class: 4,
+        collide_tags: false,
+        crash: Chance { num: 1, den: 40 },
         ..toy()
     }
+}
+
+/// Orders (class, key) pairs by class code, then key.
+fn by_class_key(a: &(Class, Vec<u8>), b: &(Class, Vec<u8>)) -> std::cmp::Ordering {
+    (a.0.code(), &a.1).cmp(&(b.0.code(), &b.1))
+}
+
+/// Every (class, key) the workload of `sc` uses, sorted.
+fn all_keys(sc: &Scenario) -> Vec<(Class, Vec<u8>)> {
+    let w = Workload::new(sc, Rng::new(0));
+    let mut keys: Vec<(Class, Vec<u8>)> = [Class::Durable, Class::Cache]
+        .into_iter()
+        .flat_map(|c| w.keys(c).into_iter().map(move |k| (c, k)))
+        .collect();
+    keys.sort_by(by_class_key);
+    keys
 }
 
 /// What a fake machine does when it is opened after a crash.
@@ -461,6 +602,13 @@ enum Reopen {
     Stuck,
     /// Never answers the GETs of the reserved connection 0.
     IgnoreConn0,
+    /// On GET `req_id` 0 of connection 0, answers it and GET 1 (not sent
+    /// yet); then never answers GET 1 when it comes.
+    AnswerAhead,
+    /// Needs this many `WakeAt` to get Ready.
+    Slow(u32),
+    /// Asks for a `WakeAt` forever and never gets Ready.
+    BootForever,
 }
 
 const BOOT_NS: u64 = 1_000;
@@ -468,8 +616,11 @@ const BOOT_NS: u64 = 1_000;
 #[derive(Default)]
 struct Log {
     opens: Cell<u32>,
-    /// "open", "check", "get0" (GET on connection 0), "get" (other GET).
+    /// "open", "check" (check_invariants), "quick" (check_quick), "get0"
+    /// (GET on connection 0), "get" (other GET).
     seen: RefCell<Vec<&'static str>>,
+    /// (machines opened so far, class, key) of every GET on connection 0.
+    gets0: RefCell<Vec<(u32, Class, Vec<u8>)>>,
     /// Phase at each check_invariants call.
     check_phases: RefCell<Vec<Phase>>,
     /// (machines opened so far, connection) of every workload request.
@@ -481,6 +632,8 @@ struct Fake {
     reopen: Reopen,
     phase: Phase,
     first: bool,
+    /// `WakeAt` still needed to get Ready.
+    wakes: u32,
     log: Rc<Log>,
 }
 
@@ -490,6 +643,10 @@ impl Fake {
         log.seen.borrow_mut().push("open");
         let first = log.opens.get() == 1;
         let mut phase = Phase::Booting;
+        let wakes = match reopen {
+            Reopen::Slow(n) if !first => n,
+            _ => 1,
+        };
         if !first && reopen == Reopen::FatalAtOpen {
             out.push(Action::Fatal {
                 reason: "cannot open".to_string(),
@@ -504,6 +661,7 @@ impl Fake {
             reopen,
             phase,
             first,
+            wakes,
             log,
         }
     }
@@ -513,9 +671,13 @@ impl Machine for Fake {
     fn handle(&mut self, _now: Time, ev: Event, out: &mut Vec<Action>) {
         if let Event::Request { conn, req_id, op } = ev {
             assert_eq!(self.phase, Phase::Ready, "request while {:?}", self.phase);
-            let Op::Get { .. } = op else {
+            let Op::Get { class, key } = op else {
                 panic!("not a GET: {op:?}");
             };
+            if conn == 0 {
+                let opens = self.log.opens.get();
+                self.log.gets0.borrow_mut().push((opens, class, key));
+            }
             self.log
                 .seen
                 .borrow_mut()
@@ -529,6 +691,17 @@ impl Machine for Fake {
             if conn == 0 && !self.first && self.reopen == Reopen::IgnoreConn0 {
                 return;
             }
+            if conn == 0 && !self.first && self.reopen == Reopen::AnswerAhead {
+                match req_id {
+                    0 => out.push(Action::Reply {
+                        conn,
+                        req_id: 1,
+                        resp: Response::NotFound,
+                    }),
+                    1 => return,
+                    _ => {}
+                }
+            }
             out.push(Action::Reply {
                 conn,
                 req_id,
@@ -537,8 +710,21 @@ impl Machine for Fake {
         }
     }
 
-    fn tick(&mut self, _now: Time, out: &mut Vec<Action>) {
+    fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
         if self.phase == Phase::Booting {
+            if !self.first && self.reopen == Reopen::BootForever {
+                out.push(Action::WakeAt {
+                    mono_ns: now.mono_ns + BOOT_NS,
+                });
+                return;
+            }
+            if self.wakes > 1 {
+                self.wakes -= 1;
+                out.push(Action::WakeAt {
+                    mono_ns: now.mono_ns + BOOT_NS,
+                });
+                return;
+            }
             if !self.first && self.reopen == Reopen::FatalWhileBooting {
                 out.push(Action::Fatal {
                     reason: "broken log".to_string(),
@@ -556,18 +742,46 @@ impl Machine for Fake {
         Ok(())
     }
 
+    fn check_quick(&self, _disk: &dyn DiskView) -> Result<(), String> {
+        self.log.seen.borrow_mut().push("quick");
+        self.log.check_phases.borrow_mut().push(self.phase);
+        Ok(())
+    }
+
     fn phase(&self) -> Phase {
         self.phase
     }
 }
 
 fn run_fake(reopen: Reopen, seed: u64) -> (Result<u32, Failure>, Rc<Log>) {
+    run_fake_in(&crashy_get_only(), reopen, seed)
+}
+
+fn run_fake_in(sc: &Scenario, reopen: Reopen, seed: u64) -> (Result<u32, Failure>, Rc<Log>) {
     let log = Rc::new(Log::default());
     let l = log.clone();
-    let mut r = Runner::new(&crashy_get_only(), seed, move |now, out| {
+    let mut r = Runner::new(sc, seed, move |now, out| {
         Fake::open(reopen, l.clone(), now, out)
     });
     (r.run(), log)
+}
+
+/// The entries of `seen` between one "open" and the next, for every opening
+/// after the first, without the periodic "quick" checks.
+fn reopens(seen: &[&'static str]) -> Vec<Vec<&'static str>> {
+    let opens: Vec<usize> = (0..seen.len()).filter(|&i| seen[i] == "open").collect();
+    let mut runs = Vec::new();
+    for (n, &at) in opens.iter().enumerate().skip(1) {
+        let end = opens.get(n + 1).copied().unwrap_or(seen.len());
+        runs.push(
+            seen[at + 1..end]
+                .iter()
+                .copied()
+                .filter(|&s| s != "quick")
+                .collect(),
+        );
+    }
+    runs
 }
 
 // T-1.9 acceptance 6: Fatal while reopening after a crash is INV-19, whether
@@ -606,40 +820,132 @@ fn unanswered_observation_is_inv_22() {
     assert_eq!(f.violation.inv, "INV-22", "{f:#?}");
 }
 
-// T-1.9 acceptance 6: after every reopen, check_invariants is called once as
-// soon as the machine is Ready, before the first GET; then every key of both
-// classes is read on connection 0 before the workload goes on.
+// Review 1, finding 2: only GETs already sent wait for a reply; a reply to
+// an observation GET not sent yet is INV-22.
 #[test]
-fn check_invariants_once_at_ready_after_each_reopen() {
+fn reply_to_an_unsent_observation_get_is_inv_22() {
+    let (r, log) = run_fake(Reopen::AnswerAhead, 3);
+    let f = r.expect_err("fails");
+    assert_eq!(f.violation.inv, "INV-22", "{f:#?}");
+    assert!(f.violation.detail.contains("req_id 1"), "{f:#?}");
+    // It failed at the first observation, after GET 0 only.
+    assert_eq!(log.opens.get(), 2);
+    assert_eq!(log.gets0.borrow().len(), 1);
+}
+
+// Review 1, finding 3: a crash may come right after the check at Ready
+// (before the first GET), and between two GETs that are answered at once.
+#[test]
+fn crash_points_after_the_ready_check_and_between_gets() {
     let sc = crashy_get_only();
-    let w = Workload::new(&sc, Rng::new(0));
-    let all_keys = w.keys(Class::Durable).len() + w.keys(Class::Cache).len();
+    let n = all_keys(&sc).len();
+    let (mut after_check, mut between_gets) = (0, 0);
     for seed in 0..3 {
         let (r, log) = run_fake(Reopen::Normal, seed);
         assert!(r.is_ok(), "seed {seed}: {r:?}");
-        let seen = log.seen.borrow();
-        let opens: Vec<usize> = (0..seen.len()).filter(|&i| seen[i] == "open").collect();
-        assert_eq!(opens.len() as u32, log.opens.get());
+        let runs = reopens(&log.seen.borrow());
+        let last = runs.len() - 1;
+        for (i, run) in runs.iter().enumerate() {
+            let checks = run.iter().filter(|&&s| s == "check").count();
+            let gets0 = run.iter().filter(|&&s| s == "get0").count();
+            // check_invariants runs only once Ready: at Ready, then before
+            // the crash.
+            if i < last && checks > 0 && gets0 == 0 {
+                assert_eq!(run, &vec!["check", "check"], "seed {seed}");
+                after_check += 1;
+            }
+            if i < last && gets0 > 0 && gets0 < n {
+                assert_eq!(run.last(), Some(&"check"), "seed {seed}: {run:?}");
+                between_gets += 1;
+            }
+        }
+    }
+    assert!(after_check > 0, "no crash right after the check at Ready");
+    assert!(between_gets > 0, "no crash between two GETs");
+}
+
+// Review 1, finding 4: the reply budget at the end of a run does not cut a
+// reopen short. Two steps, a crash after every step; each reopen needs three
+// WakeAt. The last reopen and its GETs finish after the run's steps.
+#[test]
+fn reopen_at_the_end_of_the_run_is_not_cut_short() {
+    let sc = Scenario {
+        steps: 2,
+        crash: Chance::ALWAYS,
+        ..crashy_get_only()
+    };
+    let (r, log) = run_fake_in(&sc, Reopen::Slow(3), 0);
+    assert!(r.is_ok(), "{r:?}");
+    let opens = log.opens.get();
+    assert!(opens >= 2);
+    let last: Vec<(Class, Vec<u8>)> = log
+        .gets0
+        .borrow()
+        .iter()
+        .filter(|(m, _, _)| *m == opens)
+        .map(|(_, c, k)| (*c, k.clone()))
+        .collect();
+    assert_eq!(last.len(), all_keys(&sc).len());
+}
+
+// An opening has its own bound: a machine that never gets Ready, though it
+// always has a WakeAt pending, is INV-19 after OPEN_STEPS steps of opening.
+#[test]
+fn endless_reopen_is_inv_19() {
+    let (r, log) = run_fake(Reopen::BootForever, 3);
+    let f = r.expect_err("fails");
+    assert_eq!(f.violation.inv, "INV-19", "{f:#?}");
+    let want = format!("not Ready after {OPEN_STEPS} steps of opening");
+    assert!(f.violation.detail.contains(&want), "{f:#?}");
+    // Crashes cut the reopens short while the workload runs; the last one
+    // runs into the bound after the run's steps.
+    assert!(log.opens.get() >= 2);
+    assert!(f.step >= OPEN_STEPS, "{}", f.step);
+}
+
+// T-1.9 acceptance 6: after every reopen, check_invariants is called once as
+// soon as the machine is Ready, before the first GET; then every key of both
+// classes is read on connection 0 before the workload goes on.
+// Review 1, finding 5: the GETs on connection 0 read exactly every (class,
+// key), each once.
+#[test]
+fn check_invariants_once_at_ready_after_each_reopen() {
+    let sc = crashy_get_only();
+    let keys = all_keys(&sc);
+    for seed in 0..3 {
+        let (r, log) = run_fake(Reopen::Normal, seed);
+        assert!(r.is_ok(), "seed {seed}: {r:?}");
+        let runs = reopens(&log.seen.borrow());
+        assert_eq!(runs.len() as u32 + 1, log.opens.get());
         let mut observed = 0;
-        for (n, &at) in opens.iter().enumerate().skip(1) {
-            let end = opens.get(n + 1).copied().unwrap_or(seen.len());
-            let run = &seen[at + 1..end];
+        for (i, run) in runs.iter().enumerate() {
+            // Opening i + 2 (the first opening has no observation).
+            let machine = i as u32 + 2;
             let Some(first_get) = run.iter().position(|s| s.starts_with("get")) else {
-                continue; // crashed again before Ready
+                continue; // crashed again before the first GET
             };
             let checks = run[..first_get].iter().filter(|&&s| s == "check").count();
-            assert_eq!(checks, 1, "seed {seed}, open {n}: {run:?}");
-            assert_eq!(run[first_get - 1], "check", "seed {seed}, open {n}");
+            assert_eq!(checks, 1, "seed {seed}, open {machine}: {run:?}");
+            assert_eq!(run[first_get - 1], "check", "seed {seed}, open {machine}");
             // Every key, on connection 0, before any workload GET.
             let gets0 = run[first_get..]
                 .iter()
                 .take_while(|&&s| s == "get0")
                 .count();
             if run[first_get..].contains(&"get") {
-                assert_eq!(gets0, all_keys, "seed {seed}, open {n}");
+                assert_eq!(gets0, keys.len(), "seed {seed}, open {machine}");
+                let mut read: Vec<(Class, Vec<u8>)> = log
+                    .gets0
+                    .borrow()
+                    .iter()
+                    .filter(|(m, _, _)| *m == machine)
+                    .map(|(_, c, k)| (*c, k.clone()))
+                    .collect();
+                read.sort_by(by_class_key);
+                assert_eq!(read, keys, "seed {seed}, open {machine}");
                 observed += 1;
             }
-            assert!(run.iter().filter(|&&s| s == "get0").count() <= all_keys);
+            assert!(run.iter().filter(|&&s| s == "get0").count() <= keys.len());
         }
         assert!(observed >= 3, "seed {seed}: only {observed} full reopens");
         // check_invariants never runs while Booting.
@@ -689,8 +995,8 @@ impl Machine for Probe {
 fn probe(profile: CrashProfile) -> Vec<Vec<u8>> {
     let sc = Scenario {
         name: "probe",
-        steps: 6,
-        crash: Chance::ALWAYS,
+        steps: 60,
+        crash: Chance { num: 1, den: 3 },
         crash_profile: profile,
         ..crashy_get_only()
     };
@@ -722,15 +1028,15 @@ fn probe(profile: CrashProfile) -> Vec<Vec<u8>> {
             seen: s.clone(),
         }
     });
-    // A crash after every step, also while reopening and observing.
+    // A crash after one step in three, also while reopening and observing.
     assert_eq!(r.run().map(|_| ()), Ok(()));
     let seen = seen.borrow().clone();
     assert!(seen.len() >= 2, "{} reopens", seen.len());
     seen
 }
 
-// The crash applies the scenario's CrashProfile to the pending writes; a
-// crash after every step still reopens and observes each time.
+// The crash applies the scenario's CrashProfile to the pending writes, and
+// frequent crashes still reopen and observe.
 #[test]
 fn crash_uses_the_scenarios_profile() {
     let apply_all = CrashProfile {

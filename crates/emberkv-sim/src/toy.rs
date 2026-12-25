@@ -10,8 +10,20 @@
 //!
 //! `open` reads the log back from `SEG_BASE` while `Booting`: valid records
 //! are applied to the durable map; the first block that does not hold a valid
-//! record (or the end of the disk) is the log tail, and the store is `Ready`.
-//! The cache class starts empty.
+//! record (or the end of the disk) is the log tail. Still `Booting`, the store
+//! then wipes the blocks from the tail that one record can cover (`Write` of
+//! zeros, `Sync`, then `Trim` so they can be written again), and only then is
+//! `Ready`. The cache class starts empty.
+//!
+//! Why the wipe: the tail may hold what a crash left of the last write, torn
+//! or with holes. A later, shorter record at the tail covers only the start
+//! of it; after the next crash the replay would go on into the rest, and a
+//! piece of an old value that happens to form a valid record (its CRC
+//! included) would be applied, maybe over confirmed data. Past the tail
+//! there is nothing else: the store writes only at the tail, one record at a
+//! time, so every block past the tail plus `RECORD_MAX` is still zero. A
+//! crash during the wipe leaves the same tail (its first block is zero or
+//! the old invalid one), so the next opening wipes again.
 //!
 //! `ToyConfig::bug` plants one of five bugs (`docs/sim.md` section 8). The
 //! bugs that fire "sometimes" draw from the store's own `Rng`, seeded with
@@ -33,9 +45,11 @@ use crate::rng::Rng;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToyBug {
     None,
-    /// Sometimes a GET returns the value the key had before its last overwrite.
+    /// Sometimes a GET returns the value the key had before its last
+    /// overwrite since the store was opened (never one rebuilt from the log).
     StaleRead,
-    /// Sometimes a GET returns the value of another key of the same class.
+    /// Sometimes a GET returns the value of another key of the same class
+    /// that has not expired.
     WrongKey,
     /// A durable command changes the map and replies `OK` as soon as its
     /// `Write` is issued, without waiting for `SyncDone`.
@@ -211,6 +225,17 @@ fn expired(e: &Entry, wall_s: u32) -> bool {
     e.deadline.is_some_and(|d| d <= wall_s)
 }
 
+/// The entries of `map` under keys other than `key` that have not expired.
+fn live_others<'a>(
+    map: &'a BTreeMap<Vec<u8>, Entry>,
+    key: &'a [u8],
+    wall_s: u32,
+) -> impl Iterator<Item = &'a Entry> {
+    map.iter()
+        .filter(move |(k, e)| k.as_slice() != key && !expired(e, wall_s))
+        .map(|(_, e)| e)
+}
+
 /// Puts the `Reply` actions of `actions` back into their slots in the
 /// iteration order of a standard `HashMap`; other actions keep their places.
 /// This is the planted `NonDeterministic` bug, and the only place in the
@@ -274,6 +299,13 @@ struct BootRead {
     at: u64,
 }
 
+/// The wipe of the blocks past the log tail, before `Ready`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Wipe {
+    stage: Stage,
+    len: u64,
+}
+
 /// The toy store.
 #[derive(Debug, Clone)]
 pub struct ToyStore {
@@ -291,6 +323,8 @@ pub struct ToyStore {
     next_io: u64,
     /// The read of the log in flight while `Booting`.
     boot: Option<BootRead>,
+    /// The wipe past the tail in flight while `Booting`.
+    wipe: Option<Wipe>,
     /// `Shutdown` arrived while `Booting`: drain as soon as `Ready`.
     shutdown_pending: bool,
     /// Draws of the bugs that fire "sometimes".
@@ -314,6 +348,7 @@ impl ToyStore {
             tail: SEG_BASE,
             next_io: FIRST_IO,
             boot: None,
+            wipe: None,
             shutdown_pending: false,
             bug_rng: Rng::new(cfg.seed),
         };
@@ -340,6 +375,7 @@ impl ToyStore {
         self.queue.clear();
         self.inflight = None;
         self.boot = None;
+        self.wipe = None;
     }
 
     /// Reads the log from `at`: up to `REPLAY_CHUNK` bytes, fewer at the end
@@ -410,11 +446,63 @@ impl ToyStore {
         }
     }
 
-    /// The log ends at `tail`: the store is `Ready` (or drains at once if a
-    /// `Shutdown` came while booting).
+    /// The log ends at `tail`: wipe the blocks from there that one record
+    /// can cover, up to the end of the disk (see the module docs), then
+    /// `Ready`. Nothing to wipe at the end of the disk.
     fn finish_boot(&mut self, tail: u64, now: Time, out: &mut Vec<Action>) {
         self.boot = None;
         self.tail = tail;
+        let room = self.cfg.disk_bytes.saturating_sub(tail) / BLOCK_U64 * BLOCK_U64;
+        let len = room.min(RECORD_MAX as u64);
+        // `len` is at most RECORD_MAX, a usize.
+        let zeros = usize::try_from(len).ok().and_then(AlignedBuf::zeroed);
+        let Some(zeros) = zeros.filter(|_| len > 0) else {
+            return self.ready(now, out);
+        };
+        let io = self.io_id();
+        out.push(Action::Write {
+            io,
+            offset: tail,
+            buf: IoBuf::Owned(zeros),
+        });
+        self.wipe = Some(Wipe {
+            stage: Stage::Write(io),
+            len,
+        });
+    }
+
+    /// The wipe's write completed: sync it.
+    fn on_wipe_written(&mut self, ok: bool, out: &mut Vec<Action>) {
+        if !ok {
+            return self.fatal(out, "wipe past the log tail failed".to_string());
+        }
+        let sync = self.io_id();
+        if let Some(w) = self.wipe.as_mut() {
+            w.stage = Stage::Sync(sync);
+            out.push(Action::Sync { io: sync });
+        }
+    }
+
+    /// The wipe is durable: trim it, so that the tail can be written again
+    /// (INV-10), and be `Ready`. The trim needs no effect: the blocks are
+    /// already zero.
+    fn on_wipe_synced(&mut self, ok: bool, now: Time, out: &mut Vec<Action>) {
+        if !ok {
+            return self.fatal(out, "sync of the wipe past the log tail failed".to_string());
+        }
+        let Some(w) = self.wipe.take() else {
+            return;
+        };
+        out.push(Action::Trim {
+            offset: self.tail,
+            len: w.len,
+        });
+        self.ready(now, out);
+    }
+
+    /// The store is `Ready` (or drains at once if a `Shutdown` came while
+    /// booting).
+    fn ready(&mut self, now: Time, out: &mut Vec<Action>) {
         self.phase = Phase::Ready;
         if self.shutdown_pending {
             self.phase = Phase::Draining;
@@ -455,15 +543,13 @@ impl ToyStore {
                 }
             }
             ToyBug::WrongKey => {
-                let others = self.maps[i].len() - usize::from(self.maps[i].contains_key(key));
-                if others > 0 && self.bug_hits() {
-                    // `others` fits in u64, and the draw is below it.
-                    let n = self.bug_rng.below(others as u64) as usize;
-                    let other = self.maps[i]
-                        .iter()
-                        .filter(|(k, _)| k.as_slice() != key)
-                        .nth(n);
-                    if let Some((_, e)) = other {
+                // Only live entries: an expired one would be reported as
+                // INV-3 or INV-5 rather than INV-2.
+                let count = live_others(&self.maps[i], key, now.wall_s).count();
+                if count > 0 && self.bug_hits() {
+                    // `count` fits in u64, and the draw is below it.
+                    let n = self.bug_rng.below(count as u64) as usize;
+                    if let Some(e) = live_others(&self.maps[i], key, now.wall_s).nth(n) {
                         return Response::Value(e.value.clone());
                     }
                 }
@@ -569,6 +655,9 @@ impl ToyStore {
     }
 
     fn on_write_done(&mut self, io: IoId, ok: bool, out: &mut Vec<Action>) {
+        if self.wipe.is_some_and(|w| w.stage == Stage::Write(io)) {
+            return self.on_wipe_written(ok, out);
+        }
         let waiting = self
             .inflight
             .as_ref()
@@ -587,6 +676,9 @@ impl ToyStore {
     }
 
     fn on_sync_done(&mut self, io: IoId, ok: bool, now: Time, out: &mut Vec<Action>) {
+        if self.wipe.is_some_and(|w| w.stage == Stage::Sync(io)) {
+            return self.on_wipe_synced(ok, now, out);
+        }
         let matches = self
             .inflight
             .as_ref()
@@ -783,17 +875,56 @@ mod tests {
     /// Opens a store on a disk holding `log` at `SEG_BASE` and serves its
     /// reads until it is Ready; returns the store and the reads it issued.
     fn boot(cfg: ToyConfig, log: &[u8]) -> (ToyStore, Vec<(u64, u32)>) {
+        let (s, reads, _) = boot_wiped(cfg, log);
+        (s, reads)
+    }
+
+    /// A booted store, the reads it issued, and the (offset, length) of its
+    /// wipe past the tail.
+    type Booted = (ToyStore, Vec<(u64, u32)>, Option<(u64, u64)>);
+
+    /// As `boot`, and also returns the wipe past the tail, checking its
+    /// protocol: one `Write` of zeros at the tail, its `Sync`, then a `Trim`
+    /// of the same range, and `Ready` with that.
+    fn boot_wiped(cfg: ToyConfig, log: &[u8]) -> Booted {
         let mut out = Vec::new();
         let mut s = ToyStore::open(cfg, T, &mut out);
         let mut reads = Vec::new();
+        let mut wipe = None;
         while s.phase() == Phase::Booting {
-            let (io, offset, len) = the_read(&out);
-            reads.push((offset, len));
-            let result = Ok(window(log, offset, len));
-            out = ev(&mut s, T, Event::ReadDone { io, result });
+            match out.as_slice() {
+                [Action::Read { .. }] => {
+                    let (io, offset, len) = the_read(&out);
+                    reads.push((offset, len));
+                    let result = Ok(window(log, offset, len));
+                    out = ev(&mut s, T, Event::ReadDone { io, result });
+                }
+                [Action::Write { .. }] => {
+                    let (io, offset, bytes) = the_write(&out);
+                    assert!(wipe.is_none(), "one wipe");
+                    assert!(bytes.iter().all(|&b| b == 0), "the wipe writes zeros");
+                    wipe = Some((offset, bytes.len() as u64));
+                    let sync = the_sync(&ev(&mut s, T, done_write(io)));
+                    assert_eq!(s.phase(), Phase::Booting, "Ready only once durable");
+                    out = ev(&mut s, T, done_sync(sync));
+                    let want = format!(
+                        "{:?}",
+                        Action::Trim {
+                            offset,
+                            len: bytes.len() as u64
+                        }
+                    );
+                    assert_eq!(show(&out), vec![want]);
+                    out.clear();
+                }
+                other => panic!("unexpected while booting: {other:?}"),
+            }
         }
         assert!(out.is_empty(), "{out:?}");
-        (s, reads)
+        if let Some((offset, _)) = wipe {
+            assert_eq!(offset, s.tail);
+        }
+        (s, reads, wipe)
     }
 
     /// A store opened on an empty disk, Ready.
@@ -1039,6 +1170,64 @@ mod tests {
         );
     }
 
+    // Review 1, finding 1: before Ready the store wipes RECORD_MAX bytes from
+    // the tail (fewer at the end of the disk, none there), even when they
+    // look zero, and stays Booting until the wipe is durable.
+    #[test]
+    fn opening_wipes_past_the_tail() {
+        let rm = RECORD_MAX as u64;
+        let cfg = ToyConfig {
+            disk_bytes: BIG_DISK,
+            ..CFG
+        };
+        let (_, _, wipe) = boot_wiped(cfg, &[]);
+        assert_eq!(wipe, Some((SEG_BASE, rm)));
+        let log = rec(b"a", Some(b"a1"), None);
+        let (_, _, wipe) = boot_wiped(cfg, &log);
+        assert_eq!(wipe, Some((SEG_BASE + BLOCK_U64, rm)));
+        // One block left on the disk.
+        let mut log = Vec::new();
+        for i in 0..3 {
+            log.extend(rec(format!("k{i}").as_bytes(), Some(b"v"), None));
+        }
+        let (_, _, wipe) = boot_wiped(CFG, &log);
+        assert_eq!(wipe, Some((SEG_BASE + 3 * BLOCK_U64, BLOCK_U64)));
+        log.extend(rec(b"k3", Some(b"v"), None));
+        let (_, _, wipe) = boot_wiped(CFG, &log);
+        assert_eq!(wipe, None);
+        // A failed write or sync of the wipe is fatal.
+        for fail_sync in [false, true] {
+            let mut out = Vec::new();
+            let mut s = ToyStore::open(cfg, T, &mut out);
+            let (io, offset, len) = the_read(&out);
+            let result = Ok(window(&[], offset, len));
+            let (w, _, _) = the_write(&ev(&mut s, T, Event::ReadDone { io, result }));
+            let failed = Err(IoError::Os(5));
+            let out = if fail_sync {
+                let sync = the_sync(&ev(&mut s, T, done_write(w)));
+                ev(
+                    &mut s,
+                    T,
+                    Event::SyncDone {
+                        io: sync,
+                        result: failed,
+                    },
+                )
+            } else {
+                ev(
+                    &mut s,
+                    T,
+                    Event::WriteDone {
+                        io: w,
+                        result: failed,
+                    },
+                )
+            };
+            assert!(matches!(&out[..], [Action::Fatal { .. }]), "{out:?}");
+            assert_eq!(s.phase(), Phase::Stopped);
+        }
+    }
+
     // The log ends at the end of the disk: a full log, or a record that runs past it.
     #[test]
     fn replay_stops_at_the_end_of_the_disk() {
@@ -1103,8 +1292,9 @@ mod tests {
                 result: Ok(window(&log, offset2, len2)),
             },
         );
-        assert!(out.is_empty());
-        assert_eq!(tail_of(&s), SEG_BASE + BLOCK_U64);
+        // The wipe past the tail comes next.
+        assert_eq!(the_write(&out).1, SEG_BASE + BLOCK_U64);
+        assert_eq!(s.tail, SEG_BASE + BLOCK_U64);
     }
 
     // While Booting: requests get ERR_NOT_READY; a Shutdown waits for Ready,
@@ -1128,7 +1318,16 @@ mod tests {
                 result: Ok(window(&[], offset, len)),
             },
         );
-        assert_eq!(show(&out), vec!["Stopped".to_string()]);
+        // Still Booting while the tail is wiped.
+        let (w, _, _) = the_write(&out);
+        let sync = the_sync(&ev(&mut s, T, done_write(w)));
+        let out = req(&mut s, T, 1, 3, get(Class::Durable, b"k"));
+        assert_eq!(show(&out), vec![reply(1, 3, Response::ErrNotReady)]);
+        let out = ev(&mut s, T, done_sync(sync));
+        assert!(
+            matches!(&out[..], [Action::Trim { .. }, Action::Stopped]),
+            "{out:?}"
+        );
         assert_eq!(s.phase(), Phase::Stopped);
     }
 
@@ -1544,6 +1743,31 @@ mod tests {
         req(&mut s, T, 1, 2, put(Class::Cache, b"b", b"b", 0));
         assert!(all_are(
             &gets(&mut s, T, Class::Cache, b"a", 100),
+            &value_of(b"a")
+        ));
+    }
+
+    // WrongKey returns only the value of another key that has not expired
+    // (docs/stages/stage-1.md T-1.9): an expired one would be INV-3 or INV-5.
+    #[test]
+    fn wrong_key_skips_expired_keys() {
+        let mut s = with_bug(ToyBug::WrongKey);
+        // b expires at 1_010, c never.
+        req(&mut s, T, 1, 1, put(Class::Cache, b"a", b"a", 0));
+        req(&mut s, T, 1, 2, put(Class::Cache, b"b", b"b", 10));
+        req(&mut s, T, 1, 3, put(Class::Cache, b"c", b"c", 0));
+        let before = gets(&mut s, at(1_009), Class::Cache, b"a", 200);
+        assert!(before.contains(&value_of(b"b")));
+        let after = gets(&mut s, at(1_010), Class::Cache, b"a", 200);
+        assert!(!after.contains(&value_of(b"b")), "an expired value");
+        assert!(after.contains(&value_of(b"c")));
+        assert!(after.contains(&value_of(b"a")));
+        // Only expired others: the key's own state, always.
+        let mut s = with_bug(ToyBug::WrongKey);
+        req(&mut s, T, 1, 1, put(Class::Cache, b"a", b"a", 0));
+        req(&mut s, T, 1, 2, put(Class::Cache, b"b", b"b", 5));
+        assert!(all_are(
+            &gets(&mut s, at(1_005), Class::Cache, b"a", 100),
             &value_of(b"a")
         ));
     }

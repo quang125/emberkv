@@ -411,14 +411,18 @@ mod tests {
             with_ttl * 10 > kinds[1] && with_ttl * 3 < kinds[1],
             "{with_ttl}"
         );
-        // The toy itself has TTLs of 1 to 60 seconds from T-1.9.
-        for (_, item) in items(&toy(), 9, ITEMS) {
+        // Without ttl_pct, no TTL.
+        let no_ttl = Scenario {
+            ttl_pct: 0,
+            ..toy()
+        };
+        for (_, item) in items(&no_ttl, 9, ITEMS) {
             if let WorkItem::Request {
                 op: Op::Put { ttl_s, .. },
                 ..
             } = item
             {
-                assert!(ttl_s == 0 || (1..=60).contains(&ttl_s), "{ttl_s}");
+                assert_eq!(ttl_s, 0);
             }
         }
     }

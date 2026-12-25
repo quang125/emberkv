@@ -11,14 +11,16 @@
 //!
 //! A crash (while the workload runs): `Checker::check_now`, `SimDisk::crash`
 //! with the scenario's `CrashProfile`, the machine and every queued event are
-//! dropped, `Checker::on_crash` and `Workload::reset_conns`. A new machine is
-//! opened with the opening function; only its I/O and `WakeAt` events are
-//! processed until it is `Ready` (a `Fatal` meanwhile, or nothing left to
-//! process, is INV-19). Then `Checker::check_now`, and a GET of every key of
-//! both classes on the runner's own connection `OBSERVER_CONN`; each reply
-//! goes to `Checker::observe_after_restart`, and the workload goes on once
-//! every GET is answered (nothing left to process before that is INV-22).
-//! A crash may also come during the reopening or the GETs: it starts over.
+//! dropped, `Checker::on_crash` and `Workload::reset_conns`. The next step
+//! opens a new machine with the opening function; only its I/O and `WakeAt`
+//! events are processed until it is `Ready` (a `Fatal` meanwhile, nothing
+//! left to process, or `OPEN_STEPS` steps without `Ready`, is INV-19). Then
+//! `Checker::check_now`, and a GET of every key of both classes on the
+//! runner's own connection `OBSERVER_CONN`, one GET per step; each reply goes
+//! to `Checker::observe_after_restart`, and the workload goes on once every
+//! GET is answered (nothing left to process before that is INV-22). Since
+//! every step may end in a crash, a crash may also come while reopening,
+//! right after the check at `Ready`, or between the GETs: it starts over.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -57,6 +59,10 @@ const INV_13: &str = INV_IDS[12];
 const INV_19: &str = INV_IDS[18];
 /// Unanswered requests listed in an INV-22 detail.
 const UNANSWERED_SHOWN: usize = 8;
+/// Steps one opening may take before it is INV-19, whatever the scenario's
+/// steps: the reply budget at the end of a run does not cut a reopen short.
+/// The toy store opens on its largest log in under 100 steps.
+pub const OPEN_STEPS: u64 = 100_000;
 
 /// A failed run.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +96,15 @@ enum Ev {
     /// A `WakeAt` deadline: only `tick` is called.
     Wake {
         at: u64,
+    },
+    /// Open a new machine after a crash.
+    Reopen,
+    /// Send the next GET of the observation after a reopen: the front of
+    /// `unsent`, copied here for the trace.
+    Observe {
+        req_id: u32,
+        class: Class,
+        key: Vec<u8>,
     },
 }
 
@@ -194,10 +209,8 @@ enum Seen {
     },
     /// The machine crashed after this step.
     Crash,
-    /// The GETs of every key after a reopen were sent.
-    Observe {
-        gets: usize,
-    },
+    /// A new machine is opened after a crash.
+    Reopen,
 }
 
 impl fmt::Display for Seen {
@@ -221,7 +234,7 @@ impl fmt::Display for Seen {
             Seen::SyncDone { io } => write!(f, "SyncDone {{ io: {io:?} }}"),
             Seen::Wake { at } => write!(f, "Wake {{ at: {at} }}"),
             Seen::Crash => write!(f, "Crash"),
-            Seen::Observe { gets } => write!(f, "Observe {{ gets: {gets} }}"),
+            Seen::Reopen => write!(f, "Reopen"),
         }
     }
 }
@@ -249,6 +262,13 @@ impl Ev {
             Ev::WriteDone { io, .. } => Seen::WriteDone { io: *io },
             Ev::SyncDone { io, .. } => Seen::SyncDone { io: *io },
             Ev::Wake { at } => Seen::Wake { at: *at },
+            Ev::Reopen => Seen::Reopen,
+            Ev::Observe { req_id, class, key } => Seen::Request {
+                conn: OBSERVER_CONN,
+                req_id: *req_id,
+                op: SeenOp::Get(*class, Head::of(key)),
+                bad: false,
+            },
         }
     }
 }
@@ -257,9 +277,14 @@ impl Ev {
 enum Mode {
     /// Waiting for the machine to be `Ready`; `reopen` after a crash.
     Opening { reopen: bool },
-    /// Reopened and `Ready`: waiting for the replies to the GETs of every
-    /// key on `OBSERVER_CONN`, by `req_id`.
+    /// Reopened and `Ready`: sending the GETs of every key on
+    /// `OBSERVER_CONN`, one per step, and waiting for their replies.
     Observing {
+        /// GETs not sent yet, in order; the next one gets `req_id` `next_id`
+        /// and is queued as an `Observe` event.
+        unsent: VecDeque<(Class, Vec<u8>)>,
+        next_id: u32,
+        /// GETs sent to the machine and not answered yet, by `req_id`.
         waiting: BTreeMap<u32, (Class, Vec<u8>)>,
     },
     /// Serving the workload.
@@ -327,6 +352,11 @@ pub struct Runner<M: Machine> {
     jump_s: u32,
     /// Steps processed so far.
     step: u64,
+    /// Steps of the current opening so far (bounded by `OPEN_STEPS`).
+    open_steps: u64,
+    /// The last step was the runner's own: an opening step or an
+    /// observation GET. Those do not use the reply budget at the end of a run.
+    own_step: bool,
     digest: Crc32c,
     /// The last `TRACE_LEN` events: (step, time, event).
     trace: VecDeque<(u64, u64, Seen)>,
@@ -341,8 +371,8 @@ pub struct Runner<M: Machine> {
     /// Keep every mark in `digests`.
     record: bool,
     /// The running digest after every action and at the end of every step
-    /// (the opening is step 0; a crash, the reopening and the GETs after it
-    /// belong to the step after which the crash came).
+    /// (the opening is step 0; a crash belongs to the step after which it
+    /// came; the reopening and each GET after it are steps of their own).
     digests: Vec<Mark>,
     /// Marks of an earlier run of the same seed; the first difference fails with INV-13.
     expect: Option<Vec<Mark>>,
@@ -385,6 +415,8 @@ impl<M: Machine> Runner<M> {
             now_ns: 0,
             jump_s: 0,
             step: 0,
+            open_steps: 0,
+            own_step: false,
             digest: Crc32c::new(),
             trace: VecDeque::with_capacity(TRACE_LEN),
             out: Vec::new(),
@@ -414,11 +446,8 @@ impl<M: Machine> Runner<M> {
         // Step 0 is the opening itself.
         self.open_machine(false)?;
         self.mark(true)?;
+        // `settle` bounds the opening by OPEN_STEPS.
         while matches!(self.mode, Mode::Opening { .. }) && !self.stopped {
-            if self.step >= steps {
-                let detail = format!("the machine is not Ready after {} steps", self.step);
-                return Err(self.fail(INV_19, detail));
-            }
             if !self.step_once()? {
                 let detail = "the machine is not Ready and no event is pending".to_string();
                 return Err(self.fail(INV_19, detail));
@@ -435,27 +464,37 @@ impl<M: Machine> Runner<M> {
             }
         }
 
-        // No more requests and no more crashes; finish a reopening, then
-        // process what is left until every request has its reply, the queue
-        // is empty, or as many steps again have passed.
+        // No more requests and no more crashes; finish a reopening and its
+        // GETs, then process what is left until every request has its reply,
+        // the queue is empty, or as many steps again have passed. The
+        // runner's own steps (opening, sending a GET) do not count against
+        // that budget: an opening has its own bound, OPEN_STEPS.
         self.feeding = false;
-        let limit = self.step.saturating_add(steps);
+        let mut waited = 0u64;
         while !self.stopped
             && (!matches!(self.mode, Mode::Running) || !self.checker.unanswered().is_empty())
-            && self.step < limit
+            && waited < steps
         {
             if !self.step_once()? {
                 break;
+            }
+            if !self.own_step {
+                waited += 1;
             }
         }
         if !self.stopped {
             match &self.mode {
                 Mode::Opening { .. } => {
-                    let detail = format!("the machine is not Ready after {} steps", self.step);
+                    let detail = format!(
+                        "the machine is not Ready after {} steps of opening",
+                        self.open_steps
+                    );
                     return Err(self.fail(INV_19, detail));
                 }
-                Mode::Observing { waiting } => {
-                    let detail = Self::unobserved(waiting, "the end of the run");
+                Mode::Observing {
+                    unsent, waiting, ..
+                } => {
+                    let detail = Self::unobserved(waiting, unsent.len(), "the end of the run");
                     return Err(self.fail(INV_22, detail));
                 }
                 Mode::Running => {}
@@ -486,107 +525,134 @@ impl<M: Machine> Runner<M> {
         self.machine = Some(machine);
         self.out = out;
         self.execute(now)?;
-        self.settle(now)
+        self.settle()
     }
 
     /// Moves on from opening and observing as far as the machine allows:
     /// `Ready` after the first opening starts the workload; `Ready` after a
-    /// reopen is checked (`check_now`) and observed (GET of every key); every
-    /// GET answered resumes the workload. A reopening or an observation that
-    /// can make no more progress fails (INV-19, INV-22).
-    fn settle(&mut self, now: Time) -> Result<(), Failure> {
-        loop {
-            match &self.mode {
-                Mode::Running => return Ok(()),
-                Mode::Opening { reopen } => {
-                    let reopen = *reopen;
-                    if self.stopped {
-                        if reopen {
-                            let detail = "the machine stopped while reopening".to_string();
-                            return Err(self.fail(INV_19, detail));
-                        }
-                        return Ok(());
-                    }
-                    if self.phase() != Some(Phase::Ready) {
-                        if self.queue.is_empty() {
-                            let detail =
-                                "the machine is not Ready and no event is pending".to_string();
-                            return Err(self.fail(INV_19, detail));
-                        }
-                        return Ok(());
-                    }
-                    if !reopen {
-                        self.mode = Mode::Running;
-                        return Ok(());
-                    }
-                    if let Some(m) = self.machine.as_ref() {
-                        if let Err(v) = self.checker.check_now(m, &self.disk) {
-                            return Err(self.failure(v));
-                        }
-                    }
-                    self.observe(now)?;
-                }
-                Mode::Observing { waiting } => {
-                    if waiting.is_empty() {
-                        self.mode = Mode::Running;
-                        if self.feeding {
-                            self.schedule_work(self.now_ns);
-                        }
-                        return Ok(());
-                    }
-                    if self.stopped || self.queue.is_empty() {
-                        let when = if self.stopped {
-                            "Stopped"
-                        } else {
-                            "an empty event queue"
-                        };
-                        let detail = Self::unobserved(waiting, when);
-                        return Err(self.fail(INV_22, detail));
+    /// reopen is checked (`check_now`) and starts the observation (GET of
+    /// every key, one per step); every GET answered resumes the workload. A
+    /// reopening or an observation that can make no more progress, or an
+    /// opening past `OPEN_STEPS` steps, fails (INV-19, INV-22).
+    fn settle(&mut self) -> Result<(), Failure> {
+        match &self.mode {
+            Mode::Running => Ok(()),
+            Mode::Opening { reopen } => {
+                let reopen = *reopen;
+                if self.stopped {
+                    if reopen {
+                        let detail = "the machine stopped while reopening".to_string();
+                        return Err(self.fail(INV_19, detail));
                     }
                     return Ok(());
                 }
+                if self.phase() != Some(Phase::Ready) {
+                    if self.queue.is_empty() {
+                        let detail = "the machine is not Ready and no event is pending".to_string();
+                        return Err(self.fail(INV_19, detail));
+                    }
+                    if self.open_steps >= OPEN_STEPS {
+                        let detail = format!(
+                            "the machine is not Ready after {} steps of opening",
+                            self.open_steps
+                        );
+                        return Err(self.fail(INV_19, detail));
+                    }
+                    return Ok(());
+                }
+                if !reopen {
+                    self.mode = Mode::Running;
+                    return Ok(());
+                }
+                if let Some(m) = self.machine.as_ref() {
+                    if let Err(v) = self.checker.check_now(m, &self.disk) {
+                        return Err(self.failure(v));
+                    }
+                }
+                self.start_observation();
+                self.settle()
+            }
+            Mode::Observing {
+                unsent, waiting, ..
+            } => {
+                if unsent.is_empty() && waiting.is_empty() {
+                    self.mode = Mode::Running;
+                    if self.feeding {
+                        self.schedule_work(self.now_ns);
+                    }
+                    return Ok(());
+                }
+                // While GETs are left to send, the next one is queued.
+                if self.stopped || self.queue.is_empty() {
+                    let when = if self.stopped {
+                        "Stopped"
+                    } else {
+                        "an empty event queue"
+                    };
+                    let detail = Self::unobserved(waiting, unsent.len(), when);
+                    return Err(self.fail(INV_22, detail));
+                }
+                Ok(())
             }
         }
     }
 
-    /// Sends a GET of every key of both classes on `OBSERVER_CONN`, each as
-    /// one `handle` and `tick`, and carries out the actions.
-    fn observe(&mut self, now: Time) -> Result<(), Failure> {
-        let mut gets = Vec::new();
+    /// Starts the observation after a reopen: every key of both classes is
+    /// to be read on `OBSERVER_CONN`; the first GET is queued for the next
+    /// step, so a crash may come right after the check at `Ready`.
+    fn start_observation(&mut self) {
+        let mut unsent = VecDeque::new();
         for class in [Class::Durable, Class::Cache] {
-            gets.extend(self.workload.keys(class).into_iter().map(|k| (class, k)));
+            unsent.extend(self.workload.keys(class).into_iter().map(|k| (class, k)));
         }
-        let mut waiting = BTreeMap::new();
-        for (i, get) in gets.iter().enumerate() {
-            // A scenario has far fewer than u32::MAX keys.
-            waiting.insert(u32::try_from(i).unwrap_or(u32::MAX), get.clone());
-        }
-        self.mode = Mode::Observing { waiting };
-        self.note(Seen::Observe { gets: gets.len() });
-        for (i, (class, key)) in gets.into_iter().enumerate() {
-            if self.stopped {
-                break;
-            }
-            let Some(m) = self.machine.as_mut() else {
-                break;
+        self.mode = Mode::Observing {
+            unsent,
+            next_id: 0,
+            waiting: BTreeMap::new(),
+        };
+        self.queue_observation();
+    }
+
+    /// Queues the next GET of the observation for the next step, if one is left.
+    fn queue_observation(&mut self) {
+        let Mode::Observing {
+            unsent, next_id, ..
+        } = &self.mode
+        else {
+            return;
+        };
+        if let Some((class, key)) = unsent.front() {
+            let ev = Ev::Observe {
+                req_id: *next_id,
+                class: *class,
+                key: key.clone(),
             };
-            let req_id = u32::try_from(i).unwrap_or(u32::MAX);
-            let mut out = std::mem::take(&mut self.out);
-            let ev = Event::Request {
-                conn: OBSERVER_CONN,
-                req_id,
-                op: Op::Get { class, key },
-            };
-            m.handle(now, ev, &mut out);
-            m.tick(now, &mut out);
-            self.out = out;
-            self.execute(now)?;
+            self.queue.push(self.now_ns, ev);
         }
-        Ok(())
+    }
+
+    /// The next GET of the observation, now counted as sent and waiting for
+    /// its reply; `None` when no GET is left (never: an `Observe` event is
+    /// queued only for a GET left to send).
+    fn next_observation(&mut self) -> Option<(u32, Class, Vec<u8>)> {
+        let Mode::Observing {
+            unsent,
+            next_id,
+            waiting,
+        } = &mut self.mode
+        else {
+            return None;
+        };
+        let (class, key) = unsent.pop_front()?;
+        let req_id = *next_id;
+        // A scenario has far fewer than u32::MAX keys.
+        *next_id = next_id.saturating_add(1);
+        waiting.insert(req_id, (class, key.clone()));
+        Some((req_id, class, key))
     }
 
     /// INV-22 detail for observation GETs without a reply.
-    fn unobserved(waiting: &BTreeMap<u32, (Class, Vec<u8>)>, when: &str) -> String {
+    fn unobserved(waiting: &BTreeMap<u32, (Class, Vec<u8>)>, unsent: usize, when: &str) -> String {
         let shown: Vec<u32> = waiting.keys().take(UNANSWERED_SHOWN).copied().collect();
         let more = if waiting.len() > shown.len() {
             ", ..."
@@ -594,14 +660,14 @@ impl<M: Machine> Runner<M> {
             ""
         };
         format!(
-            "{} GET(s) after the reopen without a reply at {when}, as req_id on conn {OBSERVER_CONN}: {shown:?}{more}",
+            "{} GET(s) after the reopen without a reply at {when}, as req_id on conn {OBSERVER_CONN}: {shown:?}{more}; {unsent} not sent yet",
             waiting.len()
         )
     }
 
     /// Crash (`docs/sim.md` section 4): check, crash the disk, drop the
-    /// machine and every queued event, tell the checker and the workload,
-    /// then reopen.
+    /// machine and every queued event, tell the checker and the workload;
+    /// the next step reopens.
     fn crash(&mut self) -> Result<(), Failure> {
         if let Some(m) = self.machine.as_ref() {
             if let Err(v) = self.checker.check_now(m, &self.disk) {
@@ -615,7 +681,10 @@ impl<M: Machine> Runner<M> {
         self.checker.on_crash();
         self.workload.reset_conns();
         self.note(Seen::Crash);
-        self.open_machine(true)
+        self.mode = Mode::Opening { reopen: true };
+        self.open_steps = 0;
+        self.queue.push(self.now_ns, Ev::Reopen);
+        Ok(())
     }
 
     fn phase(&self) -> Option<Phase> {
@@ -673,12 +742,76 @@ impl<M: Machine> Runner<M> {
         };
         self.now_ns = self.now_ns.max(at);
         self.step += 1;
+        let opening = matches!(self.mode, Mode::Opening { .. });
+        if opening {
+            self.open_steps += 1;
+        }
+        self.own_step = opening || matches!(ev, Ev::Observe { .. });
         self.note(ev.seen());
         let now = self.time();
 
+        match ev {
+            Ev::Reopen => self.open_machine(true)?,
+            Ev::Observe { .. } => {
+                let Some((req_id, class, key)) = self.next_observation() else {
+                    return Ok(false);
+                };
+                let ev = Event::Request {
+                    conn: OBSERVER_CONN,
+                    req_id,
+                    op: Op::Get { class, key },
+                };
+                self.deliver(now, ev)?;
+                self.queue_observation();
+                self.settle()?;
+            }
+            ev => {
+                self.process(now, ev)?;
+                // Before the periodic check: after a reopen, check_invariants
+                // runs as soon as the machine is Ready.
+                self.settle()?;
+            }
+        }
+
+        if let Some(m) = self.machine.as_ref() {
+            if let Err(v) = self.checker.after_step(m, &self.disk) {
+                return Err(self.failure(v));
+            }
+        }
+        // A crash or a jump of wall_s, from the fault stream. A scenario
+        // without crashes draws nothing for them, so its fault stream holds
+        // only the jumps.
+        let may_crash = self.feeding && !self.stopped && self.sc.crash.num > 0;
+        if may_crash && self.sc.crash.hit(&mut self.fault_rng) {
+            self.crash()?;
+        } else if self.sc.clock_jump.hit(&mut self.fault_rng) {
+            let max = u64::from(self.sc.clock_jump_max_s.max(1));
+            let jump = 1 + self.fault_rng.below(max);
+            let jump = u32::try_from(jump).unwrap_or(u32::MAX);
+            self.jump_s = self.jump_s.saturating_add(jump);
+        }
+        self.mark(true)?;
+        Ok(true)
+    }
+
+    /// Feeds `ev` to the machine, calls `tick`, and carries out the actions.
+    fn deliver(&mut self, now: Time, ev: Event) -> Result<(), Failure> {
+        let mut out = std::mem::take(&mut self.out);
+        if let Some(m) = self.machine.as_mut() {
+            m.handle(now, ev, &mut out);
+            m.tick(now, &mut out);
+        }
+        self.out = out;
+        self.execute(now)
+    }
+
+    /// Feeds a workload, I/O or wake event to the machine, calls `tick`, and
+    /// carries out the actions.
+    fn process(&mut self, now: Time, ev: Ev) -> Result<(), Failure> {
         let mut out = std::mem::take(&mut self.out);
         let Some(m) = self.machine.as_mut() else {
-            return Ok(false);
+            self.out = out;
+            return Ok(());
         };
         match ev {
             Ev::Work(WorkItem::Request {
@@ -720,33 +853,12 @@ impl<M: Machine> Runner<M> {
             Ev::Wake { at } => {
                 self.wakes.remove(&at);
             }
+            // Handled by `step_once`.
+            Ev::Reopen | Ev::Observe { .. } => {}
         }
         m.tick(now, &mut out);
         self.out = out;
-        self.execute(now)?;
-        // Before the periodic check: after a reopen, check_invariants runs
-        // once as soon as the machine is Ready, right before the first GET.
-        self.settle(now)?;
-
-        if let Some(m) = self.machine.as_ref() {
-            if let Err(v) = self.checker.after_step(m, &self.disk) {
-                return Err(self.failure(v));
-            }
-        }
-        // A crash or a jump of wall_s, from the fault stream. A scenario
-        // without crashes draws nothing for them, so its fault stream holds
-        // only the jumps.
-        let may_crash = self.feeding && !self.stopped && self.sc.crash.num > 0;
-        if may_crash && self.sc.crash.hit(&mut self.fault_rng) {
-            self.crash()?;
-        } else if self.sc.clock_jump.hit(&mut self.fault_rng) {
-            let max = u64::from(self.sc.clock_jump_max_s.max(1));
-            let jump = 1 + self.fault_rng.below(max);
-            let jump = u32::try_from(jump).unwrap_or(u32::MAX);
-            self.jump_s = self.jump_s.saturating_add(jump);
-        }
-        self.mark(true)?;
-        Ok(true)
+        self.execute(now)
     }
 
     /// Records the running digest (`record`) and compares it with the earlier
@@ -794,7 +906,7 @@ impl<M: Machine> Runner<M> {
             match a {
                 Action::Reply { conn, req_id, resp } => {
                     let observed = match &mut self.mode {
-                        Mode::Observing { waiting } if conn == OBSERVER_CONN => {
+                        Mode::Observing { waiting, .. } if conn == OBSERVER_CONN => {
                             Some(waiting.remove(&req_id))
                         }
                         _ => None,
@@ -1783,16 +1895,17 @@ mod tests {
     // Review 1, finding 4: the two runners check_seed builds are compared; a
     // reply that differs at step 7 of the second run is INV-13 at step 7.
     // Review 3, finding 1: check_seed hands the failure of its runs back to
-    // the caller. Three steps, every request a durable PUT, no closing, no
-    // crash, all at once, fixed disk latency. Step 1 reads the toy's empty
-    // log back (T-1.9); steps 2 and 3 are two PUTs, the second queued behind
-    // the first. The wait after the run allows three more steps (WriteDone,
-    // SyncDone and the first OK, WriteDone of the second), so the second PUT
-    // is left without reply (INV-22 at step 6).
+    // the caller. Seven steps, every request a durable PUT, no closing, no
+    // crash, all at once, fixed disk latency. Steps 1 to 3 open the toy
+    // (T-1.9): the read of its empty log, then the wipe past the tail (its
+    // WriteDone, its SyncDone). Steps 4 to 7 are four PUTs, each queued
+    // behind the one before. The wait after the run allows seven more steps,
+    // a WriteDone and a SyncDone per PUT, so the last WriteDone is at step
+    // 14 and the fourth PUT is left without reply (INV-22 at step 14).
     #[test]
     fn check_seed_returns_the_failure() {
         let sc = Scenario {
-            steps: 3,
+            steps: 7,
             durable_pct: 100,
             get_pct: 0,
             put_pct: 100,
@@ -1807,7 +1920,7 @@ mod tests {
         };
         let f = check_seed(&sc, SEED).expect_err("the PUT has no reply");
         assert_eq!(f.violation.inv, INV_22, "{f:?}");
-        assert_eq!((f.seed, f.scenario.as_str(), f.step), (SEED, "toy", 6));
+        assert_eq!((f.seed, f.scenario.as_str(), f.step), (SEED, "toy", 14));
         assert_eq!(run_seed(&sc, SEED), Err(f));
     }
 
