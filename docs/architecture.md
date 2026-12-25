@@ -78,7 +78,7 @@ Hằng số và kiểu dùng chung nằm ở crate đáy, vì crate ở trên kh
 
 - `emberkv-buf`: `pub const ALIGN: usize = 4096;`. Trong lõi: `pub const BLOCK: u32 = emberkv_buf::ALIGN as u32;`.
 - `emberkv-hash` chứa: `xxh64`, `key_hash`, `crc32c`, `Crc32c`, `Class`, `KeyHash` (với `shard`, `bucket`, `tag`, `hm`, `hs`), và `KEY_MIN`, `KEY_MAX`, `VAL_MAX`. `emberkv-core` xuất lại (`pub use`) các thứ này ở `types` và `consts`. `emberkv-proto` và `emberkv-client` lấy chúng từ `emberkv-hash`.
-- Hằng của giao thức (`FRAME_REQ_MIN = 12`, `FRAME_RESP_MIN = 8`, `PROTO_VER = 1`) khai báo ở `emberkv-proto`.
+- Hằng của giao thức (`PROTO_VER`, `FRAME_REQ_MIN`, `FRAME_REQ_MAX`, `FRAME_RESP_MIN`) khai báo ở `emberkv-proto`; giá trị ở `protocol.md` mục 1.
 
 Module trong `emberkv-core`. Mỗi module là một file `crates/emberkv-core/src/<tên>.rs`.
 
@@ -189,6 +189,8 @@ pub trait Machine {
     fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>);
     fn tick(&mut self, now: Time, out: &mut Vec<Action>);
     fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String>;
+    /// Bản nhẹ của check_invariants: không đọc value, không tính CRC của bản ghi (sim.md mục 6.4).
+    fn check_quick(&self, disk: &dyn DiskView) -> Result<(), String> { self.check_invariants(disk) }
     fn phase(&self) -> Phase;
 }
 
@@ -198,7 +200,7 @@ pub enum Response {
 }
 ```
 
-- `Shard` hiện thực trait `Machine` (bốn hàm `handle`, `tick`, `check_invariants`, `phase`). Lớp điều khiển chỉ biết tới `Machine`, nhờ vậy bộ mô phỏng chạy được cả shard thật lẫn kho đồ chơi ở chặng 1.
+- `Shard` hiện thực trait `Machine`: bốn hàm bắt buộc `handle`, `tick`, `check_invariants`, `phase`, và `check_quick` (từ T-2.6). Máy khác được dùng bản mặc định của `check_quick`. Lớp điều khiển chỉ biết tới `Machine`, nhờ vậy bộ mô phỏng chạy được cả shard thật lẫn kho đồ chơi ở chặng 1.
 - `Response` ứng với bảng trạng thái ở `protocol.md` mục 3, riêng `OK` tách thành `Ok`, `Value(Vec<u8>)`, `Stats(String)`.
 - `DiskView`: `read_at` trả phần đã bền phủ bởi các lần ghi đã hoàn tất; `is_stable` cho biết cả vùng đã được fsync. `check_invariants` dùng `is_stable` cho INV-17 và INV-18.
 - Chuỗi lỗi của `check_invariants` bắt đầu bằng ID bất biến, ví dụ `INV-7: …`.
@@ -349,7 +351,7 @@ pub enum SegImage { Mutable(AlignedBuf), Frozen(Rc<AlignedBuf>) }
 - Một địa chỉ đọc được từ RAM khi segment của nó có `image`.
 - Ảnh của một segment được xoá trắng mỗi lần cấp, kể cả khi bộ đệm được dùng lại.
 - `seg_seq` là bộ đếm chung của shard cho mọi dòng, kể cả segment RAM, bắt đầu từ 1. Mỗi segment nhận số kế tiếp lúc được mở.
-- `rec_live` giảm khi một ô trỏ vào segment bị thay hoặc bị gỡ. Nó chỉ dùng để chọn segment cho việc dọn.
+- `rec_live` đếm bản ghi còn sống theo nghĩa ở mục 14.3 bước 4: có ô trỏ thẳng vào nó, hoặc có ô trỏ tới bản sao nóng của nó. Nó giảm khi ô như vậy bị gỡ hoặc bị thay bằng một bản ghi khác. Chép một bản ghi bền thành bản sao nóng, và trỏ ô về `home` khi bản sao bị đẩy, không đổi `rec_live` của segment chứa bản gốc. Nó chỉ dùng để quyết khi nào dọn và chọn segment nào, không bao giờ để trả segment.
 - `free_at_alloc` và `reserve_at_alloc` được ghi lúc segment SSD được lấy khỏi danh sách rỗi. `free_at_alloc` là số segment rỗi ngay trước khi lấy, tính theo đúng cách đã dùng để quyết việc cấp (mục 7.2). `reserve_at_alloc` theo dòng: CKPT là 0; D1, D2 là `RESERVE_CKPT`; D0 là `RESERVE_CLEAN`; dòng C là `RESERVE_PUT`. Bộ kiểm cấu trúc đòi `free_at_alloc > reserve_at_alloc` với mọi segment SSD đang dùng (INV-16).
 - Segment RAM, và mọi segment được dựng lại lúc mở kho (mục 13.5), có `bad = false`, `free_at_alloc = NONE_U32`, `reserve_at_alloc = 0`.
 
@@ -367,12 +369,13 @@ pub enum SegImage { Mutable(AlignedBuf), Frozen(Rc<AlignedBuf>) }
 | `RESERVE_PUT` | `RESERVE_DELETE + RESERVE_PUT_SEGS` | Lệnh PUT bền bị từ chối bằng `ERR_FULL`; dòng C không được cấp segment |
 | `LOW_WATER` | `RESERVE_PUT + max(LOW_WATER_MIN_SEGS, LOW_WATER_PCT% số segment)` | Mọi dòng vẫn được cấp, nhưng việc thu hồi chạy |
 
+- Phần đệm là `LOW_WATER − RESERVE_PUT`. Bộ dọn cần nó, vì chỗ bộ dọn thu được chỉ dùng lại được sau một checkpoint: từ lúc bắt đầu dọn tới lúc checkpoint có hiệu lực, lệnh bền và bản chép của bộ dọn đều lấy segment từ phần đệm.
 - Bảng đọc từ trên xuống: mỗi dòng thêm quyền so với dòng trên nó. Một dòng ghi được cấp segment khi số rỗi lớn hơn mức của nó: CKPT lớn hơn 0; D1, D2 lớn hơn `RESERVE_CKPT`; D0 lớn hơn `RESERVE_CLEAN`; dòng C lớn hơn `RESERVE_PUT`.
 - Khi so với `RESERVE_CLEAN`, `RESERVE_DELETE`, `RESERVE_PUT` và `LOW_WATER`, số segment rỗi được cộng thêm số segment mà checkpoint đang chạy đã lấy. Các segment đó được bù lại khi checkpoint có hiệu lực và checkpoint cũ được trả, nên một checkpoint đang chạy không làm lệnh bền nhận `ERR_FULL` oan.
-- Việc nhận lệnh bền được quyết ngay lúc lệnh tới, trước khi nối bản ghi và trước khi cấp LSN: PUT bền tới khi số rỗi không lớn hơn `RESERVE_PUT` thì nhận `ERR_FULL`; DELETE bền tới khi số rỗi không lớn hơn `RESERVE_DELETE` thì nhận `ERR_FULL`.
+- Việc nhận lệnh bền được quyết khi lệnh bắt đầu chạy (ngay lúc nó tới, hoặc lúc nó được lấy khỏi hàng của một khoá), trước khi nối bản ghi và trước khi cấp LSN: PUT bền bắt đầu khi số rỗi không lớn hơn `RESERVE_PUT` thì nhận `ERR_FULL`; DELETE bền bắt đầu khi số rỗi không lớn hơn `RESERVE_DELETE` thì nhận `ERR_FULL`.
 - D0 chỉ cần cấp segment khi số rỗi lớn hơn `RESERVE_CLEAN`; với hai ngưỡng trên điều đó luôn đúng. Nếu vẫn không cấp được thì lệnh nhận `ERR_FULL`.
 - Dòng C không cấp được segment thì bản ghi đang được nhận bị bỏ (`ram_drop_no_space`); không lệnh nào phải chờ.
-- Thu hồi khẩn bật khi một lệnh bền nhận `ERR_FULL` theo mục này: đẩy segment cache, chạy bộ dọn, và (từ chặng 7) kích hoạt checkpoint nếu đang có segment `PendingFree`. Cờ thu hồi khẩn tắt khi số rỗi vượt `LOW_WATER`.
+- Khi lệnh bền đang nhận `ERR_FULL`, việc thu hồi vẫn chạy theo đúng các điều kiện ở mục 11.3, 12.1 và 14.1. Không có chế độ thu hồi riêng cho lúc này.
 
 ### 7.3 Trạng thái segment
 
@@ -392,13 +395,15 @@ C0..C7:   Free ─▶ Open ─▶ Sealed ─▶ Free
 
 ### 7.4 Thu hồi một segment có bản ghi hỏng
 
+Trước khi duyệt một segment vừa đọc từ SSD, việc nền đặt về 0 mọi byte của bộ đệm từ `fill` của segment trở đi. Phần đó có thể còn nội dung của lần dùng trước, khi một `Trim` không có tác dụng (mục 16) hoặc mất theo một lần mất điện.
+
 Thu hồi một segment đã đóng (hết hạn hoặc đẩy một segment cache, dọn một segment bền) cần tìm mọi ô còn trỏ vào nó, bằng cách duyệt bản ghi của nó. Quy tắc duyệt ở `formats.md` mục 7.4 dừng ở bản ghi không hợp lệ đầu tiên, và sau đó ranh giới các bản ghi không còn biết.
 
-**Segment cache.** Việc duyệt là đủ khi số bản ghi đã thăm bằng `rec_total` của segment. Lần đọc segment cho ra bản ghi hỏng hoặc `ReadDone` mang lỗi thì đọc lại đúng một lần (mục 18) và duyệt tiếp. Vẫn thiếu sau khi đã đọc lại: gọi `remove_where` gỡ mọi ô nhóm cache có mã segment trong địa chỉ bằng segment này, rồi mới trả segment. Ô có khoá đang bị giữ thì chờ khoá nhả rồi mới gỡ (mục 6.3). Bộ đếm: `err_corrupt` tăng nếu nguyên nhân là bản ghi không hợp lệ, `err_read` tăng nếu là `ReadDone` mang lỗi.
+**Segment cache.** Việc duyệt là đủ khi số bản ghi đã thăm bằng `rec_total` của segment. Số bản ghi đã thăm nhỏ hơn `rec_total` (kể cả khi lượt duyệt tới hết segment mà không gặp bản ghi hỏng nào) hoặc `ReadDone` mang lỗi thì đọc lại đúng một lần (mục 18) và duyệt lại từ offset 64 trên bộ đệm mới, đếm lại từ đầu. Bản ghi đã xử lý ở lượt trước không còn ô trỏ vào nên bị bỏ qua. Vẫn thiếu sau khi đã đọc lại: gọi `remove_where` gỡ mọi ô nhóm cache có mã segment trong địa chỉ bằng segment này, rồi mới trả segment. Ô có khoá đang bị giữ thì chờ khoá nhả rồi mới gỡ (mục 6.3). Bộ đếm: `err_corrupt` tăng nếu nguyên nhân là dữ liệu không hợp lệ, `err_read` tăng nếu là `ReadDone` mang lỗi.
 
 **Segment bền (D0, D1, D2).** Phần rách còn sót của một lô bị mất nằm lại vĩnh viễn trong segment D0 (luật ở `formats.md` mục 7.6 nhảy qua nó), nên bộ dọn không được dừng ở bản ghi không hợp lệ đầu tiên:
 
-1. Bộ dọn duyệt khoan dung: gặp bản ghi không hợp lệ tại vị trí `p` thì đặt `p = (p / BLOCK + 1) × BLOCK` và duyệt tiếp, cho tới hết segment. Mọi bản ghi hợp lệ tìm được đều được xét sống chết theo địa chỉ như thường. Bản ghi cũ còn sót không có ô nào trỏ tới nên bị coi là chết.
+1. Bộ dọn duyệt khoan dung: gặp bản ghi không hợp lệ tại vị trí `p` thì đặt `p = (p / BLOCK + 1) × BLOCK` và duyệt tiếp, cho tới hết segment. Mọi bản ghi hợp lệ tìm được đều được xét sống chết theo địa chỉ như thường. Bản ghi cũ còn sót không có ô nào trỏ tới nên bị coi là chết. Hai thứ được tính là vùng không hợp lệ: một bản ghi không hợp lệ theo `formats.md` mục 6; và `total_len = 0` tại `p` trong khi các byte từ `p` tới hết khối không toàn byte 0. Loại thứ hai phải được kiểm riêng: một lần đọc lật bit có thể biến `total_len` từ 2048 thành 0, và quy tắc duyệt ở `formats.md` mục 7.4 (hàm `walk_segment`) nhảy qua chỗ đó mà không báo gì. Bỏ phép kiểm này thì một bản ghi còn sống bị coi như không có, segment bị trả, và dữ liệu bền mất.
 2. Lượt duyệt không gặp vùng không hợp lệ nào: segment sang `PendingFree` như ở mục 14.3.
 3. Lượt duyệt đã gặp ít nhất một vùng không hợp lệ: trước khi đưa segment sang `PendingFree`, bộ dọn quét chỉ mục và các bản sao nóng để tìm mọi ô và mọi `home` còn trỏ vào segment này. Không còn tham chiếu nào: segment sạch, sang `PendingFree`.
 4. Còn tham chiếu: cứu từng bản ghi theo đúng địa chỉ trong ô hoặc trong `home`. Kiểm bản ghi tại địa chỉ đó theo `formats.md` mục 6; hợp lệ thì chép đi và sửa ô hoặc `home` như bước 6 của mục 14.3. Tham chiếu thuộc một khoá đang bị giữ thì chờ khoá nhả (mục 6.3).
@@ -635,6 +640,7 @@ Khi số segment rỗi không lớn hơn `LOW_WATER`:
 2. Vẫn thiếu: lấy segment cache đã đóng có `seg_seq` nhỏ nhất trong mọi dòng C. Đọc nó. Bản ghi còn sống, chưa hết hạn, có `freq >= 1` được chép sang segment đang mở của dòng tương ứng với hạn còn lại hiện tại, `freq` giảm 1. Hạn còn lại dưới `MIN_SSD_TTL`: không chép, gỡ ô. Dừng chép khi lượng chép đạt `REINSERT_MAX_PCT` phần trăm của segment. Mọi ô còn lại trỏ vào segment bị gỡ. Segment về `Free`, kèm `Trim`. `cseg_freed_evicted` tăng; `cseg_reinsert_bytes` tăng theo số byte đã chép.
 3. Lặp tới khi số segment rỗi vượt `LOW_WATER + LOW_WATER_SLACK`, hoặc không còn segment cache đã đóng nào.
 
+- Số segment rỗi ở mục này không tính segment `PendingFree`: chúng chỉ dùng lại được sau checkpoint kế tiếp.
 - Dòng đích không cấp được segment (mục 7.2) thì bản ghi không được chép và ô của nó bị gỡ.
 - Quy tắc về khoá và về số bản ghi đã thăm ở mục 11.2 áp nguyên cho bước 2.
 
@@ -649,10 +655,18 @@ Một checkpoint được kích hoạt khi một trong bốn điều kiện sau 
 1. D0 đã ghi thêm `ckpt_d0_bytes` kể từ checkpoint trước.
 2. Đã quá `ckpt_max_interval_s` kể từ checkpoint trước và D0 có thay đổi.
 3. Tắt êm.
-4. Từ chặng 7: số rỗi không lớn hơn `RESERVE_PUT`, và đang có segment `PendingFree`, hoặc đang có segment bền `Sealed` chưa đủ điều kiện dọn chỉ vì `last_lsn` lớn hơn `ckpt_lsn`.
+4. Từ chặng 7, thiếu chỗ. Gọi `r` là số segment rỗi (tính như ở mục 7.2), `p` là số segment `PendingFree`, `d` là phần đệm (mục 7.2). Điều kiện này đúng khi một trong bốn dòng sau đúng:
+
+| Dòng | Số rỗi | Vế còn lại |
+|---|---|---|
+| a | Bất kỳ | `p >= d` |
+| b | `r <= RESERVE_PUT + d / CKPT_FREE_DIV` | `p >= d / CKPT_YIELD_DIV` |
+| c | `r <= RESERVE_PUT` | `p >= d / CKPT_URGENT_DIV` |
+| d | `r <= RESERVE_PUT + d / CKPT_FREE_DIV` | Bộ dọn không tiến được, và hoặc `p >= 1`, hoặc có segment bền `Sealed` chưa đủ điều kiện dọn chỉ vì `last_lsn` lớn hơn `ckpt_lsn` |
 
 - `ckpt_d0_bytes` và `ckpt_max_interval_s` lấy từ `ShardConfig`; mặc định là `CKPT_D0_BYTES` và `CKPT_MAX_INTERVAL_S`.
-- Ở điều kiện 4, vế về số rỗi áp cho cả hai trường hợp đứng sau nó. "Chưa đủ điều kiện dọn chỉ vì `last_lsn`" nghĩa là segment thoả mọi điều kiện khác ở mục 14.2. Số rỗi được tính như ở mục 7.2.
+- Các phép chia ở điều kiện 4 là chia nguyên. "Bộ dọn không tiến được" nghĩa là ở lượt thử gần nhất (bước 5 của mục 15) nó không chọn được segment nào để dọn (mục 14.1, 14.2), hoặc phải dừng giữa một segment vì dòng đích không cấp được segment. "Chưa đủ điều kiện dọn chỉ vì `last_lsn`" nghĩa là segment thoả mọi điều kiện khác ở mục 14.2.
+- Dòng b và c đòi một số segment `PendingFree` tối thiểu, vì mỗi checkpoint ghi lại cả chỉ mục (D-12). Chạy checkpoint chỉ để trả một hai segment làm lượng ghi tăng nhiều lần. Dòng a cần cho lúc hai nhóm cùng chạy: việc đẩy segment cache giữ số rỗi quanh `LOW_WATER`, nên dòng b và c không đúng, trong khi `PendingFree` vẫn tích lại.
 - Nếu chỉ có lệnh nhóm cache thì không có checkpoint định kỳ nào.
 - `Shutdown` tới khi một checkpoint định kỳ đang chạy: để nó xong rồi mới chạy checkpoint tắt êm.
 
@@ -673,7 +687,7 @@ Checkpoint chạy rải qua nhiều `tick`. Trong lúc nó chạy, bộ dọn ng
 2. Ghi nhớ `ckpt_lsn = install_mark`. Ghi nhớ điểm chạy lại: địa chỉ của phần tử nhỏ nhất trong bảng các LSN chưa cài đặt (mục 12.2), tức bản ghi có LSN bằng `ckpt_lsn + 1`. Bảng rỗng thì điểm chạy lại là đuôi D0: `fill` của segment D0 đang mở; hoặc offset 64 của segment `Reserved` sẽ nhận bản ghi kế tiếp khi `fill` bằng `SEG_SIZE` hoặc khi D0 chưa có segment đang mở (mục 10.1). Ghi nhớ `replay_chain_seq`: `chain_seq` của segment chứa điểm chạy lại.
 3. Ghi nhớ danh sách segment đang `PendingFree` tại thời điểm này. Gọi là tập được trả.
 4. Chép chỉ mục theo trang chính, số trang tăng dần, mỗi `tick` tối đa `ckpt_pages_per_tick` trang chính. Một trang chính cùng toàn bộ ô tràn của 64 chuỗi bucket thuộc trang đó được chép trong một bước không bị chen (cùng một lần `tick`), bằng `export_page`. Áp ba quy tắc ghi ô ở `formats.md` mục 9.2 cho cả ô chính lẫn ô tràn, rồi nối mục loại 1 và các mục loại 2 của trang vào bộ đệm CKPT.
-5. Nối các khúc bảng segment, mục trạng thái, mục kết thúc.
+5. Nối các khúc bảng segment (mỗi khúc tối đa `CKPT_SEGTAB_MAX` mục), mục trạng thái, mục kết thúc.
 6. Mỗi segment CKPT được ghi bằng đúng một `Write` phủ `[0, min(SEG_SIZE, round_up(fill + 16, BLOCK)))` từ một ảnh đã xoá trắng: lúc nó đầy, hoặc sau bước 5 với segment cuối. Khi mọi `WriteDone` của các segment CKPT đã về mới phát `Sync`.
 7. Khi `SyncDone` về: ghi superblock mới trỏ tới checkpoint này, `clean = 0` (hoặc 1 nếu đang tắt êm). Khi `WriteDone` của superblock về mới phát `Sync`.
 8. Khi `SyncDone` về: checkpoint có hiệu lực. Các segment CKPT của checkpoint trước và mọi segment trong tập được trả chuyển về `Free`, kèm `Trim` (mục 7.3).
@@ -691,7 +705,7 @@ pub fn import_page(&mut self, page: u32, primary: &[u64; 512], overflow: &[u64])
 
 - Bước 5, bảng segment: chỉ ghi segment SSD khác `Free`. Không ghi: segment CKPT của chính checkpoint này; segment CKPT của checkpoint trước; segment trong tập được trả (chúng rỗi khi checkpoint có hiệu lực).
 - Bước 5, mục trạng thái: `next_lsn` và `next_seg_seq` lấy lúc ghi mục này; `epoch` là epoch của lần chạy; `wall_floor` là giá trị hiện tại.
-- Bước 6: segment CKPT nối nhau qua `next_seg`, với `chain_seq` là 1, 2, 3… trong một checkpoint. Segment kế tiếp được đặt trước (`Reserved`) trước khi segment hiện tại được ghi, để `next_seg` trong phần đầu của nó đã đúng lúc ghi. Phần `+ 16` của vùng ghi bảo đảm 16 byte 0 ngay sau mục cuối cùng của segment nằm trong vùng đã ghi (quy tắc đọc ở `formats.md` mục 9.1).
+- Bước 6: segment CKPT nối nhau qua `next_seg`, với `chain_seq` là 1, 2, 3… trong một checkpoint. Segment kế tiếp được đặt trước (`Reserved`) trước khi segment hiện tại được ghi, để `next_seg` trong phần đầu của nó đã đúng lúc ghi. Chỉ có một bộ đệm dựng segment CKPT (mục 8.1): nó đầy thì được ghi, và việc chép trang tạm nghỉ tới khi `WriteDone` của lần ghi đó về. Phần `+ 16` của vùng ghi bảo đảm 16 byte 0 ngay sau mục cuối cùng của segment nằm trong vùng đã ghi (quy tắc đọc ở `formats.md` mục 9.1).
 - Bước 7: superblock mới mang `sb_seq` tăng 1, `ckpt_first_seg`, `ckpt_lsn`, `epoch` và `wall_floor` hiện tại.
 - Huỷ: không cấp được segment CKPT thì checkpoint bị huỷ. `ckpt_aborted` tăng, các segment CKPT đã lấy cho nó về `Free` (kèm `Trim`, theo mục 7.3), kho chạy tiếp với checkpoint cũ và superblock không đổi. Lần thử kế tiếp bắt đầu ở một `tick` sau, khi một điều kiện ở mục 12.1 còn đúng.
 
@@ -728,6 +742,8 @@ Hiện thực: chặng 3 (không có checkpoint), chặng 4 (đọc xác minh kh
    - Có ít nhất một bản ghi được nhận: đuôi là bội kế tiếp của `BLOCK` sau bản ghi được nhận cuối cùng (nếu bản ghi kết thúc đúng ở bội của `BLOCK` thì là chính vị trí đó), trong segment `S` chứa bản ghi đó. `S` thành `Open` với `fill = flushed = durable = đuôi`. Segment đặt trước là `next_seg` trong phần đầu của `S`; nội dung đang có trên đĩa của segment đó bị bỏ qua và sẽ bị ghi đè.
    - Đuôi tính ra bằng đúng `SEG_SIZE`: `S` thành `Sealed`, và đuôi là offset 64 của segment đặt trước, đang ở `Reserved`, với `chain_seq` bằng của `S` cộng 1. D0 mở nó ở lần nối đầu tiên (mục 10.1).
    - Không bản ghi nào được nhận: đuôi là điểm chạy lại. Nếu phần đầu của segment đó hợp lệ (đúng `chain_seq` mong đợi) thì giữ nguyên phần đầu và `next_seg` của nó: segment thành `Open` với `fill` bằng đuôi, còn `flushed` và `durable` bằng bội của `BLOCK` lớn nhất không vượt đuôi. Nếu không hợp lệ thì segment được mở mới với `chain_seq` mong đợi, và phần đầu của nó sẽ xuống đĩa cùng commit đầu tiên: nó ở trạng thái `Reserved` cho tới lần nối đầu tiên (mục 10.1).
+   - Ảnh của segment chứa đuôi lấy từ lần đọc khi chạy lại, và mọi byte của ảnh từ cuối bản ghi được nhận cuối cùng (hoặc từ đuôi, khi không bản ghi nào được nhận) tới hết segment được đặt về 0. Không làm vậy thì phần đệm của các commit sau mang theo byte cũ còn sót trên đĩa.
+   - Khi segment chứa đuôi cũng là segment chạy lại, phần nằm trước điểm chạy lại không đi qua luật chạy lại, trong khi GET đọc thẳng từ ảnh. Vì vậy phần đó được duyệt từ offset 64 tới điểm chạy lại theo cách khoan dung ở mục 7.4 trước khi bộ đệm được giữ làm ảnh. Gặp vùng không hợp lệ thì đọc lại segment (vẫn theo giới hạn một lần đọc lại cho mỗi segment) và dùng bộ đệm mới. Vùng vẫn không hợp lệ sau khi đã đọc lại thường là vết rách còn sót của một lần crash trước: giữ nguyên, không `Fatal`, không tăng `err_corrupt`. Nếu có ô trỏ đúng vào đó thì áp dòng "ảnh dựng từ SSD" ở mục 18.
    - Sau crash, các khối từ đuôi D0 trở đi được phép ghi lại. INV-10 được kiểm trong từng lần chạy.
 6. Dựng lại bảng segment theo mục 13.5.
 7. `next_lsn` bằng LSN của bản ghi được nhận cuối cùng cộng 1, và `install_mark` bằng LSN đó (mốc cài đặt: từ chặng 6). Không bản ghi nào được nhận: `next_lsn = ckpt_lsn + 1` và `install_mark = ckpt_lsn`. `next_seg_seq` là giá trị lớn nhất giữa `next_seg_seq` trong mục trạng thái (hoặc 1) và `seg_seq` lớn nhất gặp trong mọi phần đầu segment đã đọc cộng 1.
@@ -761,7 +777,7 @@ Lỗi đọc khi chạy lại D0:
 ### 13.4 Khởi động ấm
 
 1. Dùng nguyên chỉ mục trong checkpoint. Không gỡ ô nhóm cache. Bảng segment được dựng theo mục 13.5.
-2. Đọc segment D0 chứa điểm chạy lại để dựng ảnh của segment đang mở. Không chạy lại gì: sau tắt êm, điểm chạy lại trùng với đuôi D0, và đuôi được đặt như trường hợp "không bản ghi nào được nhận" ở mục 13.2 bước 5. Nếu tại điểm chạy lại có một bản ghi được nhận theo `formats.md` mục 7.6 thì superblock này không phải bản mới nhất: shard bỏ đường ấm và đi đường khôi phục sau crash (mục 13.2).
+2. Đọc segment D0 chứa điểm chạy lại để dựng ảnh của segment đang mở. Không chạy lại gì: sau tắt êm, điểm chạy lại trùng với đuôi D0, và đuôi được đặt như trường hợp "không bản ghi nào được nhận" ở mục 13.2 bước 5, kể cả việc đặt về 0 phần ảnh từ đuôi trở đi và việc kiểm phần ảnh nằm trước điểm chạy lại. Nếu tại điểm chạy lại có một bản ghi được nhận theo `formats.md` mục 7.6 thì superblock này không phải bản mới nhất: shard bỏ đường ấm và đi đường khôi phục sau crash (mục 13.2).
 3. Ghi superblock với `clean = 0` và `epoch` mới (mục 13.1), rồi fsync **trước khi** chuyển sang `Ready` (INV-20). Nhờ vậy một lần crash sau đó không bị nhận nhầm là tắt êm.
 
 ### 13.5 Dựng lại bảng segment
@@ -777,7 +793,7 @@ Khi mở kho, trạng thái của từng segment SSD được dựng theo thứ 
 Chi tiết:
 
 - Dòng 2, khi segment chứa đuôi chưa có phần đầu hợp lệ: nó là `Reserved` cho D0, không có ảnh và chưa có segment đặt trước (mục 13.2 bước 5).
-- Dòng 3, "nằm trước segment chạy lại": segment D0 trong bảng có `seg_seq` nhỏ hơn `seg_seq` của segment chạy lại. Nếu segment chạy lại chưa từng được mở (không có `seg_seq`) thì mọi segment D0 đã mở trong bảng đều nằm trước nó. Mục D0 khác trong bảng mà chuỗi không đi tới thì rơi vào dòng 5.
+- Dòng 3, "nằm trước segment chạy lại": segment D0 trong bảng có `seg_seq` nhỏ hơn `seg_seq` của segment chạy lại. `seg_seq` của segment chạy lại lấy từ phần đầu của nó trên đĩa khi phần đầu đó qua được các kiểm ở `formats.md` mục 7.6, không thì lấy từ mục của nó trong bảng khi mục đó khác `Reserved`. Không có cả hai nghĩa là segment chạy lại chưa từng được mở: mọi segment D0 đã mở trong bảng đều nằm trước nó. Mục D0 khác trong bảng mà chuỗi không đi tới thì rơi vào dòng 5.
 - Segment về `Free` ở dòng 4 cũng được `Trim`, gộp chung với dòng 5.
 - Giá trị nạp từ bảng: `flushed = durable = fill`. Segment D0 nằm trước segment chạy lại và mọi segment D1, D2 có `last_lsn = ckpt_lsn` và `first_lsn = 0`.
 - Segment D0 từ segment chạy lại trở đi lấy `first_lsn`, `last_lsn`, `fill` từ lần duyệt khi chạy lại: chuỗi tìm thấy khi chạy lại thắng bảng segment. `rec_total` của chúng là số bản ghi hợp lệ từ offset 64 tới `fill` (với segment chạy lại, phần nằm trước điểm chạy lại cũng được đếm, nhưng không được áp dụng lại). `rec_live` chỉ là ước lượng (mục 7.1): segment chạy lại lấy giá trị trong bảng của checkpoint làm gốc rồi cập nhật khi chạy lại; các segment sau nó được tính lại khi chạy lại.
@@ -790,8 +806,15 @@ Hiện thực: chặng 7.
 
 ### 14.1 Khi nào chạy
 
-- Số segment rỗi không lớn hơn `LOW_WATER`, hoặc cờ thu hồi khẩn đang bật (mục 7.2); và
-- không có checkpoint đang chạy.
+Bộ dọn bắt đầu dọn một segment khi không có checkpoint đang chạy, và một trong hai điều kiện sau đúng:
+
+1. **Thiếu chỗ.** Số segment rỗi cộng số segment `PendingFree` không lớn hơn `LOW_WATER`.
+2. **Nhường chỗ cho cache.** Số segment rỗi không lớn hơn `LOW_WATER + LOW_WATER_SLACK`, đang có segment cache đã đóng trên SSD, và rác của nhóm bền vượt `DURABLE_GARBAGE_PCT` phần trăm.
+
+- Segment `PendingFree` được tính ở điều kiện 1 vì checkpoint kế tiếp sẽ trả chúng. Không tính thì số rỗi không tăng trong lúc dọn, và bộ dọn chép mãi cho tới khi dùng hết phần đệm, rồi PUT bền nhận `ERR_FULL`.
+- Điều kiện 2 cần vì việc đẩy segment cache trả chỗ ngay, nên khi hai nhóm cùng chạy số rỗi luôn được giữ quanh `LOW_WATER` và điều kiện 1 hiếm khi đúng. Không có điều kiện 2 thì rác của nhóm bền lấn dần tới khi hết chỗ của cache trên SSD.
+- Rác của nhóm bền là `(T − L) / T`, với `T` và `L` là tổng `rec_total` và tổng `rec_live` của mọi segment D0, D1, D2 ở trạng thái `Sealed` có `bad = false`. `SegTab` giữ sẵn hai tổng này và cập nhật khi segment đổi trạng thái hoặc `rec_live` đổi; không quét bảng segment ở mỗi `tick`.
+- Hai điều kiện chỉ được xét lúc chọn segment. Segment đã bắt đầu thì được dọn tới hết. Checkpoint bắt đầu giữa chừng thì bộ dọn nghỉ ở vị trí đang duyệt và làm tiếp khi checkpoint xong hoặc bị huỷ.
 
 Bộ dọn không bắt đầu dọn một segment khi chỗ còn lại ở đích (segment đang mở của dòng đích cộng số segment mà D1, D2 còn được cấp theo mục 7.2) nhỏ hơn lượng sống ước tính của nó.
 
@@ -844,14 +867,18 @@ Hiện thực: chặng 2 (mạng), chặng 4 (file).
 
 - Mỗi shard một luồng, một ring. Cờ mở ring: `SINGLE_ISSUER` và `DEFER_TASKRUN`; kernel không nhận thì mở lại không có hai cờ này và ghi cảnh báo.
 - `Driver::new` và `Driver::run` phải được gọi trên cùng một luồng (ràng buộc của cờ `SINGLE_ISSUER`).
-- Mạng: mỗi shard nghe ở cổng `port_base + shard_id`. Nhận kết nối, đọc vào bộ đệm của kết nối, cắt khung bằng `emberkv-proto`, tạo `Event::Request`.
+- Mạng: mỗi shard nghe ở cổng `port_base + shard_id`, bằng một socket có `SO_REUSEADDR` (`std::net::TcpListener::bind` đặt sẵn cờ này). Thiếu cờ đó thì sau khi server bị giết lúc còn kết nối, cổng bị từ chối cả phút. Nhận kết nối, đọc vào bộ đệm của kết nối, cắt khung bằng `emberkv-proto`, tạo `Event::Request`.
 - `HELLO` do lớp này trả lời từ `Hello` mà `emberkv-server` truyền vào; lõi không tham gia.
 - Mỗi kết nối tối đa `CONN_PENDING_MAX` request chưa trả lời. Request "chưa trả lời" của một kết nối là request đã đưa vào máy mà byte cuối của response chưa được ghi vào socket. Vượt thì ngừng đọc kết nối đó cho tới khi vơi.
 - Đồng hồ: lớp này đưa đồng hồ thô vào `Time` (`CLOCK_MONOTONIC` cho `mono_ns`, `CLOCK_REALTIME` cho `wall_s`). Việc kẹp theo `wall_floor` do lõi làm (mục 4.1).
-- File: mở bằng `O_RDWR | O_DIRECT`. Nếu `O_DIRECT` bị từ chối (ví dụ trên tmpfs) thì mở không có nó khi có cờ `--allow-buffered`, ngược lại báo lỗi.
+- File: mở bằng `O_RDWR | O_DIRECT`. Hệ file không hỗ trợ `O_DIRECT` trả `EINVAL` lúc mở: khi đó mở lại không có cờ này nếu có `--allow-buffered`, ngược lại báo lỗi.
 - `Read` cấp một `AlignedBuf` đúng độ dài, trả nó trong `ReadDone`. Đọc thiếu byte là lỗi `IoError::ShortRead`; lỗi của hệ điều hành là `IoError::Os`.
+- `Write` chỉ thành công khi kernel báo đã ghi đúng bằng độ dài yêu cầu. Ghi thiếu byte, kể cả 0 byte, được trả về thành `WriteDone` mang `IoError::Os` với mã `EIO`, và lõi phát `Fatal` (D-15). Coi một kết quả dương nhỏ hơn độ dài là thành công thì lệnh bền được xác nhận trong khi một phần bản ghi chưa xuống đĩa.
+- Lời gọi chờ của ring trả về lỗi `EINTR` khi một tín hiệu tới giữa lúc chờ. Đó không phải lỗi: vòng lặp xét cờ dừng rồi chạy tiếp như khi không có sự kiện nào.
+- Tuổi thọ của bộ đệm: mọi bộ đệm đã trao cho kernel (đọc, ghi file; nhận, gửi trên socket) phải sống và không bị dời chỗ cho tới khi lệnh của nó hoàn tất. Điều này đúng cả khi `run` trả về sớm vì lỗi và khi `Driver` bị huỷ: `Driver` huỷ các lệnh còn đang chạy rồi chờ chúng hoàn tất, hoặc cố ý không giải phóng các bộ đệm đó. Giải phóng sớm thì kernel ghi vào vùng nhớ đã thuộc về thứ khác.
 - `Sync` dùng `fdatasync`.
-- `Trim` dùng `fallocate` với `PUNCH_HOLE | KEEP_SIZE`. Lỗi của `Trim` bị bỏ qua.
+- `Trim` dùng `fallocate` với `ZERO_RANGE | KEEP_SIZE`: vùng đọc ra byte 0 mà file vẫn giữ chỗ đã cấp. Không dùng `PUNCH_HOLE`: nó trả chỗ về cho hệ file, và một lần ghi sau đó có thể gặp hết chỗ của hệ file, tức là `Fatal`. Lỗi của `Trim` bị bỏ qua. Lõi không được dựa vào việc một vùng đã `Trim` đọc ra byte 0.
+- Thứ tự giữa `Trim` và `Write`: `Trim` chạy bất đồng bộ và không có sự kiện về máy, trong khi lõi được cấp lại segment và ghi vào nó ngay sau khi phát `Trim`. io_uring không giữ thứ tự giữa hai lệnh đã nộp, nên một `fallocate` chạy muộn sẽ xoá dữ liệu vừa ghi. Vì vậy lớp điều khiển giữ danh sách các `Trim` chưa hoàn tất, và chỉ nộp một `Write` có vùng chạm một `Trim` như vậy sau khi `Trim` đó hoàn tất, dù thành công hay lỗi. Một `Trim` dài hơn 64 MiB được chia thành nhiều lệnh `fallocate`, mỗi lệnh tối đa 64 MiB, để một `Write` chỉ phải chờ đúng khúc nó chạm: lúc mở lại sau crash, một `Trim` gộp có thể phủ gần hết ổ. Bộ mô phỏng không thấy được lỗi này, vì ở đó `Trim` có hiệu lực ngay.
 - `Action::Fatal`: `Driver::run` trả `Err` kèm lý do; `emberkv-server` in ra stderr và thoát với mã khác 0.
 - `user_data` của mỗi lệnh gói loại lệnh và `IoId` hoặc mã kết nối.
 - Lớp này không chứa logic của kho. Nó chỉ dịch hành động thành lệnh io_uring và kết quả thành sự kiện. Ngoại lệ duy nhất là `HELLO`.
@@ -872,12 +899,14 @@ Tạo kho:
 
 - `emberkv-server format` tạo file từng shard và cấp chỗ. File luôn được tạo mới hoàn toàn (có `--force` thì xoá file cũ, tạo lại, `fallocate`), nên vùng segment của một kho vừa tạo toàn byte 0. Thư mục đã có kho mà không có `--force` thì `format` từ chối.
 - Nội dung do hàm `format` của lõi ghi (module `superblock`): chỉ hai superblock rồi `Sync`; không ghi gì vào vùng segment. Bản A có `sb_seq = 1`, bản B có `sb_seq = 2`; hai bản giống nhau ở mọi trường khác: `epoch = 0`, `clean = 0`, `ckpt_first_seg = NONE_U32`, `d0_first_seg = 0`, `ckpt_lsn = 0`.
+- Trước khi báo xong, `emberkv-server format` gọi `sync_all` cho từng file rồi cho thư mục chứa chúng. Thiếu bước thứ hai thì tên file có thể mất sau một lần mất điện, kéo theo cả kho.
 - `format` từ chối `ssd_segs` lớn hơn `MAX_SSD_SEGS`. `nbuckets = ceil(max_keys / 7)` (`formats.md` mục 5).
 - Phần đầu của segment D0 đầu tiên không được ghi lúc tạo kho. Nó xuống đĩa cùng lần commit đầu tiên (mục 10.1).
 
 Chạy:
 
 - `emberkv-server run` trên file: đọc superblock của từng file bằng `std::fs` lúc khởi động để kiểm kho (đúng `store_id`, `nshards`, `shard_id`, `seg_size`, `block`) và để dựng `Hello` cho từng shard, rồi mới sinh luồng shard.
+- `run` khoá độc quyền file của từng shard bằng `std::fs::File::try_lock` trước khi đọc superblock, và giữ khoá tới khi thoát. `format --force` cũng phải lấy được khoá của file cũ trước khi xoá nó. Chưa lấy được khoá thì thử lại, tối đa 5 giây, rồi mới báo kho đang được dùng và thoát với mã khác 0. Phải thử lại vì sau `kill -9`, kernel có thể còn giữ file thêm một lúc cho các lệnh io_uring đang bay của tiến trình cũ. Cổng nghe còn bận cũng được thử lại trong cùng khoảng đó. Hai tiến trình cùng ghi một file sẽ làm hỏng kho.
 - `--ram-only` chạy không có file: chỉ nhóm cache, không có SSD. Nó luôn chạy đúng một shard (`nshards = 1`); `--hash-seed` mặc định 0; `nbuckets` tính từ `--max-keys`.
 - `ShardConfig`: mục 4.1. `--ram-gb` được đổi ra số segment 1 MiB rồi chia đều cho các shard thành `ram_segs`. Mỗi shard phải nhận ít nhất `RAM_SEGS_MIN_SSD` segment (`RAM_SEGS_MIN` khi `--ram-only`); không đủ thì `run` báo lỗi.
 - `HELLO` do lớp điều khiển (`emberkv-uring`) trả lời từ `Hello` mà `emberkv-server` truyền vào; lõi không tham gia.
@@ -912,6 +941,7 @@ Lỗi đọc. Quy tắc chung: mọi lần đọc SSD mà kết quả hỏng (b�
 |---|---|
 | GET nhóm bền | Ô giữ nguyên; xét tiếp các ứng viên còn lại. Có ứng viên khớp key thì trả nó; không ứng viên nào khớp thì trả `ERR_CORRUPT` (mục 9.1) |
 | GET nhóm cache | Gỡ ô; coi như không có |
+| Ứng viên nhóm bền nằm trong một ảnh dựng từ SSD lúc mở kho (mục 13.2 bước 5) mà bản ghi không hợp lệ | Như một ứng viên nguội vẫn hỏng sau khi đã đọc lại: GET theo dòng đầu của bảng này, đọc xác minh theo dòng dưới. Không phát thêm `Read` |
 | Đọc xác minh cho PUT, DELETE bền, hoặc khi chạy lại D0 | Coi ứng viên đó là bản cũ của key (nó sẽ bị thay hoặc gỡ, mục 9.3). Lệnh vẫn trả `OK` |
 | Bộ dọn đọc một segment bền | Duyệt khoan dung, cứu bản ghi theo tham chiếu, rồi mới cách ly (mục 7.4) |
 | Hết hạn hoặc đẩy một segment cache | Quét toàn bộ chỉ mục bằng `remove_where` (mục 7.4) |
@@ -920,7 +950,7 @@ Lỗi đọc. Quy tắc chung: mọi lần đọc SSD mà kết quả hỏng (b�
 | Segment D0 khi chạy lại | `ReadDone` mang lỗi: `Fatal`. Dữ liệu không hợp lệ: theo luật ở `formats.md` mục 7.6 (mục 13.2) |
 | `Write` hoặc `Sync` lỗi | `Fatal` (không đọc lại, không thử lại) |
 
-- Bộ đếm: `ReadDone` vẫn mang lỗi sau khi đã đọc lại thì tăng `err_read`; bản ghi vẫn không hợp lệ sau khi đã đọc lại thì tăng `err_corrupt`. Hai bộ đếm không tăng cùng lúc cho một sự cố.
+- Bộ đếm: `ReadDone` vẫn mang lỗi sau khi đã đọc lại thì tăng `err_read`; bản ghi vẫn không hợp lệ sau khi đã đọc lại thì tăng `err_corrupt`, trừ segment D0 đọc lúc mở kho (mục 13.2). Hai bộ đếm không tăng cùng lúc cho một sự cố.
 - Trong mô phỏng, lỗi đọc được tiêm là thoáng qua (`sim.md` mục 4), nên lần đọc lại luôn thành công và `ERR_CORRUPT` không bao giờ là trả lời hợp lệ ở đó. Nhánh "vẫn hỏng sau khi đọc lại" được phủ bằng test với đĩa giả dựng tay.
 
 ## 19. Bộ đếm
@@ -941,6 +971,8 @@ Lỗi đọc. Quy tắc chung: mọi lần đọc SSD mà kết quả hỏng (b�
 | `ssd_bytes_ckpt` | Byte đã nộp lệnh ghi cho checkpoint và superblock | 3 |
 | `segs_opened`, `segs_freed` | Số segment SSD đã mở, đã trả | 3 |
 | `segs_free`, `ram_segs_used` | Giá trị hiện thời: segment SSD rỗi, segment RAM đang dùng | 3, 2 |
+| `full_ssd` | Lệnh bền nhận `ERR_FULL` vì thiếu segment SSD (mục 7.2) | 3 |
+| `segs_pending` | Giá trị hiện thời: segment `PendingFree` | 7 |
 | `ram_drop_cold`, `ram_drop_expired`, `ram_drop_short_ttl`, `ram_drop_no_space` | Bản ghi cache rời RAM mà không xuống SSD, theo lý do | 2, 2, 5, 5 |
 | `ram_to_hot`, `ram_to_ssd` | Bản ghi được chép sang vùng nóng; được nhận xuống dòng C | 2, 5 |
 | `cseg_freed_expired`, `cseg_freed_evicted` | Segment cache được trả vì hết hạn; vì bị đẩy | 5 |

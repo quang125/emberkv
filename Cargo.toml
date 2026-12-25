@@ -20,6 +20,10 @@ publish = false
 [workspace.lints.clippy]
 all = "warn"
 
+# `cargo test` runs before every commit and its tests feed hundreds of MB to the CRC.
+[profile.dev]
+opt-level = 1
+
 [profile.release]
 debug = true
 overflow-checks = true

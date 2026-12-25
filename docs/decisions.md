@@ -94,7 +94,7 @@ D-1 đến D-19 được chốt lúc viết gói tài liệu ban đầu (2026-12
 - **Trạng thái:** ĐÃ DUYỆT
 - **Phương án:** Chỉ ghi trang đã đổi; ghi toàn bộ chỉ mục mỗi lần.
 - **Chọn:** Ghi toàn bộ. Không cần bảng ánh xạ trang, và khôi phục chỉ đọc một chuỗi segment.
-- **Cái giá:** Mỗi checkpoint ghi lại cả chỉ mục. Một shard 15 triệu key có chỉ mục khoảng 195 MB trong RAM; checkpoint của nó khoảng 160 MB, vì ô tràn được ghi dồn thành dãy thay vì ghi cả bucket tràn (D-19). Với ngưỡng 2 GiB của D0, lượng ghi thêm vào khoảng 7 đến 8 phần trăm lượng ghi của nhóm bền. Shard càng nhiều key thì tỷ lệ này càng cao; núm chỉnh là ngưỡng D0 giữa hai checkpoint. Lượng ghi này được tính vào H4.
+- **Cái giá:** Mỗi checkpoint ghi lại cả chỉ mục. Một shard 15 triệu key có chỉ mục khoảng 195 MB trong RAM; checkpoint của nó khoảng 160 MB, vì ô tràn được ghi dồn thành dãy thay vì ghi cả bucket tràn (D-19). Với ngưỡng 2 GiB của D0, lượng ghi thêm vào khoảng 7 đến 8 phần trăm lượng ghi của nhóm bền. Shard càng nhiều key thì tỷ lệ này càng cao; núm chỉnh là ngưỡng D0 giữa hai checkpoint. Khi SSD gần đầy dữ liệu bền, checkpoint chạy vì thiếu chỗ chứ không chờ đủ 2 GiB, và tỷ lệ này lên tới 50 đến 70 phần trăm; vì vậy checkpoint loại đó đòi một số segment `PendingFree` tối thiểu (`architecture.md` mục 12.1). Lượng ghi này được tính vào H4.
 - **Ảnh hưởng:** `architecture.md` mục 12; `formats.md` mục 9.
 
 ## D-13: Ghi cache gỡ mọi ô cache nguội cùng tag
@@ -134,7 +134,7 @@ D-1 đến D-19 được chốt lúc viết gói tài liệu ban đầu (2026-12
 - **Trạng thái:** ĐÃ DUYỆT
 - **Bối cảnh:** Khi kho đầy, PUT bền, bản ghi xoá của DELETE bền và bản chép của bộ dọn cùng cần segment rỗi. Nếu cả ba lấy chung một phần dự trữ thì PUT dùng hết phần đó: DELETE không còn chỗ ghi bản ghi xoá, bộ dọn không còn segment đích, và kho kẹt ở trạng thái không ghi, không xoá, không dọn được.
 - **Phương án:** Một mức dự trữ chung cho mọi dòng bền; bốn mức xếp chồng, mỗi loại việc một mức.
-- **Chọn:** Bốn mức xếp chồng, từ dưới lên: `RESERVE_CKPT` (chỉ checkpoint), `RESERVE_CLEAN` (thêm D1, D2 của bộ dọn), `RESERVE_DELETE` (thêm D0; từ mức này trở xuống DELETE bền nhận `ERR_FULL`), `RESERVE_PUT` (từ mức này trở xuống PUT bền nhận `ERR_FULL` và dòng cache không được cấp segment). PUT bị từ chối sớm nhất, nên khi kho đầy vẫn xoá được, dọn được và ghi được checkpoint. Việc nhận hay từ chối một lệnh bền được quyết ngay lúc lệnh tới, trước khi cấp LSN.
+- **Chọn:** Bốn mức xếp chồng, từ dưới lên: `RESERVE_CKPT` (chỉ checkpoint), `RESERVE_CLEAN` (thêm D1, D2 của bộ dọn), `RESERVE_DELETE` (thêm D0; từ mức này trở xuống DELETE bền nhận `ERR_FULL`), `RESERVE_PUT` (từ mức này trở xuống PUT bền nhận `ERR_FULL` và dòng cache không được cấp segment). PUT bị từ chối sớm nhất, nên khi kho đầy vẫn xoá được, dọn được và ghi được checkpoint. Việc nhận hay từ chối một lệnh bền được quyết khi lệnh bắt đầu chạy, trước khi cấp LSN. Trên bốn mức đó là phần đệm tới `LOW_WATER`, 6 phần trăm SSD: bộ dọn và checkpoint phải trả được chỗ trong lúc lệnh bền dùng dần phần đệm này. Hai quy tắc giữ cho PUT bền không bị từ chối khi kho còn rác: bộ dọn tính cả segment `PendingFree` khi quyết có dọn tiếp không, và checkpoint vì thiếu chỗ chạy từ trước khi số rỗi xuống tới `RESERVE_PUT`.
 - **Cái giá:** Mỗi shard giữ thêm `RESERVE_CLEAN_SEGS + RESERVE_DELETE_SEGS + RESERVE_PUT_SEGS` segment (8 segment) mà PUT bền không dùng được. DELETE bền có thể nhận `ERR_FULL` khi cả phần của nó cũng cạn.
 - **Ảnh hưởng:** `architecture.md` mục 7.2, 9.3, 9.4, 12.1, 14; `formats.md` mục 1; `protocol.md` mục 3; INV-16.
 

@@ -11,6 +11,8 @@ Bản ghi cache đáng giữ thì tràn xuống SSD thay vì bị bỏ. Chỗ tr
 - Làm: nhận bản ghi cache xuống tám dòng C, ghi segment, đọc nguội cho nhóm cache, hết hạn nguyên segment, đẩy có giữ lại, mức dự trữ áp cho dòng C, công cụ phát lại trace, hai cờ chỉ để đo (`--wall-scale`, `--speed`).
 - Không làm: checkpoint (nên nhóm cache vẫn mất hết khi khởi động lại, kể cả tắt êm), bộ dọn nhóm bền.
 
+Các bộ đếm ghi "Từ chặng 5" trong bảng ở `architecture.md` mục 19 được thêm ở chặng này, trong việc đầu tiên dùng tới chúng.
+
 Test cần đĩa giả đặt ở `crates/emberkv-sim/tests/` và dùng `Harness`. "Đĩa giả dựng tay" có nghĩa như ở `stage-4.md`: test ghi thẳng byte vào đĩa giả bằng `SimDisk::poke`, hoặc tự đưa một `ReadDone` mang lỗi vào máy.
 
 ## Việc
@@ -58,7 +60,7 @@ Test cần đĩa giả đặt ở `crates/emberkv-sim/tests/` và dùng `Harness
   4. Việc này tôn trọng `TICK_BUDGET` và tiếp tục ở `tick` sau.
   5. Sau khi segment được trả và dùng lại, không ô nào còn trỏ vào nội dung cũ.
   6. Bản ghi còn sống mà khoá của nó đang bị giữ (GET nguội đang chờ `Read` trên key đó) được bỏ qua và xét lại sau. Ô không đổi cho tới khi GET trả lời. Segment chỉ về `Free` sau khi mọi bản ghi như vậy đã được xử lý.
-  7. Việc duyệt là đủ khi số bản ghi đã thăm bằng `rec_total` của segment. Lần đọc segment cho ra bản ghi hỏng hoặc `ReadDone` mang lỗi thì đọc lại đúng một lần. Vẫn thiếu sau khi đã đọc lại (đĩa giả dựng tay): `remove_where` gỡ mọi ô nhóm cache có mã segment trong địa chỉ bằng segment này (ô có khoá đang bị giữ thì chờ khoá nhả rồi mới gỡ); `err_corrupt` tăng 1 nếu nguyên nhân là bản ghi hỏng, `err_read` tăng 1 nếu là `ReadDone` mang lỗi; rồi segment mới được trả. Sau đó không ô nào còn trỏ vào nó.
+  7. Trước khi duyệt, phần bộ đệm từ `fill` của segment trở đi được đặt về 0 (`architecture.md` mục 7.4). Test: một segment đóng sớm khi chưa đầy, nằm trên vùng còn bản ghi hợp lệ của lần dùng trước (`SimDisk::poke`), được thu hồi trong một lượt duyệt và không gọi `remove_where`. Việc duyệt là đủ khi số bản ghi đã thăm bằng `rec_total` của segment. Thiếu, hoặc `ReadDone` mang lỗi, thì đọc lại đúng một lần và duyệt lại từ đầu. Test: lần đọc đầu có `total_len` của một bản ghi 2 048 byte bị lật thành 0 (test tự đưa `ReadDone`); mọi ô trỏ vào segment vẫn được gỡ, `read_retries` tăng 1, `remove_where` không được gọi. Vẫn thiếu sau khi đã đọc lại (đĩa giả dựng tay): `remove_where` gỡ mọi ô nhóm cache có mã segment trong địa chỉ bằng segment này (ô có khoá đang bị giữ thì chờ khoá nhả rồi mới gỡ); `err_corrupt` tăng 1 nếu nguyên nhân là dữ liệu không hợp lệ, `err_read` tăng 1 nếu là `ReadDone` mang lỗi; rồi segment mới được trả. Sau đó không ô nào còn trỏ vào nó.
 - **Bất biến liên quan:** INV-5, INV-7, INV-24.
 - **Review:** bắt buộc.
 - **Phụ thuộc:** T-5.2.
@@ -86,9 +88,9 @@ Test cần đĩa giả đặt ở `crates/emberkv-sim/tests/` và dùng `Harness
 - **Mục tiêu:** Mô phỏng phủ dòng cache trên SSD.
 - **Đọc trước:** `sim.md` mục 4, 6.7, 8, 10.
 - **Nghiệm thu:**
-  1. Kịch bản `cache-ssd`: 64 segment SSD, `ram_segs = 32`, value phần lớn từ 2 đến 8 KiB, số bước mỗi seed đủ để RAM quay vòng ít nhất ba lần, TTL từ 1 giây đến 2 ngày, đồng hồ nhảy mạnh, lật bit khi đọc, đọc lỗi, crash, có chế độ ép trùng tag. Việc này đổi `DEFAULT_SCENARIO` thành `cache-ssd` trong cùng commit (`sim.md` mục 7).
+  1. Kịch bản `cache-ssd`: 64 segment SSD, `ram_segs = 32`, value phần lớn từ 2 đến 8 KiB, số bước mỗi seed đủ để RAM quay vòng ít nhất ba lần, TTL từ 1 giây đến 2 ngày, đồng hồ nhảy mạnh, lật bit khi đọc, đọc lỗi, crash, có chế độ ép trùng tag; lệnh nhóm bền chỉ chiếm vài phần trăm, để D0 không lấn hết 64 segment (`sim.md` mục 5). Việc này đổi `DEFAULT_SCENARIO` thành `cache-ssd` trong cùng commit (`sim.md` mục 7).
   2. `emberkv-sim --seeds 0..5000 --scenario cache-ssd` in `PASS 5000`.
-  3. Lỗi cấy (`sim.md` mục 10): mỗi lỗi dưới đây là một file vá `crates/emberkv-sim/mutants/T-5.5-<chữ>.patch` với `# scenario: cache-ssd` và `# seeds: 1000`; các bất biến trong ngoặc là dòng `# expect:` của nó. `scripts/mutants.sh T-5.5` in `MUTANTS OK 4/4`. (a) trả segment hết hạn mà không gỡ ô (INV-7); (b) PUT cache chỉ gỡ ô nguội cùng tag đầu tiên thay vì tất cả (INV-8 hoặc INV-3); (c) khi đẩy một segment cache, chép bản ghi sang segment mới mà không cập nhật ô (INV-7); (d) dòng cache lấy segment trong phần dự trữ của nhóm bền (INV-16).
+  3. Lỗi cấy (`sim.md` mục 10): mỗi lỗi dưới đây là một file vá `crates/emberkv-sim/mutants/T-5.5-<chữ>.patch` với `# scenario: cache-ssd` và `# seeds: 1000`; các bất biến trong ngoặc là dòng `# expect:` của nó. `scripts/mutants.sh T-5.5` in `MUTANTS OK 4/4`. (a) trả segment hết hạn mà không gỡ ô (INV-7); (b) PUT cache chỉ gỡ ô nguội cùng tag đầu tiên thay vì tất cả (INV-8, INV-3 hoặc INV-6); (c) khi đẩy một segment cache, chép bản ghi sang segment mới mà không cập nhật ô (INV-7); (d) dòng cache lấy segment trong phần dự trữ của nhóm bền (INV-16).
 - **Bất biến liên quan:** INV-3, 4, 5, 7, 8, 13, 16.
 - **Review:** bắt buộc.
 - **Phụ thuộc:** T-5.4.

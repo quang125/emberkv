@@ -90,7 +90,7 @@ impl KeyHash {
 }
 ```
 
-  - CRC32C dùng đa thức Castagnoli, hiện thực bằng bảng tra. Cách chia bit của `KeyHash` theo `formats.md` mục 2.
+  - CRC32C dùng đa thức Castagnoli, hiện thực bằng bảng tra dạng slicing-by-8 (tám bảng 256 mục, mỗi vòng xử lý 8 byte), không dùng `unsafe`. Bộ mô phỏng tính CRC rất nhiều; bản tra từng byte chậm hơn khoảng ba lần. Cách chia bit của `KeyHash` theo `formats.md` mục 2.
   - Mọi tên trên xuất ở gốc crate.
   - `KEY_MIN`, `KEY_MAX`, `VAL_MAX` chỉ được khai báo ở đây. `emberkv-core` xuất lại ở `consts`; `emberkv-proto` và `emberkv-client` lấy thẳng từ crate này. `Class` và `KeyHash` cũng vậy, lõi xuất lại ở `types`.
   - Hai thư viện đối chiếu chỉ nằm trong `[dev-dependencies]` của `emberkv-hash`: `xxhash-rust = { version = "0.8", features = ["xxh64"] }` và `crc32c = "0.6"`.
@@ -213,6 +213,8 @@ pub trait Machine {
     fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>);
     fn tick(&mut self, now: Time, out: &mut Vec<Action>);
     fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String>;
+    /// Bản nhẹ của check_invariants: không đọc value, không tính CRC của bản ghi (sim.md mục 6.4).
+    fn check_quick(&self, disk: &dyn DiskView) -> Result<(), String> { self.check_invariants(disk) }
     fn phase(&self) -> Phase;
 }
 
@@ -225,14 +227,16 @@ pub enum Response {
   - `Response` ứng với bảng trạng thái ở `protocol.md` mục 3, riêng `OK` tách thành `Ok`, `Value(Vec<u8>)`, `Stats(String)`.
   - `DiskView`: `read_at` trả phần đã bền phủ bởi các lần ghi đã hoàn tất; `is_stable` cho biết cả vùng đã được fsync. `check_invariants` dùng `is_stable` cho INV-17 và INV-18.
   - Chuỗi lỗi của `check_invariants` bắt đầu bằng ID bất biến, ví dụ `INV-7: …`.
+  - `check_quick` có bản mặc định gọi `check_invariants`. Chỉ `Shard` viết bản riêng (T-2.6).
   - `phase` trả giai đoạn hiện tại trong vòng đời ở `architecture.md` mục 4.2. Bộ mô phỏng dùng nó để biết máy đã `Ready`.
   - `ShardConfig` ở việc này chỉ là khai báo kiểu.
-  - `Event` và `Action` hiện thực `Debug`. Có hàm `Action::digest(&self, h: &mut Crc32c)` đưa mọi trường của hành động, kể cả nội dung bộ đệm, vào một checksum. Bộ mô phỏng dùng nó để kiểm tính tất định.
+  - `Event` và `Action` hiện thực `Debug`. `Debug` của `Op` và `Response` được viết tay: key và value in độ dài và tối đa 16 byte đầu dạng hex, văn bản của `Stats` chỉ in độ dài, để chuỗi của một `Event` hay `Action` luôn ngắn hơn 300 ký tự. Bản derive in từng byte dưới dạng số: 50 sự kiện cuối của một seed trượt sẽ dài hơn 1 MB và không ai đọc được. Có hàm `Action::digest(&self, h: &mut Crc32c)` đưa mọi trường của hành động, kể cả nội dung bộ đệm, vào một checksum. Bộ mô phỏng dùng nó để kiểm tính tất định.
 - **Nghiệm thu:**
   1. Hai hành động giống hệt cho cùng `digest`; khác một byte trong bộ đệm cho `digest` khác.
   2. `IoBuf::Shared` chỉ đưa đúng đoạn `[start, start + len)` vào `digest`.
   3. Mọi kiểu công khai có chú thích tài liệu một dòng.
   4. Một kiểu giả hiện thực `Machine` và một kiểu giả hiện thực `DiskView` dùng được qua `&dyn Machine` và `&dyn DiskView`.
+  5. Chuỗi `Debug` của một `Event::Request` mang PUT với key 255 byte và value 8 192 byte ngắn hơn 300 ký tự, và có 8 byte đầu của value. `Action::Reply` mang `Value` 8 192 byte cũng vậy.
 - **Bất biến liên quan:** INV-13, INV-14.
 - **Review:** không cần.
 - **Phụ thuộc:** T-1.1, T-1.3.
@@ -363,6 +367,7 @@ impl Model {
 
 // checker.rs
 pub const CHECK_EVERY: u32 = 64;
+pub const CHECK_FULL_EVERY: u32 = 4096;
 pub struct Checker { /* riêng tư */ }
 impl Checker {
     pub fn new(model: Model, check_every: u32) -> Checker;
@@ -379,13 +384,13 @@ impl Checker {
 ```
 
   - `Model` hiện thực đúng `sim.md` mục 6, 6.1, 6.2, 6.3, 6.6 và 6.7: ba trạng thái của lệnh ghi, tập ứng viên, bảng xét value theo thứ tự, cách chốt theo quan sát, bảng mã lỗi.
-  - Value do workload sinh ra mang số thứ tự của lệnh PUT trong 8 byte đầu. `Model` dùng số đó để biết một trả lời ứng với lệnh ghi nào, rồi so trọn value.
+  - Value do workload sinh ra mang số thứ tự của lệnh PUT trong 8 byte đầu. `Model` dùng số đó để biết một trả lời ứng với lệnh ghi nào, rồi so trọn value. `Model` giữ độ dài và CRC32C của value, không giữ cả value: một seed dài ghi hàng trăm MB, và nhiều tiến trình chạy cùng lúc.
   - `on_send`: `req_no` tăng dần theo thứ tự tới máy. `now` là lúc request tới, dùng để tính hạn. `phase` là `Machine::phase()` đọc ngay trước khi đưa request vào máy. `bad` đúng khi workload cố ý gửi lệnh sai.
   - `on_reply`: `now` là lúc `Reply` được phát, dùng để xét hết hạn.
   - `ModelConfig::read_faults` ghi nhận kịch bản có tiêm lỗi đọc hay không. Nó không đổi quy tắc nào: `ERR_CORRUPT` luôn là vi phạm.
   - `observe_after_restart` kiểm theo `sim.md` mục 6.2 nếu lần gọi gần nhất là `on_crash`, theo mục 6.3 nếu là `on_clean_restart`.
   - `Checker` giữ `Model` và ánh xạ (`conn`, `req_id`) sang `req_no`. `on_conn_closed` gọi `Model::on_no_reply` cho mọi request chưa có trả lời của kết nối đó. `on_reply` cho một cặp (`conn`, `req_id`) không đang chờ trên một kết nối còn mở trả `INV-22`; cho request của kết nối đã đóng thì bỏ qua. `on_crash` và `on_clean_restart` coi mọi kết nối là đã đóng rồi gọi hàm cùng tên của `Model`.
-  - `after_step` đếm bước và gọi `m.check_invariants(disk)` sau mỗi `check_every` bước (mặc định `CHECK_EVERY`). `check_now` gọi ngay. Cả hai bỏ qua khi `m.phase()` là `Booting` hoặc `Stopped`. Chuỗi lỗi `INV-n: …` thành `Violation` có `inv` là ID đó (tra trong bảng 24 ID); chuỗi không bắt đầu bằng một ID đã biết thành `inv = "INV-?"`.
+  - `after_step` đếm bước. Ở bước là bội của `CHECK_FULL_EVERY` nó gọi `m.check_invariants(disk)`; nếu không, ở bước là bội của `check_every` nó gọi `m.check_quick(disk)` (`sim.md` mục 6.4). `check_now` gọi ngay `m.check_invariants(disk)`. Cả hai bỏ qua khi `m.phase()` là `Booting` hoặc `Stopped`. Chuỗi lỗi `INV-n: …` thành `Violation` có `inv` là ID đó (tra trong bảng 24 ID); chuỗi không bắt đầu bằng một ID đã biết thành `inv = "INV-?"`.
 - **Nghiệm thu:** mỗi dòng là một unit test đưa vào `Model` hoặc `Checker` một chuỗi sự kiện viết tay.
   1. GET sau PUT trả đúng value: không vi phạm.
   2. GET trả value của lệnh PUT cũ hơn: `INV-3`.
@@ -405,7 +410,7 @@ impl Checker {
   16. `ERR_FULL` cho PUT và cho DELETE nhóm bền: không vi phạm. Cho GET hoặc cho DELETE nhóm cache: `INV-23`.
   17. `ERR_BAD_REQUEST`, `ERR_TOO_LARGE`, `ERR_WRONG_SHARD` cho lệnh có `bad = true`: không vi phạm. Cho lệnh có `bad = false`: `INV-23`.
   18. `NOT_FOUND` cho một lệnh PUT: `INV-23`.
-  19. `Checker::after_step` với một máy giả đếm số lần bị gọi: `check_invariants` được gọi đúng một lần sau mỗi `check_every` bước, và không được gọi khi máy giả ở `Booting`. Máy giả trả `Err("INV-7: x")` thành `Violation` có `inv == "INV-7"`.
+  19. `Checker::after_step` với một máy giả đếm số lần bị gọi: với bản mặc định của `check_quick`, `check_invariants` được gọi đúng một lần sau mỗi `check_every` bước, và không được gọi khi máy giả ở `Booting`. Một máy giả có `check_quick` riêng, chạy 8 192 bước với `check_every = 64`: `check_quick` được gọi 126 lần, `check_invariants` 2 lần. Máy giả trả `Err("INV-7: x")` thành `Violation` có `inv == "INV-7"`.
   20. `Checker::on_reply` cho một (`conn`, `req_id`) chưa từng gửi: `INV-22`. Sau `on_conn_closed`, request chưa có trả lời của kết nối đó không còn trong `unanswered`.
 - **Bất biến liên quan:** INV-1 đến INV-6, INV-22, INV-23.
 - **Review:** bắt buộc.
@@ -478,12 +483,12 @@ impl<M: Machine> Harness<M> {
 
   - **Kịch bản.** `scenario` tra theo tên. Việc này tạo kịch bản `toy` và đặt `DEFAULT_SCENARIO` là `toy`. Ở việc này `toy` có cả hai nhóm key, có đóng và mở kết nối, chưa có crash.
   - **`Workload`** theo `sim.md` mục 5: tập key nhỏ, nhiều kết nối ảo, value mang chữ ký, `req_id` tăng dần trên từng kết nối, đóng và mở kết nối theo xác suất của kịch bản. Nó cũng mang bảng key của chế độ ép trùng tag: `hash_seed` cố định, `nbuckets = 64`, cho cả hai nhóm key, sinh bằng một test có `#[ignore]` rồi chép vào `workload.rs` dưới dạng hằng. Kịch bản dùng `nbuckets` khác thì việc tạo kịch bản đó sinh thêm bảng theo cùng cách.
-  - **`Runner`** hiện thực vòng lặp ở `sim.md` mục 2, trừ phần gây crash ở bước 6 (T-1.9). Nó tự tạo `SimDisk` theo cỡ đĩa của kịch bản, một `Checker` với `CHECK_EVERY`, và một `Workload`. Từ `Rng::new(seed)` nó `fork` các dòng con theo một thứ tự cố định (workload, độ trễ đĩa, lỗi được tiêm). Máy được mở bằng hàm `open`; request chỉ được đưa vào sau khi `phase()` trả `Phase::Ready`.
+  - **`Runner`** hiện thực vòng lặp ở `sim.md` mục 2, trừ phần gây crash ở bước 6 (T-1.9). Nó tự tạo `SimDisk` theo cỡ đĩa của kịch bản, một `Checker` với `check_every` của kịch bản (mặc định `CHECK_EVERY`), và một `Workload`. Từ `Rng::new(seed)` nó `fork` các dòng con theo một thứ tự cố định (workload, độ trễ đĩa, lỗi được tiêm). Máy được mở bằng hàm `open`; request chỉ được đưa vào sau khi `phase()` trả `Phase::Ready`.
   - Đồng hồ của `Runner`: `mono_ns` bắt đầu từ 0 và bằng thời điểm của sự kiện đang xử lý. `wall_s` bằng một mốc đầu cố định (do việc này chọn) cộng số giây tròn của `mono_ns` cộng tổng các quãng nhảy.
   - `SimDisk` từ chối một lệnh thì lần chạy trượt: chuỗi lỗi bắt đầu bằng `INV-10:` cho `inv` là `INV-10`; chuỗi bắt đầu bằng `IO:` cho nhãn `IO`.
   - Mỗi hành động được đưa vào một `Crc32c` bằng `Action::digest`, theo thứ tự phát ra. Giá trị cuối là `digest` của lần chạy.
   - Cuối lần chạy, `Runner` kiểm đủ trả lời theo `sim.md` mục 6.6.
-  - `Failure::violation.inv` là ID bất biến, hoặc một trong ba nhãn ở `sim.md` mục 7: `FATAL` (máy phát `Fatal` ngoài lúc mở lại), `IO`, `PANIC`. `trace` là `Debug` của 50 sự kiện cuối.
+  - `Failure::violation.inv` là ID bất biến, hoặc một trong ba nhãn ở `sim.md` mục 7: `FATAL` (máy phát `Fatal` ngoài lúc mở lại), `IO`, `PANIC`. `trace` là `Debug` của 50 sự kiện cuối. `Runner` chỉ đổi sự kiện ra chuỗi khi lần chạy trượt; trong lúc chạy nó giữ 50 sự kiện cuối ở dạng gọn (loại, kết nối, số request, nhóm, key, độ dài và 16 byte đầu của value).
   - `run_seed` dựng máy theo tên kịch bản: mọi kịch bản `toy` và `toy-*` dùng `ToyStore`, với `ToyConfig::seed` bằng seed của lần chạy và `disk_bytes` bằng cỡ đĩa của kịch bản.
   - **`Harness`.** `request` và `step` mỗi lần là một vòng `handle`, `tick`, thực hiện hành động, như bước 2 đến 5 ở `sim.md` mục 2. I/O hoàn tất theo đúng thứ tự nộp, không có độ trễ ngẫu nhiên và không có lỗi được tiêm. `run_until_idle` khi hết I/O mà còn `WakeAt` thì đưa `clock` tới mốc sớm nhất rồi gọi `tick`. `Harness` hoảng loạn với thông báo của `SimDisk` khi một lệnh I/O bị từ chối. `Fatal` và `Stopped` chỉ được ghi vào `action_log`.
   - **`ToyStore`** là máy để chạy vòng lặp trước khi có shard thật:
@@ -506,6 +511,7 @@ impl<M: Machine> Harness<M> {
   6. `Harness` với `ToyStore`: sau `request` một PUT bền thì chưa có trả lời. Sau `run_until_idle`, `take_replies` trả đúng một `Ok`, và `action_log` có một `Write` rồi một `Sync`.
   7. `Harness::crash` với `lose_pct = 100` sau một PUT bền chưa `SyncDone`: đĩa trả về đọc ra byte 0 ở vùng của lần ghi đó.
   8. `scenario("toy")` trả kịch bản có tên `toy`. `scenario("khong-co")` trả `None`. `DEFAULT_SCENARIO == "toy"`.
+  9. `ToyStore` nhận `Shutdown` khi một PUT bền đang chờ đĩa: `phase()` trả `Draining`, và một GET tới lúc đó nhận `ERR_SHUTTING_DOWN`. Khi I/O hoàn tất: PUT nhận `OK`, rồi máy phát `Stopped` và `phase()` trả `Stopped`.
 - **Bất biến liên quan:** INV-10, INV-13, INV-22.
 - **Review:** bắt buộc.
 - **Phụ thuộc:** T-1.5, T-1.6, T-1.7.
@@ -526,18 +532,18 @@ impl<M: Machine> Harness<M> {
     7. Cho workload chạy tiếp.
 
     Crash cũng có thể rơi vào bước 4, 5 hoặc 6; khi đó làm lại từ bước 1.
-  - **`ToyStore` đọc lại log.** `open` đặt `phase()` là `Booting` và phát `Read` lần lượt từ `SEG_BASE`. Bản ghi hợp lệ được áp vào `BTreeMap` nhóm bền, rồi đọc tiếp. Gặp khối không chứa bản ghi hợp lệ, hoặc hết đĩa: đuôi log là offset của khối đó, và máy sang `Ready`. Nhóm cache bắt đầu rỗng. Request tới khi `Booting` nhận `ERR_NOT_READY`.
+  - **`ToyStore` đọc lại log.** `open` đặt `phase()` là `Booting` và phát `Read` lần lượt từ `SEG_BASE`. Bản ghi hợp lệ được áp vào `BTreeMap` nhóm bền, rồi đọc tiếp. Gặp khối không chứa bản ghi hợp lệ, hoặc hết đĩa: đuôi log là offset của khối đó. Vẫn ở `Booting`, kho ghi byte 0 lên `RECORD_MAX` byte (độ dài lớn nhất của một bản ghi) tính từ đuôi, ít hơn nếu gần hết đĩa, `Sync`, rồi `Trim` vùng đó để được ghi lại (INV-10); chỉ khi đó máy mới sang `Ready`. Lý do: sau đuôi có thể còn phần sót của lần ghi cuối bị rách; một bản ghi ngắn hơn ghi sau đó chỉ phủ phần đầu, và sau crash kế tiếp phần còn lại có thể được đọc như một bản ghi hợp lệ, làm mất dữ liệu đã xác nhận. Crash giữa lúc xoá để lại cùng đuôi, nên lần mở sau xoá lại. Nhóm cache bắt đầu rỗng. Request tới khi `Booting` nhận `ERR_NOT_READY`.
   - **Năm lỗi.** `ToyConfig::bug` chọn lỗi. Chữ "đôi khi" dùng một `Rng` riêng của kho, khởi tạo từ `ToyConfig::seed`, với xác suất do việc này chọn sao cho nghiệm thu 4 đạt.
 
 | `ToyBug` | Hành vi | Bất biến phải bị báo |
 |---|---|---|
-| `StaleRead` | Đôi khi GET trả value trước đó của key, nếu key từng bị ghi đè | INV-3 |
-| `WrongKey` | Đôi khi GET trả value của một key khác cùng nhóm | INV-2 |
+| `StaleRead` | Đôi khi GET trả value trước đó của key, nếu key đã bị ghi đè kể từ lần mở kho gần nhất. Value trước đó không được dựng lại từ log lúc mở kho | INV-3 |
+| `WrongKey` | Đôi khi GET trả value còn hạn của một key khác cùng nhóm | INV-2 |
 | `AckBeforeSync` | Lệnh bền sửa `BTreeMap` và trả `OK` ngay khi phát `Write`, không chờ `SyncDone`. Mọi thứ khác giữ nguyên | INV-1 |
 | `IgnoreTtl` | GET không xét hạn | INV-5 |
 | `NonDeterministic` | Các `Reply` phát trong cùng một lần `handle` đi qua một `HashMap` chuẩn và ra theo thứ tự duyệt của nó. Đây là chỗ duy nhất trong bộ mô phỏng được dùng `HashMap` chuẩn | INV-13 |
 
-  - **Kịch bản.** `toy` bật crash với cả bốn số phận, 20% lệnh PUT có TTL từ 1 đến 60 giây, và đồng hồ nhảy. Thêm năm kịch bản `toy-StaleRead`, `toy-WrongKey`, `toy-AckBeforeSync`, `toy-IgnoreTtl`, `toy-NonDeterministic`: cùng tham số với `toy`, trừ hai điều. Một: `ToyBug`. Hai: không đóng kết nối giữa chừng, để vi phạm đầu tiên của mỗi lỗi luôn mang đúng bất biến ở bảng trên. Kịch bản `toy` và `toy-*` không gửi lệnh cố ý sai.
+  - **Kịch bản.** `toy` bật crash với cả bốn số phận, 20% lệnh PUT có TTL từ 1 đến 60 giây, và đồng hồ nhảy. Thêm năm kịch bản `toy-StaleRead`, `toy-WrongKey`, `toy-AckBeforeSync`, `toy-IgnoreTtl`, `toy-NonDeterministic`: cùng tham số với `toy`, trừ hai điều. Một: `ToyBug`. Hai: không đóng kết nối giữa chừng, để vi phạm đầu tiên của mỗi lỗi luôn mang đúng bất biến ở bảng trên. Hai điều kiện trong bảng (kể từ lần mở kho gần nhất, và còn hạn) cũng vì lý do đó: thiếu chúng thì một số ít seed của `toy-StaleRead` báo INV-1, và của `toy-WrongKey` báo INV-3. Kịch bản `toy` và `toy-*` không gửi lệnh cố ý sai.
   - Lỗi của kho đồ chơi là cờ trong code, không phải file vá. Seed của các kịch bản `toy-*` không được đưa vào `crates/emberkv-sim/regressions.txt`.
 - **Nghiệm thu:** các test nằm ở `crates/emberkv-sim/tests/toy.rs`.
   1. `ToyStore` qua `Harness`: PUT bền, `run_until_idle`, `crash` với `lose_pct = 100`, mở lại: GET trả đúng value. PUT bền chưa `SyncDone`, `crash` với `lose_pct = 100`, mở lại: GET trả trạng thái trước lệnh đó.
@@ -557,7 +563,7 @@ impl<M: Machine> Harness<M> {
 - **Chạm file:** `crates/emberkv-sim/src/cli.rs`, `crates/emberkv-sim/src/main.rs`, `crates/emberkv-sim/src/lib.rs`, `crates/emberkv-sim/tests/cli.rs`, `scripts/sim.sh`.
 - **Hợp đồng:**
   - Dòng lệnh, đầu ra và mã thoát đúng `sim.md` mục 7.
-  - `cli.rs` có `pub fn run(args: &[String]) -> i32`, trả mã thoát. `main.rs` chỉ gom tham số, gọi `emberkv_sim::cli::run`, rồi thoát với mã đó. Phần đọc `regressions.txt` có từ chặng 0 trong `lib.rs` được chuyển vào `cli.rs`.
+  - `cli.rs` có `pub fn run(args: &[String]) -> i32`: phân tích tham số, chạy, trả mã thoát. `main.rs` chỉ gom tham số của tiến trình, gọi `emberkv_sim::cli::run`, rồi thoát với mã đó. Phần phân tích tham số có từ chặng 0 trong `main.rs` và phần đọc `regressions.txt` có từ chặng 0 trong `lib.rs` đều được chuyển vào `cli.rs`, để test gọi được chúng mà không cần chạy chương trình.
   - `--seed` và `--regressions` gọi `check_seed` cho từng seed. `--seeds` gọi `check_seed` cho 1 000 seed đầu của dải và `run_seed` cho các seed còn lại.
   - `--jobs <n>`, mặc định 1: tiến trình cha chia dải seed, sinh `n` tiến trình con của chính chương trình (`std::env::current_exe()`), mỗi tiến trình con chạy một phần của dải; cha gom kết quả. Seed trượt được báo luôn là seed trượt nhỏ nhất của cả dải, nên kết quả không phụ thuộc `--jobs`. Cách cha và con trao đổi do việc này chọn.
   - Máy hoảng loạn trong một lần chạy được bắt bằng `std::panic::catch_unwind` và báo như một seed trượt với nhãn `PANIC`.

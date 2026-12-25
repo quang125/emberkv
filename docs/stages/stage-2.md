@@ -176,6 +176,7 @@ impl Fifo {
   - Thời gian: mọi phép so hạn dùng `wall = max(now.wall_s, wall_floor)` (`architecture.md` mục 4.1). Ở shard thuần RAM, `wall_floor` bắt đầu từ 0 và tăng theo `wall` lớn nhất từng thấy.
   - `expire_at = wall + ttl_s` nếu `ttl_s > 0`, dùng phép cộng bão hoà; ngược lại 0. `wall` ở đây là thời gian của kho lúc request tới shard, không phải lúc lệnh được chạy lại sau khi xếp hàng sau một khoá.
   - So key là so cả byte của key lẫn bit nhóm của bản ghi với nhóm của ô (`architecture.md` mục 6.2).
+  - Ứng viên mà `SegTab::read` trả `None` hoặc `Err` ở shard thuần RAM là lỗi của kho, và không được làm hoảng loạn: lõi bỏ qua ứng viên đó, và `check_invariants` là nơi báo lỗi (INV-7).
   - PUT đè một key đang có trong RAM: sau khi thay ô, `freq` của ô được đặt theo `architecture.md` mục 8.2 (0, hoặc 1 nếu trúng bộ lọc "vừa bị bỏ").
   - Ở việc này chưa có việc đẩy (T-2.5): không còn segment RAM rỗi thì PUT nhận `ERR_FULL`.
   - Bảng khoá theo key (`BTreeMap<u64, VecDeque<OpId>>`) và kiểu `OpId` (chỉ số 32 bit cộng số thế hệ 32 bit) đã có mặt với đúng cấu trúc ở `architecture.md` mục 6.3, dù ở chặng này không thao tác nào giữ khoá. Bảng thao tác đang chờ (`architecture.md` mục 9.5) thuộc T-3.3.
@@ -238,6 +239,7 @@ impl Fifo {
 - **Chạm file:** `crates/emberkv-core/src/check.rs`, `crates/emberkv-core/src/shard.rs`, `crates/emberkv-sim/src/scenario.rs`, `crates/emberkv-sim/src/runner.rs`, `crates/emberkv-sim/src/workload.rs`, `crates/emberkv-sim/tests/stage2_check.rs`, `scripts/mutants.sh`, `crates/emberkv-sim/mutants/T-2.6-a.patch` đến `T-2.6-d.patch`.
 - **Hợp đồng:**
   - `Shard::check_invariants` gọi sang `check.rs`. Nó kiểm INV-7 (mỗi ô trỏ tới bản ghi hợp lệ, băm lại khớp bucket, tag, nhóm, và segment của nó không ở trạng thái `Free` hay `Reserved`), INV-8 (không hai ô cùng key; dùng `BTreeSet` các key), INV-15.
+  - `Shard::check_quick` kiểm cùng các bất biến đó, nhưng với mỗi bản ghi chỉ đọc phần đầu và key: `ver`, các bit dự trữ, giới hạn độ dài, công thức `total_len`, băm của key. Nó không đọc value và không tính CRC (`sim.md` mục 6.4). Từ chặng này, bất biến cấu trúc nào được thêm thì thêm vào cả hai hàm.
   - Chuỗi lỗi của `check_invariants` bắt đầu bằng ID bất biến, ví dụ `INV-7: …`.
   - Kịch bản `cache-ram`:
     - máy là `Shard` với `ram_only = true`, `shard_id = 0`, `nshards = 1`, `ram_segs = 16`, `nbuckets = 64`, và `hash_seed` cố định của bảng key ép trùng tag ở `crates/emberkv-sim/src/workload.rs`;
@@ -248,7 +250,7 @@ impl Fifo {
     - số bước mỗi seed được chọn sao cho RAM quay vòng ít nhất ba lần.
   - `run_seed` dựng `Shard` cho kịch bản `cache-ram`, với hàm mở máy gọi `Shard::open`.
   - Việc này đổi `DEFAULT_SCENARIO` trong `crates/emberkv-sim/src/scenario.rs` thành `cache-ram`, trong cùng commit.
-  - `scripts/mutants.sh <T-N.x>|all` đúng hợp đồng ở `sim.md` mục 10: với từng file vá, tạo một bản sao tạm của repo bằng `git worktree`, áp file vá, build, chạy mô phỏng theo ba dòng chú thích đầu file, và đòi lần chạy thoát khác 0 với một trong các bất biến ở dòng `expect`. Thư mục làm việc không bị đổi. Dòng cuối khi mọi lỗi đều bị bắt: `MUTANTS OK <n>/<n>`.
+  - `scripts/mutants.sh <T-N.x>|all` đúng hợp đồng ở `sim.md` mục 10: với từng file vá, tạo một bản sao của thư mục làm việc ở ngoài repo (kể cả thay đổi chưa commit, không giữ thời điểm sửa của file), áp file vá, build, chạy mô phỏng theo ba dòng chú thích đầu file, và đòi lần chạy thoát khác 0 với một trong các bất biến ở dòng `expect`. Thư mục làm việc không bị đổi. Dòng cuối khi mọi lỗi đều bị bắt: `MUTANTS OK <n>/<n>`.
   - Bốn lỗi cấy, mỗi lỗi một file vá `crates/emberkv-sim/mutants/T-2.6-<chữ>.patch`, với ba dòng đầu `# scenario: cache-ram`, `# seeds: 500`, và dòng `# expect:` theo bảng:
 
 | File vá | Lỗi cấy vào lõi | `# expect:` |
@@ -264,7 +266,8 @@ impl Fifo {
   3. Thêm tạm một file vá chỉ thêm một dòng chú thích vào lõi (không đổi hành vi): `scripts/mutants.sh T-2.6` thoát khác 0 và in tên file đó. Bỏ file đi thì lại qua.
   4. `scripts/sim.sh quick` in `SIM OK` với `DEFAULT_SCENARIO` mới: 200 seed `cache-ram`, mỗi seed chạy hai lần cho cùng `digest`.
   5. Test ở `crates/emberkv-sim/tests/stage2_check.rs` dựng lại bằng `Harness` từng kịch bản ở nghiệm thu 1 đến 6 của T-2.5 và gọi `check_invariants` sau mỗi kịch bản: đều qua.
-  6. Một unit test trong `check.rs` làm hỏng tay chỉ mục (chèn một ô trỏ vào segment không có ảnh): `check_invariants` trả `Err` có chuỗi bắt đầu bằng `INV-7`. Một test nữa chèn ô thứ hai cho cùng một key: chuỗi bắt đầu bằng `INV-8`.
+  6. Một unit test trong `check.rs` làm hỏng tay chỉ mục (chèn một ô trỏ vào segment không có ảnh): `check_invariants` trả `Err` có chuỗi bắt đầu bằng `INV-7`. Một test nữa chèn ô thứ hai cho cùng một key: chuỗi bắt đầu bằng `INV-8`. `check_quick` cho cùng kết quả ở cả hai test. Lật một bit trong value của một bản ghi còn sống: `check_invariants` trả lỗi `INV-7`, còn `check_quick` trả `Ok`.
+  7. Thời gian trung bình của một seed `cache-ram` (bản release, dòng tiến độ của `emberkv-sim --seeds 0..2000`) được ghi vào báo cáo việc, và không quá 2 giây trên một lõi (`sim.md` mục 7).
 - **Bất biến liên quan:** INV-2, 3, 5, 7, 8, 13, 15, 22, 23.
 - **Review:** bắt buộc.
 - **Phụ thuộc:** T-2.5.
@@ -340,9 +343,10 @@ impl<M: Machine> Driver<M> {
 
   - `Driver::new` và `Driver::run` phải được gọi trên cùng một luồng (ràng buộc của cờ `SINGLE_ISSUER`).
   - Thêm `io-uring` và `libc` với phiên bản ở bảng của `architecture.md` mục 2. Mọi `unsafe` có chú thích `// SAFETY:`.
+  - Bộ đệm của một lệnh đã nộp sống tới khi lệnh đó hoàn tất, kể cả khi `run` trả về sớm hoặc `Driver` bị huỷ (`architecture.md` mục 16, gạch đầu dòng "Tuổi thọ của bộ đệm").
   - Ring được mở theo `architecture.md` mục 16, gồm cả đường lùi khi kernel từ chối hai cờ.
   - Vòng lặp đúng bốn bước ở `architecture.md` mục 4.3; `tick` được gọi sau mỗi lô sự kiện.
-  - Mạng: nghe ở `listen`, nhận kết nối, đọc vào bộ đệm của kết nối, cắt khung bằng `parse_request`. Khung hợp lệ thành `Event::Request` với `Op` tương ứng (`Get`, `Put`, `Delete`, `Stats`). Khung mang lỗi từ `parse_request` được trả lời thẳng bằng mã lỗi đó, không qua máy. Kết quả `Parsed::Fatal` thì đóng kết nối đó. Kết nối đóng thì đưa `Event::ConnClosed` vào máy.
+  - Mạng: nghe ở `listen` bằng một socket có `SO_REUSEADDR` (`architecture.md` mục 16), nhận kết nối, đọc vào bộ đệm của kết nối, cắt khung bằng `parse_request`. Khung hợp lệ thành `Event::Request` với `Op` tương ứng (`Get`, `Put`, `Delete`, `Stats`). Khung mang lỗi từ `parse_request` được trả lời thẳng bằng mã lỗi đó, không qua máy. Kết quả `Parsed::Fatal` thì đóng kết nối đó. Kết nối đóng thì đưa `Event::ConnClosed` vào máy.
   - `Action::Reply` được đổi thành `ResponseFrame` theo bảng trạng thái ở `protocol.md` mục 3 (`Value` và `Stats` là `OK` kèm payload), mã hoá bằng `encode_response`, rồi ghi ra đúng kết nối.
   - `HELLO` được trả lời ngay tại đây: `OK` với payload là `hello.encode`. Máy không thấy lệnh này.
   - `Time` đưa vào máy là đồng hồ thô, không kẹp (lõi tự kẹp): `mono_ns` tăng đơn điệu, `wall_s` là giây Unix. Ở việc này lấy bằng `std::time`; T-2.9 chuyển sang `sys::now`.
@@ -358,6 +362,7 @@ impl<M: Machine> Driver<M> {
   5. Khung mang lỗi bên trong (`opcode` lạ): client nhận `ERR_BAD_REQUEST` với đúng `req_id`, kết nối được giữ, và máy không nhận `Request` nào cho khung đó.
   6. Gửi `HELLO`: nhận `OK` với payload giải mã ra đúng `Hello` đã truyền cho `Driver::new`; máy không nhận `Request` nào.
   7. Bật `stop` khi không có kết nối nào: `run` trả `Ok(())` trong vòng 1 giây.
+  8. Huỷ `Driver` khi 64 kết nối còn mở và mỗi kết nối còn một lệnh đọc đang chờ, rồi client gửi thêm dữ liệu vào các kết nối đó. Lặp 100 lần: không treo, không hoảng loạn. Chú thích `// SAFETY:` ở chỗ nộp lệnh nêu rõ điều gì giữ bộ đệm sống trong trường hợp này.
 - **Bất biến liên quan:** INV-22.
 - **Review:** bắt buộc (có `unsafe`).
 - **Phụ thuộc:** T-2.7.
@@ -366,7 +371,7 @@ impl<M: Machine> Driver<M> {
 
 - **Mục tiêu:** Phần còn lại của lớp điều khiển ở chặng này: mốc `WakeAt`, giới hạn request chưa trả lời, trình tự dừng, lỗi chết, và các lời gọi `libc` bọc thành hàm an toàn.
 - **Đọc trước:** `architecture.md` mục 3, 4.2, 4.3, 16, 17; `protocol.md` mục 5.
-- **Chạm file:** `crates/emberkv-uring/src/sys.rs`, `crates/emberkv-uring/src/driver.rs`, `crates/emberkv-uring/src/conn.rs`, `crates/emberkv-uring/tests/flow.rs`.
+- **Chạm file:** `crates/emberkv-uring/src/sys.rs`, `crates/emberkv-uring/src/driver.rs`, `crates/emberkv-uring/src/conn.rs`, `crates/emberkv-uring/tests/flow.rs`, `crates/emberkv-uring/tests/signal.rs`.
 - **Hợp đồng:**
 
 ```rust
@@ -381,7 +386,7 @@ pub fn stop_flag() -> std::io::Result<&'static std::sync::atomic::AtomicBool>;
   - Từ việc này `Driver` lấy `Time` từ `sys::now`.
   - Hẹn giờ: sau một `Action::WakeAt { mono_ns }`, vòng lặp thức dậy không muộn hơn mốc sớm nhất đang chờ và gọi `tick`.
   - Dồn ứ: một kết nối có `CONN_PENDING_MAX` request chưa trả lời thì `Driver` ngừng đọc kết nối đó, và đọc tiếp khi con số này giảm. Một request là "chưa trả lời" khi nó đã được đưa vào máy mà byte cuối của response chưa được ghi vào socket.
-  - Dừng: khi `stop` bật, đưa `Event::Shutdown` vào máy, chạy tiếp tới khi nhận `Action::Stopped`, rồi `run` trả `Ok(())`.
+  - Dừng: khi `stop` bật, đưa `Event::Shutdown` vào máy, chạy tiếp tới khi nhận `Action::Stopped`, rồi `run` trả `Ok(())`. Tín hiệu tới giữa lúc ring đang chờ làm lời gọi chờ trả `EINTR`; `run` không được trả `Err` vì chuyện đó (`architecture.md` mục 16).
   - `Action::Fatal`: `run` trả `Err` kèm lý do.
 - **Nghiệm thu:**
   1. Máy giả trả payload 8 KiB cho mỗi request, để bộ đệm socket đầy. Một kết nối gửi 2 000 request mà không đọc trả lời: số request máy đã nhận không bao giờ vượt số response đã ghi xong cộng `CONN_PENDING_MAX`. Khi client đọc, phần còn lại được xử lý và client nhận đủ 2 000 trả lời.
@@ -389,7 +394,7 @@ pub fn stop_flag() -> std::io::Result<&'static std::sync::atomic::AtomicBool>;
   3. Bật `stop` khi không có kết nối nào: máy nhận `Event::Shutdown`, và `run` trả `Ok(())` trong vòng 1 giây sau khi máy phát `Stopped`.
   4. Máy giả phát `Action::Fatal { reason }`: `run` trả `Err`, và thông báo lỗi chứa `reason`.
   5. `sys::now` gọi hai lần liên tiếp: `mono_ns` không giảm; `wall_s` lệch không quá 1 giây so với `std::time::SystemTime`.
-  6. Sau `sys::stop_flag`, một `SIGTERM` gửi tới chính tiến trình test bật cờ, và tiến trình không bị giết. Gọi `stop_flag` lần hai trả cùng một cờ.
+  6. Sau `sys::stop_flag`, một `SIGTERM` gửi tới chính tiến trình test bật cờ, và tiến trình không bị giết. Gọi `stop_flag` lần hai trả cùng một cờ. Với một `Driver` đang chạy mà không có sự kiện nào, `SIGTERM` làm `run` trả `Ok(())`, không phải `Err`. Cờ dừng dùng chung cho cả tiến trình và không tắt lại được, nên mọi phép thử có gửi tín hiệu nằm trong một test duy nhất, ở một file test riêng (`crates/emberkv-uring/tests/signal.rs`).
 - **Bất biến liên quan:** INV-22.
 - **Review:** bắt buộc (có `unsafe`).
 - **Phụ thuộc:** T-2.8.

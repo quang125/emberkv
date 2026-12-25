@@ -83,7 +83,7 @@ Chặng này dựng chính bộ cổng, nên vài bước của vòng lặp vi�
   - Phụ thuộc giữa các crate đúng sơ đồ ở `architecture.md` mục 3. Phần sơ đồ ghi "từ chặng 9" chưa thêm. Chưa thêm thư viện ngoài nào.
   - `crates/emberkv-core/src/lib.rs` có `#![forbid(unsafe_code)]`. `crates/emberkv-server/src/lib.rs` và `crates/emberkv-server/src/main.rs` cũng vậy.
   - `[workspace.lints]` bật `clippy::all` ở mức cảnh báo; mọi crate kế thừa.
-  - `[profile.release]` có `debug = true` và `overflow-checks = true`.
+  - `[profile.release]` có `debug = true` và `overflow-checks = true`. `[profile.dev]` có `opt-level = 1`: `cargo test` chạy trước mỗi commit, và nhiều test ở chặng 1, 2 tính CRC hàng trăm MB.
   - `.gitignore` có `target/`, `*.dat`, `data/`, `traces/`.
   - `Cargo.lock` được commit.
 - **Nghiệm thu:**

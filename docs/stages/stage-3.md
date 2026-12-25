@@ -179,7 +179,7 @@ impl D0Log {
   6. DELETE key không tồn tại: trả `OK`, và vẫn có bản ghi xoá trong D0.
   7. PUT nhóm cache và PUT nhóm bền cùng chuỗi key: hai GET trả hai value khác nhau.
   8. Kết nối đóng khi PUT bền đang chờ: không có `Reply`; GET từ kết nối khác sau đó thấy value mới.
-  9. Số segment SSD rỗi không lớn hơn `RESERVE_PUT`: PUT bền nhận `ERR_FULL` ngay, không bản ghi nào được nối và LSN kế tiếp không đổi; DELETE bền vẫn được nhận và trả `OK`. Số rỗi không lớn hơn `RESERVE_DELETE`: DELETE bền cũng nhận `ERR_FULL`. Sau mỗi `ERR_FULL`, khoá được nhả và lệnh kế tiếp trên key đó chạy được.
+  9. Số segment SSD rỗi không lớn hơn `RESERVE_PUT`: PUT bền nhận `ERR_FULL` ngay, không bản ghi nào được nối và LSN kế tiếp không đổi; DELETE bền vẫn được nhận và trả `OK`. Số rỗi không lớn hơn `RESERVE_DELETE`: DELETE bền cũng nhận `ERR_FULL`. Mỗi lần như vậy `full_ssd` tăng 1. Sau mỗi `ERR_FULL`, khoá được nhả và lệnh kế tiếp trên key đó chạy được.
   10. PUT bền với `ttl_s = 5`: sau 5 giây GET trả `NOT_FOUND`.
   11. RAM hết chỗ cho ảnh D0: PUT bền cần mở segment mới nhận `ERR_FULL`; LSN kế tiếp không đổi; khoá được nhả.
   12. PUT bền K đang chờ `SyncDone`. PUT bền thứ hai trên K với `ttl_s = 10` tới lúc `wall_s = 1000` và xếp hàng. Đồng hồ nhảy 100 giây rồi `SyncDone` về: bản ghi của lệnh thứ hai có `expire_at = 1010`, và GET lúc 1101 trả `NOT_FOUND`.
@@ -202,8 +202,8 @@ impl D0Log {
   3. Chạy lại D0 theo đúng luật ở `formats.md` mục 7.6. Ở chặng này không có checkpoint: điểm chạy lại là offset 64 của `d0_first_seg`, `chain_seq` mong đợi là 1, LSN mong đợi đầu tiên là 1, và `prev_epoch` ban đầu là 0. Mỗi segment của chuỗi được đọc bằng một `Read` 1 MiB. Luật đó quyết định bản ghi nào được nhận, khi nào nhảy tới đầu khối kế, và việc luôn xét `next_seg` khi hết một segment. Không có chặn trên cho `epoch` của bản ghi.
   4. Mỗi bản ghi được nhận được áp dụng theo thứ tự, như bước xác minh và cài đặt của PUT hoặc DELETE bền nhưng không commit và không trả lời ai (`architecture.md` mục 13.2): PUT thì thay hoặc chèn ô; bản ghi xoá thì gỡ ô; bản ghi đã hết hạn thì chỉ gỡ bản cũ.
   5. Mỗi segment D0 đọc lên được giữ làm ảnh.
-  6. Đuôi D0 khi có ít nhất một bản ghi được nhận: gọi `e` là vị trí kết thúc của bản ghi được nhận cuối cùng, trong segment `S`. Đuôi là `round_up(e, BLOCK)`, tức chính `e` nếu `e` đã là bội của `BLOCK`. `S` thành `Open` với `fill = flushed = durable = đuôi`. Segment đặt trước là `next_seg` trong phần đầu của `S`; nội dung đang có trên đĩa của segment đó bị bỏ qua và sẽ bị ghi đè. Nếu đuôi bằng `SEG_SIZE` thì `S` thành `Sealed`, và đuôi là offset 64 của segment đặt trước; segment này được mở mới ở lần nối đầu tiên với `chain_seq` kế tiếp.
-  7. Đuôi D0 khi không bản ghi nào được nhận: đuôi là điểm chạy lại. Phần đầu của `d0_first_seg` hợp lệ với `chain_seq = 1` thì giữ nguyên phần đầu và `next_seg` của nó: segment thành `Open` với `fill = 64`, `flushed = 0`, và segment `next_seg` thành `Reserved`. Phần đầu không hợp lệ thì segment thành `Reserved` và được mở mới ở lần nối đầu tiên với `chain_seq = 1`. Cả hai trường hợp, khối 0 của segment xuống đĩa cùng commit đầu tiên.
+  6. Đuôi D0 khi có ít nhất một bản ghi được nhận: gọi `e` là vị trí kết thúc của bản ghi được nhận cuối cùng, trong segment `S`. Đuôi là `round_up(e, BLOCK)`, tức chính `e` nếu `e` đã là bội của `BLOCK`. `S` thành `Open` với `fill = flushed = durable = đuôi`. Segment đặt trước là `next_seg` trong phần đầu của `S`; nội dung đang có trên đĩa của segment đó bị bỏ qua và sẽ bị ghi đè. Mọi byte của ảnh `S` từ `e` tới hết segment được đặt về 0, để phần đệm của các commit sau không mang byte cũ còn sót trên đĩa. Nếu đuôi bằng `SEG_SIZE` thì `S` thành `Sealed`, và đuôi là offset 64 của segment đặt trước; segment này được mở mới ở lần nối đầu tiên với `chain_seq` kế tiếp.
+  7. Đuôi D0 khi không bản ghi nào được nhận: đuôi là điểm chạy lại. Phần đầu của `d0_first_seg` hợp lệ với `chain_seq = 1` thì giữ nguyên phần đầu và `next_seg` của nó: segment thành `Open` với `fill = 64`, `flushed = 0`, ảnh của nó được đặt về 0 từ offset 64 trở đi, và segment `next_seg` thành `Reserved`. Phần đầu không hợp lệ thì segment thành `Reserved` và được mở mới ở lần nối đầu tiên với `chain_seq = 1`. Cả hai trường hợp, khối 0 của segment xuống đĩa cùng commit đầu tiên.
   8. `next_lsn` bằng LSN được nhận cuối cộng 1, hoặc 1 nếu không bản ghi nào được nhận. Bộ đếm `seg_seq` kế tiếp bằng giá trị lớn nhất giữa 1 và `seg_seq` lớn nhất gặp trong mọi phần đầu segment đã đọc cộng 1.
   9. Dựng lại bảng segment theo `architecture.md` mục 13.5: các segment D0 đã đi qua là `Sealed`; segment chứa đuôi là `Open`; segment đặt trước của nó là `Reserved` cho D0. Mọi segment SSD không thuộc chuỗi D0 và không phải segment đặt trước của nó là `Free`, kèm `Trim`; các dải liền nhau theo `seg_id` tăng dần được gộp thành một `Trim`. Segment dựng lại lúc mở kho có `bad = false`, `reserve_at_alloc = 0`, `free_at_alloc = NONE_U32`.
   10. Epoch của lần chạy mới bằng `max(epoch trong superblock được chọn, epoch lớn nhất gặp khi chạy lại) + 1`. "Gặp" tính mọi phần đầu segment hợp lệ và mọi bản ghi hợp lệ đã đọc, kể cả bản ghi không được nhận. Lõi gọi `SegTab::set_epoch` với giá trị này và dựng `D0Log` bằng `D0Log::resume`, hoặc bằng `D0Log::new` khi `d0_first_seg` chưa có phần đầu hợp lệ.
@@ -231,7 +231,7 @@ impl D0Log {
   13. Bản ghi kết thúc đúng ở bội của `BLOCK`; mở lại; ghi tiếp; crash; mở lại: đủ dữ liệu.
   14. Bản ghi được nhận cuối nằm ở khối cuối của một segment: sau khi mở lại, segment đó là `Sealed`; lệnh bền kế tiếp mở segment đặt trước của nó và ghi ở offset 64; crash rồi mở lại: đủ dữ liệu.
   15. Superblock A bị làm hỏng bằng `SimDisk::poke`: `Read` tại offset 0 được phát đúng hai lần (lần đầu và một lần đọc lại), rồi kho mở bằng bản B.
-  16. Mỗi lần mở kho thành công, `epoch` trong superblock mới bằng `epoch` cũ cộng 1. Ngay khi `phase()` trả `Ready`, vùng của superblock đó đã bền (`is_stable`). Bản ghi ghi sau đó mang epoch mới.
+  16. Khi superblock mới nhất còn nguyên, `epoch` ghi ở mỗi lần mở kho bằng `epoch` cũ cộng 1 (nghiệm thu 17 là trường hợp còn lại). Ngay khi `phase()` trả `Ready`, vùng của superblock đó đã bền (`is_stable`). Bản ghi ghi sau đó mang epoch mới.
   17. Sau một lần chạy đã ghi bản ghi với epoch `e + 1`, làm hỏng superblock mới nhất bằng `poke`: lần mở kế chọn bản cũ (epoch `e`), vẫn nhận các bản ghi mang `e + 1`, và ghi superblock mới với epoch `e + 2`.
   18. Bảng segment sau khôi phục: các segment D0 đã đi qua là `Sealed`, segment chứa đuôi là `Open`, segment đặt trước của nó là `Reserved`, mọi segment SSD khác là `Free`. Các segment `Free` nhận `Trim`, mỗi dải liền nhau một hành động. Mọi segment dựng lại có `bad = false`, `reserve_at_alloc = 0`, `free_at_alloc = NONE_U32`.
   19. Trong `action_log`, `Sync` của superblock đứng sau lần `step` đã hoàn tất `Write` của nó, và không `Reply` nào khác `ERR_NOT_READY` xuất hiện trước khi `Sync` đó hoàn tất.
@@ -240,6 +240,7 @@ impl D0Log {
   22. Sau mỗi kịch bản trên, `check_invariants` qua, với `SimDisk` của `Harness` làm `DiskView`.
   23. `STATS` có `ssd_bytes_ckpt` và `recover_replayed` ở đúng vị trí trong bảng. Sau nghiệm thu 2, `recover_replayed` bằng 1 000.
   24. `Shard::open` với `ram_only = false` và `ram_segs = RAM_SEGS_MIN_SSD - 1` phát `Fatal`.
+  25. Lô cuối dài nhiều khối bị rách lỗ chỗ, để lại byte cũ khác 0 sau đuôi. Mở lại, ghi một lệnh bền và để nó được xác nhận: đọc khối của lệnh đó trên đĩa giả, mọi byte từ cuối bản ghi tới hết khối đều bằng 0.
 - **Bất biến liên quan:** INV-1, INV-6, INV-10, INV-11, INV-16, INV-19, INV-23.
 - **Review:** bắt buộc.
 - **Phụ thuộc:** T-3.3.
@@ -248,7 +249,7 @@ impl D0Log {
 
 - **Mục tiêu:** Bộ mô phỏng gây crash trên shard thật ở mọi thời điểm và kiểm lời hứa của nhóm bền.
 - **Đọc trước:** `sim.md` mục 2, 3, 4, 6.2, 6.4, 6.7, 7, 8, 10; `invariants.md` nhóm C; `docs/stages/stage-1.md` T-1.9.
-- **Chạm file:** `crates/emberkv-sim/src/runner.rs`, `crates/emberkv-sim/src/scenario.rs`, `crates/emberkv-sim/src/workload.rs`, `crates/emberkv-sim/tests/stage3_runner.rs`, `crates/emberkv-sim/mutants/T-3.5-a.patch` đến `T-3.5-f.patch`.
+- **Chạm file:** `crates/emberkv-sim/src/disk.rs`, `crates/emberkv-sim/src/runner.rs`, `crates/emberkv-sim/src/scenario.rs`, `crates/emberkv-sim/src/workload.rs`, `crates/emberkv-sim/tests/stage3_runner.rs`, `crates/emberkv-sim/mutants/T-3.5-a.patch` đến `T-3.5-f.patch`.
 - **Hợp đồng:**
   - Việc gây crash và mở lại trong `Runner` đã có từ T-1.9. Việc này mở rộng nó cho shard thật có file:
     - `run_seed` dựng `Shard` cho kịch bản `durable-basic`. Trước lần mở đầu tiên, nó thực hiện các hành động của `format` trên `SimDisk`, chờ từng hành động hoàn tất. Hàm mở máy gọi `Shard::open` với `ram_only = false`.
@@ -256,12 +257,14 @@ impl D0Log {
     - Máy phát `Fatal` trong lúc mở lại sau một lần crash (từ lúc mở máy tới khi `Ready`): lần chạy trượt với ID `INV-19`, không phải nhãn `FATAL`. Kho phải mở lại được từ những gì đã bền.
     - Phép kiểm superblock của INV-19 (`sim.md` mục 3): trước mỗi crash và sau mỗi `SyncDone`, `Runner` giải mã hai superblock trên phần đã bền và đòi ít nhất một bản hợp lệ. Một bản được tính khi cả 4096 byte của nó đã bền (`is_stable`) và nó giải mã đúng. Phép kiểm bắt đầu khi hai superblock của `format` đã bền.
   - INV-10 do `SimDisk` tự kiểm (`sim.md` mục 3). `Runner` không đánh dấu vùng nào.
+  - `SimDisk` thêm `pub fn trim_noop(&mut self, offset: u64, len: u64)`: chỉ gỡ dấu INV-10 của vùng, giữ nguyên nội dung và danh sách lần ghi chưa bền. `Runner` gọi nó thay cho `trim` theo xác suất của kịch bản (`sim.md` mục 4). Từ `durable-basic` trở đi, mọi kịch bản có đĩa đều bật lỗi này.
   - Kịch bản `durable-basic`:
     - máy là `Shard` có file, với `shard_id = 0`, `nshards = 1`, `ram_segs = 32`, 256 segment SSD, `nbuckets = 64`, và `hash_seed` cố định của bảng key ép trùng tag ở `crates/emberkv-sim/src/workload.rs`;
     - 50% lệnh nhóm bền, 50% lệnh nhóm cache; có DELETE ở cả hai nhóm;
     - value phần lớn từ 2 đến 8 KiB, để segment D0 quay vòng thường xuyên;
     - mỗi lần chạy có 1 đến 5 lần crash; `CrashProfile` có cả mất lần ghi, rách phần đầu, rách lỗ chỗ và áp trọn;
     - chế độ ép lô vắt: khi một lô commit có `Write` vào hai segment khác nhau, `Runner` gây crash trước khi `SyncDone` của lô đó về, theo xác suất của kịch bản;
+    - chế độ crash đôi: sau một lần crash do chế độ ép lô vắt, với xác suất từ một nửa trở lên, workload chỉ gửi từ 1 đến 8 lệnh bền, chờ chúng được xác nhận, rồi `Runner` crash lần nữa. Bản ghi cũ còn sót chỉ có LSN đúng bằng LSN mong đợi trong tình huống này, nên không có chế độ này thì lỗi cấy `T-3.5-f` gần như không bao giờ bị bắt;
     - các tham số còn lại như `cache-ram`: số key, TTL, đồng hồ nhảy, ép trùng tag, đóng và mở kết nối, lệnh cố ý sai;
     - số bước mỗi seed được chọn sao cho chuỗi D0 dài từ ba segment trở lên mà RAM không hết chỗ cho ảnh D0.
   - Việc này đổi `DEFAULT_SCENARIO` trong `crates/emberkv-sim/src/scenario.rs` thành `durable-basic`, trong cùng commit.
@@ -271,10 +274,10 @@ impl D0Log {
 |---|---|---|
 | `T-3.5-a.patch` | Trả `OK` ngay sau `WriteDone`, trước `SyncDone` | `INV-17, INV-1` |
 | `T-3.5-b.patch` | Commit ghi lại khối cuối của lô trước thay vì bắt đầu khối mới | `INV-10` |
-| `T-3.5-c.patch` | Khi chạy lại, sau một bản ghi không được nhận ở giữa khối, đọc tiếp tại `p + total_len` đọc được thay vì nhảy tới đầu khối kế | `INV-1, INV-6` |
+| `T-3.5-c.patch` | Khi chạy lại, sau một bản ghi không được nhận ở giữa khối, đọc tiếp tại `p + total_len` đọc được thay vì nhảy tới đầu khối kế | `INV-1, INV-6, INV-11` |
 | `T-3.5-d.patch` | Cài đặt ô trước khi commit xong | `INV-18` |
 | `T-3.5-e.patch` | Bỏ kiểm LSN liên tiếp khi chạy lại | `INV-11` |
-| `T-3.5-f.patch` | Chạy lại bỏ kiểm `epoch` | `INV-1, INV-6` |
+| `T-3.5-f.patch` | Chạy lại bỏ kiểm `epoch` | `INV-11, INV-1, INV-6` |
 
 - **Nghiệm thu:**
   1. `emberkv-sim --seeds 0..5000 --scenario durable-basic` in dòng cuối `PASS 5000`.
@@ -282,7 +285,8 @@ impl D0Log {
   3. `scripts/sim.sh quick` in `SIM OK` với `DEFAULT_SCENARIO` mới: 200 seed `durable-basic`, mỗi seed chạy hai lần cho cùng `digest`, kể cả qua các lần crash.
   4. Một máy giả ghi đè cả hai superblock bằng byte rác rồi `Sync`: lần chạy trượt với `INV-19`.
   5. Một máy giả phát `Fatal` khi được mở lại sau crash: dòng `FAIL` có `inv=INV-19`. Máy giả phát `Fatal` giữa lúc chạy bình thường: nhãn vẫn là `FATAL`.
-  6. Một máy giả đếm số lần `check_invariants` bị gọi: sau mỗi lần mở lại có một lần gọi ngay khi nó sang `Ready`, trước GET đầu tiên của lượt quan sát.
+  6. `trim_noop` trên một vùng đã ghi và đã bền: `read` vẫn thấy dữ liệu cũ, và `submit_write` vào vùng đó được nhận.
+  7. Một máy giả đếm số lần `check_invariants` bị gọi: sau mỗi lần mở lại có một lần gọi ngay khi nó sang `Ready`, trước GET đầu tiên của lượt quan sát.
 - **Bất biến liên quan:** INV-1, 4, 6, 10, 11, 13, 17, 18, 19.
 - **Review:** bắt buộc.
 - **Phụ thuộc:** T-3.4.
@@ -315,5 +319,6 @@ impl D0Log {
 ## Rủi ro và điều cần người quyết
 
 - **Đây là chặng dễ sinh lỗi mất dữ liệu nhất.** Khi đóng chặng, người nên đọc `commit.rs` và `recover.rs`, và dùng prompt P8 cho "đường ghi nhóm bền" và "khôi phục sau crash".
+- **Lỗi cấy khó bắt.** Trong một mô hình thử của riêng phần log, việc bỏ kiểm `epoch` chỉ lộ ra ở khoảng 1 đến 2 phần trăm số seed, và chỉ khi có chế độ crash đôi. Nếu `scripts/mutants.sh T-3.5` không bắt được một lỗi thì tăng xác suất của hai chế độ ép lô vắt và crash đôi, không tăng số seed và không bỏ lỗi cấy.
 - **Lãng phí chỗ do đệm.** Mỗi commit đệm tới hết khối. Với tải nhẹ, phần lớn D0 là byte đệm. Đây là cái giá đã chấp nhận; bộ dọn ở chặng 7 thu lại.
 - **Ảnh D0 chiếm RAM.** Giới hạn tạm của chặng này. Đừng tối ưu; chặng 4 gỡ nó.

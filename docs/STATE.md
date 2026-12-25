@@ -6,8 +6,8 @@ File này là nơi duy nhất ghi "đang ở đâu". Agent sửa file này theo 
 
 | Mục | Giá trị |
 |---|---|
-| Chặng đang mở | 0 |
-| Chặng đã đóng | 0 |
+| Chặng đang mở | 1 |
+| Chặng đã đóng | 1 |
 
 Ô "Chặng đang mở" giữ số chặng vừa đóng cho tới khi chặng sau được mở. Ô "Chặng đã đóng" ghi số chặng đã đóng gần nhất. Hai ô bằng nhau nghĩa là chưa có chặng nào đang mở. Trạng thái spec của một chặng nằm ở dòng đầu của `docs/stages/stage-N.md`.
 
@@ -19,11 +19,16 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 
 | Việc | Trạng thái | Ghi chú |
 |---|---|---|
-| T-0.1 | DONE | `docs/reports/env.md`: 14/14 dòng đạt |
-| T-0.2 | DONE | |
-| T-0.3 | DONE | ĐẠT ở review lần 10; NÊN SỬA đã sửa |
-| T-0.4 | DONE | check.sh, sim.sh (ở chặng 0 chỉ chạy --regressions), bench.sh, regressions.txt |
-| T-0.5 | DONE | README mục Chạy cổng, docs/bugs/ |
+| T-1.1 | DONE | ĐẠT ở review lần 1; NÊN SỬA đã sửa |
+| T-1.2 | DONE | XXH64 và CRC32C tự viết, Class, KeyHash, giới hạn key và value |
+| T-1.3 | DONE | consts.rs, types.rs: Addr, Slot, Stream |
+| T-1.4 | DONE | api.rs: Op, Event, Action, IoBuf, Machine, DiskView |
+| T-1.5 | DONE | rng.rs (xoshiro256**), clock.rs, queue.rs |
+| T-1.6 | DONE | ĐẠT ở review lần 3; NÊN SỬA đã sửa |
+| T-1.7 | DONE | ĐẠT ở review lần 5 (4 lần sửa, vượt quy tắc dừng; người điều phối cho làm tiếp); NÊN SỬA đã sửa |
+| T-1.8 | DONE | ĐẠT ở review lần 3; NÊN SỬA đã sửa |
+| T-1.9 | DONE | ĐẠT ở review lần 2; NÊN SỬA đã sửa |
+| T-1.10 | DONE | cli.rs: --seed, --seeds, --regressions, --jobs (worker processes), PANIC; sim.sh quick and full |
 
 ## Bug đang mở
 
@@ -34,9 +39,10 @@ Chưa có.
 Agent ghi vào đây khi tài liệu thiếu hoặc mâu thuẫn (luật R8), và khi người đồng ý sửa spec giữa chặng. Câu trả lời của người được ghi ngay dưới câu hỏi.
 
 - **Trước khi mở chặng 3:** người phải xác nhận tài liệu của chặng 3 trở đi đã qua lượt soát cuối (có thể có bản cập nhật cho `docs/architecture.md`, `docs/formats.md` và `docs/stages/stage-3.md` đến `stage-9.md`). Chặng 0, 1, 2 không phụ thuộc điều này.
-  Trả lời: chưa có.
+  Trả lời (người, 2026-12-25): đã gộp bản cập nhật 2026-12-25, tài liệu chặng 3 trở đi đã qua lượt soát cuối.
 - **Ai chạy các bước của người ở chặng 0 đến 2?** (P0, 2026-12-25)
   Trả lời (người): Agent được uỷ quyền tự mở, duyệt spec và đóng chặng 0, 1, 2. Việc có "Review: bắt buộc" được soát bởi một agent con có ngữ cảnh mới, theo đúng mục 5 "review T-N.x". Agent chỉ dừng hỏi khi tài liệu thiếu hoặc mâu thuẫn (R8), khi cần thư viện mới, nới bất biến hay đổi định dạng hoặc giao thức, hoặc khi cổng không qua sau ba lần sửa. Không mở chặng 3.
+- T-2.6: chuyển các test nhiều sự kiện của T-2.4 (Rig) sang Harness trong crates/emberkv-sim/tests/ khi mở chặng 2 (quyết định của người điều phối ở review T-2.4 lần 2)
 
 ## Bộ đếm ID
 
