@@ -21,8 +21,8 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 |---|---|---|
 | T-3.1 | DONE | ĐẠT ở review lần 1; NÊN SỬA đã sửa |
 | T-3.2 | DONE | ĐẠT ở review lần 1 (chung báo cáo review-T-3.1.md) |
-| T-3.3 | TODO | |
-| T-3.4 | TODO | |
+| T-3.3 | DONE | ĐẠT ở review lần 1 |
+| T-3.4 | DONE | ĐẠT ở review lần 1 (chung báo cáo review-T-3.3.md); phát hiện 1 thành D-24 |
 | T-3.5 | TODO | |
 | T-3.6 | TODO | |
 
