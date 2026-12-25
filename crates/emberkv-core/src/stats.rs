@@ -46,6 +46,8 @@ stats_fields! {
     hit_ram_cache,
     /// Durable GETs answered with a value from RAM.
     hit_ram_durable,
+    /// Durable GETs answered with a value after a read of the SSD.
+    hit_ssd_durable,
     /// Cache GETs answered with `NOT_FOUND`.
     miss_cache,
     /// Durable GETs answered with `NOT_FOUND`.
@@ -80,6 +82,18 @@ stats_fields! {
     commit_records,
     /// Zero bytes that fill the last block of each write of those commits.
     commit_pad_bytes,
+    /// `Read` actions issued for GET, re-reads included.
+    ssd_reads_get,
+    /// `Read` actions issued to verify durable writes, re-reads included.
+    ssd_reads_verify,
+    /// `Read` actions issued by background work (from stage 5).
+    ssd_reads_bg,
+    /// Re-reads after a read that failed or returned a record that is not valid.
+    read_retries,
+    /// Records still not valid after the re-read.
+    err_corrupt,
+    /// Reads that still returned an error after the re-read.
+    err_read,
     /// Current value: index slots in use.
     index_used_slots,
     /// Current value: overflow buckets in a chain.
@@ -88,6 +102,9 @@ stats_fields! {
     index_bytes,
     /// D0 records replayed when the store was opened.
     recover_replayed,
+    /// `Read` actions issued to verify replayed records when the store was
+    /// opened, re-reads included.
+    recover_verify_reads,
 }
 
 impl Stats {
@@ -107,9 +124,9 @@ impl Stats {
 mod tests {
     use super::*;
 
-    /// Names of the table in `docs/architecture.md` section 19 up to stage 3,
+    /// Names of the table in `docs/architecture.md` section 19 up to T-4.2,
     /// in table order, written out by hand.
-    const NAMES: [&str; 29] = [
+    const NAMES: [&str; 37] = [
         "get_cache",
         "get_durable",
         "put_cache",
@@ -118,6 +135,7 @@ mod tests {
         "delete_durable",
         "hit_ram_cache",
         "hit_ram_durable",
+        "hit_ssd_durable",
         "miss_cache",
         "miss_durable",
         "client_bytes_cache",
@@ -135,10 +153,17 @@ mod tests {
         "commits",
         "commit_records",
         "commit_pad_bytes",
+        "ssd_reads_get",
+        "ssd_reads_verify",
+        "ssd_reads_bg",
+        "read_retries",
+        "err_corrupt",
+        "err_read",
         "index_used_slots",
         "index_overflow_buckets",
         "index_bytes",
         "recover_replayed",
+        "recover_verify_reads",
     ];
 
     #[test]
@@ -158,27 +183,35 @@ mod tests {
             delete_durable: 6,
             hit_ram_cache: 7,
             hit_ram_durable: 8,
-            miss_cache: 9,
-            miss_durable: 10,
-            client_bytes_cache: 11,
-            client_bytes_durable: 12,
-            ssd_bytes_d0: 13,
-            ssd_bytes_ckpt: 14,
-            segs_opened: 15,
-            segs_freed: 16,
-            segs_free: 17,
-            ram_segs_used: 18,
-            full_ssd: 19,
-            ram_drop_cold: 20,
-            ram_drop_expired: 21,
-            ram_to_hot: 22,
-            commits: 23,
-            commit_records: 24,
-            commit_pad_bytes: 25,
-            index_used_slots: 26,
-            index_overflow_buckets: 27,
-            index_bytes: 28,
-            recover_replayed: 29,
+            hit_ssd_durable: 9,
+            miss_cache: 10,
+            miss_durable: 11,
+            client_bytes_cache: 12,
+            client_bytes_durable: 13,
+            ssd_bytes_d0: 14,
+            ssd_bytes_ckpt: 15,
+            segs_opened: 16,
+            segs_freed: 17,
+            segs_free: 18,
+            ram_segs_used: 19,
+            full_ssd: 20,
+            ram_drop_cold: 21,
+            ram_drop_expired: 22,
+            ram_to_hot: 23,
+            commits: 24,
+            commit_records: 25,
+            commit_pad_bytes: 26,
+            ssd_reads_get: 27,
+            ssd_reads_verify: 28,
+            ssd_reads_bg: 29,
+            read_retries: 30,
+            err_corrupt: 31,
+            err_read: 32,
+            index_used_slots: 33,
+            index_overflow_buckets: 34,
+            index_bytes: 35,
+            recover_replayed: 36,
+            recover_verify_reads: 37,
         };
         let text = s.render();
         assert!(text.ends_with('\n'));
