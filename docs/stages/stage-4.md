@@ -386,11 +386,11 @@ pub struct OpenedStore { pub file: File, pub cfg: ShardConfig, pub hello: Hello 
   - **`format`, theo thứ tự:**
     1. Tính `ssd_segs = floor(shard_gb × GiB / SEG_SIZE)` và `nbuckets = ceil(max_keys / SLOTS_PER_BUCKET)`. `ssd_segs` bằng 0 hoặc lớn hơn `MAX_SSD_SEGS`, `nbuckets` bằng 0 hoặc quá `u32`: báo lỗi. Bước này xong trước khi đụng tới file nào.
     2. Tạo thư mục nếu chưa có. Có bất kỳ `shard-*.dat` nào mà thiếu `--force`: mã 1, không đổi gì.
-    3. `--force`: mở và `try_lock` từng file cũ, thử lại tới `RETRY_FOR`; không được thì báo kho đang được dùng, mã 1, không xoá gì. Khoá được hết thì mới xoá.
-    4. Tạo file bằng `create_new`, `try_lock` nó, `sys::allocate` đúng `SEG_BASE + ssd_segs × SEG_SIZE` byte. File mở theo cách thường, không cần `O_DIRECT`.
+    3. `--force`: mở và `try_lock` từng file cũ, thử lại tới `RETRY_FOR`; sau khi có khoá thì so `(dev, ino)` của file đang mở với của đường dẫn, khác nhau thì mở và khoá lại trong cùng hạn. Hết hạn thì báo kho đang được dùng, mã 1, không xoá gì. Khoá và kiểm được hết thì mới xoá hết các file cũ, rồi đóng chúng để trả khối đĩa trước khi tạo kho mới.
+    4. Xoá file tạm cũ còn sót từ một lần `format` bị giết nếu khoá được nó (bỏ qua nếu không khoá được). Tạo file tạm trong cùng thư mục với tên không khớp `shard-*.dat` bằng `create_new` (quyền `0600`), `try_lock` nó, `sys::allocate` đúng `SEG_BASE + ssd_segs × SEG_SIZE` byte. File mở theo cách thường, không cần `O_DIRECT`.
     5. Gọi `superblock::format`, thực hiện từng hành động bằng `write_all_at` và `sync_all`, theo thứ tự.
-    6. `sync_all` file, rồi `sync_all` thư mục. Chỉ sau đó mới in "xong" và trả mã 0.
-    - Lỗi từ bước 4 trở đi: xoá file mình vừa tạo, mã 1.
+    6. `sync_all` file tạm, gắn tên thật bằng `std::fs::hard_link` (thất bại nếu tên đã tồn tại, không bao giờ thay thế; khoá gắn với inode nên vẫn được giữ), xoá tên tạm, rồi `sync_all` thư mục. Chỉ sau đó mới in "xong" và trả mã 0.
+    - Lỗi từ bước 4 trở đi: xoá file tạm trước khi nhả khoá, mã 1. `run` bỏ qua file tạm còn sót; một lần `format` sau sẽ xoá nó nếu khoá được.
   - **`store_id` và `hash_seed`** (D-24): 16 byte và 8 byte, đọc bằng **hai lần đọc riêng** từ `/dev/urandom` qua `std::fs::File` (không thêm dependency, R5). Không cái nào được suy ra từ cái kia, từ đồng hồ hay từ một bộ sinh của tiến trình: `hash_seed` được gửi cho client trong `HELLO`. Đọc thiếu hoặc lỗi thì `format` thất bại, không có đường lùi. `store_id` không bao giờ được in, ghi log, đưa vào thông báo lỗi, `HELLO` hay `STATS`. Test: hai lần `format` cho hai `store_id` và hai `hash_seed` khác nhau; đầu ra của `format`, `run` và `STATS` không chứa `store_id` ở dạng hex.
   - **`run --dir`, theo thứ tự** (một hạn `RETRY_FOR` chung cho bước 2 và 5):
     1. Liệt kê `shard-*.dat`. Không có file nào: báo chưa `format`.

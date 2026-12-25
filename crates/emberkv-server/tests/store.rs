@@ -23,11 +23,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use emberkv_buf::AlignedBuf;
 use emberkv_client::{Class, Client, Status};
+use emberkv_core::api::{Action, Event, ShardConfig};
 use emberkv_core::consts::{
-    BLOCK, MAX_SSD_SEGS, NONE_U32, RAM_SEGS_MIN_SSD, SB_SIZE, SEG_BASE, SEG_SIZE,
+    BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, MAX_SSD_SEGS, NONE_U32,
+    RAM_SEGS_MIN_SSD, SB_SIZE, SEG_BASE, SEG_SIZE,
 };
+use emberkv_core::shard::Shard;
 use emberkv_core::superblock::{decode_superblock, Superblock};
+use emberkv_core::types::Time;
 use emberkv_proto::{
     encode_request, parse_response, Hello, Opcode, Parsed, RequestFrame, PROTO_VER,
 };
@@ -344,6 +349,11 @@ fn format_makes_one_zeroed_file_of_the_exact_length_with_two_superblocks() {
     );
     // Everything but the two superblocks reads as 0.
     assert_zero(&file, SB_SIZE * 2, segs_len(SMALL_SEGS));
+    assert_eq!(
+        file.metadata().expect("stat").mode() & 0o777,
+        0o600,
+        "format must create files with mode 0600"
+    );
 
     let a = sb_at(&file, 0).expect("copy A");
     let b = sb_at(&file, SB_SIZE).expect("copy B");
@@ -471,6 +481,7 @@ fn force_replaces_the_store_with_a_new_zeroed_file_and_new_ids() {
     let file = File::open(dir.file()).expect("open");
     let meta = file.metadata().expect("stat");
     assert_ne!(meta.ino(), old_ino, "the old file was written over");
+    assert_eq!(meta.mode() & 0o777, 0o600, "forced file must be mode 0600");
     assert_eq!(meta.len(), segs_len(SMALL_SEGS));
     assert_zero(&file, SB_SIZE * 2, segs_len(SMALL_SEGS));
     let (a, b) = superblocks(&dir);
@@ -693,6 +704,82 @@ fn a_superblock_of_another_shard_than_the_file_name_is_refused() {
     fs::rename(dir.file(), shard_path(dir.path(), 1)).expect("rename");
     let reason = refusal(&dir, 64);
     assert!(reason.contains("shard 0"), "{reason}");
+}
+
+// Finding 2: `shard_id >= nshards` must be refused by both `check_store` and
+// `Shard::open` before anything is written.
+#[test]
+fn a_superblock_with_shard_id_at_or_above_nshards_is_refused() {
+    let dir = run_store_dir("open-shard-oob");
+    patch_superblocks(&dir.file(), |b| {
+        b[SB_AT_SHARD_ID..SB_AT_SHARD_ID + 2].copy_from_slice(&1u16.to_le_bytes());
+    });
+    let shard1 = shard_path(dir.path(), 1);
+    fs::rename(dir.file(), &shard1).expect("rename to shard-001.dat");
+    let reason = refusal(&dir, 64);
+    assert!(
+        reason.contains("shard_id 1") && reason.contains("1 shards"),
+        "{reason}"
+    );
+
+    let raw = fs::read(&shard1).expect("read shard file");
+    let cfg = ShardConfig {
+        shard_id: 1,
+        ram_segs: 64,
+        ram_only: false,
+        nshards: 1,
+        hash_seed: 0,
+        nbuckets: NBUCKETS,
+        ckpt_d0_bytes: CKPT_D0_BYTES,
+        ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
+        ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+    };
+    let now = Time {
+        mono_ns: 0,
+        wall_s: 1,
+    };
+    let mut actions = Vec::new();
+    let mut shard = Shard::open(cfg, now, &mut actions);
+    let mut fatal = false;
+    while let Some(action) = actions.first().cloned() {
+        actions.remove(0);
+        match action {
+            Action::Read { io, offset, len } => {
+                let mut buf = AlignedBuf::zeroed(len as usize).expect("aligned buf");
+                let from = offset as usize;
+                buf.as_mut_slice()
+                    .copy_from_slice(&raw[from..from + len as usize]);
+                shard.handle(
+                    now,
+                    Event::ReadDone {
+                        io,
+                        result: Ok(buf),
+                    },
+                    &mut actions,
+                );
+            }
+            Action::Write { .. } => {
+                panic!("Shard::open wrote to a store with shard_id >= nshards")
+            }
+            Action::Fatal { .. } => {
+                fatal = true;
+                break;
+            }
+            other => panic!("unexpected action {other:?}"),
+        }
+    }
+    assert!(
+        fatal,
+        "Shard::open must fail fatally for shard_id >= nshards"
+    );
+}
+
+#[test]
+fn open_store_ignores_a_leftover_temporary_file() {
+    let dir = run_store_dir("open-with-temp");
+    fs::write(dir.path().join(".shard-000-99999.tmp"), b"leftover").expect("write temp");
+    let _no_spawn = spawn_lock();
+    assert!(open_store(&store_args(dir.path(), RAM_SEGS_MIN_SSD)).is_ok());
 }
 
 #[test]
@@ -946,6 +1033,51 @@ fn a_second_run_and_format_force_find_the_store_in_use_and_the_first_server_is_n
     assert_eq!(format_cli(dir.path(), RUN_GB, &["--force"]).code, Some(0));
 }
 
+// BUG-2: `format --force` must not remove a replacement inode whose lock it
+// never held.
+#[test]
+fn force_refuses_when_the_file_is_replaced_and_locked_while_it_waits() {
+    let dir = TestDir::new("bug-2-toctou");
+    assert_eq!(format_cli(dir.path(), SMALL_GB, &[]).code, Some(0));
+    let f1 = File::open(dir.file()).expect("open inode 1");
+    f1.try_lock().expect("lock inode 1");
+    let ino1 = f1.metadata().expect("stat inode 1").ino();
+
+    let start = Instant::now();
+    let mut forced = spawn_piped(&format_args(dir.path(), SMALL_GB, &["--force"]));
+    thread::sleep(Duration::from_millis(300));
+
+    let replacement = dir.path().join("replacement");
+    let f2 = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&replacement)
+        .expect("create inode 2");
+    f2.try_lock().expect("lock inode 2");
+    let ino2 = f2.metadata().expect("stat inode 2").ino();
+    assert_ne!(ino1, ino2);
+    fs::rename(&replacement, dir.file()).expect("replace shard-000.dat with inode 2");
+    // Release inode 1 while `format --force` is waiting on its lock.
+    drop(f1);
+
+    let results = wait_exits(&mut [&mut forced], start);
+    let (code, took, err) = &results[0];
+    assert_eq!(*code, Some(1), "format --force must fail: {err}");
+    assert!(err.contains("in use"), "expected 'in use', got: {err}");
+    assert!(
+        *took >= LOCK_RETRY - Duration::from_millis(500),
+        "gave up after {took:?}, before the retry time"
+    );
+    assert_eq!(
+        fs::metadata(dir.file())
+            .expect("inode 2 must still be there")
+            .ino(),
+        ino2,
+        "inode 2 was replaced or deleted"
+    );
+}
+
 // Acceptance 4, second test.
 #[test]
 fn a_run_right_after_kill_9_under_write_load_opens_the_store_without_a_retry_by_the_caller() {
@@ -1160,7 +1292,8 @@ fn write_load(
                                 model.acked += 1;
                                 model.confirm(key, st);
                             }
-                            Status::ErrShuttingDown => model.maybe(key, st),
+                            // Finding 6 (INV-6): a rejected write must not take effect.
+                            Status::ErrShuttingDown => {}
                             other => panic!("a write was answered {other:?}"),
                         }
                     }

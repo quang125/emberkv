@@ -5,7 +5,7 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -50,6 +50,14 @@ const SB_PAIR_LEN: usize = 2 * SB_SIZE as usize;
 const SHARD_PREFIX: &str = "shard-";
 const SHARD_SUFFIX: &str = ".dat";
 
+/// Prefix and suffix of the temporary file `format` builds before linking it
+/// to its real name. Does not match `shard-*.dat`, so `run` ignores leftovers.
+const TEMP_PREFIX: &str = ".shard-";
+const TEMP_SUFFIX: &str = ".tmp";
+
+/// File mode of every shard file `format` creates.
+const SHARD_FILE_MODE: u32 = 0o600;
+
 /// The one shard this version runs (more come in stage 8).
 const ONLY_SHARD: u16 = 0;
 
@@ -60,6 +68,17 @@ pub fn shard_path(dir: &Path, shard_id: u16) -> PathBuf {
 
 fn shard_name(shard_id: u16) -> String {
     format!("{SHARD_PREFIX}{shard_id:03}{SHARD_SUFFIX}")
+}
+
+fn temp_shard_path(dir: &Path, shard_id: u16) -> PathBuf {
+    dir.join(format!(
+        "{TEMP_PREFIX}{shard_id:03}-{}{TEMP_SUFFIX}",
+        std::process::id()
+    ))
+}
+
+fn is_temp_name(name: &str) -> bool {
+    name.starts_with(TEMP_PREFIX) && name.ends_with(TEMP_SUFFIX)
 }
 
 /// What `run --dir` hands to the driver: the locked file, the configuration of
@@ -86,14 +105,15 @@ pub(crate) struct FormatPlan {
 /// `nbuckets = ceil(max_keys / SLOTS_PER_BUCKET)`, or the reason one of them
 /// cannot be.
 pub(crate) fn plan_format(shard_gb: f64, max_keys: u64) -> Result<FormatPlan, String> {
-    // SEG_SIZE is a power of two, so the division loses nothing.
-    let segs = (shard_gb * GIB / f64::from(SEG_SIZE)).floor();
-    if !segs.is_finite() || segs < 1.0 {
+    // SEG_SIZE is a power of two, so the division loses nothing and avoids
+    // overflowing `f64` for a huge `--shard-gb`.
+    let segs = (shard_gb * (GIB / f64::from(SEG_SIZE))).floor();
+    if segs.is_nan() || segs < 1.0 {
         return Err(format!(
             "--shard-gb {shard_gb} is less than one segment of {SEG_SIZE} bytes"
         ));
     }
-    if segs > f64::from(MAX_SSD_SEGS) {
+    if !segs.is_finite() || segs > f64::from(MAX_SSD_SEGS) {
         return Err(format!(
             "--shard-gb {shard_gb} is more than the {MAX_SSD_SEGS} segments a shard can have"
         ));
@@ -143,73 +163,146 @@ fn format_store_with(args: &FormatArgs, random: &Path, now: Time) -> Result<(), 
             old.join(", ")
         ));
     }
-    // The locks stay until the new file is complete, so a `run` that waits on
-    // an old file finds the new one when it gets the lock.
-    let _old_locks = lock_and_remove(dir, &old)?;
+    // Lock, verify and remove all old files, then drop their handles so their
+    // blocks are free before the new store is allocated.
+    lock_and_remove(dir, &old)?;
+    remove_stale_temps(dir);
 
-    let path = shard_path(dir, ONLY_SHARD);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    let temp_path = temp_shard_path(dir, ONLY_SHARD);
+    let final_path = shard_path(dir, ONLY_SHARD);
     let cfg = FormatConfig {
         shard_id: ONLY_SHARD,
         nshards: 1,
         ssd_segs: plan.ssd_segs,
         nbuckets: plan.nbuckets,
     };
-    let built = write_store(&file, dir, &cfg, store_id, hash_seed, now);
-    drop(file);
+    format_new_file(dir, &temp_path, &final_path, &cfg, store_id, hash_seed, now)
+}
+
+/// Creates the new store under `temp_path` (mode 0600, locked), builds it,
+/// links it to `final_path`, removes `temp_path`, and syncs `dir`. On any
+/// failure, removes `temp_path` before dropping its lock.
+fn format_new_file(
+    dir: &Path,
+    temp_path: &Path,
+    final_path: &Path,
+    cfg: &FormatConfig,
+    store_id: [u8; STORE_ID_LEN],
+    hash_seed: u64,
+    now: Time,
+) -> Result<(), String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(SHARD_FILE_MODE)
+        .open(temp_path)
+        .map_err(|e| format!("cannot create {}: {e}", temp_path.display()))?;
+    let built = write_store(
+        &file, dir, temp_path, final_path, cfg, store_id, hash_seed, now,
+    );
     if built.is_err() {
-        // Best effort: the error to report is the first one.
-        let _ = fs::remove_file(&path);
+        // Best effort: remove the temporary file before dropping its lock.
+        let _ = fs::remove_file(temp_path);
     }
+    drop(file);
     built
 }
 
-/// Locks every file of `names` in `dir` (trying again for `RETRY_FOR`), then
-/// removes them. The locked files are returned: dropping them lets go.
-fn lock_and_remove(dir: &Path, names: &[String]) -> Result<Vec<File>, String> {
+/// Locks and checks `(dev, ino)` of every file in `names` in `dir` (retrying
+/// within `RETRY_FOR`), then removes them and closes all handles.
+fn lock_and_remove(dir: &Path, names: &[String]) -> Result<(), String> {
     let deadline = Instant::now() + RETRY_FOR;
-    let mut held = Vec::new();
+    let mut to_remove: Vec<(PathBuf, Option<File>)> = Vec::new();
     for name in names {
         let path = dir.join(name);
-        let file = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
-        };
-        lock_until(&file, deadline, &path)?;
-        held.push(file);
+        if let Some(entry) = lock_same_file(&path, deadline)? {
+            to_remove.push((path, entry));
+        }
     }
-    for name in names {
-        let path = dir.join(name);
-        match fs::remove_file(&path) {
+    for (path, file) in &to_remove {
+        if file.is_none() && !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
+        match fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
         }
     }
-    Ok(held)
+    // `to_remove` is dropped here so every old inode's blocks are freed before
+    // the new store is allocated.
+    Ok(())
 }
 
-/// Takes the exclusive lock of `file`, trying again until `deadline`.
-fn lock_until(file: &File, deadline: Instant, path: &Path) -> Result<(), String> {
+/// Opens `path`, takes its exclusive lock, and verifies that the locked inode
+/// is still the one `path` names now. Returns:
+/// - `Ok(Some(Some(file)))`: locked and verified.
+/// - `Ok(Some(None))`: dangling symlink (no inode to lock).
+/// - `Ok(None)`: file no longer exists.
+fn lock_same_file(path: &Path, deadline: Instant) -> Result<Option<Option<File>>, String> {
     loop {
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    Ok(Some(None))
+                } else {
+                    Ok(None)
+                };
+            }
+            Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
+        };
+        let retry = |why: String| {
+            if Instant::now() >= deadline {
+                return Err(why);
+            }
+            thread::sleep(RETRY_STEP);
+            Ok(())
+        };
         match file.try_lock() {
-            Ok(()) => return Ok(()),
+            Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    return Err(in_use(path));
-                }
-                thread::sleep(RETRY_STEP);
+                drop(file);
+                retry(in_use(path))?;
+                continue;
             }
             Err(TryLockError::Error(e)) => {
                 return Err(format!("cannot lock {}: {e}", path.display()));
             }
         }
+        let same = File::open(path).is_ok_and(|r| same_file(&file, &r));
+        if same {
+            return Ok(Some(Some(file)));
+        }
+        drop(file);
+        retry(in_use(path))?;
+    }
+}
+
+/// Removes leftover temporary files from a killed `format` if they can be
+/// locked immediately and still match their path.
+fn remove_stale_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !is_temp_name(name) {
+            continue;
+        }
+        let path = dir.join(name);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            continue;
+        }
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        if file.try_lock().is_ok() && File::open(&path).is_ok_and(|r| same_file(&file, &r)) {
+            let _ = fs::remove_file(&path);
+        }
+        drop(file);
     }
 }
 
@@ -229,14 +322,20 @@ trait StoreIo {
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), String>;
     /// `sync_all` of the file.
     fn sync_file(&mut self) -> Result<(), String>;
+    /// `std::fs::hard_link` from the temporary name to the real name.
+    fn link_file(&mut self) -> Result<(), String>;
+    /// `std::fs::remove_file` of the temporary name.
+    fn remove_temp(&mut self) -> Result<(), String>;
     /// `sync_all` of the directory that holds the file.
     fn sync_dir(&mut self) -> Result<(), String>;
 }
 
-/// The real file `file` in the directory `dir`.
+/// The real file `file` at `temp_path` in `dir`, to be linked to `final_path`.
 struct FileIo<'a> {
     file: &'a File,
     dir: &'a Path,
+    temp_path: &'a Path,
+    final_path: &'a Path,
 }
 
 impl StoreIo for FileIo<'_> {
@@ -256,6 +355,21 @@ impl StoreIo for FileIo<'_> {
             .map_err(|e| format!("cannot sync the file: {e}"))
     }
 
+    fn link_file(&mut self) -> Result<(), String> {
+        fs::hard_link(self.temp_path, self.final_path).map_err(|e| {
+            format!(
+                "cannot link {} to {}: {e}",
+                self.temp_path.display(),
+                self.final_path.display()
+            )
+        })
+    }
+
+    fn remove_temp(&mut self) -> Result<(), String> {
+        fs::remove_file(self.temp_path)
+            .map_err(|e| format!("cannot remove {}: {e}", self.temp_path.display()))
+    }
+
     fn sync_dir(&mut self) -> Result<(), String> {
         // Without this the name of the file can be lost with the power.
         File::open(self.dir)
@@ -264,23 +378,37 @@ impl StoreIo for FileIo<'_> {
     }
 }
 
-/// Steps 4 to 6 of `format` on the new, empty `file`.
+/// Steps 4 to 6 of `format` on the new, empty `file` at `temp_path`.
+#[allow(clippy::too_many_arguments)]
 fn write_store(
     file: &File,
     dir: &Path,
+    temp_path: &Path,
+    final_path: &Path,
     cfg: &FormatConfig,
     store_id: [u8; STORE_ID_LEN],
     hash_seed: u64,
     now: Time,
 ) -> Result<(), String> {
-    let path = shard_path(dir, cfg.shard_id);
     file.try_lock()
-        .map_err(|e| format!("cannot lock the new file {}: {e}", path.display()))?;
-    build_store(&mut FileIo { file, dir }, cfg, store_id, hash_seed, now)
+        .map_err(|e| format!("cannot lock the new file {}: {e}", temp_path.display()))?;
+    build_store(
+        &mut FileIo {
+            file,
+            dir,
+            temp_path,
+            final_path,
+        },
+        cfg,
+        store_id,
+        hash_seed,
+        now,
+    )
 }
 
 /// Allocates the file, carries out the actions of `superblock::format` in
-/// order, then syncs the file and the directory.
+/// order, syncs the file, links it to its real name, removes the temporary
+/// name, and syncs the directory.
 fn build_store(
     io: &mut impl StoreIo,
     cfg: &FormatConfig,
@@ -312,6 +440,8 @@ fn build_store(
         }
     }
     io.sync_file()?;
+    io.link_file()?;
+    io.remove_temp()?;
     io.sync_dir()
 }
 
@@ -415,28 +545,33 @@ fn lock_and_read(
                 return Err(format!("cannot lock {}: {e}", path.display()));
             }
         }
-        let mut head = [0; SB_PAIR_LEN];
-        let reader = File::open(path);
-        let same = match &reader {
-            Ok(r) => same_file(&file, r),
-            Err(_) => false,
-        };
-        if !same {
+        let Some(head) = read_if_same(&file, path)? else {
             retry(format!(
                 "{} was replaced while it was opened",
                 path.display()
             ))?;
             continue;
-        }
-        let read = reader.and_then(|mut r| r.read_exact(&mut head));
-        return match read {
-            Ok(()) => Ok((file, head)),
-            Err(e) => Err(format!(
-                "cannot read the superblocks of {}: {e}",
-                path.display()
-            )),
         };
+        return Ok((file, head));
     }
+}
+
+/// Reads the two superblocks at `path` through a second, read-only handle,
+/// returning `Ok(None)` when `path` no longer names the same inode as `file`.
+fn read_if_same(file: &File, path: &Path) -> Result<Option<[u8; SB_PAIR_LEN]>, String> {
+    let mut head = [0; SB_PAIR_LEN];
+    let reader = File::open(path);
+    let same = match &reader {
+        Ok(r) => same_file(file, r),
+        Err(_) => false,
+    };
+    if !same {
+        return Ok(None);
+    }
+    reader
+        .and_then(|mut r| r.read_exact(&mut head))
+        .map(|()| Some(head))
+        .map_err(|e| format!("cannot read the superblocks of {}: {e}", path.display()))
 }
 
 /// True when both handles are the same file: same device and inode. `a` is the
@@ -479,6 +614,14 @@ fn check_store(
             path.display(),
             sb.nshards,
             names.len()
+        ));
+    }
+    if sb.shard_id >= sb.nshards {
+        return Err(format!(
+            "{}: the superblock has shard_id {} for a store of {} shards",
+            path.display(),
+            sb.shard_id,
+            sb.nshards
         ));
     }
     let want_len = u64::from(sb.ssd_segs)
@@ -615,8 +758,13 @@ mod tests {
         );
         let over = plan_format(gb_of(MAX_SSD_SEGS) + 1.0 / 1024.0, 1);
         assert!(over.is_err(), "one segment past the limit");
-        assert!(plan_format(1e30, 1).is_err());
-        assert!(plan_format(f64::INFINITY, 1).is_err());
+        for huge in [1e30, 1e300, f64::INFINITY] {
+            let err = plan_format(huge, 1).expect_err("must refuse huge --shard-gb");
+            assert!(
+                err.contains("more than") && !err.contains("less than"),
+                "wrong message for {huge}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -747,6 +895,12 @@ mod tests {
         fn sync_file(&mut self) -> Result<(), String> {
             self.step("sync file".to_string())
         }
+        fn link_file(&mut self) -> Result<(), String> {
+            self.step("link file".to_string())
+        }
+        fn remove_temp(&mut self) -> Result<(), String> {
+            self.step("remove temp".to_string())
+        }
         fn sync_dir(&mut self) -> Result<(), String> {
             self.step("sync dir".to_string())
         }
@@ -781,6 +935,8 @@ mod tests {
                 format!("write {sb} {sb}"),
                 "sync file".to_string(),
                 "sync file".to_string(),
+                "link file".to_string(),
+                "remove temp".to_string(),
                 "sync dir".to_string(),
             ]
         );
@@ -806,7 +962,7 @@ mod tests {
 
     #[test]
     fn a_step_that_fails_stops_format_there_and_the_error_reaches_the_caller() {
-        for fail_at in 0..6 {
+        for fail_at in 0..8 {
             let mut rec = Recorder {
                 fail_at: Some(fail_at),
                 ..Recorder::default()
@@ -825,5 +981,116 @@ mod tests {
         };
         assert!(build_store(&mut rec, &huge, ID, 1, NOW).is_err());
         assert!(rec.steps.is_empty(), "{:?}", rec.steps);
+    }
+
+    // Kills M2: a failure while building removes the temporary file and never
+    // touches an existing shard file.
+    #[test]
+    fn a_failed_format_removes_the_temporary_file_and_keeps_the_existing_store() {
+        let tmp = TempDir::new("cleanup-temp");
+        let dir = &tmp.0;
+        let final_path = shard_path(dir, 0);
+        let temp_path = temp_shard_path(dir, 0);
+        let sentinel = b"existing-store-bytes";
+        fs::write(&final_path, sentinel).expect("write existing file");
+
+        let err = format_new_file(dir, &temp_path, &final_path, &cfg(), ID, 1, NOW);
+        assert!(err.is_err(), "hard_link must fail when final_path exists");
+        assert!(!temp_path.exists(), "temporary file was left behind");
+        assert_eq!(
+            fs::read(&final_path).expect("read existing"),
+            sentinel,
+            "existing file was changed"
+        );
+    }
+
+    // Kills M7: `write_store` must take the exclusive lock on the new file
+    // before allocating or writing anything.
+    #[test]
+    fn write_store_refuses_a_file_locked_by_another_handle() {
+        let tmp = TempDir::new("locked-new-file");
+        let dir = &tmp.0;
+        let temp_path = temp_shard_path(dir, 0);
+        let final_path = shard_path(dir, 0);
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(SHARD_FILE_MODE)
+            .open(&temp_path)
+            .expect("create temp");
+        holder.try_lock().expect("lock temp");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&temp_path)
+            .expect("open second handle");
+
+        let err = write_store(&file, dir, &temp_path, &final_path, &cfg(), ID, 1, NOW);
+        assert!(
+            err.as_ref().is_err_and(|e| e.contains("lock")),
+            "expected lock error, got {err:?}"
+        );
+        assert_eq!(
+            temp_path.metadata().expect("stat temp").len(),
+            0,
+            "wrote to an unlocked temp file"
+        );
+        assert!(!final_path.exists(), "linked an unlocked temp file");
+    }
+
+    // Kills M1: `read_if_same` (used by `lock_and_read`) must refuse a path
+    // whose inode no longer matches the locked file handle.
+    #[test]
+    fn read_if_same_refuses_a_replaced_file() {
+        let tmp = TempDir::new("m1-same-file");
+        let first = tmp.0.join("first");
+        let second = tmp.0.join("second");
+        fs::write(&first, vec![1u8; SB_PAIR_LEN]).expect("write first");
+        fs::write(&second, vec![2u8; SB_PAIR_LEN]).expect("write second");
+        let file = File::open(&first).expect("open first");
+        assert_eq!(
+            read_if_same(&file, &first).expect("same inode"),
+            Some([1u8; SB_PAIR_LEN])
+        );
+        assert_eq!(
+            read_if_same(&file, &second).expect("different inode"),
+            None,
+            "read superblocks from a different inode than the locked file"
+        );
+    }
+
+    #[test]
+    fn format_removes_an_unlocked_temp_file_and_keeps_a_locked_one() {
+        let tmp = TempDir::new("stale-temps");
+        let dir = &tmp.0;
+        let source = dir.join("rand");
+        fs::write(&source, [3u8; 16]).expect("write rand");
+        let stale_unlocked = dir.join(".shard-000-1.tmp");
+        let stale_locked = dir.join(".shard-000-2.tmp");
+        fs::write(&stale_unlocked, b"dead").expect("write unlocked");
+        let locked = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(SHARD_FILE_MODE)
+            .open(&stale_locked)
+            .expect("create locked");
+        locked.try_lock().expect("lock stale temp");
+
+        let args = FormatArgs {
+            dir: dir.to_path_buf(),
+            shards: 1,
+            shard_gb: 0.015625,
+            max_keys: 100,
+            force: false,
+        };
+        format_store_with(&args, &source, NOW).expect("format succeeds");
+        assert!(
+            !stale_unlocked.exists(),
+            "unlocked leftover temp file should be removed"
+        );
+        assert!(stale_locked.exists(), "locked temp file must be left alone");
+        assert!(shard_path(dir, 0).exists());
     }
 }
