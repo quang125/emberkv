@@ -32,11 +32,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Write};
 use std::marker::PhantomData;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use emberkv_core::api::{Action, Event, Machine, Op, Response};
@@ -104,10 +106,11 @@ enum Kind {
     Write = 6,
     Sync = 7,
     Trim = 8,
+    Wake = 9,
 }
 
 impl Kind {
-    const ALL: [Kind; 8] = [
+    const ALL: [Kind; 9] = [
         Kind::Accept,
         Kind::Recv,
         Kind::Send,
@@ -116,6 +119,7 @@ impl Kind {
         Kind::Write,
         Kind::Sync,
         Kind::Trim,
+        Kind::Wake,
     ];
 
     fn from_code(code: u8) -> Option<Kind> {
@@ -329,6 +333,46 @@ fn is_resource_shortage(res: i32) -> bool {
         .any(|&errno| res == -errno)
 }
 
+/// Cross-thread wakeup handle for [`Driver::run_embedded`].
+#[derive(Clone)]
+pub struct Waker {
+    tx: Arc<UnixStream>,
+    signaled: Arc<AtomicBool>,
+}
+
+impl Waker {
+    /// Wakes the driver thread if it is not already scheduled to wake.
+    /// Push messages to the channel before calling this.
+    pub fn wake(&self) {
+        if !self.signaled.swap(true, Ordering::SeqCst) {
+            let mut tx = &*self.tx;
+            let _ = tx.write(&[1]);
+        }
+    }
+}
+
+/// Receiving half of a wakeup pair, owned by [`Driver::run_embedded`].
+pub struct WakeReceiver {
+    rx: UnixStream,
+    signaled: Arc<AtomicBool>,
+}
+
+/// Creates a `(Waker, WakeReceiver)` pair backed by a non-blocking Unix socket
+/// pair, so embedded callers can wake an `io_uring` driver thread without TCP.
+pub fn wake_pair() -> io::Result<(Waker, WakeReceiver)> {
+    let (tx, rx) = UnixStream::pair()?;
+    tx.set_nonblocking(true)?;
+    rx.set_nonblocking(true)?;
+    let signaled = Arc::new(AtomicBool::new(false));
+    Ok((
+        Waker {
+            tx: Arc::new(tx),
+            signaled: signaled.clone(),
+        },
+        WakeReceiver { rx, signaled },
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Driver
 // ---------------------------------------------------------------------------
@@ -336,19 +380,25 @@ fn is_resource_shortage(res: i32) -> bool {
 /// Runs one [`Machine`] over the network, and on a file if it has one, on one
 /// io_uring.
 ///
-/// `new` or `with_file`, and `run`, must be called on the same thread (the ring is opened with
-/// `SINGLE_ISSUER`); the driver is neither `Send` nor `Sync`, so the compiler
-/// enforces that. Dropping the driver closes every connection, the listening
-/// socket and the file.
+/// `new`, `with_file`, or `with_file_embedded`, and `run`/`run_embedded`, must
+/// be called on the same thread (the ring is opened with `SINGLE_ISSUER`); the
+/// driver is neither `Send` nor `Sync`, so the compiler enforces that. Dropping
+/// the driver closes every connection, the listening socket and the file.
 pub struct Driver<M: Machine> {
     machine: M,
     /// Encoded `HELLO` payload, sent as is.
     hello_payload: Vec<u8>,
     ring: IoUring,
-    listener: TcpListener,
-    local_addr: SocketAddr,
+    listener: Option<TcpListener>,
+    local_addr: Option<SocketAddr>,
     conns: BTreeMap<u64, Conn>,
     next_conn: u64,
+    /// Optional wakeup socket for [`Driver::run_embedded`].
+    wake_rx: Option<UnixStream>,
+    /// True while a `PollAdd` on `wake_rx` is in the ring.
+    wake_in_flight: bool,
+    /// Set when the `PollAdd` on `wake_rx` completes.
+    wake_fired: bool,
     /// The file of the shard; without one, file actions are errors.
     file: Option<File>,
     /// File operations that wait or are with the kernel; owns their buffers.
@@ -498,7 +548,7 @@ impl<M: Machine> Driver<M> {
         // gets its port back while old connections linger
         // (`docs/architecture.md` section 16).
         let listener = TcpListener::bind(listen)?;
-        Self::assemble(ring, listener, hello, None, machine, Vec::new())
+        Self::assemble(ring, Some(listener), hello, None, machine, Vec::new())
     }
 
     /// Like [`Driver::new`], for a machine that works on `file`, on a listening
@@ -518,19 +568,43 @@ impl<M: Machine> Driver<M> {
         let (ring, _flags_on) = open_ring()?;
         let mut actions = Vec::new();
         let machine = open(sys::now(), &mut actions);
-        Self::assemble(ring, listener, hello, Some(file), machine, actions)
+        Self::assemble(ring, Some(listener), hello, Some(file), machine, actions)
     }
 
-    /// Builds the driver, arms the first accept and carries out `actions`.
+    /// Like [`Driver::with_file`], without a TCP listener, for in-process
+    /// callers driven by [`Driver::run_embedded`].
+    pub fn with_file_embedded(
+        file: File,
+        open: impl FnOnce(Time, &mut Vec<Action>) -> M,
+    ) -> io::Result<Self> {
+        let (ring, _flags_on) = open_ring()?;
+        let mut actions = Vec::new();
+        let machine = open(sys::now(), &mut actions);
+        let hello = Hello {
+            proto_ver: emberkv_proto::PROTO_VER,
+            shard_id: 0,
+            nshards: 1,
+            hash_seed: 0,
+            key_max: 0,
+            val_max: 0,
+        };
+        Self::assemble(ring, None, hello, Some(file), machine, actions)
+    }
+
+    /// Builds the driver, arms the first accept (if a listener is present) and
+    /// carries out `actions`.
     fn assemble(
         ring: IoUring,
-        listener: TcpListener,
+        listener: Option<TcpListener>,
         hello: Hello,
         file: Option<File>,
         machine: M,
         actions: Vec<Action>,
     ) -> io::Result<Self> {
-        let local_addr = listener.local_addr()?;
+        let local_addr = match &listener {
+            Some(l) => Some(l.local_addr()?),
+            None => None,
+        };
         let mut hello_payload = Vec::new();
         hello.encode(&mut hello_payload);
         let mut driver = Driver {
@@ -541,6 +615,9 @@ impl<M: Machine> Driver<M> {
             local_addr,
             conns: BTreeMap::new(),
             next_conn: FIRST_CONN_ID,
+            wake_rx: None,
+            wake_in_flight: false,
+            wake_fired: false,
             file,
             files: FileOps::default(),
             in_flight: 0,
@@ -563,15 +640,18 @@ impl<M: Machine> Driver<M> {
             #[cfg(test)]
             wait_fault: None,
         };
-        driver.arm_accept()?;
-        driver.perform_actions()?;
+        if driver.listener.is_some() {
+            driver.arm_accept()?;
+        }
+        driver.perform_actions(&mut None)?;
         driver.submit_files()?;
         Ok(driver)
     }
 
     /// The address the driver listens on; tells the port chosen for port 0.
+    /// Panics if the driver was opened with [`Driver::with_file_embedded`].
     pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+        self.local_addr.expect("driver has no listener")
     }
 
     /// Runs the loop of `docs/architecture.md` section 4.3 until the machine
@@ -611,29 +691,120 @@ impl<M: Machine> Driver<M> {
     /// the process exits.
     pub fn run(&mut self, stop: &AtomicBool) -> io::Result<()> {
         while !self.stopped {
-            self.wait(wait_time(sys::now().mono_ns, self.wakes.first().copied()))?;
-            self.push_backlog()?;
-            self.reap()?;
-            self.submit_files()?;
-            self.resume_accept()?;
-            let now = sys::now();
-            // Every deadline up to now is served by this turn's tick.
-            self.wakes = self.wakes.split_off(&now.mono_ns.saturating_add(1));
-            if !self.shutdown_sent && stop.load(Ordering::Acquire) {
-                self.shutdown_sent = true;
-                self.events.push(Event::Shutdown);
-            }
-            let mut events = std::mem::take(&mut self.events);
-            for ev in events.drain(..) {
-                self.machine.handle(now, ev, &mut self.actions);
-            }
-            self.events = events;
-            self.machine.tick(now, &mut self.actions);
-            self.perform_actions()?;
-            self.submit_files()?;
-            self.flush()?;
+            self.run_turn(
+                |d, _now| {
+                    if !d.shutdown_sent && stop.load(Ordering::Acquire) {
+                        d.shutdown_sent = true;
+                        d.events.push(Event::Shutdown);
+                    }
+                },
+                &mut None,
+            )?;
         }
         self.finish_sends()
+    }
+
+    /// Runs the same event loop without TCP, waking whenever `wake` is
+    /// signaled (plus file completions and `WakeAt` timers). `on_turn` receives
+    /// the current machine reference and event queue to drain caller events;
+    /// `on_reply` receives every `Action::Reply`.
+    pub fn run_embedded(
+        &mut self,
+        wake: WakeReceiver,
+        mut on_turn: impl FnMut(&M, &mut Vec<Event>),
+        mut on_reply: impl FnMut(u64, u32, Response),
+    ) -> io::Result<()> {
+        let signaled = wake.signaled;
+        self.wake_rx = Some(wake.rx);
+        self.wake_fired = true;
+        let mut on_reply_ref: Option<&mut dyn FnMut(u64, u32, Response)> = Some(&mut on_reply);
+        while !self.stopped {
+            if self.wake_fired {
+                self.wake_fired = false;
+                self.drain_wake(&signaled);
+            }
+            on_turn(&self.machine, &mut self.events);
+            if !self.stopped {
+                self.arm_wake()?;
+            }
+            self.run_turn(
+                |d, _now| {
+                    if d.wake_fired {
+                        d.wake_fired = false;
+                        d.drain_wake(&signaled);
+                        on_turn(&d.machine, &mut d.events);
+                    }
+                },
+                &mut on_reply_ref,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// One turn of `docs/architecture.md` section 4.3, shared by [`Self::run`]
+    /// and [`Self::run_embedded`].
+    fn run_turn(
+        &mut self,
+        before_handle: impl FnOnce(&mut Self, Time),
+        on_reply: &mut Option<&mut dyn FnMut(u64, u32, Response)>,
+    ) -> io::Result<()> {
+        let timeout = if self.events.is_empty() {
+            wait_time(sys::now().mono_ns, self.wakes.first().copied())
+        } else {
+            Duration::ZERO
+        };
+        self.wait(timeout)?;
+        self.push_backlog()?;
+        self.reap()?;
+        self.submit_files()?;
+        self.resume_accept()?;
+        let now = sys::now();
+        // Every deadline up to now is served by this turn's tick.
+        self.wakes = self.wakes.split_off(&now.mono_ns.saturating_add(1));
+        before_handle(self, now);
+        let mut events = std::mem::take(&mut self.events);
+        for ev in events.drain(..) {
+            self.machine.handle(now, ev, &mut self.actions);
+        }
+        self.events = events;
+        self.machine.tick(now, &mut self.actions);
+        self.perform_actions(on_reply)?;
+        self.submit_files()?;
+        self.flush()
+    }
+
+    /// Arms a `PollAdd` on `wake_rx` if none is currently in flight.
+    fn arm_wake(&mut self) -> io::Result<()> {
+        if self.wake_in_flight {
+            return Ok(());
+        }
+        let Some(rx) = &self.wake_rx else {
+            return Ok(());
+        };
+        let entry = opcode::PollAdd::new(types::Fd(rx.as_raw_fd()), libc::POLLIN as u32)
+            .build()
+            .user_data(pack(Kind::Wake, NO_CONN));
+        self.wake_in_flight = true;
+        // SAFETY: `PollAdd` references no user memory and only polls
+        // `self.wake_rx`, which stays open until `Drop` has drained or timed out.
+        let res = unsafe { self.push(&entry) };
+        if res.is_err() {
+            self.wake_in_flight = false;
+        }
+        res
+    }
+
+    /// Drains all pending wakeup bytes and clears the coalescing flag.
+    fn drain_wake(&mut self, signaled: &AtomicBool) {
+        if let Some(rx) = self.wake_rx.as_mut() {
+            let mut buf = [0u8; 64];
+            while let Ok(n) = rx.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        signaled.store(false, Ordering::SeqCst);
     }
 
     /// After `Stopped`: writes out the queued responses, but gives up after
@@ -865,8 +1036,11 @@ impl<M: Machine> Driver<M> {
 
     /// Arms one accept on the listening socket.
     fn arm_accept(&mut self) -> io::Result<()> {
+        let Some(listener) = &self.listener else {
+            return Ok(());
+        };
         let entry = opcode::Accept::new(
-            types::Fd(self.listener.as_raw_fd()),
+            types::Fd(listener.as_raw_fd()),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         )
@@ -1116,6 +1290,11 @@ impl<M: Machine> Driver<M> {
                 self.on_file(seq, res);
                 Ok(())
             }
+            Some((Kind::Wake, _)) => {
+                self.wake_in_flight = false;
+                self.wake_fired = true;
+                Ok(())
+            }
             Some((Kind::Cancel, _)) | None => Ok(()),
         }
     }
@@ -1288,14 +1467,21 @@ impl<M: Machine> Driver<M> {
 
     /// Carries out the actions of this batch in emitted order. File actions are
     /// queued; [`Driver::submit_files`] submits them.
-    fn perform_actions(&mut self) -> io::Result<()> {
+    fn perform_actions(
+        &mut self,
+        on_reply: &mut Option<&mut dyn FnMut(u64, u32, Response)>,
+    ) -> io::Result<()> {
         let mut actions = std::mem::take(&mut self.actions);
         let mut result = Ok(());
         let has_file = self.file.is_some();
         for action in actions.drain(..) {
             match action {
                 Action::Reply { conn, req_id, resp } => {
-                    self.queue(conn, &response_frame(req_id, resp), Answer::Machine);
+                    if let Some(cb) = on_reply.as_deref_mut() {
+                        cb(conn, req_id, resp);
+                    } else {
+                        self.queue(conn, &response_frame(req_id, resp), Answer::Machine);
+                    }
                 }
                 Action::WakeAt { mono_ns } => {
                     self.wakes.insert(mono_ns);
@@ -1752,7 +1938,7 @@ mod tests {
         // `on`, and the listener's fd is open for as long as `d` lives.
         let rc = unsafe {
             libc::getsockopt(
-                d.listener.as_raw_fd(),
+                d.listener.as_ref().expect("listener").as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_REUSEADDR,
                 std::ptr::addr_of_mut!(on).cast::<libc::c_void>(),
@@ -2041,7 +2227,7 @@ mod tests {
         d.files.trim(0, TRIM_CHUNK).expect("trim");
         let (seq, _) = d.files.start_next().expect("trim");
         d.actions.push(write_of(2, at, BLOCK, 8));
-        d.perform_actions().expect("actions");
+        d.perform_actions(&mut None).expect("actions");
         d.submit_files().expect("submit");
         assert_eq!(d.files.waiting(), (0, 1, 0));
         d.complete(pack(Kind::Trim, seq), -libc::EOPNOTSUPP)
@@ -2074,7 +2260,7 @@ mod tests {
                 len: u64::from(BLOCK),
             }])
             .collect();
-        d.perform_actions().expect("actions");
+        d.perform_actions(&mut None).expect("actions");
         let in_flight = d.in_flight;
         for errno in [libc::EBUSY, libc::EAGAIN, libc::EINTR] {
             d.submit_fault = Some((errno, 0));
@@ -2273,7 +2459,7 @@ mod tests {
                 Kind::Write => write_of(4, 0, 2 * BLOCK, 1),
                 _ => Action::Sync { io: IoId(4) },
             });
-            d.perform_actions().expect("actions");
+            d.perform_actions(&mut None).expect("actions");
             let (seq, _) = d.files.start_next().expect("operation");
             d.complete(pack(kind, seq), res).expect("complete");
             d.submit_files().expect("submit");
@@ -2416,7 +2602,7 @@ mod tests {
             .build(4)
             .expect("ring");
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        Driver::assemble(ring, listener, hello(), None, machine, Vec::new()).expect("driver")
+        Driver::assemble(ring, Some(listener), hello(), None, machine, Vec::new()).expect("driver")
     }
 
     /// Fills the submission queue with no-ops.

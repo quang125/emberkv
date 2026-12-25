@@ -5,34 +5,24 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use emberkv_core::api::{Action, IoBuf, ShardConfig};
-use emberkv_core::consts::{
-    CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, KEY_MAX, MAX_SSD_SEGS,
-    RAM_SEGS_MIN_SSD, SB_SIZE, SEG_BASE, SEG_SIZE, SLOTS_PER_BUCKET, VAL_MAX,
-};
-use emberkv_core::record::RecordError;
+use emberkv_core::api::{Action, IoBuf};
+use emberkv_core::consts::{MAX_SSD_SEGS, SEG_BASE, SEG_SIZE, SLOTS_PER_BUCKET};
 use emberkv_core::shard::Shard;
-use emberkv_core::superblock::{
-    decode_superblock, format, pick_superblock, FormatConfig, Superblock,
-};
+use emberkv_core::superblock::{format, FormatConfig};
 use emberkv_core::types::Time;
-use emberkv_proto::{Hello, PROTO_VER};
+use emberkv_uring::store::{
+    in_use, list_shard_files, open_store_until as open_shard_store_until, same_file, RETRY_STEP,
+};
 use emberkv_uring::{sys, Driver};
 
+pub use emberkv_uring::store::{shard_path, OpenedStore, RETRY_FOR};
+
 use crate::{FormatArgs, StoreArgs, GIB};
-
-/// How long `run` and `format --force` keep trying for a lock or a port that
-/// is busy: after `kill -9` the kernel can hold the file a little longer for
-/// the io_uring commands still in flight (`docs/architecture.md` section 17).
-pub const RETRY_FOR: Duration = Duration::from_secs(5);
-
-/// Time between two tries of a lock or a port.
-const RETRY_STEP: Duration = Duration::from_millis(50);
 
 /// The operating system's source of random bytes (D-24).
 const RANDOM_SOURCE: &str = "/dev/urandom";
@@ -42,13 +32,6 @@ const STORE_ID_LEN: usize = 16;
 
 /// Bytes of `hash_seed` in the superblock.
 const HASH_SEED_LEN: usize = 8;
-
-/// Both superblocks, read together at the start of the file.
-const SB_PAIR_LEN: usize = 2 * SB_SIZE as usize;
-
-/// Prefix and suffix of the name of a shard file.
-const SHARD_PREFIX: &str = "shard-";
-const SHARD_SUFFIX: &str = ".dat";
 
 /// Prefix and suffix of the temporary file `format` builds before linking it
 /// to its real name. Does not match `shard-*.dat`, so `run` ignores leftovers.
@@ -61,15 +44,6 @@ const SHARD_FILE_MODE: u32 = 0o600;
 /// The one shard this version runs (more come in stage 8).
 const ONLY_SHARD: u16 = 0;
 
-/// Path of the file of shard `shard_id`: `shard-000.dat`.
-pub fn shard_path(dir: &Path, shard_id: u16) -> PathBuf {
-    dir.join(shard_name(shard_id))
-}
-
-fn shard_name(shard_id: u16) -> String {
-    format!("{SHARD_PREFIX}{shard_id:03}{SHARD_SUFFIX}")
-}
-
 fn temp_shard_path(dir: &Path, shard_id: u16) -> PathBuf {
     dir.join(format!(
         "{TEMP_PREFIX}{shard_id:03}-{}{TEMP_SUFFIX}",
@@ -79,15 +53,6 @@ fn temp_shard_path(dir: &Path, shard_id: u16) -> PathBuf {
 
 fn is_temp_name(name: &str) -> bool {
     name.starts_with(TEMP_PREFIX) && name.ends_with(TEMP_SUFFIX)
-}
-
-/// What `run --dir` hands to the driver: the locked file, the configuration of
-/// the shard and the `HELLO` answer, all taken from the superblock.
-#[derive(Debug)]
-pub struct OpenedStore {
-    pub file: File,
-    pub cfg: ShardConfig,
-    pub hello: Hello,
 }
 
 // ---------------------------------------------------------------------------
@@ -306,13 +271,6 @@ fn remove_stale_temps(dir: &Path) {
     }
 }
 
-fn in_use(path: &Path) -> String {
-    format!(
-        "the store is in use: {} is locked by another process",
-        path.display()
-    )
-}
-
 /// What `format` does to the file and its directory, one call per step, so that
 /// a test can watch the order.
 trait StoreIo {
@@ -466,22 +424,6 @@ fn read_random<const N: usize>(source: &Path) -> Result<[u8; N], String> {
     Ok(bytes)
 }
 
-/// The names of the `shard-*.dat` files in `dir`, sorted.
-fn list_shard_files(dir: &Path) -> Result<Vec<String>, String> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if name.starts_with(SHARD_PREFIX) && name.ends_with(SHARD_SUFFIX) {
-            names.push(name.to_string());
-        }
-    }
-    names.sort();
-    Ok(names)
-}
-
 // ---------------------------------------------------------------------------
 // run --dir
 // ---------------------------------------------------------------------------
@@ -489,206 +431,12 @@ fn list_shard_files(dir: &Path) -> Result<Vec<String>, String> {
 /// Opens, locks and checks the store of `args.dir` (steps 1 to 4 of `run`).
 /// The lock stays with the returned `File`.
 pub fn open_store(args: &StoreArgs) -> Result<OpenedStore, String> {
-    open_store_until(args, Instant::now() + RETRY_FOR)
+    emberkv_uring::store::open_store(&args.dir, args.ram_gb, args.allow_buffered)
 }
 
 /// `open_store` that gives up on a busy lock at `deadline`.
 pub(crate) fn open_store_until(args: &StoreArgs, deadline: Instant) -> Result<OpenedStore, String> {
-    let names = list_shard_files(&args.dir)?;
-    let Some(name) = names.first() else {
-        return Err(format!(
-            "{} holds no store (no {SHARD_PREFIX}*{SHARD_SUFFIX} file); run `emberkv-server format` first",
-            args.dir.display()
-        ));
-    };
-    let path = args.dir.join(name);
-    let (file, head) = lock_and_read(&path, args.allow_buffered, deadline)?;
-    check_store(args, &names, &path, name, file, &head)
-}
-
-/// Opens `path` for the driver, takes its lock, and reads the two superblocks
-/// through another, read-only `File` (reading through the `O_DIRECT` file
-/// would need an aligned buffer, which this crate cannot make).
-///
-/// The lock is taken on the very `File` that is returned. Once held, the file
-/// must still be the one at `path`: if `format --force` replaced it while this
-/// process waited, everything starts again, within the same `deadline`.
-fn lock_and_read(
-    path: &Path,
-    allow_buffered: bool,
-    deadline: Instant,
-) -> Result<(File, [u8; SB_PAIR_LEN]), String> {
-    loop {
-        let retry = |why: String| {
-            if Instant::now() >= deadline {
-                return Err(why);
-            }
-            thread::sleep(RETRY_STEP);
-            Ok(())
-        };
-        let file = match sys::open_shard_file(path, allow_buffered) {
-            Ok(f) => f,
-            // Between `format --force` removing the old file and creating the new one.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                retry(format!("cannot open {}: {e}", path.display()))?;
-                continue;
-            }
-            Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
-        };
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                retry(in_use(path))?;
-                continue;
-            }
-            Err(TryLockError::Error(e)) => {
-                return Err(format!("cannot lock {}: {e}", path.display()));
-            }
-        }
-        let Some(head) = read_if_same(&file, path)? else {
-            retry(format!(
-                "{} was replaced while it was opened",
-                path.display()
-            ))?;
-            continue;
-        };
-        return Ok((file, head));
-    }
-}
-
-/// Reads the two superblocks at `path` through a second, read-only handle,
-/// returning `Ok(None)` when `path` no longer names the same inode as `file`.
-fn read_if_same(file: &File, path: &Path) -> Result<Option<[u8; SB_PAIR_LEN]>, String> {
-    let mut head = [0; SB_PAIR_LEN];
-    let reader = File::open(path);
-    let same = match &reader {
-        Ok(r) => same_file(file, r),
-        Err(_) => false,
-    };
-    if !same {
-        return Ok(None);
-    }
-    reader
-        .and_then(|mut r| r.read_exact(&mut head))
-        .map(|()| Some(head))
-        .map_err(|e| format!("cannot read the superblocks of {}: {e}", path.display()))
-}
-
-/// True when both handles are the same file: same device and inode. `a` is the
-/// locked file and `b` was opened by path just now, so a replaced file shows.
-fn same_file(a: &File, b: &File) -> bool {
-    match (a.metadata(), b.metadata()) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
-        _ => false,
-    }
-}
-
-/// Step 4 of `run`: the checks, then the `ShardConfig` and the `Hello`.
-fn check_store(
-    args: &StoreArgs,
-    names: &[String],
-    path: &Path,
-    name: &str,
-    file: File,
-    head: &[u8; SB_PAIR_LEN],
-) -> Result<OpenedStore, String> {
-    let (copy_a, copy_b) = head.split_at(SB_SIZE as usize);
-    let Some(sb) = pick_superblock(copy_a, copy_b) else {
-        return Err(format!(
-            "{}: no valid superblock (copy A: {}; copy B: {})",
-            path.display(),
-            why_invalid(copy_a),
-            why_invalid(copy_b)
-        ));
-    };
-    if name != shard_name(sb.shard_id) {
-        return Err(format!(
-            "{}: the superblock belongs to shard {}, not to the shard the file name says",
-            path.display(),
-            sb.shard_id
-        ));
-    }
-    if usize::from(sb.nshards) != names.len() {
-        return Err(format!(
-            "{}: the store has {} shards but the directory holds {} {SHARD_PREFIX}*{SHARD_SUFFIX} files",
-            path.display(),
-            sb.nshards,
-            names.len()
-        ));
-    }
-    if sb.shard_id >= sb.nshards {
-        return Err(format!(
-            "{}: the superblock has shard_id {} for a store of {} shards",
-            path.display(),
-            sb.shard_id,
-            sb.nshards
-        ));
-    }
-    let want_len = u64::from(sb.ssd_segs)
-        .checked_mul(u64::from(SEG_SIZE))
-        .and_then(|segs| segs.checked_add(SEG_BASE));
-    let len = file
-        .metadata()
-        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
-        .len();
-    if want_len != Some(len) {
-        return Err(format!(
-            "{}: the file is {len} bytes long, the superblock asks for {} segments",
-            path.display(),
-            sb.ssd_segs
-        ));
-    }
-    // `as` saturates for a float, and NaN cannot get here.
-    let ram_segs = (args.ram_gb * GIB / f64::from(SEG_SIZE)).floor() as u32;
-    if ram_segs < RAM_SEGS_MIN_SSD {
-        return Err(format!(
-            "--ram-gb {} gives {ram_segs} RAM segments, at least {RAM_SEGS_MIN_SSD} are needed",
-            args.ram_gb
-        ));
-    }
-    if sb.nshards != 1 {
-        return Err(format!(
-            "the store has {} shards: more than one shard is not supported yet",
-            sb.nshards
-        ));
-    }
-    Ok(opened(file, &sb, ram_segs))
-}
-
-/// Why `copy` is not a superblock, without any of its content.
-fn why_invalid(copy: &[u8]) -> String {
-    match decode_superblock(copy) {
-        Ok(_) => "valid".to_string(),
-        Err(RecordError::BadLimits) => {
-            "seg_size or block differs from this build, or ssd_segs is too large".to_string()
-        }
-        Err(e) => format!("{e:?}"),
-    }
-}
-
-fn opened(file: File, sb: &Superblock, ram_segs: u32) -> OpenedStore {
-    OpenedStore {
-        file,
-        cfg: ShardConfig {
-            shard_id: sb.shard_id,
-            ram_segs,
-            ram_only: false,
-            nshards: sb.nshards,
-            hash_seed: sb.hash_seed,
-            nbuckets: sb.nbuckets,
-            ckpt_d0_bytes: CKPT_D0_BYTES,
-            ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
-            ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
-        },
-        hello: Hello {
-            proto_ver: PROTO_VER,
-            shard_id: sb.shard_id,
-            nshards: sb.nshards,
-            hash_seed: sb.hash_seed,
-            key_max: KEY_MAX as u16,
-            val_max: VAL_MAX as u32,
-        },
-    }
+    open_shard_store_until(&args.dir, args.ram_gb, args.allow_buffered, deadline)
 }
 
 /// `run --dir`: open the store, listen, and serve until a stop signal.
@@ -722,18 +470,10 @@ fn bind_until(port: u16, deadline: Instant) -> Result<TcpListener, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emberkv_core::consts::SB_SIZE;
+    use emberkv_core::superblock::decode_superblock;
 
-    #[test]
-    fn the_file_of_a_shard_is_named_with_three_digits() {
-        assert_eq!(
-            shard_path(Path::new("/s"), 0),
-            PathBuf::from("/s/shard-000.dat")
-        );
-        assert_eq!(
-            shard_path(Path::new("d"), 12).to_str(),
-            Some("d/shard-012.dat")
-        );
-    }
+    // `shard_path` and `read_if_same` tests live in `emberkv_uring::store`.
 
     #[test]
     fn ssd_segs_is_the_whole_segments_in_the_size() {
@@ -1039,26 +779,7 @@ mod tests {
         assert!(!final_path.exists(), "linked an unlocked temp file");
     }
 
-    // Kills M1: `read_if_same` (used by `lock_and_read`) must refuse a path
-    // whose inode no longer matches the locked file handle.
-    #[test]
-    fn read_if_same_refuses_a_replaced_file() {
-        let tmp = TempDir::new("m1-same-file");
-        let first = tmp.0.join("first");
-        let second = tmp.0.join("second");
-        fs::write(&first, vec![1u8; SB_PAIR_LEN]).expect("write first");
-        fs::write(&second, vec![2u8; SB_PAIR_LEN]).expect("write second");
-        let file = File::open(&first).expect("open first");
-        assert_eq!(
-            read_if_same(&file, &first).expect("same inode"),
-            Some([1u8; SB_PAIR_LEN])
-        );
-        assert_eq!(
-            read_if_same(&file, &second).expect("different inode"),
-            None,
-            "read superblocks from a different inode than the locked file"
-        );
-    }
+    // `read_if_same` tests moved alongside the helper in `emberkv_uring::store`.
 
     #[test]
     fn format_removes_an_unlocked_temp_file_and_keeps_a_locked_one() {

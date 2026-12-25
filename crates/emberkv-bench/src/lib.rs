@@ -338,6 +338,15 @@ impl TargetCfg {
         if flags.flag("ram-only") && dir.is_some() {
             return usage("--ram-only cannot be used with --dir");
         }
+        if dir.is_some() {
+            for f in ["shards", "max-keys", "hash-seed"] {
+                if flags.text(f).is_some() {
+                    return usage(format!(
+                        "--{f} cannot be used with --dir: the store keeps it in its superblock"
+                    ));
+                }
+            }
+        }
         let shards: u16 = flags.optional("shards")?.unwrap_or(1);
         if shards == 0 {
             return usage("--shards must be at least 1");
@@ -348,14 +357,19 @@ impl TargetCfg {
         if !(ram_gb.is_finite() && ram_gb > 0.0) {
             return usage("--ram-gb must be a positive number");
         }
-        let max_keys: u64 = flags.optional("max-keys")?.unwrap_or(keys);
-        if max_keys == 0 {
-            return usage("--max-keys must be at least 1");
-        }
+        let max_keys: u64 = if dir.is_some() {
+            0
+        } else {
+            let mk = flags.optional("max-keys")?.unwrap_or(keys);
+            if mk == 0 {
+                return usage("--max-keys must be at least 1");
+            }
+            mk
+        };
         let hash_seed: u64 = flags.optional("hash-seed")?.unwrap_or(0);
         if dir.is_none() && durable_pct > 0 {
             return usage(
-                "embedded --ram-only supports only the cache class; durable requires --dir (T-4.5)",
+                "embedded --ram-only supports only the cache class; durable requires --dir",
             );
         }
         Ok(TargetCfg::Embedded(EmbeddedCfg {
@@ -607,10 +621,15 @@ impl RunSpec {
             }
             TargetCfg::Embedded(e) => {
                 p.push(("transport".into(), "embedded".into()));
+                if let Some(dir) = &e.dir {
+                    p.push(("dir".into(), dir.display().to_string()));
+                }
                 p.push(("shards".into(), e.shards.to_string()));
                 p.push(("ram_gb".into(), format!("{}", e.ram_gb)));
-                p.push(("max_keys".into(), e.max_keys.to_string()));
-                p.push(("hash_seed".into(), e.hash_seed.to_string()));
+                if e.dir.is_none() {
+                    p.push(("max_keys".into(), e.max_keys.to_string()));
+                    p.push(("hash_seed".into(), e.hash_seed.to_string()));
+                }
                 p.push(("prefill".into(), e.prefill.to_string()));
             }
         }
@@ -701,15 +720,20 @@ fn execute_run(spec: &RunSpec) -> Result<MixResult, BenchError> {
         TargetCfg::Embedded(ecfg) => {
             let mut store = EmbeddedStore::open(ecfg, spec.conns).map_err(BenchError::Failed)?;
             if ecfg.prefill {
+                let prefill_class = if spec.durable_pct == 100 {
+                    Class::Durable
+                } else {
+                    Class::Cache
+                };
                 for i in 0..spec.keys {
                     let key = key_for(i, spec.key_size);
                     let value = value_for(i, spec.value_size);
                     let resp = store
                         .call(
-                            Class::Cache,
+                            prefill_class,
                             &key,
                             emberkv_core::api::Op::Put {
-                                class: Class::Cache,
+                                class: prefill_class,
                                 key: key.clone(),
                                 value,
                                 ttl_s: 0,
@@ -1788,6 +1812,70 @@ mod tests {
             assert!(
                 matches!(run(&args(bad), &mut Vec::new()), Err(BenchError::Usage(_))),
                 "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_dir_option_parsing_rejects_contradicting_ram_only_flags() {
+        let ok = RunSpec::parse_mix(&args(
+            &[
+                "mix",
+                "--embedded",
+                "--dir",
+                "/tmp/store",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "0.1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--class",
+                "durable",
+            ][1..],
+        ))
+        .expect("valid embedded --dir");
+        assert_eq!(ok.durable_pct, 100);
+        match ok.target {
+            TargetCfg::Embedded(e) => {
+                assert_eq!(e.dir, Some(PathBuf::from("/tmp/store")));
+                assert_eq!(e.ram_gb, DEFAULT_RAM_GB_PER_SHARD);
+            }
+            other => panic!("expected Embedded target, got {other:?}"),
+        }
+
+        for extra in [
+            &["--ram-only"][..],
+            &["--shards", "2"][..],
+            &["--max-keys", "100"][..],
+            &["--hash-seed", "42"][..],
+            &["--port", "7000"][..],
+            &["--host", "127.0.0.1"][..],
+        ] {
+            let mut cmd = args(&[
+                "mix",
+                "--embedded",
+                "--dir",
+                "/tmp/store",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "0.1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ]);
+            cmd.extend(args(extra));
+            assert!(
+                matches!(run(&cmd, &mut Vec::new()), Err(BenchError::Usage(_))),
+                "expected Usage error for {extra:?}"
             );
         }
     }
