@@ -29,7 +29,7 @@ use emberkv_buf::AlignedBuf;
 use emberkv_core::api::{Action, DiskView, Event, IoBuf, IoId, Machine, Op, Phase};
 use emberkv_core::consts::{SB_SIZE, SEG_BASE, SEG_SIZE};
 use emberkv_core::shard::Shard;
-use emberkv_core::superblock::{decode_superblock, format, FormatConfig};
+use emberkv_core::superblock::{decode_superblock, format, FormatConfig, Superblock};
 use emberkv_core::types::{Class, Time};
 use emberkv_hash::Crc32c;
 
@@ -725,6 +725,12 @@ impl<M: Machine> Runner<M> {
                     }
                     return Ok(());
                 }
+                // The newest superblock is durable before the machine is `Ready`.
+                if self.sb_armed {
+                    if let Err(detail) = superblock_ready_problem(&self.disk) {
+                        return Err(self.fail(INV_19, detail));
+                    }
+                }
                 if !reopen {
                     self.mode = Mode::Running;
                     return Ok(());
@@ -1277,6 +1283,14 @@ impl<M: Machine> Runner<M> {
                         let detail = format!("IO: write {io:?}: shared window outside its buffer");
                         return Err(self.fail(IO, detail));
                     };
+                    if self.sb_armed {
+                        if let Err(detail) =
+                            superblock_write_problem(&self.disk, offset, bytes.len())
+                        {
+                            let detail = format!("write {io:?} at {offset}: {detail}");
+                            return Err(self.fail(INV_19, detail));
+                        }
+                    }
                     let token = match self.disk.submit_write(offset, bytes) {
                         Ok(token) => token,
                         Err(e) => return Err(self.disk_failure(e)),
@@ -1402,6 +1416,78 @@ fn superblock_problem(disk: &SimDisk, armed: bool) -> Result<(), String> {
         seen.push(format!("copy {} at {at}: {state}", i + 1));
     }
     Err(format!("no valid superblock: {}", seen.join("; ")))
+}
+
+/// A superblock copy as the disk holds it: what it decodes to when all of its bytes are
+/// durable, otherwise why it does not count.
+fn durable_copy(disk: &SimDisk, i: usize) -> Result<Superblock, String> {
+    let (at, len) = (SB_COPIES[i], SB_SIZE as usize);
+    if !disk.is_stable(at, len) {
+        return Err("not durable".to_string());
+    }
+    decode_superblock(&disk.read_at(at, len)).map_err(|e| format!("durable but invalid ({e:?})"))
+}
+
+/// `Ok` unless a `Write` of `len` bytes at `offset` breaks the rule of `formats.md`
+/// section 8.1 (INV-19, `docs/sim.md` section 3): a write that touches one copy needs the
+/// other to be durable, valid, and not older than the copy it overwrites, so that the
+/// durable valid copy with the highest `sb_seq` survives it. A write that touches both
+/// copies leaves none.
+fn superblock_write_problem(disk: &SimDisk, offset: u64, len: usize) -> Result<(), String> {
+    let end = offset.saturating_add(len as u64);
+    let hit: Vec<usize> = (0..SB_COPIES.len())
+        .filter(|&i| offset < SB_COPIES[i] + SB_SIZE && SB_COPIES[i] < end)
+        .collect();
+    let target = match hit[..] {
+        [] => return Ok(()),
+        [one] => one,
+        _ => return Err("it touches both superblock copies at once".to_string()),
+    };
+    let other = 1 - target;
+    let kept = durable_copy(disk, other).map_err(|why| {
+        format!(
+            "it touches superblock copy {} while copy {} is {why}",
+            target + 1,
+            other + 1
+        )
+    })?;
+    if let Ok(old) = durable_copy(disk, target) {
+        if old.sb_seq > kept.sb_seq {
+            return Err(format!(
+                "it overwrites superblock copy {} (sb_seq {}), the newest durable one, while copy {} has sb_seq {}",
+                target + 1,
+                old.sb_seq,
+                other + 1,
+                kept.sb_seq
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `Ok` unless the machine is `Ready` while the copy with the highest `sb_seq` on the
+/// disk, as a read would return it, is not durable (INV-19, `docs/sim.md` section 3).
+/// A disk with no readable copy is not judged here.
+fn superblock_ready_problem(disk: &SimDisk) -> Result<(), String> {
+    let len = SB_SIZE as usize;
+    let seen: Vec<(usize, u64)> = (0..SB_COPIES.len())
+        .filter_map(|i| {
+            let sb = decode_superblock(&disk.read_at(SB_COPIES[i], len)).ok()?;
+            Some((i, sb.sb_seq))
+        })
+        .collect();
+    let Some(newest) = seen.iter().map(|&(_, seq)| seq).max() else {
+        return Ok(());
+    };
+    for &(i, seq) in seen.iter().filter(|&&(_, seq)| seq == newest) {
+        if !disk.is_stable(SB_COPIES[i], len) {
+            return Err(format!(
+                "the machine is Ready but superblock copy {} (sb_seq {seq}), the newest on the disk, is not durable",
+                i + 1
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The runner of one seed of a toy store scenario.
@@ -2468,5 +2554,316 @@ mod tests {
         });
         r.open_steps_max = u64::from(BOOT_WAKES) + 2;
         assert_eq!(r.run().map(|_| ()), Ok(()));
+    }
+}
+
+/// The superblock rules of INV-19 (`docs/sim.md` section 3), with a fake machine that
+/// writes superblocks as a script says.
+#[cfg(test)]
+mod superblock_tests {
+    use emberkv_core::api::Response;
+    use emberkv_core::superblock::{encode_superblock, pick_superblock, superblock_offset};
+    use emberkv_core::types::SegId;
+
+    use super::*;
+    use crate::disk::CrashProfile;
+    use crate::scenario::{scenario, Chance};
+
+    const SEED: u64 = 5;
+    const STORE_ID: [u8; 16] = [7; 16];
+    const COPY_B: u64 = 4096;
+
+    fn sc() -> Scenario {
+        Scenario {
+            name: "unit",
+            steps: 50,
+            get_pct: 0,
+            put_pct: 0,
+            delete_pct: 0,
+            close_conn: Chance::NEVER,
+            crash: Chance::NEVER,
+            clock_jump: Chance::NEVER,
+            ..scenario("toy").expect("toy exists")
+        }
+    }
+
+    fn cfg() -> FormatConfig {
+        FormatConfig {
+            shard_id: 0,
+            nshards: 1,
+            ssd_segs: 4,
+            nbuckets: 640,
+        }
+    }
+
+    fn sb(sb_seq: u64) -> Superblock {
+        Superblock {
+            shard_id: 0,
+            nshards: 1,
+            store_id: STORE_ID,
+            hash_seed: 1,
+            ssd_segs: 4,
+            nbuckets: 640,
+            sb_seq,
+            clean: false,
+            ckpt_first_seg: None,
+            d0_first_seg: SegId(0),
+            ckpt_lsn: 0,
+            wall_floor: 0,
+            epoch: 0,
+        }
+    }
+
+    fn sb_bytes(sb_seq: u64) -> Vec<u8> {
+        let mut raw = [0u8; 4096];
+        encode_superblock(&sb(sb_seq), &mut raw);
+        raw.to_vec()
+    }
+
+    /// A write of superblock number `sb_seq` at `at`.
+    fn write_at(at: u64, sb_seq: u64) -> Action {
+        let mut buf = AlignedBuf::zeroed(4096).expect("one superblock");
+        buf.as_mut_slice().copy_from_slice(&sb_bytes(sb_seq));
+        Action::Write {
+            io: IoId(100 + sb_seq),
+            offset: at,
+            buf: IoBuf::Owned(buf),
+        }
+    }
+
+    /// Superblock number `sb_seq` where `formats.md` 8.1 puts it.
+    fn write_sb(sb_seq: u64) -> Action {
+        write_at(superblock_offset(sb_seq), sb_seq)
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReadyOn {
+        Open,
+        WriteDone,
+        SyncDone,
+    }
+
+    /// Emits `open` at the opening, and a `Sync` after each `WriteDone`; `Ready` as `ready` says; after that, the first
+    /// of `on_request` at its first request, and one of `on_sync` at each `SyncDone`.
+    struct SbFake {
+        phase: Phase,
+        ready: ReadyOn,
+        on_request: VecDeque<Vec<Action>>,
+        on_sync: VecDeque<Vec<Action>>,
+    }
+
+    struct Script {
+        open: Vec<Action>,
+        ready: ReadyOn,
+        on_request: Vec<Vec<Action>>,
+        on_sync: Vec<Vec<Action>>,
+    }
+
+    impl Machine for SbFake {
+        fn handle(&mut self, _now: Time, ev: Event, out: &mut Vec<Action>) {
+            match ev {
+                Event::Request { conn, req_id, .. } => {
+                    out.push(Action::Reply {
+                        conn,
+                        req_id,
+                        resp: Response::Stats(String::new()),
+                    });
+                    out.extend(self.on_request.pop_front().into_iter().flatten());
+                }
+                Event::WriteDone { io, .. } => {
+                    // Every write is synced once it is done, as the core does.
+                    out.push(Action::Sync {
+                        io: IoId(io.0 + 100),
+                    });
+                    if matches!(self.ready, ReadyOn::WriteDone) {
+                        self.phase = Phase::Ready;
+                    }
+                }
+                Event::SyncDone { .. } => {
+                    if matches!(self.ready, ReadyOn::SyncDone) && self.phase != Phase::Ready {
+                        self.phase = Phase::Ready;
+                    } else {
+                        out.extend(self.on_sync.pop_front().into_iter().flatten());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn tick(&mut self, _now: Time, _out: &mut Vec<Action>) {}
+
+        fn check_invariants(&self, _disk: &dyn DiskView) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn phase(&self) -> Phase {
+            self.phase
+        }
+    }
+
+    /// Runs the script on a disk `format` made, after `prepare` has had its turn.
+    fn run(script: Script, prepare: impl FnOnce(&mut SimDisk)) -> Result<u32, Failure> {
+        let mut script = Some(script);
+        let mut r = Runner::new(&sc(), SEED, move |_now, out| {
+            let s = script.take().expect("opened once");
+            out.extend(s.open);
+            SbFake {
+                phase: if matches!(s.ready, ReadyOn::Open) {
+                    Phase::Ready
+                } else {
+                    Phase::Booting
+                },
+                ready: s.ready,
+                on_request: s.on_request.into(),
+                on_sync: s.on_sync.into(),
+            }
+        });
+        r.format_disk(&cfg(), STORE_ID, 1);
+        prepare(&mut r.disk);
+        r.run()
+    }
+
+    fn script(open: Vec<Action>, ready: ReadyOn) -> Script {
+        Script {
+            open,
+            ready,
+            on_request: Vec::new(),
+            on_sync: Vec::new(),
+        }
+    }
+
+    fn breach(result: Result<u32, Failure>, text: &str) {
+        let f = result.expect_err("a breach of INV-19");
+        assert_eq!(f.violation.inv, INV_19, "{f:?}");
+        assert!(f.violation.detail.contains(text), "{f:?}");
+    }
+
+    // Legal: first opening after `format`, and copies alternating, each synced first.
+    #[test]
+    fn alternating_synced_writes_pass() {
+        let mut s = script(vec![write_sb(3)], ReadyOn::SyncDone);
+        s.on_request = vec![vec![write_sb(4)]];
+        s.on_sync = vec![vec![write_sb(5)], vec![write_sb(6)]];
+        assert_eq!(run(s, |_| {}).map(|_| ()), Ok(()));
+    }
+
+    #[test]
+    fn ready_at_once_on_a_fresh_store_passes() {
+        assert!(run(script(Vec::new(), ReadyOn::Open), |_| {}).is_ok());
+    }
+
+    // Legal: a copy damaged on purpose. Either the damaged copy is the one to write
+    // next, or it was the newest and the older one is the highest valid.
+    #[test]
+    fn a_damaged_copy_is_written_over_without_alarm() {
+        let damage = |disk: &mut SimDisk| disk.poke(COPY_B + 100, &[0xFF; 8]);
+        let s = script(vec![write_sb(2)], ReadyOn::SyncDone);
+        assert_eq!(run(s, damage).map(|_| ()), Ok(()));
+        assert!(run(script(Vec::new(), ReadyOn::Open), damage).is_ok());
+    }
+
+    #[test]
+    fn writing_the_only_valid_copy_is_a_breach() {
+        let damage = |disk: &mut SimDisk| disk.poke(COPY_B + 100, &[0xFF; 8]);
+        let s = script(vec![write_sb(3)], ReadyOn::SyncDone);
+        breach(run(s, damage), "durable but invalid");
+    }
+
+    // Breach (a): the newest copy is overwritten instead of the older one.
+    #[test]
+    fn overwriting_the_newest_copy_is_a_breach() {
+        let s = script(vec![write_at(COPY_B, 3)], ReadyOn::SyncDone);
+        breach(run(s, |_| {}), "the newest durable one");
+    }
+
+    // Breach (a) again: the other copy is still in flight.
+    #[test]
+    fn writing_while_the_other_copy_is_in_flight_is_a_breach() {
+        let s = script(vec![write_sb(3), write_sb(4)], ReadyOn::SyncDone);
+        breach(run(s, |_| {}), "copy 1 is not durable");
+    }
+
+    #[test]
+    fn a_write_over_both_copies_is_a_breach() {
+        let mut buf = AlignedBuf::zeroed(8192).expect("two superblocks");
+        buf.as_mut_slice()[..4096].copy_from_slice(&sb_bytes(3));
+        let both = Action::Write {
+            io: IoId(7),
+            offset: 0,
+            buf: IoBuf::Owned(buf),
+        };
+        breach(
+            run(script(vec![both], ReadyOn::SyncDone), |_| {}),
+            "both superblock copies",
+        );
+    }
+
+    // Breach (b): `Ready` before the new superblock is synced.
+    #[test]
+    fn ready_before_the_sync_is_a_breach() {
+        let open = vec![write_sb(3)];
+        breach(
+            run(script(open, ReadyOn::WriteDone), |_| {}),
+            "the newest on the disk, is not durable",
+        );
+    }
+
+    // The check at a crash and after a `SyncDone`: one durable valid copy is enough,
+    // and a copy being overwritten does not count.
+    #[test]
+    fn one_durable_valid_copy_is_enough_at_a_crash() {
+        let mut disk = SimDisk::new(SEG_BASE);
+        for (at, seq) in [(0, 1), (COPY_B, 2)] {
+            let token = disk.submit_write(at, &sb_bytes(seq)).expect("inside");
+            disk.complete_write(token);
+        }
+        let token = disk.submit_sync();
+        disk.complete_sync(token);
+        assert_eq!(superblock_problem(&disk, true), Ok(()));
+        // Copy A is being overwritten: copy B counts.
+        disk.submit_write(0, &sb_bytes(3)).expect("inside");
+        assert_eq!(superblock_problem(&disk, true), Ok(()));
+        // Copy B too: none is durable.
+        disk.submit_write(COPY_B, &sb_bytes(4)).expect("inside");
+        assert!(superblock_problem(&disk, true).is_err());
+        assert_eq!(superblock_problem(&disk, false), Ok(()));
+    }
+
+    // Legal: a crash in the middle of a superblock write, whatever its fate.
+    #[test]
+    fn a_crash_during_the_write_gives_no_alarm() {
+        let profiles = [(100, 0, 0), (0, 100, 0), (0, 0, 100), (0, 0, 0)];
+        for (seed, (lose_pct, torn_pct, holes_pct)) in profiles.into_iter().enumerate() {
+            let mut disk = SimDisk::new(SEG_BASE);
+            for (at, seq) in [(0, 1), (COPY_B, 2)] {
+                let token = disk
+                    .submit_write(at, &sb_bytes(seq))
+                    .expect("inside the file");
+                disk.complete_write(token);
+            }
+            let token = disk.submit_sync();
+            disk.complete_sync(token);
+            // Number 3 goes to copy A: allowed, copy B is durable and the newest.
+            assert_eq!(superblock_write_problem(&disk, 0, 4096), Ok(()));
+            let token = disk.submit_write(0, &sb_bytes(3)).expect("inside the file");
+            disk.complete_write(token);
+            assert!(superblock_ready_problem(&disk).is_err());
+            let profile = CrashProfile {
+                lose_pct,
+                torn_pct,
+                holes_pct,
+            };
+            disk.crash(&mut Rng::new(seed as u64), &profile);
+            assert_eq!(superblock_ready_problem(&disk), Ok(()), "{profile:?}");
+            // The reopened machine takes the newest valid copy and writes the next number.
+            let best = pick_superblock(&disk.read(0, 4096), &disk.read(COPY_B, 4096))
+                .expect("a valid copy");
+            let next = superblock_offset(best.sb_seq + 1);
+            assert_eq!(
+                superblock_write_problem(&disk, next, 4096),
+                Ok(()),
+                "{profile:?}"
+            );
+        }
     }
 }
