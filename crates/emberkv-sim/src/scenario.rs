@@ -203,6 +203,10 @@ pub struct Scenario {
     pub ttl_min_s: u32,
     /// See `ttl_min_s`.
     pub ttl_max_s: u32,
+    /// Draw the TTL evenly over six bands (below `MIN_SSD_TTL`, C0, ..., C4 up to
+    /// `ttl_max_s`) instead of evenly over `ttl_min_s..=ttl_max_s`. With `false`
+    /// no extra random number is drawn, so the older scenarios keep their digests.
+    pub ttl_spread: bool,
     /// Chance that a workload item closes a connection (a new one takes its place).
     pub close_conn: Chance,
     /// Chance that a request is sent wrong on purpose (`docs/sim.md` section
@@ -352,6 +356,7 @@ fn toy() -> Scenario {
         ttl_pct: 20,
         ttl_min_s: 1,
         ttl_max_s: 60,
+        ttl_spread: false,
         close_conn: Chance { num: 1, den: 50 },
         bad_cmd: Chance::NEVER,
         disk_bytes: SEG_BASE + TOY_LOG_BYTES,
@@ -471,6 +476,7 @@ fn cache_ram() -> Scenario {
         ttl_pct: 20,
         ttl_min_s: 1,
         ttl_max_s: 60,
+        ttl_spread: false,
         close_conn: Chance { num: 1, den: 50 },
         bad_cmd: Chance { num: 1, den: 40 },
         // The shard has no file; the simulated disk only has to exist.
@@ -653,6 +659,90 @@ fn cold_read() -> Scenario {
     }
 }
 
+/// `ram_segs` of `cache-ssd`.
+const CACHE_SSD_RAM_SEGS: u32 = 32;
+/// Segments of the file of `cache-ssd`.
+const CACHE_SSD_SSD_SEGS: u32 = 64;
+/// Segments of the store of the small-SSD seeds of `cache-ssd`.
+const CACHE_SSD_SMALL_SSD_SEGS: u32 = 24;
+/// Fewest keys of a class in `cache-ssd`, collision table included.
+const CACHE_SSD_KEYS_MIN: u32 = 256;
+/// Most keys of a class in `cache-ssd`, collision table included.
+const CACHE_SSD_KEYS_MAX: u32 = 2048;
+/// Fewest keys of a class in `cache-ssd`'s reading mode, collision table included.
+const CACHE_SSD_HOT_KEYS_MIN: u32 = 1024;
+
+/// Cache streams on the SSD (T-5.5): starting parameters from the contract table in
+/// `docs/stages/stage-5.md`. `ram_segs = 32`, `ssd_segs = 64` (24 in the small-SSD
+/// seeds), durable commands at 3% so D0 does not crowd out the C streams, banded TTLs
+/// from 1 s to 2 days, large clock jumps, read faults, and crashes.
+///
+/// Part A adds the scenario definition only; `DEFAULT_SCENARIO` stays `cold-read`
+/// until part B.
+fn cache_ssd() -> Scenario {
+    Scenario {
+        name: "cache-ssd",
+        steps: 80_000,
+        check_every: 256,
+        check_full_every: 32_768,
+        keys_min: CACHE_SSD_KEYS_MIN - COLLIDE_KEYS_PER_CLASS,
+        keys_per_class: CACHE_SSD_KEYS_MAX - COLLIDE_KEYS_PER_CLASS,
+        durable_pct: 3,
+        get_pct: 45,
+        put_pct: 45,
+        delete_pct: 8,
+        ttl_pct: 80,
+        ttl_min_s: 1,
+        ttl_max_s: 172_800,
+        ttl_spread: true,
+        clock_jump: Chance { num: 1, den: 1_000 },
+        clock_jump_max_s: 3_600,
+        disk_bytes: SEG_BASE + u64::from(CACHE_SSD_SSD_SEGS) * u64::from(SEG_SIZE),
+        machine: MachineKind::ShardFile {
+            ram_segs: CACHE_SSD_RAM_SEGS,
+            nbuckets: COLLIDE_NBUCKETS,
+            ssd_segs: CACHE_SSD_SSD_SEGS,
+        },
+        hot: Some(HotMode {
+            seed_pct: 50,
+            keys_min: CACHE_SSD_HOT_KEYS_MIN,
+            recent: 400,
+            recent_pct: 70,
+            head_pct: 0,
+            head_keys: 0,
+            clock_jump: Chance { num: 1, den: 3_000 },
+            clock_jump_max_s: 600,
+        }),
+        durable: Some(DurableModes {
+            crashes_min: 1,
+            crashes_max: 3,
+            reopen_crash: Chance { num: 1, den: 2 },
+            reopen_window: 40,
+            straddle: Chance { num: 1, den: 2 },
+            straddle_max: 2,
+            double: Chance { num: 1, den: 2 },
+            double_cmds_min: 1,
+            double_cmds_max: 6,
+            small_ssd_pct: 15,
+            small_ssd_segs: CACHE_SSD_SMALL_SSD_SEGS,
+            heavy_pct: 0,
+            inflight_pct: 50,
+            inflight_wait: 64,
+            ..durable_basic()
+                .durable
+                .expect("durable-basic has the durable modes")
+        }),
+        trim_noop: Chance { num: 1, den: 2 },
+        crash: Chance::NEVER,
+        read_flip: Chance { num: 1, den: 20 },
+        read_err: Chance { num: 1, den: 40 },
+        read_slow: Chance { num: 1, den: 20 },
+        slow_lat_min_ns: 1_000_000,
+        slow_lat_max_ns: 5_000_000,
+        ..durable_basic()
+    }
+}
+
 /// Every scenario, in the order `scenario_names` lists them.
 const SCENARIOS: &[fn() -> Scenario] = &[
     toy,
@@ -664,6 +754,7 @@ const SCENARIOS: &[fn() -> Scenario] = &[
     cache_ram,
     durable_basic,
     cold_read,
+    cache_ssd,
 ];
 
 /// The scenario called `name`, if there is one.
@@ -702,7 +793,8 @@ mod tests {
                 "toy-NonDeterministic",
                 "cache-ram",
                 "durable-basic",
-                "cold-read"
+                "cold-read",
+                "cache-ssd"
             ]
         );
     }
@@ -878,9 +970,9 @@ mod tests {
                 < u64::from(s.clock_jump.num) * u64::from(h.clock_jump.den)
         );
         assert!(h.clock_jump_max_s > 0 && h.clock_jump_max_s < s.ttl_max_s);
-        // Only the scenarios with the mode have it: `cache-ram` and `cold-read`.
+        // Only the scenarios with the mode have it: `cache-ram`, `cold-read` and `cache-ssd`.
         for name in scenario_names() {
-            if !["cache-ram", "cold-read"].contains(&name) {
+            if !["cache-ram", "cold-read", "cache-ssd"].contains(&name) {
                 assert_eq!(scenario(name).expect("exists").hot, None, "{name}");
             }
         }
@@ -944,7 +1036,7 @@ mod tests {
         // turn `Trim` into a no-op.
         for name in scenario_names() {
             let other = scenario(name).expect("exists");
-            if !["durable-basic", "cold-read"].contains(&name) {
+            if !["durable-basic", "cold-read", "cache-ssd"].contains(&name) {
                 assert_eq!(other.durable, None, "{name}");
                 assert_eq!(other.trim_noop, Chance::NEVER, "{name}");
             }
@@ -1000,12 +1092,93 @@ mod tests {
         assert_eq!(s.crash, Chance::NEVER);
         assert_eq!(s.trim_noop, Chance { num: 1, den: 2 });
         assert!(s.checks_durable_puts());
-        // Every other scenario injects no read fault and has no slow read.
+        // Every other scenario without read faults injects none and has no slow read.
         for name in scenario_names() {
-            if name != "cold-read" {
+            if !["cold-read", "cache-ssd"].contains(&name) {
                 let o = scenario(name).expect("exists");
                 assert!(!o.injects_read_faults(), "{name}");
                 assert_eq!(o.read_slow, Chance::NEVER, "{name}");
+            }
+        }
+    }
+
+    // cache-ssd (T-5.5 part A): parameters equal the contract table in
+    // `docs/stages/stage-5.md`. `DEFAULT_SCENARIO` stays `cold-read` until part B.
+    #[test]
+    fn cache_ssd_parameters() {
+        let s = scenario("cache-ssd").expect("cache-ssd exists");
+        assert_eq!(s.name, "cache-ssd");
+        assert_eq!(DEFAULT_SCENARIO, "cold-read");
+        assert_eq!(
+            s.machine,
+            MachineKind::ShardFile {
+                ram_segs: 32,
+                nbuckets: COLLIDE_NBUCKETS,
+                ssd_segs: 64
+            }
+        );
+        let cfg = s.shard_config().expect("a shard scenario");
+        assert_eq!(
+            (cfg.shard_id, cfg.nshards, cfg.ram_segs, cfg.nbuckets),
+            (0, 1, 32, COLLIDE_NBUCKETS)
+        );
+        assert!(!cfg.ram_only);
+        assert_eq!(cfg.hash_seed, COLLIDE_HASH_SEED);
+        assert_eq!(s.format_config().expect("a file").ssd_segs, 64);
+        assert_eq!(s.disk_bytes, SEG_BASE + 64 * u64::from(SEG_SIZE));
+        assert!(s.collide_tags);
+        assert_eq!((s.steps, s.check_every), (80_000, 256));
+        assert_eq!(
+            (s.durable_pct, s.get_pct, s.put_pct, s.delete_pct),
+            (3, 45, 45, 8)
+        );
+        assert_eq!((s.value_min, s.value_max), (2 * 1024, 8 * 1024));
+        assert_eq!((s.value_small_pct, s.value_small_max), (10, 512));
+        assert_eq!(s.keys_min + COLLIDE_KEYS_PER_CLASS, 256);
+        assert_eq!(s.keys_per_class + COLLIDE_KEYS_PER_CLASS, 2048);
+        assert_eq!(s.ttl_pct, 80);
+        assert_eq!((s.ttl_min_s, s.ttl_max_s), (1, 172_800));
+        assert!(s.ttl_spread);
+        assert_eq!(s.clock_jump, Chance { num: 1, den: 1_000 });
+        assert_eq!(s.clock_jump_max_s, 3_600);
+        let h = s.hot.expect("HotMode");
+        assert_eq!(h.seed_pct, 50);
+        assert_eq!(h.keys_min, 1024);
+        assert_eq!((h.recent, h.recent_pct), (400, 70));
+        assert_eq!((h.head_pct, h.head_keys), (0, 0));
+        assert_eq!(h.clock_jump, Chance { num: 1, den: 3_000 });
+        assert_eq!(h.clock_jump_max_s, 600);
+        assert_eq!(
+            (s.read_flip, s.read_err, s.read_slow),
+            (
+                Chance { num: 1, den: 20 },
+                Chance { num: 1, den: 40 },
+                Chance { num: 1, den: 20 }
+            )
+        );
+        assert_eq!(
+            (s.slow_lat_min_ns, s.slow_lat_max_ns),
+            (1_000_000, 5_000_000)
+        );
+        let d = s.durable.expect("DurableModes");
+        assert_eq!((d.crashes_min, d.crashes_max), (1, 3));
+        assert_eq!(
+            (d.reopen_crash, d.reopen_window),
+            (Chance { num: 1, den: 2 }, 40)
+        );
+        assert_eq!((d.straddle, d.straddle_max), (Chance { num: 1, den: 2 }, 2));
+        assert_eq!(d.double, Chance { num: 1, den: 2 });
+        assert_eq!((d.double_cmds_min, d.double_cmds_max), (1, 6));
+        assert_eq!((d.small_ssd_pct, d.small_ssd_segs), (15, 24));
+        assert_eq!(d.heavy_pct, 0);
+        assert_eq!((d.inflight_pct, d.inflight_wait), (50, 64));
+        assert_eq!(s.trim_noop, Chance { num: 1, den: 2 });
+        assert_eq!(s.crash, Chance::NEVER);
+        assert!(s.checks_durable_puts());
+        // Only `cache-ssd` enables `ttl_spread`.
+        for name in scenario_names() {
+            if name != "cache-ssd" {
+                assert!(!scenario(name).expect("exists").ttl_spread, "{name}");
             }
         }
     }
