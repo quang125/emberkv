@@ -33,7 +33,7 @@ The event queue is a tree ordered by (virtual time, creation sequence number). L
 1. Take the event with the smallest key. Set the clock to its time.
 2. If it is a client request: record it in the model as "sent", then call `handle`. If it is a connection close: tell `Checker`, then call `handle` with `ConnClosed`.
 3. If it is an I/O completion: update `SimDisk`, then call `handle` with `ReadDone`, `WriteDone`, or `SyncDone`.
-4. Call `tick`. The simulator calls `tick` after each event; `emberkv-uring` calls it after each batch of events (`architecture.md` section 4.3).
+4. Call `tick`. By default (`batch_max = 1`) the simulator calls `tick` after each event; when a scenario sets `batch_max > 1`, `Runner` draws a batch limit uniformly from `1..=batch_max` from a separate random stream (`batch_rng`, forked after `read_rng`) and feeds up to that many ready events through `handle` before one `tick`. Unlike the real driver (which passes one `now` to the whole batch and carries out actions after `tick`), the simulator carries out the actions after each `handle`, lets virtual time advance inside a batch, and may take events that are not yet ready, so an I/O submitted in a batch may complete in the same batch with no `tick` between and `wall_s` can jump inside a batch. `Checker::after_step`, crash checks, and clock jumps run after every event. A `Wake`, a phase change, leaving `Mode::Running`, reaching `steps`, or emptying the queue ends the batch and calls `tick` once; a crash mid-batch skips `tick` and the rest of the batch.
 5. Carry out each action in order, and feed each action into the run's `digest` (section 6.5):
    - `Reply`: give it to `Checker`.
    - `Read`, `Write`, `Sync`: submit to `SimDisk`, then put a completion event in the queue, after a delay taken from `Rng`. If `SimDisk` rejects the command, the run fails.
@@ -221,6 +221,7 @@ Each stage adds checks for the invariants that come into force in that stage:
 | T-2.6 | INV-7, INV-8, INV-15 |
 | T-3.3 | INV-11, INV-16, INV-17, INV-18 |
 | T-4.3 | INV-9, INV-24; INV-7 and INV-8 read cold records through `DiskView` |
+| T-4.4 | INV-23: a command refused for lack of RAM although a segment could be evicted |
 | T-5.4 | INV-16 extended to the C streams |
 | T-6.1 | The clause `ckpt_lsn <= install_mark <= durable_lsn < next_lsn` of INV-11 |
 | T-6.5 | INV-20 |
@@ -253,7 +254,7 @@ Error codes by the circumstances in which they are valid:
 |---|---|
 | `ERR_NOT_READY` | Before the shard moves to `Ready` |
 | `ERR_SHUTTING_DOWN` | After `Shutdown` |
-| `ERR_FULL` | For PUT, and for durable-class DELETE |
+| `ERR_FULL` | For PUT, and for durable-class DELETE. Refused for lack of RAM while a segment could have been evicted: the shard records it, and both structure checks report `INV-23` |
 | `ERR_BAD_REQUEST`, `ERR_TOO_LARGE`, `ERR_WRONG_SHARD` | The workload deliberately sent a bad command |
 | `ERR_CORRUPT` | Never |
 
@@ -293,6 +294,8 @@ The default scenario is the constant `DEFAULT_SCENARIO` in `crates/emberkv-sim/s
 | T-2.6 | `cache-ram` |
 | T-3.5 | `durable-basic` |
 | T-4.4 | `cold-read` |
+| `burst` | Batched write-heavy workload (`batch_max = 1536`, `close_conn = 1/2000`, `ram_segs = 32`, `ssd_segs = 256`, 65,000 steps, `io_lat` 100–400 us, up to 4,096 keys per class, mixed 256 B and 6–8 KiB values, hot reads on the durable class, 1–3 crashes, no read faults). Exercises emergency eviction (`Urgent::Cursor`, `Urgent::Parked` on D0, `Urgent::Queued` on `RAM_NEW`/`RAM_HOT`) inside `handle` and hot copies returning `home`; does not reach queued D0 segments | 4 (T-4.8) |
+| `burst-fast` | Companion to `burst` with `io_lat` 10–90 us, up to 8,192 keys per class, and `hot.keys_min = 6000`. Fewer uncommitted durable writes remain in flight during emergency eviction, reaching queued D0 segments, D0 cursors, and cursor rechecks after `walk_cursor` (queued `RAM_HOT` and hot copies sent home drop to 0/24) | 4 (T-4.8) |
 | T-5.5 | `cache-ssd` |
 | T-6.5 | `ckpt` |
 | T-7.5 | `all` |
