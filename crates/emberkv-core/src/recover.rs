@@ -305,7 +305,11 @@ impl Shard {
         }
         // The CRC holds, so these say the store was made wrong, or by a later
         // version.
-        if sb.nshards == 0 || sb.nbuckets == 0 || sb.d0_first_seg.0 >= sb.ssd_segs {
+        if sb.nshards == 0
+            || sb.shard_id >= sb.nshards
+            || sb.nbuckets == 0
+            || sb.d0_first_seg.0 >= sb.ssd_segs
+        {
             return self.fail("the superblock describes no usable store", out);
         }
         if sb.ckpt_first_seg.is_some() || sb.ckpt_lsn != 0 {
