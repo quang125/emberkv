@@ -7,7 +7,8 @@
 //! commands never wait for I/O, so each one is answered within the `handle`
 //! call that brought it. A durable PUT or DELETE holds its key lock from the
 //! append of its record until its reply, which comes after the `SyncDone` that
-//! covers the record; requests on the same lock wait behind it.
+//! covers the record and after every `Read` that looks for the key's old record;
+//! requests on the same lock wait behind it.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -18,7 +19,7 @@ use crate::commit::D0Record;
 use crate::consts::{GHOST_SLOTS, KEY_MAX, KEY_MIN, REC_ALIGN, SEG_SIZE, VAL_MAX};
 use crate::index::{IndexFull, Probe};
 use crate::io::IoPurpose;
-use crate::record::{encoded_len, RecordSpec};
+use crate::record::{encoded_len, RecordRef, RecordSpec};
 use crate::segtab::{cold_range, decode_cold, SegState};
 use crate::shard::Shard;
 use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Slot, Stream, Time};
@@ -66,7 +67,7 @@ impl KeyLocks {
     }
 
     /// Takes the free lock `key`; nothing is queued behind it yet.
-    fn hold(&mut self, key: u64) {
+    pub(crate) fn hold(&mut self, key: u64) {
         self.queues.entry(key).or_default();
     }
 
@@ -149,14 +150,16 @@ pub enum Pending {
         arrived: Time,
     },
     WriteDur(WriteDur),
-    /// A D0 record applied during recovery that waits for its verification
-    /// (from stage 4).
+    /// A D0 record applied during recovery that waits for its verification.
+    /// `is_delete` also stands for a record that had expired.
     Replay {
         probe: Probe,
         key: Vec<u8>,
         is_delete: bool,
         lsn: Lsn,
         new_addr: Addr,
+        /// `span` of the record at `new_addr`, for its slot.
+        span: u8,
         verify: Verify,
     },
 }
@@ -344,8 +347,22 @@ struct Started {
     lsn: Lsn,
     addr: Addr,
     span: u8,
-    /// The key's old record.
-    old: Option<Addr>,
+    /// What is known of the key's old record, and the cold candidates to read.
+    verify: Verify,
+    reads: Vec<(Addr, u8)>,
+}
+
+/// What the candidates of a key say about its old record before any `Read`.
+enum OldRecord {
+    /// Its record is in RAM. The key has one slot (INV-8), so no other
+    /// candidate is this key.
+    InRam(Addr),
+    /// No candidate in RAM is the key. The cold ones, with the span of their
+    /// slot, and the damaged ones may be, both in traversal order.
+    Unknown {
+        cold: Vec<(Addr, u8)>,
+        damaged: Vec<Addr>,
+    },
 }
 
 /// What a candidate slot holds, judged by comparing keys on the record
@@ -365,13 +382,13 @@ enum Candidate {
 }
 
 /// What a `Read` of a cold candidate brought.
-enum ColdRead {
+enum ColdRead<'a> {
     /// `ReadDone` carried an error.
     Failed,
     /// The buffer is not the length asked for, or holds no valid record there.
     Invalid,
     /// A valid record of the key looked up.
-    Match { expire_at: u32, value: Vec<u8> },
+    Match(RecordRef<'a>),
     /// A valid record of another key.
     Other,
 }
@@ -444,7 +461,8 @@ impl Shard {
                 };
                 match self.start_durable(checked, &rec, now) {
                     Some(started) => {
-                        return self.wait_durable(started, req.conn, req.req_id, key, req.arrived)
+                        let (conn, req_id, arrived) = (req.conn, req.req_id, req.arrived);
+                        return self.wait_durable(started, conn, req_id, key, arrived, out);
                     }
                     None => Response::ErrFull,
                 }
@@ -458,7 +476,8 @@ impl Shard {
                 };
                 match self.start_durable(checked, &rec, now) {
                     Some(started) => {
-                        return self.wait_durable(started, req.conn, req.req_id, key, req.arrived)
+                        let (conn, req_id, arrived) = (req.conn, req.req_id, req.arrived);
+                        return self.wait_durable(started, conn, req_id, key, arrived, out);
                     }
                     None => Response::ErrFull,
                 }
@@ -648,6 +667,29 @@ impl Shard {
         out.push(Action::Read { io, offset, len });
     }
 
+    /// What the `Read` of the candidate at `addr`, whose slot has `span`, says
+    /// about `key` of `class`.
+    fn judge_read<'a>(
+        &self,
+        result: &'a Result<AlignedBuf, IoError>,
+        addr: Addr,
+        span: u8,
+        class: Class,
+        key: &[u8],
+    ) -> ColdRead<'a> {
+        let Ok(buf) = result else {
+            return ColdRead::Failed;
+        };
+        if buf.len() != cold_range(addr, span).1 as usize {
+            return ColdRead::Invalid;
+        }
+        match decode_cold(buf.as_slice(), addr, self.segs.record_crc()) {
+            Err(_) => ColdRead::Invalid,
+            Ok(rec) if rec.class == class && rec.key == key => ColdRead::Match(rec),
+            Ok(_) => ColdRead::Other,
+        }
+    }
+
     /// A `Read` of the GET `op` completed (`docs/architecture.md` section 9.1,
     /// steps 5 to 9, and section 18).
     pub(crate) fn get_read_done(
@@ -677,20 +719,7 @@ impl Shard {
         else {
             return self.next_cold(op, now, out);
         };
-        let read = match result {
-            Err(_) => ColdRead::Failed,
-            Ok(buf) if buf.len() != cold_range(cur, slot.span()).1 as usize => ColdRead::Invalid,
-            Ok(buf) => match decode_cold(buf.as_slice(), cur, self.segs.record_crc()) {
-                Err(_) => ColdRead::Invalid,
-                Ok(rec) if rec.class == probe.class && rec.key == key.as_slice() => {
-                    ColdRead::Match {
-                        expire_at: rec.expire_at,
-                        value: rec.value.to_vec(),
-                    }
-                }
-                Ok(_) => ColdRead::Other,
-            },
-        };
+        let read = self.judge_read(&result, cur, slot.span(), probe.class, key);
         match read {
             ColdRead::Failed | ColdRead::Invalid if !reread => {
                 if let Some(Pending::GetCold { reread, .. }) = self.ops.get_mut(op) {
@@ -710,15 +739,15 @@ impl Shard {
                 }
                 self.next_cold(op, now, out);
             }
-            ColdRead::Match { expire_at, value } => {
-                let resp = if is_expired(expire_at, now.wall_s) {
+            ColdRead::Match(rec) => {
+                let resp = if is_expired(rec.expire_at, now.wall_s) {
                     self.drop_slot(probe, cur);
                     self.stats.miss_durable += 1;
                     Response::NotFound
                 } else {
                     self.index.bump_freq(probe, cur);
                     self.stats.hit_ssd_durable += 1;
-                    Response::Value(value)
+                    Response::Value(rec.value.to_vec())
                 };
                 self.finish_get(op, resp, now, out);
             }
@@ -920,8 +949,8 @@ impl Shard {
     }
 
     /// Starts a durable PUT or DELETE (`docs/architecture.md` sections 9.3 and
-    /// 9.4, steps 1 and 2): takes the key lock and appends the record to D0.
-    /// `None` when the write is refused with `ERR_FULL`: nothing was appended,
+    /// 9.4, steps 1 and 2): takes the key lock, appends the record to D0 and
+    /// looks for the key's old record among the candidates in RAM. `None` when the write is refused with `ERR_FULL`: nothing was appended,
     /// no LSN taken and the lock is free.
     ///
     /// Once the record is in the log it reaches the disk and comes back at the
@@ -937,10 +966,12 @@ impl Shard {
             return None;
         }
         let probe = probe_of(checked.h, Class::Durable);
-        // The verification: every durable record is in RAM at this stage, so
-        // it is over at once. The lock keeps the answer true until the install.
-        let old = self.find_in_ram(probe, rec.key);
-        if !rec.tombstone && old.is_none() && !self.index_has_room(probe) {
+        // An old record that is cold is not known yet, so it does not count: a
+        // full index then refuses a PUT that might have replaced its slot.
+        if !rec.tombstone
+            && self.find_in_ram(probe, rec.key).is_none()
+            && !self.index_has_room(probe)
+        {
             return None;
         }
         let len = encoded_len(rec.key.len(), rec.value.len(), false);
@@ -962,17 +993,22 @@ impl Shard {
             // Lengths are at most KEY_MAX + VAL_MAX, far below u64::MAX.
             self.stats.client_bytes_durable += (rec.key.len() + rec.value.len()) as u64;
         }
+        // After the eviction, which may change where a record is; from here on
+        // the lock keeps the answer true until the install (INV-24).
+        let (verify, reads) = self.begin_verify(probe, rec.key);
         Some(Started {
             probe,
             is_delete: rec.tombstone,
             lsn,
             addr,
             span: span_of(addr.offset(), len),
-            old,
+            verify,
+            reads,
         })
     }
 
-    /// Leaves a durable write waiting for its commit; `finish_durable` ends it.
+    /// Leaves a durable write waiting for its commit and for the reads of its
+    /// verification, which it issues; `finish_durable` ends it.
     fn wait_durable(
         &mut self,
         started: Started,
@@ -980,6 +1016,7 @@ impl Shard {
         req_id: u32,
         key: Vec<u8>,
         arrived: Time,
+        out: &mut Vec<Action>,
     ) {
         let id = self.ops.insert(Pending::WriteDur(WriteDur {
             conn,
@@ -990,11 +1027,209 @@ impl Shard {
             lsn: started.lsn,
             new_addr: started.addr,
             span: started.span,
-            verify: Verify::Done { old: started.old },
+            verify: started.verify,
             committed: false,
             arrived,
         }));
         self.committing.push_back((started.lsn, id));
+        self.submit_verify(id, &started.reads, out);
+    }
+
+    /// Compares `key` with the candidates of `probe` that are in RAM.
+    fn old_record(&self, probe: Probe, key: &[u8]) -> OldRecord {
+        let (mut cold, mut damaged) = (Vec::new(), Vec::new());
+        for slot in self.index.candidates(probe).iter() {
+            match self.candidate(slot, probe.class, key) {
+                Candidate::Same { .. } => return OldRecord::InRam(slot.addr()),
+                Candidate::Cold => cold.push((slot.addr(), slot.span())),
+                Candidate::Damaged => damaged.push(slot.addr()),
+                Candidate::Other => {}
+            }
+        }
+        OldRecord::Unknown { cold, damaged }
+    }
+
+    /// Number of `Read`s `begin_verify` would ask for. Changes nothing.
+    pub(crate) fn verify_reads_needed(&self, probe: Probe, key: &[u8]) -> usize {
+        match self.old_record(probe, key) {
+            OldRecord::InRam(_) => 0,
+            OldRecord::Unknown { cold, .. } => cold.len(),
+        }
+    }
+
+    /// Step 2 of section 9.3: looks at the candidates of `probe` now. Returns
+    /// the state of the verification and the cold candidates to read, in
+    /// traversal order. Without a match in RAM the first damaged candidate
+    /// counts as the old record until a read finds the real one, and the slots
+    /// of the other damaged ones go at once. The caller holds the key lock, or
+    /// lets no other operation run before the install. Emits nothing.
+    pub(crate) fn begin_verify(&mut self, probe: Probe, key: &[u8]) -> (Verify, Vec<(Addr, u8)>) {
+        let (cold, damaged) = match self.old_record(probe, key) {
+            OldRecord::InRam(addr) => return (Verify::Done { old: Some(addr) }, Vec::new()),
+            OldRecord::Unknown { cold, damaged } => (cold, damaged),
+        };
+        self.stats.err_corrupt += damaged.len() as u64;
+        for &addr in damaged.iter().skip(1) {
+            self.drop_slot(probe, addr);
+        }
+        let found = damaged.first().copied();
+        let verify = if cold.is_empty() {
+            Verify::Done { old: found }
+        } else {
+            Verify::Pending {
+                // One per slot of a bucket chain, far below 2^32.
+                waiting: cold.len() as u32,
+                found,
+            }
+        };
+        (verify, cold)
+    }
+
+    /// Issues the `Read`s that `begin_verify` asked for, for the operation `op`.
+    pub(crate) fn submit_verify(&mut self, op: OpId, reads: &[(Addr, u8)], out: &mut Vec<Action>) {
+        for &(addr, span) in reads {
+            self.issue_verify_read(op, addr, span, false, out);
+        }
+    }
+
+    fn issue_verify_read(
+        &mut self,
+        op: OpId,
+        addr: Addr,
+        span: u8,
+        reread: bool,
+        out: &mut Vec<Action>,
+    ) {
+        if matches!(self.ops.get(op), Some(Pending::Replay { .. })) {
+            self.stats.recover_verify_reads += 1;
+        } else {
+            self.stats.ssd_reads_verify += 1;
+        }
+        let (offset, len) = cold_range(addr, span);
+        let io = self.io.alloc(IoPurpose::VerifyRead {
+            op,
+            addr,
+            span,
+            reread,
+        });
+        out.push(Action::Read { io, offset, len });
+    }
+
+    /// The `Read` of the candidate at `addr` completed for `op`, a durable write
+    /// or a replayed record (`docs/architecture.md` sections 9.3 and 18). A
+    /// candidate that is damaged twice counts as the old record of the key,
+    /// unless another one is known: a failed read never fails the operation.
+    #[allow(clippy::too_many_arguments)] // The fields of `IoPurpose::VerifyRead`.
+    pub(crate) fn verify_read_done(
+        &mut self,
+        op: OpId,
+        addr: Addr,
+        span: u8,
+        reread: bool,
+        result: Result<AlignedBuf, IoError>,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
+        let (probe, key, verify, replay) = match self.ops.get(op) {
+            Some(Pending::WriteDur(write)) => (write.probe, &write.key, write.verify, false),
+            Some(Pending::Replay {
+                probe, key, verify, ..
+            }) => (*probe, key, *verify, true),
+            _ => return,
+        };
+        let Verify::Pending { waiting, found } = verify else {
+            return; // Not reached: `waiting` counts this read.
+        };
+        // The old record known now, and the candidate that has to go for it.
+        let (found, dropped) = match self.judge_read(&result, addr, span, probe.class, key) {
+            ColdRead::Failed | ColdRead::Invalid if !reread => {
+                self.stats.read_retries += 1;
+                return self.issue_verify_read(op, addr, span, true, out);
+            }
+            // By INV-8 the one found before is not the key: it was damaged.
+            ColdRead::Match(_) => (Some(addr), found),
+            ColdRead::Other => (found, None),
+            bad @ (ColdRead::Failed | ColdRead::Invalid) => {
+                if matches!(bad, ColdRead::Failed) {
+                    self.stats.err_read += 1;
+                } else {
+                    self.stats.err_corrupt += 1;
+                }
+                match found {
+                    None => (Some(addr), None),
+                    Some(_) => (found, Some(addr)),
+                }
+            }
+        };
+        if let Some(dropped) = dropped {
+            // The operation holds the lock of this slot (section 6.3).
+            self.drop_slot(probe, dropped);
+        }
+        let waiting = waiting.saturating_sub(1);
+        let next = if waiting == 0 {
+            Verify::Done { old: found }
+        } else {
+            Verify::Pending { waiting, found }
+        };
+        if let Some(Pending::WriteDur(WriteDur { verify, .. }) | Pending::Replay { verify, .. }) =
+            self.ops.get_mut(op)
+        {
+            *verify = next;
+        }
+        if replay {
+            self.replay_read_done(op, now, out);
+        } else {
+            self.finish_durable(op, now, out);
+        }
+    }
+
+    /// Ends the replayed record `op` if its verification is over: install, then
+    /// release of the lock. Does nothing before that.
+    pub(crate) fn finish_replayed(
+        &mut self,
+        op: OpId,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) -> Result<(), IndexFull> {
+        let old = match self.ops.get(op) {
+            Some(Pending::Replay {
+                verify: Verify::Done { old },
+                ..
+            }) => *old,
+            _ => return Ok(()),
+        };
+        let Some(Pending::Replay {
+            probe,
+            key,
+            is_delete,
+            new_addr,
+            span,
+            ..
+        }) = self.ops.remove(op)
+        else {
+            return Ok(());
+        };
+        self.install_replayed(probe, old, new_addr, (!is_delete).then_some(span))?;
+        let h = key_hash_of(self.cfg.hash_seed, probe.class, &key);
+        let lock = lock_key(h.bucket(self.cfg.nbuckets), h.tag(), probe.class);
+        self.release_lock(lock, now, out);
+        Ok(())
+    }
+
+    /// Installs the replayed record at `addr` over the key's old record: `span`
+    /// is for its slot, `None` when it only takes the old one away. A slot that
+    /// is at `addr` already stays as it is.
+    pub(crate) fn install_replayed(
+        &mut self,
+        probe: Probe,
+        old: Option<Addr>,
+        addr: Addr,
+        span: Option<u8>,
+    ) -> Result<(), IndexFull> {
+        if old == Some(addr) {
+            return Ok(());
+        }
+        self.install(probe, old, span.map(|span| (addr, span)))
     }
 
     /// True when a D0 record of `len` bytes goes to a new segment.
@@ -1884,6 +2119,8 @@ mod tests {
                 "commit_records",
                 "commit_pad_bytes",
                 "ssd_reads_get",
+                "ssd_reads_verify",
+                "ssd_reads_bg",
                 "read_retries",
                 "err_corrupt",
                 "err_read",
@@ -1891,6 +2128,7 @@ mod tests {
                 "index_overflow_buckets",
                 "index_bytes",
                 "recover_replayed",
+                "recover_verify_reads",
             ]
         );
         let get = |n: &str| lines.iter().find(|l| l.0 == n).expect("listed").1;
@@ -3449,8 +3687,13 @@ mod cold_tests {
         let mut replies = Vec::new();
         while rig.step() {
             replies.extend(rig.take_replies());
-            // Only the GET at the head of the line has a read in flight.
-            assert!(rig.reads().len() <= 1);
+            // Only the operation at the head of the line has reads in flight: one
+            // for a GET, one per cold candidate for a write.
+            let count =
+                |f: fn(IoPurpose) -> bool| rig.shard.io.purposes().filter(|&p| f(p)).count();
+            let gets = count(|p| matches!(p, IoPurpose::GetRead { .. }));
+            let verifies = count(|p| matches!(p, IoPurpose::VerifyRead { .. }));
+            assert!(gets <= 1 && verifies <= 2 && (gets == 0 || verifies == 0));
         }
         assert_eq!(
             replies,
@@ -4084,5 +4327,584 @@ mod cold_tests {
             issued += rig.reads().len() as u64;
         }
         assert_eq!(issued, order.len() as u64, "one read per cold candidate");
+    }
+    // --- T-4.2: the verification reads of durable writes ---------------------
+
+    /// `n` keys with one tag, of which the first `stored` are cold, each in a
+    /// block of its own of segment 0, with their address.
+    fn cold_keys(stored: usize, n: usize) -> (D0Rig, Vec<Vec<u8>>, Vec<Addr>) {
+        let keys = colliding(n);
+        let mut rig = D0Rig::new();
+        rig.unchecked = true;
+        let puts = keys.iter().take(stored);
+        let addrs = puts
+            .map(|key| put(&mut rig, key, b"old", 0).addr())
+            .collect();
+        rig.fill_first_segment();
+        rig.go_cold(SegId(0));
+        rig.unchecked = false;
+        rig.check();
+        (rig, keys, addrs)
+    }
+
+    /// Position in the queue of the read of the record at `addr`.
+    fn read_pos(rig: &D0Rig, addr: Addr) -> usize {
+        let at = cold_range(addr, 0).0;
+        let found = rig
+            .io
+            .iter()
+            .position(|io| matches!(io, Io::Read { offset, .. } if *offset == at));
+        found.expect("a read of the record")
+    }
+
+    /// What the disk holds for the read of the record at `addr`, with a byte of
+    /// its key flipped.
+    fn bad_buf(rig: &D0Rig, addr: Addr) -> AlignedBuf {
+        let (offset, len) = cold_range(addr, 0);
+        let mut buf = rig.disk_buf(offset, len);
+        buf.as_mut_slice()[(addr.offset() % BLOCK) as usize + KEY_AT] ^= 0xFF;
+        buf
+    }
+
+    /// Completes every write and sync, and leaves the reads out.
+    fn commit(rig: &mut D0Rig) {
+        rig.tick();
+        while let Some(at) = rig.io.iter().position(|io| !matches!(io, Io::Read { .. })) {
+            rig.step_at(at);
+        }
+    }
+
+    fn addrs(rig: &D0Rig, key: &[u8]) -> Vec<Addr> {
+        slots(rig, key).iter().map(|s| s.addr()).collect()
+    }
+
+    fn live(rig: &D0Rig, seg: u32) -> u32 {
+        rig.shard.segs.meta(SegId(seg)).expect("in use").rec_live
+    }
+
+    /// Nothing waits any more, and no lock is held.
+    fn assert_idle(rig: &D0Rig) {
+        assert!(rig.shard.ops.is_empty() && rig.io.is_empty());
+        assert!(rig.shard.locks.queues.is_empty() && rig.shard.committing.is_empty());
+        rig.check();
+    }
+
+    // Acceptance 1 and 2, with the read back before the commit and after it.
+    #[test]
+    fn a_put_over_a_cold_key_waits_for_its_read_and_its_commit() {
+        for read_first in [true, false] {
+            let (mut rig, keys, old) = cold_keys(1, 1);
+            let before = live(&rig, 0);
+            let id = rig.send(dput(&keys[0], b"new", 0));
+            // The read is out in the call that appended the record.
+            expect_read(&rig, old[0], encoded_len(keys[0].len(), 3, false));
+            assert_eq!(rig.io.len(), 1, "the commit starts at the tick");
+            assert_eq!(stats(&rig).ssd_reads_verify, 1);
+            if read_first {
+                rig.step();
+                assert!(rig.reads().is_empty());
+                assert!(rig.replies.is_empty(), "the record is not durable");
+                assert_eq!(addrs(&rig, &keys[0]), old, "no slot before the sync");
+                commit(&mut rig);
+            } else {
+                commit(&mut rig);
+                assert!(rig.replies.is_empty(), "the old record is not known");
+                assert_eq!(addrs(&rig, &keys[0]), old);
+                assert!(rig.shard.locks.is_held(lock_of_key(&rig, &keys[0])));
+                rig.step();
+            }
+            assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+            assert_idle(&rig);
+            // One slot, of the new record, which is in RAM.
+            let now = slots(&rig, &keys[0]);
+            assert_eq!(now.len(), 1);
+            assert_ne!(now[0].addr().seg(), SegId(0));
+            assert_eq!(live(&rig, 0), before - 1);
+            assert_eq!(rig.req(dget(&keys[0])), value_of(b"new"));
+            let s = stats(&rig);
+            assert_eq!((s.ssd_reads_verify, s.ssd_reads_get), (1, 0));
+            assert_eq!((s.recover_verify_reads, s.ssd_reads_bg), (0, 0));
+            assert_eq!((s.read_retries, s.err_read, s.err_corrupt), (0, 0, 0));
+        }
+    }
+
+    // Acceptance 3: the candidates are other keys, and stay.
+    #[test]
+    fn a_put_of_a_new_key_leaves_the_cold_keys_with_its_tag() {
+        let (mut rig, keys, old) = cold_keys(2, 3);
+        let before = live(&rig, 0);
+        assert_eq!(rig.req(dput(&keys[2], b"new", 0)), Response::Ok);
+        assert_eq!(stats(&rig).ssd_reads_verify, 2, "one read per candidate");
+        assert_eq!(live(&rig, 0), before);
+        assert_eq!(slots(&rig, &keys[0]).len(), 3);
+        assert!(old.iter().all(|a| addrs(&rig, &keys[0]).contains(a)));
+        for (key, value) in [(0, &b"old"[..]), (1, b"old"), (2, b"new")] {
+            assert_eq!(rig.req(dget(&keys[key])), value_of(value));
+        }
+        assert_idle(&rig);
+    }
+
+    // Acceptance 4, for a key that is there and one that is not.
+    #[test]
+    fn a_delete_takes_the_slot_of_its_key_and_no_other() {
+        for target in 0..3 {
+            let (mut rig, keys, old) = cold_keys(2, 3);
+            let before = live(&rig, 0);
+            assert_eq!(rig.req(ddel(&keys[target])), Response::Ok);
+            assert_eq!(stats(&rig).ssd_reads_verify, 2);
+            let mut left = old.clone();
+            if target < 2 {
+                left.remove(target);
+            }
+            let mut now = addrs(&rig, &keys[0]);
+            now.sort();
+            assert_eq!(now, left);
+            assert_eq!(live(&rig, 0) as usize, before as usize - (2 - left.len()));
+            for (i, key) in keys.iter().enumerate() {
+                let want = if i < 2 && i != target {
+                    value_of(b"old")
+                } else {
+                    Response::NotFound
+                };
+                assert_eq!(rig.req(dget(key)), want);
+            }
+            assert_idle(&rig);
+        }
+    }
+
+    // Acceptance 6, first part: the second read puts it right.
+    #[test]
+    fn a_verification_read_that_is_bad_once_is_done_again() {
+        type Fault = fn(&D0Rig, Addr) -> Result<AlignedBuf, IoError>;
+        let faults: [Fault; 4] = [
+            |rig, addr| Ok(bad_buf(rig, addr)),
+            |_, _| Err(IoError::Os(5)),
+            // A buffer of another length is damaged, even with the record in it.
+            |rig, addr| Ok(rig.disk_buf(cold_range(addr, 0).0, 2 * BLOCK)),
+            |_, _| Ok(AlignedBuf::zeroed(BLOCK as usize).expect("a buffer")),
+        ];
+        for fault in faults {
+            for commit_first in [false, true] {
+                let (mut rig, keys, old) = cold_keys(2, 2);
+                let id = rig.send(dput(&keys[0], b"new", 0));
+                if commit_first {
+                    commit(&mut rig);
+                }
+                let first = rig.reads();
+                let result = fault(&rig, old[0]);
+                let at = read_pos(&rig, old[0]);
+                rig.read_done_at(at, result);
+                let reads = rig.reads();
+                assert_eq!(reads.len(), 2, "the same read once more");
+                let of = |r: &(IoId, u64, u32)| (r.1, r.2);
+                assert!(reads.iter().any(|r| of(r) == of(&first[0])));
+                let s = stats(&rig);
+                assert_eq!((s.read_retries, s.ssd_reads_verify), (1, 3));
+                rig.settle();
+                assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+                assert_eq!(rig.req(dget(&keys[0])), value_of(b"new"));
+                assert_eq!(rig.req(dget(&keys[1])), value_of(b"old"));
+                let s = stats(&rig);
+                assert_eq!((s.read_retries, s.err_corrupt, s.err_read), (1, 0, 0));
+                assert_eq!(s.ssd_reads_verify, 3);
+                assert_idle(&rig);
+            }
+        }
+    }
+
+    // Acceptance 6, second part: damaged for good, the candidate is the old
+    // record of the key, and the command still says OK.
+    #[test]
+    fn a_candidate_damaged_twice_is_replaced_or_removed() {
+        for failed in [false, true] {
+            for delete in [false, true] {
+                let (mut rig, keys, old) = cold_keys(1, 1);
+                let before = live(&rig, 0);
+                let op = if delete {
+                    ddel(&keys[0])
+                } else {
+                    dput(&keys[0], b"new", 0)
+                };
+                let id = rig.send(op);
+                for _ in 0..2 {
+                    let result = if failed {
+                        Err(IoError::Os(5))
+                    } else {
+                        Ok(bad_buf(&rig, old[0]))
+                    };
+                    let at = read_pos(&rig, old[0]);
+                    rig.read_done_at(at, result);
+                }
+                assert!(rig.reads().is_empty(), "no third read");
+                rig.settle();
+                assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+                let s = stats(&rig);
+                assert_eq!((s.read_retries, s.ssd_reads_verify), (1, 2));
+                let errors = (u64::from(!failed), u64::from(failed));
+                assert_eq!((s.err_corrupt, s.err_read), errors);
+                assert_eq!(live(&rig, 0), before - 1);
+                let left = addrs(&rig, &keys[0]);
+                assert_eq!(left.len(), usize::from(!delete));
+                assert!(!left.contains(&old[0]));
+                let want = if delete {
+                    Response::NotFound
+                } else {
+                    value_of(b"new")
+                };
+                assert_eq!(rig.req(dget(&keys[0])), want);
+                assert_idle(&rig);
+            }
+        }
+    }
+
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+
+    // The three reads of one command come back in every order: candidate 0 is
+    // damaged for good, 1 is the key, 2 is another key.
+    #[test]
+    fn a_match_beats_a_damaged_candidate_in_every_order() {
+        for order in ORDERS {
+            for delete in [false, true] {
+                for commit_first in [false, true] {
+                    let what = format!("{order:?}, {delete}, {commit_first}");
+                    let (mut rig, keys, old) = cold_keys(3, 3);
+                    let before = live(&rig, 0);
+                    let op = if delete {
+                        ddel(&keys[1])
+                    } else {
+                        dput(&keys[1], b"new", 0)
+                    };
+                    let id = rig.send(op);
+                    if commit_first {
+                        commit(&mut rig);
+                    }
+                    let (at, bad) = (read_pos(&rig, old[0]), bad_buf(&rig, old[0]));
+                    rig.read_done_at(at, Ok(bad));
+                    for (n, &which) in order.iter().enumerate() {
+                        let at = read_pos(&rig, old[which]);
+                        if which == 0 {
+                            let bad = bad_buf(&rig, old[0]);
+                            rig.read_done_at(at, Ok(bad));
+                        } else {
+                            rig.step_at(at);
+                        }
+                        // The damaged slot goes as soon as both are known.
+                        let seen = &order[..=n];
+                        let both = seen.contains(&0) && seen.contains(&1);
+                        let there = addrs(&rig, &keys[0]).contains(&old[0]);
+                        assert_eq!(there, !both, "{what}");
+                        assert_eq!(rig.replies.is_empty(), !commit_first || n < 2, "{what}");
+                    }
+                    rig.settle();
+                    assert_eq!(rig.take_replies(), [(id, Response::Ok)], "{what}");
+                    let left = addrs(&rig, &keys[0]);
+                    assert_eq!(left.len(), 2 - usize::from(delete), "{what}");
+                    assert!(left.contains(&old[2]) && !left.contains(&old[1]), "{what}");
+                    assert_eq!(live(&rig, 0), before - 2, "{what}");
+                    let s = stats(&rig);
+                    assert_eq!((s.err_corrupt, s.read_retries), (1, 1), "{what}");
+                    assert_eq!(rig.req(dget(&keys[2])), value_of(b"old"));
+                    let want = if delete {
+                        Response::NotFound
+                    } else {
+                        value_of(b"new")
+                    };
+                    assert_eq!(rig.req(dget(&keys[1])), want, "{what}");
+                    assert_eq!(rig.req(dget(&keys[0])), Response::NotFound, "{what}");
+                    assert_idle(&rig);
+                }
+            }
+        }
+    }
+
+    // No match and two damaged candidates: the first one that is known takes the
+    // place of the old record, the slot of the other goes at once.
+    #[test]
+    fn the_second_damaged_candidate_loses_its_slot() {
+        for first in [0, 1] {
+            let (mut rig, keys, old) = cold_keys(3, 4);
+            let before = live(&rig, 0);
+            let id = rig.send(dput(&keys[3], b"new", 0));
+            for which in [first, 1 - first] {
+                for _ in 0..2 {
+                    let at = read_pos(&rig, old[which]);
+                    rig.read_done_at(at, Err(IoError::ShortRead));
+                }
+            }
+            let now = addrs(&rig, &keys[3]);
+            assert!(now.contains(&old[first]) && !now.contains(&old[1 - first]));
+            assert_eq!(live(&rig, 0), before - 1);
+            rig.settle();
+            assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+            assert_eq!(addrs(&rig, &keys[3]).len(), 2, "the new one and key 2");
+            assert_eq!(live(&rig, 0), before - 2);
+            assert_eq!(stats(&rig).err_read, 2);
+            assert_eq!(rig.req(dget(&keys[2])), value_of(b"old"));
+            assert_eq!(rig.req(dget(&keys[3])), value_of(b"new"));
+            assert_idle(&rig);
+        }
+    }
+
+    // INV-8: the record of the key is in RAM, so no cold candidate is the key.
+    #[test]
+    fn a_match_in_ram_needs_no_read() {
+        for op in [dput, |key: &[u8], _: &[u8], _: u32| ddel(key)] {
+            let (mut rig, keys, old) = cold_keys(2, 3);
+            assert_eq!(rig.req(dput(&keys[2], b"in RAM", 0)), Response::Ok);
+            let before = stats(&rig).ssd_reads_verify;
+            assert_eq!(rig.req(op(&keys[2], b"new", 0)), Response::Ok);
+            assert_eq!(stats(&rig).ssd_reads_verify, before);
+            assert!(old.iter().all(|a| addrs(&rig, &keys[2]).contains(a)));
+            assert_idle(&rig);
+        }
+    }
+
+    /// Damages the key of the record at `addr` in its image.
+    fn damage_image(rig: &mut D0Rig, addr: Addr) {
+        let meta = rig.shard.segs.meta_mut(addr.seg());
+        let Some(SegImage::Mutable(buf)) = meta.and_then(|m| m.image.as_mut()) else {
+            panic!("a mutable image");
+        };
+        buf.as_mut_slice()[addr.offset() as usize + KEY_AT] ^= 0xFF;
+    }
+
+    // Damaged records in an image count as read twice: no read, and the first
+    // one in traversal order is the old record.
+    #[test]
+    fn damaged_candidates_in_an_image_are_old_records_without_a_read() {
+        let keys = colliding(3);
+        let mut rig = D0Rig::new();
+        for key in &keys[..2] {
+            put(&mut rig, key, b"old", 0);
+        }
+        rig.unchecked = true;
+        let old = addrs(&rig, &keys[2]);
+        for &addr in &old {
+            damage_image(&mut rig, addr);
+        }
+        let before = live(&rig, 0);
+        let id = rig.send(dput(&keys[2], b"new", 0));
+        assert!(rig.reads().is_empty());
+        assert_eq!(
+            addrs(&rig, &keys[2]),
+            old[..1],
+            "the second one goes at once"
+        );
+        assert_eq!(live(&rig, 0), before - 1);
+        rig.settle();
+        assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+        assert_eq!(slots(&rig, &keys[2]).len(), 1);
+        let s = stats(&rig);
+        assert_eq!((s.err_corrupt, s.ssd_reads_verify), (2, 0));
+        assert_eq!(rig.req(dget(&keys[2])), value_of(b"new"));
+
+        // Next to a match in RAM the damaged one is another key: it stays.
+        let new = addrs(&rig, &keys[2])[0];
+        assert_eq!(rig.req(dput(&keys[0], b"other", 0)), Response::Ok);
+        damage_image(&mut rig, new);
+        assert_eq!(rig.req(dput(&keys[0], b"again", 0)), Response::Ok);
+        assert!(addrs(&rig, &keys[2]).contains(&new));
+        assert_eq!(rig.req(dget(&keys[0])), value_of(b"again"));
+    }
+
+    // One damaged candidate in an image and a cold one: the cold one decides.
+    #[test]
+    fn a_damaged_image_gives_way_to_a_cold_match() {
+        for matches in [true, false] {
+            let (mut rig, keys, old) = cold_keys(1, 3);
+            let in_ram = put(&mut rig, &keys[1], b"in RAM", 0).addr();
+            rig.unchecked = true;
+            damage_image(&mut rig, in_ram);
+            let before = stats(&rig);
+            let target = if matches { &keys[0] } else { &keys[2] };
+            let id = rig.send(dput(target, b"new", 0));
+            assert_eq!(rig.reads().len(), 1);
+            assert!(addrs(&rig, target).contains(&in_ram));
+            rig.step();
+            assert_eq!(addrs(&rig, target).contains(&in_ram), !matches);
+            rig.settle();
+            assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+            let left = addrs(&rig, target);
+            assert!(!left.contains(&in_ram), "replaced or removed");
+            assert_eq!(left.contains(&old[0]), !matches);
+            assert_eq!(left.len(), 2 - usize::from(matches));
+            assert_eq!(stats(&rig).err_corrupt - before.err_corrupt, 1);
+            assert_eq!(rig.req(dget(target)), value_of(b"new"));
+        }
+    }
+
+    // A write that waits for its read does not hold up the ones behind it, in
+    // the same commit or in later ones.
+    #[test]
+    fn a_waiting_verification_does_not_block_other_keys() {
+        let (mut rig, keys, _) = cold_keys(1, 1);
+        let slow = rig.send(dput(&keys[0], b"new", 0));
+        let same = rig.send(dput(b"same commit", b"1", 0));
+        commit(&mut rig);
+        assert_eq!(rig.take_replies(), [(same, Response::Ok)]);
+        let later = rig.send(dput(b"later commit", b"2", 0));
+        commit(&mut rig);
+        assert_eq!(rig.take_replies(), [(later, Response::Ok)]);
+        assert!(rig.shard.committing.is_empty());
+        rig.step();
+        assert_eq!(rig.take_replies(), [(slow, Response::Ok)]);
+        assert_idle(&rig);
+    }
+
+    // The lock is held from the append to the reply, and the queue behind it
+    // runs in order; a second write of the key finds the first one in RAM.
+    #[test]
+    fn requests_behind_a_verification_run_in_order() {
+        let (mut rig, keys, _) = cold_keys(1, 2);
+        let a = rig.send(dput(&keys[0], b"1", 0));
+        let b = rig.send(dget(&keys[0]));
+        let c = rig.send(dput(&keys[0], b"2", 0));
+        let d = rig.send(dget(&keys[0]));
+        let e = rig.send(ddel(&keys[0]));
+        let f = rig.send(dget(&keys[0]));
+        commit(&mut rig);
+        assert!(rig.replies.is_empty());
+        assert_eq!(rig.reads().len(), 1);
+        rig.settle();
+        let ok = Response::Ok;
+        assert_eq!(
+            rig.take_replies(),
+            [
+                (a, ok.clone()),
+                (b, value_of(b"1")),
+                (c, ok.clone()),
+                (d, value_of(b"2")),
+                (e, ok),
+                (f, Response::NotFound),
+            ]
+        );
+        assert_eq!(stats(&rig).ssd_reads_verify, 1);
+        assert_idle(&rig);
+    }
+
+    #[test]
+    fn a_closed_connection_and_a_shutdown_let_the_verification_finish() {
+        let (mut rig, keys, _) = cold_keys(2, 2);
+        rig.send_on(CONN + 1, dput(&keys[0], b"new", 0));
+        rig.event(Event::ConnClosed { conn: CONN + 1 });
+        rig.settle();
+        assert!(rig.replies.is_empty());
+        assert_eq!(rig.req(dget(&keys[0])), value_of(b"new"));
+
+        let id = rig.send(ddel(&keys[1]));
+        rig.event(Event::Shutdown);
+        commit(&mut rig);
+        assert_eq!(rig.shard.phase(), Phase::Draining);
+        assert!(rig.others.is_empty() && rig.replies.is_empty());
+        rig.settle();
+        assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+        assert!(matches!(rig.others.as_slice(), [Action::Stopped]));
+        assert_eq!(slots(&rig, &keys[1]).len(), 1);
+    }
+
+    // A failed write stops the shard, reads in flight or not.
+    #[test]
+    fn a_failed_commit_is_fatal_while_a_verification_waits() {
+        let (mut rig, keys, old) = cold_keys(1, 1);
+        rig.send(dput(&keys[0], b"new", 0));
+        rig.tick();
+        rig.unchecked = true;
+        let write = rig.io.iter().find_map(|io| match io {
+            Io::Write { io, .. } => Some(*io),
+            _ => None,
+        });
+        rig.event(Event::WriteDone {
+            io: write.expect("the commit"),
+            result: Err(IoError::Os(5)),
+        });
+        assert!(matches!(rig.others.as_slice(), [Action::Fatal { .. }]));
+        let before = stats(&rig);
+        let at = read_pos(&rig, old[0]);
+        rig.step_at(at);
+        assert_eq!((rig.others.len(), rig.replies.len()), (1, 0));
+        assert_eq!(stats(&rig), before);
+        assert_eq!(addrs(&rig, &keys[0]), old);
+    }
+
+    // With no slot left, a cold old record is not known to be there: the PUT is
+    // refused before it leaves a trace. A DELETE needs no slot.
+    #[test]
+    fn a_full_index_refuses_a_put_over_a_cold_key() {
+        let mut c = cfg(RAM_SEGS_MIN_SSD);
+        c.nbuckets = 1;
+        let mut rig = D0Rig::with(c, SSD_SEGS);
+        rig.shard.index.limit_overflow_for_test(0);
+        for k in 0..7u8 {
+            assert_eq!(rig.req(dput(&[k], b"v", 0)), Response::Ok);
+        }
+        while rig.shard.new_area.is_empty() {
+            assert_eq!(rig.req(dput(&[0], &[9; VAL_MAX], 0)), Response::Ok);
+        }
+        rig.go_cold(SegId(0));
+        rig.tick();
+        let (lsn, before) = (rig.next_lsn(), stats(&rig));
+        assert_eq!(rig.req(dput(&[3], b"w", 0)), Response::ErrFull);
+        assert_eq!(rig.next_lsn(), lsn);
+        assert_eq!(stats(&rig), before);
+        assert_idle(&rig);
+        assert_eq!(rig.req(dput(&[0], b"in RAM", 0)), Response::Ok);
+        assert_eq!(rig.req(ddel(&[4])), Response::Ok);
+        assert_eq!(rig.req(dput(&[3], b"w", 0)), Response::Ok);
+        assert_eq!(rig.req(dget(&[3])), value_of(b"w"));
+        assert_idle(&rig);
+    }
+
+    // Architecture section 13.2 step 3: applied again, a record changes nothing.
+    #[test]
+    fn a_replayed_record_that_has_its_slot_changes_nothing() {
+        let mut rig = D0Rig::new();
+        let slot = put(&mut rig, b"key", b"v", 0);
+        assert_eq!(rig.req(dget(b"key")), value_of(b"v"));
+        let before = (slots(&rig, b"key"), live(&rig, 0));
+        assert_eq!(before.0[0].freq(), 1);
+        for span in [Some(slot.span()), None] {
+            let old = Some(slot.addr());
+            let done = rig
+                .shard
+                .install_replayed(probe(b"key"), old, slot.addr(), span);
+            assert!(done.is_ok());
+            assert_eq!((slots(&rig, b"key"), live(&rig, 0)), before);
+        }
+    }
+
+    // `check` compares what the operations wait for with the reads in flight.
+    #[test]
+    fn a_miscounted_verification_is_an_error() {
+        for wrong in [0, 1, 3] {
+            let (mut rig, keys, _) = cold_keys(2, 3);
+            rig.send(dput(&keys[2], b"new", 0));
+            for op in rig.shard.ops.iter_mut() {
+                if let Pending::WriteDur(write) = op {
+                    let right = Verify::Pending {
+                        waiting: 2,
+                        found: None,
+                    };
+                    assert_eq!(write.verify, right);
+                    write.verify = Verify::Pending {
+                        waiting: wrong,
+                        found: None,
+                    };
+                }
+            }
+            for result in [
+                rig.shard.check_invariants(&rig.disk),
+                rig.shard.check_quick(&rig.disk),
+            ] {
+                let text = result.expect_err("a wrong count");
+                assert!(text.starts_with("INV-17: 2 verification"), "{text}");
+            }
+        }
     }
 }

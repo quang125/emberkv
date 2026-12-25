@@ -229,6 +229,12 @@ impl Shard {
                 self.boot_read_done(item, reread, result, now, out);
             }
             IoPurpose::GetRead { op } => self.get_read_done(op, result, now, out),
+            IoPurpose::VerifyRead {
+                op,
+                addr,
+                span,
+                reread,
+            } => self.verify_read_done(op, addr, span, reread, result, now, out),
             _ => self.fail(&format!("{purpose:?} completed as a read"), out),
         }
     }

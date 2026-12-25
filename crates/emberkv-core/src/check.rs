@@ -35,7 +35,7 @@ use crate::api::{DiskView, Phase};
 use crate::commit::D0Log;
 use crate::consts::{BLOCK, KEY_MAX, KEY_MIN, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX};
 use crate::io::IoPurpose;
-use crate::ops::{key_hash_of, Pending, Verify};
+use crate::ops::{key_hash_of, Pending, Verify, WriteDur};
 use crate::record::{decode, decode_seg_header, encoded_len, RecordCrc, RecordRef};
 use crate::segtab::{cold_range, decode_cold, ssd_offset, SegMeta, SegState};
 use crate::shard::Shard;
@@ -183,6 +183,15 @@ fn check_waiting_writes(shard: &Shard, d0: &D0Log) -> Result<(), String> {
             ));
         }
     }
+    // Every read that a verification counts is out, and no other one.
+    let reads = shard.io.purposes();
+    let reads = reads.filter(|p| matches!(p, IoPurpose::VerifyRead { .. }));
+    let (reads, counted) = (reads.count(), verify_reads_counted(shard));
+    if reads != counted {
+        return Err(format!(
+            "INV-17: {reads} verification reads in flight, the operations wait for {counted}"
+        ));
+    }
     if let Some(lost) = (durable + 1..next).find(|lsn| !waiting.contains(lsn)) {
         return Err(format!(
             "INV-17: LSN {lost} is past durable_lsn {durable} and no write waits for it"
@@ -191,8 +200,21 @@ fn check_waiting_writes(shard: &Shard, d0: &D0Log) -> Result<(), String> {
     Ok(())
 }
 
+/// Verification reads the waiting operations count as in flight.
+fn verify_reads_counted(shard: &Shard) -> usize {
+    let waiting = shard.ops.iter().map(|op| match op {
+        Pending::WriteDur(WriteDur { verify, .. }) | Pending::Replay { verify, .. } => match verify
+        {
+            Verify::Pending { waiting, .. } => *waiting as usize,
+            Verify::Done { .. } => 0,
+        },
+        Pending::Queued(_) | Pending::GetCold { .. } => 0,
+    });
+    waiting.sum()
+}
+
 /// INV-11 along the D0 chain, from its first segment to the reserved one, and
-/// the part of INV-17 about the disk. Every image of the chain is in RAM.
+/// the part of INV-17 about the disk.
 fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> Result<(), String> {
     let reserved = d0.reserved_seg();
     let mut chain: BTreeSet<SegId> = BTreeSet::new();

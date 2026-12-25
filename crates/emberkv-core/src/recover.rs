@@ -7,9 +7,28 @@
 //!
 //! 1. read both superblocks and take the valid one with the largest `sb_seq`;
 //! 2. follow the D0 chain, one 1 MiB `Read` at a time, and apply every accepted
-//!    record; each segment that has one stays in RAM as an image;
+//!    record; only the last segment of the chain so far has an image;
 //! 3. rebuild the segment table and the D0 log around the tail;
 //! 4. write the superblock of the new run, sync it, and only then turn `Ready`.
+//!
+//! Applying a record takes the verification of a durable write. Candidates in
+//! the earlier segments of the chain are cold and have to be read: the record
+//! then waits in the operation table with its key locked, and the walk goes on.
+//! It stops before a record whose key is locked, or that needs more reads than
+//! may be in flight (`REPLAY_READS_MAX`), until a verification read is back.
+//! Step 3 starts once every record is installed.
+//!
+//! What can arrive in step 2, by the state of the walk:
+//!
+//! | State | the `Read` of a segment | a verification `Read` |
+//! |---|---|---|
+//! | reading a segment | the walk goes on | counted; the record may be installed |
+//! | `paused` | none is out | the same, then the walk goes on |
+//! | `paused` and `ended` | none is out | the same; step 3 after the last one |
+//!
+//! A verification read that comes back bad goes out once more, and changes
+//! nothing else. `paused` implies that such a read is out: the replay never
+//! stalls.
 //!
 //! Nothing on disk changes before step 4, so a crash on the way changes nothing
 //! either: the free segments are trimmed after the sync of the superblock.
@@ -26,10 +45,10 @@ use emberkv_buf::AlignedBuf;
 
 use crate::api::{Action, IoBuf, IoError, Phase};
 use crate::commit::{D0Log, FIRST_CHAIN_SEQ, FIRST_LSN};
-use crate::consts::{BLOCK, REC_HDR, SB_SIZE, SEG_HDR, SEG_SIZE};
-use crate::index::Index;
+use crate::consts::{BLOCK, REC_HDR, REPLAY_READS_MAX, SB_SIZE, SEG_HDR, SEG_SIZE};
+use crate::index::{Index, IndexFull};
 use crate::io::{BootItem, IoPurpose};
-use crate::ops::{is_expired, key_hash_of, probe_of};
+use crate::ops::{is_expired, key_hash_of, lock_key, probe_of, OpId, Pending, Verify};
 use crate::record::{decode, decode_seg_header, RecordCrc, RecordRef};
 use crate::segtab::{ssd_offset, SegImage, SegState, SegTab};
 use crate::shard::Shard;
@@ -73,13 +92,20 @@ pub(crate) struct Replay {
     seg: SegId,
     chain_seq: u64,
     /// Its bytes until it is accepted as part of the chain; from then on they
-    /// are its image in the segment table.
+    /// are its image in the segment table, until the next one is accepted.
     held: Option<AlignedBuf>,
     accepted: bool,
     /// Where the walk goes on; everything before stays as it was read first.
     at: u32,
-    /// The segment has been read twice.
+    /// The segment has been read twice. Says nothing of verification reads.
     reread: bool,
+    /// Verification reads in flight.
+    verify_reads: usize,
+    /// The replay goes on when a verification read is back; `at` is the first
+    /// record not applied.
+    paused: bool,
+    /// The chain is over: `end_replay` is next, once no read is in flight.
+    ended: bool,
     /// Segments of the chain so far.
     chain: Vec<SegId>,
     /// LSN the next record must have, and the least epoch.
@@ -121,6 +147,9 @@ impl Replay {
             accepted: false,
             at: 0,
             reread: false,
+            verify_reads: 0,
+            paused: false,
+            ended: false,
             chain: Vec::new(),
             want: FIRST_LSN,
             prev_epoch: 0,
@@ -220,6 +249,9 @@ impl Shard {
     }
 
     fn boot_read(&mut self, item: BootItem, reread: bool, out: &mut Vec<Action>) {
+        if reread {
+            self.stats.read_retries += 1;
+        }
         let io = self.io.alloc(IoPurpose::BootRead { item, reread });
         let (offset, len) = match item {
             // Copy 0 is the one odd `sb_seq` values go to.
@@ -246,12 +278,18 @@ impl Shard {
                     waiting,
                 }),
             ) => {
+                let failed = result.is_err();
                 let valid = result
                     .ok()
                     .filter(|b| decode_superblock(b.as_slice()).is_ok());
-                if valid.is_none() && !reread {
-                    self.boot = Some(Boot::Superblocks { copies, waiting });
-                    return self.boot_read(item, true, out);
+                match &valid {
+                    Some(_) => {}
+                    None if !reread => {
+                        self.boot = Some(Boot::Superblocks { copies, waiting });
+                        return self.boot_read(item, true, out);
+                    }
+                    None if failed => self.stats.err_read += 1,
+                    None => self.stats.err_corrupt += 1,
                 }
                 if let Some(place) = copies.get_mut(copy) {
                     *place = valid;
@@ -283,6 +321,7 @@ impl Shard {
                         return self.fail(&reason, out);
                     }
                     Err(e) => {
+                        self.stats.err_read += 1;
                         let reason = format!("D0 segment {} cannot be read: {e:?}", seg.0);
                         return self.fail(&reason, out);
                     }
@@ -383,22 +422,28 @@ impl Shard {
                 _ if first => {}
                 _ => return self.leave_chain(replay, now, out),
             }
-            let restored = r
-                .held
-                .take()
-                .is_some_and(|image| self.segs.restore_d0(r.seg, image));
+            // The image of the segment before makes room for this one.
+            let last = r.chain.last();
+            let dropped = last.is_none_or(|&seg| self.segs.drop_image(seg));
+            let restored = dropped
+                && r.held
+                    .take()
+                    .is_some_and(|image| self.segs.restore_d0(r.seg, image));
             if !restored {
-                let reason = format!(
-                    "ram_segs {} is too small for the D0 segments of the store",
-                    self.cfg.ram_segs
-                );
+                let reason = format!("D0 segment {} cannot join the segment table", r.seg.0);
                 return self.fail(&reason, out);
             }
             r.accepted = true;
             r.chain.push(r.seg);
             r.at = SEG_HDR;
         }
+        self.walk(replay, now, out);
+    }
 
+    /// Applies the records of the accepted segment of `replay` from `at` on, then
+    /// reads the next one. Stops early, `paused`, at a record that has to wait.
+    fn walk(&mut self, mut replay: Box<Replay>, now: Time, out: &mut Vec<Action>) {
+        let r = &mut *replay;
         while r.at.saturating_add(REC_MIN) <= SEG_SIZE {
             let seen = match image_of(&self.segs, r.seg) {
                 Some(image) => r.look(image, r.at),
@@ -406,12 +451,19 @@ impl Shard {
             };
             match seen {
                 Seen::Accepted(rec) => {
-                    if !self.apply(r, &rec, now) {
-                        return self.fail("no index slot left for a record of the log", out);
+                    let (len, epoch) = (rec.total_len, rec.epoch);
+                    match self.apply(r, rec, now, out) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            r.paused = true;
+                            self.boot = Some(Boot::Replay(replay));
+                            return;
+                        }
+                        Err(IndexFull) => return self.index_is_full(out),
                     }
-                    r.at += rec.total_len;
+                    r.at += len;
                     r.want += 1;
-                    r.prev_epoch = rec.epoch;
+                    r.prev_epoch = epoch;
                 }
                 Seen::Damaged if !r.reread => {
                     let at = r.at;
@@ -461,8 +513,51 @@ impl Shard {
         let image = replay.held.as_ref().map_or(&[][..], AlignedBuf::as_slice);
         match replay.durable_after(image, SEG_HDR) {
             Some(lsn) => self.lost_records(replay, lsn, 0, out),
-            None => self.end_replay(*replay, now, out),
+            None => self.end_when_verified(replay, now, out),
         }
+    }
+
+    /// The chain of `replay` is over. What follows writes to the disk and hands
+    /// the store over, so it waits until every record is installed.
+    fn end_when_verified(&mut self, mut replay: Box<Replay>, now: Time, out: &mut Vec<Action>) {
+        if replay.verify_reads == 0 {
+            return self.end_replay(*replay, now, out);
+        }
+        replay.paused = true;
+        replay.ended = true;
+        self.boot = Some(Boot::Replay(replay));
+    }
+
+    /// A verification read of the replayed record `op` came back for good, and
+    /// its `Verify` says what it brought. Installs the record if that was its
+    /// last one, then goes on with a replay that has been waiting.
+    pub(crate) fn replay_read_done(&mut self, op: OpId, now: Time, out: &mut Vec<Action>) {
+        if self.finish_replayed(op, now, out).is_err() {
+            return self.index_is_full(out);
+        }
+        let mut replay = match self.boot.take() {
+            Some(Boot::Replay(replay)) => replay,
+            // Not reached: a replay ends after its last read.
+            other => {
+                self.boot = other;
+                return;
+            }
+        };
+        replay.verify_reads = replay.verify_reads.saturating_sub(1);
+        if !replay.paused {
+            self.boot = Some(Boot::Replay(replay));
+            return;
+        }
+        replay.paused = false;
+        if replay.ended {
+            self.end_when_verified(replay, now, out);
+        } else {
+            self.walk(replay, now, out);
+        }
+    }
+
+    fn index_is_full(&mut self, out: &mut Vec<Action>) {
+        self.fail("no index slot left for a record of the log", out);
     }
 
     /// The segment of `replay` proves that the record of LSN `durable` was
@@ -498,21 +593,56 @@ impl Shard {
 
     /// Applies the accepted record at `r.at`, as the verification and the
     /// install of a durable write do, without commit or reply. A record that
-    /// has expired only takes the old one away. False when the index is full.
-    fn apply(&mut self, r: &Replay, rec: &LogRecord, now: Time) -> bool {
+    /// has expired only takes the old one away. The record is installed at once,
+    /// or left in the operation table until its verification reads are back.
+    /// `Ok(false)`, with nothing changed, when it has to wait before that: its
+    /// key is locked by an earlier record, or too many reads are in flight. With
+    /// none in flight it never waits, however many it needs.
+    fn apply(
+        &mut self,
+        r: &mut Replay,
+        rec: LogRecord,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) -> Result<bool, IndexFull> {
+        let h = key_hash_of(self.cfg.hash_seed, Class::Durable, &rec.key);
+        let probe = probe_of(h, Class::Durable);
+        let lock = lock_key(h.bucket(self.cfg.nbuckets), h.tag(), Class::Durable);
+        if self.locks.is_held(lock) {
+            return Ok(false);
+        }
+        if r.verify_reads > 0 {
+            let needed = self.verify_reads_needed(probe, &rec.key);
+            if r.verify_reads.saturating_add(needed) > REPLAY_READS_MAX {
+                return Ok(false);
+            }
+        }
         self.stats.recover_replayed += 1;
         let end = r.at + rec.total_len;
         self.segs.replayed(r.seg, end, r.want, rec.expire_at);
         let Some(addr) = Addr::new(r.seg, r.at) else {
-            return true; // Not reached: a record starts at a multiple of 8 past 64.
+            return Ok(true); // Not reached: a record starts at a multiple of 8 past 64.
         };
-        let h = key_hash_of(self.cfg.hash_seed, Class::Durable, &rec.key);
-        let probe = probe_of(h, Class::Durable);
-        // Every record applied so far is in RAM, so the search is over at once.
-        let old = self.find_in_ram(probe, &rec.key);
-        let live = !rec.tombstone && !is_expired(rec.expire_at, now.wall_s);
-        let new = live.then(|| (addr, span_of(addr.offset(), rec.total_len)));
-        self.install(probe, old, new).is_ok()
+        let is_delete = rec.tombstone || is_expired(rec.expire_at, now.wall_s);
+        let span = span_of(addr.offset(), rec.total_len);
+        let (verify, reads) = self.begin_verify(probe, &rec.key);
+        if let Verify::Done { old } = verify {
+            self.install_replayed(probe, old, addr, (!is_delete).then_some(span))?;
+            return Ok(true);
+        }
+        self.locks.hold(lock);
+        let op = self.ops.insert(Pending::Replay {
+            probe,
+            key: rec.key,
+            is_delete,
+            lsn: r.want,
+            new_addr: addr,
+            span,
+            verify,
+        });
+        r.verify_reads += reads.len();
+        self.submit_verify(op, &reads, out);
+        Ok(true)
     }
 
     /// The chain is over: `r.seg`, whose bytes are in `r.held`, is not part of
@@ -549,8 +679,10 @@ impl Shard {
                 D0Log::resume(at, reserved, r.want, chain_seq, epoch)
             }
         });
+        // Only the last segment has an image; it is closing when it is full.
         let open = self.d0.as_ref().and_then(|d0| d0.open_seg());
-        self.d0_closing = r.chain.into_iter().filter(|&s| Some(s) != open).collect();
+        let last = r.chain.last().copied();
+        self.d0_closing = last.filter(|&s| Some(s) != open).into_iter().collect();
         self.queue_durable_d0();
 
         let sb = Superblock {

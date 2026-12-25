@@ -523,7 +523,6 @@ impl SegTab {
     /// buffer goes to the spare ones, every other field stays. `false`, with
     /// nothing changed, when `seg` is not an SSD segment, has no image, or is
     /// not `Sealed` with all its bytes durable.
-    #[allow(dead_code)] // T-4.2
     pub(crate) fn drop_image(&mut self, seg: SegId) -> bool {
         if seg.is_ram_only() {
             return false;

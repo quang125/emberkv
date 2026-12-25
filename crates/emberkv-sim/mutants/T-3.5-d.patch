@@ -5,14 +5,15 @@ diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
 index 90c95ce..63efd6c 100644
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -736,4 +736,6 @@ impl Shard {
+@@ -736,4 +736,7 @@ impl Shard {
              return None;
          };
++        let old = self.find_in_ram(probe, rec.key);
 +        let early = (!rec.tombstone).then(|| (addr, span_of(addr.offset(), encoded_len(rec.key.len(), rec.value.len(), false))));
 +        let _ = self.install(probe, old, early);
          if rec.tombstone {
              self.stats.delete_durable += 1;
-@@ -855,5 +857,6 @@ impl Shard {
+@@ -855,5 +858,6 @@ impl Shard {
          };
          let new = (!write.is_delete).then_some((write.new_addr, write.span));
 -        if self.install(write.probe, old, new).is_err() {

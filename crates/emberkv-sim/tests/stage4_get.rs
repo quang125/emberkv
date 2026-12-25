@@ -165,7 +165,9 @@ fn stats_lists_the_counters_of_the_read_path_in_table_order() {
     // them, except the counters of later tasks and the other stages.
     assert_eq!(at("hit_ssd_durable"), at("hit_ram_durable") + 1);
     assert_eq!(at("ssd_reads_get"), at("commit_pad_bytes") + 1);
-    assert_eq!(at("read_retries"), at("ssd_reads_get") + 1);
+    assert_eq!(at("ssd_reads_verify"), at("ssd_reads_get") + 1);
+    assert_eq!(at("ssd_reads_bg"), at("ssd_reads_verify") + 1);
+    assert_eq!(at("read_retries"), at("ssd_reads_bg") + 1);
     assert_eq!(at("err_corrupt"), at("read_retries") + 1);
     assert_eq!(at("err_read"), at("err_corrupt") + 1);
     assert!(at("err_read") < at("index_used_slots"));

@@ -3,7 +3,7 @@
 
 use crate::api::IoId;
 use crate::ops::OpId;
-use crate::types::SegId;
+use crate::types::{Addr, SegId};
 
 /// What a read of the opening of a store brings (`recover`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,15 @@ pub enum IoPurpose {
     /// A `Read` of the cold candidate of a GET. The candidate, and whether it
     /// is being read again, are in the `Pending::GetCold` of `op`.
     GetRead { op: OpId },
+    /// A `Read` that verifies the cold candidate at `addr` for `op`, a durable
+    /// write or a replayed record. `span` is the one of its slot; `reread` when
+    /// it is the second read of the candidate.
+    VerifyRead {
+        op: OpId,
+        addr: Addr,
+        span: u8,
+        reread: bool,
+    },
 }
 
 /// Bits of an `IoId` that hold the entry index; the bits above hold the
