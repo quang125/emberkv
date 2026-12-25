@@ -1,0 +1,112 @@
+//! Text result file formatting and `STATS` capture (`docs/stages/stage-9.md`
+//! T-9.1 criterion 5).
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use emberkv_client::Client;
+
+/// `STATS` text collected from every shard, ordered by shard id.
+pub type StatsSnapshot = Vec<(u16, String)>;
+
+/// Reads `STATS` from every shard accessible through `client` (`0..nshards`).
+/// `Client::stats` returns `InvalidInput` once `shard >= nshards`.
+pub fn collect_tcp_stats(client: &mut Client) -> Result<StatsSnapshot, String> {
+    let mut out = Vec::new();
+    for shard in 0u16..=u16::MAX {
+        match client.stats(shard) {
+            Ok(text) => out.push((shard, text)),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput && !out.is_empty() => break,
+            Err(e) => return Err(format!("STATS shard {shard}: {e}")),
+        }
+        if shard == u16::MAX {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Complete record of one benchmark run written when `--out <path>` is given.
+#[derive(Debug, Clone)]
+pub struct RunReport {
+    pub params: Vec<(String, String)>,
+    pub ops: u64,
+    pub requests: u64,
+    pub elapsed_s: f64,
+    pub ops_per_s: f64,
+    pub p50_us: f64,
+    pub p99_us: f64,
+    pub p999_us: f64,
+    pub stats_before: StatsSnapshot,
+    pub stats_after: StatsSnapshot,
+}
+
+impl RunReport {
+    pub fn render(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "[params]");
+        for (k, v) in &self.params {
+            let _ = writeln!(s, "{k}={v}");
+        }
+        let _ = writeln!(s, "[result]");
+        let _ = writeln!(s, "ops={}", self.ops);
+        let _ = writeln!(s, "requests={}", self.requests);
+        let _ = writeln!(s, "elapsed_s={:.6}", self.elapsed_s);
+        let _ = writeln!(s, "ops_per_s={:.0}", self.ops_per_s);
+        let _ = writeln!(s, "p50_us={:.1}", self.p50_us);
+        let _ = writeln!(s, "p99_us={:.1}", self.p99_us);
+        let _ = writeln!(s, "p999_us={:.1}", self.p999_us);
+        for (shard, text) in &self.stats_before {
+            let _ = writeln!(s, "[stats_before:shard={shard}]");
+            s.push_str(text);
+            if !text.ends_with('\n') {
+                s.push('\n');
+            }
+        }
+        for (shard, text) in &self.stats_after {
+            let _ = writeln!(s, "[stats_after:shard={shard}]");
+            s.push_str(text);
+            if !text.ends_with('\n') {
+                s.push('\n');
+            }
+        }
+        s
+    }
+
+    pub fn write_to(&self, path: &Path) -> Result<(), String> {
+        fs::write(path, self.render())
+            .map_err(|e| format!("cannot write result file {}: {e}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_renders_params_metrics_and_full_stats_before_and_after() {
+        let report = RunReport {
+            params: vec![
+                ("command".into(), "ycsb".into()),
+                ("workload".into(), "A".into()),
+                ("keys".into(), "1000".into()),
+            ],
+            ops: 500,
+            requests: 500,
+            elapsed_s: 0.5,
+            ops_per_s: 1000.0,
+            p50_us: 12.3,
+            p99_us: 45.6,
+            p999_us: 78.9,
+            stats_before: vec![(0, "get_cache=1\nput_cache=2\n".into())],
+            stats_after: vec![(0, "get_cache=251\nput_cache=252\n".into())],
+        };
+        let text = report.render();
+        assert!(text.contains("[params]\ncommand=ycsb\nworkload=A\nkeys=1000\n"));
+        assert!(text.contains("[result]\nops=500\nrequests=500\nelapsed_s=0.500000\nops_per_s=1000\np50_us=12.3\np99_us=45.6\np999_us=78.9\n"));
+        assert!(text.contains("[stats_before:shard=0]\nget_cache=1\nput_cache=2\n"));
+        assert!(text.contains("[stats_after:shard=0]\nget_cache=251\nput_cache=252\n"));
+    }
+}

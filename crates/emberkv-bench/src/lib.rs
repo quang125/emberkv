@@ -1,12 +1,23 @@
-//! Load generator (`docs/architecture.md` section 17): `fill` loads keys,
-//! `mix` runs a closed-loop GET/PUT mix and prints throughput and latency
-//! percentiles. Every command talks to the server through `emberkv-client`.
+//! Load generator (`docs/architecture.md` section 17, `docs/stages/stage-9.md`
+//! T-9.1): `fill` loads keys, `stats` prints shard counters, `mix` runs a
+//! configurable GET/PUT mix, and `ycsb` runs YCSB workloads A, B, C, D, and F.
+//! Supports closed-loop and open-loop pacing, mixed durable/cache classes with
+//! configurable TTL distributions, optional result files with full `STATS`
+//! snapshots, and an in-process embedded mode backed by `emberkv-core` and
+//! `emberkv-uring` without TCP.
 
+#![forbid(unsafe_code)]
+
+pub mod embedded;
 pub mod hist;
+pub mod report;
+pub mod workload;
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,11 +26,17 @@ use emberkv_client::Client;
 use emberkv_hash::{Class, KEY_MAX, VAL_MAX};
 use emberkv_proto::Status;
 
-use crate::hist::Histogram;
-
-// The proto edge is fixed by docs/architecture.md section 3; the status type
-// comes through the client.
+// Keep the workspace edges fixed by docs/architecture.md section 3 until
+// `fsync-floor` (T-9.4) uses `AlignedBuf` directly.
+use emberkv_buf as _;
 use emberkv_proto as _;
+
+use crate::embedded::{EmbeddedCfg, EmbeddedSession, EmbeddedStore, DEFAULT_RAM_GB_PER_SHARD};
+use crate::hist::Histogram;
+use crate::report::{collect_tcp_stats, RunReport, StatsSnapshot};
+use crate::workload::{
+    choose_class, digits, key_for, value_for, Mode, Rng, TtlDist, Workload, Zipf, SEED,
+};
 
 /// Exit code of a bad command line.
 pub const EXIT_USAGE: i32 = 2;
@@ -28,22 +45,60 @@ pub const EXIT_FAILURE: i32 = 1;
 
 /// How to run the program, printed on a bad command line.
 pub const USAGE: &str = "usage:
-  emberkv-bench fill --port <base port> [--host <host>] --keys <n> --key-size <bytes> --value-size <bytes> [--class cache]
+  emberkv-bench fill --port <base port> [--host <host>] --keys <n> --key-size <bytes> --value-size <bytes> [--class cache|durable]
   emberkv-bench stats --port <base port> [--host <host>]     (prints the STATS text of shard 0)
-  emberkv-bench mix  --port <base port> [--host <host>] --keys <n> --get-pct <0..100> --seconds <s> --conns <c> --zipf <theta>
-                     [--key-size <bytes, default 16>] [--value-size <bytes, default 16>]";
+  emberkv-bench mix  (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
+                     --keys <n> --get-pct <0..100> --seconds <s> --conns <c> --zipf <theta>
+                     [--key-size <bytes, default 16>] [--value-size <bytes, default 16>]
+                     [--class cache|durable | --durable-pct <0..100>]
+                     [--ttl <0|none|s|min..max|t:w,...>]
+                     [--mode closed|open] [--rate <ops/s>]
+                     [--seed <u64>] [--out <path>]
+  emberkv-bench ycsb --workload <a|b|c|d|f>
+                     (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
+                     --keys <n> --seconds <s> --conns <c> [--zipf <theta, default 0.99>]
+                     [--key-size <bytes, default 16>] [--value-size <bytes, default 16>]
+                     [--class cache|durable | --durable-pct <0..100>]
+                     [--ttl <0|none|s|min..max|t:w,...>]
+                     [--mode closed|open] [--rate <ops/s>]
+                     [--seed <u64>] [--out <path>]";
 
 /// Default host.
 const DEFAULT_HOST: &str = "127.0.0.1";
-/// Default key and value size of `mix`, the same as the `fill` of `bench.sh`.
+/// Default key and value size of `mix` and `ycsb`, matching `fill` in `bench.sh`.
 const DEFAULT_KEY_SIZE: usize = 16;
 const DEFAULT_VALUE_SIZE: usize = 16;
 /// Requests of one `fill` batch. Below the 1 024 unanswered requests a
 /// connection allows (`docs/protocol.md` section 5), so client and server
 /// never wait for each other.
 const FILL_BATCH: usize = 512;
-/// Seed of the per-thread generators; the same run draws the same keys.
-const SEED: u64 = 0x00E4_BE12_5EED;
+
+/// Flags shared by `mix` and `ycsb` (value flags).
+const RUN_VALUE_FLAGS: &[&str] = &[
+    "host",
+    "port",
+    "keys",
+    "seconds",
+    "conns",
+    "zipf",
+    "key-size",
+    "value-size",
+    "class",
+    "durable-pct",
+    "ttl",
+    "mode",
+    "rate",
+    "seed",
+    "out",
+    "ram-gb",
+    "shards",
+    "max-keys",
+    "hash-seed",
+    "dir",
+];
+
+/// Boolean flags shared by `mix` and `ycsb`.
+const RUN_BOOL_FLAGS: &[&str] = &["embedded", "ram-only", "no-prefill"];
 
 /// Why a run did not complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,7 +148,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError> {
             write_lines(out, &[("filled", done.to_string())])
         }
         "stats" => {
-            let flags = Flags::parse(rest, &["host", "port"])?;
+            let flags = Flags::parse(rest, &["host", "port"], &[])?;
             let text = match Target::from(&flags)?.connect()?.stats(0) {
                 Ok(t) => t,
                 Err(e) => return failed(format!("STATS: {e}")),
@@ -102,20 +157,46 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError> {
                 .or_else(|e| failed(format!("cannot write the result: {e}")))
         }
         "mix" => {
-            let cfg = MixCfg::parse(rest)?;
-            let r = mix(&cfg)?;
-            write_lines(
-                out,
-                &[
-                    ("ops_per_s", format!("{:.0}", r.ops_per_s)),
-                    ("p50_us", format!("{:.1}", r.p50_us)),
-                    ("p99_us", format!("{:.1}", r.p99_us)),
-                    ("p999_us", format!("{:.1}", r.p999_us)),
-                ],
-            )
+            let spec = RunSpec::parse_mix(rest)?;
+            let r = execute_run(&spec)?;
+            write_run_output(&spec, &r, out)
+        }
+        "ycsb" => {
+            let spec = RunSpec::parse_ycsb(rest)?;
+            let r = execute_run(&spec)?;
+            write_run_output(&spec, &r, out)
         }
         other => usage(format!("unknown command `{other}`")),
     }
+}
+
+fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Result<(), BenchError> {
+    if let Some(path) = &spec.out_path {
+        let report = RunReport {
+            params: spec.params(),
+            ops: r.ops,
+            requests: r.requests,
+            elapsed_s: r.elapsed_s,
+            ops_per_s: r.ops_per_s,
+            p50_us: r.p50_us,
+            p99_us: r.p99_us,
+            p999_us: r.p999_us,
+            stats_before: r.stats_before.clone(),
+            stats_after: r.stats_after.clone(),
+        };
+        if let Err(e) = report.write_to(path) {
+            return failed(e);
+        }
+    }
+    write_lines(
+        out,
+        &[
+            ("ops_per_s", format!("{:.0}", r.ops_per_s)),
+            ("p50_us", format!("{:.1}", r.p50_us)),
+            ("p99_us", format!("{:.1}", r.p99_us)),
+            ("p999_us", format!("{:.1}", r.p999_us)),
+        ],
+    )
 }
 
 fn write_lines(out: &mut dyn Write, lines: &[(&str, String)]) -> Result<(), BenchError> {
@@ -132,32 +213,51 @@ fn write_lines(out: &mut dyn Write, lines: &[(&str, String)]) -> Result<(), Benc
 // Command line
 // ---------------------------------------------------------------------------
 
-/// `--name value` pairs of one command, checked against the allowed names.
-struct Flags(BTreeMap<String, String>);
+/// `--name value` pairs and boolean `--flag` switches of one command, checked
+/// against the allowed names.
+struct Flags {
+    values: BTreeMap<String, String>,
+    bools: BTreeMap<String, bool>,
+}
 
 impl Flags {
-    fn parse(args: &[String], allowed: &[&str]) -> Result<Flags, BenchError> {
-        let mut map = BTreeMap::new();
+    fn parse(
+        args: &[String],
+        allowed_values: &[&str],
+        allowed_bools: &[&str],
+    ) -> Result<Flags, BenchError> {
+        let mut values = BTreeMap::new();
+        let mut bools = BTreeMap::new();
         let mut it = args.iter();
         while let Some(flag) = it.next() {
             let Some(name) = flag.strip_prefix("--") else {
                 return usage(format!("unexpected argument `{flag}`"));
             };
-            if !allowed.contains(&name) {
+            if allowed_bools.contains(&name) {
+                if bools.insert(name.to_string(), true).is_some() {
+                    return usage(format!("{flag} given twice"));
+                }
+                continue;
+            }
+            if !allowed_values.contains(&name) {
                 return usage(format!("unknown flag `{flag}`"));
             }
             let Some(value) = it.next() else {
                 return usage(format!("{flag} needs a value"));
             };
-            if map.insert(name.to_string(), value.clone()).is_some() {
+            if values.insert(name.to_string(), value.clone()).is_some() {
                 return usage(format!("{flag} given twice"));
             }
         }
-        Ok(Flags(map))
+        Ok(Flags { values, bools })
     }
 
     fn text(&self, name: &str) -> Option<&str> {
-        self.0.get(name).map(String::as_str)
+        self.values.get(name).map(String::as_str)
+    }
+
+    fn flag(&self, name: &str) -> bool {
+        self.bools.get(name).copied().unwrap_or(false)
     }
 
     fn require<T: std::str::FromStr>(&self, name: &str) -> Result<T, BenchError> {
@@ -178,7 +278,7 @@ impl Flags {
     }
 }
 
-/// Where the server is.
+/// Where a TCP server is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
     host: String,
@@ -208,6 +308,67 @@ impl Target {
     }
 }
 
+/// Where `mix` and `ycsb` send requests.
+#[derive(Debug, Clone, PartialEq)]
+enum TargetCfg {
+    Tcp(Target),
+    Embedded(EmbeddedCfg),
+}
+
+impl TargetCfg {
+    fn from_flags(flags: &Flags, keys: u64, durable_pct: u8) -> Result<TargetCfg, BenchError> {
+        if !flags.flag("embedded") {
+            for f in ["ram-gb", "shards", "max-keys", "hash-seed", "dir"] {
+                if flags.text(f).is_some() {
+                    return usage(format!("--{f} requires --embedded"));
+                }
+            }
+            for f in ["ram-only", "no-prefill"] {
+                if flags.flag(f) {
+                    return usage(format!("--{f} requires --embedded"));
+                }
+            }
+            return Ok(TargetCfg::Tcp(Target::from(flags)?));
+        }
+
+        if flags.text("host").is_some() || flags.text("port").is_some() {
+            return usage("--embedded cannot be used with --host or --port");
+        }
+        let dir = flags.text("dir").map(PathBuf::from);
+        if flags.flag("ram-only") && dir.is_some() {
+            return usage("--ram-only cannot be used with --dir");
+        }
+        let shards: u16 = flags.optional("shards")?.unwrap_or(1);
+        if shards == 0 {
+            return usage("--shards must be at least 1");
+        }
+        let ram_gb: f64 = flags
+            .optional("ram-gb")?
+            .unwrap_or(DEFAULT_RAM_GB_PER_SHARD * f64::from(shards));
+        if !(ram_gb.is_finite() && ram_gb > 0.0) {
+            return usage("--ram-gb must be a positive number");
+        }
+        let max_keys: u64 = flags.optional("max-keys")?.unwrap_or(keys);
+        if max_keys == 0 {
+            return usage("--max-keys must be at least 1");
+        }
+        let hash_seed: u64 = flags.optional("hash-seed")?.unwrap_or(0);
+        if dir.is_none() && durable_pct > 0 {
+            return usage(
+                "embedded --ram-only supports only the cache class; durable requires --dir (T-4.5)",
+            );
+        }
+        Ok(TargetCfg::Embedded(EmbeddedCfg {
+            ram_gb,
+            shards,
+            max_keys,
+            hash_seed,
+            prefill: !flags.flag("no-prefill"),
+            dir,
+        }))
+    }
+}
+
 /// Checks key and value sizes against the protocol limits and that `keys`
 /// distinct keys fit in `key_size` digits.
 fn check_sizes(keys: u64, key_size: usize, value_size: usize) -> Result<(), BenchError> {
@@ -228,39 +389,47 @@ fn check_sizes(keys: u64, key_size: usize, value_size: usize) -> Result<(), Benc
     Ok(())
 }
 
-/// Decimal digits of `n` (1 for 0).
-fn digits(n: u64) -> u32 {
-    n.checked_ilog10().map_or(1, |d| d + 1)
-}
-
-/// Key number `i` as `size` bytes: the decimal number, zero padded on the
-/// left. `fill` and `mix` use the same names, so `mix` reads what `fill`
-/// wrote.
-fn key_for(i: u64, size: usize) -> Vec<u8> {
-    let mut key = vec![b'0'; size];
-    let mut rest = i;
-    for byte in key.iter_mut().rev() {
-        *byte = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    key
-}
-
-/// The value of key number `i`: `size` bytes that depend on `i`.
-fn value_for(i: u64, size: usize) -> Vec<u8> {
-    (0..size as u64)
-        .map(|j| (i.wrapping_mul(31).wrapping_add(j) % 251) as u8)
-        .collect()
-}
-
 fn class_of(flags: &Flags) -> Result<Class, BenchError> {
     match flags.text("class").unwrap_or("cache") {
         "cache" => Ok(Class::Cache),
         "durable" => Ok(Class::Durable),
         other => usage(format!("--class: `{other}` is neither cache nor durable")),
+    }
+}
+
+fn durable_pct_of(flags: &Flags) -> Result<u8, BenchError> {
+    let has_class = flags.text("class").is_some();
+    let has_pct = flags.text("durable-pct").is_some();
+    if has_class && has_pct {
+        return usage("--class and --durable-pct cannot be used together");
+    }
+    if let Some(pct) = flags.optional::<u8>("durable-pct")? {
+        if pct > 100 {
+            return usage("--durable-pct must be 0..=100");
+        }
+        Ok(pct)
+    } else {
+        Ok(match class_of(flags)? {
+            Class::Cache => 0,
+            Class::Durable => 100,
+        })
+    }
+}
+
+fn mode_of(flags: &Flags) -> Result<Mode, BenchError> {
+    let rate: Option<f64> = flags.optional("rate")?;
+    let mode_text = flags.text("mode");
+    match (mode_text, rate) {
+        (Some("closed"), Some(_)) => usage("--mode closed cannot be used with --rate"),
+        (Some("closed"), None) | (None, None) => Ok(Mode::Closed),
+        (Some("open") | None, Some(r)) => {
+            if !(r.is_finite() && r > 0.0 && r <= 1e9) {
+                return usage("--rate must be a positive number");
+            }
+            Ok(Mode::Open { rate: r })
+        }
+        (Some("open"), None) => usage("--mode open requires --rate"),
+        (Some(other), _) => usage(format!("--mode: `{other}` is neither closed nor open")),
     }
 }
 
@@ -282,6 +451,7 @@ impl FillCfg {
         let flags = Flags::parse(
             args,
             &["host", "port", "keys", "key-size", "value-size", "class"],
+            &[],
         )?;
         let cfg = FillCfg {
             target: Target::from(&flags)?,
@@ -326,157 +496,263 @@ fn fill(cfg: &FillCfg) -> Result<u64, BenchError> {
 }
 
 // ---------------------------------------------------------------------------
-// mix
+// mix and ycsb
 // ---------------------------------------------------------------------------
 
+/// Configuration shared by `mix` and `ycsb`.
 #[derive(Debug, Clone, PartialEq)]
-struct MixCfg {
-    target: Target,
+struct RunSpec {
+    command: &'static str,
+    workload: Option<Workload>,
+    target: TargetCfg,
     keys: u64,
     get_pct: u8,
+    durable_pct: u8,
+    ttl: TtlDist,
     seconds: f64,
     conns: usize,
+    mode: Mode,
     zipf: f64,
     key_size: usize,
     value_size: usize,
+    seed: u64,
+    out_path: Option<PathBuf>,
 }
 
-impl MixCfg {
-    fn parse(args: &[String]) -> Result<MixCfg, BenchError> {
-        let flags = Flags::parse(
-            args,
-            &[
-                "host",
-                "port",
-                "keys",
-                "get-pct",
-                "seconds",
-                "conns",
-                "zipf",
-                "key-size",
-                "value-size",
-            ],
-        )?;
-        let cfg = MixCfg {
-            target: Target::from(&flags)?,
-            keys: flags.require("keys")?,
-            get_pct: flags.require("get-pct")?,
-            seconds: flags.require("seconds")?,
-            conns: flags.require("conns")?,
-            zipf: flags.require("zipf")?,
-            key_size: flags.optional("key-size")?.unwrap_or(DEFAULT_KEY_SIZE),
-            value_size: flags.optional("value-size")?.unwrap_or(DEFAULT_VALUE_SIZE),
-        };
-        check_sizes(cfg.keys, cfg.key_size, cfg.value_size)?;
-        if cfg.get_pct > 100 {
+impl RunSpec {
+    fn parse_mix(args: &[String]) -> Result<RunSpec, BenchError> {
+        let mut allowed = RUN_VALUE_FLAGS.to_vec();
+        allowed.push("get-pct");
+        let flags = Flags::parse(args, &allowed, RUN_BOOL_FLAGS)?;
+        let get_pct: u8 = flags.require("get-pct")?;
+        if get_pct > 100 {
             return usage("--get-pct must be 0..=100");
         }
-        if !(cfg.seconds.is_finite() && cfg.seconds > 0.0 && cfg.seconds <= 1e6) {
+        let zipf: f64 = flags.require("zipf")?;
+        Self::finish("mix", None, get_pct, zipf, &flags)
+    }
+
+    fn parse_ycsb(args: &[String]) -> Result<RunSpec, BenchError> {
+        let mut allowed = RUN_VALUE_FLAGS.to_vec();
+        allowed.push("workload");
+        let flags = Flags::parse(args, &allowed, RUN_BOOL_FLAGS)?;
+        let wl_text = flags
+            .text("workload")
+            .ok_or_else(|| BenchError::Usage("missing --workload".into()))?;
+        let workload = Workload::parse(wl_text).map_err(BenchError::Usage)?;
+        let zipf: f64 = flags.optional("zipf")?.unwrap_or(Workload::DEFAULT_ZIPF);
+        Self::finish("ycsb", Some(workload), workload.get_pct(), zipf, &flags)
+    }
+
+    fn finish(
+        command: &'static str,
+        workload: Option<Workload>,
+        get_pct: u8,
+        zipf: f64,
+        flags: &Flags,
+    ) -> Result<RunSpec, BenchError> {
+        let keys: u64 = flags.require("keys")?;
+        let key_size: usize = flags.optional("key-size")?.unwrap_or(DEFAULT_KEY_SIZE);
+        let value_size: usize = flags.optional("value-size")?.unwrap_or(DEFAULT_VALUE_SIZE);
+        check_sizes(keys, key_size, value_size)?;
+        let seconds: f64 = flags.require("seconds")?;
+        if !(seconds.is_finite() && seconds > 0.0 && seconds <= 1e6) {
             return usage("--seconds must be a positive number");
         }
-        if cfg.conns == 0 || cfg.conns > 4096 {
+        let conns: usize = flags.require("conns")?;
+        if conns == 0 || conns > 4096 {
             return usage("--conns must be 1..=4096");
         }
-        if !(cfg.zipf.is_finite() && cfg.zipf >= 0.0) {
+        if !(zipf.is_finite() && zipf >= 0.0) {
             return usage("--zipf must be 0 or more");
         }
-        Ok(cfg)
+        let durable_pct = durable_pct_of(flags)?;
+        let ttl = match flags.text("ttl") {
+            Some(t) => TtlDist::parse(t).map_err(BenchError::Usage)?,
+            None => TtlDist::None,
+        };
+        let mode = mode_of(flags)?;
+        let seed: u64 = flags.optional("seed")?.unwrap_or(SEED);
+        let out_path = flags.text("out").map(PathBuf::from);
+        let target = TargetCfg::from_flags(flags, keys, durable_pct)?;
+        Ok(RunSpec {
+            command,
+            workload,
+            target,
+            keys,
+            get_pct,
+            durable_pct,
+            ttl,
+            seconds,
+            conns,
+            mode,
+            zipf,
+            key_size,
+            value_size,
+            seed,
+            out_path,
+        })
+    }
+
+    fn params(&self) -> Vec<(String, String)> {
+        let mut p = vec![("command".into(), self.command.into())];
+        if let Some(w) = self.workload {
+            p.push(("workload".into(), w.name().into()));
+        }
+        match &self.target {
+            TargetCfg::Tcp(t) => {
+                p.push(("transport".into(), "tcp".into()));
+                p.push(("host".into(), t.host.clone()));
+                p.push(("port".into(), t.port.to_string()));
+            }
+            TargetCfg::Embedded(e) => {
+                p.push(("transport".into(), "embedded".into()));
+                p.push(("shards".into(), e.shards.to_string()));
+                p.push(("ram_gb".into(), format!("{}", e.ram_gb)));
+                p.push(("max_keys".into(), e.max_keys.to_string()));
+                p.push(("hash_seed".into(), e.hash_seed.to_string()));
+                p.push(("prefill".into(), e.prefill.to_string()));
+            }
+        }
+        p.push(("keys".into(), self.keys.to_string()));
+        p.push(("get_pct".into(), self.get_pct.to_string()));
+        p.push(("durable_pct".into(), self.durable_pct.to_string()));
+        p.push(("ttl".into(), self.ttl.to_string()));
+        p.push(("seconds".into(), format!("{}", self.seconds)));
+        p.push(("conns".into(), self.conns.to_string()));
+        p.push(("mode".into(), self.mode.name().into()));
+        if let Mode::Open { rate } = self.mode {
+            p.push(("rate".into(), format!("{rate}")));
+        }
+        p.push(("zipf".into(), format!("{}", self.zipf)));
+        p.push(("key_size".into(), self.key_size.to_string()));
+        p.push(("value_size".into(), self.value_size.to_string()));
+        p.push(("seed".into(), self.seed.to_string()));
+        p
     }
 }
 
-/// Splitmix64: a fixed, seedable generator.
-struct Rng(u64);
+/// Connection handle for either TCP or embedded mode.
+enum Session {
+    Tcp(Client),
+    Embedded(EmbeddedSession),
+}
 
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+impl Session {
+    fn get(&mut self, class: Class, key: &[u8]) -> Result<Result<Option<Vec<u8>>, Status>, String> {
+        match self {
+            Session::Tcp(c) => c.get(class, key).map_err(|e| e.to_string()),
+            Session::Embedded(s) => s.get(class, key),
+        }
     }
 
-    /// Uniform in `[0, 1)`.
-    fn unit(&mut self) -> f64 {
-        (self.next() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    /// Uniform in `0..n` (`n > 0`), without modulo bias to speak of.
-    fn below(&mut self, n: u64) -> u64 {
-        ((u128::from(self.next()) * u128::from(n)) >> 64) as u64
+    fn put(
+        &mut self,
+        class: Class,
+        key: &[u8],
+        value: &[u8],
+        ttl_s: u32,
+    ) -> Result<Result<(), Status>, String> {
+        match self {
+            Session::Tcp(c) => c.put(class, key, value, ttl_s).map_err(|e| e.to_string()),
+            Session::Embedded(s) => s.put(class, key, value, ttl_s),
+        }
     }
 }
 
-/// Key ranks drawn with probability proportional to `1 / (rank + 1)^theta`.
-/// Rank 0 is the hottest. `theta = 0` is the uniform draw.
-struct Zipf {
-    n: u64,
-    /// Cumulative probabilities; empty for the uniform draw.
-    cdf: Vec<f64>,
-}
-
-impl Zipf {
-    fn new(n: u64, theta: f64) -> Zipf {
-        if theta == 0.0 {
-            return Zipf { n, cdf: Vec::new() };
-        }
-        let mut cdf = Vec::with_capacity(n as usize);
-        let mut sum = 0.0;
-        for rank in 0..n {
-            sum += ((rank + 1) as f64).powf(-theta);
-            cdf.push(sum);
-        }
-        for c in &mut cdf {
-            *c /= sum;
-        }
-        Zipf { n, cdf }
-    }
-
-    fn sample(&self, rng: &mut Rng) -> u64 {
-        if self.cdf.is_empty() {
-            return rng.below(self.n);
-        }
-        let u = rng.unit();
-        let rank = self.cdf.partition_point(|&c| c <= u);
-        (rank as u64).min(self.n - 1)
-    }
-}
-
-/// What one connection saw.
+/// What one worker saw. Kept extensible for per-shard metrics (T-8.5).
 struct WorkerResult {
     hist: Histogram,
+    ops: u64,
+    requests: u64,
     elapsed: Duration,
     errors: Vec<String>,
 }
 
-/// Throughput and latency of a `mix` run.
-#[derive(Debug, Clone, PartialEq)]
+/// Throughput, latency percentiles, and `STATS` snapshots of a run.
+#[derive(Debug, Clone)]
 struct MixResult {
+    ops: u64,
+    requests: u64,
+    elapsed_s: f64,
     ops_per_s: f64,
     p50_us: f64,
     p99_us: f64,
     p999_us: f64,
+    stats_before: StatsSnapshot,
+    stats_after: StatsSnapshot,
 }
 
-/// Runs the closed loop on `conns` connections, one thread each, for
-/// `seconds`. Any I/O error, any status other than `OK` (`NOT_FOUND` for a
-/// GET is a miss, not an error) and any value that is not the one `fill`
-/// stores, fails the run.
-fn mix(cfg: &MixCfg) -> Result<MixResult, BenchError> {
-    let mut clients = Vec::with_capacity(cfg.conns);
-    for _ in 0..cfg.conns {
-        clients.push(cfg.target.connect()?);
-    }
-    let zipf = Zipf::new(cfg.keys, cfg.zipf);
-    let start_line = Barrier::new(cfg.conns);
-    let duration = Duration::from_secs_f64(cfg.seconds);
+fn execute_run(spec: &RunSpec) -> Result<MixResult, BenchError> {
+    let want_stats = spec.out_path.is_some();
+    let (mut sessions, mut embedded_store, mut stats_client) = match &spec.target {
+        TargetCfg::Tcp(target) => {
+            let mut sessions = Vec::with_capacity(spec.conns);
+            for _ in 0..spec.conns {
+                sessions.push(Session::Tcp(target.connect()?));
+            }
+            let stats_client = if want_stats {
+                Some(target.connect()?)
+            } else {
+                None
+            };
+            (sessions, None, stats_client)
+        }
+        TargetCfg::Embedded(ecfg) => {
+            let mut store = EmbeddedStore::open(ecfg, spec.conns).map_err(BenchError::Failed)?;
+            if ecfg.prefill {
+                for i in 0..spec.keys {
+                    let key = key_for(i, spec.key_size);
+                    let value = value_for(i, spec.value_size);
+                    let resp = store
+                        .call(
+                            Class::Cache,
+                            &key,
+                            emberkv_core::api::Op::Put {
+                                class: Class::Cache,
+                                key: key.clone(),
+                                value,
+                                ttl_s: 0,
+                            },
+                        )
+                        .map_err(BenchError::Failed)?;
+                    if resp != emberkv_core::api::Response::Ok {
+                        return failed(format!("embedded prefill of key {i} answered {resp:?}"));
+                    }
+                }
+            }
+            let sessions = (0..spec.conns)
+                .map(|i| Session::Embedded(store.take_session(i)))
+                .collect();
+            (sessions, Some(store), None)
+        }
+    };
+
+    let stats_before = if want_stats {
+        match (&mut stats_client, &embedded_store) {
+            (Some(c), _) => collect_tcp_stats(c).map_err(BenchError::Failed)?,
+            (None, Some(store)) => store.stats_all().map_err(BenchError::Failed)?,
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let zipf = Zipf::new(spec.keys, spec.zipf);
+    let next_key = AtomicU64::new(spec.keys);
+    let start_line = Barrier::new(spec.conns);
+    let duration = Duration::from_secs_f64(spec.seconds);
     let results: Vec<WorkerResult> = thread::scope(|scope| {
-        let handles: Vec<_> = clients
-            .into_iter()
+        let handles: Vec<_> = sessions
+            .drain(..)
             .enumerate()
-            .map(|(n, client)| {
-                let (zipf, start_line) = (&zipf, &start_line);
-                scope.spawn(move || worker(cfg, client, n as u64, zipf, start_line, duration))
+            .map(|(n, session)| {
+                let (zipf, next_key, start_line) = (&zipf, &next_key, &start_line);
+                scope.spawn(move || {
+                    worker(
+                        spec, session, n as u64, zipf, next_key, start_line, duration,
+                    )
+                })
             })
             .collect();
         handles
@@ -484,11 +760,30 @@ fn mix(cfg: &MixCfg) -> Result<MixResult, BenchError> {
             .map(|h| h.join().expect("worker thread panicked"))
             .collect()
     });
+
+    let stats_after = if want_stats {
+        match (&mut stats_client, &embedded_store) {
+            (Some(c), _) => collect_tcp_stats(c).map_err(BenchError::Failed)?,
+            (None, Some(store)) => store.stats_all().map_err(BenchError::Failed)?,
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    if let Some(store) = embedded_store.as_mut() {
+        store.shutdown().map_err(BenchError::Failed)?;
+    }
+
     let mut hist = Histogram::new();
     let mut errors = Vec::new();
     let mut elapsed = Duration::ZERO;
+    let mut ops = 0u64;
+    let mut requests = 0u64;
     for r in &results {
         hist.merge(&r.hist);
+        ops += r.ops;
+        requests += r.requests;
         errors.extend(r.errors.iter().cloned());
         elapsed = elapsed.max(r.elapsed);
     }
@@ -500,66 +795,168 @@ fn mix(cfg: &MixCfg) -> Result<MixResult, BenchError> {
             shown.join("; ")
         ));
     }
+    let elapsed_s = elapsed.as_secs_f64();
     let us = |p: f64| hist.percentile(p) as f64 / 1000.0;
     Ok(MixResult {
-        ops_per_s: hist.count() as f64 / elapsed.as_secs_f64(),
+        ops,
+        requests,
+        elapsed_s,
+        ops_per_s: if elapsed_s > 0.0 {
+            ops as f64 / elapsed_s
+        } else {
+            0.0
+        },
         p50_us: us(50.0),
         p99_us: us(99.0),
         p999_us: us(99.9),
+        stats_before,
+        stats_after,
     })
 }
 
+fn do_get(
+    session: &mut Session,
+    class: Class,
+    key_id: u64,
+    key: &[u8],
+    value_size: usize,
+) -> Result<(), String> {
+    match session.get(class, key) {
+        Ok(Ok(Some(v))) if v != value_for(key_id, value_size) => {
+            Err(format!("GET of key {key_id} returned a wrong value"))
+        }
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(status)) => Err(format!("GET of key {key_id} answered {status:?}")),
+        Err(e) => Err(format!("GET of key {key_id}: {e}")),
+    }
+}
+
+fn do_put(
+    session: &mut Session,
+    class: Class,
+    key_id: u64,
+    key: &[u8],
+    value_size: usize,
+    ttl_s: u32,
+) -> Result<(), String> {
+    match session.put(class, key, &value_for(key_id, value_size), ttl_s) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(status)) => Err(format!("PUT of key {key_id} answered {status:?}")),
+        Err(e) => Err(format!("PUT of key {key_id}: {e}")),
+    }
+}
+
 fn worker(
-    cfg: &MixCfg,
-    mut client: Client,
+    spec: &RunSpec,
+    mut session: Session,
     n: u64,
     zipf: &Zipf,
+    next_key: &AtomicU64,
     start_line: &Barrier,
     duration: Duration,
 ) -> WorkerResult {
-    let mut rng = Rng(SEED ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut rng = Rng(spec.seed ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut hist = Histogram::new();
     let mut errors = Vec::new();
+    let mut ops = 0u64;
+    let mut requests = 0u64;
+    let conns = spec.conns as u64;
+    let is_latest = spec.workload == Some(Workload::D);
+    let is_rmw = spec.workload == Some(Workload::F);
+
     start_line.wait();
     let begin = Instant::now();
     let mut last = begin;
+    let mut step = 0u64;
+
     loop {
-        let i = zipf.sample(&mut rng);
-        let key = key_for(i, cfg.key_size);
-        let is_get = rng.below(100) < u64::from(cfg.get_pct);
-        let outcome = if is_get {
-            match client.get(Class::Cache, &key) {
-                Ok(Ok(Some(v))) if v != value_for(i, cfg.value_size) => {
-                    Err(format!("GET of key {i} returned a wrong value"))
+        let measure_from = match spec.mode {
+            Mode::Closed => last,
+            Mode::Open { rate } => {
+                let offset = Duration::from_secs_f64((n + step * conns) as f64 / rate);
+                if offset >= duration && !(n == 0 && step == 0) {
+                    break;
                 }
-                Ok(Ok(_)) => Ok(()),
-                Ok(Err(status)) => Err(format!("GET of key {i} answered {status:?}")),
-                Err(e) => Err(format!("GET of key {i}: {e}")),
-            }
-        } else {
-            match client.put(Class::Cache, &key, &value_for(i, cfg.value_size), 0) {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(status)) => Err(format!("PUT of key {i} answered {status:?}")),
-                Err(e) => Err(format!("PUT of key {i}: {e}")),
+                let scheduled = begin + offset;
+                let now = Instant::now();
+                if now < scheduled {
+                    thread::sleep(scheduled - now);
+                }
+                scheduled
             }
         };
+
+        let class = choose_class(spec.durable_pct, &mut rng);
+        let is_get = rng.below(100) < u64::from(spec.get_pct);
+        let outcome = if is_latest {
+            if is_get {
+                let total = next_key.load(Ordering::Relaxed);
+                let rank = zipf.sample(&mut rng);
+                let key_id = total.saturating_sub(1).saturating_sub(rank);
+                let key = key_for(key_id, spec.key_size);
+                requests += 1;
+                do_get(&mut session, class, key_id, &key, spec.value_size)
+            } else {
+                let key_id = next_key.fetch_add(1, Ordering::Relaxed);
+                if (spec.key_size as u32) < digits(key_id) {
+                    Err(format!(
+                        "new key id {key_id} does not fit in --key-size {}",
+                        spec.key_size
+                    ))
+                } else {
+                    let key = key_for(key_id, spec.key_size);
+                    let ttl_s = spec.ttl.sample(&mut rng);
+                    requests += 1;
+                    do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s)
+                }
+            }
+        } else {
+            let key_id = zipf.sample(&mut rng);
+            let key = key_for(key_id, spec.key_size);
+            if is_get {
+                requests += 1;
+                do_get(&mut session, class, key_id, &key, spec.value_size)
+            } else if is_rmw {
+                requests += 1;
+                let r = do_get(&mut session, class, key_id, &key, spec.value_size);
+                if r.is_ok() {
+                    let ttl_s = spec.ttl.sample(&mut rng);
+                    requests += 1;
+                    do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s)
+                } else {
+                    r
+                }
+            } else {
+                let ttl_s = spec.ttl.sample(&mut rng);
+                requests += 1;
+                do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s)
+            }
+        };
+
         let now = Instant::now();
         match outcome {
-            Ok(()) => hist.record(u64::try_from((now - last).as_nanos()).unwrap_or(u64::MAX)),
+            Ok(()) => {
+                let lat = now.saturating_duration_since(measure_from);
+                hist.record(u64::try_from(lat.as_nanos()).unwrap_or(u64::MAX));
+                ops += 1;
+            }
             Err(msg) => {
                 errors.push(msg);
-                // The stream may be out of step after an error; stop here.
                 last = now;
                 break;
             }
         }
         last = now;
-        if now - begin >= duration {
+        step += 1;
+        if matches!(spec.mode, Mode::Closed) && now - begin >= duration {
             break;
         }
     }
+
     WorkerResult {
         hist,
+        ops,
+        requests,
         elapsed: last - begin,
         errors,
     }
@@ -573,7 +970,6 @@ mod tests {
     };
     use std::io::Read;
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     fn args(list: &[&str]) -> Vec<String> {
@@ -587,6 +983,16 @@ mod tests {
         store: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
         gets: AtomicU64,
         puts: AtomicU64,
+        get_cache: AtomicU64,
+        get_durable: AtomicU64,
+        put_cache: AtomicU64,
+        put_durable: AtomicU64,
+        /// Sequence of `(opcode, key)` seen by the server.
+        log: Mutex<Vec<(Opcode, Vec<u8>)>>,
+        /// TTLs carried by accepted PUTs.
+        ttls: Mutex<Vec<u32>>,
+        /// One-shot delay applied to the first request when set.
+        delay_first_ms: AtomicU64,
         /// Every PUT answers this instead of `OK`, when set.
         put_status: Mutex<Option<Status>>,
         /// Every GET hit returns this value instead of the stored one.
@@ -612,6 +1018,16 @@ mod tests {
                             buf.drain(..consumed);
                             burst += 1;
                             let req = frame.expect("well-formed");
+                            if !matches!(req.opcode, Opcode::Hello | Opcode::Stats) {
+                                let d = fake.delay_first_ms.swap(0, Ordering::SeqCst);
+                                if d > 0 {
+                                    thread::sleep(Duration::from_millis(d));
+                                }
+                                fake.log
+                                    .lock()
+                                    .expect("lock")
+                                    .push((req.opcode, req.key.clone()));
+                            }
                             let mut resp = ResponseFrame {
                                 status: Status::Ok,
                                 req_id: req.req_id,
@@ -631,6 +1047,14 @@ mod tests {
                                 }
                                 Opcode::Get => {
                                     fake.gets.fetch_add(1, Ordering::SeqCst);
+                                    match req.class {
+                                        Class::Cache => {
+                                            fake.get_cache.fetch_add(1, Ordering::SeqCst)
+                                        }
+                                        Class::Durable => {
+                                            fake.get_durable.fetch_add(1, Ordering::SeqCst)
+                                        }
+                                    };
                                     match fake.store.lock().expect("lock").get(&req.key) {
                                         Some(v) => {
                                             resp.payload = fake
@@ -645,6 +1069,15 @@ mod tests {
                                 }
                                 Opcode::Put => {
                                     fake.puts.fetch_add(1, Ordering::SeqCst);
+                                    fake.ttls.lock().expect("lock").push(req.ttl_s);
+                                    match req.class {
+                                        Class::Cache => {
+                                            fake.put_cache.fetch_add(1, Ordering::SeqCst)
+                                        }
+                                        Class::Durable => {
+                                            fake.put_durable.fetch_add(1, Ordering::SeqCst)
+                                        }
+                                    };
                                     if let Some(st) = *fake.put_status.lock().expect("lock") {
                                         resp.status = st;
                                     } else {
@@ -653,7 +1086,10 @@ mod tests {
                                 }
                                 Opcode::Delete => {}
                                 Opcode::Stats => {
-                                    resp.payload = b"get_cache=7\nput_cache=3\n".to_vec()
+                                    let g = fake.gets.load(Ordering::SeqCst);
+                                    let p = fake.puts.load(Ordering::SeqCst);
+                                    resp.payload =
+                                        format!("get_cache={g}\nput_cache={p}\n").into_bytes();
                                 }
                             }
                             let mut out = Vec::new();
@@ -686,7 +1122,7 @@ mod tests {
             .collect()
     }
 
-    // ----- fill -----
+    // ----- fill & stats (existing) -----
 
     #[test]
     fn fill_stores_every_key_with_the_asked_sizes_in_small_batches() {
@@ -719,8 +1155,6 @@ mod tests {
             assert_eq!(store.get(&key), Some(&value_for(*k, 20)));
         }
         assert!(store.keys().all(|k| k.len() == 12));
-        // One batch is far below the 1 024 unanswered requests a connection
-        // allows, and the 1 300 keys needed three batches.
         const { assert!(FILL_BATCH < 1024) };
         let burst = fake.biggest_burst.load(Ordering::SeqCst);
         assert!(burst <= FILL_BATCH as u64, "burst {burst}");
@@ -747,7 +1181,6 @@ mod tests {
             matches!(err, BenchError::Failed(ref m) if m.contains("ErrFull")),
             "{err}"
         );
-        // Nobody listens there.
         let dead = TcpListener::bind("127.0.0.1:0")
             .expect("bind")
             .local_addr()
@@ -770,8 +1203,6 @@ mod tests {
             Err(BenchError::Failed(_))
         ));
     }
-
-    // ----- mix -----
 
     fn mix_args<'a>(port: &'a str, get_pct: &'a str, extra: &[&'a str]) -> Vec<String> {
         let mut v = args(&[
@@ -796,6 +1227,8 @@ mod tests {
     #[test]
     fn stats_prints_the_counter_text_of_shard_zero() {
         let fake = Arc::new(Fake::default());
+        fake.gets.store(7, Ordering::SeqCst);
+        fake.puts.store(3, Ordering::SeqCst);
         let port = start_fake(&fake).to_string();
         let mut out = Vec::new();
         run(&args(&["stats", "--port", &port]), &mut out).expect("stats");
@@ -841,7 +1274,6 @@ mod tests {
         run(&mix_args(&port, "0", &[]), &mut Vec::new()).expect("all puts");
         assert_eq!(fake.gets.load(Ordering::SeqCst), g1, "get-pct 0 sent a GET");
         assert!(fake.puts.load(Ordering::SeqCst) > p0);
-        // Keys stay inside 0..keys.
         let store = fake.store.lock().expect("lock");
         assert!(store.len() <= 200 && !store.is_empty());
         assert!(store
@@ -882,65 +1314,537 @@ mod tests {
         );
     }
 
-    // ----- helpers -----
-
     #[test]
-    fn key_names_are_fixed_width_decimal_and_distinct() {
-        assert_eq!(key_for(0, 4), b"0000");
-        assert_eq!(key_for(42, 4), b"0042");
-        assert_eq!(key_for(9999, 4), b"9999");
-        assert_eq!(key_for(7, 1), b"7");
-        assert_eq!(key_for(u64::MAX, 20), b"18446744073709551615");
-        assert_eq!(key_for(5, 16).len(), 16);
-        assert_eq!(digits(0), 1);
-        assert_eq!(digits(9), 1);
-        assert_eq!(digits(10), 2);
-        assert_eq!(digits(9_999_999), 7);
-        assert_eq!(value_for(3, 0), Vec::<u8>::new());
-        assert_eq!(value_for(3, 40).len(), 40);
-        assert_ne!(value_for(3, 16), value_for(4, 16));
-        assert_eq!(value_for(3, 16), value_for(3, 16));
+    fn mix_sends_requested_class_for_get_and_put() {
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        run(&mix_args(&port, "50", &[]), &mut Vec::new()).expect("default class");
+        assert!(fake.get_cache.load(Ordering::SeqCst) > 0);
+        assert!(fake.put_cache.load(Ordering::SeqCst) > 0);
+        assert_eq!(fake.get_durable.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.put_durable.load(Ordering::SeqCst), 0);
+
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        run(
+            &mix_args(&port, "100", &["--class", "durable"]),
+            &mut Vec::new(),
+        )
+        .expect("durable gets");
+        assert!(fake.get_durable.load(Ordering::SeqCst) > 0);
+        assert_eq!(fake.get_cache.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.put_durable.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.put_cache.load(Ordering::SeqCst), 0);
+
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        run(
+            &mix_args(&port, "0", &["--class", "durable"]),
+            &mut Vec::new(),
+        )
+        .expect("durable puts");
+        assert!(fake.put_durable.load(Ordering::SeqCst) > 0);
+        assert_eq!(fake.put_cache.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.get_durable.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.get_cache.load(Ordering::SeqCst), 0);
+
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        run(
+            &mix_args(&port, "50", &["--class", "cache"]),
+            &mut Vec::new(),
+        )
+        .expect("explicit cache");
+        assert!(fake.get_cache.load(Ordering::SeqCst) > 0);
+        assert!(fake.put_cache.load(Ordering::SeqCst) > 0);
+        assert_eq!(fake.get_durable.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.put_durable.load(Ordering::SeqCst), 0);
     }
 
     #[test]
-    fn zipf_is_skewed_toward_low_ranks_and_zero_theta_is_uniform() {
-        let mut rng = Rng(1);
-        let n = 1000u64;
-        let draws = 200_000;
-        let count = |theta: f64, rng: &mut Rng| {
-            let z = Zipf::new(n, theta);
-            let mut c = vec![0u64; n as usize];
-            for _ in 0..draws {
-                c[z.sample(rng) as usize] += 1;
-            }
-            c
-        };
-        let skew = count(0.99, &mut rng);
-        // Expected share of rank 0 is 1 / H(1000, 0.99), about 13 %.
-        let share0 = skew[0] as f64 / draws as f64;
-        assert!((0.11..0.15).contains(&share0), "rank 0 share {share0}");
-        assert!(skew[0] > skew[1] && skew[1] > skew[9] && skew[9] > skew[99]);
-        assert!(skew[0] > 50 * skew[999].max(1));
-        let flat = count(0.0, &mut rng);
-        let expected = draws as f64 / n as f64;
-        assert!(flat
+    fn mix_class_flag_is_parsed_and_bad_value_is_usage_error() {
+        let base = [
+            "--port",
+            "7000",
+            "--keys",
+            "10",
+            "--get-pct",
+            "50",
+            "--seconds",
+            "1",
+            "--conns",
+            "1",
+            "--zipf",
+            "0",
+        ];
+        assert_eq!(
+            RunSpec::parse_mix(&args(&base))
+                .expect("default")
+                .durable_pct,
+            0
+        );
+
+        let mut with_cache = args(&base);
+        with_cache.extend(args(&["--class", "cache"]));
+        assert_eq!(
+            RunSpec::parse_mix(&with_cache).expect("cache").durable_pct,
+            0
+        );
+
+        let mut with_durable = args(&base);
+        with_durable.extend(args(&["--class", "durable"]));
+        assert_eq!(
+            RunSpec::parse_mix(&with_durable)
+                .expect("durable")
+                .durable_pct,
+            100
+        );
+
+        let mut bad = args(&["mix"]);
+        bad.extend(args(&base));
+        bad.extend(args(&["--class", "invalid"]));
+        assert!(matches!(
+            run(&bad, &mut Vec::new()),
+            Err(BenchError::Usage(_))
+        ));
+    }
+
+    // ----- T-9.1 criterion 1: YCSB A, B, C, D, F; no E -----
+
+    #[test]
+    fn ycsb_a_b_c_follow_ratios_and_reject_e() {
+        for (wl, lo, hi) in [("a", 0.42, 0.58), ("b", 0.90, 0.99), ("c", 1.0, 1.0)] {
+            let fake = Arc::new(Fake::default());
+            let port = start_fake(&fake).to_string();
+            let mut out = Vec::new();
+            run(
+                &args(&[
+                    "ycsb",
+                    "--workload",
+                    wl,
+                    "--port",
+                    &port,
+                    "--keys",
+                    "100",
+                    "--seconds",
+                    "0.25",
+                    "--conns",
+                    "2",
+                ]),
+                &mut out,
+            )
+            .expect("ycsb");
+            let names: Vec<String> = lines(&out).into_iter().map(|l| l.0).collect();
+            assert_eq!(names, ["ops_per_s", "p50_us", "p99_us", "p999_us"]);
+            let g = fake.gets.load(Ordering::SeqCst);
+            let p = fake.puts.load(Ordering::SeqCst);
+            let share = g as f64 / (g + p) as f64;
+            assert!(
+                (lo..=hi).contains(&share),
+                "workload {wl}: get share {share:.3} ({g}/{})",
+                g + p
+            );
+        }
+
+        let err = run(
+            &args(&[
+                "ycsb",
+                "--workload",
+                "e",
+                "--port",
+                "7000",
+                "--keys",
+                "100",
+                "--seconds",
+                "1",
+                "--conns",
+                "1",
+            ]),
+            &mut Vec::new(),
+        )
+        .expect_err("workload e");
+        assert!(matches!(err, BenchError::Usage(_)), "{err:?}");
+    }
+
+    #[test]
+    fn ycsb_d_inserts_new_keys_and_reads_skew_toward_latest() {
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        run(
+            &args(&[
+                "ycsb",
+                "--workload",
+                "d",
+                "--port",
+                &port,
+                "--keys",
+                "50",
+                "--seconds",
+                "0.3",
+                "--conns",
+                "1",
+                "--zipf",
+                "0.99",
+                "--key-size",
+                "16",
+            ]),
+            &mut Vec::new(),
+        )
+        .expect("ycsb d");
+
+        let log = fake.log.lock().expect("lock");
+        let put_keys: Vec<u64> = log
             .iter()
-            .all(|&c| (c as f64 - expected).abs() < expected * 0.5));
-        // Theta 1 and more are fine too, and a single key is always rank 0.
-        let one = Zipf::new(1, 1.5);
-        assert!((0..100).all(|_| one.sample(&mut rng) == 0));
+            .filter(|(op, _)| *op == Opcode::Put)
+            .map(|(_, k)| std::str::from_utf8(k).unwrap().parse::<u64>().unwrap())
+            .collect();
+        assert!(!put_keys.is_empty(), "expected new inserts");
+        assert_eq!(put_keys[0], 50, "first insert starts at keys");
+        let max_inserted = *put_keys.last().unwrap();
+        assert!(max_inserted >= 50);
+
+        let mut max_seen = 49u64;
+        let mut ages = Vec::new();
+        for (op, k) in log.iter() {
+            let id = std::str::from_utf8(k).unwrap().parse::<u64>().unwrap();
+            match op {
+                Opcode::Put => {
+                    max_seen = max_seen.max(id);
+                }
+                Opcode::Get => {
+                    assert!(id <= max_seen, "GET key {id} > max inserted {max_seen}");
+                    ages.push(max_seen - id);
+                }
+                _ => {}
+            }
+        }
+        assert!(!ages.is_empty());
+        // With N=50 and theta=0.99, the 5 newest keys (age < 5) receive ~50%
+        // of all GETs (uniform would be 10%).
+        let hot_latest = ages.iter().filter(|&&age| age < 5).count();
+        let share = hot_latest as f64 / ages.len() as f64;
+        assert!(
+            share > 0.35,
+            "top-5 latest GET share {share:.3} ({hot_latest}/{})",
+            ages.len()
+        );
     }
 
     #[test]
-    fn the_same_seed_draws_the_same_keys() {
-        let z = Zipf::new(10_000, 0.9);
-        let draw = |seed| {
-            let mut r = Rng(seed);
-            (0..50).map(|_| z.sample(&mut r)).collect::<Vec<_>>()
-        };
-        assert_eq!(draw(5), draw(5));
-        assert_ne!(draw(5), draw(6));
+    fn ycsb_f_performs_get_then_put_on_same_key_from_client() {
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        run(
+            &args(&[
+                "ycsb",
+                "--workload",
+                "f",
+                "--port",
+                &port,
+                "--keys",
+                "100",
+                "--seconds",
+                "0.25",
+                "--conns",
+                "1",
+            ]),
+            &mut Vec::new(),
+        )
+        .expect("ycsb f");
+
+        let log = fake.log.lock().expect("lock");
+        let mut rmws = 0u64;
+        let mut plain_gets = 0u64;
+        let mut i = 0;
+        while i < log.len() {
+            match log[i].0 {
+                Opcode::Get => {
+                    if i + 1 < log.len() && log[i + 1].0 == Opcode::Put {
+                        assert_eq!(
+                            log[i].1,
+                            log[i + 1].1,
+                            "RMW PUT must match preceding GET key"
+                        );
+                        rmws += 1;
+                        i += 2;
+                    } else {
+                        plain_gets += 1;
+                        i += 1;
+                    }
+                }
+                Opcode::Put => panic!("standalone PUT seen in YCSB F at index {i}"),
+                other => panic!("unexpected opcode {other:?}"),
+            }
+        }
+        assert!(rmws > 0 && plain_gets > 0, "rmws={rmws} plain={plain_gets}");
+        let share = rmws as f64 / (rmws + plain_gets) as f64;
+        assert!((0.40..=0.60).contains(&share), "rmw share {share:.3}");
     }
+
+    // ----- T-9.1 criterion 2: mixed durable/cache, get/put, TTL -----
+
+    #[test]
+    fn mix_supports_durable_pct_and_ttl_distribution() {
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        run(
+            &mix_args(
+                &port,
+                "40",
+                &["--durable-pct", "30", "--ttl", "60:2,3600:5,0:3"],
+            ),
+            &mut Vec::new(),
+        )
+        .expect("mixed run");
+
+        let dur = fake.get_durable.load(Ordering::SeqCst) + fake.put_durable.load(Ordering::SeqCst);
+        let cache = fake.get_cache.load(Ordering::SeqCst) + fake.put_cache.load(Ordering::SeqCst);
+        let dur_share = dur as f64 / (dur + cache) as f64;
+        assert!(
+            (0.20..=0.40).contains(&dur_share),
+            "durable share {dur_share:.3} ({dur}/{})",
+            dur + cache
+        );
+
+        let ttls = fake.ttls.lock().expect("lock");
+        assert!(!ttls.is_empty());
+        assert!(ttls.iter().all(|&t| matches!(t, 0 | 60 | 3600)));
+        assert!(ttls.contains(&60) && ttls.contains(&3600) && ttls.contains(&0));
+    }
+
+    // ----- T-9.1 criterion 3: closed-loop and open-loop -----
+
+    #[test]
+    fn open_loop_paces_rate_and_measures_from_scheduled_send_time() {
+        // 1. Paced at 100 ops/s for 0.3 s -> around 30 ops, not thousands.
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "100",
+                "--get-pct",
+                "100",
+                "--seconds",
+                "0.3",
+                "--conns",
+                "2",
+                "--zipf",
+                "0",
+                "--mode",
+                "open",
+                "--rate",
+                "100",
+            ]),
+            &mut out,
+        )
+        .expect("open paced");
+        let ops = fake.gets.load(Ordering::SeqCst);
+        assert!((20..=35).contains(&ops), "open-loop sent {ops} ops");
+
+        // 2. Coordinated omission check: stall the first request for 60 ms at
+        // 100 ops/s (10 ms spacing) on 1 connection; queued later ops must
+        // report latency from their scheduled send time, so p99 >= 40 ms.
+        let fake = Arc::new(Fake::default());
+        fake.delay_first_ms.store(60, Ordering::SeqCst);
+        let port = start_fake(&fake).to_string();
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "100",
+                "--get-pct",
+                "100",
+                "--seconds",
+                "0.2",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--mode",
+                "open",
+                "--rate",
+                "100",
+            ]),
+            &mut out,
+        )
+        .expect("open stalled");
+        let parsed: BTreeMap<String, f64> = lines(&out).into_iter().collect();
+        assert!(
+            parsed["p99_us"] >= 40_000.0,
+            "expected open-loop p99 >= 40ms from scheduled time, got {} us",
+            parsed["p99_us"]
+        );
+    }
+
+    // ----- T-9.1 criterion 4: embedded mode (no TCP) -----
+
+    #[test]
+    fn embedded_mode_runs_ycsb_and_writes_report_without_tcp() {
+        let out_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!(
+                "emberkv-bench-t91-embedded-{}.txt",
+                std::process::id()
+            ));
+        let mut stdout = Vec::new();
+        run(
+            &args(&[
+                "ycsb",
+                "--workload",
+                "a",
+                "--embedded",
+                "--shards",
+                "2",
+                "--ram-gb",
+                "0.032",
+                "--keys",
+                "200",
+                "--seconds",
+                "0.2",
+                "--conns",
+                "2",
+                "--out",
+                out_path.to_str().unwrap(),
+            ]),
+            &mut stdout,
+        )
+        .expect("embedded ycsb");
+        let names: Vec<String> = lines(&stdout).into_iter().map(|l| l.0).collect();
+        assert_eq!(names, ["ops_per_s", "p50_us", "p99_us", "p999_us"]);
+        assert!(lines(&stdout)[0].1 > 0.0);
+
+        let text = std::fs::read_to_string(&out_path).expect("read report");
+        let _ = std::fs::remove_file(&out_path);
+        assert!(text.contains("transport=embedded"));
+        assert!(text.contains("shards=2"));
+        assert!(text.contains("[stats_before:shard=0]"));
+        assert!(text.contains("[stats_before:shard=1]"));
+        assert!(text.contains("[stats_after:shard=0]"));
+        assert!(text.contains("[stats_after:shard=1]"));
+        assert!(text.contains("get_cache="));
+        assert!(text.contains("put_cache="));
+    }
+
+    #[test]
+    fn embedded_rejects_durable_class_on_ram_only_and_port_flags() {
+        for bad in [
+            &[
+                "mix",
+                "--embedded",
+                "--port",
+                "7000",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "0.1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ][..],
+            &[
+                "mix",
+                "--embedded",
+                "--class",
+                "durable",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "0.1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ][..],
+            &[
+                "mix",
+                "--embedded",
+                "--durable-pct",
+                "10",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "0.1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ][..],
+        ] {
+            assert!(
+                matches!(run(&args(bad), &mut Vec::new()), Err(BenchError::Usage(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    // ----- T-9.1 criterion 5: result file with params + STATS before/after -----
+
+    #[test]
+    fn tcp_out_file_contains_params_metrics_and_stats_before_and_after() {
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        let out_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("emberkv-bench-t91-tcp-{}.txt", std::process::id()));
+        let mut stdout = Vec::new();
+        run(
+            &mix_args(
+                &port,
+                "50",
+                &["--mode", "closed", "--out", out_path.to_str().unwrap()],
+            ),
+            &mut stdout,
+        )
+        .expect("mix with out");
+
+        let names: Vec<String> = lines(&stdout).into_iter().map(|l| l.0).collect();
+        assert_eq!(names, ["ops_per_s", "p50_us", "p99_us", "p999_us"]);
+
+        let text = std::fs::read_to_string(&out_path).expect("read report");
+        let _ = std::fs::remove_file(&out_path);
+        assert!(text.contains("[params]\n"));
+        assert!(text.contains("command=mix\n"));
+        assert!(text.contains("transport=tcp\n"));
+        assert!(text.contains("mode=closed\n"));
+        assert!(text.contains("[result]\n"));
+        assert!(text.contains("ops_per_s="));
+        assert!(text.contains("p50_us="));
+        assert!(text.contains("p99_us="));
+        assert!(text.contains("p999_us="));
+        assert!(text.contains("[stats_before:shard=0]\nget_cache=0\nput_cache=0\n"));
+        assert!(text.contains("[stats_after:shard=0]\n"));
+        let after = text.split("[stats_after:shard=0]\n").nth(1).unwrap();
+        let g: u64 = after
+            .lines()
+            .find_map(|l| l.strip_prefix("get_cache="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let p: u64 = after
+            .lines()
+            .find_map(|l| l.strip_prefix("put_cache="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(g > 0 && p > 0, "after stats g={g} p={p}");
+    }
+
+    // ----- command line checks (existing + new) -----
 
     #[test]
     fn command_lines_are_checked() {
@@ -970,11 +1874,10 @@ mod tests {
             ("10.1.2.3", Class::Durable)
         );
 
-        // 1000 keys are numbered 0..=999: exactly three digits.
         assert!(check_sizes(1000, 3, 0).is_ok());
         assert!(check_sizes(1001, 3, 0).is_err());
         assert!(check_sizes(1, 1, 8192).is_ok());
-        let bad: [&[&str]; 14] = [
+        let bad: [&[&str]; 18] = [
             &[],
             &["nope"],
             &["fill"],
@@ -1097,6 +2000,78 @@ mod tests {
                 "--zipf",
                 "0",
             ],
+            &[
+                "mix",
+                "--port",
+                "7000",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--class",
+                "cache",
+                "--durable-pct",
+                "50",
+            ],
+            &[
+                "mix",
+                "--port",
+                "7000",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--mode",
+                "open",
+            ],
+            &[
+                "mix",
+                "--port",
+                "7000",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--mode",
+                "closed",
+                "--rate",
+                "100",
+            ],
+            &[
+                "mix",
+                "--port",
+                "7000",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--durable-pct",
+                "101",
+            ],
         ];
         for case in bad {
             let r = run(&args(case), &mut Vec::new());
@@ -1116,7 +2091,7 @@ mod tests {
             "--zipf",
             "0.99",
         ];
-        let cfg = MixCfg::parse(&args(&mix_base)).expect("valid");
+        let cfg = RunSpec::parse_mix(&args(&mix_base)).expect("valid");
         assert_eq!(
             (cfg.key_size, cfg.value_size, cfg.get_pct, cfg.conns),
             (16, 16, 50, 2)
@@ -1133,8 +2108,11 @@ mod tests {
             let mut a = args(&mix_base);
             let at = a.iter().position(|x| x == flag).expect("flag");
             a[at + 1] = value.to_string();
-            assert!(MixCfg::parse(&a).is_err(), "{flag} {value}");
+            assert!(RunSpec::parse_mix(&a).is_err(), "{flag} {value}");
         }
+        let mut bad_rate = args(&mix_base);
+        bad_rate.extend(args(&["--rate", "0"]));
+        assert!(RunSpec::parse_mix(&bad_rate).is_err(), "--rate 0");
         assert_eq!(BenchError::Usage("x".into()).exit_code(), 2);
         assert_eq!(BenchError::Failed("x".into()).exit_code(), 1);
     }
