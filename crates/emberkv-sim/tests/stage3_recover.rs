@@ -6,10 +6,11 @@ use emberkv_buf::AlignedBuf;
 use emberkv_core::api::{Action, Event, IoBuf, IoError, Op, Phase, Response, ShardConfig};
 use emberkv_core::consts::{
     BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, NONE_U32, RAM_SEGS_MIN_SSD,
-    SB_SIZE, SEG_BASE, SEG_HDR, SEG_SIZE,
+    SB_SIZE, SEG_BASE, SEG_HDR, SEG_SIZE, VAL_MAX,
 };
 use emberkv_core::record::{
-    decode, decode_seg_header, encode_seg_header, encoded_len, RecordRef, SegHeader,
+    decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordRef,
+    RecordSpec, SegHeader,
 };
 use emberkv_core::segtab::{ssd_offset, SegState};
 use emberkv_core::shard::Shard;
@@ -25,6 +26,8 @@ use emberkv_sim::rng::Rng;
 const SSD_SEGS: u32 = 40;
 const SHARD_ID: u16 = 0;
 const STORE_ID: [u8; 16] = *b"0123456789abcdef";
+/// The 8 low bytes of `STORE_ID`, which the CRC of every record covers.
+const STORE_ID_LOW: u64 = u64::from_le_bytes(*b"01234567");
 const SB_LEN: u32 = SB_SIZE as u32;
 /// Piece of a write a crash keeps or loses whole.
 const PIECE: u64 = 512;
@@ -223,7 +226,7 @@ fn record_at(disk: &SimDisk, seg: u32, offset: u32) -> Option<(u64, u32, Vec<u8>
         key,
         total_len,
         ..
-    } = decode(&bytes, SEG_SIZE - offset).ok()?;
+    } = decode(&bytes, SEG_SIZE - offset, &RecordCrc::new(STORE_ID_LOW)).ok()?;
     Some((lsn, epoch, key.to_vec(), total_len))
 }
 
@@ -777,6 +780,98 @@ fn old_bytes_after_the_tail_do_not_reach_the_padding() {
     assert_eq!((rec.0, rec.2.as_slice()), (2, &b"e"[..]));
     let bytes = h.disk.read(block, BLOCK);
     assert!(bytes[rec.3 as usize..].iter().all(|&b| b == 0));
+}
+
+// --- values that hold the bytes of a record ----------------------------------
+
+/// A store id that somebody who does not know `STORE_ID` puts into a record.
+const GUESSED_ID: u64 = 0;
+
+/// A valid record of the store `store_id`, made outside of it.
+fn forged(spec: &RecordSpec, store_id: u64) -> Vec<u8> {
+    let mut out = vec![0; encoded_len(spec.key.len(), spec.value.len(), false) as usize];
+    encode(spec, &RecordCrc::new(store_id), &mut out);
+    out
+}
+
+fn forged_spec<'a>(lsn: u64, epoch: u32, key: &'a [u8], value: &'a [u8]) -> RecordSpec<'a> {
+    RecordSpec {
+        lsn,
+        epoch,
+        expire_at: 0,
+        class: Class::Durable,
+        tombstone: false,
+        home: None,
+        key,
+        value,
+    }
+}
+
+/// The largest value, for a record with an 8-byte key at `offset` of a block,
+/// with `forged` in it at the start of the next block.
+fn carrier(offset: u32, forged: &[u8]) -> Vec<u8> {
+    let mut value = vec![0x77; VAL_MAX];
+    let at = (BLOCK - offset - encoded_len(8, 0, false)) as usize;
+    value[at..at + forged.len()].copy_from_slice(forged);
+    value
+}
+
+/// The bytes of `forged` are on disk at `offset` of segment 0.
+#[track_caller]
+fn assert_on_disk(disk: &SimDisk, offset: u32, forged: &[u8]) {
+    let bytes = disk.read(ssd_offset(SegId(0), offset), forged.len() as u32);
+    assert_eq!(bytes, forged);
+}
+
+// BUG-1: one acknowledged PUT must not make the store impossible to open.
+#[test]
+fn a_record_inside_a_value_does_not_use_up_the_epochs() {
+    let mut h = open(new_disk());
+    put_ok(&mut h, b"a", b"1");
+    let inner = forged(&forged_spec(3, u32::MAX, b"x", b""), GUESSED_ID);
+    let value = carrier(0, &inner);
+    put_ok(&mut h, &key8(1), &value);
+    assert_on_disk(&h.disk, 2 * BLOCK, &inner);
+    let mut h = open(lose(h));
+    assert_value(&mut h, &key8(1), &value);
+    assert_eq!(superblock(&h.disk, 4).epoch, 2);
+}
+
+// BUG-1: a batch is torn inside a record that starts in the middle of a block,
+// and the next block, where the replay goes on, starts inside its value. The
+// limit of D-24 shows that the test hits the spot: bytes made with the id of the
+// store, which only its file holds, do pass for a record.
+#[test]
+fn a_record_inside_a_torn_value_is_not_replayed() {
+    for (tombstone, store_id) in [
+        (false, GUESSED_ID),
+        (true, GUESSED_ID),
+        (false, STORE_ID_LOW),
+    ] {
+        let mut h = open(new_disk());
+        put_ok(&mut h, b"a", b"acknowledged");
+        let first = value_for(2 * PIECE as u32, 1);
+        let mut spec = forged_spec(3, 1, b"a", b"never put");
+        if tombstone {
+            (spec.tombstone, spec.value) = (true, b"");
+        }
+        let inner = forged(&spec, store_id);
+        let value = carrier(2 * PIECE as u32, &inner);
+        submit_batch(&mut h, vec![put(&key8(1), &first), put(&key8(2), &value)]);
+        // Only the piece with the header of the second record is lost.
+        let lost = ssd_offset(SegId(0), BLOCK) + 2 * PIECE;
+        let disk = crash_keeping(h, 1, |at| at != lost);
+        assert_on_disk(&disk, 2 * BLOCK, &inner);
+        let mut h = open(disk);
+        assert_value(&mut h, &key8(1), &first);
+        assert_eq!(run(&mut h, get(&key8(2))), Response::NotFound);
+        if store_id == GUESSED_ID {
+            assert_value(&mut h, b"a", b"acknowledged");
+            assert_eq!(stat(&mut h, "recover_replayed"), 2);
+        } else {
+            assert_value(&mut h, b"a", b"never put");
+        }
+    }
 }
 
 // --- reads and writes that fail while the store opens ------------------------

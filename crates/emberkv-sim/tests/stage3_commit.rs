@@ -102,7 +102,7 @@ impl Rig {
             };
             assert_eq!((header.seg_id, header.chain_seq), (seg, chain_seq));
             assert_eq!((header.stream, header.epoch), (Stream::D0, EPOCH));
-            let stop = walk_segment(&image, SEG_HDR, |_, rec| {
+            let stop = walk_segment(&image, SEG_HDR, self.segs.record_crc(), |_, rec| {
                 assert_eq!(rec.epoch, EPOCH);
                 records.push((rec.lsn, rec.value.to_vec()));
                 true

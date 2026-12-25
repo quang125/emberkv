@@ -385,7 +385,8 @@ impl Shard {
             return Step::Invalid;
         };
         let mut found = None;
-        match walk_segment(image_bytes(image), from, |offset, _| {
+        let crc = self.segs.record_crc();
+        match walk_segment(image_bytes(image), from, crc, |offset, _| {
             found = Some(offset);
             false
         }) {

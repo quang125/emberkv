@@ -124,7 +124,7 @@ Dùng chung cho mọi segment, trong RAM lẫn trên SSD.
 
 | Offset | Cỡ | Trường | Ý nghĩa |
 |---|---|---|---|
-| 0 | 4 | `crc` | CRC32C của các byte từ offset 4 đến hết `total_len` |
+| 0 | 4 | `crc` | CRC32C của 8 byte thấp của `store_id` (đúng 8 byte ở offset 40 của phần đầu segment, mục 7.1), nối tiếp là các byte của bản ghi từ offset 4 đến hết `total_len` |
 | 4 | 4 | `total_len` | Tổng độ dài kể cả phần đầu và phần đệm. Bội của 8. Bằng 0 nghĩa là không còn bản ghi trong khối này |
 | 8 | 8 | `lsn` | Số thứ tự của shard. Bản ghi cache dùng 0 |
 | 16 | 4 | `expire_at` | Giây Unix lúc hết hạn. 0 là không hết hạn |
@@ -150,6 +150,8 @@ Bản ghi hợp lệ khi tất cả các điều sau đúng:
 4. `crc` khớp.
 
 Không điều nào trong bốn điều trên được bỏ qua khi đọc từ SSD.
+
+`store_id` nằm trong `crc` để byte do client gửi không bao giờ qua được phép kiểm (D-24). Value dài tới 8192 byte nên phủ được đầu của một hay hai khối, mà luật chạy lại D0 (mục 7.6) đọc bản ghi ở đầu khối. `store_id` sinh ngẫu nhiên lúc tạo kho và không được gửi cho client dưới bất cứ dạng nào. Luật áp dụng như nhau cho bản ghi trong RAM và trên SSD; kho không có file dùng `store_id` bằng 0.
 
 ## 7. Segment
 
@@ -248,7 +250,7 @@ Khi hết một segment, vì bất cứ lý do gì, luôn xét `next_seg` của 
 
 Segment chạy lại cũng phải có phần đầu qua được các kiểm trên, với `chain_seq` bằng giá trị mong đợi. Không qua thì không bản ghi nào được nhận và chuỗi kết thúc ngay.
 
-Vì sao luật này đúng: mỗi lô commit bắt đầu ở đầu một khối, nên sau một lô bị rách, bản ghi đầu tiên của lần chạy sau luôn nằm đúng ở đầu khối kế tiếp sau bản ghi được nhận cuối. Phần rách còn sót nằm giữa khối và bị nhảy qua. Bản ghi cũ còn sót ở đầu một khối phía sau bị loại nhờ `lsn` hoặc `epoch`.
+Vì sao luật này đúng: mỗi lô commit bắt đầu ở đầu một khối, nên sau một lô bị rách, bản ghi đầu tiên của lần chạy sau luôn nằm đúng ở đầu khối kế tiếp sau bản ghi được nhận cuối. Phần rách còn sót nằm giữa khối và bị nhảy qua. Bản ghi cũ còn sót ở đầu một khối phía sau bị loại nhờ `lsn` hoặc `epoch`. Đầu khối kế tiếp cũng có thể nằm giữa value của một bản ghi rách; byte ở đó do client chọn, và bị loại nhờ `crc` có `store_id` (mục 6).
 
 Sau khi chuỗi kết thúc:
 

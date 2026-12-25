@@ -33,7 +33,7 @@ use crate::commit::D0Log;
 use crate::consts::{BLOCK, KEY_MAX, KEY_MIN, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX};
 use crate::io::IoPurpose;
 use crate::ops::{key_hash_of, Pending, Verify};
-use crate::record::{decode, decode_seg_header, encoded_len, RecordRef};
+use crate::record::{decode, decode_seg_header, encoded_len, RecordCrc, RecordRef};
 use crate::segtab::{ssd_offset, SegMeta, SegState};
 use crate::shard::Shard;
 use crate::types::{Class, Lsn, SegId, Slot, Stream};
@@ -228,8 +228,9 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
         check_synced(seg, meta, disk)?;
         // A torn record left by a crash can look whole to the quick walk, which
         // reads no CRC, and lead it astray: only the full walk can blame.
-        let walked = check_records(meta, image, last, d0.durable_lsn(), depth)
-            .or_else(|_| check_records(meta, image, last, d0.durable_lsn(), Depth::Full));
+        let crc = shard.segs.record_crc();
+        let walked = check_records(meta, image, crc, last, d0.durable_lsn(), depth)
+            .or_else(|_| check_records(meta, image, crc, last, d0.durable_lsn(), Depth::Full));
         last = walked.map_err(|(inv, why)| format!("{inv}: D0 segment {}: {why}", seg.0))?;
         chain_seq = Some(header.chain_seq);
         let next = header.next_seg;
@@ -303,6 +304,7 @@ fn check_synced(seg: SegId, meta: &SegMeta, disk: &dyn DiskView) -> Result<(), S
 fn check_records(
     meta: &SegMeta,
     image: &[u8],
+    crc: &RecordCrc,
     mut last: Option<(Lsn, u32)>,
     durable_lsn: Lsn,
     depth: Depth,
@@ -314,7 +316,7 @@ fn check_records(
             Depth::Quick => read_head(image, at, meta.fill).ok(),
             Depth::Full => image
                 .get(at as usize..)
-                .and_then(|rec| decode(rec, meta.fill - at).ok())
+                .and_then(|rec| decode(rec, meta.fill - at, crc).ok())
                 .map(|rec| Found::of(&rec)),
         };
         match found {
@@ -507,7 +509,7 @@ fn check_slots(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), S
             ));
         }
         if found.class == Class::Durable {
-            check_on_disk(disk, depth, slot, &found)
+            check_on_disk(disk, shard.segs.record_crc(), depth, slot, &found)
                 .map_err(|why| format!("INV-18: {}: {why}", describe(bucket, slot)))?;
         }
     }
@@ -519,6 +521,7 @@ fn check_slots(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), S
 /// LSN.
 fn check_on_disk(
     disk: &dyn DiskView,
+    crc: &RecordCrc,
     depth: Depth,
     slot: Slot,
     found: &Found,
@@ -537,7 +540,7 @@ fn check_on_disk(
     let matches = match depth {
         Depth::Full => {
             let bytes = disk.read_at(offset, found.total_len as usize);
-            decode(&bytes, found.total_len).is_ok_and(|rec| same(Found::of(&rec)))
+            decode(&bytes, found.total_len, crc).is_ok_and(|rec| same(Found::of(&rec)))
         }
         Depth::Quick => {
             // The header, a possible `home`, and the key: not the value.
@@ -886,7 +889,8 @@ mod tests {
             key: b"stray",
             value: b"v",
         };
-        encode(&spec, &mut image_mut(&mut rig, seg)[fill as usize..]);
+        let crc = rig.shard.segs.record_crc().clone();
+        encode(&spec, &crc, &mut image_mut(&mut rig, seg)[fill as usize..]);
         let addr = Addr::new(seg, fill).expect("address");
         rig.shard
             .index
@@ -1135,7 +1139,7 @@ mod tests {
                 key,
                 value: val,
             };
-            let total = encode(&spec, &mut buf);
+            let total = encode(&spec, &RecordCrc::new(0), &mut buf);
             let fill = 64 + total;
             let mut image = vec![0u8; SEG_SIZE as usize];
             image[64..64 + total as usize].copy_from_slice(&buf[..total as usize]);
@@ -1394,7 +1398,8 @@ mod durable_tests {
             key,
             value: b"value",
         };
-        encode(&spec, &mut image(rig, 0)[at..]);
+        let crc = rig.shard.segs.record_crc().clone();
+        encode(&spec, &crc, &mut image(rig, 0)[at..]);
     }
 
     #[test]
@@ -1456,7 +1461,7 @@ mod durable_tests {
             key: b"t",
             value: b"torn",
         };
-        let len = encode(&spec, &mut torn) as usize;
+        let len = encode(&spec, rig.shard.segs.record_crc(), &mut torn) as usize;
         torn[len - 5] ^= 1;
         image(&mut rig, 0)[end..end + len].copy_from_slice(&torn[..len]);
         rig.check();

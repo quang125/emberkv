@@ -26,7 +26,7 @@ use crate::consts::{BLOCK, REC_HDR, SB_SIZE, SEG_HDR, SEG_SIZE};
 use crate::index::Index;
 use crate::io::{BootItem, IoPurpose};
 use crate::ops::{is_expired, key_hash_of, probe_of};
-use crate::record::{decode, decode_seg_header, RecordRef};
+use crate::record::{decode, decode_seg_header, RecordCrc, RecordRef};
 use crate::segtab::{ssd_offset, SegImage, SegState, SegTab};
 use crate::shard::Shard;
 use crate::superblock::{
@@ -63,6 +63,8 @@ pub(crate) enum Boot {
 pub(crate) struct Replay {
     /// The superblock the store is opened from.
     sb: Superblock,
+    /// CRC of the records of the store.
+    crc: RecordCrc,
     /// The segment being read or walked, and the `chain_seq` it must have.
     seg: SegId,
     chain_seq: u64,
@@ -108,6 +110,7 @@ impl Replay {
     fn new(sb: Superblock) -> Replay {
         Replay {
             seg: sb.d0_first_seg,
+            crc: RecordCrc::new(short_store_id(&sb)),
             sb,
             chain_seq: FIRST_CHAIN_SEQ,
             held: None,
@@ -126,7 +129,7 @@ impl Replay {
     /// section 7.6.
     fn look(&self, image: &[u8], at: u32) -> Seen {
         let rest = image.get(at as usize..).unwrap_or_default();
-        match decode(rest, SEG_SIZE.saturating_sub(at)) {
+        match decode(rest, SEG_SIZE.saturating_sub(at), &self.crc) {
             Ok(rec) if self.is_next(&rec) => Seen::Accepted(LogRecord {
                 epoch: rec.epoch,
                 expire_at: rec.expire_at,
@@ -157,7 +160,7 @@ impl Replay {
         let blocks = (BLOCK..SEG_SIZE).step_by(BLOCK as usize);
         for at in std::iter::once(SEG_HDR).chain(blocks) {
             let rest = image.get(at as usize..).unwrap_or_default();
-            if let Ok(rec) = decode(rest, SEG_SIZE - at) {
+            if let Ok(rec) = decode(rest, SEG_SIZE - at, &self.crc) {
                 self.max_epoch = self.max_epoch.max(rec.epoch);
             }
         }
@@ -543,7 +546,7 @@ impl Shard {
     }
 }
 
-/// The part of the store id that segment headers carry.
+/// The part of the store id that segment headers carry and record CRCs cover.
 fn short_store_id(sb: &Superblock) -> u64 {
     let [a, b, c, d, e, f, g, h, ..] = sb.store_id;
     u64::from_le_bytes([a, b, c, d, e, f, g, h])
