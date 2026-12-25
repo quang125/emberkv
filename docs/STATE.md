@@ -19,8 +19,8 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 
 | Việc | Trạng thái | Ghi chú |
 |---|---|---|
-| T-3.1 | TODO | |
-| T-3.2 | TODO | |
+| T-3.1 | DONE | ĐẠT ở review lần 1; NÊN SỬA đã sửa |
+| T-3.2 | DONE | ĐẠT ở review lần 1 (chung báo cáo review-T-3.1.md) |
 | T-3.3 | TODO | |
 | T-3.4 | TODO | |
 | T-3.5 | TODO | |

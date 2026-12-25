@@ -1,0 +1,138 @@
+//! Table of the I/O actions in flight (`docs/architecture.md` section 9.5):
+//! what each `IoId` was submitted for.
+
+use crate::api::IoId;
+
+/// What an I/O action is for. Later tasks add their own variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoPurpose {
+    /// A `Write` of the D0 commit in flight.
+    CommitWrite,
+    /// The `Sync` of the D0 commit in flight.
+    CommitSync,
+}
+
+/// Bits of an `IoId` that hold the entry index; the bits above hold the
+/// generation of the entry.
+const INDEX_BITS: u32 = u32::BITS;
+
+/// One entry of the slab. `generation` grows each time the entry is released, so an
+/// `IoId` that was taken does not match the next use of its entry.
+#[derive(Debug)]
+struct Entry {
+    generation: u32,
+    purpose: Option<IoPurpose>,
+}
+
+/// Slab of the I/O actions waiting for their completion event.
+#[derive(Debug, Default)]
+pub struct IoTable {
+    entries: Vec<Entry>,
+    /// Indexes of `entries` that hold nothing.
+    free: Vec<u32>,
+}
+
+impl IoTable {
+    pub fn new() -> IoTable {
+        IoTable::default()
+    }
+
+    /// Record an action for `purpose`. The id differs from every id still waiting.
+    pub fn alloc(&mut self, purpose: IoPurpose) -> IoId {
+        let index = self.free.pop().unwrap_or_else(|| {
+            // Entries are as many as the actions in flight at once, far below 2^32.
+            let index = self.entries.len() as u32;
+            self.entries.push(Entry {
+                generation: 0,
+                purpose: None,
+            });
+            index
+        });
+        let entry = &mut self.entries[index as usize];
+        entry.purpose = Some(purpose);
+        IoId((u64::from(entry.generation) << INDEX_BITS) | u64::from(index))
+    }
+
+    /// Remove the entry of `io` and return its purpose; `None` for an id that
+    /// is not waiting.
+    pub fn take(&mut self, io: IoId) -> Option<IoPurpose> {
+        // Low half: index; high half: generation.
+        let index = io.0 as u32;
+        let generation = (io.0 >> INDEX_BITS) as u32;
+        let entry = self.entries.get_mut(usize::try_from(index).ok()?)?;
+        if entry.generation != generation {
+            return None;
+        }
+        let purpose = entry.purpose.take()?;
+        entry.generation = entry.generation.wrapping_add(1);
+        self.free.push(index);
+        Some(purpose)
+    }
+
+    /// Actions still waiting.
+    pub fn len(&self) -> usize {
+        self.entries.len() - self.free.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Acceptance 8.
+    #[test]
+    fn take_returns_each_purpose_once() {
+        let mut t = IoTable::new();
+        assert!(t.is_empty());
+        let a = t.alloc(IoPurpose::CommitWrite);
+        let b = t.alloc(IoPurpose::CommitSync);
+        let c = t.alloc(IoPurpose::CommitWrite);
+        assert_eq!((t.len(), t.is_empty()), (3, false));
+        assert_eq!(t.take(b), Some(IoPurpose::CommitSync));
+        assert_eq!(t.take(b), None);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.take(a), Some(IoPurpose::CommitWrite));
+        assert_eq!(t.take(c), Some(IoPurpose::CommitWrite));
+        assert_eq!(t.take(c), None);
+        assert_eq!((t.len(), t.is_empty()), (0, true));
+    }
+
+    #[test]
+    fn ids_in_flight_are_distinct_and_old_ids_stay_dead() {
+        let mut t = IoTable::new();
+        let mut waiting = Vec::new();
+        let mut taken: Vec<IoId> = Vec::new();
+        for round in 0..200usize {
+            let id = t.alloc(IoPurpose::CommitWrite);
+            assert!(!waiting.contains(&id), "round {round}: {id:?} is waiting");
+            assert!(!taken.contains(&id), "round {round}: {id:?} came back");
+            waiting.push(id);
+            if round % 3 != 0 {
+                let id = waiting.remove(round % waiting.len());
+                assert_eq!(t.take(id), Some(IoPurpose::CommitWrite));
+                taken.push(id);
+            }
+            for &old in &taken {
+                assert_eq!(t.take(old), None);
+            }
+            assert_eq!(t.len(), waiting.len());
+        }
+        // Entries are reused: the slab is as big as the most ids in flight.
+        assert!(t.entries.len() <= waiting.len() + 1);
+    }
+
+    #[test]
+    fn unknown_ids_are_none() {
+        let mut t = IoTable::new();
+        assert_eq!(t.take(IoId(0)), None);
+        let id = t.alloc(IoPurpose::CommitSync);
+        for other in [id.0 + 1, id.0 + (1 << 32), u64::MAX] {
+            assert_eq!(t.take(IoId(other)), None);
+        }
+        assert_eq!(t.take(id), Some(IoPurpose::CommitSync));
+    }
+}

@@ -59,7 +59,7 @@ pub enum SegImage {
 
 impl SegImage {
     /// The bytes of the image; byte 0 is byte 0 of the segment.
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             SegImage::Mutable(buf) => buf.as_slice(),
             SegImage::Frozen(buf) => buf.as_slice(),
@@ -265,6 +265,18 @@ impl SegTab {
             *entry = meta;
         }
         true
+    }
+
+    /// Return a segment set aside by `reserve_ssd` that was never opened, so
+    /// nothing was written to it. Segments in any other state are left alone.
+    pub(crate) fn cancel_reserved(&mut self, seg: SegId) {
+        if self
+            .meta(seg)
+            .is_some_and(|m| m.state == SegState::Reserved)
+        {
+            self.ssd[seg.0 as usize] = None;
+            self.ssd_free.insert(seg);
+        }
     }
 
     /// SSD segments in state `Free`.
@@ -1455,6 +1467,24 @@ mod tests {
         assert_eq!(t.meta(seg).expect("in use").state, SegState::Reserved);
         let first = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
         assert_eq!(t.meta(first).expect("in use").seg_seq, 1);
+    }
+
+    #[test]
+    fn cancel_reserved_returns_only_reserved_segments() {
+        let mut t = SegTab::new(RAM, 40, 0);
+        let a = t.reserve_ssd(Stream::D0).expect("room");
+        let b = t.alloc_ssd(Stream::D1, at(1)).expect("room");
+        let r = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        for other in [b, r, SegId(5), SegId(40)] {
+            t.cancel_reserved(other);
+        }
+        assert_eq!(t.ssd_ids_in_use(), [a, b]);
+        assert!(t.meta(r).is_some());
+        assert_eq!(t.ssd_free(), 38);
+        t.cancel_reserved(a);
+        assert_eq!(t.ssd_ids_in_use(), [b]);
+        assert_eq!(t.ssd_free(), 39);
+        assert_eq!(t.reserve_ssd(Stream::D0), Some(a));
     }
 
     // Acceptance 7.
