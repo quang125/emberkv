@@ -103,3 +103,44 @@
 ### Chưa kiểm được
 
 - HEAD chưa có `scripts/check.sh`, `scripts/sim.sh` và `Runner`. Đã chạy đủ bốn lệnh thành phần của `check.sh`. Cổng mô phỏng `quick`, luồng crash và tắt êm qua `Runner`, cùng kiểm tra đủ phản hồi tại `Stopped` và cuối lần chạy chưa kiểm được.
+## Review lại lần 5
+
+- **Commit:** `aa6ef9eda3282eb52bb0f64c2103ea8c6207fa71` (`T-1.7: fix review NOT_FOUND proving a pending write marks it seen, DELETE outside Ready test`)
+- **Cổng chạy lại:** `cargo fmt --all -- --check` qua. `cargo clippy --workspace --all-targets -- -D warnings` qua. `cargo test --workspace` qua 114 test, gồm 65 test của `emberkv-sim`. `scripts/lint-core.sh` in `LINT OK`.
+- **Kết luận:** ĐẠT
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | NÊN SỬA | [model.rs:312](crates/emberkv-sim/src/model.rs:312), [model.rs:315](crates/emberkv-sim/src/model.rs:315) | Unit test bỏ sót hai nhánh của `mark_if_proven`. (a) Commit nói dấu `seen` vẫn tới được một lệnh ghi còn chờ mà GET trước đã chốt, nhưng không test nào giữ hành vi đó. (b) Tập ứng viên khi bỏ `m` ra phải tính cả chuỗi lệnh không rõ nằm dưới `m`, nhưng cũng không test nào giữ điều này. | Thử riêng từng đột biến trong `/tmp`. **(a)** Đổi `if proven {` thành `if proven && list[m].state == WriteState::Sent {`. Cả 65 unit test vẫn qua. Test bắt được đột biến: PUT bền `v1` nhận `OK`, gửi DELETE `d1` rồi DELETE `d2`, GET trả `NOT_FOUND`, `d1` nhận `ERR_FULL`, GET trả `NOT_FOUND` lần nữa, rồi `d2` nhận `ERR_FULL`. Bản gốc báo `INV-6`. Bản đột biến chấp nhận, dù lúc này chỉ `d2` giải thích được GET thứ hai. **(b)** Đổi `candidates(&rest, rule.before, rule.scope)` thành `candidates(&rest, rule.before, Scope::Latest)`. Cả 65 test vẫn qua. Test bắt được đột biến: PUT bền `v0` nhận `OK`, DELETE nhận `OK`, PUT `v1` mất kết nối, DELETE `d` còn chờ, PUT `v3` mất kết nối, GET trả `NOT_FOUND`, rồi `d` nhận `ERR_FULL`. Bản gốc chấp nhận, vì DELETE đã xác nhận cũng giải thích được `NOT_FOUND`. Bản đột biến báo `INV-6`. |
+| 2 | GHI CHÚ | [model.rs:312](crates/emberkv-sim/src/model.rs:312) | Đây là chiều ngược của giới hạn đã được chấp nhận cho hai lệnh cùng chờ. Khi bỏ `m` ra, phép tính coi các lệnh còn ở trạng thái "đã gửi" là có hiệu lực. Vì vậy `m` có thể bị đánh dấu dù mọi lệnh còn chờ cùng bị từ chối cũng giải thích được quan sát. Máy đúng không tạo ra được thứ tự này, vì lệnh ghi bền giữ khóa key tới khi có trả lời (`architecture.md` 6.3), nên trả lời của DELETE luôn tới trước GET. Ca này có hai lệnh chờ nên không tính CHẶN. | Trên key chưa từng ghi, gửi PUT `p1` rồi DELETE `d2`, cả hai còn chờ. GET trả `NOT_FOUND`, sau đó `d2` nhận `ERR_FULL`. Model báo `INV-6`, trong khi chuỗi "`p1` và `d2` cùng nhận `ERR_FULL`, key rỗng" vẫn nhất quán. |
+
+### Đã kiểm những gì
+
+- Đọc `git log --oneline c01f9db..HEAD`. Khoảng này có đúng một commit, `aa6ef9e`. Đã đọc `git show` của nó. Diff chỉ chạm `crates/emberkv-sim/src/model.rs` (131 dòng thêm, 15 dòng xóa), nằm trong "Chạm file".
+- Đọc `AGENTS.md`, spec T-1.7 cùng quy ước chung, `sim.md` mục 5 và 6 (6.1–6.7), và bốn báo cáo review trước.
+- **Lần 4, phát hiện 1 (CHẶN):** đã sửa. Tái hiện đúng hai chuỗi trong báo cáo qua `Checker` (kết nối riêng cho PUT, DELETE và GET), lần lượt cho DELETE và cho PUT hết hạn lúc 1010. Cả hai giờ báo `INV-6` tại phản hồi `ERR_FULL`. Đã thử thêm các ca chỉ một lệnh chờ giải thích được quan sát, và đều báo `INV-6` đúng:
+  - PUT hết hạn đứng ngay trước một chuỗi lệnh không rõ;
+  - DELETE đứng dưới chuỗi lệnh không rõ;
+  - PUT cache bị GET thấy value rồi nhận `ERR_FULL`.
+- **Đối chứng không đánh dấu sai:** các ca sau đều được chấp nhận:
+  - DELETE bền trên key rỗng;
+  - DELETE trên một DELETE đã xác nhận;
+  - PUT hết hạn trên một PUT đã hết hạn;
+  - cache mất bản ghi trong lúc chạy;
+  - DELETE tới sau GET, khi GET trả `NOT_FOUND` thì báo `INV-3` và không đánh dấu;
+  - lệnh đã bị đánh dấu rồi nhận `OK`.
+- **Lệnh đã bị đánh dấu rồi mất trả lời:** nếu kết nối đóng, GET `v1` sau đó báo `INV-3`. Nếu crash, quan sát `v1` báo `INV-1`.
+- **Lần 4, phát hiện 2 (NÊN SỬA):** đã sửa. Test `round4_2_delete_outside_ready_never_takes_effect` phủ `Booting`, `Draining` và `Stopped`. Đột biến DELETE từ `takes_effect` thành `!bad` giờ bị test này bắt.
+- **Giới hạn người điều phối đã chấp nhận:** hai DELETE cùng chờ, GET trả `NOT_FOUND`, cả hai nhận `ERR_FULL`, rồi GET trả `v1`. Model chấp nhận cả chuỗi, đúng như đã ghi. Không tính đây là phát hiện.
+- **Các ca CHẶN và NÊN SỬA của bốn lần trước:** 13 test `review1_*` và `round*` vẫn qua trên HEAD, gồm chuỗi TTL `1000 → 1005 → 1009 → 1010`.
+- **Đối chiếu logic mới:** nhánh value đánh dấu mọi lệnh khớp, kể cả lệnh đã xác nhận. Việc này vô hại, vì phản hồi lặp bị chặn bằng `INV-22` trước khi xét dấu `seen`. Lệnh bị từ chối theo pha hoặc vì `bad` không bao giờ vào danh sách, nên không đụng tới dấu. Sau crash hoặc tắt êm, mọi lệnh "đã gửi" thành không rõ và thôi được chờ, nên dấu không còn được đọc.
+- **Độ nhạy của test:** thử 10 đột biến trên `mark_if_proven`, lời gọi của nó và nhánh DELETE. Suite hiện có bắt 8. Hai đột biến còn lại nêu ở phát hiện 1, và 12 test bổ sung trong `/tmp` bắt được cả hai.
+- **R4 theo D-21:** diff không chạm `emberkv-core`, `scripts/lint-core.sh` in `LINT OK`.
+- Mọi thử nghiệm chạy trong worktree tạm `/tmp/r5/wt`, đã gỡ sau đó. Worktree `T-1.7` sạch, HEAD vẫn ở `aa6ef9e`.
+
+### Chưa kiểm được
+
+- HEAD chỉ có `scripts/lint-core.sh` trong `scripts/`. Chưa có `scripts/check.sh`, `scripts/sim.sh` và `Runner`. Đã chạy đủ bốn lệnh thành phần của `check.sh`. Chưa chạy được cổng mô phỏng `quick`, luồng crash và tắt êm qua `Runner`, cũng như kiểm đủ trả lời tại `Stopped` và cuối lần chạy.
+- Chưa đo chi phí của việc chép cả danh sách lệnh ghi của key trong `mark_if_proven` ở mỗi GET `NOT_FOUND` khớp một lệnh ghi, khi chạy mô phỏng dài.
