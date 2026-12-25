@@ -627,7 +627,8 @@ fn the_superblock_waits_for_a_read_that_the_walk_does_not_wait_for() {
 }
 
 // Acceptance 6 for the replay: bad once, the read is done again and nothing is
-// lost; bad twice, the candidate is the old record.
+// lost; nor is it when it is bad twice: the damaged candidate is the old record
+// of the key, or it stays next to the one that is (D-27).
 #[test]
 fn a_bad_verification_read_of_the_replay_is_done_again_once() {
     type Fault = fn(AlignedBuf) -> ReadResult;
@@ -671,11 +672,6 @@ fn a_bad_verification_read_of_the_replay_is_done_again_once() {
                         let at = b.io.iter().position(of).expect("in flight");
                         b.complete_with(at, fault);
                     }
-                    let is_key = {
-                        let bytes = b.disk.read(offset, BLOCK);
-                        let key = &keys[1];
-                        bytes.windows(key.len()).any(|w| w == key.as_slice())
-                    };
                     b.settle();
                     assert_eq!(b.shard.phase(), Phase::Ready, "{:?}", b.fatal);
                     b.check();
@@ -684,15 +680,112 @@ fn a_bad_verification_read_of_the_replay_is_done_again_once() {
                     let lasting = u64::from(times == 2);
                     let errors = if is_error { (0, lasting) } else { (lasting, 0) };
                     assert_eq!((s.err_corrupt, s.err_read), errors);
-                    // Damaged for good, the other key goes with the old record.
-                    let gone = times == 2 && !is_key;
-                    assert_eq!(s.index_used_slots, slots - u64::from(gone));
+                    assert_eq!(s.index_used_slots, slots);
                     let model = Model::from([
-                        (keys[0].clone(), (!gone).then(|| b"old".to_vec())),
+                        (keys[0].clone(), Some(b"old".to_vec())),
                         (keys[1].clone(), (!delete).then(|| b"new".to_vec())),
                     ]);
                     b.assert_model(&model);
                     d.disk = b.stop();
+                }
+            }
+        }
+    }
+}
+
+/// Offsets of the record reads in flight, in the order the records were written.
+fn record_offsets(d: &Driver) -> Vec<u64> {
+    let mut offsets: Vec<u64> =
+        d.io.iter()
+            .filter_map(|io| match io {
+                Io::Record { offset, .. } => Some(*offset),
+                _ => None,
+            })
+            .collect();
+    offsets.sort_unstable();
+    offsets
+}
+
+/// Completes the read of the record at `offset`; `damaged`, both reads of it fail.
+fn complete_record(d: &mut Driver, offset: u64, damaged: bool) {
+    for _ in 0..1 + usize::from(damaged) {
+        let of = |io: &Io| matches!(io, Io::Record { offset: o, .. } if *o == offset);
+        let at = d.io.iter().position(of).expect("in flight");
+        d.complete_with(at, if damaged { failed } else { Ok });
+    }
+}
+
+// D-27: keys 0, 1 and 2 share a tag and are cold, and the reads of 0 and 2 fail
+// for good. A command on key 1 finds its record, so the slots of 0 and 2 are
+// those of other keys and stay. A command on key 3 finds none: each of the two
+// may be its old record, and both go. The same for the command itself and for
+// its replay, in whatever order the reads end.
+#[test]
+fn damaged_candidates_stay_exactly_when_the_key_is_found() {
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let keys = colliding(16, 4);
+    for replay in [false, true] {
+        for target in [1, 3] {
+            for delete in [false, true] {
+                for order in ORDERS {
+                    let what = format!("{replay}, {target}, {delete}, {order:?}");
+                    let op = if delete {
+                        del(&keys[target])
+                    } else {
+                        put(&keys[target], b"new")
+                    };
+                    let mut d = Driver::open(new_disk(16));
+                    for key in &keys[..3] {
+                        assert_eq!(d.req(put(key, b"old")), Response::Ok);
+                    }
+                    d.next_segment();
+                    let slots = d.shard.stats().index_used_slots;
+                    if replay {
+                        assert_eq!(d.req(op), Response::Ok);
+                        d = Driver::start(d.stop(), WALL);
+                    } else {
+                        d = Driver::open(d.stop());
+                        d.send(op);
+                    }
+                    d.hold_records();
+                    let offsets = record_offsets(&d);
+                    assert_eq!(offsets.len(), 3, "{what}");
+                    let first = d.shard.stats().index_used_slots;
+                    for (n, &which) in order.iter().enumerate() {
+                        assert_eq!(d.shard.stats().index_used_slots, first, "{what}: {n} reads");
+                        complete_record(&mut d, offsets[which], which != 1);
+                    }
+                    d.settle();
+                    assert_eq!(d.shard.phase(), Phase::Ready, "{what}: {:?}", d.fatal);
+                    d.check();
+                    if !replay {
+                        assert_eq!(std::mem::take(&mut d.replies).len(), 1, "{what}");
+                    }
+                    let s = d.shard.stats();
+                    assert_eq!((s.read_retries, s.err_read), (2, 2), "{what}");
+
+                    let found = target == 1;
+                    let kept = || Some(b"old".to_vec());
+                    let mut model = Model::from([
+                        (keys[0].clone(), found.then(kept).flatten()),
+                        (keys[1].clone(), kept()),
+                        (keys[2].clone(), found.then(kept).flatten()),
+                    ]);
+                    model.insert(keys[target].clone(), (!delete).then(|| b"new".to_vec()));
+                    let lost = 3 - model.values().flatten().count() as u64;
+                    assert_eq!(s.index_used_slots, slots - lost, "{what}");
+                    d.assert_model(&model);
+                    if found {
+                        let mut d = Driver::open(d.stop());
+                        d.assert_model(&model);
+                    }
                 }
             }
         }
