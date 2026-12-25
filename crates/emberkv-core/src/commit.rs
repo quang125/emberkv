@@ -595,7 +595,8 @@ mod tests {
             }
         }
         let mut got = Vec::new();
-        let stop = walk_segment(r.image(SegId(0)), SEG_HDR, |at, rec| {
+        let crc = r.segs.record_crc();
+        let stop = walk_segment(r.image(SegId(0)), SEG_HDR, crc, |at, rec| {
             assert_eq!(
                 (rec.epoch, rec.class, rec.home),
                 (EPOCH, Class::Durable, None)

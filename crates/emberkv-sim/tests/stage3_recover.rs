@@ -6,10 +6,11 @@ use emberkv_buf::AlignedBuf;
 use emberkv_core::api::{Action, Event, IoBuf, IoError, Op, Phase, Response, ShardConfig};
 use emberkv_core::consts::{
     BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, NONE_U32, RAM_SEGS_MIN_SSD,
-    SB_SIZE, SEG_BASE, SEG_HDR, SEG_SIZE,
+    SB_SIZE, SEG_BASE, SEG_HDR, SEG_SIZE, VAL_MAX,
 };
 use emberkv_core::record::{
-    decode, decode_seg_header, encode_seg_header, encoded_len, RecordRef, SegHeader,
+    decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordRef,
+    RecordSpec, SegHeader,
 };
 use emberkv_core::segtab::{ssd_offset, SegState};
 use emberkv_core::shard::Shard;
@@ -25,6 +26,8 @@ use emberkv_sim::rng::Rng;
 const SSD_SEGS: u32 = 40;
 const SHARD_ID: u16 = 0;
 const STORE_ID: [u8; 16] = *b"0123456789abcdef";
+/// The 8 low bytes of `STORE_ID`, which the CRC of every record covers.
+const STORE_ID_LOW: u64 = u64::from_le_bytes(*b"01234567");
 const SB_LEN: u32 = SB_SIZE as u32;
 /// Piece of a write a crash keeps or loses whole.
 const PIECE: u64 = 512;
@@ -223,7 +226,7 @@ fn record_at(disk: &SimDisk, seg: u32, offset: u32) -> Option<(u64, u32, Vec<u8>
         key,
         total_len,
         ..
-    } = decode(&bytes, SEG_SIZE - offset).ok()?;
+    } = decode(&bytes, SEG_SIZE - offset, &RecordCrc::new(STORE_ID_LOW)).ok()?;
     Some((lsn, epoch, key.to_vec(), total_len))
 }
 
@@ -779,6 +782,98 @@ fn old_bytes_after_the_tail_do_not_reach_the_padding() {
     assert!(bytes[rec.3 as usize..].iter().all(|&b| b == 0));
 }
 
+// --- values that hold the bytes of a record ----------------------------------
+
+/// A store id that somebody who does not know `STORE_ID` puts into a record.
+const GUESSED_ID: u64 = 0;
+
+/// A valid record of the store `store_id`, made outside of it.
+fn forged(spec: &RecordSpec, store_id: u64) -> Vec<u8> {
+    let mut out = vec![0; encoded_len(spec.key.len(), spec.value.len(), false) as usize];
+    encode(spec, &RecordCrc::new(store_id), &mut out);
+    out
+}
+
+fn forged_spec<'a>(lsn: u64, epoch: u32, key: &'a [u8], value: &'a [u8]) -> RecordSpec<'a> {
+    RecordSpec {
+        lsn,
+        epoch,
+        expire_at: 0,
+        class: Class::Durable,
+        tombstone: false,
+        home: None,
+        key,
+        value,
+    }
+}
+
+/// The largest value, for a record with an 8-byte key at `offset` of a block,
+/// with `forged` in it at the start of the next block.
+fn carrier(offset: u32, forged: &[u8]) -> Vec<u8> {
+    let mut value = vec![0x77; VAL_MAX];
+    let at = (BLOCK - offset - encoded_len(8, 0, false)) as usize;
+    value[at..at + forged.len()].copy_from_slice(forged);
+    value
+}
+
+/// The bytes of `forged` are on disk at `offset` of segment 0.
+#[track_caller]
+fn assert_on_disk(disk: &SimDisk, offset: u32, forged: &[u8]) {
+    let bytes = disk.read(ssd_offset(SegId(0), offset), forged.len() as u32);
+    assert_eq!(bytes, forged);
+}
+
+// BUG-1: one acknowledged PUT must not make the store impossible to open.
+#[test]
+fn a_record_inside_a_value_does_not_use_up_the_epochs() {
+    let mut h = open(new_disk());
+    put_ok(&mut h, b"a", b"1");
+    let inner = forged(&forged_spec(3, u32::MAX, b"x", b""), GUESSED_ID);
+    let value = carrier(0, &inner);
+    put_ok(&mut h, &key8(1), &value);
+    assert_on_disk(&h.disk, 2 * BLOCK, &inner);
+    let mut h = open(lose(h));
+    assert_value(&mut h, &key8(1), &value);
+    assert_eq!(superblock(&h.disk, 4).epoch, 2);
+}
+
+// BUG-1: a batch is torn inside a record that starts in the middle of a block,
+// and the next block, where the replay goes on, starts inside its value. The
+// limit of D-24 shows that the test hits the spot: bytes made with the id of the
+// store, which only its file holds, do pass for a record.
+#[test]
+fn a_record_inside_a_torn_value_is_not_replayed() {
+    for (tombstone, store_id) in [
+        (false, GUESSED_ID),
+        (true, GUESSED_ID),
+        (false, STORE_ID_LOW),
+    ] {
+        let mut h = open(new_disk());
+        put_ok(&mut h, b"a", b"acknowledged");
+        let first = value_for(2 * PIECE as u32, 1);
+        let mut spec = forged_spec(3, 1, b"a", b"never put");
+        if tombstone {
+            (spec.tombstone, spec.value) = (true, b"");
+        }
+        let inner = forged(&spec, store_id);
+        let value = carrier(2 * PIECE as u32, &inner);
+        submit_batch(&mut h, vec![put(&key8(1), &first), put(&key8(2), &value)]);
+        // Only the piece with the header of the second record is lost.
+        let lost = ssd_offset(SegId(0), BLOCK) + 2 * PIECE;
+        let disk = crash_keeping(h, 1, |at| at != lost);
+        assert_on_disk(&disk, 2 * BLOCK, &inner);
+        let mut h = open(disk);
+        assert_value(&mut h, &key8(1), &first);
+        assert_eq!(run(&mut h, get(&key8(2))), Response::NotFound);
+        if store_id == GUESSED_ID {
+            assert_value(&mut h, b"a", b"acknowledged");
+            assert_eq!(stat(&mut h, "recover_replayed"), 2);
+        } else {
+            assert_value(&mut h, b"a", b"never put");
+        }
+    }
+}
+
 // --- reads and writes that fail while the store opens ------------------------
 
 type ReadResult = Result<AlignedBuf, IoError>;
@@ -1061,6 +1156,164 @@ fn a_superblock_that_cannot_be_written_is_fatal() {
         }
         assert_eq!((fatal, shard.phase()), (1, Phase::Stopped));
     }
+}
+
+// --- D-25: durable records that are missing ----------------------------------
+
+/// Records of a store made by `small_commits`, and how many fill segment 0.
+const SMALL: u32 = 300;
+const SMALL_IN_SEG_0: u32 = SEG_SIZE / BLOCK;
+
+/// `SMALL` records, each in a commit and so in a block of its own: the record of
+/// LSN n + 1 is at block n of the two segments, and ends inside the block.
+fn small_commits() -> SimDisk {
+    let mut h = open(new_disk());
+    for i in 0..SMALL {
+        put_ok(&mut h, &key8(i), &[i as u8; 100]);
+    }
+    lose(h)
+}
+
+/// Flips a bit of the byte at `offset` of segment `seg`.
+fn flip(disk: &mut SimDisk, seg: u32, offset: u32) {
+    let at = ssd_offset(SegId(seg), offset);
+    let byte = disk.read(at, 1)[0];
+    disk.poke(at, &[byte ^ 0x10]);
+}
+
+#[track_caller]
+fn assert_ready(disk: &mut SimDisk, records: u32) {
+    let (shard, log) = boot_with(disk, cfg(), |_, _, buf| Ok(buf));
+    assert_eq!(shard.phase(), Phase::Ready, "{:?}", log.last());
+    assert_eq!(shard.stats().recover_replayed, u64::from(records));
+}
+
+// The rest of the log is still there, so nothing may be written over it: with
+// the damage undone, every record is back.
+#[test]
+fn damage_before_durable_commits_is_fatal_and_changes_nothing() {
+    let mut disk = small_commits();
+    for (name, seg, offset) in [
+        ("the first header", 0, 20),
+        ("the first record", 0, SEG_HDR + 50),
+        ("a record in the middle", 0, 100 * BLOCK + 50),
+        ("the length of a record", 0, 100 * BLOCK + 5),
+        ("the second header", 1, 20),
+        ("the first record of the second segment", 1, SEG_HDR + 50),
+        ("a record of the second segment", 1, 10 * BLOCK + 50),
+    ] {
+        flip(&mut disk, seg, offset);
+        let (shard, log) = boot_with(&mut disk, cfg(), |_, _, buf| Ok(buf));
+        assert_eq!(shard.phase(), Phase::Stopped, "{name}");
+        let last = log.last().expect("actions");
+        assert!(last.starts_with("Fatal"), "{name}: {last}");
+        assert!(last.contains("durable"), "{name}: {last}");
+        assert!(!log.iter().any(|a| a.starts_with("Write")), "{name}");
+        assert!(!log.iter().any(|a| a.starts_with("Trim")), "{name}");
+        let want = format!("offset: {}, len: {SEG_SIZE}", seg_at(seg));
+        let reads = log.iter().filter(|a| a.contains(&want)).count();
+        assert_eq!(reads, 2, "{name}");
+        flip(&mut disk, seg, offset);
+    }
+    assert_ready(&mut disk, SMALL);
+}
+
+// Zeros look like the end of the log, so only the commits after them tell that
+// the read was bad.
+#[test]
+fn a_first_read_with_zeros_in_it_is_done_again() {
+    let mut h = open(new_disk());
+    // Two records in each commit: the second one starts inside a block.
+    for i in 0..SMALL {
+        let op = |k: u32| put(&key8(k), &[k as u8; 100]);
+        submit_batch(&mut h, vec![op(2 * i), op(2 * i + 1)]);
+        drain(&mut h);
+        h.take_replies();
+    }
+    let mut disk = lose(h);
+    let second = encoded_len(8, 100, false);
+    for (name, seg, from, to) in [
+        ("the first header", 0, 0, SEG_HDR),
+        ("the first block", 0, 0, BLOCK),
+        ("a commit", 0, 100 * BLOCK, 101 * BLOCK),
+        ("the end of a commit", 0, 100 * BLOCK + second, 101 * BLOCK),
+        ("the second header", 1, 0, SEG_HDR),
+        ("a commit of the second segment", 1, 10 * BLOCK, 11 * BLOCK),
+    ] {
+        let (shard, log) = boot_with(&mut disk, cfg(), |n, offset, mut buf| {
+            if offset == seg_at(seg) && n == 0 {
+                buf.as_mut_slice()[from as usize..to as usize].fill(0);
+            }
+            Ok(buf)
+        });
+        assert_eq!(shard.phase(), Phase::Ready, "{name}: {:?}", log.last());
+        assert_eq!(
+            shard.stats().recover_replayed,
+            u64::from(2 * SMALL),
+            "{name}"
+        );
+        assert_eq!(shard.check_invariants(&disk), Ok(()), "{name}");
+    }
+}
+
+// The other side of D-25: what a crash leaves of the last batch is no proof,
+// whichever piece of it is lost, here and after a second torn batch over it.
+#[test]
+fn a_torn_last_batch_always_opens() {
+    const BEFORE: u32 = SMALL_IN_SEG_0 - 3;
+    let batch = |fill: u8| -> Vec<Op> {
+        let op = |i: u32| put(&key8(9000 + i), &vec![fill; 700 + 500 * i as usize]);
+        (0..10).map(op).collect()
+    };
+    let batch_at = ssd_offset(SegId(0), BEFORE * BLOCK);
+    for lost in 0..10 {
+        for only_that in [false, true] {
+            let mut h = open(new_disk());
+            for i in 0..BEFORE {
+                put_ok(&mut h, &key8(i), &[i as u8; 100]);
+            }
+            submit_batch(&mut h, batch(1));
+            // The batch goes on in segment 1.
+            let keep = |at: u64| ((at - batch_at) / PIECE % 10 == lost) != only_that;
+            let mut h = open(crash_keeping(h, 2, keep));
+            assert!(stat(&mut h, "recover_replayed") >= u64::from(BEFORE));
+            let writes = |h: &H| {
+                let log = h.action_log().iter();
+                log.filter(|a| a.starts_with("Write")).count()
+            };
+            let before = writes(&h);
+            submit_batch(&mut h, batch(2));
+            let writes = writes(&h) - before;
+            let mut h = open(crash_keeping(h, writes, |at| !keep(at)));
+            for i in 0..BEFORE {
+                assert_value(&mut h, &key8(i), &[i as u8; 100]);
+            }
+        }
+    }
+}
+
+// The limits of D-25: with no two commits after the damage, or no padding
+// between them, durable records are lost without a word. To tell this from a
+// torn batch, the format would have to say how far the log was durable.
+#[test]
+fn damage_that_looks_like_a_torn_batch_still_ends_the_log() {
+    // The last commit, and the one before it.
+    for left in [1, 2] {
+        let mut disk = small_commits();
+        let block = SMALL - left - SMALL_IN_SEG_0;
+        flip(&mut disk, 1, block * BLOCK + 50);
+        assert_ready(&mut disk, SMALL - left);
+    }
+    // One more commit after it is enough.
+    let mut disk = small_commits();
+    flip(&mut disk, 1, (SMALL - 3 - SMALL_IN_SEG_0) * BLOCK + 50);
+    let (shard, _) = boot_with(&mut disk, cfg(), |_, _, buf| Ok(buf));
+    assert_eq!(shard.phase(), Phase::Stopped);
+    // Every record ends at the end of a block.
+    let (h, _) = filled(2);
+    let mut disk = lose(h);
+    flip(&mut disk, 0, 100 * BLOCK + 50);
+    assert_ready(&mut disk, 100);
 }
 
 // --- crashes at random places ------------------------------------------------

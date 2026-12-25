@@ -5,7 +5,7 @@
 //! `decode_seg_header` run in the order the T-2.1 contract gives, so the error
 //! names the first rule a buffer breaks.
 
-use emberkv_hash::crc32c;
+use emberkv_hash::{crc32c, Crc32c};
 
 use crate::consts::{
     BLOCK, KEY_MAX, KEY_MIN, NONE_U32, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX,
@@ -29,7 +29,8 @@ const REC_EPOCH: usize = 28;
 const REC_HOME: usize = REC_HDR as usize;
 /// Size of the `home` field.
 const HOME_LEN: u32 = 8;
-/// The CRC covers the record from here to the end of `total_len`.
+/// The CRC covers the store id, then the record from here to the end of
+/// `total_len`.
 const REC_CRC_FROM: usize = REC_TOTAL_LEN;
 
 /// Value of `ver` in every record.
@@ -87,6 +88,33 @@ pub struct RecordSpec<'a> {
     pub value: &'a [u8],
 }
 
+/// The CRC of the records of one store: the state after the store id, computed
+/// once, so that a record costs no more than its own bytes.
+///
+/// The store id never leaves the server, so bytes a client chose do not pass for
+/// a record, wherever in a segment they lie (`docs/decisions.md` D-24).
+#[derive(Debug, Clone)]
+pub struct RecordCrc {
+    after_id: Crc32c,
+}
+
+impl RecordCrc {
+    /// `store_id` is the part of the store id that segment headers carry; a
+    /// store with no file uses 0.
+    pub fn new(store_id: u64) -> RecordCrc {
+        let mut after_id = Crc32c::new();
+        after_id.update(&store_id.to_le_bytes());
+        RecordCrc { after_id }
+    }
+
+    /// `crc` of a record, given its bytes from `total_len` on.
+    fn of(&self, body: &[u8]) -> u32 {
+        let mut crc = self.after_id.clone();
+        crc.update(body);
+        crc.finish()
+    }
+}
+
 /// Why a record, a segment header (or, from stage 3, a superblock) is not valid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordError {
@@ -119,7 +147,8 @@ pub fn encoded_len(key_len: usize, val_len: usize, hot_copy: bool) -> u32 {
         .unwrap_or(ENCODED_LEN_SATURATED)
 }
 
-/// Encode `spec` at the start of `out`; return `total_len`. Padding is zero and
+/// Encode `spec` at the start of `out` as a record of the store of `crc`; return
+/// `total_len`. Padding is zero and
 /// bytes of `out` past `total_len` are left alone.
 ///
 /// Programmer errors (panic): `out` shorter than `total_len`, a key length
@@ -128,7 +157,7 @@ pub fn encoded_len(key_len: usize, val_len: usize, hot_copy: bool) -> u32 {
 /// out (a hot copy outside the durable class, a cache record with a non-zero
 /// `lsn`, a delete record with a value). Callers check request limits before they get
 /// here.
-pub fn encode(spec: &RecordSpec, out: &mut [u8]) -> u32 {
+pub fn encode(spec: &RecordSpec, crc: &RecordCrc, out: &mut [u8]) -> u32 {
     let key_len = spec.key.len();
     let val_len = spec.value.len();
     assert!(
@@ -194,13 +223,14 @@ pub fn encode(spec: &RecordSpec, out: &mut [u8]) -> u32 {
     let (key_area, value_area) = rec[pos..].split_at_mut(key_len);
     key_area.copy_from_slice(spec.key);
     value_area[..val_len].copy_from_slice(spec.value);
-    let crc = crc32c(&rec[REC_CRC_FROM..]);
+    let crc = crc.of(&rec[REC_CRC_FROM..]);
     put_u32(rec, REC_CRC, crc);
     total_len
 }
 
 /// Decode and check the record at the start of `buf`. `max_len` is the number
-/// of bytes from the start of the record to the end of its segment.
+/// of bytes from the start of the record to the end of its segment, `crc` the
+/// one of the store: a record of another store is `BadCrc`.
 ///
 /// Checks, in the order of the T-2.1 contract (`docs/formats.md` section 6):
 ///
@@ -219,7 +249,11 @@ pub fn encode(spec: &RecordSpec, out: &mut [u8]) -> u32 {
 /// 8. the `home` of a hot copy is not a valid non-zero address;
 /// 9. a field combination section 6 rules out: a hot copy outside the durable
 ///    class, a cache record with a non-zero `lsn`, a delete record with a value.
-pub fn decode(buf: &[u8], max_len: u32) -> Result<RecordRef<'_>, RecordError> {
+pub fn decode<'a>(
+    buf: &'a [u8],
+    max_len: u32,
+    crc: &RecordCrc,
+) -> Result<RecordRef<'a>, RecordError> {
     let Some(hdr) = buf.first_chunk::<REC_MIN_USIZE>() else {
         return Err(RecordError::TooShort);
     };
@@ -247,7 +281,7 @@ pub fn decode(buf: &[u8], max_len: u32) -> Result<RecordRef<'_>, RecordError> {
     {
         return Err(RecordError::BadLimits);
     }
-    if u32_at(hdr, REC_CRC) != crc32c(&rec[REC_CRC_FROM..]) {
+    if u32_at(hdr, REC_CRC) != crc.of(&rec[REC_CRC_FROM..]) {
         return Err(RecordError::BadCrc);
     }
     let home = if hot {
@@ -302,17 +336,17 @@ fn combination_ok(class: Class, lsn: Lsn, tombstone: bool, hot_copy: bool, val_l
 /// CRC never makes a corrupt record look valid. Anything else, or a `home` of
 /// `Addr::NONE`, is a programmer error (panic): this only runs on RAM images
 /// the shard wrote itself.
-pub fn set_home(buf: &mut [u8], home: Addr) {
+pub fn set_home(buf: &mut [u8], home: Addr, crc: &RecordCrc) {
     assert!(!home.is_none(), "set_home with no home address");
     let max_len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-    let total_len = match decode(buf, max_len) {
+    let total_len = match decode(buf, max_len, crc) {
         Ok(rec) if rec.home.is_some() => rec.total_len,
         Ok(_) => panic!("set_home on a record that is not a hot copy"),
         Err(err) => panic!("set_home on an invalid record: {err:?}"),
     };
     let rec = &mut buf[..total_len as usize];
     put_u64(rec, REC_HOME, home.raw());
-    let crc = crc32c(&rec[REC_CRC_FROM..]);
+    let crc = crc.of(&rec[REC_CRC_FROM..]);
     put_u32(rec, REC_CRC, crc);
 }
 
@@ -445,7 +479,7 @@ pub enum WalkStop {
 /// Walk the records of the segment image `seg` (byte 0 of `seg` is byte 0 of
 /// the segment) from offset `from`, by the rule of `docs/formats.md` section
 /// 7.4. `f` gets each record and its offset and returns `true` to go on,
-/// `false` to stop.
+/// `false` to stop. `crc` is the one of the store.
 ///
 /// The segment ends at `SEG_SIZE`, or at the end of `seg` if that is shorter;
 /// bytes of `seg` past `SEG_SIZE` are never read. `from` is `SEG_HDR` or an
@@ -454,6 +488,7 @@ pub enum WalkStop {
 pub fn walk_segment<'a>(
     seg: &'a [u8],
     from: u32,
+    crc: &RecordCrc,
     mut f: impl FnMut(u32, RecordRef<'a>) -> bool,
 ) -> WalkStop {
     debug_assert!(
@@ -468,7 +503,7 @@ pub fn walk_segment<'a>(
             return WalkStop::End;
         };
         // Steps 3 and 4. `rest` runs from `at` to the segment end.
-        let rec = match decode(rest, end - at) {
+        let rec = match decode(rest, end - at, crc) {
             Ok(rec) => rec,
             Err(err) => return WalkStop::Invalid { offset: at, err },
         };
@@ -554,6 +589,42 @@ mod tests {
     // Helpers
     // -----------------------------------------------------------------------
 
+    /// The store id of every record in these tests but where one says otherwise.
+    const STORE_ID: u64 = 0xCAFE_BABE_1234_5678;
+
+    fn store_crc() -> RecordCrc {
+        RecordCrc::new(STORE_ID)
+    }
+
+    // The functions under test, for the store `STORE_ID`.
+
+    fn encode(spec: &RecordSpec, out: &mut [u8]) -> u32 {
+        super::encode(spec, &store_crc(), out)
+    }
+
+    fn decode(buf: &[u8], max_len: u32) -> Result<RecordRef<'_>, RecordError> {
+        super::decode(buf, max_len, &store_crc())
+    }
+
+    fn set_home(buf: &mut [u8], home: Addr) {
+        super::set_home(buf, home, &store_crc());
+    }
+
+    fn walk_segment<'a>(
+        seg: &'a [u8],
+        from: u32,
+        f: impl FnMut(u32, RecordRef<'a>) -> bool,
+    ) -> WalkStop {
+        super::walk_segment(seg, from, &store_crc(), f)
+    }
+
+    /// `crc` of the record at the start of `rec`, by the words of
+    /// `docs/formats.md` section 6.
+    fn crc_of(rec: &[u8]) -> u32 {
+        let total = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as usize;
+        crc32c(&[&STORE_ID.to_le_bytes(), &rec[4..total]].concat())
+    }
+
     /// Deterministic generator for the fuzz tests (splitmix64).
     struct TestRng(u64);
 
@@ -620,8 +691,7 @@ mod tests {
 
     /// Recompute the record CRC in place after a test edits a field.
     fn fix_record_crc(rec: &mut [u8]) {
-        let total = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as usize;
-        let crc = crc32c(&rec[4..total]);
+        let crc = crc_of(rec);
         rec[0..4].copy_from_slice(&crc.to_le_bytes());
     }
 
@@ -762,14 +832,15 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Acceptance 2: hand-written byte patterns lock the format.
+    // Acceptance 2: hand-written byte patterns lock the format. The records are
+    // of the store `STORE_ID`, like `GOLDEN_HEADER`.
     // -----------------------------------------------------------------------
 
     /// Durable hot copy: lsn 0x0102030405060708, expire_at 0x11223344, epoch 7,
     /// home = segment 5 offset 4096 (raw 0xA0200), key "abc", value "hello".
     /// 32 + 8 + 3 + 5 = 48 bytes, no padding.
     const GOLDEN_HOT: [u8; 48] = [
-        0x32, 0x84, 0xF2, 0x8C, 0x30, 0x00, 0x00, 0x00, // crc, total_len
+        0x69, 0x9E, 0x94, 0x66, 0x30, 0x00, 0x00, 0x00, // crc, total_len
         0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // lsn
         0x44, 0x33, 0x22, 0x11, 0x03, 0x00, 0x05, 0x01, // expire_at, key_len, flags, ver
         0x05, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, // val_len, epoch
@@ -780,7 +851,7 @@ mod tests {
     /// Cache record: lsn 0, expire_at 0x5F5E1000, epoch 0xDEADBEEF, key "k",
     /// value "v1". 32 + 1 + 2 = 35 bytes, padded to 40.
     const GOLDEN_CACHE: [u8; 40] = [
-        0x78, 0x53, 0x51, 0x37, 0x28, 0x00, 0x00, 0x00, // crc, total_len
+        0x76, 0x6A, 0xA1, 0xEA, 0x28, 0x00, 0x00, 0x00, // crc, total_len
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // lsn
         0x00, 0x10, 0x5E, 0x5F, 0x01, 0x00, 0x00, 0x01, // expire_at, key_len, flags, ver
         0x02, 0x00, 0x00, 0x00, 0xEF, 0xBE, 0xAD, 0xDE, // val_len, epoch
@@ -789,7 +860,7 @@ mod tests {
 
     /// Durable delete record: lsn 9, no expiry, epoch 2, key "key", no value.
     const GOLDEN_TOMBSTONE: [u8; 40] = [
-        0x1A, 0xC8, 0xEF, 0x64, 0x28, 0x00, 0x00, 0x00, // crc, total_len
+        0x14, 0xF1, 0x1F, 0xB9, 0x28, 0x00, 0x00, 0x00, // crc, total_len
         0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // lsn
         0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x03, 0x01, // expire_at, key_len, flags, ver
         0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // val_len, epoch
@@ -878,6 +949,22 @@ mod tests {
         assert_eq!(golden_hot_spec().home.map(Addr::raw), Some(0xA0200));
     }
 
+    // D-24: a record is valid in its own store only.
+    #[test]
+    fn a_record_of_another_store_is_bad_crc() {
+        for rec in [&GOLDEN_HOT[..], &GOLDEN_CACHE, &GOLDEN_TOMBSTONE] {
+            for id in [0, STORE_ID + 1, STORE_ID ^ (1 << 63), STORE_ID.swap_bytes()] {
+                let got = super::decode(rec, SEG_SIZE, &RecordCrc::new(id));
+                assert_eq!(got, Err(RecordError::BadCrc), "{id:#x}");
+            }
+            // As before D-24: the CRC of the record alone.
+            let mut plain = rec.to_vec();
+            let crc = crc32c(&plain[4..]);
+            plain[..4].copy_from_slice(&crc.to_le_bytes());
+            assert_eq!(decode(&plain, SEG_SIZE), Err(RecordError::BadCrc));
+        }
+    }
+
     #[test]
     fn golden_headers_decode_and_encode_byte_for_byte() {
         let ram = SegHeader {
@@ -956,7 +1043,7 @@ mod tests {
         assert!(total <= buf.len());
         assert_eq!(
             u32::from_le_bytes(buf[0..4].try_into().unwrap()),
-            crc32c(&buf[4..total])
+            crc_of(buf)
         );
         let unpadded = 32 + if r.home.is_some() { 8 } else { 0 } + r.key.len() + r.value.len();
         assert!(unpadded <= total && total - unpadded < 8);

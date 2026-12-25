@@ -17,6 +17,10 @@
 //! Every read that comes back with an error or with damaged data is done again
 //! once (section 18). The damage a crash leaves in the last batch looks the
 //! same as a bad read, and is still there after the second one.
+//!
+//! Where the log stops, the bytes behind that place may prove that durable
+//! records are missing (`Replay::durable_after`). Then the store does not open,
+//! and its file stays as it is.
 
 use emberkv_buf::AlignedBuf;
 
@@ -26,7 +30,7 @@ use crate::consts::{BLOCK, REC_HDR, SB_SIZE, SEG_HDR, SEG_SIZE};
 use crate::index::Index;
 use crate::io::{BootItem, IoPurpose};
 use crate::ops::{is_expired, key_hash_of, probe_of};
-use crate::record::{decode, decode_seg_header, RecordRef};
+use crate::record::{decode, decode_seg_header, RecordCrc, RecordRef};
 use crate::segtab::{ssd_offset, SegImage, SegState, SegTab};
 use crate::shard::Shard;
 use crate::superblock::{
@@ -63,6 +67,8 @@ pub(crate) enum Boot {
 pub(crate) struct Replay {
     /// The superblock the store is opened from.
     sb: Superblock,
+    /// CRC of the records of the store.
+    crc: RecordCrc,
     /// The segment being read or walked, and the `chain_seq` it must have.
     seg: SegId,
     chain_seq: u64,
@@ -108,6 +114,7 @@ impl Replay {
     fn new(sb: Superblock) -> Replay {
         Replay {
             seg: sb.d0_first_seg,
+            crc: RecordCrc::new(short_store_id(&sb)),
             sb,
             chain_seq: FIRST_CHAIN_SEQ,
             held: None,
@@ -126,7 +133,7 @@ impl Replay {
     /// section 7.6.
     fn look(&self, image: &[u8], at: u32) -> Seen {
         let rest = image.get(at as usize..).unwrap_or_default();
-        match decode(rest, SEG_SIZE.saturating_sub(at)) {
+        match decode(rest, SEG_SIZE.saturating_sub(at), &self.crc) {
             Ok(rec) if self.is_next(&rec) => Seen::Accepted(LogRecord {
                 epoch: rec.epoch,
                 expire_at: rec.expire_at,
@@ -150,6 +157,42 @@ impl Replay {
         rec.class == Class::Durable && rec.lsn == self.want && rec.epoch >= self.prev_epoch
     }
 
+    /// The LSN of a durable record in `image`, at `from` or after it, that the
+    /// replay has not come to: `None` when nothing proves that there is one.
+    ///
+    /// The proof is the boundary between two commits. Records of one commit
+    /// touch, so when record L ends inside a block and record L + 1 of the same
+    /// run is at the start of the next block, they belong to two commits. The
+    /// second one was submitted after the sync of the first (INV-17): everything
+    /// up to L was durable, and a replay that wants L or less has lost it. One
+    /// record with a high LSN proves nothing, a torn batch leaves such records.
+    ///
+    /// The walk passes over what is not valid, as in `docs/architecture.md`
+    /// section 7.4, and reads no byte twice but for the record at the next block.
+    fn durable_after(&self, image: &[u8], from: u32) -> Option<Lsn> {
+        let record_at = |at: u32| {
+            let rest = image.get(at as usize..)?;
+            decode(rest, SEG_SIZE.saturating_sub(at), &self.crc).ok()
+        };
+        let mut at = from;
+        while at < SEG_SIZE {
+            let Some(rec) = record_at(at) else {
+                at = (at / BLOCK + 1) * BLOCK;
+                continue;
+            };
+            at += rec.total_len;
+            // `want` is at least 1, so no cache record gets past this.
+            if rec.lsn < self.want || at.is_multiple_of(BLOCK) {
+                continue;
+            }
+            let next = record_at(at.next_multiple_of(BLOCK));
+            if next.is_some_and(|n| n.epoch == rec.epoch && n.lsn.checked_sub(1) == Some(rec.lsn)) {
+                return Some(rec.lsn);
+            }
+        }
+        None
+    }
+
     /// Notes the epochs of the valid records at the places where a batch can
     /// start: offset 64 and every block. The records of a lost batch count too,
     /// or the new run could share their epoch and bring them back to life.
@@ -157,7 +200,7 @@ impl Replay {
         let blocks = (BLOCK..SEG_SIZE).step_by(BLOCK as usize);
         for at in std::iter::once(SEG_HDR).chain(blocks) {
             let rest = image.get(at as usize..).unwrap_or_default();
-            if let Ok(rec) = decode(rest, SEG_SIZE - at) {
+            if let Ok(rec) = decode(rest, SEG_SIZE - at, &self.crc) {
                 self.max_epoch = self.max_epoch.max(rec.epoch);
             }
         }
@@ -330,7 +373,7 @@ impl Shard {
                 }
             };
             if !ours {
-                return self.end_replay(*replay, now, out);
+                return self.leave_chain(replay, now, out);
             }
             // A later segment is in the chain only if its first record is the
             // next one; the first segment needs no record.
@@ -338,7 +381,7 @@ impl Shard {
                 Seen::Damaged if !r.reread => return self.read_again(replay, SEG_HDR, out),
                 Seen::Accepted(_) => {}
                 _ if first => {}
-                _ => return self.end_replay(*replay, now, out),
+                _ => return self.leave_chain(replay, now, out),
             }
             let restored = r
                 .held
@@ -386,6 +429,14 @@ impl Shard {
             }
         }
 
+        // Records behind the last accepted one count whether or not the chain goes
+        // on: in a whole log the walk of a segment gets to every durable one.
+        let end = self.segs.meta(r.seg).map_or(SEG_HDR, |m| m.fill);
+        let lost = image_of(&self.segs, r.seg).and_then(|image| r.durable_after(image, end));
+        if let Some(lsn) = lost {
+            return self.lost_records(replay, lsn, end, out);
+        }
+
         let next = image_of(&self.segs, r.seg)
             .and_then(|image| decode_seg_header(image).ok())
             .and_then(|h| h.next_seg)
@@ -402,6 +453,38 @@ impl Shard {
         r.reread = false;
         self.boot = Some(Boot::Replay(replay));
         self.boot_read(BootItem::D0(next), false, out);
+    }
+
+    /// `replay.seg`, whose bytes are in `replay.held`, does not go on with the
+    /// chain: the log ends here, unless the segment proves otherwise.
+    fn leave_chain(&mut self, replay: Box<Replay>, now: Time, out: &mut Vec<Action>) {
+        let image = replay.held.as_ref().map_or(&[][..], AlignedBuf::as_slice);
+        match replay.durable_after(image, SEG_HDR) {
+            Some(lsn) => self.lost_records(replay, lsn, 0, out),
+            None => self.end_replay(*replay, now, out),
+        }
+    }
+
+    /// The segment of `replay` proves that the record of LSN `durable` was
+    /// durable, and the replay has not come to it. A second read may find what
+    /// is missing from `from` on; after that nothing may be written, or the rest
+    /// of the log is lost for good.
+    fn lost_records(
+        &mut self,
+        replay: Box<Replay>,
+        durable: Lsn,
+        from: u32,
+        out: &mut Vec<Action>,
+    ) {
+        if !replay.reread {
+            return self.read_again(replay, from, out);
+        }
+        let reason = format!(
+            "the D0 log is damaged: the record of LSN {} is missing or not valid, \
+             but D0 segment {} shows that the log was durable up to LSN {durable} at least",
+            replay.want, replay.seg.0
+        );
+        self.fail(&reason, out);
     }
 
     /// Reads the segment of `replay` again; the walk goes on at `at`.
@@ -543,7 +626,7 @@ impl Shard {
     }
 }
 
-/// The part of the store id that segment headers carry.
+/// The part of the store id that segment headers carry and record CRCs cover.
 fn short_store_id(sb: &Superblock) -> u64 {
     let [a, b, c, d, e, f, g, h, ..] = sb.store_id;
     u64::from_le_bytes([a, b, c, d, e, f, g, h])
@@ -559,5 +642,122 @@ fn image_mut(segs: &mut SegTab, seg: SegId) -> Option<&mut [u8]> {
     match segs.meta_mut(seg)?.image.as_mut()? {
         SegImage::Mutable(buf) => Some(buf.as_mut_slice()),
         SegImage::Frozen(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consts::NONE_U32;
+    use crate::record::{encode, RecordSpec};
+
+    const STORE_ID: [u8; 16] = [7; 16];
+
+    fn replay(want: Lsn) -> Replay {
+        let sb = Superblock {
+            shard_id: 0,
+            nshards: 1,
+            store_id: STORE_ID,
+            hash_seed: 0,
+            ssd_segs: 40,
+            nbuckets: 1,
+            sb_seq: 1,
+            clean: false,
+            ckpt_first_seg: None,
+            d0_first_seg: SegId(0),
+            ckpt_lsn: 0,
+            wall_floor: 0,
+            epoch: 1,
+        };
+        Replay {
+            want,
+            ..Replay::new(sb)
+        }
+    }
+
+    /// A segment image with records of the given offset, LSN, epoch and length.
+    fn image(records: &[(u32, Lsn, u32, u32)]) -> Vec<u8> {
+        let crc = RecordCrc::new(u64::from_le_bytes([7; 8]));
+        let mut image = vec![0; SEG_SIZE as usize];
+        for &(at, lsn, epoch, len) in records {
+            let value = vec![1; len as usize - REC_HDR as usize - 8];
+            let spec = RecordSpec {
+                lsn,
+                epoch,
+                expire_at: NONE_U32,
+                class: Class::Durable,
+                tombstone: false,
+                home: None,
+                key: b"8 bytes!",
+                value: &value,
+            };
+            assert_eq!(encode(&spec, &crc, &mut image[at as usize..]), len);
+        }
+        image
+    }
+
+    // D-25: two commits, and nothing else, prove that the first was durable.
+    #[test]
+    fn only_a_boundary_between_two_commits_is_proof() {
+        const B: u32 = BLOCK;
+        type Case = (&'static str, Vec<(u32, Lsn, u32, u32)>, Option<Lsn>);
+        let cases: [Case; 12] = [
+            ("nothing", vec![], None),
+            ("one record", vec![(B, 9, 1, 80)], None),
+            (
+                "two commits",
+                vec![(B, 9, 1, 80), (2 * B, 10, 1, 80)],
+                Some(9),
+            ),
+            (
+                "the second record of a commit",
+                vec![(B, 8, 1, 80), (B + 80, 9, 1, 80), (2 * B, 10, 1, 80)],
+                Some(9),
+            ),
+            (
+                "over several blocks",
+                vec![(3 * B, 9, 1, 2 * B + 8), (6 * B, 10, 1, 80)],
+                Some(9),
+            ),
+            (
+                "at the end of the segment",
+                vec![(SEG_SIZE - 2 * B, 9, 1, 80), (SEG_SIZE - B, 10, 1, B)],
+                Some(9),
+            ),
+            (
+                "one commit",
+                vec![
+                    (B, 9, 1, B - 80),
+                    (2 * B - 80, 10, 1, 80 + 8),
+                    (2 * B + 8, 11, 1, 80),
+                ],
+                None,
+            ),
+            (
+                "no padding between them",
+                vec![(B, 9, 1, B), (2 * B, 10, 1, 80)],
+                None,
+            ),
+            (
+                "a block between them",
+                vec![(B, 9, 1, 80), (3 * B, 10, 1, 80)],
+                None,
+            ),
+            ("a gap", vec![(B, 9, 1, 80), (2 * B, 11, 1, 80)], None),
+            ("two runs", vec![(B, 9, 1, 80), (2 * B, 10, 2, 80)], None),
+            ("replayed", vec![(B, 4, 1, 80), (2 * B, 5, 1, 80)], None),
+        ];
+        for (name, records, want) in cases {
+            let image = image(&records);
+            assert_eq!(replay(5).durable_after(&image, SEG_HDR), want, "{name}");
+        }
+        // Up to the LSN wanted: the last one replayed is no loss, the next is.
+        let two = image(&[(B, 9, 1, 80), (2 * B, 10, 1, 80)]);
+        assert_eq!(replay(9).durable_after(&two, SEG_HDR), Some(9));
+        assert_eq!(replay(10).durable_after(&two, SEG_HDR), None);
+        // Not before `from`, and nothing at the ends of the image.
+        assert_eq!(replay(5).durable_after(&two, B + 80), None);
+        assert_eq!(replay(5).durable_after(&two, SEG_SIZE), None);
+        assert_eq!(replay(5).durable_after(&[], SEG_HDR), None);
     }
 }

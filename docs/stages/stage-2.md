@@ -36,9 +36,11 @@ pub struct RecordSpec<'a> { pub lsn: Lsn, pub epoch: u32, pub expire_at: u32, pu
 pub enum RecordError { TooShort, BadLength, BadVersion, BadReserved, BadLimits, BadCrc, BadMagic }
 
 pub fn encoded_len(key_len: usize, val_len: usize, hot_copy: bool) -> u32;
-pub fn encode(spec: &RecordSpec, out: &mut [u8]) -> u32;                  // trả total_len; out phải đủ dài
-pub fn decode(buf: &[u8], max_len: u32) -> Result<RecordRef<'_>, RecordError>;
-pub fn set_home(buf: &mut [u8], home: Addr);                              // sửa home và tính lại crc
+pub struct RecordCrc { /* trạng thái CRC sau store_id, tính một lần cho mỗi kho */ }                   // D-24
+impl RecordCrc { pub fn new(store_id: u64) -> RecordCrc; }                                             // D-24
+pub fn encode(spec: &RecordSpec, crc: &RecordCrc, out: &mut [u8]) -> u32; // trả total_len; out phải đủ dài
+pub fn decode<'a>(buf: &'a [u8], max_len: u32, crc: &RecordCrc) -> Result<RecordRef<'a>, RecordError>;
+pub fn set_home(buf: &mut [u8], home: Addr, crc: &RecordCrc);             // sửa home và tính lại crc
 
 pub struct SegHeader { pub stream: Stream, pub seg_id: SegId, pub created_s: u32, pub seg_seq: u64,
                        pub first_lsn: Lsn, pub next_seg: Option<SegId>, pub epoch: u32, pub store_id: u64,
@@ -47,7 +49,7 @@ pub fn encode_seg_header(h: &SegHeader, out: &mut [u8]);
 pub fn decode_seg_header(buf: &[u8]) -> Result<SegHeader, RecordError>;
 
 pub enum WalkStop { End, Stopped { offset: u32 }, Invalid { offset: u32, err: RecordError } }
-pub fn walk_segment<'a>(seg: &'a [u8], from: u32, f: impl FnMut(u32, RecordRef<'a>) -> bool) -> WalkStop;
+pub fn walk_segment<'a>(seg: &'a [u8], from: u32, crc: &RecordCrc, f: impl FnMut(u32, RecordRef<'a>) -> bool) -> WalkStop;
 ```
 
   - `epoch` là epoch của lần chạy đã ghi bản ghi (`formats.md` mục 6). `home` có giá trị thì bản ghi là bản sao nóng.

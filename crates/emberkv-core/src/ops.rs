@@ -2165,7 +2165,8 @@ mod durable_tests {
         for seg in rig.shard.segs.ssd_ids_in_use() {
             let meta = rig.shard.segs.meta(seg).expect("in use");
             let Some(image) = &meta.image else { continue };
-            let stop = walk_segment(image.bytes(), SEG_HDR, |_, r| {
+            let crc = rig.shard.segs.record_crc();
+            let stop = walk_segment(image.bytes(), SEG_HDR, crc, |_, r| {
                 found.push((r.lsn, r.epoch, r.tombstone, r.expire_at, r.key.to_vec()));
                 true
             });

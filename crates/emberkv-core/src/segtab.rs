@@ -12,8 +12,8 @@ use crate::consts::{
     RESERVE_PUT_SEGS, SEG_BASE, SEG_HDR, SEG_ID_BITS, SEG_SIZE,
 };
 use crate::record::{
-    decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordError, RecordRef,
-    RecordSpec, SegHeader,
+    decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordError,
+    RecordRef, RecordSpec, SegHeader,
 };
 use crate::types::{Addr, Lsn, SegId, Stream, Time};
 
@@ -138,6 +138,8 @@ impl SegMeta {
 pub struct SegTab {
     ram_segs: u32,
     store_id: u64,
+    /// CRC of the records of the store `store_id`.
+    crc: RecordCrc,
     /// Epoch written into the header of every segment opened from now on.
     epoch: u32,
     /// `seg_seq` of the next segment opened, any stream. Starts at 1.
@@ -175,6 +177,7 @@ impl SegTab {
         SegTab {
             ram_segs,
             store_id,
+            crc: RecordCrc::new(store_id),
             epoch: 0,
             next_seg_seq: 1,
             ssd: (0..ssd_segs).map(|_| None).collect(),
@@ -489,6 +492,11 @@ impl SegTab {
         }
     }
 
+    /// The CRC of the records of this store, to read the images with.
+    pub fn record_crc(&self) -> &RecordCrc {
+        &self.crc
+    }
+
     /// Entry of a segment in use; `None` for a free or unknown segment.
     pub fn meta(&self, seg: SegId) -> Option<&SegMeta> {
         let entry = match self.ram_idx(seg) {
@@ -516,6 +524,8 @@ impl SegTab {
     /// the record. Key and value lengths outside the limits are a programmer
     /// error (`record::encode` panics): requests are checked before they get here.
     pub fn append(&mut self, seg: SegId, spec: &RecordSpec) -> Option<Addr> {
+        // A copy of 4 bytes: `meta` borrows the whole table.
+        let crc = self.crc.clone();
         let meta = self.meta_mut(seg)?;
         if meta.state != SegState::Open {
             return None;
@@ -530,7 +540,7 @@ impl SegTab {
             .filter(|&end| end <= SEG_SIZE)?;
         let addr = Addr::new(seg, start)?;
         let out = buf.as_mut_slice().get_mut(start as usize..end as usize)?;
-        encode(spec, out);
+        encode(spec, &crc, out);
         meta.max_expire = merge_expire(meta.max_expire, meta.rec_total, spec.expire_at);
         meta.fill = end;
         // At most SEG_SIZE / 40 records fit in a segment.
@@ -545,7 +555,7 @@ impl SegTab {
         let offset = addr.offset();
         let max_len = SEG_SIZE.saturating_sub(offset);
         Some(match bytes.get(offset as usize..) {
-            Some(rec) => decode(rec, max_len),
+            Some(rec) => decode(rec, max_len, &self.crc),
             None => Err(RecordError::TooShort),
         })
     }
@@ -1204,7 +1214,7 @@ mod tests {
         assert_eq!(img.len(), SEG_BYTES);
         assert!(img[SEG_HDR as usize..].iter().all(|&b| b == 0));
         let mut visited = 0;
-        let stop = walk_segment(img, SEG_HDR, |_, _| {
+        let stop = walk_segment(img, SEG_HDR, t.record_crc(), |_, _| {
             visited += 1;
             true
         });
