@@ -2,13 +2,12 @@
 # seeds: 500
 # expect: INV-7
 diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
-index 5927445..97e69da 100644
 --- a/crates/emberkv-core/src/ram.rs
 +++ b/crates/emberkv-core/src/ram.rs
-@@ -563,7 +563,8 @@ impl Shard {
+@@ -607,7 +607,8 @@
  
      /// Removes the slot of `probe` at `addr`.
-     fn drop_slot(&mut self, probe: Probe, addr: Addr) {
+     pub(crate) fn drop_slot(&mut self, probe: Probe, addr: Addr) {
 -        self.index.remove(probe, addr);
 +        // Planted bug: the segment is evicted but the slot is not removed.
 +        let _ = probe;

@@ -2,6 +2,7 @@
 //! what each `IoId` was submitted for.
 
 use crate::api::IoId;
+use crate::ops::OpId;
 use crate::types::SegId;
 
 /// What a read of the opening of a store brings (`recover`).
@@ -27,6 +28,9 @@ pub enum IoPurpose {
     SbWrite,
     /// The `Sync` of a superblock.
     SbSync,
+    /// A `Read` of the cold candidate of a GET. The candidate, and whether it
+    /// is being read again, are in the `Pending::GetCold` of `op`.
+    GetRead { op: OpId },
 }
 
 /// Bits of an `IoId` that hold the entry index; the bits above hold the
@@ -147,6 +151,32 @@ mod tests {
         }
         // Entries are reused: the slab is as big as the most ids in flight.
         assert!(t.entries.len() <= waiting.len() + 1);
+    }
+
+    // T-4.1: the read of a GET names the operation it is for.
+    #[test]
+    fn a_get_read_gives_back_its_operation() {
+        let mut t = IoTable::new();
+        let mut ops = crate::ops::OpTable::new();
+        let queued = || {
+            crate::ops::Pending::Queued(crate::ops::Request {
+                conn: None,
+                req_id: 0,
+                op: crate::api::Op::Stats,
+                arrived: crate::types::Time {
+                    mono_ns: 0,
+                    wall_s: 0,
+                },
+            })
+        };
+        let (a, b) = (ops.insert(queued()), ops.insert(queued()));
+        let (io_a, io_b) = (
+            t.alloc(IoPurpose::GetRead { op: a }),
+            t.alloc(IoPurpose::GetRead { op: b }),
+        );
+        assert_eq!(t.take(io_b), Some(IoPurpose::GetRead { op: b }));
+        assert_eq!(t.take(io_a), Some(IoPurpose::GetRead { op: a }));
+        assert_ne!(IoPurpose::GetRead { op: a }, IoPurpose::GetRead { op: b });
     }
 
     #[test]

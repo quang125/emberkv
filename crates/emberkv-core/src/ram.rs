@@ -606,7 +606,7 @@ impl Shard {
     }
 
     /// Removes the slot of `probe` at `addr`.
-    fn drop_slot(&mut self, probe: Probe, addr: Addr) {
+    pub(crate) fn drop_slot(&mut self, probe: Probe, addr: Addr) {
         self.index.remove(probe, addr);
         self.lower_live(addr.seg());
     }
