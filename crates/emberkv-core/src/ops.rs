@@ -9,9 +9,10 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::api::{Op, Response};
-use crate::consts::{GHOST_SLOTS, KEY_MAX, KEY_MIN, VAL_MAX};
+use crate::consts::{GHOST_SLOTS, KEY_MAX, KEY_MIN, REC_ALIGN, SEG_SIZE, VAL_MAX};
 use crate::index::Probe;
 use crate::record::{encoded_len, RecordSpec};
+use crate::segtab::SegState;
 use crate::shard::Shard;
 use crate::types::{span_of, Addr, Class, KeyHash, SegId, Slot, Stream, Time};
 
@@ -156,9 +157,10 @@ pub fn is_expired(expire_at: u32, wall: u32) -> bool {
 enum Candidate {
     /// The record of the key being looked up, with its expiry.
     Same { expire_at: u32 },
-    /// The record of another key with the same tag.
+    /// The record of another key with the same tag, or a slot that is skipped
+    /// because its record cannot be read.
     Other,
-    /// The record is not in RAM.
+    /// The record is not in RAM (a shard with files only, from stage 5).
     Cold,
 }
 
@@ -220,13 +222,16 @@ impl Shard {
     /// Compares the key on the record of `slot` with `key` (bytes and group).
     fn candidate(&self, slot: Slot, class: Class, key: &[u8]) -> Candidate {
         match self.segs.read(slot.addr()) {
-            None => Candidate::Cold,
+            None if !self.cfg.ram_only => Candidate::Cold,
             Some(Ok(rec)) if rec.class == class && rec.key == key => Candidate::Same {
                 expire_at: rec.expire_at,
             },
-            // A RAM image is written only by this shard and is never corrupt;
-            // a record that does not decode is not the key's record.
-            Some(_) => Candidate::Other,
+            // A record that does not decode is not the key's record. In a
+            // RAM-only shard every record is in RAM, so a slot with no RAM
+            // image is a fault of the store, like one that does not decode:
+            // both are skipped and left in place, and `check_invariants`
+            // reports them (INV-7, T-2.6). Stage 2 spec, T-2.4 contract.
+            Some(_) | None => Candidate::Other,
         }
     }
 
@@ -277,19 +282,47 @@ impl Shard {
             key,
             value,
         };
-        // Step 1. No room: no eviction before T-2.5, so the write is refused.
+        let len = encoded_len(key.len(), value.len(), false);
+        let probe = probe_of(h, Class::Cache);
+        // A refused PUT leaves no trace (D-22), so everything that can refuse
+        // it runs before anything changes. First, read only: whether a slot
+        // of the tag holds the key (an overwrite repoints that slot and needs
+        // no new one), and whether the record has room.
+        let overwrite = self
+            .index
+            .candidates(probe)
+            .iter()
+            .any(|s| matches!(self.candidate(s, Class::Cache, key), Candidate::Same { .. }));
+        // Step 1, the space. No room: no eviction before T-2.5, so the write
+        // is refused.
+        if !self.has_room(len) {
+            return Response::ErrFull;
+        }
+        // Then the new slot, before the record exists, so at a placeholder
+        // address. On `IndexFull` the index is unchanged (D-22) and nothing
+        // else has changed yet. From here on the PUT goes through.
+        let held = placeholder();
+        if !overwrite && self.index.insert(probe, held, 0, 0).is_err() {
+            return Response::ErrFull;
+        }
         let Some(addr) = self.append_new(&spec, now) else {
+            // Not reached: `has_room` saw room. The new slot does not stay.
+            if !overwrite {
+                self.index.remove(probe, held);
+            }
             return Response::ErrFull;
         };
-        let span = span_of(addr.offset(), encoded_len(key.len(), value.len(), false));
+        let span = span_of(addr.offset(), len);
         let freq = u8::from(self.ghost.contains(h));
 
         // Step 2: the slot of the key's old record takes the new address; every
         // cold cache slot with the tag goes (D-13).
-        let probe = probe_of(h, Class::Cache);
         let mut replaced = false;
         for slot in self.index.candidates(probe).iter() {
             let old = slot.addr();
+            if old == held {
+                continue;
+            }
             match self.candidate(slot, Class::Cache, key) {
                 Candidate::Same { .. } => {
                     if replaced {
@@ -297,8 +330,6 @@ impl Shard {
                         self.index.remove(probe, old);
                     } else {
                         self.index.replace(probe, old, addr, span);
-                        // `replace` keeps the old read counter (section 8.2).
-                        self.index.set_freq(probe, addr, freq);
                         replaced = true;
                     }
                     self.lower_live(old.seg());
@@ -309,9 +340,14 @@ impl Shard {
                 Candidate::Other => {}
             }
         }
-        if !replaced {
-            self.index.insert(probe, addr, span, freq);
+        if !overwrite {
+            // The new slot gets the record's address. Nothing changed the
+            // records of the tag since `overwrite` was found, so no slot was
+            // repointed above.
+            self.index.replace(probe, held, addr, span);
         }
+        // `replace` keeps the old read counter; section 8.2 sets it.
+        self.index.set_freq(probe, addr, freq);
         self.raise_live(addr.seg());
 
         self.stats.put_cache += 1;
@@ -338,6 +374,22 @@ impl Shard {
         }
         self.stats.delete_cache += 1;
         Response::Ok
+    }
+
+    /// True when `append_new` finds room for a record of `len` bytes: it fits
+    /// in the open `RAM_NEW` segment, or a RAM segment is free. Changes nothing.
+    fn has_room(&self, len: u32) -> bool {
+        let fits_open = self
+            .open_new
+            .and_then(|seg| self.segs.meta(seg))
+            .is_some_and(|meta| {
+                meta.state == SegState::Open
+                    && meta
+                        .fill
+                        .checked_add(len)
+                        .is_some_and(|end| end <= SEG_SIZE)
+            });
+        fits_open || self.segs.ram_free() > 0
     }
 
     /// Appends `spec` to the open `RAM_NEW` segment. When the record does not
@@ -372,6 +424,15 @@ impl Shard {
             meta.rec_live = meta.rec_live.saturating_sub(1);
         }
     }
+}
+
+/// Address of a new slot until its record is written (`put_cache`): offset
+/// `SEG_SIZE - REC_ALIGN`, where no record can start because every record is
+/// longer than `REC_ALIGN` bytes, in segment 0, which no RAM segment operation
+/// touches. So no slot and no record ever has this address.
+fn placeholder() -> Addr {
+    // Both parts are in range; `NONE` is never returned.
+    Addr::new(SegId(0), SEG_SIZE - REC_ALIGN).unwrap_or(Addr::NONE)
 }
 
 /// The key hash of `key` in `class` (`docs/formats.md` section 2).
@@ -898,20 +959,23 @@ mod tests {
         assert_eq!(rig.get(b"keep"), Response::NotFound);
     }
 
-    /// Everything a PUT can change: slots, counters, open segment, new-area
-    /// queue and every segment entry (image bytes included).
+    /// Everything a PUT can change that a test can see: the whole index
+    /// (through its `Debug` form: buckets, overflow pages, free list), counters, open segment, new-area queue,
+    /// every segment entry (image bytes included), the "recently evicted"
+    /// filter and the wall floor. The segment counter of `SegTab` is private;
+    /// the two-shard tests see it through the next segment opened.
     fn snapshot(rig: &Rig) -> impl PartialEq {
-        let mut slots: Vec<(u32, Slot)> = Vec::new();
-        rig.shard.index.for_each_slot(|b, s| slots.push((b, s)));
         let metas: Vec<_> = (0..rig.shard.cfg.ram_segs)
             .map(|i| rig.shard.segs.meta(SegId(RAM_SEG_BASE + i)).cloned())
             .collect();
         (
-            slots,
+            format!("{:?}", rig.shard.index),
             rig.shard.stats.clone(),
             rig.shard.open_new,
             rig.shard.new_area.clone(),
             metas,
+            rig.shard.ghost.clone(),
+            rig.shard.wall_floor,
         )
     }
 
@@ -1137,23 +1201,187 @@ mod tests {
         assert!(g.contains(zero));
     }
 
-    // Section 6.2 and D-13: a cache slot whose record is not in RAM is dropped
-    // by a PUT or DELETE with the same tag, and skipped by a GET.
+    // Section 6.2 and D-13: in a shard with files, a cache slot whose record
+    // is not in RAM is dropped by a PUT or DELETE with the same tag, and
+    // skipped by a GET. Stage 2 opens only RAM-only shards, so the flag is
+    // turned off after `open`.
     #[test]
     fn cold_cache_slots_with_the_tag_are_removed_by_writes() {
         let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        rig.shard.cfg.ram_only = false;
         let probe = probe_of(hash(b"k"), Class::Cache);
         let cold = Addr::new(SegId(5), SEG_HDR).expect("valid address");
-        rig.shard.index.insert(probe, cold, 0, 0);
+        rig.shard.index.insert(probe, cold, 0, 0).expect("room");
         assert_eq!(rig.get(b"k"), Response::NotFound);
         assert_eq!(rig.shard.index.used_slots(), 1, "GET leaves a cold slot");
         assert_eq!(rig.put(b"k", b"v", 0), Response::Ok);
         assert_eq!(slots_of(&rig, b"k").len(), 1);
         assert_eq!(rig.get(b"k"), Response::Value(b"v".to_vec()));
 
-        rig.shard.index.insert(probe, cold, 0, 0);
+        rig.shard.index.insert(probe, cold, 0, 0).expect("room");
         assert_eq!(rig.del(b"k"), Response::Ok);
         assert_eq!(rig.shard.index.used_slots(), 0);
+    }
+
+    // Stage 2 spec, T-2.4: in a RAM-only shard a candidate for which
+    // `SegTab::read` returns `None` (no RAM image) or `Err` (does not decode)
+    // is skipped by GET, PUT and DELETE: never dropped, never counted, never a
+    // panic. `check_invariants` reports it (T-2.6).
+    #[test]
+    fn unreadable_candidates_are_skipped_in_a_ram_only_shard() {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        assert_eq!(rig.put(b"seed", b"x", 0), Response::Ok);
+        let open = rig.shard.open_new.expect("open segment");
+        let mut unreadable = vec![
+            // A free RAM segment: no image, `None`.
+            Addr::new(SegId(RAM_SEG_BASE + 3), SEG_HDR).expect("valid address"),
+            // An id outside the RAM table: `None`.
+            Addr::new(SegId(5), SEG_HDR).expect("valid address"),
+            // Zeroed bytes at the end of the open segment: `Err`.
+            Addr::new(open, crate::consts::SEG_SIZE - crate::consts::REC_ALIGN)
+                .expect("valid address"),
+        ];
+        assert!(rig.shard.segs.read(unreadable[0]).is_none());
+        assert!(rig.shard.segs.read(unreadable[1]).is_none());
+        assert!(matches!(rig.shard.segs.read(unreadable[2]), Some(Err(_))));
+        let probe = probe_of(hash(b"k"), Class::Cache);
+        for &a in &unreadable {
+            rig.shard.index.insert(probe, a, 0, 0).expect("room");
+        }
+        unreadable.sort();
+        let addrs = |rig: &Rig| {
+            let mut v: Vec<Addr> = slots_of(rig, b"k").iter().map(|s| s.addr()).collect();
+            v.sort();
+            v
+        };
+
+        assert_eq!(rig.get(b"k"), Response::NotFound);
+        assert_eq!(addrs(&rig), unreadable, "GET keeps them");
+        assert_eq!(rig.put(b"k", b"v", 0), Response::Ok);
+        let new = slot_of(&rig, b"k").expect("slot").addr();
+        let mut with_new = unreadable.clone();
+        with_new.push(new);
+        with_new.sort();
+        assert_eq!(addrs(&rig), with_new, "PUT keeps them");
+        assert_eq!(rig.get(b"k"), Response::Value(b"v".to_vec()));
+        assert_eq!(rig.put(b"k", b"w", 0), Response::Ok);
+        assert_eq!(rig.get(b"k"), Response::Value(b"w".to_vec()));
+        assert_eq!(rig.del(b"k"), Response::Ok);
+        assert_eq!(addrs(&rig), unreadable, "DELETE keeps them");
+        assert_eq!(rig.get(b"k"), Response::NotFound);
+        assert_eq!(rec_live(&rig, open), 1, "only the seed's slot points here");
+    }
+
+    // The address a new slot holds until its record is written can never be
+    // the address of a record: no record fits at that offset, and segment 0 is
+    // not a RAM segment.
+    #[test]
+    fn placeholder_is_never_a_record_address() {
+        let p = placeholder();
+        assert!(!p.is_none());
+        assert!(!p.seg().is_ram_only());
+        assert!(p.offset() + encoded_len(KEY_MIN, 0, false) > SEG_SIZE);
+    }
+
+    /// A rig whose index has one primary bucket and may not add an overflow
+    /// bucket: `PRIMARY_SLOTS` slots in all.
+    fn tiny_index_rig() -> Rig {
+        let mut c = cfg(RAM_SEGS_MIN);
+        c.nbuckets = 1;
+        let mut rig = Rig::new(c);
+        rig.shard.index.limit_overflow_for_test(0);
+        rig
+    }
+
+    /// Slots of a primary bucket (word 7 is the chain link).
+    const PRIMARY_SLOTS: u32 = 7;
+
+    // D-22: a PUT that needs a new slot when the index has none left
+    // (`IndexFull`) gets ERR_FULL and changes nothing; the record fits in the
+    // open segment. An overwrite needs no new slot and still works.
+    #[test]
+    fn index_full_put_is_err_full_and_changes_nothing() {
+        let mut rig = tiny_index_rig();
+        for i in 0..PRIMARY_SLOTS {
+            assert_eq!(rig.put(format!("k{i}").as_bytes(), b"v", 0), Response::Ok);
+        }
+        assert_eq!(rig.shard.index.used_slots(), u64::from(PRIMARY_SLOTS));
+        // A ghost hit would give the new slot freq 1: the filter is read too.
+        rig.shard.ghost.insert(hash(b"new"));
+        let before = snapshot(&rig);
+        assert_eq!(rig.put(b"new", b"v", 0), Response::ErrFull);
+        assert!(snapshot(&rig) == before, "IndexFull changed the shard");
+        assert_eq!(rig.get(b"new"), Response::NotFound);
+
+        assert_eq!(rig.put(b"k3", b"v2", 0), Response::Ok, "overwrite");
+        assert_eq!(rig.get(b"k3"), Response::Value(b"v2".to_vec()));
+        assert_eq!(rig.shard.index.used_slots(), u64::from(PRIMARY_SLOTS));
+        // A free slot makes room again.
+        assert_eq!(rig.del(b"k0"), Response::Ok);
+        assert_eq!(rig.put(b"new", b"v", 0), Response::Ok);
+        assert_eq!(rig.get(b"new"), Response::Value(b"v".to_vec()));
+    }
+
+    // D-22: a PUT refused for want of RAM, whose key would need a new
+    // overflow bucket, leaves the index exactly as it was: the slot is not
+    // taken (and given back) before the space is known.
+    #[test]
+    fn ram_full_put_needing_an_overflow_bucket_changes_nothing() {
+        let mut c = cfg(RAM_SEGS_MIN);
+        c.nbuckets = 1;
+        let mut rig = Rig::new(c);
+        let v = value(VAL_MAX, 7);
+        for i in 0..PRIMARY_SLOTS {
+            assert_eq!(rig.put(format!("k{i}").as_bytes(), &v, 0), Response::Ok);
+        }
+        // Overwrites need no slot: RAM fills, the primary bucket stays full.
+        while rig.put(b"k0", &v, 0) == Response::Ok {}
+        assert_eq!(rig.shard.segs.ram_free(), 0);
+        assert_eq!(rig.shard.index.overflow_buckets(), 0);
+        let before = snapshot(&rig);
+        assert_eq!(rig.put(b"new", &v, 0), Response::ErrFull);
+        assert!(snapshot(&rig) == before, "ERR_FULL changed the index");
+    }
+
+    // D-22, the other order: the record of the refused PUT would open a new
+    // segment. No segment is opened, sealed or queued and the segment counter
+    // does not move: the next PUT that opens a segment is the same on a shard
+    // that never saw the refused PUT.
+    #[test]
+    fn index_full_put_that_needs_a_new_segment_leaves_no_trace() {
+        let mut probe = tiny_index_rig();
+        let mut control = tiny_index_rig();
+        let v = value(VAL_MAX, 4);
+        let big = encoded_len(3, VAL_MAX, false);
+        let room = |rig: &Rig| {
+            let open = rig.shard.open_new.expect("open segment");
+            crate::consts::SEG_SIZE - rig.shard.segs.meta(open).expect("in use").fill
+        };
+        for rig in [&mut probe, &mut control] {
+            for i in 0..PRIMARY_SLOTS {
+                assert_eq!(rig.put(format!("k{i}").as_bytes(), &v, 0), Response::Ok);
+            }
+            while room(rig) >= big {
+                assert_eq!(rig.put(b"k0", &v, 0), Response::Ok);
+            }
+            assert!(rig.shard.segs.ram_free() > 0, "RAM is not the reason");
+        }
+        let open = probe.shard.open_new;
+        assert!(snapshot(&probe) == snapshot(&control));
+
+        assert_eq!(probe.put(b"new", &v, 0), Response::ErrFull);
+        assert!(
+            snapshot(&probe) == snapshot(&control),
+            "IndexFull left a trace"
+        );
+        assert_eq!(probe.shard.open_new, open);
+
+        // The next PUT opens a segment on both shards, with the same id,
+        // header and sequence number.
+        assert_eq!(probe.put(b"k1", &v, 0), Response::Ok);
+        assert_eq!(control.put(b"k1", &v, 0), Response::Ok);
+        assert_ne!(probe.shard.open_new, open);
+        assert!(snapshot(&probe) == snapshot(&control));
     }
 
     // Section 6.2: "compare keys" compares the group bit of the record too. A
@@ -1176,7 +1404,7 @@ mod tests {
         };
         let addr = rig.shard.segs.append(seg, &durable).expect("room");
         let probe = probe_of(hash(b"k"), Class::Cache);
-        rig.shard.index.insert(probe, addr, 0, 0);
+        rig.shard.index.insert(probe, addr, 0, 0).expect("room");
 
         assert_eq!(rig.get(b"k"), Response::NotFound);
         assert_eq!(rig.put(b"k", b"cache", 0), Response::Ok);
@@ -1196,7 +1424,10 @@ mod tests {
         assert_eq!(rig.put(b"k", b"v1", 0), Response::Ok);
         let first = slot_of(&rig, b"k").expect("slot");
         let probe = probe_of(hash(b"k"), Class::Cache);
-        rig.shard.index.insert(probe, first.addr(), first.span(), 0);
+        rig.shard
+            .index
+            .insert(probe, first.addr(), first.span(), 0)
+            .expect("room");
         assert_eq!(slots_of(&rig, b"k").len(), 2);
         assert_eq!(rig.put(b"k", b"v2", 0), Response::Ok);
         assert_eq!(slots_of(&rig, b"k").len(), 1);

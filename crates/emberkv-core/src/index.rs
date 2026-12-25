@@ -651,6 +651,15 @@ fn next_id(bk: &Bucket) -> Option<BucketId> {
 }
 
 #[cfg(test)]
+impl Index {
+    /// Test hook for other modules: cap the overflow area at `n` buckets, so
+    /// that a test can reach `IndexFull` without filling `u32::MAX` buckets.
+    pub(crate) fn limit_overflow_for_test(&mut self, n: u32) {
+        self.ovf_limit = n;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::consts::{REC_ALIGN, SEG_HDR};
