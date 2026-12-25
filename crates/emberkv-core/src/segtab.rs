@@ -289,6 +289,24 @@ impl SegTab {
         self.ram_used
     }
 
+    /// Ids of the RAM segments that have an entry in the table, counted
+    /// entry by entry and not from `ram_used`. Used by the INV-15 check.
+    pub fn ram_ids_in_use(&self) -> Vec<SegId> {
+        self.ram
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.is_some())
+            // idx < ram.len() == ram_segs, which is a u32.
+            .map(|(idx, _)| SegId(RAM_SEG_BASE + idx as u32))
+            .collect()
+    }
+
+    /// Skews the `ram_used` counter by `delta`, as a counter bug would.
+    #[cfg(test)]
+    pub(crate) fn skew_ram_used_for_test(&mut self, delta: i32) {
+        self.ram_used = self.ram_used.wrapping_add_signed(delta);
+    }
+
     /// Index in `ram` of a RAM segment id; `None` for SSD ids and ids past the table.
     fn ram_idx(&self, seg: SegId) -> Option<usize> {
         let idx = usize::try_from(seg.0.checked_sub(RAM_SEG_BASE)?).ok()?;
@@ -345,6 +363,11 @@ impl Fifo {
 
     pub fn is_empty(&self) -> bool {
         self.q.is_empty()
+    }
+
+    /// The queued ids, oldest first.
+    pub fn ids(&self) -> Vec<SegId> {
+        self.q.iter().copied().collect()
     }
 }
 

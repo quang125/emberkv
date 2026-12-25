@@ -7,11 +7,12 @@
 //! the same seed give the same items.
 
 use emberkv_core::api::Op;
+use emberkv_core::consts::{KEY_MAX, VAL_MAX};
 use emberkv_core::types::Class;
 
 use crate::model::SIG_LEN;
 use crate::rng::Rng;
-use crate::scenario::{Chance, Scenario};
+use crate::scenario::{Chance, HotMode, Scenario};
 
 /// Hash seed of the forced tag collision table.
 pub const COLLIDE_HASH_SEED: u64 = 0x454D_4245_524B_5631;
@@ -58,6 +59,12 @@ const FIRST_CONN: u64 = 1;
 const FIRST_SEQ: u64 = 1;
 /// Percentages add up to this.
 const PCT: u32 = 100;
+/// Shapes of a wrong request: an empty key (three times as likely, since it
+/// goes with any of the three commands), a key that is too long, a value that
+/// is too long.
+const BAD_KINDS: u64 = 5;
+/// Commands a wrong request without a long value can be: PUT, GET, DELETE.
+const BAD_OPS: u64 = 3;
 /// Index of a class in per-class arrays.
 fn class_index(class: Class) -> usize {
     usize::from(class.code())
@@ -88,10 +95,13 @@ struct Params {
     delete_pct: u32,
     value_min: u64,
     value_max: u64,
+    value_small_pct: u32,
+    value_small_max: u64,
     ttl_pct: u32,
     ttl_min_s: u64,
     ttl_max_s: u64,
     close_conn: Chance,
+    bad_cmd: Chance,
 }
 
 /// An open virtual connection.
@@ -112,6 +122,13 @@ pub struct Workload {
     conns: Vec<Conn>,
     next_conn: u64,
     next_seq: u64,
+    /// The reading mode, when this seed runs in it (`HotMode`).
+    hot: Option<HotMode>,
+    /// In that mode, the indexes of the keys last written, by class index: a
+    /// ring that grows to `HotMode::recent` and then overwrites its oldest.
+    recent: [Vec<usize>; 2],
+    /// Where the next index goes once a ring is full.
+    recent_at: [usize; 2],
 }
 
 /// Uniform draw from `lo..=hi`; `lo` when `hi <= lo`.
@@ -124,10 +141,41 @@ fn uniform(rng: &mut Rng, lo: u64, hi: u64) -> u64 {
     }
 }
 
+/// Generated keys of each class in one seed: `min`, doubled a number of times
+/// drawn from `rng` and capped at `max`, so that both ends are possible. A
+/// scenario with `min >= max` draws nothing.
+fn key_count(rng: &mut Rng, min: u32, max: u32) -> u32 {
+    let max = max.max(1);
+    let mut sizes = vec![min.clamp(1, max)];
+    while let Some(&last) = sizes.last() {
+        if last >= max {
+            break;
+        }
+        sizes.push(last.saturating_mul(2).min(max));
+    }
+    // Every count of `sizes` is a u32 and there are at most 32 of them.
+    match sizes.as_slice() {
+        [only] => *only,
+        _ => sizes[rng.below(sizes.len() as u64) as usize],
+    }
+}
+
 impl Workload {
-    pub fn new(sc: &Scenario, rng: Rng) -> Workload {
+    pub fn new(sc: &Scenario, mut rng: Rng) -> Workload {
+        // The first draw of the stream, and only for a scenario with the mode:
+        // the others draw what they always drew.
+        let hot = sc.hot.filter(|h| rng.chance(u32::from(h.seed_pct), PCT));
+        let table = if sc.collide_tags {
+            (COLLIDE_SETS * COLLIDE_SET_LEN) as u32
+        } else {
+            0
+        };
+        let keys_min = hot.map_or(sc.keys_min, |h| {
+            sc.keys_min.max(h.keys_min.saturating_sub(table))
+        });
+        let generated = key_count(&mut rng, keys_min, sc.keys_per_class.max(keys_min));
         let keys = [Class::Cache, Class::Durable].map(|class| {
-            let mut keys: Vec<Vec<u8>> = (0..sc.keys_per_class)
+            let mut keys: Vec<Vec<u8>> = (0..generated)
                 .map(|i| format!("key-{i:04}").into_bytes())
                 .collect();
             if sc.collide_tags {
@@ -146,10 +194,13 @@ impl Workload {
             delete_pct: u32::from(sc.delete_pct),
             value_min: u64::from(sc.value_min).max(SIG_LEN as u64),
             value_max: u64::from(sc.value_max).max(SIG_LEN as u64),
+            value_small_pct: u32::from(sc.value_small_pct),
+            value_small_max: u64::from(sc.value_small_max).max(SIG_LEN as u64),
             ttl_pct: u32::from(sc.ttl_pct),
             ttl_min_s: u64::from(sc.ttl_min_s),
             ttl_max_s: u64::from(sc.ttl_max_s),
             close_conn: sc.close_conn,
+            bad_cmd: sc.bad_cmd,
         };
         let mut w = Workload {
             rng,
@@ -158,6 +209,9 @@ impl Workload {
             conns: Vec::new(),
             next_conn: FIRST_CONN,
             next_seq: FIRST_SEQ,
+            hot,
+            recent: [Vec::new(), Vec::new()],
+            recent_at: [0, 0],
         };
         // At least one connection, so that every item has one to use.
         w.conns = (0..sc.conns.max(1)).map(|_| w.new_conn()).collect();
@@ -180,7 +234,9 @@ impl Workload {
             self.conns[slot] = self.new_conn();
             return (gap, WorkItem::CloseConn { conn });
         }
-        let op = self.next_op();
+        // A scenario without wrong requests draws nothing for them.
+        let bad = self.params.bad_cmd.num > 0 && self.params.bad_cmd.hit(&mut self.rng);
+        let op = if bad { self.bad_op() } else { self.next_op() };
         let c = &mut self.conns[slot];
         let req_id = c.next_req_id;
         c.next_req_id += 1;
@@ -190,9 +246,32 @@ impl Workload {
                 conn: c.id,
                 req_id,
                 op,
-                bad: false,
+                bad,
             },
         )
+    }
+
+    /// The chance and longest length of a jump of `wall_s` in this seed's
+    /// mode, or `None` when the seed has no mode of its own.
+    pub fn clock_jump(&self) -> Option<(Chance, u32)> {
+        self.hot.map(|h| (h.clock_jump, h.clock_jump_max_s))
+    }
+
+    /// Notes that the key of index `ki` of `class` was written, for the GETs
+    /// of the reading mode.
+    fn written(&mut self, class: Class, ki: usize) {
+        let Some(h) = self.hot else {
+            return;
+        };
+        let c = class_index(class);
+        let cap = (h.recent as usize).max(1);
+        if self.recent[c].len() < cap {
+            self.recent[c].push(ki);
+        } else {
+            let at = self.recent_at[c] % cap;
+            self.recent[c][at] = ki;
+            self.recent_at[c] = (at + 1) % cap;
+        }
     }
 
     /// Every key of a class.
@@ -214,6 +293,46 @@ impl Workload {
         Conn { id, next_req_id: 0 }
     }
 
+    /// A request sent wrong on purpose (`docs/sim.md` section 6.7): an empty
+    /// key (`ERR_BAD_REQUEST`), a key past `KEY_MAX` or a value past
+    /// `VAL_MAX` (`ERR_TOO_LARGE`). The shard under test is a single one, so
+    /// no key belongs to another shard.
+    fn bad_op(&mut self) -> Op {
+        let class = if self.rng.chance(self.params.durable_pct, PCT) {
+            Class::Durable
+        } else {
+            Class::Cache
+        };
+        let (key, long_value) = match self.rng.below(BAD_KINDS) {
+            0..=2 => (Vec::new(), false),
+            3 => (vec![b'k'; KEY_MAX + 1], false),
+            _ => (b"key-with-too-long-value".to_vec(), true),
+        };
+        // Only a PUT can carry a value that is too long.
+        let command = if long_value {
+            0
+        } else {
+            self.rng.below(BAD_OPS)
+        };
+        match command {
+            0 => {
+                // A PUT, with a signed value like every other.
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                let mut value = vec![0u8; if long_value { VAL_MAX + 1 } else { SIG_LEN }];
+                value[..SIG_LEN].copy_from_slice(&seq.to_le_bytes());
+                Op::Put {
+                    class,
+                    key,
+                    value,
+                    ttl_s: 0,
+                }
+            }
+            1 => Op::Get { class, key },
+            _ => Op::Delete { class, key },
+        }
+    }
+
     fn next_op(&mut self) -> Op {
         let p = &self.params;
         let class = if self.rng.chance(p.durable_pct, PCT) {
@@ -223,17 +342,35 @@ impl Workload {
         };
         let keys = &self.keys[class_index(class)];
         // A scenario has at least one key per class; a key count fits in u64.
-        let key = keys[self.rng.below(keys.len() as u64) as usize].clone();
+        let mut ki = self.rng.below(keys.len() as u64) as usize;
         let r = self.rng.below(u64::from(PCT)) as u32;
         if r < p.get_pct {
+            // The reading mode: most GETs go to a key written a moment ago.
+            if let Some(h) = self.hot {
+                let ring = &self.recent[class_index(class)];
+                if !ring.is_empty() && self.rng.chance(u32::from(h.recent_pct), PCT) {
+                    ki = ring[self.rng.below(ring.len() as u64) as usize];
+                }
+            }
+            let key = self.keys[class_index(class)][ki].clone();
             Op::Get { class, key }
         } else if r < p.get_pct + p.put_pct {
+            let key = keys[ki].clone();
+            self.written(class, ki);
+            let p = &self.params;
             let (value_min, value_max) = (p.value_min, p.value_max);
             let (ttl_pct, ttl_min, ttl_max) = (p.ttl_pct, p.ttl_min_s, p.ttl_max_s);
             let seq = self.next_seq;
             self.next_seq += 1;
-            // Value lengths are bounded by the scenario (at most VAL_MAX).
-            let len = uniform(&mut self.rng, value_min, value_max) as usize;
+            // Value lengths are bounded by the scenario (at most VAL_MAX). A
+            // scenario without short values draws nothing for them.
+            let (small_pct, small_max) = (p.value_small_pct, p.value_small_max);
+            let (lo, hi) = if small_pct > 0 && self.rng.chance(small_pct, PCT) {
+                (SIG_LEN as u64, small_max)
+            } else {
+                (value_min, value_max)
+            };
+            let len = uniform(&mut self.rng, lo, hi) as usize;
             let mut value = vec![0u8; len];
             value[..SIG_LEN].copy_from_slice(&seq.to_le_bytes());
             self.rng.fill(&mut value[SIG_LEN..]);
@@ -249,6 +386,7 @@ impl Workload {
                 ttl_s,
             }
         } else if r < p.get_pct + p.put_pct + p.delete_pct {
+            let key = self.keys[class_index(class)][ki].clone();
             Op::Delete { class, key }
         } else {
             Op::Stats
@@ -467,6 +605,208 @@ mod tests {
             }
         }
         assert!(seen_table);
+    }
+
+    fn cache_ram() -> Scenario {
+        scenario("cache-ram").expect("cache-ram exists")
+    }
+
+    // T-2.6: a seed of `cache-ram` has 64 to 4096 keys, collision table
+    // included, and over the seeds both ends and the sizes between them occur.
+    #[test]
+    fn key_count_is_drawn_per_seed() {
+        let sc = cache_ram();
+        let table = COLLIDE_SETS * COLLIDE_SET_LEN;
+        let mut counts = BTreeSet::new();
+        let mut hot_counts = BTreeSet::new();
+        for seed in 0..300 {
+            let w = Workload::new(&sc, Rng::new(seed));
+            let n = w.keys(Class::Cache).len();
+            assert!((64..=4096).contains(&n), "{n} keys");
+            assert_eq!(w.keys(Class::Durable).len(), n);
+            // A seed in the reading mode has at least 2048 keys.
+            if w.clock_jump().is_some() {
+                hot_counts.insert(n - table);
+            } else {
+                counts.insert(n - table);
+            }
+        }
+        assert_eq!(
+            counts.into_iter().collect::<Vec<_>>(),
+            vec![40, 80, 160, 320, 640, 1280, 2560, 4072]
+        );
+        assert_eq!(
+            hot_counts.into_iter().collect::<Vec<_>>(),
+            vec![2024, 4048, 4072]
+        );
+        // The same seed, the same count.
+        let a = Workload::new(&sc, Rng::new(9));
+        let b = Workload::new(&sc, Rng::new(9));
+        assert_eq!(a.keys(Class::Cache), b.keys(Class::Cache));
+    }
+
+    // T-2.6 review, finding 3: a share of the seeds of `cache-ram` run in the
+    // reading mode, with a clock that jumps rarely and little, and their GETs
+    // go to keys written a moment ago; the other seeds read at random.
+    #[test]
+    fn a_share_of_the_seeds_reads_the_keys_it_wrote_last() {
+        let sc = cache_ram();
+        let hot = sc.hot.expect("cache-ram has the reading mode");
+        let mut hot_seeds = 0;
+        for seed in 0..60 {
+            let mut w = Workload::new(&sc, Rng::new(seed));
+            let is_hot = w.clock_jump().is_some();
+            let n_keys = w.keys(Class::Cache).len();
+            hot_seeds += u32::from(is_hot);
+            if let Some((chance, max_s)) = w.clock_jump() {
+                assert_eq!((chance, max_s), (hot.clock_jump, hot.clock_jump_max_s));
+                // Rarer and shorter than the jumps of the other seeds.
+                assert!(
+                    u64::from(chance.num) * u64::from(sc.clock_jump.den)
+                        < u64::from(sc.clock_jump.num) * u64::from(chance.den)
+                );
+                assert!(max_s < sc.clock_jump_max_s && max_s < sc.ttl_max_s);
+            }
+            // Of the GETs on a key written in the last `recent` PUTs.
+            let mut written: Vec<Vec<u8>> = Vec::new();
+            let (mut gets, mut recent_gets) = (0u32, 0u32);
+            for _ in 0..10_000 {
+                if let (_, WorkItem::Request { op, bad: false, .. }) = w.next_item() {
+                    match op {
+                        Op::Put { key, .. } => written.push(key),
+                        Op::Get { key, .. } if !written.is_empty() => {
+                            gets += 1;
+                            let from = written.len().saturating_sub(hot.recent as usize);
+                            recent_gets += u32::from(written[from..].contains(&key));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let share = f64::from(recent_gets) / f64::from(gets.max(1));
+            if is_hot {
+                assert!(share > 0.8, "seed {seed}: {share}");
+            } else if n_keys >= 1_500 {
+                // (With few keys, a random key is a recent one anyway.)
+                assert!(share < 0.4, "seed {seed}: {share}");
+            }
+        }
+        // About HOT_SEED_PCT of the seeds, and not all or none of them.
+        let pct = u32::from(hot.seed_pct);
+        assert!(hot_seeds + 25 > pct && hot_seeds < pct + 25, "{hot_seeds}");
+        // The other scenarios have no such seeds.
+        assert_eq!(toy().hot, None);
+    }
+
+    // A scenario whose key count is fixed draws nothing for it, so the other
+    // draws of its seeds do not move.
+    #[test]
+    fn a_fixed_key_count_draws_nothing() {
+        let mut rng = Rng::new(5);
+        assert_eq!(key_count(&mut rng, 64, 64), 64);
+        assert_eq!(rng.next_u64(), Rng::new(5).next_u64());
+        let mut rng = Rng::new(5);
+        assert_eq!(key_count(&mut rng, 100, 10), 10);
+        assert_eq!(key_count(&mut rng, 0, 0), 1);
+        // Doubling from 0 would never end; it starts from 1.
+        let seen: BTreeSet<u32> = (0..200)
+            .map(|s| key_count(&mut Rng::new(s), 0, 8))
+            .collect();
+        assert_eq!(seen, BTreeSet::from([1, 2, 4, 8]));
+    }
+
+    // T-2.6: wrong requests are marked, and are wrong in the way the model
+    // expects: an empty key, a key past KEY_MAX, a value past VAL_MAX.
+    #[test]
+    fn wrong_requests_are_marked_and_really_wrong() {
+        let sc = cache_ram();
+        let (mut empty, mut long_key, mut long_val, mut good) = (0, 0, 0, 0);
+        let mut commands = BTreeSet::new();
+        for (_, item) in items(&sc, 11, ITEMS) {
+            let WorkItem::Request { op, bad, .. } = item else {
+                continue;
+            };
+            let (key, val_len, name) = match &op {
+                Op::Get { key, .. } => (key, 0, "get"),
+                Op::Delete { key, .. } => (key, 0, "delete"),
+                Op::Put { key, value, .. } => (key, value.len(), "put"),
+                Op::Stats => {
+                    assert!(!bad, "STATS is never sent wrong");
+                    continue;
+                }
+            };
+            let wrong = key.is_empty() || key.len() > KEY_MAX || val_len > VAL_MAX;
+            assert_eq!(wrong, bad, "{op:?}");
+            if let Op::Put { value, .. } = &op {
+                assert!(value.len() >= SIG_LEN && signature(value).is_some());
+            }
+            if !bad {
+                good += 1;
+            } else if key.is_empty() {
+                empty += 1;
+                commands.insert(name);
+            } else if key.len() > KEY_MAX {
+                long_key += 1;
+            } else {
+                long_val += 1;
+                assert_eq!(val_len, VAL_MAX + 1);
+            }
+        }
+        assert!(
+            empty > 100 && long_key > 20 && long_val > 20,
+            "{empty} {long_key} {long_val}"
+        );
+        assert_eq!(commands, BTreeSet::from(["get", "put", "delete"]));
+        // About one request in 40.
+        let bad = empty + long_key + long_val;
+        assert!(
+            bad * 80 > good && bad * 20 < good,
+            "{bad} wrong, {good} right"
+        );
+        // Never in a scenario that does not ask for them.
+        for (_, item) in items(&toy(), 11, ITEMS) {
+            if let WorkItem::Request { bad, .. } = item {
+                assert!(!bad);
+            }
+        }
+    }
+
+    // T-2.6: values are mostly of 2 to 8 KiB, some short.
+    #[test]
+    fn values_are_mostly_2_to_8_kib() {
+        let sc = cache_ram();
+        let (mut big, mut small) = (0, 0);
+        for (_, item) in items(&sc, 3, ITEMS) {
+            if let WorkItem::Request {
+                op: Op::Put { value, .. },
+                bad: false,
+                ..
+            } = item
+            {
+                if value.len() >= 2 * 1024 {
+                    assert!(value.len() <= 8 * 1024);
+                    big += 1;
+                } else {
+                    assert!(value.len() <= 512, "{} bytes", value.len());
+                    small += 1;
+                }
+            }
+        }
+        assert!(
+            small > 0 && small * 20 < big * 5 && small * 20 > big,
+            "{small} short, {big} long"
+        );
+    }
+
+    // `toy` keeps its 64 generated keys plus the table.
+    #[test]
+    fn toy_keeps_its_key_count() {
+        let sc = toy();
+        let w = Workload::new(&sc, Rng::new(0));
+        assert_eq!(
+            w.keys(Class::Cache).len(),
+            64 + COLLIDE_SETS * COLLIDE_SET_LEN
+        );
     }
 
     fn bucket_and_tag(class: Class, key: &[u8]) -> (u32, u16) {

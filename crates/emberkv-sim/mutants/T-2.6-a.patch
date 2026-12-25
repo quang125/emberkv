@@ -1,0 +1,26 @@
+# scenario: cache-ram
+# seeds: 500
+# expect: INV-8, INV-3
+diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
+index 2722df5..1f15912 100644
+--- a/crates/emberkv-core/src/ops.rs
++++ b/crates/emberkv-core/src/ops.rs
+@@ -336,16 +336,8 @@ impl Shard {
+                 continue;
+             }
+             match self.candidate(slot, Class::Cache, key) {
+-                Candidate::Same { .. } => {
+-                    if replaced {
+-                        // A second slot for the key (INV-8 says there is none) goes.
+-                        self.index.remove(probe, old);
+-                    } else {
+-                        self.index.replace(probe, old, addr, span);
+-                        replaced = true;
+-                    }
+-                    self.lower_live(old.seg());
+-                }
++                // Planted bug: the old slot of the key stays where it is.
++                Candidate::Same { .. } => {}
+                 Candidate::Cold => {
+                     self.index.remove(probe, old);
+                 }

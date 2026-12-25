@@ -27,6 +27,7 @@ use std::fmt;
 
 use emberkv_buf::AlignedBuf;
 use emberkv_core::api::{Action, Event, IoBuf, IoId, Machine, Op, Phase};
+use emberkv_core::shard::Shard;
 use emberkv_core::types::{Class, Time};
 use emberkv_hash::Crc32c;
 
@@ -504,6 +505,12 @@ impl<M: Machine> Runner<M> {
             }
         }
         self.check_all_answered("the end of the run")?;
+        // The structure at the end of every seed, whatever the step count.
+        if let Some(m) = self.machine.as_ref() {
+            if let Err(v) = self.checker.check_now(m, &self.disk) {
+                return Err(self.failure(v));
+            }
+        }
         if let Some(expect) = &self.expect {
             if expect.len() != self.marks {
                 let detail = format!(
@@ -784,11 +791,16 @@ impl<M: Machine> Runner<M> {
         // A crash or a jump of wall_s, from the fault stream. A scenario
         // without crashes draws nothing for them, so its fault stream holds
         // only the jumps.
+        // A seed in the reading mode jumps less, and by less.
+        let (jump_chance, jump_max_s) = self
+            .workload
+            .clock_jump()
+            .unwrap_or((self.sc.clock_jump, self.sc.clock_jump_max_s));
         let may_crash = self.feeding && !self.stopped && self.sc.crash.num > 0;
         if may_crash && self.sc.crash.hit(&mut self.fault_rng) {
             self.crash()?;
-        } else if self.sc.clock_jump.hit(&mut self.fault_rng) {
-            let max = u64::from(self.sc.clock_jump_max_s.max(1));
+        } else if jump_chance.hit(&mut self.fault_rng) {
+            let max = u64::from(jump_max_s.max(1));
             let jump = 1 + self.fault_rng.below(max);
             let jump = u32::try_from(jump).unwrap_or(u32::MAX);
             self.jump_s = self.jump_s.saturating_add(jump);
@@ -1029,18 +1041,8 @@ impl<M: Machine> Runner<M> {
     }
 }
 
-/// True for the scenarios run on the toy store.
-fn is_toy(name: &str) -> bool {
-    name == "toy" || name.starts_with("toy-")
-}
-
-/// The runner of one seed, with the machine the scenario names.
-///
-/// # Panics
-///
-/// Panics when no machine is known for the scenario (a programming error).
-fn scenario_runner(sc: &Scenario, seed: u64) -> Runner<ToyStore> {
-    assert!(is_toy(sc.name), "no machine for scenario {}", sc.name);
+/// The runner of one seed of a toy store scenario.
+fn toy_runner(sc: &Scenario, seed: u64) -> Runner<ToyStore> {
     let cfg = ToyConfig {
         bug: sc.toy_bug,
         seed,
@@ -1049,14 +1051,29 @@ fn scenario_runner(sc: &Scenario, seed: u64) -> Runner<ToyStore> {
     Runner::new(sc, seed, move |now, out| ToyStore::open(cfg, now, out))
 }
 
+/// The runner of one seed of a scenario of the real shard; its opening
+/// function is `Shard::open`. `None` when the scenario runs the toy store.
+fn shard_runner(sc: &Scenario, seed: u64) -> Option<Runner<Shard>> {
+    let cfg = sc.shard_config()?;
+    Some(Runner::new(sc, seed, move |now, out| {
+        Shard::open(cfg.clone(), now, out)
+    }))
+}
+
 /// Builds the scenario's machine and runs the seed once; returns the digest.
 pub fn run_seed(sc: &Scenario, seed: u64) -> Result<u32, Failure> {
-    scenario_runner(sc, seed).run()
+    match shard_runner(sc, seed) {
+        Some(mut runner) => runner.run(),
+        None => toy_runner(sc, seed).run(),
+    }
 }
 
 /// Runs the seed twice; different digests are a failure with INV-13.
 pub fn check_seed(sc: &Scenario, seed: u64) -> Result<(), Failure> {
-    check_with(|| scenario_runner(sc, seed))
+    match (shard_runner(sc, seed), shard_runner(sc, seed)) {
+        (Some(first), Some(second)) => check_pair(first, second),
+        _ => check_with(|| toy_runner(sc, seed)),
+    }
 }
 
 /// Builds two runners of one seed with `make` and checks them with `check_pair`.
@@ -1092,7 +1109,7 @@ mod tests {
     use emberkv_core::consts::{BLOCK, SEG_BASE};
 
     use super::*;
-    use crate::checker::CHECK_EVERY;
+    use crate::checker::{CHECK_EVERY, CHECK_FULL_EVERY};
     use crate::scenario::{scenario, Chance};
 
     const SEED: u64 = 11;
@@ -1632,6 +1649,22 @@ mod tests {
         let f = fail(Mode::Broken);
         assert_failure(&f, "INV-7", u64::from(CHECK_EVERY));
         assert_eq!(f.violation.detail, "INV-7: broken slot");
+    }
+
+    // T-2.6 review, finding 5: the structure is checked in full once more at
+    // the end of every seed, however few steps it has and however rare the
+    // periodic checks are.
+    #[test]
+    fn the_structure_is_checked_at_the_end_of_the_run() {
+        let sc = Scenario {
+            check_every: 1_000_000,
+            ..stats_sc()
+        };
+        assert!(u64::from(sc.steps) < u64::from(CHECK_FULL_EVERY));
+        assert!(runner(&sc, Mode::Stats).0.run().is_ok());
+        let f = runner(&sc, Mode::Broken).0.run().expect_err("INV-7");
+        assert_eq!(f.violation.inv, "INV-7");
+        assert!(f.step >= u64::from(sc.steps), "{f:?}");
     }
 
     // After the scenario's steps the runner keeps processing events until

@@ -5,6 +5,7 @@
 //! eviction from RAM (`sched`, `ram`), and `Shutdown` stops the shard at once.
 
 use crate::api::{Action, DiskView, Event, Machine, Phase, Response, ShardConfig};
+use crate::check;
 use crate::consts::{RAM_SEGS_MIN, RAM_SEG_BASE, SEG_ID_BITS};
 use crate::index::Index;
 use crate::ops::{Ghost, KeyLocks};
@@ -148,9 +149,14 @@ impl Shard {
         }
     }
 
-    /// Checks the structural invariants; filled in by T-2.6.
-    pub fn check_invariants(&self, _disk: &dyn DiskView) -> Result<(), String> {
-        Ok(())
+    /// Checks the structural invariants, reading every record whole (`check.rs`).
+    pub fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String> {
+        check::check_invariants(self, disk)
+    }
+
+    /// The same invariants, reading only the header and key of each record (`check.rs`).
+    pub fn check_quick(&self, disk: &dyn DiskView) -> Result<(), String> {
+        check::check_quick(self, disk)
     }
 
     /// Current lifecycle stage.
@@ -190,6 +196,10 @@ impl Machine for Shard {
 
     fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String> {
         Shard::check_invariants(self, disk)
+    }
+
+    fn check_quick(&self, disk: &dyn DiskView) -> Result<(), String> {
+        Shard::check_quick(self, disk)
     }
 
     fn phase(&self) -> Phase {
@@ -234,8 +244,11 @@ pub(crate) mod testkit {
     }
 
     /// A shard driven through `Machine`, one request at a time.
-    // Stand-in for the T-1.8 `Harness`, which is not on this branch; the
-    // multi-event tests through `Harness` in `crates/emberkv-sim/tests/` come with T-2.6.
+    //
+    // The tests that need only replies run through `Harness` in
+    // `crates/emberkv-sim/tests/stage2_ops.rs`. `Rig` stays for the ones that read
+    // private state (`index`, `segs`, `locks`, the queues) or call `handle` without
+    // `tick` (`req_no_tick`), which a `Harness` round does not allow.
     pub struct Rig {
         pub shard: Shard,
         pub now: Time,
@@ -566,28 +579,7 @@ mod tests {
         assert_eq!(rig.shard.index.used_slots(), 0);
     }
 
-    // Acceptance 13, the other side: without a later request the clock at 1005
-    // is store time, and the record is still live.
-    #[test]
-    fn store_time_follows_the_clock_when_it_has_not_gone_back() {
-        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
-        rig.now = at(1000);
-        assert_eq!(rig.put(b"k", b"v", 10), Response::Ok);
-        rig.now = at(1005);
-        assert_eq!(rig.get(b"k"), Response::Value(b"v".to_vec()));
-    }
-
-    #[test]
-    fn a_put_after_the_clock_went_back_expires_from_store_time() {
-        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
-        rig.now = at(2000);
-        assert_eq!(rig.get(b"x"), Response::NotFound);
-        // Store time stays 2000, so the record expires at 2010, not 1510.
-        rig.now = at(1500);
-        assert_eq!(rig.put(b"k", b"v", 10), Response::Ok);
-        rig.now = at(2009);
-        assert_eq!(rig.get(b"k"), Response::Value(b"v".to_vec()));
-        rig.now = at(2010);
-        assert_eq!(rig.get(b"k"), Response::NotFound);
-    }
+    // The tests of store time that read no private state, and the ones of PUT, GET,
+    // DELETE, TTL and limits that need only replies, are in
+    // `crates/emberkv-sim/tests/stage2_ops.rs`, through `Harness`.
 }
