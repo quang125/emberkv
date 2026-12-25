@@ -2134,11 +2134,11 @@ mod cold_tests {
         assert_eq!(rig.shard.check_quick(&rig.disk), Ok(()));
         assert_eq!(rig.shard.check_invariants(&rig.disk), Ok(()));
         rig.shard.urgent_evict_failed = Some(
-            "INV-?: urgent eviction picked a victim, yet cache PUT was refused with ERR_FULL for lack of RAM".to_string(),
+            "INV-23: urgent eviction picked a victim, yet cache PUT was refused with ERR_FULL for lack of RAM".to_string(),
         );
-        assert_both(&rig, "INV-?");
+        assert_both(&rig, "INV-23");
         // Also reported while Booting.
         rig.shard.phase = Phase::Booting;
-        assert_both(&rig, "INV-?");
+        assert_both(&rig, "INV-23");
     }
 }

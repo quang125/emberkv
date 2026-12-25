@@ -672,16 +672,22 @@ const BURST_HOT_KEYS_MIN: u32 = 3000;
 /// finding 2): SSD machine with `ram_segs = 32`, mixed small and large values
 /// (some segments hold more than 256 records, the tick budget), hot reads on
 /// the durable class so hot copies go home, 1 to 3 crashes, and no injected
-/// read faults.
+/// read faults. Connections stay open long enough (`close_conn = 1/2000`) that
+/// most durable PUTs are acknowledged.
 ///
 /// Measured over seeds 0 to 23 with temporary counters in `emberkv-core`:
-/// emergency eviction of the cursor in 24/24 seeds (208 total, max 16; cursor
-/// recheck after `walk_cursor` in 2/24 seeds, 2 total), of a parked segment
-/// in 23/24 seeds (97 total, max 10), of a queued segment in 24/24 seeds
-/// (255 total, max 23); hot copies sent home in 15/24 seeds (1407 total,
-/// max 386); RAM turned over 3.7 to 4.4 times (mean 4.4); 1 to 3 crashes;
-/// `full_ssd` 0/24; RAM-exhaustion `ERR_FULL` 0/24; `ssd_reads_get` 16 130,
-/// `ssd_reads_verify` 29 024, `recover_verify_reads` 2863, `ram_to_hot` 70 338.
+/// durable PUTs acknowledged 170 984 / 233 715 (73.2%); emergency eviction of
+/// the cursor in 24/24 seeds (221 total, max 20; cursor on D0: 0/24; cursor
+/// recheck after `walk_cursor`: 0/24 in this sample, ~4% over 74 seeds per
+/// review), of a parked D0 segment in 24/24 seeds (131 total, max 16), of a
+/// queued `RAM_NEW` segment in 24/24 seeds (305 total, max 28), of a queued
+/// `RAM_HOT` segment in 9/24 seeds (9 total, max 1), of a queued D0 segment in
+/// 0/24 seeds (use `burst-fast` for queued D0 and cursor rechecks); RAM
+/// refusals (`urgent_victim == None`) in 1/24 seeds (15 total); hot copies sent
+/// home in 19/24 seeds (2827 total, max 331); RAM turned over 4.0 to 5.2 times
+/// (mean 4.6); 1 to 3 crashes; `full_ssd` 0/24; `ssd_reads_get` 14 509,
+/// `ssd_reads_verify` 30 626, `recover_verify_reads` 742 (9/24 seeds),
+/// `ram_to_hot` 73 980.
 fn burst() -> Scenario {
     Scenario {
         name: "burst",
@@ -701,6 +707,7 @@ fn burst() -> Scenario {
         value_max: 8192,
         value_small_pct: 20,
         value_small_max: 256,
+        close_conn: Chance { num: 1, den: 2_000 },
         keys_min: CACHE_RAM_KEYS_MIN - COLLIDE_KEYS_PER_CLASS,
         keys_per_class: BURST_KEYS_MAX - COLLIDE_KEYS_PER_CLASS,
         hot: Some(HotMode {
@@ -736,6 +743,39 @@ fn burst() -> Scenario {
     }
 }
 
+/// Companion to `burst` with the review's second parameter set (`io_lat` 10 to
+/// 90 us, up to 8192 keys per class, `hot.keys_min = 6000`), keeping
+/// `close_conn = 1/2000`. Shorter I/O latency leaves fewer uncommitted durable
+/// writes in flight when emergency eviction runs, reaching queued D0 segments,
+/// D0 cursors, and cursor rechecks after `walk_cursor`. Kept alongside `burst`
+/// because queued `RAM_HOT` segments and hot copies sent home drop to 0/24 here.
+///
+/// Measured over seeds 0 to 23 with temporary counters in `emberkv-core`:
+/// durable PUTs acknowledged 166 200 / 181 002 (91.8%); emergency eviction of
+/// the cursor in 24/24 seeds (179 total, max 24; cursor on D0: 12/24, 24 total;
+/// cursor recheck after `walk_cursor`: 10/24 seeds, 14 total, max 3), of a
+/// parked D0 segment in 23/24 seeds (64 total, max 7), of a queued `RAM_NEW`
+/// segment in 24/24 seeds (109 total, max 10), of a queued `RAM_HOT` segment in
+/// 0/24 seeds, of a queued D0 segment in 3/24 seeds (4 total, max 2); RAM
+/// refusals 0/24; hot copies sent home 0/24; RAM turned over 2.6 to 4.7 times
+/// (mean 3.6); 1 to 3 crashes; `full_ssd` 0/24; `ssd_reads_get` 6366,
+/// `ssd_reads_verify` 21 827, `recover_verify_reads` 133 (6/24 seeds),
+/// `ram_to_hot` 47 669.
+fn burst_fast() -> Scenario {
+    let base = burst();
+    Scenario {
+        name: "burst-fast",
+        io_lat_min_ns: 10_000,
+        io_lat_max_ns: 90_000,
+        keys_per_class: COLD_READ_KEYS_MAX - COLLIDE_KEYS_PER_CLASS,
+        hot: base.hot.map(|h| HotMode {
+            keys_min: COLD_READ_HOT_KEYS_MIN,
+            ..h
+        }),
+        ..base
+    }
+}
+
 /// Every scenario, in the order `scenario_names` lists them.
 const SCENARIOS: &[fn() -> Scenario] = &[
     toy,
@@ -748,6 +788,7 @@ const SCENARIOS: &[fn() -> Scenario] = &[
     durable_basic,
     cold_read,
     burst,
+    burst_fast,
 ];
 
 /// The scenario called `name`, if there is one.
@@ -787,7 +828,8 @@ mod tests {
                 "cache-ram",
                 "durable-basic",
                 "cold-read",
-                "burst"
+                "burst",
+                "burst-fast",
             ]
         );
     }
@@ -964,9 +1006,9 @@ mod tests {
                 < u64::from(s.clock_jump.num) * u64::from(h.clock_jump.den)
         );
         assert!(h.clock_jump_max_s > 0 && h.clock_jump_max_s < s.ttl_max_s);
-        // Only the scenarios with the mode have it: `cache-ram`, `cold-read` and `burst`.
+        // Only the scenarios with the mode have it: `cache-ram`, `cold-read`, `burst`, and `burst-fast`.
         for name in scenario_names() {
-            if !["cache-ram", "cold-read", "burst"].contains(&name) {
+            if !["cache-ram", "cold-read", "burst", "burst-fast"].contains(&name) {
                 assert_eq!(scenario(name).expect("exists").hot, None, "{name}");
             }
         }
@@ -1030,7 +1072,7 @@ mod tests {
         // turn `Trim` into a no-op.
         for name in scenario_names() {
             let other = scenario(name).expect("exists");
-            if !["durable-basic", "cold-read", "burst"].contains(&name) {
+            if !["durable-basic", "cold-read", "burst", "burst-fast"].contains(&name) {
                 assert_eq!(other.durable, None, "{name}");
                 assert_eq!(other.trim_noop, Chance::NEVER, "{name}");
             }
@@ -1108,6 +1150,7 @@ mod tests {
                 ssd_segs: 256
             }
         );
+        assert_eq!(s.close_conn, Chance { num: 1, den: 2_000 });
         assert!(s.put_pct > s.get_pct);
         assert!(s.value_small_pct > 0 && s.value_small_pct < 100);
         assert!(s.value_small_max < s.value_min);
@@ -1119,10 +1162,28 @@ mod tests {
         assert!(s.checks_durable_puts());
         // All older scenarios keep single-event stepping.
         for name in scenario_names() {
-            if name != "burst" {
+            if !["burst", "burst-fast"].contains(&name) {
                 assert_eq!(scenario(name).expect("exists").batch_max, 1, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn burst_fast_parameters() {
+        let b = scenario("burst").expect("burst exists");
+        let s = scenario("burst-fast").expect("burst-fast exists");
+        assert_eq!(s.name, "burst-fast");
+        assert_eq!(s.batch_max, b.batch_max);
+        assert_eq!(s.close_conn, Chance { num: 1, den: 2_000 });
+        assert_eq!((s.io_lat_min_ns, s.io_lat_max_ns), (10_000, 90_000));
+        assert_eq!(s.keys_per_class + COLLIDE_KEYS_PER_CLASS, 8192);
+        let h = s.hot.expect("hot mode");
+        assert_eq!(h.keys_min, 6000);
+        assert_eq!(s.machine, b.machine);
+        assert_eq!(s.durable, b.durable);
+        assert!(!s.injects_read_faults());
+        assert_eq!(s.read_slow, Chance::NEVER);
+        assert!(s.checks_durable_puts());
     }
 
     #[test]

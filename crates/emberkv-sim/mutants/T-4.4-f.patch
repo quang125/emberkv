@@ -1,6 +1,6 @@
 # scenario: burst
 # seeds: 1000
-# expect: INV-?
+# expect: INV-23
 diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
 index db00eee..e2e0fc7 100644
 --- a/crates/emberkv-core/src/ram.rs

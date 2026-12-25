@@ -140,7 +140,7 @@ for patch in "${PATCHES[@]}"; do
 
     scenario="$(sed -n '1s/^# scenario: \([a-z0-9-][a-z0-9-]*\)$/\1/p' "$patch")"
     seeds="$(sed -n '2s/^# seeds: \([0-9][0-9]*\)$/\1/p' "$patch")"
-    expect="$(sed -n '3s/^# expect: \(\(INV-\([0-9][0-9]*\|?\)\|[A-Z][A-Z]*\)\(, \(INV-\([0-9][0-9]*\|?\)\|[A-Z][A-Z]*\)\)*\)$/\1/p' "$patch")"
+    expect="$(sed -n '3s/^# expect: \(\(INV-[0-9][0-9]*\|[A-Z][A-Z]*\)\(, \(INV-[0-9][0-9]*\|[A-Z][A-Z]*\)\)*\)$/\1/p' "$patch")"
     if [ -z "$scenario" ] || [ -z "$seeds" ] || [ -z "$expect" ]; then
         fail "$name" "the first three lines are not '# scenario: <name>', '# seeds: <n>' and '# expect: <INV-a>[, <INV-b>]'"
         continue
