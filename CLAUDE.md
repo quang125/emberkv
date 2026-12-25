@@ -1,5 +1,5 @@
 # CLAUDE.md
 
-Luật của repo nằm ở `AGENTS.md`. Đọc file đó trước khi làm bất cứ việc gì và tuân theo toàn bộ.
+The rules of the repo are in `AGENTS.md`. Read that file before doing anything else and follow all of it.
 
-File này chỉ tồn tại để các công cụ đọc `CLAUDE.md` tìm được `AGENTS.md`. Không thêm luật vào đây.
+This file exists only so that tools that read `CLAUDE.md` can find `AGENTS.md`. Do not add rules here.

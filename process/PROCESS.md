@@ -1,255 +1,255 @@
-# Quy trình làm việc
+# Working process
 
-Quy trình này dành cho một người làm cùng một agent viết code. Nó giữ sáu ý của các framework AI-SDLC nặng và bỏ phần còn lại.
+This process is for one human working with one coding agent. It keeps six ideas from the heavy AI-SDLC frameworks and drops the rest.
 
-| Ý giữ lại | Dạng dùng ở đây |
+| Idea kept | Form used here |
 |---|---|
-| File luật mỏng, tài liệu dày nạp theo nhu cầu | `AGENTS.md` ngắn; tài liệu trong `docs/` chỉ nạp khi việc cần |
-| Luật và bất biến có ID ổn định | `R1` đến `R12`, `INV-n`, `T-N.x`, `D-n`, `BUG-n`, `H1` đến `H8` |
-| Agent phán đoán, máy kiểm chứng | Cổng là script: build, lint, test, mô phỏng |
-| Kiểm bằng mắt mới | Phiên review tách khỏi phiên viết |
-| Mọi thay đổi có nguồn gốc | Luật R1 |
-| Lệch thì ghi lại, không giấu | Luật R2 và nhật ký quyết định |
+| A thin rules file, thick documents loaded on demand | A short `AGENTS.md`; documents in `docs/` are loaded only when a task needs them |
+| Rules and invariants with stable IDs | `R1` to `R12`, `INV-n`, `T-N.x`, `D-n`, `BUG-n`, `H1` to `H8` |
+| The agent judges, the machine verifies | Gates are scripts: build, lint, test, simulation |
+| Checking with fresh eyes | The review session is separate from the writing session |
+| Every change has a source | Rule R1 |
+| Deviations are recorded, not hidden | Rule R2 and the decision log |
 
-Không có: PRD, user story, sprint, duyệt tay từng việc, vai PM hay QA.
+Not included: PRD, user stories, sprints, manual approval of each task, PM or QA roles.
 
-## 1. Vai trò
+## 1. Roles
 
-| Ai | Làm gì | Không làm gì |
+| Who | Does | Does not |
 |---|---|---|
-| Người | Mở và đóng chặng. Duyệt spec chặng. Duyệt quyết định `D-n`. Đọc lại phần lõi khi đóng chặng. | Không cần đọc từng dòng code. |
-| Agent viết | Làm từng việc `T-N.x`: code, test, cập nhật `STATE.md`. | Không tự mở chặng, không tự duyệt `D-n`, không review việc của chính mình. |
-| Agent review | Phiên mới. So diff với spec và bất biến, viết báo cáo, ghi kết luận vào dòng của việc trong `STATE.md`. | Không sửa code. Không sửa file nào ngoài hai file đó. |
-| Máy | Chạy cổng. Kết quả của máy thắng mọi lời khẳng định. | |
+| The human | Opens and closes stages. Approves stage specs. Approves decisions `D-n`. Rereads the core parts when a stage closes. | Does not need to read every line of code. |
+| Writing agent | Does each task `T-N.x`: code, tests, updates `STATE.md`. | Does not open stages, does not approve `D-n`, does not review its own tasks. |
+| Review agent | A new session. Compares the diff with the spec and invariants, writes a report, records the verdict on the task's line in `STATE.md`. | Does not edit code. Does not edit any file other than those two. |
+| The machine | Runs the gates. The machine's result beats any claim. | |
 
-## 2. File và ID
+## 2. Files and IDs
 
-| File | Chứa gì | Đổi khi nào |
+| File | Contains | Changes when |
 |---|---|---|
-| `AGENTS.md` | Luật luôn nạp | Chỉ khi người yêu cầu |
-| `docs/STATE.md` | Chặng đang mở, trạng thái việc, bug, câu hỏi mở, bộ đếm ID | Cuối mỗi việc, và ở mỗi bước quy trình do người ra lệnh |
-| `docs/design.md` | Thiết kế tổng thể và lý do | Khi có `D-n` đổi hướng |
-| `docs/architecture.md`, `formats.md`, `protocol.md`, `sim.md` | Thiết kế chi tiết | Cùng commit với code làm lệch nó, sau khi `D-n` được duyệt |
-| `docs/invariants.md` | Bất biến `INV-n` và test kiểm nó | Khi thêm test hoặc thêm bất biến |
-| `docs/decisions.md` | Nhật ký `D-n` | Mỗi lần chọn khác tài liệu |
-| `docs/roadmap.md` | Thứ tự chặng, cổng, giả thuyết | Khi đóng chặng |
-| `docs/stages/stage-N.md` | Spec và danh sách việc của chặng N | Khi mở chặng N, khi tách việc, và khi người đồng ý sửa spec (mục 10) |
-| `docs/bugs/BUG-n.md` | Một bug | Khi mở và khi đóng bug |
-| `docs/reports/stage-N-close.md` | Báo cáo đóng chặng | Khi đóng chặng |
-| `docs/reports/review-T-N.x.md` | Báo cáo review | Sau mỗi review |
+| `AGENTS.md` | The always-loaded rules | Only when the human asks |
+| `docs/STATE.md` | Open stage, task status, bugs, open questions, ID counters | At the end of each task, and at each process step the human orders |
+| `docs/design.md` | The overall design and the reasons | When a `D-n` changes direction |
+| `docs/architecture.md`, `formats.md`, `protocol.md`, `sim.md` | The detailed design | In the same commit as the code that makes it deviate, after the `D-n` is approved |
+| `docs/invariants.md` | The invariants `INV-n` and the tests that check them | When a test or an invariant is added |
+| `docs/decisions.md` | The `D-n` log | Every time something other than the documents is chosen |
+| `docs/roadmap.md` | Stage order, gates, hypotheses | When a stage closes |
+| `docs/stages/stage-N.md` | The spec and task list of stage N | When stage N opens, when a task is split, and when the human agrees to a spec fix (section 10) |
+| `docs/bugs/BUG-n.md` | One bug | When the bug is opened and when it is closed |
+| `docs/reports/stage-N-close.md` | The stage closing report | When the stage closes |
+| `docs/reports/review-T-N.x.md` | The review report | After each review |
 
-ID không bao giờ đổi và không dùng lại. Số kế tiếp của `BUG` và `D` nằm trong `docs/STATE.md`. ID của luật và của giả thuyết viết không gạch nối: `R1` đến `R12`, `H1` đến `H8`.
+IDs never change and are never reused. The next numbers for `BUG` and `D` are in `docs/STATE.md`. IDs of rules and hypotheses are written without a hyphen: `R1` to `R12`, `H1` to `H8`.
 
-## 3. Cổng
+## 3. Gates
 
-Cổng là lệnh. Agent chạy lệnh, dán phần cuối của kết quả vào câu trả lời, và không tự kết luận thay cho lệnh.
+A gate is a command. The agent runs the command, pastes the tail of its output into its answer, and does not draw its own conclusion in place of the command.
 
-| Cổng | Lệnh | Gồm | Khi nào |
+| Gate | Command | Includes | When |
 |---|---|---|---|
-| Kiểm nhanh | `scripts/check.sh` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `scripts/lint-core.sh` | Trước mỗi commit |
-| Mô phỏng nhanh | `scripts/sim.sh quick` | 200 seed của kịch bản mặc định, có tiêm lỗi, rồi mọi seed trong `regressions.txt` | Trước mỗi commit, từ chặng 0 (ở chặng 0 chỉ chạy `--regressions`) |
-| Mô phỏng đủ | `scripts/sim.sh full` | Mọi dòng `sim-full` ở mục "Cổng chặng" của spec chặng đang mở, rồi mọi seed trong `regressions.txt` | Khi đóng chặng |
-| Lỗi cấy | `scripts/mutants.sh <T-N.x>` hoặc `scripts/mutants.sh all` | Áp từng file vá lỗi cấy lên một bản sao tạm của repo, rồi chạy mô phỏng. Mô phỏng phải bắt được từng lỗi | Ở việc tạo lỗi cấy; `all` khi đóng chặng. Từ chặng 2 |
-| Đo | `scripts/bench.sh <tên>` | Phép đo của giả thuyết `Hn` | Khi đóng chặng có giả thuyết |
+| Quick check | `scripts/check.sh` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `scripts/lint-core.sh` | Before every commit |
+| Quick simulation | `scripts/sim.sh quick` | 200 seeds of the default scenario, with fault injection, then every seed in `regressions.txt` | Before every commit, from stage 0 (in stage 0 it runs only `--regressions`) |
+| Full simulation | `scripts/sim.sh full` | Every `sim-full` line in the "Stage gates" section of the open stage's spec, then every seed in `regressions.txt` | When closing a stage |
+| Planted bugs | `scripts/mutants.sh <T-N.x>` or `scripts/mutants.sh all` | Applies each planted-bug patch file to a temporary copy of the repo, then runs the simulation. The simulation must catch every bug | In the task that creates the planted bug; `all` when closing a stage. From stage 2 |
+| Measurement | `scripts/bench.sh <name>` | The measurement of hypothesis `Hn` | When closing a stage that has hypotheses |
 
-Hợp đồng của `scripts/sim.sh` nằm ở `docs/sim.md` mục 7. Hợp đồng của lỗi cấy và của `scripts/mutants.sh` nằm ở `docs/sim.md` mục 10.
+The contract of `scripts/sim.sh` is in `docs/sim.md` section 7. The contract of planted bugs and of `scripts/mutants.sh` is in `docs/sim.md` section 10.
 
-Quy tắc của cổng:
+Rules of the gates:
 
-- Cổng trượt thì sửa nguyên nhân. Không sửa cổng.
-- Một test bị coi là sai thì phải có `D-n` trước khi đổi nó. Riêng khi cái sai nằm ở tiêu chí nghiệm thu của spec thì theo mục 10.3.
-- Seed làm mô phỏng trượt được chép vào `crates/emberkv-sim/regressions.txt` và ở lại đó mãi. Agent chép seed trong commit sửa lỗi. Seed của kịch bản `toy-*` và của lỗi cấy không được đưa vào file này.
-- Kết quả đo ghi kèm cấu hình máy, lệnh đã chạy và commit.
-- `scripts/bench.sh` chỉ in số đo được, không tự so với ngưỡng. Việc so với ngưỡng nằm ở báo cáo đóng chặng (mục 5).
-- Cổng chạy lâu được chạy nền (mục 10.4).
+- If a gate fails, fix the cause. Do not fix the gate.
+- If a test is considered wrong, a `D-n` is needed before changing it. When the error is in the acceptance criteria of the spec, follow section 10.3 instead.
+- A seed that made the simulation fail is copied into `crates/emberkv-sim/regressions.txt` and stays there forever. The agent copies the seed in the fix commit. Seeds of `toy-*` scenarios and of planted bugs must not be put in this file.
+- A measurement result is recorded together with the machine configuration, the command that was run and the commit.
+- `scripts/bench.sh` only prints the measured numbers; it does not compare them with a threshold itself. The comparison with the threshold belongs in the stage closing report (section 5).
+- Long-running gates run in the background (section 10.4).
 
-## 4. Vòng lặp
+## 4. Loops
 
-### 4.1 Vòng lặp của một chặng
+### 4.1 The loop of a stage
 
-1. **Mở chặng.** Người nói "mở chặng N". Agent so spec chặng với code đang có, viết phần bổ sung vào spec dưới dạng đề xuất, và hỏi mọi điểm chưa rõ. Người trả lời rồi nói "duyệt spec chặng N". Agent áp câu trả lời, đặt spec là `ĐÃ DUYỆT`, ghi chặng và danh sách việc vào `STATE.md`.
-2. **Làm từng việc.** Theo vòng lặp ở 4.2, đúng thứ tự trong spec trừ khi spec ghi được làm song song.
-3. **Review.** Mỗi việc có nhãn `**Review:** bắt buộc` trong spec phải qua một phiên review mới trước khi sang `DONE`. Việc phụ thuộc nó chỉ bắt đầu sau đó.
-4. **Đóng chặng.** Người nói "đóng chặng N". Agent chạy mô phỏng đủ, chạy lại lỗi cấy, chạy phép đo của chặng, và viết `docs/reports/stage-N-close.md`.
-5. **Người đọc lại.** Người đọc báo cáo và các file lõi mà báo cáo liệt kê. Hiểu được thì chặng mới đóng.
+1. **Open the stage.** The human says "open stage N". The agent compares the stage spec with the existing code, writes additions to the spec as a proposal, and asks about anything unclear. The human answers and then says "approve the spec of stage N". The agent applies the answers, sets the spec to `APPROVED`, and records the stage and the task list in `STATE.md`.
+2. **Do the tasks one by one.** Follow the loop in 4.2, in the order given in the spec unless the spec says they may run in parallel.
+3. **Review.** Every task labeled `**Review:** required` in the spec must pass a new review session before it moves to `DONE`. A task that depends on it starts only after that.
+4. **Close the stage.** The human says "close stage N". The agent runs the full simulation, reruns the planted bugs, runs the stage's measurements, and writes `docs/reports/stage-N-close.md`.
+5. **The human rereads.** The human reads the report and the core files that the report lists. The stage closes only once they understand it.
 
-### 4.2 Vòng lặp của một việc
+### 4.2 The loop of a task
 
-1. Nạp theo `AGENTS.md`. In dòng `Đã nạp: ...`.
-2. Đổi trạng thái việc sang `DOING` trong `STATE.md`.
-3. Viết test trước cho các tiêu chí nghiệm thu của việc. Test phải trượt vì chưa có code.
-4. Viết code cho tới khi test qua.
-5. Chạy `scripts/check.sh` và `scripts/sim.sh quick`.
-6. Tự soát theo danh sách ở mục 6.
-7. Ghi trạng thái mới của việc vào `STATE.md`: `REVIEW` nếu việc cần review, ngược lại `DONE`. Rồi commit theo luật R7. Trạng thái mới nằm ngay trong commit của việc.
-8. Báo cáo ngắn: đã làm gì, cổng ra sao, điều gì lệch spec (nếu có).
+1. Load according to `AGENTS.md`. Print the line `Loaded: ...`.
+2. Change the task's status to `DOING` in `STATE.md`.
+3. Write tests first for the task's acceptance criteria. The tests must fail because the code does not exist yet.
+4. Write code until the tests pass.
+5. Run `scripts/check.sh` and `scripts/sim.sh quick`.
+6. Self-check against the list in section 6.
+7. Record the task's new status in `STATE.md`: `REVIEW` if the task needs review, otherwise `DONE`. Then commit according to rule R7. The new status goes in the task's own commit.
+8. Write a short report: what was done, how the gates came out, and what deviates from the spec (if anything).
 
-Phạm vi file của một việc là mục "Chạm file" của nó cộng danh sách "Luôn thuộc phạm vi của mọi việc" ở `AGENTS.md`. Cần sửa file ngoài hai nơi đó thì dừng và hỏi.
+The file scope of a task is its "Files touched" section plus the "Always in scope for every task" list in `AGENTS.md`. If a file outside those two places needs editing, stop and ask.
 
-`STATE.md` không ghi hash. Commit của một việc tra bằng `git log --oneline --grep='^T-N.x:'`.
+`STATE.md` records no hashes. Look up the commit of a task with `git log --oneline --grep='^T-N.x:'`.
 
-"Lệch spec" được phép báo ở bước 8 chỉ gồm hai loại nêu ở cuối mục 6. Mọi lệch khác phải dừng trước khi commit.
+The "deviation from the spec" that may be reported at step 8 consists only of the two kinds named at the end of section 6. Any other deviation must stop work before the commit.
 
-Việc quá lớn cho một phiên thì dừng ở bước 2 và đề xuất cách tách. Không tự tách. Thủ tục tách ở mục 10.1.
+A task too large for one session stops at step 2 and proposes how to split it. The agent does not split it on its own. The splitting procedure is in section 10.1.
 
-Các việc đầu của chặng 0 chạy khi chưa có cổng. Ngoại lệ của chúng ghi ở `docs/stages/stage-0.md`, mục "Ngoại lệ của chặng 0".
+The first tasks of stage 0 run before the gates exist. Their exceptions are in `docs/stages/stage-0.md`, in the section "Exceptions for stage 0".
 
-## 5. Lệnh của người, chi tiết
+## 5. The human's commands, in detail
 
-### "mở chặng N"
+### "open stage N" ("mở chặng N")
 
-1. Kiểm `STATE.md`: chặng trước phải đã đóng.
-2. Đọc `docs/stages/stage-N.md` và các mục tài liệu nó trỏ tới.
-3. Đọc code hiện có ở các crate mà chặng sẽ chạm.
-4. Viết phần bổ sung vào `docs/stages/stage-N.md` dưới dạng đề xuất: sửa chỗ spec không còn khớp code, thêm chỗ spec thiếu. Spec có đề xuất chưa duyệt thì dòng trạng thái của nó ghi `NHÁP`. Chưa commit; người xem đề xuất bằng `git diff docs/stages/stage-N.md`.
-5. Liệt kê câu hỏi cần người quyết. Không viết code. Chờ người trả lời.
+1. Check `STATE.md`: the previous stage must already be closed.
+2. Read `docs/stages/stage-N.md` and the document sections it points to.
+3. Read the existing code in the crates that the stage will touch.
+4. Write additions into `docs/stages/stage-N.md` as a proposal: fix places where the spec no longer matches the code, add places where the spec is missing something. A spec with an unapproved proposal has the status line `DRAFT`. Do not commit yet; the human views the proposal with `git diff docs/stages/stage-N.md`.
+5. List the questions the human must decide. Write no code. Wait for the human's answers.
 
-Từ chặng 4 trở đi, spec trong gói ban đầu mới ở mức "làm gì và nghiệm thu thế nào". Ở bước 4, agent phải viết thêm cho mỗi việc hai mục "Chạm file" và "Hợp đồng". Tiêu chí nghiệm thu đã có sẵn trong spec.
+From stage 4 onward, the specs in the original package are only at the level of "what to do and how to accept it". At step 4 the agent must also write, for each task, the two sections "Files touched" and "Contract". The acceptance criteria are already in the spec.
 
-### "duyệt spec chặng N"
+### "approve the spec of stage N" ("duyệt spec chặng N")
 
-Dùng sau khi người đã trả lời các câu hỏi của bước mở chặng.
+Used after the human has answered the questions of the stage-opening step.
 
-1. Áp các câu trả lời của người vào `docs/stages/stage-N.md`.
-2. Đặt dòng trạng thái của spec thành "Trạng thái spec: ĐÃ DUYỆT".
-3. Trong `STATE.md`: đặt ô "Chặng đang mở" là N, ghi danh sách việc của chặng, tất cả ở `TODO`.
+1. Apply the human's answers to `docs/stages/stage-N.md`.
+2. Set the status line of the spec to "Spec status: APPROVED".
+3. In `STATE.md`: set the "Open stage" cell to N and record the stage's task list, all at `TODO`.
 4. Commit `stage-N: open`.
 
-### "làm T-N.x"
+### "do T-N.x" ("làm T-N.x")
 
-Theo vòng lặp 4.2. Chỉ một việc mỗi lần.
+Follow loop 4.2. Only one task at a time.
 
 ### "review T-N.x"
 
-Chạy trong một phiên mới, không dùng lại phiên đã viết việc đó.
+Runs in a new session; do not reuse the session that wrote the task.
 
-1. Đọc spec của việc, các bất biến nó chạm, và diff của commit. Tìm commit bằng `git log --oneline --grep='^T-N.x:'`.
-2. Chạy lại cổng: `scripts/check.sh` và `scripts/sim.sh quick`. Việc của chặng 0 theo mục "Ngoại lệ của chặng 0" ở spec chặng đó.
-3. Viết `docs/reports/review-T-N.x.md` theo mẫu trong `process/TEMPLATES.md`. Mỗi phát hiện ghi mức: `CHẶN`, `NÊN SỬA`, `GHI CHÚ`.
-4. Cập nhật dòng của việc trong `docs/STATE.md`. Kết luận ĐẠT: chuyển việc sang `DONE`. Có `CHẶN`: chuyển về `DOING`.
-5. Commit hai file đó với message `review T-N.x: ĐẠT` hoặc `review T-N.x: CHẶN`.
+1. Read the task's spec, the invariants it touches, and the diff of the commit. Find the commit with `git log --oneline --grep='^T-N.x:'`.
+2. Rerun the gates: `scripts/check.sh` and `scripts/sim.sh quick`. Tasks of stage 0 follow the section "Exceptions for stage 0" in that stage's spec.
+3. Write `docs/reports/review-T-N.x.md` using the template in `process/TEMPLATES.md`. Each finding gets a level: `BLOCKER`, `SHOULD FIX`, `NOTE`.
+4. Update the task's line in `docs/STATE.md`. Verdict PASS: move the task to `DONE`. A `BLOCKER`: move it back to `DOING`.
+5. Commit those two files with the message `review T-N.x: PASS` or `review T-N.x: BLOCK`.
 
-Phiên review được sửa đúng hai file: báo cáo `docs/reports/review-T-N.x.md` và dòng của việc trong `docs/STATE.md`. Không sửa code.
+The review session may edit exactly two files: the report `docs/reports/review-T-N.x.md` and the task's line in `docs/STATE.md`. It does not edit code.
 
-Sửa sau review: phiên viết sửa các phát hiện `CHẶN`, commit `T-N.x: fix review <summary>`, và chuyển việc về `REVIEW` trong commit đó. Việc được review lại, chỉ trên diff mới. Lần review lại ghi tiếp vào cùng file báo cáo.
+Fix after review: the writing session fixes the `BLOCKER` findings, commits `T-N.x: fix review <summary>`, and moves the task back to `REVIEW` in that commit. The task is reviewed again, on the new diff only. A re-review is appended to the same report file.
 
-`NÊN SỬA`: người quyết sửa ngay hay ghi vào cột Ghi chú của việc; không chặn `DONE`. Sửa ngay thì cũng commit `T-N.x: fix review <summary>` và việc được review lại như trên.
+`SHOULD FIX`: the human decides whether to fix it now or record it in the task's Notes column; it does not block `DONE`. If it is fixed now, it is also committed as `T-N.x: fix review <summary>` and the task is reviewed again as above.
 
-### "đóng chặng N"
+### "close stage N" ("đóng chặng N")
 
-1. Kiểm mọi việc của chặng đều `DONE` hoặc `ĐÃ TÁCH`, không còn bug mức `CHẶN`.
-2. Chạy `scripts/check.sh`, `scripts/sim.sh full`, `scripts/mutants.sh all` (từ chặng 2), và phép đo của chặng. Lệnh chạy lâu thì theo mục 10.4.
-3. So code với tài liệu chi tiết. Chỗ nào lệch mà chưa có `D-n` thì liệt kê.
-4. Ghi cho mỗi giả thuyết của chặng một trong ba kết quả: `ĐẠT`, `TRƯỢT`, `CHƯA KẾT LUẬN` (kèm lý do).
-5. Viết `docs/reports/stage-N-close.md` theo mẫu.
-6. Chờ người xác nhận. Sau đó cập nhật `STATE.md` (ô "Chặng đã đóng"), thêm dòng vào `docs/roadmap.md` mục 6, commit `stage-N: close` trên `stage/N`, merge `--no-ff` `stage/N` vào `main`, và đặt thẻ `stage-N` trên commit merge đó (mục 8, D-20).
+1. Check that every task of the stage is `DONE` or `SPLIT` and that no `BLOCKER`-level bug remains.
+2. Run `scripts/check.sh`, `scripts/sim.sh full`, `scripts/mutants.sh all` (from stage 2), and the stage's measurements. For long-running commands, follow section 10.4.
+3. Compare the code with the detailed documents. List every deviation that has no `D-n` yet.
+4. Give each hypothesis of the stage one of three results: `MET`, `MISSED`, `INCONCLUSIVE` (with the reason).
+5. Write `docs/reports/stage-N-close.md` using the template.
+6. Wait for the human's confirmation. Then update `STATE.md` (the "Closed stage" cell), add a line to `docs/roadmap.md` section 6, commit `stage-N: close` on `stage/N`, merge `stage/N` into `main` with `--no-ff`, and put the tag `stage-N` on that merge commit (section 8, D-20).
 
-`TRƯỢT` và `CHƯA KẾT LUẬN` không chặn việc đóng chặng. Người ghi quyết định vào báo cáo đóng chặng: chấp nhận, hoặc mở `D-n`. Không đổi ngưỡng sau khi đã thấy số.
+`MISSED` and `INCONCLUSIVE` do not block closing the stage. The human records a decision in the stage closing report: accept it, or open a `D-n`. Thresholds are never changed after the numbers have been seen.
 
-File vá lỗi cấy không còn áp được thì làm mới nó, giữ nguyên ý của lỗi. Thay đổi đó nằm trong commit `stage-N: close`.
+If a planted-bug patch file can no longer be applied, refresh it and keep the intent of the bug unchanged. That change goes in the `stage-N: close` commit.
 
-### "báo bug ..."
+### "report bug ..." ("báo bug ...")
 
-1. Lấy số `BUG` kế tiếp trong `STATE.md` và tăng bộ đếm. Tạo `docs/bugs/BUG-n.md` theo mẫu. Ghi bug vào mục "Bug đang mở" của `STATE.md`. Mức `CHẶN` hay `THƯỜNG` do người đặt.
-2. Viết test tái hiện. Test phải trượt.
-3. Tìm nguyên nhân gốc. Ghi bất biến nào bị vi phạm.
-4. Sửa. Chạy cổng. Đổi trạng thái bug sang `ĐÃ SỬA` và gỡ nó khỏi mục "Bug đang mở". Commit với message `BUG-n: <summary>`, gồm cả test tái hiện.
+1. Take the next `BUG` number from `STATE.md` and increment the counter. Create `docs/bugs/BUG-n.md` from the template. Record the bug in the "Open bugs" section of `STATE.md`. The human sets the level `BLOCKER` or `NORMAL`.
+2. Write the reproducing test. The test must fail.
+3. Find the root cause. Record which invariant was violated.
+4. Fix it. Run the gates. Change the bug's status to `FIXED` and remove it from "Open bugs". Commit with the message `BUG-n: <summary>`, including the reproducing test.
 
-Bug do agent tự thấy thì theo mục 10.2.
+For a bug the agent finds on its own, follow section 10.2.
 
-### "đề xuất đổi ..."
+### "propose changing ..." ("đề xuất đổi ...")
 
-Xem mục 7.
+See section 7.
 
-### "tiếp tục"
+### "continue" ("tiếp tục")
 
-Đọc `STATE.md`, rồi chọn theo thứ tự:
+Read `STATE.md`, then choose in this order:
 
-- Có việc `DOING` thì làm tiếp việc đó. Việc bị review trả về thì đọc `docs/reports/review-T-N.x.md` trước. Có hai việc `DOING` thì sửa việc bị review trả về trước.
-- Không có việc `DOING` thì lấy việc `TODO` đầu tiên. Nếu việc `TODO` đầu tiên phụ thuộc một việc còn ở `REVIEW` thì dừng và nhắc người chạy P3.
-- Không còn việc `TODO` mà còn việc ở `REVIEW` thì nhắc người chạy P3.
-- Mọi việc đã `DONE` thì báo người rằng chặng sẵn sàng đóng.
+- If a task is `DOING`, continue that task. For a task sent back by a review, read `docs/reports/review-T-N.x.md` first. If two tasks are `DOING`, fix the one sent back by the review first.
+- If no task is `DOING`, take the first `TODO` task. If that first `TODO` task depends on a task still at `REVIEW`, stop and remind the human to run P3.
+- If no `TODO` task remains but a task is at `REVIEW`, remind the human to run P3.
+- If every task is `DONE`, tell the human that the stage is ready to close.
 
-## 6. Danh sách tự soát trước khi commit
+## 6. Self-check list before committing
 
-- Mọi tiêu chí nghiệm thu của việc đều có test tương ứng, hoặc có lệnh đã chạy theo quy tắc code chung ở dưới.
-- Mọi file đã sửa nằm trong "Chạm file" của việc hoặc trong danh sách "Luôn thuộc phạm vi của mọi việc" ở `AGENTS.md`.
-- Không có `unwrap()`, `expect()` hay `panic!` trên đường xử lý dữ liệu từ đĩa hoặc từ mạng. Dữ liệu ngoài luôn có thể sai.
-- Không có số ma thuật. Mỗi hằng số có tên và khai báo đúng một lần (`docs/formats.md` mục 1).
-- Mọi phép cộng, nhân trên độ dài và offset dùng phép toán có kiểm tràn.
-- Không còn `TODO` hay `FIXME` mà không kèm ID việc.
-- Không còn dòng `#[allow(dead_code)]` nào mang ID của chính việc này.
-- `emberkv-core` không phụ thuộc thứ bị cấm ở luật R4.
-- Tài liệu nào bị code làm lệch thì đã được sửa trong cùng commit, và có `D-n`.
-- `STATE.md` đã ghi trạng thái mới của việc.
+- Every acceptance criterion of the task has a matching test, or a command that was run under the general code rule below.
+- Every edited file is in the task's "Files touched" or in the "Always in scope for every task" list in `AGENTS.md`.
+- There is no `unwrap()`, `expect()` or `panic!` on a path that handles data from disk or from the network. External data can always be wrong.
+- There are no magic numbers. Every constant has a name and is declared exactly once (`docs/formats.md` section 1).
+- Every addition or multiplication on lengths and offsets uses an overflow-checked operation.
+- No `TODO` or `FIXME` remains without a task ID.
+- No `#[allow(dead_code)]` line remains that carries the ID of this very task.
+- `emberkv-core` does not depend on anything forbidden by rule R4.
+- Every document that the code made deviate has been fixed in the same commit, and has a `D-n`.
+- `STATE.md` records the task's new status.
 
-Quy tắc code chung, áp cho mọi việc:
+General code rules, applying to every task:
 
-- Mọi hàm và kiểu nêu trong "Hợp đồng" của một crate thư viện là `pub`, trong module `pub`. Mục chưa có nơi dùng vì việc dùng nó đến sau mà vẫn bị cảnh báo thì gắn `#[allow(dead_code)] // T-N.y`, với T-N.y là việc sẽ dùng nó; việc đó phải gỡ dòng này.
-- Thêm `is_empty`, `Default`, `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `Ord` cho kiểu trong hợp đồng để qua clippy hoặc để viết test không tính là lệch spec.
-- Tiêu chí dạng "N seed qua" và tiêu chí đo chạy bằng lệnh (`emberkv-sim --seeds 0..N --scenario …`, `scripts/bench.sh …`), không viết thành `cargo test`. Dòng cuối của lệnh được dán vào báo cáo việc.
-- Comment tiếng Việt trong các khối "Hợp đồng" là lời giải thích của spec; khi chép vào code thì viết lại bằng tiếng Anh (luật R10).
-- "Lệch spec" được phép báo sau khi làm chỉ gồm hai loại ở hai gạch đầu dòng đầu tiên của danh sách này. Mọi lệch khác phải dừng trước khi commit.
+- Every function and type named in the "Contract" of a library crate is `pub`, in a `pub` module. An item that has no user yet because its user comes later, and still draws a warning, gets `#[allow(dead_code)] // T-N.y`, where T-N.y is the task that will use it; that task must remove this line.
+- Adding `is_empty`, `Default`, `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `Ord` to a type in a contract, to pass clippy or to write tests, does not count as deviating from the spec.
+- Criteria of the form "N seeds pass" and measurement criteria are run as commands (`emberkv-sim --seeds 0..N --scenario …`, `scripts/bench.sh …`), not written as `cargo test`. The last line of the command is pasted into the task report.
+- Comments in "Contract" blocks are written in English and are copied into code as they are (rule R10).
+- The "deviation from the spec" that may be reported after the work consists only of the two kinds in the first two bullets of this list. Any other deviation must stop work before the commit.
 
-## 7. Khi cần làm khác tài liệu
+## 7. When something other than the documents is needed
 
-Tài liệu sẽ có chỗ sai. Khi gặp, không lặng lẽ làm khác, cũng không cố làm theo điều sai.
+The documents will have mistakes. When you meet one, do not quietly do something else, and do not try to follow what is wrong.
 
-1. Dừng việc đang làm.
-2. Viết một mục `D-n` trong `docs/decisions.md` ở trạng thái `ĐỀ XUẤT`: bối cảnh, phương án, phương án được đề nghị, cái giá, tài liệu và bất biến bị ảnh hưởng.
-3. Hỏi người. Chờ.
-4. Được duyệt thì đổi trạng thái sang `ĐÃ DUYỆT`, sửa tài liệu bị ảnh hưởng, rồi làm tiếp. Bị bác thì đổi sang `BÁC` và làm theo tài liệu.
+1. Stop the current work.
+2. Write a `D-n` entry in `docs/decisions.md` with status `PROPOSED`: context, options, the recommended option, cost, the documents and invariants affected.
+3. Ask the human. Wait.
+4. If approved, change the status to `APPROVED`, fix the affected documents, and carry on. If rejected, change it to `REJECTED` and follow the documents.
 
-Thay đổi theo một `D-n` đã duyệt nằm trong commit của việc đang làm. Khi nó không nằm trong một việc thì commit riêng với tiền tố `D-n:`.
+A change made under an approved `D-n` goes in the commit of the current task. When it is not part of any task, it gets its own commit with the prefix `D-n:`.
 
-Bốn loại thay đổi luôn cần `D-n`, kể cả khi nhỏ: định dạng trên đĩa, giao thức mạng, một bất biến, và thư viện ngoài.
+Four kinds of change always need a `D-n`, even when small: the on-disk format, the network protocol, an invariant, and external libraries.
 
-Sửa spec chặng mà không chạm bốn loại đó thì không cần `D-n`. Thủ tục ở mục 10.3.
+Fixing a stage spec without touching those four kinds needs no `D-n`. The procedure is in section 10.3.
 
 ## 8. Git
 
-Theo D-20:
+Following D-20:
 
-- `main` chỉ nhận chặng đã đóng: mỗi chặng một commit merge `--no-ff` từ `stage/N`. Không commit thẳng vào `main`.
-- Mỗi chặng có một nhánh tích hợp `stage/N`, tách từ `main` khi mở chặng. Commit quy trình của chặng (`stage-N: open`, `stage-N: close`, `docs: …`) nằm trên `stage/N`.
-- Mỗi việc làm trên nhánh `task/T-N.x` tách từ `stage/N`. Nhánh này chứa commit code của việc (một commit, luật R7), commit review và commit sửa sau review. Khi cổng qua và, nếu việc cần review, review `ĐẠT`, nhánh việc được rebase lên đầu `stage/N` rồi merge `--no-ff` vào `stage/N` với message `merge task/T-N.x`.
-- Bug làm trên `bug/BUG-n`, quyết định không nằm trong việc nào làm trên `decision/D-n`, merge vào `stage/N` theo cùng cách.
-- Tiền tố của mọi loại commit theo bảng ở luật R7 trong `AGENTS.md`. Message của commit merge không bắt đầu bằng tiền tố của việc.
-- Không `git push --force`, không sửa lịch sử của `main` và `stage/N`, không xoá nhánh khi chưa hỏi. Rebase chỉ dùng cho nhánh việc chưa merge.
-- Thẻ `stage-N` do agent đặt trên commit merge `stage/N` vào `main`.
-- Không commit file sinh ra khi build, file dữ liệu thử, hay file trace tải về. `.gitignore` lo việc này từ chặng 0. `Cargo.lock` được commit.
+- `main` receives only closed stages: one `--no-ff` merge commit per stage from `stage/N`. No direct commits to `main`.
+- Each stage has an integration branch `stage/N`, branched from `main` when the stage opens. The stage's process commits (`stage-N: open`, `stage-N: close`, `docs: …`) go on `stage/N`.
+- Each task is done on a branch `task/T-N.x` branched from `stage/N`. This branch holds the task's code commit (one commit, rule R7), the review commit and the fix commit after review. When the gates pass and, if the task needs review, the review is `PASS`, the task branch is rebased onto the head of `stage/N` and then merged into `stage/N` with `--no-ff` and the message `merge task/T-N.x`.
+- A bug is done on `bug/BUG-n`, and a decision that is not part of any task on `decision/D-n`, merged into `stage/N` the same way.
+- The prefix of every kind of commit follows the table under rule R7 in `AGENTS.md`. The message of a merge commit does not start with a task prefix.
+- No `git push --force`, no rewriting the history of `main` and `stage/N`, no deleting a branch without asking. Rebase is used only for task branches that are not yet merged.
+- The tag `stage-N` is placed by the agent on the commit that merges `stage/N` into `main`.
+- Do not commit build output, test data files, or downloaded trace files. `.gitignore` takes care of this from stage 0. `Cargo.lock` is committed.
 
-## 9. Điều quy trình này cố ý không có
+## 9. What this process deliberately does not have
 
-- Không có bước duyệt tay cho từng việc. Cổng máy thay cho nó.
-- Không có tài liệu yêu cầu nghiệp vụ. "Yêu cầu" là `docs/design.md` cùng các giả thuyết `H1` đến `H8`.
-- Không có nhiều vai agent. Chỉ có phiên viết và phiên review.
+- No manual approval step for each task. The machine gate takes its place.
+- No business requirements document. The "requirements" are `docs/design.md` together with the hypotheses `H1` to `H8`.
+- No multiple agent roles. There is only the writing session and the review session.
 
-## 10. Năm tình huống ngoài vòng lặp
+## 10. Five situations outside the loops
 
-Năm tình huống sau nằm ngoài hai vòng lặp ở mục 4. Mỗi tình huống có một lối ra cố định.
+The following five situations lie outside the two loops in section 4. Each has a fixed way out.
 
-### 10.1 Tách việc
+### 10.1 Splitting a task
 
-Việc quá lớn cho một phiên thì agent dừng và đề xuất cách tách (mục 4.2). Sau khi người đồng ý:
+If a task is too large for one session, the agent stops and proposes how to split it (section 4.2). After the human agrees:
 
-- Agent sửa spec và `STATE.md` trong một commit `stage-N: split T-N.x`.
-- Việc mới mang số kế tiếp chưa dùng của chặng.
-- ID cũ ghi `ĐÃ TÁCH`. Trong `STATE.md` đó là trạng thái của dòng cũ. Trong spec, mục của ID cũ chỉ còn một dòng ghi nó đã tách thành những việc nào.
-- Mọi chỗ trong spec trỏ tới ID cũ (dòng "Phụ thuộc", dòng "Review … đạt" của cổng chặng) được sửa sang ID mới trong cùng commit.
+- The agent edits the spec and `STATE.md` in one commit `stage-N: split T-N.x`.
+- The new tasks take the next unused numbers of the stage.
+- The old ID is marked `SPLIT`. In `STATE.md` that is the status of the old line. In the spec, the old ID's section keeps only one line saying which tasks it was split into.
+- Every place in the spec that points to the old ID (the "Depends on" line, the "Review … passes" line of the stage gate) is changed to the new IDs in the same commit.
 
-### 10.2 Bug do agent tự thấy
+### 10.2 A bug the agent finds on its own
 
-Cổng trượt vì code ngoài phạm vi của việc đang làm thì agent không sửa lặng lẽ. Agent tự mở `BUG-n` theo mục 5 "báo bug", viết test tái hiện, rồi dừng chờ người xác nhận mức `CHẶN` hay `THƯỜNG`. Sau khi người xác nhận, agent làm tiếp từ bước 3 của "báo bug". Việc đang làm giữ nguyên ở `DOING`.
+If a gate fails because of code outside the scope of the current task, the agent does not fix it quietly. The agent opens a `BUG-n` itself following section 5 "report bug", writes the reproducing test, then stops and waits for the human to confirm the level `BLOCKER` or `NORMAL`. After the human confirms, the agent continues from step 3 of "report bug". The current task stays at `DOING`.
 
-### 10.3 Sửa spec giữa chặng
+### 10.3 Fixing the spec mid-stage
 
-Spec chặng có chỗ thiếu hoặc sai, ví dụ thiếu một file trong "Chạm file" hoặc một nghiệm thu sai. Người đồng ý cách sửa trong chat. Agent ghi câu hỏi kèm câu trả lời vào mục "Câu hỏi mở" của `STATE.md`, sửa spec, và commit `docs: <summary>`. Không cần `D-n`, trừ bốn loại ở mục 7.
+The stage spec is missing something or wrong, for example a file missing from "Files touched" or a wrong acceptance criterion. The human agrees to the fix in chat. The agent records the question together with the answer in the "Open questions" section of `STATE.md`, fixes the spec, and commits `docs: <summary>`. No `D-n` is needed, except for the four kinds in section 7.
 
-### 10.4 Cổng chạy lâu
+### 10.4 Long-running gates
 
-`scripts/sim.sh full`, phép đo 24 giờ và việc nạp 80 GB chạy lâu hơn một lần gọi lệnh của agent. Chúng được chạy nền. `scripts/sim.sh full` ghi log vào `target/sim-full.log` và in tiến độ sau mỗi 1 000 seed. Agent đọc log, hoặc người chạy và dán 20 dòng cuối.
+`scripts/sim.sh full`, the 24-hour measurement and the 80 GB load take longer than one command call of the agent. They run in the background. `scripts/sim.sh full` writes its log to `target/sim-full.log` and prints progress every 1,000 seeds. The agent reads the log, or the human runs it and pastes the last 20 lines.
 
-### 10.5 Cổng không qua sau ba lần sửa
+### 10.5 A gate that does not pass after three fixes
 
-Agent ghi tóm tắt ba lần thử vào cột Ghi chú của việc trong `STATE.md`, giữ thay đổi chưa commit, rồi dừng và hỏi người.
+The agent records a summary of the three attempts in the task's Notes column in `STATE.md`, keeps the changes uncommitted, then stops and asks the human.

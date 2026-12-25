@@ -1,32 +1,32 @@
-# Chặng 2: Shard RAM cho nhóm cache
+# Stage 2: RAM shard for the cache class
 
-Trạng thái spec: ĐÃ DUYỆT
+Spec status: APPROVED
 
-## Mục tiêu
+## Goal
 
-Có một server cache thuần RAM chạy được qua mạng: GET, PUT, DELETE, TTL, tự đẩy dữ liệu nguội khi đầy. Chưa có SSD, chưa có nhóm bền. Mọi cấu trúc dữ liệu trong RAM mà các chặng sau cần (bản ghi, chỉ mục, segment, vùng mới, vùng nóng) được dựng ở đây.
+A pure-RAM cache server that runs over the network: GET, PUT, DELETE, TTL, and automatic eviction of cold data when full. There is no SSD yet and no durable class. Every data structure in RAM that later stages need (record, index, segment, new region, hot region) is built here.
 
-## Phạm vi
+## Scope
 
-- Làm: module `record`, `index`, `segtab` (phần RAM), `ram`, `ops` (nhóm cache), `sched`, `stats`, `check`, `shard` của `emberkv-core`; `emberkv-proto`; phần mạng của `emberkv-uring` và module `sys` của nó; `emberkv-server run --ram-only`; `emberkv-client` một shard; `emberkv-bench` tối thiểu; kịch bản `cache-ram`; `scripts/mutants.sh`.
-- Không làm: file, D0, nhóm bền, đọc nguội, nhiều shard. Lệnh nhóm bền nhận `ERR_BAD_REQUEST`.
+- In: the modules `record`, `index`, `segtab` (RAM part), `ram`, `ops` (cache class), `sched`, `stats`, `check`, `shard` of `emberkv-core`; `emberkv-proto`; the network part of `emberkv-uring` and its module `sys`; `emberkv-server run --ram-only`; a single-shard `emberkv-client`; a minimal `emberkv-bench`; the scenario `cache-ram`; `scripts/mutants.sh`.
+- Out: files, D0, the durable class, cold reads, multiple shards. Durable-class commands get `ERR_BAD_REQUEST`.
 
-Cấu hình của chặng này luôn có `ram_only = true`. Các dòng "kho có SSD" và dòng bản sao nóng trong hai bảng ở `architecture.md` mục 8.3 và 8.4 chưa áp dụng. `epoch` của mọi bản ghi và mọi phần đầu segment ở chặng này là 0.
+The configuration of this stage always has `ram_only = true`. The rows "store with SSD" and the hot copy row in the two tables in `architecture.md` sections 8.3 and 8.4 do not apply yet. The `epoch` of every record and every segment header in this stage is 0.
 
-## Việc
+## Tasks
 
-Mười một việc, làm theo số thứ tự. Quy ước chung của chặng này:
+Eleven tasks, done in numeric order. Conventions common to this stage:
 
-- Mọi kiểu và hàm nêu trong "Hợp đồng" là `pub`. Kiểu dữ liệu thuần (struct và enum chỉ mang giá trị) có `Debug`, `Clone`, `PartialEq`; enum không mang dữ liệu có thêm `Copy`, `Eq`.
-- Unit test nằm trong chính file nguồn của việc. Test phải chạy lõi qua nhiều sự kiện thì dùng `Harness` và nằm ở `crates/emberkv-sim/tests/`. Test tích hợp của các crate khác nằm ở thư mục `tests/` của crate đó.
-- Tiêu chí viết dưới dạng một lệnh (`emberkv-sim …`, `scripts/…`) được chạy đúng bằng lệnh đó. Dòng cuối của lệnh được dán vào báo cáo việc.
+- Every type and function named in a "Contract" is `pub`. Pure data types (structs and enums that carry only values) have `Debug`, `Clone`, `PartialEq`; enums that carry no data also have `Copy`, `Eq`.
+- Unit tests live in the task's own source file. A test that must run the core through many events uses `Harness` and lives in `crates/emberkv-sim/tests/`. Integration tests of other crates live in the `tests/` directory of that crate.
+- A criterion written as a command (`emberkv-sim …`, `scripts/…`) is run with exactly that command. The last line of the command is pasted into the task report.
 
-### T-2.1 Bản ghi và segment
+### T-2.1 Record and segment
 
-- **Mục tiêu:** Mã hoá, giải mã và kiểm bản ghi và phần đầu segment; duyệt một segment.
-- **Đọc trước:** `formats.md` mục 6, 7.1, 7.2, 7.4.
-- **Chạm file:** `crates/emberkv-core/src/record.rs`.
-- **Hợp đồng:**
+- **Goal:** Encode, decode and check records and segment headers; walk a segment.
+- **Read first:** `formats.md` sections 6, 7.1, 7.2, 7.4.
+- **Files touched:** `crates/emberkv-core/src/record.rs`.
+- **Contract:**
 
 ```rust
 pub struct RecordRef<'a> { pub lsn: Lsn, pub epoch: u32, pub expire_at: u32, pub class: Class, pub tombstone: bool,
@@ -36,11 +36,11 @@ pub struct RecordSpec<'a> { pub lsn: Lsn, pub epoch: u32, pub expire_at: u32, pu
 pub enum RecordError { TooShort, BadLength, BadVersion, BadReserved, BadLimits, BadCrc, BadMagic }
 
 pub fn encoded_len(key_len: usize, val_len: usize, hot_copy: bool) -> u32;
-pub struct RecordCrc { /* trạng thái CRC sau store_id, tính một lần cho mỗi kho */ }                   // D-24
+pub struct RecordCrc { /* CRC state after store_id, computed once per store */ }                   // D-24
 impl RecordCrc { pub fn new(store_id: u64) -> RecordCrc; }                                             // D-24
-pub fn encode(spec: &RecordSpec, crc: &RecordCrc, out: &mut [u8]) -> u32; // trả total_len; out phải đủ dài
+pub fn encode(spec: &RecordSpec, crc: &RecordCrc, out: &mut [u8]) -> u32; // returns total_len; out must be long enough
 pub fn decode<'a>(buf: &'a [u8], max_len: u32, crc: &RecordCrc) -> Result<RecordRef<'a>, RecordError>;
-pub fn set_home(buf: &mut [u8], home: Addr, crc: &RecordCrc);             // sửa home và tính lại crc
+pub fn set_home(buf: &mut [u8], home: Addr, crc: &RecordCrc);             // changes home and recomputes crc
 
 pub struct SegHeader { pub stream: Stream, pub seg_id: SegId, pub created_s: u32, pub seg_seq: u64,
                        pub first_lsn: Lsn, pub next_seg: Option<SegId>, pub epoch: u32, pub store_id: u64,
@@ -52,92 +52,92 @@ pub enum WalkStop { End, Stopped { offset: u32 }, Invalid { offset: u32, err: Re
 pub fn walk_segment<'a>(seg: &'a [u8], from: u32, crc: &RecordCrc, f: impl FnMut(u32, RecordRef<'a>) -> bool) -> WalkStop;
 ```
 
-  - `epoch` là epoch của lần chạy đã ghi bản ghi (`formats.md` mục 6). `home` có giá trị thì bản ghi là bản sao nóng.
-  - `encode`: `out` ngắn hơn `total_len` là lỗi lập trình (hoảng loạn). Phần đệm là byte 0.
-  - `decode(buf, max_len)`: `max_len` là số byte từ đầu bản ghi tới cuối segment. Các phép kiểm theo `formats.md` mục 6, xét theo thứ tự sau: `buf` ngắn hơn 40 byte là `TooShort`; `total_len` không là bội của 8, nhỏ hơn 40, hoặc vượt `max_len` là `BadLength`; `buf` ngắn hơn `total_len` là `TooShort`; `ver` khác 1 là `BadVersion`; bit dự trữ của `flags` khác 0 là `BadReserved`; `key_len` hoặc `val_len` ngoài giới hạn, hoặc `total_len` không khớp công thức, là `BadLimits`; sai `crc` là `BadCrc`.
-  - `decode_seg_header` theo điều kiện hợp lệ ở `formats.md` mục 7.1: `buf` ngắn hơn 64 byte là `TooShort`; sai `magic` là `BadMagic`; `ver` khác 1 là `BadVersion`; `flags` hoặc phần dự trữ khác 0 là `BadReserved`; mã `stream` không có ở mục 7.2 là `BadLimits`; sai `crc` là `BadCrc`. `next_seg` bằng `NONE_U32` trên đĩa là `None`.
-  - `walk_segment` duyệt theo `formats.md` mục 7.4, bắt đầu ở `from`. Hàm `f` nhận offset và bản ghi, trả `true` để đi tiếp, `false` để dừng. Khi `f` trả `false`, kết quả là `WalkStop::Stopped { offset }`, với `offset` là vị trí của bản ghi kế tiếp chưa thăm, để việc nền chạy tiếp ở `tick` sau. Hết segment là `End`. Gặp bản ghi không hợp lệ là `Invalid` kèm vị trí của nó.
-  - `BadMagic` còn được dùng cho superblock ở chặng 3.
-- **Nghiệm thu:**
-  1. Mã hoá rồi giải mã cho lại đúng mọi trường, gồm `epoch`, với key 1 và 255 byte, value 0 và 8192 byte, có và không có `home`.
-  2. Một mẫu byte cố định viết tay trong test giải mã ra đúng giá trị mong đợi (khoá định dạng). Một mẫu thứ hai cho phần đầu segment, có `epoch` và `chain_seq` khác 0.
-  3. Lật từng bit một của một bản ghi hợp lệ: `decode` không bao giờ trả `Ok` với nội dung khác bản gốc, và không bao giờ hoảng loạn.
-  4. `decode` trên 100 000 bộ đệm ngẫu nhiên không hoảng loạn.
-  5. `walk_segment` trả đúng số bản ghi; nhảy qua vùng byte 0 tới khối kế tiếp đúng quy tắc 7.4; dừng với `Invalid` ở bản ghi hỏng đầu tiên.
-  6. `set_home` cho bản ghi vẫn hợp lệ với `home` mới.
-  7. `decode` với `max_len` nhỏ hơn `total_len` của một bản ghi hợp lệ trả `BadLength`.
-  8. Mã hoá rồi giải mã phần đầu segment cho lại đúng mọi trường. Sai `magic` trả `BadMagic`. Lật từng bit một của một phần đầu hợp lệ: `decode_seg_header` không bao giờ trả `Ok` với nội dung khác bản gốc.
-  9. `walk_segment` với `f` trả `false` ở bản ghi thứ hai: `f` được gọi đúng hai lần, và kết quả là `Stopped` với `offset` của bản ghi thứ ba. Gọi lại từ `offset` đó thì thăm đúng các bản ghi còn lại.
-- **Bất biến liên quan:** INV-7.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** chặng 1.
+  - `epoch` is the epoch of the run that wrote the record (`formats.md` section 6). A record with a `home` value is a hot copy.
+  - `encode`: an `out` shorter than `total_len` is a programming error (panic). The padding is 0 bytes.
+  - `decode(buf, max_len)`: `max_len` is the number of bytes from the start of the record to the end of the segment. The checks follow `formats.md` section 6, considered in this order: a `buf` shorter than 40 bytes is `TooShort`; a `total_len` that is not a multiple of 8, is less than 40, or exceeds `max_len` is `BadLength`; a `buf` shorter than `total_len` is `TooShort`; a `ver` other than 1 is `BadVersion`; a reserved bit of `flags` other than 0 is `BadReserved`; a `key_len` or `val_len` out of limits, or a `total_len` that does not match the formula, is `BadLimits`; a wrong `crc` is `BadCrc`.
+  - `decode_seg_header` follows the validity conditions in `formats.md` section 7.1: a `buf` shorter than 64 bytes is `TooShort`; a wrong `magic` is `BadMagic`; a `ver` other than 1 is `BadVersion`; `flags` or a reserved area other than 0 is `BadReserved`; a `stream` code that is not in section 7.2 is `BadLimits`; a wrong `crc` is `BadCrc`. A `next_seg` equal to `NONE_U32` on disk is `None`.
+  - `walk_segment` walks by `formats.md` section 7.4, starting at `from`. The function `f` receives the offset and the record, and returns `true` to continue, `false` to stop. When `f` returns `false`, the result is `WalkStop::Stopped { offset }`, where `offset` is the position of the next record not yet visited, so that background work can continue at the next `tick`. Reaching the end of the segment is `End`. Meeting a record that is not valid is `Invalid` with its position.
+  - `BadMagic` is also used for the superblock in stage 3.
+- **Acceptance:**
+  1. Encoding then decoding returns every field exactly, including `epoch`, with keys of 1 and 255 bytes, values of 0 and 8192 bytes, with and without `home`.
+  2. A fixed byte sample written by hand in the test decodes to exactly the expected values (this locks the format). A second sample for the segment header, with `epoch` and `chain_seq` not 0.
+  3. Flipping one bit at a time of a valid record: `decode` never returns `Ok` with content different from the original, and never panics.
+  4. `decode` on 100,000 random buffers does not panic.
+  5. `walk_segment` returns the right number of records; skips over a run of 0 bytes to the next block by rule 7.4; stops with `Invalid` at the first corrupt record.
+  6. `set_home` leaves the record valid with the new `home`.
+  7. `decode` with a `max_len` smaller than the `total_len` of a valid record returns `BadLength`.
+  8. Encoding then decoding the segment header returns every field exactly. A wrong `magic` returns `BadMagic`. Flipping one bit at a time of a valid header: `decode_seg_header` never returns `Ok` with content different from the original.
+  9. `walk_segment` with `f` returning `false` at the second record: `f` is called exactly twice, and the result is `Stopped` with the `offset` of the third record. Calling again from that `offset` visits exactly the remaining records.
+- **Invariants:** INV-7.
+- **Review:** required.
+- **Depends on:** stage 1.
 
-### T-2.2 Chỉ mục
+### T-2.2 Index
 
-- **Mục tiêu:** Bảng chính cỡ cố định, vùng tràn, và bảy thao tác.
-- **Đọc trước:** `formats.md` mục 4, 5, 9.2 (loại 1 và 2); `architecture.md` mục 6.1.
-- **Chạm file:** `crates/emberkv-core/src/index.rs`.
-- **Hợp đồng:** `Probe` và bảy thao tác ở `architecture.md` mục 6.1 (`candidates`, `insert`, `replace`, `remove`, `bump_freq`, `set_freq`, `remove_where`), đúng chữ ký ở đó, tất cả là `pub` và là hàm của `Index`. Thao tác thứ bảy và các hàm còn lại của `Index`:
+- **Goal:** A fixed-size main table, an overflow area, and seven operations.
+- **Read first:** `formats.md` sections 4, 5, 9.2 (types 1 and 2); `architecture.md` section 6.1.
+- **Files touched:** `crates/emberkv-core/src/index.rs`.
+- **Contract:** `Probe` and the seven operations in `architecture.md` section 6.1 (`candidates`, `insert`, `replace`, `remove`, `bump_freq`, `set_freq`, `remove_where`), with exactly the signatures there, all `pub` and all functions of `Index`. The seventh operation and the remaining functions of `Index`:
 
 ```rust
-pub struct Index { /* riêng tư */ }
+pub struct Index { /* private */ }
 impl Index {
     pub fn new(nbuckets: u32) -> Index;
     pub fn remove_where(&mut self, f: impl FnMut(u32, Slot) -> bool) -> u64;
     pub fn used_slots(&self) -> u64;
     pub fn overflow_buckets(&self) -> u32;
-    pub fn memory_bytes(&self) -> u64;                       // bảng chính + vùng tràn
-    pub fn for_each_slot(&self, f: impl FnMut(u32 /*bucket chính*/, Slot));
+    pub fn memory_bytes(&self) -> u64;                       // main table + overflow area
+    pub fn for_each_slot(&self, f: impl FnMut(u32 /*primary bucket*/, Slot));
     pub fn export_page(&self, page: u32, primary: &mut [u64; 512], overflow: &mut Vec<u64>);
     pub fn import_page(&mut self, page: u32, primary: &[u64; 512], overflow: &[u64]);
 }
 ```
 
-  - `candidates` trả ô theo thứ tự duyệt ở `formats.md` mục 5. Kiểu trả về là `Candidates`: kiểu tự viết (không thêm thư viện), giữ 8 ô trên ngăn xếp và tràn sang `Vec`; có `len`, `is_empty`, `iter`. `iter` cho ra các `Slot` theo đúng thứ tự duyệt.
-  - `remove_where`: đối số đầu của `f` là số bucket chính. Hàm gỡ mọi ô mà `f` trả `true` và trả số ô đã gỡ. Bucket tràn trở nên rỗng được gỡ khỏi chuỗi như ở `remove`. Nơi dùng đến sau: gỡ mọi ô nhóm cache khi khôi phục (chặng 3), và quét chỉ mục khi một segment cache có bản ghi hỏng (chặng 5).
-  - Bucket tràn nằm trong danh sách rỗi luôn toàn byte 0, kể cả word 7. Danh sách rỗi được giữ bằng một cấu trúc riêng, không xâu qua word 7.
-  - `for_each_slot` thăm mọi ô khác rỗng, kèm số bucket chính của chuỗi chứa nó.
-  - `export_page` và `import_page` phục vụ checkpoint; nơi dùng là T-6.2. Việc này khai báo, hiện thực và kiểm cả hai. Trang `page` gồm bucket chính `64 × page` đến `64 × page + 63`; bảng chính có `ceil(nbuckets / 64)` trang.
-    - `export_page` chép 512 word của trang vào `primary`, trong đó word 7 của mỗi bucket được ghi bằng số ô tràn của chuỗi bucket đó (0 nếu không có). Phần bucket còn thiếu ở trang cuối là word 0. Rồi nó nối vào `overflow` các ô tràn khác rỗng của 64 chuỗi, xếp theo số bucket tăng dần rồi theo thứ tự duyệt của chuỗi.
-    - `import_page` làm ngược lại trên một chỉ mục vừa tạo: bucket chính lấy từ `primary` (word 7 đặt lại bằng 0), rồi các ô tràn được chèn lại vào bucket tràn mới cấp, nối vào đúng chuỗi theo số đếm ở word 7. Ô bằng 0 trong `overflow` vẫn được tính vào số đếm của chuỗi nhưng bị bỏ qua khi chèn.
-- **Nghiệm thu:**
-  1. Chèn rồi tra thấy; `replace` đổi đúng ô có địa chỉ cũ; `remove` làm ô biến mất.
-  2. Chèn 8 key cùng bucket: ô thứ tám nằm ở bucket tràn; tra vẫn thấy cả tám.
-  3. Gỡ hết ô của một bucket tràn: bucket đó được gỡ khỏi chuỗi, toàn byte 0 (kể cả word 7) khi nằm trong danh sách rỗi, và được dùng lại ở lần tràn sau.
-  4. Hai ô cùng tag cùng nhóm trong một chuỗi: `candidates` trả cả hai, đúng thứ tự. Chín ô cùng tag cùng nhóm trong một chuỗi: `candidates` trả đủ chín, đúng thứ tự.
-  5. Ô cùng tag khác nhóm không xuất hiện trong `candidates`.
-  6. So với một mô hình `BTreeMap` qua 1 000 000 thao tác ngẫu nhiên, gồm cả `remove_where`: nội dung luôn khớp.
-  7. Với `nbuckets = ceil(max_keys / 7)` và `max_keys = 1 000 000`, nạp đủ `max_keys` key có băm ngẫu nhiên: `memory_bytes / used_slots <= 13.0`.
-  8. `remove_where` gỡ đúng các ô mà `f` trả `true`, trả đúng số ô đã gỡ, và gỡ khỏi chuỗi mọi bucket tràn trở nên rỗng.
-  9. Dựng một chỉ mục có chuỗi tràn dài tới ba bucket và `nbuckets` không phải bội của 64. Gọi `export_page` cho mọi trang rồi `import_page` vào một `Index::new` cùng `nbuckets`: `candidates` của mọi `Probe` trả cùng dãy ô như chỉ mục gốc, và `used_slots` bằng nhau. Word 7 của mỗi bucket trong `primary` bằng số ô tràn của chuỗi đó.
-  10. Đặt một ô trong `overflow` về 0 trước khi `import_page`: ô đó không có trong chỉ mục mới, các ô còn lại vẫn về đúng chuỗi của mình.
-- **Bất biến liên quan:** INV-7, INV-8.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** chặng 1.
+  - `candidates` returns slots in the walk order of `formats.md` section 5. The return type is `Candidates`: a type written in the project (no added library) that holds 8 slots on the stack and spills into a `Vec`; it has `len`, `is_empty`, `iter`. `iter` yields the `Slot`s in exactly the walk order.
+  - `remove_where`: the first argument of `f` is the primary bucket number. The function removes every slot for which `f` returns `true` and returns the number of slots removed. An overflow bucket that becomes empty is removed from the chain as in `remove`. Where it is used later: removing every cache-class slot at recovery (stage 3), and sweeping the index when a cache segment has a corrupt record (stage 5).
+  - An overflow bucket in the free list is always all 0 bytes, word 7 included. The free list is kept in a separate structure, not threaded through word 7.
+  - `for_each_slot` visits every non-empty slot, together with the primary bucket number of the chain that holds it.
+  - `export_page` and `import_page` serve the checkpoint; the place that uses them is T-6.2. This task declares, implements and tests both. Page `page` consists of primary buckets `64 × page` to `64 × page + 63`; the main table has `ceil(nbuckets / 64)` pages.
+    - `export_page` copies the 512 words of the page into `primary`, where word 7 of each bucket is written as the number of overflow slots in that bucket's chain (0 if none). The missing buckets of the last page are word 0. Then it appends to `overflow` the non-empty overflow slots of the 64 chains, ordered by increasing bucket number and then by the walk order of the chain.
+    - `import_page` does the reverse on a freshly created index: primary buckets come from `primary` (word 7 reset to 0), then the overflow slots are inserted again into newly allocated overflow buckets, linked into the right chain according to the count in word 7. A 0 slot in `overflow` still counts toward the chain's count but is skipped on insertion.
+- **Acceptance:**
+  1. Insert then look up finds it; `replace` changes exactly the slot that has the old address; `remove` makes the slot disappear.
+  2. Insert 8 keys in the same bucket: the eighth slot is in an overflow bucket; lookup still finds all eight.
+  3. Remove all slots of an overflow bucket: that bucket is removed from the chain, is all 0 bytes (word 7 included) while in the free list, and is reused at the next overflow.
+  4. Two slots with the same tag and the same class in a chain: `candidates` returns both, in the right order. Nine slots with the same tag and the same class in a chain: `candidates` returns all nine, in the right order.
+  5. A slot with the same tag but a different class does not appear in `candidates`.
+  6. Against a `BTreeMap` model over 1,000,000 random operations, including `remove_where`: the contents always match.
+  7. With `nbuckets = ceil(max_keys / 7)` and `max_keys = 1,000,000`, loading all `max_keys` keys that have random hashes: `memory_bytes / used_slots <= 13.0`.
+  8. `remove_where` removes exactly the slots for which `f` returns `true`, returns the exact number removed, and removes from the chain every overflow bucket that becomes empty.
+  9. Build an index that has an overflow chain up to three buckets long and an `nbuckets` that is not a multiple of 64. Call `export_page` for every page, then `import_page` into an `Index::new` with the same `nbuckets`: the `candidates` of every `Probe` return the same sequence of slots as the original index, and `used_slots` are equal. Word 7 of each bucket in `primary` equals the number of overflow slots of that chain.
+  10. Set one slot in `overflow` to 0 before `import_page`: that slot is not in the new index, and the other slots still go back to their own chains.
+- **Invariants:** INV-7, INV-8.
+- **Review:** required.
+- **Depends on:** stage 1.
 
-### T-2.3 Bảng segment và kho segment RAM
+### T-2.3 Segment table and the RAM segment store
 
-- **Mục tiêu:** Cấp, giữ và trả segment chỉ nằm trong RAM; hai hàng FIFO.
-- **Đọc trước:** `architecture.md` mục 7.1, 7.3, 8.1; `formats.md` mục 7.1, 7.4.
-- **Chạm file:** `crates/emberkv-core/src/segtab.rs`.
-- **Hợp đồng:**
+- **Goal:** Allocate, hold and return segments that live only in RAM; two FIFO queues.
+- **Read first:** `architecture.md` sections 7.1, 7.3, 8.1; `formats.md` sections 7.1, 7.4.
+- **Files touched:** `crates/emberkv-core/src/segtab.rs`.
+- **Contract:**
 
 ```rust
-pub struct SegTab { /* riêng tư */ }
+pub struct SegTab { /* private */ }
 impl SegTab {
-    pub fn new(ram_segs: u32, ssd_segs: u32, store_id: u64) -> SegTab;         // chặng 2 gọi với (ram_segs, 0, 0)
-    pub fn alloc_ram(&mut self, stream: Stream, now: Time) -> Option<SegId>;   // mã nhỏ nhất còn rỗi; có sẵn phần đầu segment
+    pub fn new(ram_segs: u32, ssd_segs: u32, store_id: u64) -> SegTab;         // stage 2 calls it with (ram_segs, 0, 0)
+    pub fn alloc_ram(&mut self, stream: Stream, now: Time) -> Option<SegId>;   // the smallest free id; the segment header is already in place
     pub fn free_ram(&mut self, seg: SegId);
     pub fn meta(&self, seg: SegId) -> Option<&SegMeta>;
     pub fn meta_mut(&mut self, seg: SegId) -> Option<&mut SegMeta>;
-    pub fn append(&mut self, seg: SegId, spec: &RecordSpec) -> Option<Addr>;   // None nếu không đủ chỗ
-    pub fn read(&self, addr: Addr) -> Option<Result<RecordRef<'_>, RecordError>>;   // None nếu segment không có ảnh
+    pub fn append(&mut self, seg: SegId, spec: &RecordSpec) -> Option<Addr>;   // None if there is not enough room
+    pub fn read(&self, addr: Addr) -> Option<Result<RecordRef<'_>, RecordError>>;   // None if the segment has no image
     pub fn seal(&mut self, seg: SegId);
     pub fn ram_free(&self) -> u32;
     pub fn ram_used(&self) -> u32;
 }
 
-pub struct Fifo { /* riêng tư */ }     // hàng các SegId đã đóng, vào trước ra trước
+pub struct Fifo { /* private */ }     // queue of closed SegIds, first in first out
 impl Fifo {
     pub fn new() -> Fifo;
     pub fn push_back(&mut self, seg: SegId);
@@ -147,139 +147,139 @@ impl Fifo {
 }
 ```
 
-  - `SegMeta`, `SegState`, `SegImage` đúng như `architecture.md` mục 7.1, mọi trường là `pub`. `SegState` mang mã số `Free = 0, Reserved = 1, Open = 2, Sealed = 3, PendingFree = 4`. Việc này tạo `SegMeta` với đủ mọi trường, kể cả những trường chặng sau mới dùng (`flushed`, `durable`, `first_lsn`, `last_lsn`, `bad`, `free_at_alloc`, `reserve_at_alloc`). Segment RAM có `bad = false`, `free_at_alloc = NONE_U32`, `reserve_at_alloc = 0`.
-  - `alloc_ram` nhận `Stream::RamNew` hoặc `Stream::RamHot`. Mã của segment RAM là `RAM_SEG_BASE` cộng chỉ số; luôn lấy mã nhỏ nhất còn rỗi. Segment mới ở trạng thái `Open`, có ảnh `Mutable` và `fill = 64`.
-  - Ảnh của một segment được xoá trắng mỗi lần cấp, kể cả khi dùng lại bộ đệm cũ. Quy tắc duyệt ở `formats.md` mục 7.4 dựa vào điều này.
-  - Phần đầu của segment RAM: `seg_seq` là số kế tiếp của shard (bắt đầu từ 1), `first_lsn = 0`, `next_seg = NONE_U32`, `chain_seq = 0`, `epoch` hiện tại (0 ở chặng 2), `store_id` đã cho, `created_s = now.wall_s`. `SegTab` giữ bộ đếm `seg_seq`, dùng chung cho mọi dòng ghi, và giữ `epoch` hiện tại.
-  - `append` nối bản ghi tại `fill` của ảnh `Mutable`, rồi cập nhật `fill`, `rec_total` và `max_expire`. `read` giải mã bản ghi tại `addr` từ ảnh. `seal` chuyển segment sang `Sealed`. `free_ram` trả segment và bỏ ảnh.
-  - `ram_used` đếm theo `architecture.md` mục 8.1; ở chặng này đó là số segment RAM đang được cấp. `ram_free` bằng `ram_segs` trừ `ram_used`.
-- **Nghiệm thu:**
-  1. Cấp `ram_segs` segment thì lần cấp kế tiếp trả `None`; trả một cái thì cấp lại được đúng mã đó.
-  2. `append` trả địa chỉ tăng dần, bội của 8; khi không đủ chỗ trả `None` và không đổi `fill`.
-  3. `read` trả đúng bản ghi vừa nối; với địa chỉ của segment đã trả thì trả `None`.
-  4. Mọi segment vừa cấp có phần đầu hợp lệ theo `decode_seg_header`: `seg_seq` tăng 1 qua mỗi lần cấp kể từ 1, `first_lsn = 0`, `next_seg` là `None`, `chain_seq = 0`, `epoch = 0`, `store_id` bằng giá trị đã truyền cho `new`, `created_s = now.wall_s`.
-  5. `rec_total` tăng đúng theo số lần nối.
-  6. Cấp một segment, nối vài bản ghi, trả nó, rồi cấp lại: ảnh mới toàn byte 0 từ offset 64, và `walk_segment` trên ảnh đó trả `End` mà không thăm bản ghi nào.
-  7. `SegMeta` của một segment RAM vừa cấp có `bad = false`, `free_at_alloc = NONE_U32`, `reserve_at_alloc = 0`.
-  8. `Fifo` trả các mã theo đúng thứ tự đưa vào; `is_empty` đúng khi và chỉ khi `len` bằng 0.
-- **Bất biến liên quan:** INV-15.
-- **Review:** không cần.
-- **Phụ thuộc:** T-2.1.
+  - `SegMeta`, `SegState`, `SegImage` are exactly as in `architecture.md` section 7.1, with every field `pub`. `SegState` carries the numeric codes `Free = 0, Reserved = 1, Open = 2, Sealed = 3, PendingFree = 4`. This task creates `SegMeta` with every field, including the ones that later stages use (`flushed`, `durable`, `first_lsn`, `last_lsn`, `bad`, `free_at_alloc`, `reserve_at_alloc`). A RAM segment has `bad = false`, `free_at_alloc = NONE_U32`, `reserve_at_alloc = 0`.
+  - `alloc_ram` accepts `Stream::RamNew` or `Stream::RamHot`. The id of a RAM segment is `RAM_SEG_BASE` plus the index; it always takes the smallest free id. A new segment is in state `Open`, has a `Mutable` image and `fill = 64`.
+  - The image of a segment is zeroed each time it is allocated, even when an old buffer is reused. The walk rule in `formats.md` section 7.4 depends on this.
+  - The header of a RAM segment: `seg_seq` is the shard's next number (starting from 1), `first_lsn = 0`, `next_seg = NONE_U32`, `chain_seq = 0`, the current `epoch` (0 in stage 2), the given `store_id`, `created_s = now.wall_s`. `SegTab` keeps the `seg_seq` counter, shared by all write streams, and keeps the current `epoch`.
+  - `append` appends a record at `fill` of a `Mutable` image, then updates `fill`, `rec_total` and `max_expire`. `read` decodes the record at `addr` from the image. `seal` moves the segment to `Sealed`. `free_ram` returns the segment and drops the image.
+  - `ram_used` counts according to `architecture.md` section 8.1; in this stage that is the number of RAM segments currently allocated. `ram_free` equals `ram_segs` minus `ram_used`.
+- **Acceptance:**
+  1. After allocating `ram_segs` segments, the next allocation returns `None`; return one and exactly that id can be allocated again.
+  2. `append` returns increasing addresses, multiples of 8; when there is not enough room it returns `None` and does not change `fill`.
+  3. `read` returns exactly the record just appended; with the address of a segment that was returned, it returns `None`.
+  4. Every newly allocated segment has a header that is valid under `decode_seg_header`: `seg_seq` increases by 1 with each allocation starting from 1, `first_lsn = 0`, `next_seg` is `None`, `chain_seq = 0`, `epoch = 0`, `store_id` equals the value passed to `new`, `created_s = now.wall_s`.
+  5. `rec_total` increases exactly with the number of appends.
+  6. Allocate a segment, append a few records, return it, then allocate again: the new image is all 0 bytes from offset 64, and `walk_segment` on that image returns `End` without visiting any record.
+  7. The `SegMeta` of a newly allocated RAM segment has `bad = false`, `free_at_alloc = NONE_U32`, `reserve_at_alloc = 0`.
+  8. `Fifo` returns the ids in exactly the order they were pushed; `is_empty` is true if and only if `len` equals 0.
+- **Invariants:** INV-15.
+- **Review:** not needed.
+- **Depends on:** T-2.1.
 
-### T-2.4 GET, PUT, DELETE cho nhóm cache
+### T-2.4 GET, PUT, DELETE for the cache class
 
-- **Mục tiêu:** Ba lệnh chạy hoàn toàn trong RAM, đúng quy tắc trùng tag và hết hạn.
-- **Đọc trước:** `architecture.md` mục 4.1, 4.2, 6.2, 6.3, 8.2, 9.1 (bước 1 đến 3), 9.2, 9.4, 18, 19; `protocol.md` mục 3; `sim.md` mục 6.7.
-- **Chạm file:** `crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/stats.rs`, `crates/emberkv-core/src/shard.rs`.
-- **Hợp đồng:**
-  - `Shard` có các hàm ở `architecture.md` mục 4.1 và hiện thực `Machine`, gồm cả `phase`. `Shard::open` dựng `Index::new(cfg.nbuckets)` và `SegTab::new(cfg.ram_segs, 0, 0)`; băm dùng `cfg.hash_seed`. `check_invariants` trả `Ok(())` cho tới T-2.6.
-  - `Shard::open` với `ram_only = true` sang `Ready` ngay, không phát hành động nào. `ram_segs` nhỏ hơn `RAM_SEGS_MIN` thì `open` phát `Fatal`.
-  - Thứ tự kiểm của mọi lệnh: giới hạn độ dài (key rỗng nhận `ERR_BAD_REQUEST`; key dài hơn `KEY_MAX` hoặc value dài hơn `VAL_MAX` nhận `ERR_TOO_LARGE`), nhóm (`Durable` nhận `ERR_BAD_REQUEST` ở chặng này), shard (`ERR_WRONG_SHARD` nếu `nshards > 1` và sai), rồi mới xử lý.
-  - Thời gian: mọi phép so hạn dùng `wall = max(now.wall_s, wall_floor)` (`architecture.md` mục 4.1). Ở shard thuần RAM, `wall_floor` bắt đầu từ 0 và tăng theo `wall` lớn nhất từng thấy.
-  - `expire_at = wall + ttl_s` nếu `ttl_s > 0`, dùng phép cộng bão hoà; ngược lại 0. `wall` ở đây là thời gian của kho lúc request tới shard, không phải lúc lệnh được chạy lại sau khi xếp hàng sau một khoá.
-  - So key là so cả byte của key lẫn bit nhóm của bản ghi với nhóm của ô (`architecture.md` mục 6.2).
-  - Ứng viên mà `SegTab::read` trả `None` hoặc `Err` ở shard thuần RAM là lỗi của kho, và không được làm hoảng loạn: lõi bỏ qua ứng viên đó, và `check_invariants` là nơi báo lỗi (INV-7).
-  - PUT đè một key đang có trong RAM: sau khi thay ô, `freq` của ô được đặt theo `architecture.md` mục 8.2 (0, hoặc 1 nếu trúng bộ lọc "vừa bị bỏ").
-  - Ở việc này chưa có việc đẩy (T-2.5): không còn segment RAM rỗi thì PUT nhận `ERR_FULL`.
-  - Bảng khoá theo key (`BTreeMap<u64, VecDeque<OpId>>`) và kiểu `OpId` (chỉ số 32 bit cộng số thế hệ 32 bit) đã có mặt với đúng cấu trúc ở `architecture.md` mục 6.3, dù ở chặng này không thao tác nào giữ khoá. Bảng thao tác đang chờ (`architecture.md` mục 9.5) thuộc T-3.3.
-  - `Stats` là struct có các trường `pub u64`. Việc này tạo mọi trường ghi "Từ chặng 2" trong bảng ở `architecture.md` mục 19, đúng tên và đúng thứ tự bảng. `Op::Stats` trả mỗi trường một dòng `tên=giá trị`, theo thứ tự đó.
-  - `Event::Shutdown`: sang `Draining`; request mới nhận `ERR_SHUTTING_DOWN`; ở chặng 2 không có thao tác chờ nên phát `Action::Stopped` ngay trong lần `handle` đó; sau đó bỏ qua mọi sự kiện. `ConnClosed`: không làm gì. `ReadDone`, `WriteDone`, `SyncDone` ở chặng 2: bỏ qua.
-- **Nghiệm thu:**
-  1. PUT rồi GET trả đúng value. PUT hai lần rồi GET trả bản sau.
-  2. DELETE rồi GET trả `NOT_FOUND`. DELETE key không tồn tại trả `OK`.
-  3. PUT với `ttl_s = 10`; GET khi `wall_s` tăng 9 trả value; tăng 10 trả `NOT_FOUND`, và ô đã bị gỡ.
-  4. Hai key khác nhau được ép cùng bucket và cùng tag (chọn seed và key trong test): cả hai GET đều đúng; PUT lại một key không làm mất key kia.
-  5. Cùng chuỗi key ở nhóm cache và nhóm bền: lệnh nhóm bền nhận `ERR_BAD_REQUEST`, không ảnh hưởng key nhóm cache.
-  6. Key 0 byte nhận `ERR_BAD_REQUEST`. Key `KEY_MAX + 1` byte và value `VAL_MAX + 1` byte nhận `ERR_TOO_LARGE`.
-  7. Mỗi `Request` cho đúng một `Reply`.
-  8. Sau một chuỗi PUT đè cùng key, `rec_live` của các segment cũ giảm tương ứng.
-  9. `STATS` có đủ các tên của chặng 2 trong bảng ở `architecture.md` mục 19, theo đúng thứ tự bảng. Sau một PUT, một GET trúng và một GET trượt: `put_cache`, `hit_ram_cache`, `miss_cache` mỗi cái bằng 1 và `get_cache` bằng 2.
-  10. `Shutdown`: lần `handle` đó phát đúng một `Action::Stopped`; `phase()` trả `Stopped`; `Request` tới sau đó không sinh hành động nào.
-  11. `ConnClosed`, `ReadDone`, `WriteDone`, `SyncDone` không sinh hành động nào và không đổi trạng thái của shard.
-  12. `Shard::open` với `ram_segs = RAM_SEGS_MIN - 1` phát `Fatal`. Với `ram_segs = RAM_SEGS_MIN` thì `phase()` trả `Ready` và không có hành động nào.
-  13. PUT với `ttl_s = 10` lúc `wall_s = 1000`; một request khác tới lúc `wall_s = 1011`; rồi đồng hồ lùi về 1005 và GET key đó: trả `NOT_FOUND`.
-  14. PUT một key, GET nó ba lần, rồi PUT đè: `freq` của ô mới bằng 0.
-- **Bất biến liên quan:** INV-2, INV-3, INV-5, INV-8, INV-22, INV-23.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-2.2, T-2.3.
+- **Goal:** The three commands run entirely in RAM, with the right rules for tag collisions and expiry.
+- **Read first:** `architecture.md` sections 4.1, 4.2, 6.2, 6.3, 8.2, 9.1 (steps 1 to 3), 9.2, 9.4, 18, 19; `protocol.md` section 3; `sim.md` section 6.7.
+- **Files touched:** `crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/stats.rs`, `crates/emberkv-core/src/shard.rs`.
+- **Contract:**
+  - `Shard` has the functions in `architecture.md` section 4.1 and implements `Machine`, `phase` included. `Shard::open` builds `Index::new(cfg.nbuckets)` and `SegTab::new(cfg.ram_segs, 0, 0)`; hashing uses `cfg.hash_seed`. `check_invariants` returns `Ok(())` until T-2.6.
+  - `Shard::open` with `ram_only = true` goes to `Ready` at once, emitting no action. If `ram_segs` is less than `RAM_SEGS_MIN`, `open` emits `Fatal`.
+  - The order of checks for every command: length limits (an empty key gets `ERR_BAD_REQUEST`; a key longer than `KEY_MAX` or a value longer than `VAL_MAX` gets `ERR_TOO_LARGE`), class (`Durable` gets `ERR_BAD_REQUEST` in this stage), shard (`ERR_WRONG_SHARD` if `nshards > 1` and it is wrong), and only then processing.
+  - Time: every expiry comparison uses `wall = max(now.wall_s, wall_floor)` (`architecture.md` section 4.1). On a pure-RAM shard, `wall_floor` starts at 0 and rises with the largest `wall` ever seen.
+  - `expire_at = wall + ttl_s` if `ttl_s > 0`, using saturating addition; otherwise 0. `wall` here is the store time at the moment the request reached the shard, not the moment the command was rerun after being queued behind a lock.
+  - Comparing keys means comparing both the bytes of the key and the class bit of the record with the class of the slot (`architecture.md` section 6.2).
+  - A candidate for which `SegTab::read` returns `None` or `Err` on a pure-RAM shard is an error of the store, and must not cause a panic: the core skips that candidate, and `check_invariants` is where the error is reported (INV-7).
+  - A PUT that overwrites a key already in RAM: after replacing the slot, `freq` of the slot is set according to `architecture.md` section 8.2 (0, or 1 if it hits the "recently dropped" filter).
+  - In this task there is no eviction yet (T-2.5): when no free RAM segment is left, PUT gets `ERR_FULL`.
+  - The per-key lock table (`BTreeMap<u64, VecDeque<OpId>>`) and the type `OpId` (a 32-bit index plus a 32-bit generation number) are present with exactly the structure in `architecture.md` section 6.3, although in this stage no operation holds a lock. The table of pending operations (`architecture.md` section 9.5) belongs to T-3.3.
+  - `Stats` is a struct with `pub u64` fields. This task creates every field marked "From stage 2" in the table in `architecture.md` section 19, with exactly those names and in the table's order. `Op::Stats` returns one `name=value` line per field, in that order.
+  - `Event::Shutdown`: go to `Draining`; new requests get `ERR_SHUTTING_DOWN`; in stage 2 there is no pending operation, so it emits `Action::Stopped` in that same `handle` call; after that it ignores every event. `ConnClosed`: does nothing. `ReadDone`, `WriteDone`, `SyncDone` in stage 2: ignored.
+- **Acceptance:**
+  1. PUT then GET returns the right value. PUT twice then GET returns the later one.
+  2. DELETE then GET returns `NOT_FOUND`. DELETE of a key that does not exist returns `OK`.
+  3. PUT with `ttl_s = 10`; GET when `wall_s` has risen by 9 returns the value; risen by 10 returns `NOT_FOUND`, and the slot has been removed.
+  4. Two different keys forced into the same bucket and the same tag (pick the seed and keys in the test): both GETs are correct; PUTting one key again does not lose the other.
+  5. The same key string in the cache class and the durable class: the durable-class command gets `ERR_BAD_REQUEST`, and does not affect the cache-class key.
+  6. A 0-byte key gets `ERR_BAD_REQUEST`. A key of `KEY_MAX + 1` bytes and a value of `VAL_MAX + 1` bytes get `ERR_TOO_LARGE`.
+  7. Each `Request` gets exactly one `Reply`.
+  8. After a series of PUTs that overwrite the same key, `rec_live` of the old segments decreases accordingly.
+  9. `STATS` has all the stage 2 names in the table in `architecture.md` section 19, in exactly the table's order. After one PUT, one GET that hits and one GET that misses: `put_cache`, `hit_ram_cache`, `miss_cache` each equal 1 and `get_cache` equals 2.
+  10. `Shutdown`: that `handle` call emits exactly one `Action::Stopped`; `phase()` returns `Stopped`; a `Request` arriving after that produces no action.
+  11. `ConnClosed`, `ReadDone`, `WriteDone`, `SyncDone` produce no action and do not change the state of the shard.
+  12. `Shard::open` with `ram_segs = RAM_SEGS_MIN - 1` emits `Fatal`. With `ram_segs = RAM_SEGS_MIN`, `phase()` returns `Ready` and there is no action.
+  13. PUT with `ttl_s = 10` at `wall_s = 1000`; another request arrives at `wall_s = 1011`; then the clock goes back to 1005 and GET that key: it returns `NOT_FOUND`.
+  14. PUT a key, GET it three times, then PUT over it: `freq` of the new slot equals 0.
+- **Invariants:** INV-2, INV-3, INV-5, INV-8, INV-22, INV-23.
+- **Review:** required.
+- **Depends on:** T-2.2, T-2.3.
 
-### T-2.5 Đẩy khỏi RAM và lịch việc nền
+### T-2.5 Eviction from RAM and the background schedule
 
-- **Mục tiêu:** Khi RAM đầy, bản ghi nguội bị bỏ, bản ghi nóng ở lại.
-- **Đọc trước:** `architecture.md` mục 6.3 (đoạn "Việc nền và khoá"), 8, 15, 19; `formats.md` mục 7.4.
-- **Chạm file:** `crates/emberkv-core/src/ram.rs`, `crates/emberkv-core/src/sched.rs`, `crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/shard.rs`.
-- **Hợp đồng:**
-  - Vùng mới và vùng nóng là hai `Fifo`. Hạn mức vùng mới là `max(1, ram_segs × NEW_AREA_PCT / 100)` (chia nguyên); vùng nóng nhận phần còn lại.
-  - Việc đẩy chạy khi số segment RAM rỗi dưới `RAM_FREE_MIN`: lấy đầu hàng của vùng mới nếu vùng mới vượt hạn mức, ngược lại lấy đầu hàng của vùng nóng. Hàng được chọn mà rỗng thì lấy hàng kia.
-  - Đẩy segment `RAM_NEW` theo bảng ở `architecture.md` mục 8.3 (bỏ dòng "kho có SSD"). Đẩy segment `RAM_HOT` theo bảng ở mục 8.4 (bỏ dòng bản sao nóng và dòng "kho có SSD").
-  - Dòng đầu của cả hai bảng phải có mặt, dù ở chặng này chưa thao tác nào giữ khoá: bản ghi còn sống mà khoá của nó đang bị giữ thì để lại; segment chưa được giải phóng và được xét lại ở `tick` sau.
-  - Không cấp được segment `RAM_HOT` để chép thì bản ghi được xử lý như có `freq = 0`.
-  - Việc đẩy chạy trong `tick`, mỗi lần tối đa `TICK_BUDGET` bản ghi, và ghi nhớ vị trí đang duyệt giữa các lần (`WalkStop::Stopped`).
-  - Đẩy khẩn: khi PUT không cấp được segment, đẩy trọn một segment ngay trong `handle`, rồi thử lại một lần. Nếu việc đẩy theo `tick` đang dở một segment thì đẩy khẩn làm tiếp chính segment đó tới hết rồi mới xét segment kế trong hàng. Segment còn bản ghi bị khoá thì bỏ qua, thử segment kế trong hàng. Không giải phóng được segment nào, hoặc thử lại vẫn không cấp được, thì lệnh nhận `ERR_FULL`.
-  - Bộ lọc "vừa bị bỏ" theo `architecture.md` mục 8.5.
-  - `tick` phát `WakeAt` tại `now.mono_ns + TICK_WAKE_NS` khi còn việc đẩy dang dở.
-  - Việc này tăng các bộ đếm `ram_drop_cold`, `ram_drop_expired`, `ram_to_hot`, theo nghĩa ở bảng của `architecture.md` mục 19.
-- **Nghiệm thu:**
-  1. Ghi lượng dữ liệu gấp 10 lần RAM, không đọc gì: không lần PUT nào nhận `ERR_FULL`; số segment RAM đang dùng không bao giờ vượt `ram_segs`.
-  2. Một key được GET đều đặn trong lúc ghi tràn RAM: key đó vẫn GET được ở cuối.
-  3. Một key không bao giờ được đọc: sau khi ghi tràn RAM, GET trả `NOT_FOUND`.
-  4. Một key bị bỏ rồi được PUT lại ngay: bản ghi mới có `freq = 1` (bộ lọc trúng).
-  5. Bản ghi hết hạn nằm trong segment bị đẩy: ô bị gỡ, không được chép đi đâu.
-  6. Bản ghi trong vùng nóng không được đọc nữa được chép lại tối đa ba lần, và rời vùng nóng chậm nhất ở lượt đẩy thứ tư.
-  7. Hạn mức vùng mới là 1 segment với `ram_segs` bằng 8 và bằng 16, là 3 segment với `ram_segs` bằng 32.
-  8. Test tự giữ khoá của một bản ghi còn sống bằng cách ghi thẳng vào bảng khoá. Việc đẩy trong `tick` để lại bản ghi đó, ô của nó không đổi, và segment không được giải phóng. Nhả khoá rồi `tick`: segment được giải phóng. Trong lúc khoá còn bị giữ, đẩy khẩn bỏ qua segment đó và lấy segment kế trong hàng.
-  9. Một lượt đẩy theo `tick` dừng giữa chừng (segment có hơn `TICK_BUDGET` bản ghi): `tick` đó phát một `WakeAt` tại `now.mono_ns + TICK_WAKE_NS`. Lúc đó gửi một PUT khi không còn segment rỗi: đẩy khẩn làm tiếp chính segment đang dở tới hết, và không bản ghi nào của nó bị xét hai lần. Khi không còn việc đẩy, `tick` không phát `WakeAt`.
-  10. Sau nghiệm thu 3 và 5, `ram_drop_cold` và `ram_drop_expired` lớn hơn 0. Sau nghiệm thu 2, `ram_to_hot` lớn hơn 0.
-- **Bất biến liên quan:** INV-3, INV-8, INV-15.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-2.4.
+- **Goal:** When RAM is full, cold records are dropped and hot records stay.
+- **Read first:** `architecture.md` section 6.3 (the paragraph "Background work and locks"), 8, 15, 19; `formats.md` section 7.4.
+- **Files touched:** `crates/emberkv-core/src/ram.rs`, `crates/emberkv-core/src/sched.rs`, `crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/shard.rs`.
+- **Contract:**
+  - The new region and the hot region are two `Fifo`s. The quota of the new region is `max(1, ram_segs × NEW_AREA_PCT / 100)` (integer division); the hot region gets the rest.
+  - Eviction runs when the number of free RAM segments is below `RAM_FREE_MIN`: it takes the head of the new-region queue if the new region exceeds its quota, otherwise the head of the hot-region queue. If the chosen queue is empty, it takes the other one.
+  - Evicting a `RAM_NEW` segment follows the table in `architecture.md` section 8.3 (without the row "store with SSD"). Evicting a `RAM_HOT` segment follows the table in section 8.4 (without the hot copy row and the row "store with SSD").
+  - The first row of both tables must be present, although in this stage no operation holds a lock: a live record whose lock is held is left in place; the segment is not freed and is considered again at the next `tick`.
+  - If a `RAM_HOT` segment cannot be allocated to copy into, the record is handled as if it had `freq = 0`.
+  - Eviction runs in `tick`, at most `TICK_BUDGET` records each time, and remembers the position it is walking between runs (`WalkStop::Stopped`).
+  - Urgent eviction: when a PUT cannot allocate a segment, evict one whole segment right in `handle`, then try again once. If eviction by `tick` is in the middle of a segment, urgent eviction continues that same segment to the end before considering the next segment in the queue. A segment that still has locked records is skipped, and the next segment in the queue is tried. If no segment can be freed, or the retry still cannot allocate, the command gets `ERR_FULL`.
+  - The "recently dropped" filter follows `architecture.md` section 8.5.
+  - `tick` emits `WakeAt` at `now.mono_ns + TICK_WAKE_NS` while eviction work is unfinished.
+  - This task increases the counters `ram_drop_cold`, `ram_drop_expired`, `ram_to_hot`, with the meaning in the table of `architecture.md` section 19.
+- **Acceptance:**
+  1. Write 10 times the RAM, reading nothing: no PUT gets `ERR_FULL`; the number of RAM segments in use never exceeds `ram_segs`.
+  2. A key that is GET regularly while writes overflow RAM: that key can still be GET at the end.
+  3. A key that is never read: after writes overflow RAM, GET returns `NOT_FOUND`.
+  4. A key that was dropped and then PUT again at once: the new record has `freq = 1` (the filter hits).
+  5. An expired record in a segment being evicted: the slot is removed, and the record is not copied anywhere.
+  6. A record in the hot region that is no longer read is copied back at most three times, and leaves the hot region at the fourth eviction pass at the latest.
+  7. The quota of the new region is 1 segment with `ram_segs` equal to 8 and to 16, and 3 segments with `ram_segs` equal to 32.
+  8. The test itself holds the lock of a live record by writing directly into the lock table. Eviction in `tick` leaves that record, its slot is unchanged, and the segment is not freed. Release the lock and `tick`: the segment is freed. While the lock is still held, urgent eviction skips that segment and takes the next segment in the queue.
+  9. An eviction pass by `tick` stops in the middle (a segment with more than `TICK_BUDGET` records): that `tick` emits a `WakeAt` at `now.mono_ns + TICK_WAKE_NS`. At that moment, send a PUT when no free segment is left: urgent eviction continues that same unfinished segment to the end, and none of its records is considered twice. When there is no eviction work left, `tick` emits no `WakeAt`.
+  10. After acceptance items 3 and 5, `ram_drop_cold` and `ram_drop_expired` are greater than 0. After acceptance item 2, `ram_to_hot` is greater than 0.
+- **Invariants:** INV-3, INV-8, INV-15.
+- **Review:** required.
+- **Depends on:** T-2.4.
 
-### T-2.6 Kiểm cấu trúc, kịch bản `cache-ram`, `mutants.sh`
+### T-2.6 Structure checks, the scenario `cache-ram`, `mutants.sh`
 
-- **Mục tiêu:** Shard thật chạy dưới bộ mô phỏng, và bộ mô phỏng chứng minh được rằng nó bắt lỗi của shard thật.
-- **Đọc trước:** `sim.md` mục 2, 5, 6.4, 6.7, 7, 8, 10; `invariants.md` nhóm B.
-- **Chạm file:** `crates/emberkv-core/src/check.rs`, `crates/emberkv-core/src/shard.rs`, `crates/emberkv-sim/src/scenario.rs`, `crates/emberkv-sim/src/runner.rs`, `crates/emberkv-sim/src/workload.rs`, `crates/emberkv-sim/tests/stage2_check.rs`, `scripts/mutants.sh`, `crates/emberkv-sim/mutants/T-2.6-a.patch` đến `T-2.6-d.patch`.
-- **Hợp đồng:**
-  - `Shard::check_invariants` gọi sang `check.rs`. Nó kiểm INV-7 (mỗi ô trỏ tới bản ghi hợp lệ, băm lại khớp bucket, tag, nhóm, và segment của nó không ở trạng thái `Free` hay `Reserved`), INV-8 (không hai ô cùng key; dùng `BTreeSet` các key), INV-15.
-  - `Shard::check_quick` kiểm cùng các bất biến đó, nhưng với mỗi bản ghi chỉ đọc phần đầu và key: `ver`, các bit dự trữ, giới hạn độ dài, công thức `total_len`, băm của key. Nó không đọc value và không tính CRC (`sim.md` mục 6.4). Từ chặng này, bất biến cấu trúc nào được thêm thì thêm vào cả hai hàm.
-  - Chuỗi lỗi của `check_invariants` bắt đầu bằng ID bất biến, ví dụ `INV-7: …`.
-  - Kịch bản `cache-ram`:
-    - máy là `Shard` với `ram_only = true`, `shard_id = 0`, `nshards = 1`, `ram_segs = 16`, `nbuckets = 64`, và `hash_seed` cố định của bảng key ép trùng tag ở `crates/emberkv-sim/src/workload.rs`;
-    - chỉ nhóm cache; 64 đến 4096 key; value phần lớn từ 2 đến 8 KiB;
-    - 20% lệnh PUT có TTL từ 1 đến 60 giây; có DELETE;
-    - đồng hồ nhảy; có chế độ ép trùng tag; có đóng và mở kết nối; có lệnh cố ý sai (key rỗng, key hoặc value quá giới hạn);
-    - không có đĩa, không có crash;
-    - số bước mỗi seed được chọn sao cho RAM quay vòng ít nhất ba lần.
-  - `run_seed` dựng `Shard` cho kịch bản `cache-ram`, với hàm mở máy gọi `Shard::open`.
-  - Việc này đổi `DEFAULT_SCENARIO` trong `crates/emberkv-sim/src/scenario.rs` thành `cache-ram`, trong cùng commit.
-  - `scripts/mutants.sh <T-N.x>|all` đúng hợp đồng ở `sim.md` mục 10: với từng file vá, tạo một bản sao của thư mục làm việc ở ngoài repo (kể cả thay đổi chưa commit, không giữ thời điểm sửa của file), áp file vá, build, chạy mô phỏng theo ba dòng chú thích đầu file, và đòi lần chạy thoát khác 0 với một trong các bất biến ở dòng `expect`. Thư mục làm việc không bị đổi. Dòng cuối khi mọi lỗi đều bị bắt: `MUTANTS OK <n>/<n>`.
-  - Bốn lỗi cấy, mỗi lỗi một file vá `crates/emberkv-sim/mutants/T-2.6-<chữ>.patch`, với ba dòng đầu `# scenario: cache-ram`, `# seeds: 500`, và dòng `# expect:` theo bảng:
+- **Goal:** The real shard runs under the simulator, and the simulator proves that it catches bugs in the real shard.
+- **Read first:** `sim.md` sections 2, 5, 6.4, 6.7, 7, 8, 10; `invariants.md` group B.
+- **Files touched:** `crates/emberkv-core/src/check.rs`, `crates/emberkv-core/src/shard.rs`, `crates/emberkv-sim/src/scenario.rs`, `crates/emberkv-sim/src/runner.rs`, `crates/emberkv-sim/src/workload.rs`, `crates/emberkv-sim/tests/stage2_check.rs`, `scripts/mutants.sh`, `crates/emberkv-sim/mutants/T-2.6-a.patch` to `T-2.6-d.patch`.
+- **Contract:**
+  - `Shard::check_invariants` calls into `check.rs`. It checks INV-7 (each slot points to a valid record, rehashing matches the bucket, tag and class, and its segment is not in state `Free` or `Reserved`), INV-8 (no two slots with the same key; use a `BTreeSet` of keys), INV-15.
+  - `Shard::check_quick` checks the same invariants, but for each record reads only the header and the key: `ver`, the reserved bits, the length limits, the `total_len` formula, the hash of the key. It does not read the value and does not compute the CRC (`sim.md` section 6.4). From this stage on, any structural invariant that is added is added to both functions.
+  - The error string of `check_invariants` starts with the invariant ID, for example `INV-7: …`.
+  - The scenario `cache-ram`:
+    - the machine is a `Shard` with `ram_only = true`, `shard_id = 0`, `nshards = 1`, `ram_segs = 16`, `nbuckets = 64`, and the fixed `hash_seed` of the table of keys that force a tag collision in `crates/emberkv-sim/src/workload.rs`;
+    - cache class only; 64 to 4096 keys; values mostly 2 to 8 KiB;
+    - 20% of PUTs have a TTL of 1 to 60 seconds; there are DELETEs;
+    - the clock jumps; there is a forced tag collision mode; connections are closed and opened; there are deliberately wrong commands (empty key, key or value over the limit);
+    - no disk, no crash;
+    - the number of steps per seed is chosen so that RAM turns over at least three times.
+  - `run_seed` builds a `Shard` for the scenario `cache-ram`, with the function that opens the machine calling `Shard::open`.
+  - This task changes `DEFAULT_SCENARIO` in `crates/emberkv-sim/src/scenario.rs` to `cache-ram`, in the same commit.
+  - `scripts/mutants.sh <T-N.x>|all` follows exactly the contract in `sim.md` section 10: for each patch file, make a copy of the working directory outside the repo (including uncommitted changes, without keeping file modification times), apply the patch file, build, run the simulation according to the first three comment lines of the file, and require the run to exit non-zero with one of the invariants on the `expect` line. The working directory is not changed. The last line when every bug is caught: `MUTANTS OK <n>/<n>`.
+  - Four planted bugs, one patch file each `crates/emberkv-sim/mutants/T-2.6-<letter>.patch`, with the first three lines `# scenario: cache-ram`, `# seeds: 500`, and a line `# expect:` according to the table:
 
-| File vá | Lỗi cấy vào lõi | `# expect:` |
+| Patch file | Bug planted in the core | `# expect:` |
 |---|---|---|
-| `T-2.6-a.patch` | PUT không gỡ ô cũ khi key đã có trong RAM | `INV-8, INV-3` |
-| `T-2.6-b.patch` | GET không so key khi tag khớp | `INV-2` |
-| `T-2.6-c.patch` | Bỏ kiểm hạn | `INV-5` |
-| `T-2.6-d.patch` | Đẩy segment mà không gỡ ô | `INV-7` |
+| `T-2.6-a.patch` | PUT does not remove the old slot when the key is already in RAM | `INV-8, INV-3` |
+| `T-2.6-b.patch` | GET does not compare the key when the tag matches | `INV-2` |
+| `T-2.6-c.patch` | Drops the expiry check | `INV-5` |
+| `T-2.6-d.patch` | Evicts a segment without removing the slots | `INV-7` |
 
-- **Nghiệm thu:**
-  1. `emberkv-sim --seeds 0..2000 --scenario cache-ram` in dòng cuối `PASS 2000`.
-  2. `scripts/mutants.sh T-2.6` in `MUTANTS OK 4/4`. Trước và sau lệnh, `git status --porcelain` cho cùng kết quả.
-  3. Thêm tạm một file vá chỉ thêm một dòng chú thích vào lõi (không đổi hành vi): `scripts/mutants.sh T-2.6` thoát khác 0 và in tên file đó. Bỏ file đi thì lại qua.
-  4. `scripts/sim.sh quick` in `SIM OK` với `DEFAULT_SCENARIO` mới: 200 seed `cache-ram`, mỗi seed chạy hai lần cho cùng `digest`.
-  5. Test ở `crates/emberkv-sim/tests/stage2_check.rs` dựng lại bằng `Harness` từng kịch bản ở nghiệm thu 1 đến 6 của T-2.5 và gọi `check_invariants` sau mỗi kịch bản: đều qua.
-  6. Một unit test trong `check.rs` làm hỏng tay chỉ mục (chèn một ô trỏ vào segment không có ảnh): `check_invariants` trả `Err` có chuỗi bắt đầu bằng `INV-7`. Một test nữa chèn ô thứ hai cho cùng một key: chuỗi bắt đầu bằng `INV-8`. `check_quick` cho cùng kết quả ở cả hai test. Lật một bit trong value của một bản ghi còn sống: `check_invariants` trả lỗi `INV-7`, còn `check_quick` trả `Ok`.
-  7. Thời gian trung bình của một seed `cache-ram` (bản release, dòng tiến độ của `emberkv-sim --seeds 0..2000`) được ghi vào báo cáo việc, và không quá 2 giây trên một lõi (`sim.md` mục 7).
-- **Bất biến liên quan:** INV-2, 3, 5, 7, 8, 13, 15, 22, 23.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-2.5.
+- **Acceptance:**
+  1. `emberkv-sim --seeds 0..2000 --scenario cache-ram` prints the last line `PASS 2000`.
+  2. `scripts/mutants.sh T-2.6` prints `MUTANTS OK 4/4`. Before and after the command, `git status --porcelain` gives the same result.
+  3. Temporarily add a patch file that only adds one comment line to the core (no change of behavior): `scripts/mutants.sh T-2.6` exits non-zero and prints the name of that file. Remove the file and it passes again.
+  4. `scripts/sim.sh quick` prints `SIM OK` with the new `DEFAULT_SCENARIO`: 200 seeds of `cache-ram`, each seed run twice with the same `digest`.
+  5. The test in `crates/emberkv-sim/tests/stage2_check.rs` rebuilds with `Harness` each scenario of acceptance items 1 to 6 of T-2.5 and calls `check_invariants` after each scenario: all pass.
+  6. A unit test in `check.rs` corrupts the index by hand (inserting a slot that points into a segment with no image): `check_invariants` returns an `Err` whose string starts with `INV-7`. Another test inserts a second slot for the same key: the string starts with `INV-8`. `check_quick` gives the same result in both tests. Flipping one bit in the value of a live record: `check_invariants` returns an `INV-7` error, while `check_quick` returns `Ok`.
+  7. The average time of one `cache-ram` seed (release build, the progress line of `emberkv-sim --seeds 0..2000`) is recorded in the task report, and is no more than 2 seconds on one core (`sim.md` section 7).
+- **Invariants:** INV-2, 3, 5, 7, 8, 13, 15, 22, 23.
+- **Review:** required.
+- **Depends on:** T-2.5.
 
-### T-2.7 Giao thức
+### T-2.7 Protocol
 
-- **Mục tiêu:** Mã hoá và cắt khung, thuần, dùng chung cho server và client.
-- **Đọc trước:** `protocol.md` toàn bộ; `architecture.md` mục 3.
-- **Chạm file:** `crates/emberkv-proto/src/lib.rs`.
-- **Hợp đồng:**
+- **Goal:** Encoding and framing, pure, shared by the server and the client.
+- **Read first:** all of `protocol.md`; `architecture.md` section 3.
+- **Files touched:** `crates/emberkv-proto/src/lib.rs`.
+- **Contract:**
 
 ```rust
 pub const PROTO_VER: u32 = 1;
@@ -297,129 +297,129 @@ pub struct Hello { pub proto_ver: u32, pub shard_id: u16, pub nshards: u16, pub 
                    pub key_max: u16, pub val_max: u32 }
 impl Hello { pub fn encode(&self, out: &mut Vec<u8>); pub fn decode(payload: &[u8]) -> Option<Hello>; }
 
-pub enum Parsed<T> { NeedMore, Frame { frame: T, consumed: usize }, Fatal }     // Fatal: phải đóng kết nối
+pub enum Parsed<T> { NeedMore, Frame { frame: T, consumed: usize }, Fatal }     // Fatal: the connection must be closed
 pub fn parse_request(buf: &[u8]) -> Parsed<Result<RequestFrame, (u32 /*req_id*/, Status)>>;
 pub fn parse_response(buf: &[u8]) -> Parsed<ResponseFrame>;
 pub fn encode_request(r: &RequestFrame, out: &mut Vec<u8>);
 pub fn encode_response(r: &ResponseFrame, out: &mut Vec<u8>);
 ```
 
-  - Bốn hằng trên chỉ được khai báo ở crate này (`protocol.md` mục 1). `Class`, `KEY_MAX`, `VAL_MAX` lấy từ `emberkv-hash`; crate này không khai báo lại.
-  - Mã số của `Opcode` và `Status` theo hai bảng ở `protocol.md` mục 2 và 3. Lệnh không cần nhóm (`HELLO`, `STATS`) mang byte nhóm 0, tức `Class::Cache`.
-  - `parse_request`: chưa đủ byte của khung là `NeedMore`. `frame_len` nhỏ hơn `FRAME_REQ_MIN` hoặc lớn hơn `FRAME_REQ_MAX` là `Fatal`. Khung đủ byte mà sai ở trường bên trong là `Frame` mang `Err((req_id, status))`, với `consumed` phủ trọn khung:
-    - `ERR_BAD_REQUEST`: `opcode` lạ, `class` lạ, `key_len` vượt phần thân, `key_len` bằng 0 ở lệnh cần key, `key_len` khác 0 ở `HELLO` và `STATS`, byte thừa sau key ở lệnh không có value (GET, DELETE, `HELLO`, `STATS`);
-    - `ERR_TOO_LARGE`: key dài hơn `KEY_MAX` hoặc value dài hơn `VAL_MAX`.
+  - The four constants above are declared only in this crate (`protocol.md` section 1). `Class`, `KEY_MAX`, `VAL_MAX` come from `emberkv-hash`; this crate does not declare them again.
+  - The numeric codes of `Opcode` and `Status` follow the two tables in `protocol.md` sections 2 and 3. Commands that need no class (`HELLO`, `STATS`) carry class byte 0, that is `Class::Cache`.
+  - `parse_request`: not enough bytes for the frame is `NeedMore`. A `frame_len` less than `FRAME_REQ_MIN` or greater than `FRAME_REQ_MAX` is `Fatal`. A frame with enough bytes but a wrong field inside is `Frame` carrying `Err((req_id, status))`, with `consumed` covering the whole frame:
+    - `ERR_BAD_REQUEST`: unknown `opcode`, unknown `class`, `key_len` exceeding the body, `key_len` equal to 0 for a command that needs a key, `key_len` not 0 for `HELLO` and `STATS`, extra bytes after the key for a command that has no value (GET, DELETE, `HELLO`, `STATS`);
+    - `ERR_TOO_LARGE`: a key longer than `KEY_MAX` or a value longer than `VAL_MAX`.
 
-    Các điều kiện của `ERR_BAD_REQUEST` được xét trước.
-  - `ttl_s` được giữ nguyên trong `RequestFrame`. Nơi dùng bỏ qua nó ở lệnh không phải PUT.
-  - `parse_response`: `frame_len` nhỏ hơn `FRAME_RESP_MIN` hoặc vượt giới hạn của response ở `protocol.md` mục 1 là `Fatal`. Mã `status` lạ cũng là `Fatal`.
-  - `Hello::encode` nối đúng 24 byte theo bảng ở `protocol.md` mục 4. `Hello::decode` trả `None` khi payload không dài đúng 24 byte.
-- **Nghiệm thu:**
-  1. Mã hoá rồi cắt khung cho lại đúng request và response, mọi lệnh.
-  2. Đưa vào từng byte một: `NeedMore` cho tới byte cuối, rồi đúng một khung.
-  3. Hai khung dính liền: cắt được lần lượt, `consumed` đúng.
-  4. Request có `frame_len` nhỏ hơn `FRAME_REQ_MIN` hoặc lớn hơn `FRAME_REQ_MAX`: `Fatal`. Response có `frame_len` nhỏ hơn `FRAME_RESP_MIN` hoặc vượt giới hạn: `Fatal`.
-  5. `opcode` lạ, `class` lạ, `key_len` vượt phần thân, `key_len` bằng 0 ở GET, `key_len` khác 0 ở `STATS`, byte thừa sau key ở GET: `Frame` mang lỗi `ERR_BAD_REQUEST` kèm đúng `req_id`.
-  6. 100 000 bộ đệm ngẫu nhiên không làm hoảng loạn.
-  7. PUT có key `KEY_MAX + 1` byte, hoặc value `VAL_MAX + 1` byte, trong một khung hợp lệ: `Frame` mang lỗi `ERR_TOO_LARGE` kèm đúng `req_id`, và khung kế tiếp trong cùng bộ đệm vẫn cắt được.
-  8. `Hello::encode` rồi `Hello::decode` cho lại đúng mọi trường; payload dài 24 byte; `decode` trên payload 23 byte và 25 byte trả `None`.
-  9. Mã số của mọi biến thể `Opcode` và `Status` (ép sang `u8`) khớp hai bảng ở `protocol.md`.
-- **Bất biến liên quan:** INV-22.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** chặng 1.
+    The conditions of `ERR_BAD_REQUEST` are considered first.
+  - `ttl_s` is kept unchanged in `RequestFrame`. The place that uses it ignores it for a command that is not PUT.
+  - `parse_response`: a `frame_len` less than `FRAME_RESP_MIN` or exceeding the response limit in `protocol.md` section 1 is `Fatal`. An unknown `status` code is also `Fatal`.
+  - `Hello::encode` appends exactly 24 bytes following the table in `protocol.md` section 4. `Hello::decode` returns `None` when the payload is not exactly 24 bytes long.
+- **Acceptance:**
+  1. Encoding then framing returns the request and response exactly, for every command.
+  2. Feeding in one byte at a time: `NeedMore` until the last byte, then exactly one frame.
+  3. Two frames stuck together: they can be split out one after the other, with the right `consumed`.
+  4. A request with a `frame_len` less than `FRAME_REQ_MIN` or greater than `FRAME_REQ_MAX`: `Fatal`. A response with a `frame_len` less than `FRAME_RESP_MIN` or over the limit: `Fatal`.
+  5. Unknown `opcode`, unknown `class`, `key_len` exceeding the body, `key_len` equal to 0 for GET, `key_len` not 0 for `STATS`, extra bytes after the key for GET: `Frame` carrying the error `ERR_BAD_REQUEST` with the right `req_id`.
+  6. 100,000 random buffers do not cause a panic.
+  7. A PUT with a key of `KEY_MAX + 1` bytes, or a value of `VAL_MAX + 1` bytes, in a valid frame: `Frame` carrying the error `ERR_TOO_LARGE` with the right `req_id`, and the next frame in the same buffer can still be split out.
+  8. `Hello::encode` then `Hello::decode` returns every field exactly; the payload is 24 bytes long; `decode` on a 23-byte and a 25-byte payload returns `None`.
+  9. The numeric code of every variant of `Opcode` and `Status` (cast to `u8`) matches the two tables in `protocol.md`.
+- **Invariants:** INV-22.
+- **Review:** required.
+- **Depends on:** stage 1.
 
-### T-2.8 io_uring: vòng lặp và mạng cơ bản (nhận kết nối, đọc, cắt khung, ghi, `HELLO`)
+### T-2.8 io_uring: the loop and basic networking (accept, read, framing, write, `HELLO`)
 
-- **Mục tiêu:** Lớp điều khiển thật chạy được một `Machine` qua mạng: nhận request, trả response.
-- **Đọc trước:** `architecture.md` mục 2, 3, 4.3, 16; `protocol.md` mục 1 đến 5.
-- **Chạm file:** `crates/emberkv-uring/src/driver.rs`, `crates/emberkv-uring/src/conn.rs`, `crates/emberkv-uring/tests/net.rs`.
-- **Hợp đồng:**
+- **Goal:** The real control layer can run a `Machine` over the network: receive requests, return responses.
+- **Read first:** `architecture.md` sections 2, 3, 4.3, 16; `protocol.md` sections 1 to 5.
+- **Files touched:** `crates/emberkv-uring/src/driver.rs`, `crates/emberkv-uring/src/conn.rs`, `crates/emberkv-uring/tests/net.rs`.
+- **Contract:**
 
 ```rust
-pub struct Driver<M: Machine> { /* riêng tư */ }
+pub struct Driver<M: Machine> { /* private */ }
 impl<M: Machine> Driver<M> {
     pub fn new(machine: M, listen: std::net::SocketAddr, hello: Hello) -> std::io::Result<Self>;
     pub fn run(&mut self, stop: &std::sync::atomic::AtomicBool) -> std::io::Result<()>;
-    pub fn local_addr(&self) -> std::net::SocketAddr;                       // địa chỉ đang nghe; cho biết cổng thật khi `listen` dùng cổng 0
+    pub fn local_addr(&self) -> std::net::SocketAddr;                       // the address being listened on; gives the real port when `listen` uses port 0
 }
 ```
 
-  - `Driver::new` và `Driver::run` phải được gọi trên cùng một luồng (ràng buộc của cờ `SINGLE_ISSUER`).
-  - Thêm `io-uring` và `libc` với phiên bản ở bảng của `architecture.md` mục 2. Mọi `unsafe` có chú thích `// SAFETY:`.
-  - Bộ đệm của một lệnh đã nộp sống tới khi lệnh đó hoàn tất, kể cả khi `run` trả về sớm hoặc `Driver` bị huỷ (`architecture.md` mục 16, gạch đầu dòng "Tuổi thọ của bộ đệm").
-  - Ring được mở theo `architecture.md` mục 16, gồm cả đường lùi khi kernel từ chối hai cờ.
-  - Vòng lặp đúng bốn bước ở `architecture.md` mục 4.3; `tick` được gọi sau mỗi lô sự kiện.
-  - Mạng: nghe ở `listen` bằng một socket có `SO_REUSEADDR` (`architecture.md` mục 16), nhận kết nối, đọc vào bộ đệm của kết nối, cắt khung bằng `parse_request`. Khung hợp lệ thành `Event::Request` với `Op` tương ứng (`Get`, `Put`, `Delete`, `Stats`). Khung mang lỗi từ `parse_request` được trả lời thẳng bằng mã lỗi đó, không qua máy. Kết quả `Parsed::Fatal` thì đóng kết nối đó. Kết nối đóng thì đưa `Event::ConnClosed` vào máy.
-  - `Action::Reply` được đổi thành `ResponseFrame` theo bảng trạng thái ở `protocol.md` mục 3 (`Value` và `Stats` là `OK` kèm payload), mã hoá bằng `encode_response`, rồi ghi ra đúng kết nối.
-  - `HELLO` được trả lời ngay tại đây: `OK` với payload là `hello.encode`. Máy không thấy lệnh này.
-  - `Time` đưa vào máy là đồng hồ thô, không kẹp (lõi tự kẹp): `mono_ns` tăng đơn điệu, `wall_s` là giây Unix. Ở việc này lấy bằng `std::time`; T-2.9 chuyển sang `sys::now`.
-  - Ở việc này, khi `stop` bật thì `run` trả `Ok(())` ở vòng lặp kế tiếp. Vòng lặp không ngủ lâu tới mức bỏ lỡ cờ: `run` trả về trong vòng 1 giây kể từ lúc cờ bật, dù không có sự kiện nào.
-  - `WakeAt`, `Stopped`, `Fatal` và trình tự dừng đầy đủ thuộc T-2.9; ở việc này `Driver` bỏ qua ba hành động đó.
-  - Ở chặng này gặp `Action::Read`, `Write`, `Sync`, `Trim` thì `run` trả `Err` với thông báo "chưa hỗ trợ".
-  - Test tích hợp nói chuyện với `Driver` bằng `std::net::TcpStream` và các hàm của `emberkv-proto`. Thư viện client có từ T-2.10.
-- **Nghiệm thu:**
-  1. Test tích hợp: một `Machine` giả chỉ vọng lại request; 1 000 request gửi dồn trên một kết nối nhận đủ 1 000 trả lời đúng `req_id`.
-  2. 64 kết nối đồng thời, mỗi cái 1 000 request: đủ trả lời, không treo.
-  3. Client đóng kết nối giữa chừng: server không hoảng loạn, máy nhận `ConnClosed`.
-  4. Khung có `frame_len` sai: kết nối bị đóng, các kết nối khác không ảnh hưởng.
-  5. Khung mang lỗi bên trong (`opcode` lạ): client nhận `ERR_BAD_REQUEST` với đúng `req_id`, kết nối được giữ, và máy không nhận `Request` nào cho khung đó.
-  6. Gửi `HELLO`: nhận `OK` với payload giải mã ra đúng `Hello` đã truyền cho `Driver::new`; máy không nhận `Request` nào.
-  7. Bật `stop` khi không có kết nối nào: `run` trả `Ok(())` trong vòng 1 giây.
-  8. Huỷ `Driver` khi 64 kết nối còn mở và mỗi kết nối còn một lệnh đọc đang chờ, rồi client gửi thêm dữ liệu vào các kết nối đó. Lặp 100 lần: không treo, không hoảng loạn. Chú thích `// SAFETY:` ở chỗ nộp lệnh nêu rõ điều gì giữ bộ đệm sống trong trường hợp này.
-- **Bất biến liên quan:** INV-22.
-- **Review:** bắt buộc (có `unsafe`).
-- **Phụ thuộc:** T-2.7.
+  - `Driver::new` and `Driver::run` must be called on the same thread (a constraint of the `SINGLE_ISSUER` flag).
+  - Add `io-uring` and `libc` with the versions in the table of `architecture.md` section 2. Every `unsafe` has a `// SAFETY:` comment.
+  - The buffer of a submitted operation lives until that operation completes, even when `run` returns early or the `Driver` is dropped (`architecture.md` section 16, the bullet "Buffer lifetime").
+  - The ring is opened according to `architecture.md` section 16, including the fallback path when the kernel rejects the two flags.
+  - The loop has exactly the four steps in `architecture.md` section 4.3; `tick` is called after each batch of events.
+  - Networking: listen at `listen` with a socket that has `SO_REUSEADDR` (`architecture.md` section 16), accept connections, read into the connection's buffer, split frames with `parse_request`. A valid frame becomes an `Event::Request` with the corresponding `Op` (`Get`, `Put`, `Delete`, `Stats`). A frame that carries an error from `parse_request` is answered directly with that error code, without going through the machine. A result of `Parsed::Fatal` closes that connection. When a connection closes, `Event::ConnClosed` is fed to the machine.
+  - `Action::Reply` is converted into a `ResponseFrame` according to the status table in `protocol.md` section 3 (`Value` and `Stats` are `OK` with a payload), encoded with `encode_response`, and then written to exactly that connection.
+  - `HELLO` is answered right here: `OK` with the payload `hello.encode`. The machine does not see this command.
+  - The `Time` fed to the machine is the raw clock, not clamped (the core clamps it itself): `mono_ns` is monotonic, `wall_s` is Unix seconds. In this task it is taken with `std::time`; T-2.9 switches to `sys::now`.
+  - In this task, when `stop` is set, `run` returns `Ok(())` at the next loop iteration. The loop does not sleep so long that it misses the flag: `run` returns within 1 second of the flag being set, even if there is no event.
+  - `WakeAt`, `Stopped`, `Fatal` and the full stop sequence belong to T-2.9; in this task `Driver` ignores those three actions.
+  - In this stage, on meeting `Action::Read`, `Write`, `Sync`, `Trim`, `run` returns `Err` with the message "not supported yet".
+  - Integration tests talk to `Driver` with `std::net::TcpStream` and the functions of `emberkv-proto`. The client library exists from T-2.10.
+- **Acceptance:**
+  1. Integration test: a fake `Machine` that only echoes requests; 1,000 requests sent in a burst on one connection receive all 1,000 replies with the right `req_id`.
+  2. 64 concurrent connections, 1,000 requests each: all replies arrive, no hang.
+  3. The client closes the connection midway: the server does not panic, the machine receives `ConnClosed`.
+  4. A frame with a wrong `frame_len`: the connection is closed, other connections are not affected.
+  5. A frame that carries an error inside (unknown `opcode`): the client receives `ERR_BAD_REQUEST` with the right `req_id`, the connection is kept, and the machine receives no `Request` for that frame.
+  6. Send `HELLO`: receive `OK` with a payload that decodes to exactly the `Hello` passed to `Driver::new`; the machine receives no `Request`.
+  7. Set `stop` when there is no connection: `run` returns `Ok(())` within 1 second.
+  8. Drop the `Driver` while 64 connections are still open and each connection still has one pending read, and then the client sends more data into those connections. Repeat 100 times: no hang, no panic. The `// SAFETY:` comment at the place where the operation is submitted states exactly what keeps the buffer alive in this case.
+- **Invariants:** INV-22.
+- **Review:** required (has `unsafe`).
+- **Depends on:** T-2.7.
 
-### T-2.9 io_uring: hẹn giờ, dồn ứ, dừng, `Fatal`, module `sys`
+### T-2.9 io_uring: timers, backlog, stop, `Fatal`, module `sys`
 
-- **Mục tiêu:** Phần còn lại của lớp điều khiển ở chặng này: mốc `WakeAt`, giới hạn request chưa trả lời, trình tự dừng, lỗi chết, và các lời gọi `libc` bọc thành hàm an toàn.
-- **Đọc trước:** `architecture.md` mục 3, 4.2, 4.3, 16, 17; `protocol.md` mục 5.
-- **Chạm file:** `crates/emberkv-uring/src/sys.rs`, `crates/emberkv-uring/src/driver.rs`, `crates/emberkv-uring/src/conn.rs`, `crates/emberkv-uring/tests/flow.rs`, `crates/emberkv-uring/tests/signal.rs`.
-- **Hợp đồng:**
+- **Goal:** The rest of the control layer for this stage: the `WakeAt` marks, the limit on unanswered requests, the stop sequence, the fatal error, and the `libc` calls wrapped as safe functions.
+- **Read first:** `architecture.md` sections 3, 4.2, 4.3, 16, 17; `protocol.md` section 5.
+- **Files touched:** `crates/emberkv-uring/src/sys.rs`, `crates/emberkv-uring/src/driver.rs`, `crates/emberkv-uring/src/conn.rs`, `crates/emberkv-uring/tests/flow.rs`, `crates/emberkv-uring/tests/signal.rs`.
+- **Contract:**
 
 ```rust
-// crates/emberkv-uring/src/sys.rs: mọi lời gọi libc về tín hiệu và đồng hồ nằm ở đây, bọc thành hàm an toàn
-/// Đồng hồ thô: mono_ns từ CLOCK_MONOTONIC, wall_s từ CLOCK_REALTIME. Không kẹp.
+// crates/emberkv-uring/src/sys.rs: every libc call about signals and clocks is here, wrapped as a safe function
+/// Raw clock: mono_ns from CLOCK_MONOTONIC, wall_s from CLOCK_REALTIME. Not clamped.
 pub fn now() -> Time;
-/// Cài bộ xử lý cho SIGINT và SIGTERM. Cả hai tín hiệu bật cờ được trả về. Gọi nhiều lần trả cùng một cờ.
+/// Installs a handler for SIGINT and SIGTERM. Both signals set the returned flag. Calling it many times returns the same flag.
 pub fn stop_flag() -> std::io::Result<&'static std::sync::atomic::AtomicBool>;
 ```
 
-  - `unsafe` của dự án chỉ có ở `emberkv-buf` và `emberkv-uring`. Mọi lời gọi `libc` nằm trong module `emberkv_uring::sys` và được bọc thành hàm an toàn; hai hàm trên là phần của chặng 2. Crate khác cần tín hiệu hay đồng hồ thì gọi chúng.
-  - Từ việc này `Driver` lấy `Time` từ `sys::now`.
-  - Hẹn giờ: sau một `Action::WakeAt { mono_ns }`, vòng lặp thức dậy không muộn hơn mốc sớm nhất đang chờ và gọi `tick`.
-  - Dồn ứ: một kết nối có `CONN_PENDING_MAX` request chưa trả lời thì `Driver` ngừng đọc kết nối đó, và đọc tiếp khi con số này giảm. Một request là "chưa trả lời" khi nó đã được đưa vào máy mà byte cuối của response chưa được ghi vào socket.
-  - Dừng: khi `stop` bật, đưa `Event::Shutdown` vào máy, chạy tiếp tới khi nhận `Action::Stopped`, rồi `run` trả `Ok(())`. Tín hiệu tới giữa lúc ring đang chờ làm lời gọi chờ trả `EINTR`; `run` không được trả `Err` vì chuyện đó (`architecture.md` mục 16).
-  - `Action::Fatal`: `run` trả `Err` kèm lý do.
-- **Nghiệm thu:**
-  1. Máy giả trả payload 8 KiB cho mỗi request, để bộ đệm socket đầy. Một kết nối gửi 2 000 request mà không đọc trả lời: số request máy đã nhận không bao giờ vượt số response đã ghi xong cộng `CONN_PENDING_MAX`. Khi client đọc, phần còn lại được xử lý và client nhận đủ 2 000 trả lời.
-  2. `WakeAt` sau 5 ms: `tick` được gọi lại trong khoảng 5 đến 50 ms.
-  3. Bật `stop` khi không có kết nối nào: máy nhận `Event::Shutdown`, và `run` trả `Ok(())` trong vòng 1 giây sau khi máy phát `Stopped`.
-  4. Máy giả phát `Action::Fatal { reason }`: `run` trả `Err`, và thông báo lỗi chứa `reason`.
-  5. `sys::now` gọi hai lần liên tiếp: `mono_ns` không giảm; `wall_s` lệch không quá 1 giây so với `std::time::SystemTime`.
-  6. Sau `sys::stop_flag`, một `SIGTERM` gửi tới chính tiến trình test bật cờ, và tiến trình không bị giết. Gọi `stop_flag` lần hai trả cùng một cờ. Với một `Driver` đang chạy mà không có sự kiện nào, `SIGTERM` làm `run` trả `Ok(())`, không phải `Err`. Cờ dừng dùng chung cho cả tiến trình và không tắt lại được, nên mọi phép thử có gửi tín hiệu nằm trong một test duy nhất, ở một file test riêng (`crates/emberkv-uring/tests/signal.rs`).
-- **Bất biến liên quan:** INV-22.
-- **Review:** bắt buộc (có `unsafe`).
-- **Phụ thuộc:** T-2.8.
+  - The project's `unsafe` exists only in `emberkv-buf` and `emberkv-uring`. Every `libc` call is in the module `emberkv_uring::sys` and is wrapped as a safe function; the two functions above are part of stage 2. Another crate that needs signals or the clock calls them.
+  - From this task, `Driver` takes `Time` from `sys::now`.
+  - Timers: after an `Action::WakeAt { mono_ns }`, the loop wakes up no later than the earliest pending mark and calls `tick`.
+  - Backlog: when a connection has `CONN_PENDING_MAX` unanswered requests, `Driver` stops reading that connection, and reads again when this number drops. A request is "unanswered" when it has been fed into the machine but the last byte of its response has not been written into the socket.
+  - Stop: when `stop` is set, feed `Event::Shutdown` into the machine, keep running until it receives `Action::Stopped`, then `run` returns `Ok(())`. A signal that arrives while the ring is waiting makes the wait call return `EINTR`; `run` must not return `Err` because of that (`architecture.md` section 16).
+  - `Action::Fatal`: `run` returns `Err` with the reason.
+- **Acceptance:**
+  1. A fake machine returns an 8 KiB payload for each request, so that the socket buffer fills. One connection sends 2,000 requests without reading the replies: the number of requests the machine has received never exceeds the number of responses fully written plus `CONN_PENDING_MAX`. When the client reads, the rest are processed and the client receives all 2,000 replies.
+  2. `WakeAt` after 5 ms: `tick` is called again within 5 to 50 ms.
+  3. Set `stop` when there is no connection: the machine receives `Event::Shutdown`, and `run` returns `Ok(())` within 1 second after the machine emits `Stopped`.
+  4. A fake machine emits `Action::Fatal { reason }`: `run` returns `Err`, and the error message contains `reason`.
+  5. `sys::now` called twice in a row: `mono_ns` does not decrease; `wall_s` differs by no more than 1 second from `std::time::SystemTime`.
+  6. After `sys::stop_flag`, a `SIGTERM` sent to the test process itself sets the flag, and the process is not killed. Calling `stop_flag` a second time returns the same flag. With a running `Driver` that has no events, `SIGTERM` makes `run` return `Ok(())`, not `Err`. The stop flag is shared by the whole process and cannot be reset, so every experiment that sends a signal is in a single test, in a separate test file (`crates/emberkv-uring/tests/signal.rs`).
+- **Invariants:** INV-22.
+- **Review:** required (has `unsafe`).
+- **Depends on:** T-2.8.
 
-### T-2.10 Server và client một shard
+### T-2.10 Single-shard server and client
 
-- **Mục tiêu:** Chạy được `emberkv-server run --ram-only` và nói chuyện với nó bằng thư viện client.
-- **Đọc trước:** `architecture.md` mục 3, 4.1, 17; `protocol.md` mục 4, 5; `formats.md` mục 2, 5.
-- **Chạm file:** `crates/emberkv-server/src/lib.rs`, `crates/emberkv-server/src/main.rs`, `crates/emberkv-server/tests/ram_only.rs`, `crates/emberkv-client/src/lib.rs`.
-- **Hợp đồng:**
-  - Dòng lệnh đúng `architecture.md` mục 17: `emberkv-server run --ram-only --port <cổng gốc> --ram-gb <g> --max-keys <k> [--hash-seed <s>]`. `--ram-only` luôn chạy đúng một shard (`nshards = 1`); `--hash-seed` mặc định 0. Tham số sai thì in cách dùng và thoát với mã 2.
-  - `main.rs` chỉ phân tích dòng lệnh rồi gọi vào `lib.rs`. `emberkv-server` có `#![forbid(unsafe_code)]`. `emberkv-server` phụ thuộc `emberkv-proto` (để dựng `Hello`), và dùng `emberkv-client` làm dev-dependency cho test tích hợp.
-  - `ShardConfig` của lần chạy: `shard_id = 0`, `ram_only = true`, `nshards = 1`, `hash_seed` từ `--hash-seed`, `nbuckets = ceil(max_keys / SLOTS_PER_BUCKET)`, `ram_segs` là số segment `SEG_SIZE` vừa trong `--ram-gb` GiB. Ba núm của checkpoint nhận giá trị mặc định.
-  - Server gọi `Shard::open` với `Time` lấy từ `emberkv_uring::sys::now`. `open` phát `Fatal` thì in lý do ra stderr và thoát với mã 1.
-  - Server dựng `Hello { proto_ver: PROTO_VER, shard_id: 0, nshards: 1, hash_seed, key_max: KEY_MAX, val_max: VAL_MAX }` và truyền cho `Driver::new`. Shard nghe ở cổng `<cổng gốc>`. `Driver::new` và `Driver::run` được gọi trên cùng một luồng.
-  - Cờ dừng lấy từ `emberkv_uring::sys::stop_flag`: `SIGINT` và `SIGTERM` bật cờ. `Driver::run` trả `Ok` thì thoát với mã 0. Trả `Err` (gồm cả `Action::Fatal`) thì in lý do ra stderr và thoát với mã 1.
+- **Goal:** Run `emberkv-server run --ram-only` and talk to it with the client library.
+- **Read first:** `architecture.md` sections 3, 4.1, 17; `protocol.md` sections 4, 5; `formats.md` sections 2, 5.
+- **Files touched:** `crates/emberkv-server/src/lib.rs`, `crates/emberkv-server/src/main.rs`, `crates/emberkv-server/tests/ram_only.rs`, `crates/emberkv-client/src/lib.rs`.
+- **Contract:**
+  - The command line is exactly as in `architecture.md` section 17: `emberkv-server run --ram-only --port <base port> --ram-gb <g> --max-keys <k> [--hash-seed <s>]`. `--ram-only` always runs exactly one shard (`nshards = 1`); `--hash-seed` defaults to 0. A wrong argument prints the usage and exits with code 2.
+  - `main.rs` only parses the command line and then calls into `lib.rs`. `emberkv-server` has `#![forbid(unsafe_code)]`. `emberkv-server` depends on `emberkv-proto` (to build `Hello`), and uses `emberkv-client` as a dev-dependency for the integration test.
+  - The `ShardConfig` of the run: `shard_id = 0`, `ram_only = true`, `nshards = 1`, `hash_seed` from `--hash-seed`, `nbuckets = ceil(max_keys / SLOTS_PER_BUCKET)`, `ram_segs` is the number of `SEG_SIZE` segments that fit in `--ram-gb` GiB. The three checkpoint knobs take their default values.
+  - The server calls `Shard::open` with `Time` taken from `emberkv_uring::sys::now`. If `open` emits `Fatal`, it prints the reason to stderr and exits with code 1.
+  - The server builds `Hello { proto_ver: PROTO_VER, shard_id: 0, nshards: 1, hash_seed, key_max: KEY_MAX, val_max: VAL_MAX }` and passes it to `Driver::new`. The shard listens on port `<base port>`. `Driver::new` and `Driver::run` are called on the same thread.
+  - The stop flag comes from `emberkv_uring::sys::stop_flag`: `SIGINT` and `SIGTERM` set the flag. If `Driver::run` returns `Ok`, exit with code 0. If it returns `Err` (including from `Action::Fatal`), print the reason to stderr and exit with code 1.
   - Client:
 
 ```rust
 pub struct Reply { pub status: Status, pub payload: Vec<u8> }
 
-pub struct Client { /* riêng tư */ }
+pub struct Client { /* private */ }
 impl Client {
     pub fn connect(host: &str, port_base: u16) -> std::io::Result<Client>;
     pub fn get(&mut self, class: Class, key: &[u8]) -> std::io::Result<Result<Option<Vec<u8>>, Status>>;
@@ -429,77 +429,77 @@ impl Client {
     pub fn pipeline(&mut self) -> Pipeline<'_>;
 }
 
-pub struct Pipeline<'a> { /* riêng tư */ }
+pub struct Pipeline<'a> { /* private */ }
 impl Pipeline<'_> {
-    pub fn get(&mut self, class: Class, key: &[u8]) -> usize;        // trả số thứ tự của lệnh trong lô
+    pub fn get(&mut self, class: Class, key: &[u8]) -> usize;        // returns the ordinal of the command in the batch
     pub fn put(&mut self, class: Class, key: &[u8], value: &[u8], ttl_s: u32) -> usize;
     pub fn delete(&mut self, class: Class, key: &[u8]) -> usize;
-    pub fn finish(self) -> std::io::Result<Vec<Reply>>;              // theo đúng thứ tự đã thêm
+    pub fn finish(self) -> std::io::Result<Vec<Reply>>;              // in exactly the order added
 }
 ```
 
-  - `Class` và `KeyHash` lấy từ `emberkv-hash`; `Status` và các hàm khung lấy từ `emberkv-proto`.
-  - `Client::connect` gọi `HELLO` tới cổng gốc để lấy `nshards` và `hash_seed`, rồi mở một kết nối tới mỗi shard. `proto_ver` khác `PROTO_VER` là lỗi. Mỗi lệnh tính băm bằng `key_hash` và chọn shard bằng `KeyHash::shard`. Ở chặng này `nshards = 1`, nên mọi lệnh tới shard 0; định tuyến nhiều shard thuộc chặng 8.
-  - `Client::get` trả `Ok(Some(v))` khi `OK`, `Ok(None)` khi `NOT_FOUND`, `Err(status)` khi nhận mã lỗi. `put` và `delete` trả `Ok(())` khi `OK`, `Err(status)` khi nhận mã khác.
-  - `stats(shard)` gửi `STATS` tới shard đó và trả văn bản bộ đếm. Shard không tồn tại, hoặc response không phải `OK`, là lỗi `std::io::Error`.
-  - `Pipeline::finish` gửi cả lô rồi đọc đủ trả lời, ghép với lệnh bằng `req_id`. Nơi gọi giữ mỗi lô dưới giới hạn request chưa trả lời của một kết nối (`protocol.md` mục 5), nếu không hai đầu có thể cùng chờ nhau.
-- **Nghiệm thu:**
-  1. Test tích hợp khởi động server trên một cổng rỗi, chạy PUT, GET, DELETE, TTL qua client, rồi dừng server bằng tín hiệu.
-  2. `stats` trả văn bản có `get_cache`, `put_cache`, `index_used_slots`.
-  3. Server thoát với mã 0 trong vòng 2 giây sau `SIGTERM`.
-  4. `Client::get` với nhóm bền trả `Ok(Err(Status::ErrBadRequest))`. `Client::get` một key chưa có trả `Ok(Ok(None))`.
-  5. Một lô 1 000 lệnh PUT rồi một lô 1 000 lệnh GET qua `Pipeline`: mỗi `finish` trả đủ 1 000 `Reply`, theo đúng thứ tự đã thêm.
-  6. Chạy server thiếu `--port`: in cách dùng, mã thoát 2.
-- **Bất biến liên quan:** INV-22.
-- **Review:** không cần.
-- **Phụ thuộc:** T-2.6, T-2.9.
+  - `Class` and `KeyHash` come from `emberkv-hash`; `Status` and the frame functions come from `emberkv-proto`.
+  - `Client::connect` calls `HELLO` on the base port to get `nshards` and `hash_seed`, then opens one connection to each shard. A `proto_ver` other than `PROTO_VER` is an error. Each command computes the hash with `key_hash` and chooses the shard with `KeyHash::shard`. In this stage `nshards = 1`, so every command goes to shard 0; multi-shard routing belongs to stage 8.
+  - `Client::get` returns `Ok(Some(v))` on `OK`, `Ok(None)` on `NOT_FOUND`, `Err(status)` on receiving an error code. `put` and `delete` return `Ok(())` on `OK`, `Err(status)` on receiving any other code.
+  - `stats(shard)` sends `STATS` to that shard and returns the counter text. A shard that does not exist, or a response that is not `OK`, is a `std::io::Error`.
+  - `Pipeline::finish` sends the whole batch and then reads all the replies, matching them to the commands by `req_id`. The caller keeps each batch under the limit on unanswered requests of one connection (`protocol.md` section 5), otherwise the two ends may wait on each other.
+- **Acceptance:**
+  1. An integration test starts the server on a free port, runs PUT, GET, DELETE, TTL through the client, then stops the server with a signal.
+  2. `stats` returns text that has `get_cache`, `put_cache`, `index_used_slots`.
+  3. The server exits with code 0 within 2 seconds after `SIGTERM`.
+  4. `Client::get` with the durable class returns `Ok(Err(Status::ErrBadRequest))`. `Client::get` of a key that does not exist returns `Ok(Ok(None))`.
+  5. A batch of 1,000 PUT commands then a batch of 1,000 GET commands through `Pipeline`: each `finish` returns all 1,000 `Reply`s, in exactly the order added.
+  6. Run the server without `--port`: it prints the usage, exit code 2.
+- **Invariants:** INV-22.
+- **Review:** not needed.
+- **Depends on:** T-2.6, T-2.9.
 
-### T-2.11 Máy phát tải tối thiểu và phép đo H1
+### T-2.11 Minimal load generator and the H1 measurement
 
-- **Mục tiêu:** Đo RAM của chỉ mục cho mỗi key, và có một con số thông lượng để tham khảo.
-- **Đọc trước:** `design.md` mục 6; `architecture.md` mục 17, 19.
-- **Chạm file:** `crates/emberkv-bench/src/lib.rs`, `crates/emberkv-bench/src/main.rs`, `crates/emberkv-bench/src/hist.rs`, `scripts/bench.sh`.
-- **Hợp đồng:**
-  - Dòng lệnh theo `architecture.md` mục 17: `emberkv-bench <lệnh con> --host <máy, mặc định 127.0.0.1> --port <cổng gốc> …`. `main.rs` chỉ phân tích dòng lệnh rồi gọi vào `lib.rs`. Mọi lệnh con nói chuyện với server qua `emberkv-client`.
-  - `emberkv-bench fill --keys <n> --key-size <k> --value-size <v> --class cache`: PUT `n` key khác nhau. Gửi theo lô nhỏ hơn giới hạn request chưa trả lời của một kết nối (`protocol.md` mục 5).
-  - `emberkv-bench mix --keys <n> --get-pct <p> --seconds <s> --conns <c> --zipf <θ>`: chạy vòng kín trên `c` kết nối, rồi in bốn dòng `tên=giá trị`: `ops_per_s`, `p50_us`, `p99_us`, `p999_us`.
-  - Bộ đo phân vị tự viết, ở `hist.rs`:
+- **Goal:** Measure the RAM of the index per key, and have a throughput number for reference.
+- **Read first:** `design.md` section 6; `architecture.md` sections 17, 19.
+- **Files touched:** `crates/emberkv-bench/src/lib.rs`, `crates/emberkv-bench/src/main.rs`, `crates/emberkv-bench/src/hist.rs`, `scripts/bench.sh`.
+- **Contract:**
+  - The command line follows `architecture.md` section 17: `emberkv-bench <subcommand> --host <host, default 127.0.0.1> --port <base port> …`. `main.rs` only parses the command line and then calls into `lib.rs`. Every subcommand talks to the server through `emberkv-client`.
+  - `emberkv-bench fill --keys <n> --key-size <k> --value-size <v> --class cache`: PUT `n` different keys. Send in batches smaller than the limit on unanswered requests of one connection (`protocol.md` section 5).
+  - `emberkv-bench mix --keys <n> --get-pct <p> --seconds <s> --conns <c> --zipf <θ>`: run a closed loop on `c` connections, then print four `name=value` lines: `ops_per_s`, `p50_us`, `p99_us`, `p999_us`.
+  - A percentile meter written in the project, in `hist.rs`:
 
 ```rust
-pub struct Histogram { /* riêng tư */ }
+pub struct Histogram { /* private */ }
 impl Histogram {
     pub fn new() -> Histogram;
     pub fn record(&mut self, nanos: u64);
-    pub fn merge(&mut self, other: &Histogram);        // gộp kết quả của nhiều kết nối
-    pub fn percentile(&self, p: f64) -> u64;           // p trong (0, 100]; trả nano giây
+    pub fn merge(&mut self, other: &Histogram);        // combines the results of many connections
+    pub fn percentile(&self, p: f64) -> u64;           // p in (0, 100]; returns nanoseconds
     pub fn count(&self) -> u64;
 }
 impl Default for Histogram;
 ```
 
-    Các ngăn theo thang log: 128 ngăn con cho mỗi luỹ thừa của 2, nên sai số tương đối của mỗi ngăn không quá 1%. Phủ từ 1 micro giây tới 100 giây; mẫu ngoài khoảng được dồn vào ngăn đầu hoặc ngăn cuối.
-  - `scripts/bench.sh h1`: khởi động server `--ram-only` với `--max-keys` là 10 triệu, nạp đủ 10 triệu key với value 16 byte (RAM phải đủ để không key nào bị đẩy), đọc `STATS`, in H1 = `index_bytes / index_used_slots`. Script kiểm `index_used_slots` bằng 10 triệu trước khi in; khác thì thoát khác 0. Script chỉ in con số đo được và không tự so với ngưỡng.
-- **Nghiệm thu:**
-  1. `scripts/bench.sh h1` chạy tới cuối và in H1 = `index_bytes / index_used_slots`.
-  2. `mix` chạy 30 giây với 16 kết nối không có lỗi và in đủ bốn dòng.
-  3. Với 1 000 000 mẫu sinh từ một bộ sinh cố định, trải nhiều bậc độ lớn: p50, p99, p99,9 của `Histogram` lệch không quá 1% so với giá trị tính bằng cách sắp xếp.
-  4. Hai `Histogram` nhận hai nửa của cùng một dãy mẫu rồi `merge`: mọi phân vị bằng với một `Histogram` nhận cả dãy.
-- **Bất biến liên quan:** không có.
-- **Review:** không cần.
-- **Phụ thuộc:** T-2.10.
+    The bins are on a log scale: 128 sub-bins for each power of 2, so the relative error of each bin is no more than 1%. It covers 1 microsecond to 100 seconds; samples outside the range are folded into the first or the last bin.
+  - `scripts/bench.sh h1`: start the server `--ram-only` with `--max-keys` of 10 million, load all 10 million keys with a 16-byte value (RAM must be enough that no key is evicted), read `STATS`, print H1 = `index_bytes / index_used_slots`. The script checks that `index_used_slots` equals 10 million before printing; otherwise it exits non-zero. The script only prints the measured number and does not compare it with a threshold itself.
+- **Acceptance:**
+  1. `scripts/bench.sh h1` runs to the end and prints H1 = `index_bytes / index_used_slots`.
+  2. `mix` runs for 30 seconds with 16 connections with no errors and prints all four lines.
+  3. With 1,000,000 samples produced by a fixed generator, spread over many orders of magnitude: p50, p99, p99.9 of `Histogram` deviate by no more than 1% from the value computed by sorting.
+  4. Two `Histogram`s that receive the two halves of the same sequence of samples and then `merge`: every percentile equals that of one `Histogram` that received the whole sequence.
+- **Invariants:** none.
+- **Review:** not needed.
+- **Depends on:** T-2.10.
 
-## Cổng chặng
+## Stage gates
 
-- `scripts/check.sh` in `CHECK OK`.
-- `scripts/sim.sh full` chạy dòng `sim-full` dưới đây và in `SIM OK` kèm tổng số seed.
+- `scripts/check.sh` prints `CHECK OK`.
+- `scripts/sim.sh full` runs the `sim-full` line below and prints `SIM OK` with the total number of seeds.
 - sim-full: 20000 cache-ram
-- `scripts/mutants.sh T-2.6` in `MUTANTS OK 4/4`.
-- Phép đo H1 đã chạy và có trong báo cáo đóng chặng (ngưỡng: không lớn hơn 13 byte mỗi key khi kho chứa đủ `max_keys` key).
-- Kết quả của `scripts/bench.sh h1` và của `emberkv-bench mix`, kèm cấu hình máy, có trong báo cáo đóng chặng `docs/reports/stage-2-close.md`.
-- Review T-2.1, T-2.2, T-2.4, T-2.5, T-2.6, T-2.7, T-2.8, T-2.9 đạt.
+- `scripts/mutants.sh T-2.6` prints `MUTANTS OK 4/4`.
+- The H1 measurement has been run and is in the stage close report (threshold: not more than 13 bytes per key when the store holds all `max_keys` keys).
+- The results of `scripts/bench.sh h1` and of `emberkv-bench mix`, with the machine configuration, are in the stage close report `docs/reports/stage-2-close.md`.
+- Reviews of T-2.1, T-2.2, T-2.4, T-2.5, T-2.6, T-2.7, T-2.8, T-2.9 are PASS.
 
-## Rủi ro và điều cần người quyết
+## Risks and decisions for the human
 
-- **H1 `TRƯỢT`.** Tính toán cho khoảng 12,9 byte mỗi key. Nếu đo ra cao hơn 13, kiểm việc trả bucket tràn về danh sách rỗi trước khi nghĩ tới đổi cấu trúc bucket. Kết quả `TRƯỢT` hay `CHƯA KẾT LUẬN` không chặn việc đóng chặng; không đổi ngưỡng sau khi đã thấy số.
-- **io_uring trên WSL2.** Nếu kernel từ chối cờ `DEFER_TASKRUN`, lớp điều khiển phải tự lùi về cấu hình không có cờ đó (`architecture.md` mục 16).
-- **Thông lượng thấp bất ngờ.** Chặng này chưa tối ưu gì. Chỉ điều tra nếu thấp hơn 100 000 thao tác mỗi giây trên một lõi.
+- **H1 `MISSED`.** The calculation gives about 12.9 bytes per key. If the measurement comes out higher than 13, check that overflow buckets are returned to the free list before thinking about changing the bucket structure. A result of `MISSED` or `INCONCLUSIVE` does not block closing the stage; do not change the threshold after seeing the numbers.
+- **io_uring on WSL2.** If the kernel rejects the `DEFER_TASKRUN` flag, the control layer must fall back to a configuration without that flag by itself (`architecture.md` section 16).
+- **Unexpectedly low throughput.** This stage optimizes nothing. Investigate only if it is below 100,000 operations per second on one core.

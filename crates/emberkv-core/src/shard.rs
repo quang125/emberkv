@@ -228,6 +228,13 @@ impl Shard {
             IoPurpose::BootRead { item, reread } => {
                 self.boot_read_done(item, reread, result, now, out);
             }
+            IoPurpose::GetRead { op } => self.get_read_done(op, result, now, out),
+            IoPurpose::VerifyRead {
+                op,
+                addr,
+                span,
+                reread,
+            } => self.verify_read_done(op, addr, span, reread, result, now, out),
             _ => self.fail(&format!("{purpose:?} completed as a read"), out),
         }
     }
@@ -374,7 +381,7 @@ pub(crate) mod testkit {
     use super::*;
     use crate::api::{IoBuf, Op};
     use crate::consts::{
-        BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, RAM_SEGS_MIN_SSD,
+        BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, RAM_SEGS_MIN_SSD, VAL_MAX,
     };
     use crate::ops::{key_hash_of, lock_key};
     use crate::types::Class;
@@ -459,6 +466,11 @@ pub(crate) mod testkit {
             io: IoId,
             covers: BTreeSet<u64>,
         },
+        Read {
+            io: IoId,
+            offset: u64,
+            len: u32,
+        },
     }
 
     /// A shard with a D0 log on a `MemDisk`. I/O completes only when the test
@@ -499,7 +511,7 @@ pub(crate) mod testkit {
             }
         }
 
-        fn take_actions(&mut self, out: Vec<Action>) {
+        pub fn take_actions(&mut self, out: Vec<Action>) {
             for action in out {
                 match action {
                     Action::Reply { conn, req_id, resp } => self.replies.push((conn, req_id, resp)),
@@ -515,10 +527,16 @@ pub(crate) mod testkit {
                         let data = buf.as_slice().to_vec();
                         self.io.push_back(Io::Write { io, offset, data });
                     }
+                    Action::Read { io, offset, len } => {
+                        let aligned = offset % BLOCK_U64 == 0 && len % BLOCK == 0;
+                        assert!(aligned, "Read of {len} bytes at {offset} is not aligned");
+                        self.io.push_back(Io::Read { io, offset, len });
+                    }
                     Action::Sync { io } => {
                         // A sync covers completed writes only; the shard may
                         // not issue one while a write is still out.
-                        assert!(self.io.is_empty(), "Sync with I/O in flight");
+                        let writing = self.io.iter().any(|i| matches!(i, Io::Write { .. }));
+                        assert!(!writing, "Sync with a Write in flight");
                         let covers = self.disk.unsynced.clone();
                         self.io.push_back(Io::Sync { io, covers });
                     }
@@ -562,12 +580,17 @@ pub(crate) mod testkit {
             self.send_on(CONN, op)
         }
 
-        /// Completes the oldest I/O, then ticks. False when there is none.
-        pub fn step(&mut self) -> bool {
-            let Some(io) = self.io.pop_front() else {
-                return false;
-            };
-            let ev = match io {
+        /// What the disk holds at `offset`, as a read buffer of `len` bytes.
+        pub fn disk_buf(&self, offset: u64, len: u32) -> AlignedBuf {
+            let mut buf = AlignedBuf::zeroed(len as usize).expect("a buffer");
+            buf.as_mut_slice()
+                .copy_from_slice(&self.disk.read_at(offset, len as usize));
+            buf
+        }
+
+        /// The event that completes `io` the way the disk would.
+        pub fn complete(&mut self, io: Io) -> Event {
+            match io {
                 Io::Write { io, offset, data } => {
                     for (i, block) in data.chunks(BLOCK as usize).enumerate() {
                         let b = offset / BLOCK_U64 + i as u64;
@@ -579,10 +602,47 @@ pub(crate) mod testkit {
                     self.disk.unsynced.retain(|b| !covers.contains(b));
                     Event::SyncDone { io, result: Ok(()) }
                 }
+                Io::Read { io, offset, len } => Event::ReadDone {
+                    io,
+                    result: Ok(self.disk_buf(offset, len)),
+                },
+            }
+        }
+
+        /// Completes the oldest I/O, then ticks. False when there is none.
+        pub fn step(&mut self) -> bool {
+            self.step_at(0)
+        }
+
+        /// Completes the I/O at position `at` of the queue, then ticks. False
+        /// when there is none there.
+        pub fn step_at(&mut self, at: usize) -> bool {
+            let Some(io) = self.io.remove(at) else {
+                return false;
             };
+            let ev = self.complete(io);
             self.event(ev);
             self.tick();
             true
+        }
+
+        /// The reads in flight, in submission order: id, offset, length.
+        pub fn reads(&self) -> Vec<(IoId, u64, u32)> {
+            let reads = self.io.iter().filter_map(|io| match io {
+                Io::Read { io, offset, len } => Some((*io, *offset, *len)),
+                _ => None,
+            });
+            reads.collect()
+        }
+
+        /// Ends the read in flight at position `at` of the queue with `result`,
+        /// which the test made up, then ticks.
+        pub fn read_done_at(&mut self, at: usize, result: Result<AlignedBuf, IoError>) {
+            let Some(Io::Read { io, .. }) = self.io.remove(at) else {
+                panic!("no read at position {at} of the queue");
+            };
+            self.event(Event::ReadDone { io, result });
+            self.tick();
         }
 
         /// Ticks, then completes I/O until none is left.
@@ -613,6 +673,41 @@ pub(crate) mod testkit {
 
         pub fn next_lsn(&self) -> Lsn {
             self.shard.d0.as_ref().expect("D0 log").next_lsn()
+        }
+
+        /// Writes durable PUTs of full-size values, under the keys `fill0000`,
+        /// `fill0001`, ..., until the first D0 segment is sealed and durable,
+        /// which puts it in the new area.
+        pub fn fill_first_segment(&mut self) {
+            let unchecked = std::mem::replace(&mut self.unchecked, true);
+            let value = vec![9u8; VAL_MAX];
+            let mut i = 0;
+            while self.shard.new_area.is_empty() {
+                let key = format!("fill{i:04}");
+                assert_eq!(self.req(dput(key.as_bytes(), &value, 0)), Response::Ok);
+                i += 1;
+            }
+            self.unchecked = unchecked;
+            if !unchecked {
+                self.check();
+            }
+        }
+
+        /// Makes the records of the durable segment `seg` cold: drops its image
+        /// and takes it out of the new area, as eviction will.
+        pub fn go_cold(&mut self, seg: SegId) {
+            assert!(
+                self.shard.segs.drop_image(seg),
+                "segment {seg:?} keeps its image"
+            );
+            let ids = self.shard.new_area.ids();
+            self.shard.new_area = Fifo::new();
+            for other in ids.into_iter().filter(|&s| s != seg) {
+                self.shard.new_area.push_back(other);
+            }
+            if !self.unchecked {
+                self.check();
+            }
         }
     }
 
