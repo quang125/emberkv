@@ -2,27 +2,40 @@
 //!
 //! `check_invariants` is the full check and `check_quick` the light one; both
 //! read the RAM images directly and share their walk, and differ only in what
-//! they read of each record. Stage 2 checks:
+//! they read of each record. Stage 3 checks:
 //!
 //! - INV-7: every slot points at a valid record, in a segment that is not
 //!   `Free` or `Reserved`, whose key hashes to the slot's bucket, tag and group;
 //! - INV-8: no two slots point at records of the same (group, key);
-//! - INV-15: the RAM segments in use, counted from the segment table, are each in
-//!   exactly one place (open, queued, walked or parked), match the counter, and
-//!   do not exceed `ram_segs`.
+//! - INV-11: along the D0 chain, LSNs go up by 1 and epochs never go down, up to
+//!   the last LSN given out; `durable_lsn < next_lsn`; the segment after the
+//!   open one is `Reserved`, and no segment of the chain is free;
+//! - INV-15: the RAM segments in use and the images of D0 segments, counted from
+//!   the segment table, are each in exactly one place (open, closing, queued,
+//!   walked or parked), match the counter, and do not exceed `ram_segs`;
+//! - INV-16: every SSD segment in use was allocated above the reserve of its
+//!   stream;
+//! - INV-17: every record up to `durable_lsn`, and no less than what `durable`
+//!   says of each segment, is synced; every record past it has a durable write
+//!   still waiting for its reply;
+//! - INV-18: the record a durable slot points at is synced, and the disk holds
+//!   the same record there.
+//!
+//! The last two ask the disk (`DiskView`).
 //!
 //! Every error string starts with the id of the invariant, as `INV-7: ...`.
 //! Whatever structural invariant a later stage adds goes into both checks.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::api::DiskView;
-use crate::consts::{KEY_MAX, KEY_MIN, REC_ALIGN, REC_HDR, SEG_SIZE, VAL_MAX};
-use crate::ops::key_hash_of;
-use crate::record::encoded_len;
-use crate::segtab::{SegImage, SegState};
+use crate::api::{DiskView, Phase};
+use crate::commit::D0Log;
+use crate::consts::{BLOCK, KEY_MAX, KEY_MIN, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX};
+use crate::ops::{key_hash_of, Pending, Verify};
+use crate::record::{decode, decode_seg_header, encoded_len, RecordRef};
+use crate::segtab::{ssd_offset, SegMeta, SegState};
 use crate::shard::Shard;
-use crate::types::{Class, SegId, Slot, Stream};
+use crate::types::{Class, Lsn, SegId, Slot, Stream};
 
 // ---------------------------------------------------------------------------
 // Record header, as `check_quick` reads it (`docs/formats.md` section 6)
@@ -33,10 +46,12 @@ use crate::types::{Class, SegId, Slot, Stream};
 // fields the quick check reads are named here. The test
 // `quick_head_agrees_with_encode` ties them to `record::encode`.
 const HEAD_TOTAL_LEN: usize = 4;
+const HEAD_LSN: usize = 8;
 const HEAD_KEY_LEN: usize = 20;
 const HEAD_FLAGS: usize = 22;
 const HEAD_VER: usize = 23;
 const HEAD_VAL_LEN: usize = 24;
+const HEAD_EPOCH: usize = 28;
 /// Size of the fixed header and of the shortest record: header, one key byte,
 /// padding.
 const HEAD_MIN: usize = (REC_HDR as usize + KEY_MIN).next_multiple_of(REC_ALIGN as usize);
@@ -52,10 +67,29 @@ const FLAGS_KNOWN: u8 = FLAG_DURABLE | (1 << 1) | FLAG_HOT_COPY;
 const HOME_LEN: usize = 8;
 
 const _: () = assert!(HEAD_MIN == 40);
-const _: () = assert!(HEAD_KEY_LEN + 2 <= HEAD_FLAGS && HEAD_VAL_LEN + 4 <= HEAD_MIN);
+const _: () = assert!(HEAD_KEY_LEN + 2 <= HEAD_FLAGS && HEAD_EPOCH + 4 <= HEAD_MIN);
 
-/// What the checks keep of a record: its group and key, borrowed from the image.
-type Found<'a> = (Class, &'a [u8]);
+/// What the checks keep of a record, borrowed from the image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Found<'a> {
+    class: Class,
+    key: &'a [u8],
+    lsn: Lsn,
+    epoch: u32,
+    total_len: u32,
+}
+
+impl<'a> Found<'a> {
+    fn of(rec: &RecordRef<'a>) -> Found<'a> {
+        Found {
+            class: rec.class,
+            key: rec.key,
+            lsn: rec.lsn,
+            epoch: rec.epoch,
+            total_len: rec.total_len,
+        }
+    }
+}
 
 /// How much of each record a check reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,26 +100,251 @@ enum Depth {
     Full,
 }
 
-/// Full structural check. The disk is not read in stage 2: every record is in RAM.
-pub fn check_invariants(shard: &Shard, _disk: &dyn DiskView) -> Result<(), String> {
-    check(shard, Depth::Full)
+/// Full structural check.
+pub fn check_invariants(shard: &Shard, disk: &dyn DiskView) -> Result<(), String> {
+    check(shard, disk, Depth::Full)
 }
 
 /// Light check: the same invariants, reading only the header and key of each record.
-pub fn check_quick(shard: &Shard, _disk: &dyn DiskView) -> Result<(), String> {
-    check(shard, Depth::Quick)
+pub fn check_quick(shard: &Shard, disk: &dyn DiskView) -> Result<(), String> {
+    check(shard, disk, Depth::Quick)
 }
 
-fn check(shard: &Shard, depth: Depth) -> Result<(), String> {
+fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String> {
+    if shard.phase == Phase::Booting {
+        // The structures are still being rebuilt.
+        return Ok(());
+    }
     check_ram_budget(shard)?;
-    check_slots(shard, depth)?;
+    check_reserves(shard)?;
+    if let Some(d0) = &shard.d0 {
+        check_waiting_writes(shard, d0)?;
+        check_chain(shard, d0, disk, depth)?;
+    }
+    check_slots(shard, disk, depth)?;
     check_ram_places(shard)
 }
 
+/// INV-16: every SSD segment in use was taken while the free segments were
+/// above the reserve of its stream.
+fn check_reserves(shard: &Shard) -> Result<(), String> {
+    for seg in shard.segs.ssd_ids_in_use() {
+        let Some(meta) = shard.segs.meta(seg) else {
+            continue;
+        };
+        if meta.free_at_alloc <= meta.reserve_at_alloc {
+            return Err(format!(
+                "INV-16: segment {} of stream {:?} was allocated with {} free, its reserve is {}",
+                seg.0, meta.stream, meta.free_at_alloc, meta.reserve_at_alloc
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The part of INV-17 about replies, and `durable_lsn < next_lsn` of INV-11:
+/// the records past `durable_lsn` are exactly the ones whose write has no reply
+/// yet, and a write not past it waits only for its verification.
+fn check_waiting_writes(shard: &Shard, d0: &D0Log) -> Result<(), String> {
+    let (durable, next) = (d0.durable_lsn(), d0.next_lsn());
+    if durable >= next {
+        return Err(format!("INV-11: durable_lsn {durable}, next_lsn {next}"));
+    }
+    let mut waiting = BTreeSet::new();
+    for op in shard.ops.iter() {
+        let Pending::WriteDur(write) = op else {
+            continue;
+        };
+        if write.lsn > durable {
+            waiting.insert(write.lsn);
+        } else if !write.committed || matches!(write.verify, Verify::Done { .. }) {
+            return Err(format!(
+                "INV-17: the write of LSN {} still waits, durable_lsn is {durable}",
+                write.lsn
+            ));
+        }
+        if write.committed && write.lsn > durable {
+            return Err(format!(
+                "INV-17: the write of LSN {} counts as committed, durable_lsn is {durable}",
+                write.lsn
+            ));
+        }
+    }
+    if let Some(lost) = (durable + 1..next).find(|lsn| !waiting.contains(lsn)) {
+        return Err(format!(
+            "INV-17: LSN {lost} is past durable_lsn {durable} and no write waits for it"
+        ));
+    }
+    Ok(())
+}
+
+/// INV-11 along the D0 chain, from its first segment to the reserved one, and
+/// the part of INV-17 about the disk. Every image of the chain is in RAM.
+fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> Result<(), String> {
+    let reserved = d0.reserved_seg();
+    let mut chain: BTreeSet<SegId> = BTreeSet::new();
+    let mut seg = shard.d0_first;
+    // LSN and epoch of the last record seen, and `chain_seq` of the last segment.
+    let mut last: Option<(Lsn, u32)> = None;
+    let mut chain_seq: Option<u64> = None;
+    while seg != reserved {
+        let fail = |why: String| format!("INV-11: D0 segment {}: {why}", seg.0);
+        if !chain.insert(seg) {
+            return Err(fail("the chain comes back to it".to_string()));
+        }
+        let Some(meta) = shard.segs.meta(seg) else {
+            return Err(fail("it is in the chain and free".to_string()));
+        };
+        let want = if d0.open_seg() == Some(seg) {
+            SegState::Open
+        } else {
+            SegState::Sealed
+        };
+        if meta.stream != Stream::D0 || meta.state != want {
+            return Err(fail(format!(
+                "it is {:?} of stream {:?}, not {want:?}",
+                meta.state, meta.stream
+            )));
+        }
+        let Some(image) = meta.image.as_ref().map(|i| i.bytes()) else {
+            return Err(fail("it has no image".to_string()));
+        };
+        let header = decode_seg_header(image).map_err(|e| fail(format!("header: {e:?}")))?;
+        if header.seg_id != seg || chain_seq.is_some_and(|c| header.chain_seq != c + 1) {
+            return Err(fail(format!(
+                "its header has seg_id {} and chain_seq {}, after {chain_seq:?}",
+                header.seg_id.0, header.chain_seq
+            )));
+        }
+        check_synced(seg, meta, disk)?;
+        // A torn record left by a crash can look whole to the quick walk, which
+        // reads no CRC, and lead it astray: only the full walk can blame.
+        let walked = check_records(meta, image, last, d0.durable_lsn(), depth)
+            .or_else(|_| check_records(meta, image, last, d0.durable_lsn(), Depth::Full));
+        last = walked.map_err(|(inv, why)| format!("{inv}: D0 segment {}: {why}", seg.0))?;
+        chain_seq = Some(header.chain_seq);
+        let next = header.next_seg;
+        if want == SegState::Open && next != Some(reserved) {
+            return Err(fail(format!(
+                "it is open and names {next:?} as the next one, the reserved one is {}",
+                reserved.0
+            )));
+        }
+        seg = next.ok_or_else(|| fail("it names no next segment".to_string()))?;
+    }
+    if let Some(open) = d0.open_seg().filter(|s| !chain.contains(s)) {
+        return Err(format!(
+            "INV-11: the open D0 segment {} is not in the chain",
+            open.0
+        ));
+    }
+    match shard.segs.meta(reserved) {
+        Some(m) if m.state == SegState::Reserved && m.stream == Stream::D0 => {}
+        other => {
+            return Err(format!(
+                "INV-11: the next D0 segment {} is {:?}, not Reserved",
+                reserved.0,
+                other.map(|m| m.state)
+            ))
+        }
+    }
+    let end = last.map_or(0, |(lsn, _)| lsn);
+    if end + 1 != d0.next_lsn() {
+        return Err(format!(
+            "INV-11: the chain ends at LSN {end}, next_lsn is {}",
+            d0.next_lsn()
+        ));
+    }
+    let stray = shard.segs.ssd_ids_in_use().into_iter().find(|&s| {
+        let is_d0 = shard.segs.meta(s).is_some_and(|m| m.stream == Stream::D0);
+        is_d0 && s != reserved && !chain.contains(&s)
+    });
+    match stray {
+        Some(s) => Err(format!("INV-11: D0 segment {} is not in the chain", s.0)),
+        None => Ok(()),
+    }
+}
+
+/// INV-17: the bytes of a D0 segment that count as durable are synced.
+fn check_synced(seg: SegId, meta: &SegMeta, disk: &dyn DiskView) -> Result<(), String> {
+    let durable = meta.durable;
+    if durable > meta.flushed {
+        return Err(format!(
+            "INV-17: D0 segment {}: durable {durable} is past flushed {}",
+            seg.0, meta.flushed
+        ));
+    }
+    if durable > 0 && !disk.is_stable(ssd_offset(seg, 0), durable as usize) {
+        return Err(format!(
+            "INV-17: D0 segment {}: its first {durable} bytes are not all synced",
+            seg.0
+        ));
+    }
+    Ok(())
+}
+
+/// The records of one D0 segment by the replay rule (`docs/formats.md` section
+/// 7.6): a record counts when its LSN is the next one and its epoch does not go
+/// down; anything else is torn data or padding, and the walk goes on at the next
+/// block, or ends when it is at a block start. `last` is the LSN and epoch of the
+/// last record of the chain before this segment; returns it after this one. The
+/// walk must reach the LSN the segment table has, and every record up to
+/// `durable_lsn` must lie in the durable part. An error is an id and a text.
+#[allow(clippy::type_complexity)]
+fn check_records(
+    meta: &SegMeta,
+    image: &[u8],
+    mut last: Option<(Lsn, u32)>,
+    durable_lsn: Lsn,
+    depth: Depth,
+) -> Result<Option<(Lsn, u32)>, (&'static str, String)> {
+    let mut at = SEG_HDR;
+    while at < meta.fill {
+        let (want, epoch) = last.map_or((1, 0), |(lsn, epoch)| (lsn + 1, epoch));
+        let found = match depth {
+            Depth::Quick => read_head(image, at, meta.fill).ok(),
+            Depth::Full => image
+                .get(at as usize..)
+                .and_then(|rec| decode(rec, meta.fill - at).ok())
+                .map(|rec| Found::of(&rec)),
+        };
+        match found {
+            Some(rec) if rec.class == Class::Durable && rec.lsn == want && rec.epoch >= epoch => {
+                at += rec.total_len;
+                if rec.lsn <= durable_lsn && at > meta.durable {
+                    return Err((
+                        "INV-17",
+                        format!(
+                            "the record of LSN {} ends at {at}, durable is {}",
+                            rec.lsn, meta.durable
+                        ),
+                    ));
+                }
+                last = Some((rec.lsn, rec.epoch));
+            }
+            _ if at.is_multiple_of(BLOCK) => break,
+            _ => at = at.next_multiple_of(BLOCK),
+        }
+    }
+    let reached = last.map_or(0, |(lsn, _)| lsn);
+    // A segment opened and still without a record has `last_lsn` 0.
+    if meta.last_lsn != 0 && reached != meta.last_lsn {
+        return Err((
+            "INV-11",
+            format!(
+                "its records end at LSN {reached}, the table says {}",
+                meta.last_lsn
+            ),
+        ));
+    }
+    Ok(last)
+}
+
 /// INV-15, counted as `docs/architecture.md` section 8.1 says: the RAM
-/// segments really in use are the entries of the segment table, and each one is
-/// in exactly one place (the open `RAM_NEW` or `RAM_HOT` segment, a queue of
-/// sealed segments, the segment eviction is walking, or a parked one). Their
+/// segments really in use are the RAM entries of the segment table and the
+/// images of SSD segments (CKPT excepted), and each one is in exactly one place
+/// (the open `RAM_NEW`, `RAM_HOT` or D0 segment, the D0 segments closing, a queue
+/// of sealed segments, the segment eviction is walking, or a parked one). Their
 /// number is the counter `ram_used` and is at most `ram_segs`. An id in a
 /// queue whose segment is free (freed twice), a segment in two places, and a
 /// segment in use that is nowhere (leaked) are errors.
@@ -97,7 +356,11 @@ fn check_ram_budget(shard: &Shard) -> Result<(), String> {
             "INV-15: {counter} RAM segments in use, ram_segs is {ram_segs}"
         ));
     }
-    let in_use = shard.segs.ram_ids_in_use();
+    let mut in_use = shard.segs.ram_ids_in_use();
+    in_use.extend(shard.segs.ssd_ids_in_use().into_iter().filter(|&s| {
+        let meta = shard.segs.meta(s);
+        meta.is_some_and(|m| m.image.is_some() && m.stream != Stream::Ckpt)
+    }));
     let real = u32::try_from(in_use.len()).unwrap_or(u32::MAX);
     if real > ram_segs {
         return Err(format!(
@@ -119,11 +382,20 @@ fn check_ram_budget(shard: &Shard) -> Result<(), String> {
                 seg.0
             ));
         }
-        if shard.segs.meta(seg).is_none() {
-            return Err(format!(
-                "INV-15: {what} holds segment {:#x}, which is free",
-                seg.0
-            ));
+        match shard.segs.meta(seg) {
+            None => {
+                return Err(format!(
+                    "INV-15: {what} holds segment {:#x}, which is free",
+                    seg.0
+                ))
+            }
+            Some(meta) if meta.image.is_none() => {
+                return Err(format!(
+                    "INV-15: {what} holds segment {:#x}, which has no image",
+                    seg.0
+                ))
+            }
+            Some(_) => {}
         }
     }
     if let Some(&leak) = in_use.iter().find(|s| !seen.contains_key(s)) {
@@ -135,50 +407,57 @@ fn check_ram_budget(shard: &Shard) -> Result<(), String> {
     Ok(())
 }
 
-/// What a segment in a place must be: `Some((state, stream))`, or `None` for a
-/// segment eviction holds, which is `Sealed` whatever its stream.
-type Want = Option<(SegState, Stream)>;
+/// What a segment in a place must be: its state, and one of these streams.
+type Want = (SegState, &'static [Stream]);
 
-/// Every place that holds a RAM segment id: the open segments, the queues of
-/// sealed segments, the segment eviction is walking and the parked ones. The
-/// open segments are `Open`, everything else `Sealed`; the new area holds
-/// `RAM_NEW` segments and the hot area `RAM_HOT` ones (later stages add the D0
-/// images to the new area).
+/// Every place that holds the id of a segment with an image in RAM: the open
+/// segments, the D0 segments closing, the queues of sealed segments, the segment
+/// eviction is walking and the parked ones. The open segments are `Open`,
+/// everything else `Sealed`; the new area holds `RAM_NEW` segments and D0 ones,
+/// the hot area `RAM_HOT` ones, and eviction does not take a D0 segment before
+/// stage 4.
 fn ram_places(shard: &Shard) -> Vec<(SegId, &'static str, Want)> {
+    const EVICTED: Want = (SegState::Sealed, &[Stream::RamNew, Stream::RamHot]);
     let mut v: Vec<(SegId, &'static str, Want)> = Vec::new();
     if let Some(seg) = shard.open_new {
         v.push((
             seg,
             "the open RAM_NEW segment",
-            Some((SegState::Open, Stream::RamNew)),
+            (SegState::Open, &[Stream::RamNew]),
+        ));
+    }
+    if let Some(seg) = shard.d0.as_ref().and_then(|d0| d0.open_seg()) {
+        v.push((seg, "the open D0 segment", (SegState::Open, &[Stream::D0])));
+    }
+    for &seg in &shard.d0_closing {
+        v.push((
+            seg,
+            "the D0 segments closing",
+            (SegState::Sealed, &[Stream::D0]),
         ));
     }
     if let Some(seg) = shard.open_hot {
         v.push((
             seg,
             "the open RAM_HOT segment",
-            Some((SegState::Open, Stream::RamHot)),
+            (SegState::Open, &[Stream::RamHot]),
         ));
     }
     for seg in shard.new_area.ids() {
         v.push((
             seg,
             "the new area",
-            Some((SegState::Sealed, Stream::RamNew)),
+            (SegState::Sealed, &[Stream::RamNew, Stream::D0]),
         ));
     }
     for seg in shard.hot_area.ids() {
-        v.push((
-            seg,
-            "the hot area",
-            Some((SegState::Sealed, Stream::RamHot)),
-        ));
+        v.push((seg, "the hot area", (SegState::Sealed, &[Stream::RamHot])));
     }
     if let Some(cursor) = shard.evict.cursor.as_ref() {
-        v.push((cursor.seg, "the eviction cursor", None));
+        v.push((cursor.seg, "the eviction cursor", EVICTED));
     }
     for parked in &shard.evict.parked {
-        v.push((parked.seg, "the parked segments", None));
+        v.push((parked.seg, "the parked segments", EVICTED));
     }
     v
 }
@@ -187,15 +466,11 @@ fn ram_places(shard: &Shard) -> Vec<(SegId, &'static str, Want)> {
 /// stream. Runs after the slot checks, so a slot into a segment of the wrong
 /// state is reported as INV-7 first.
 fn check_ram_places(shard: &Shard) -> Result<(), String> {
-    for (seg, what, want) in ram_places(shard) {
+    for (seg, what, (state, streams)) in ram_places(shard) {
         let Some(meta) = shard.segs.meta(seg) else {
             continue; // `check_ram_budget` reported it.
         };
-        let fits = match want {
-            Some((state, stream)) => meta.state == state && meta.stream == stream,
-            None => meta.state == SegState::Sealed,
-        };
-        if !fits {
+        if meta.state != state || !streams.contains(&meta.stream) {
             return Err(format!(
                 "INV-15: {what} holds segment {:#x}, which is {:?} of stream {:?}",
                 seg.0, meta.state, meta.stream
@@ -205,28 +480,75 @@ fn check_ram_places(shard: &Shard) -> Result<(), String> {
     Ok(())
 }
 
-/// INV-7 for every slot, and INV-8 across them.
-fn check_slots(shard: &Shard, depth: Depth) -> Result<(), String> {
+/// INV-7 for every slot, INV-8 across them, and INV-18 for the durable ones.
+fn check_slots(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String> {
     let mut slots: Vec<(u32, Slot)> = Vec::new();
     shard
         .index
         .for_each_slot(|bucket, slot| slots.push((bucket, slot)));
     let mut keys: BTreeSet<(u8, &[u8])> = BTreeSet::new();
     for (bucket, slot) in slots {
-        let (class, key) = check_slot(shard, depth, bucket, slot)?;
-        if !keys.insert((class.code(), key)) {
+        let found = check_slot(shard, depth, bucket, slot)?;
+        if !keys.insert((found.class.code(), found.key)) {
             return Err(format!(
-                "INV-8: two slots point at records of {class:?} key {} (one is {})",
-                show(key),
+                "INV-8: two slots point at records of {:?} key {} (one is {})",
+                found.class,
+                show(found.key),
                 describe(bucket, slot)
             ));
+        }
+        if found.class == Class::Durable {
+            check_on_disk(disk, depth, slot, &found)
+                .map_err(|why| format!("INV-18: {}: {why}", describe(bucket, slot)))?;
         }
     }
     Ok(())
 }
 
-/// INV-7 for one slot, found in primary bucket `bucket`. Returns the group and
-/// key of the record it points at.
+/// INV-18 for the durable slot `slot`, whose record in RAM is `found`: the
+/// place of the record on disk is synced and holds a record of the same key and
+/// LSN.
+fn check_on_disk(
+    disk: &dyn DiskView,
+    depth: Depth,
+    slot: Slot,
+    found: &Found,
+) -> Result<(), String> {
+    let addr = slot.addr();
+    if addr.seg().is_ram_only() {
+        return Err("its segment is only in RAM".to_string());
+    }
+    let offset = ssd_offset(addr.seg(), addr.offset());
+    if !disk.is_stable(offset, found.total_len as usize) {
+        return Err("its record is not synced".to_string());
+    }
+    let same = |on_disk: Found| {
+        (on_disk.class, on_disk.key, on_disk.lsn) == (found.class, found.key, found.lsn)
+    };
+    let matches = match depth {
+        Depth::Full => {
+            let bytes = disk.read_at(offset, found.total_len as usize);
+            decode(&bytes, found.total_len).is_ok_and(|rec| same(Found::of(&rec)))
+        }
+        Depth::Quick => {
+            // The header, a possible `home`, and the key: not the value.
+            let head = REC_HDR as usize + HOME_LEN + found.key.len();
+            let len = head.min(found.total_len as usize);
+            let bytes = disk.read_at(offset, len);
+            head_fields(&bytes).is_ok_and(same)
+        }
+    };
+    if !matches {
+        return Err(format!(
+            "the disk does not hold the record of LSN {} there",
+            found.lsn
+        ));
+    }
+    Ok(())
+}
+
+/// INV-7 for one slot, found in primary bucket `bucket`. Returns the record it
+/// points at.
 fn check_slot(shard: &Shard, depth: Depth, bucket: u32, slot: Slot) -> Result<Found<'_>, String> {
     let fail = |why: String| format!("INV-7: {}: {why}", describe(bucket, slot));
     let addr = slot.addr();
@@ -239,8 +561,8 @@ fn check_slot(shard: &Shard, depth: Depth, bucket: u32, slot: Slot) -> Result<Fo
     let Some(image) = meta.image.as_ref() else {
         return Err(fail("its segment has no image".to_string()));
     };
-    let (class, key) = match depth {
-        Depth::Quick => read_head(image_bytes(image), addr.offset(), meta.fill).map_err(fail)?,
+    let found = match depth {
+        Depth::Quick => read_head(image.bytes(), addr.offset(), meta.fill).map_err(fail)?,
         Depth::Full => match shard.segs.read(addr) {
             Some(Ok(rec)) => {
                 if addr
@@ -253,29 +575,29 @@ fn check_slot(shard: &Shard, depth: Depth, bucket: u32, slot: Slot) -> Result<Fo
                         meta.fill
                     )));
                 }
-                (rec.class, rec.key)
+                Found::of(&rec)
             }
             Some(Err(e)) => return Err(fail(format!("the record is not valid: {e:?}"))),
             None => return Err(fail("its segment has no image".to_string())),
         },
     };
-    if class != slot.class() {
-        return Err(fail(format!("the record is of group {class:?}")));
+    if found.class != slot.class() {
+        return Err(fail(format!("the record is of group {:?}", found.class)));
     }
-    let h = key_hash_of(shard.cfg.hash_seed, slot.class(), key);
+    let h = key_hash_of(shard.cfg.hash_seed, slot.class(), found.key);
     let (want_bucket, want_tag) = (h.bucket(shard.cfg.nbuckets), h.tag());
     if (want_bucket, want_tag) != (bucket, slot.tag()) {
         return Err(fail(format!(
             "the key {} hashes to bucket {want_bucket}, tag {want_tag:#06x}",
-            show(key)
+            show(found.key)
         )));
     }
-    Ok((class, key))
+    Ok(found)
 }
 
 /// The header checks of `check_quick` on the record at `offset` of a segment
 /// image with `fill` bytes appended: length, `ver`, reserved bits, limits and
-/// the length formula. Returns the record's group and key.
+/// the length formula. Returns the record.
 fn read_head(image: &[u8], offset: u32, fill: u32) -> Result<Found<'_>, String> {
     let start = usize::try_from(offset).map_err(|_| "offset out of range".to_string())?;
     let rest = image.get(start..).unwrap_or_default();
@@ -284,13 +606,23 @@ fn read_head(image: &[u8], offset: u32, fill: u32) -> Result<Found<'_>, String> 
     };
     let total_len = u32_at(hdr, HEAD_TOTAL_LEN);
     let end = offset.checked_add(total_len);
-    if !total_len.is_multiple_of(REC_ALIGN)
-        || (total_len as usize) < HEAD_MIN
-        || end.is_none_or(|end| end > SEG_SIZE.min(fill))
-    {
+    if end.is_none_or(|end| end > SEG_SIZE.min(fill)) {
         return Err(format!(
             "total_len {total_len} is not a length of a record appended before {fill}"
         ));
+    }
+    head_fields(rest)
+}
+
+/// The checks of `read_head` that need only the bytes of the record itself, of
+/// which `rest` holds at least the header and the key.
+fn head_fields(rest: &[u8]) -> Result<Found<'_>, String> {
+    let Some(hdr) = rest.first_chunk::<HEAD_MIN>() else {
+        return Err("the header is cut short".to_string());
+    };
+    let total_len = u32_at(hdr, HEAD_TOTAL_LEN);
+    if !total_len.is_multiple_of(REC_ALIGN) || (total_len as usize) < HEAD_MIN {
+        return Err(format!("total_len {total_len} is not a record length"));
     }
     if hdr[HEAD_VER] != HEAD_VERSION {
         return Err(format!("ver is {}", hdr[HEAD_VER]));
@@ -319,15 +651,13 @@ fn read_head(image: &[u8], offset: u32, fill: u32) -> Result<Found<'_>, String> 
     } else {
         Class::Cache
     };
-    Ok((class, key))
-}
-
-/// The bytes of a segment image; byte 0 is byte 0 of the segment.
-fn image_bytes(image: &SegImage) -> &[u8] {
-    match image {
-        SegImage::Mutable(buf) => buf.as_slice(),
-        SegImage::Frozen(buf) => buf.as_slice(),
-    }
+    Ok(Found {
+        class,
+        key,
+        lsn: u64_at(hdr, HEAD_LSN),
+        epoch: u32_at(hdr, HEAD_EPOCH),
+        total_len,
+    })
 }
 
 /// A slot for an error message.
@@ -357,6 +687,10 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from(u32_at(b, at)) | u64::from(u32_at(b, at + 4)) << u32::BITS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +698,7 @@ mod tests {
     use crate::consts::{RAM_SEGS_MIN, RAM_SEG_BASE};
     use crate::ops::probe_of;
     use crate::record::{encode, RecordSpec};
+    use crate::segtab::SegImage;
     use crate::shard::testkit::*;
     use crate::types::{Addr, SegId};
 
@@ -601,22 +936,17 @@ mod tests {
     // The same key text in the other group is another key.
     #[test]
     fn the_same_bytes_in_two_groups_are_two_keys() {
-        let mut rig = rig_with(1);
-        let spec = RecordSpec {
-            lsn: 1,
-            epoch: 0,
-            expire_at: 0,
-            class: Class::Durable,
-            tombstone: false,
-            home: None,
-            key: &key(0),
-            value: b"durable",
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(&key(0), b"durable", 0)), Response::Ok);
+        let cache = Op::Put {
+            class: Class::Cache,
+            key: key(0),
+            value: b"cache".to_vec(),
+            ttl_s: 0,
         };
-        let seg = slot_of(&rig, &key(0)).addr().seg();
-        let addr = rig.shard.segs.append(seg, &spec).expect("room");
-        let p = probe_of(key_hash_of(SEED, Class::Durable, &key(0)), Class::Durable);
-        rig.shard.index.insert(p, addr, 0, 0).expect("room");
-        assert_eq!(both(&rig), (Ok(()), Ok(())));
+        assert_eq!(rig.req(cache), Response::Ok);
+        assert_eq!(rig.shard.index.used_slots(), 2);
+        rig.check();
     }
 
     // A slot whose tag, bucket or group is not the record's.
@@ -802,7 +1132,13 @@ mod tests {
             image[64..64 + total as usize].copy_from_slice(&buf[..total as usize]);
             assert_eq!(
                 read_head(&image, 64, fill),
-                Ok((class, key)),
+                Ok(Found {
+                    class,
+                    key,
+                    lsn,
+                    epoch: 4,
+                    total_len: total,
+                }),
                 "{key:?} {class:?}"
             );
             // Not as far as fill: the record is not one of the segment.
@@ -966,5 +1302,259 @@ mod tests {
             Some(crate::api::Action::Reply { .. })
         ));
         assert!(rig.shard.stats.ram_drop_cold > 0);
+    }
+}
+
+/// The checks of T-3.3 catch what they are for: INV-11, 15, 16, 17 and 18.
+#[cfg(test)]
+mod durable_tests {
+    use super::*;
+    use crate::api::Response;
+    use crate::ops::probe_of;
+    use crate::record::{encode, encode_seg_header, RecordSpec};
+    use crate::segtab::SegImage;
+    use crate::shard::testkit::*;
+    use crate::types::Addr;
+
+    /// Three keys written, one commit each: segment 0 is open.
+    fn rig3() -> D0Rig {
+        let mut rig = D0Rig::new();
+        for key in [b"a", b"b", b"c"] {
+            assert_eq!(rig.req(dput(key, b"value", 0)), Response::Ok);
+        }
+        rig
+    }
+
+    /// A rig with two sealed segments, both durable, and an open one.
+    fn rig_chain() -> D0Rig {
+        let mut rig = D0Rig::new();
+        rig.unchecked = true;
+        let mut i = 0u32;
+        while rig.shard.new_area.len() < 2 {
+            for _ in 0..40 {
+                rig.send(dput(format!("k{i}").as_bytes(), &[1; 8000], 0));
+                i += 1;
+            }
+            rig.settle();
+        }
+        rig.replies.clear();
+        rig.unchecked = false;
+        rig.check();
+        rig
+    }
+
+    fn image(rig: &mut D0Rig, seg: u32) -> &mut [u8] {
+        match rig.shard.segs.meta_mut(SegId(seg)).map(|m| &mut m.image) {
+            Some(Some(SegImage::Mutable(buf))) => buf.as_mut_slice(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn meta(rig: &mut D0Rig, seg: u32) -> &mut SegMeta {
+        rig.shard.segs.meta_mut(SegId(seg)).expect("in use")
+    }
+
+    fn assert_both(rig: &D0Rig, inv: &str) {
+        for r in [
+            rig.shard.check_invariants(&rig.disk),
+            rig.shard.check_quick(&rig.disk),
+        ] {
+            match r {
+                Err(e) => assert!(e.starts_with(&format!("{inv}: ")), "want {inv}: {e}"),
+                Ok(()) => panic!("want {inv}, got Ok"),
+            }
+        }
+    }
+
+    /// Address of the record of `key` in the log.
+    fn addr_of(rig: &D0Rig, key: &[u8]) -> Addr {
+        let probe = probe_of(key_hash_of(SEED, Class::Durable, key), Class::Durable);
+        rig.shard.find_in_ram(probe, key).expect("installed")
+    }
+
+    /// Writes the record of `key` again in place, with another LSN and epoch.
+    fn restamp(rig: &mut D0Rig, key: &[u8], lsn: Lsn, epoch: u32) {
+        let at = addr_of(rig, key).offset() as usize;
+        let spec = RecordSpec {
+            lsn,
+            epoch,
+            expire_at: 0,
+            class: Class::Durable,
+            tombstone: false,
+            home: None,
+            key,
+            value: b"value",
+        };
+        encode(&spec, &mut image(rig, 0)[at..]);
+    }
+
+    #[test]
+    fn a_gap_in_the_lsns_or_a_lower_epoch_is_inv_11() {
+        let mut rig = rig3();
+        restamp(&mut rig, b"b", 2, EPOCH);
+        rig.check();
+        restamp(&mut rig, b"b", 3, EPOCH);
+        assert_both(&rig, "INV-11");
+        restamp(&mut rig, b"b", 2, EPOCH - 1);
+        assert_both(&rig, "INV-11");
+        restamp(&mut rig, b"b", 2, EPOCH + 1);
+        assert_both(&rig, "INV-11");
+    }
+
+    #[test]
+    fn a_broken_chain_is_inv_11() {
+        // The reserved segment is free, or not Reserved.
+        let mut rig = rig3();
+        rig.shard.segs.cancel_reserved(SegId(1));
+        assert_both(&rig, "INV-11");
+        let mut rig = rig3();
+        meta(&mut rig, 1).state = SegState::Sealed;
+        assert_both(&rig, "INV-11");
+        // The open header names another one.
+        let mut rig = rig3();
+        let mut h = decode_seg_header(image(&mut rig, 0)).expect("header");
+        h.next_seg = Some(SegId(2));
+        encode_seg_header(&h, image(&mut rig, 0));
+        assert_both(&rig, "INV-11");
+        // A D0 segment outside the chain.
+        let mut rig = rig3();
+        rig.shard.segs.reserve_ssd(Stream::D0).expect("room");
+        assert_both(&rig, "INV-11");
+        // A segment of the chain waiting to be freed.
+        let mut rig = rig_chain();
+        meta(&mut rig, 1).state = SegState::PendingFree;
+        assert_both(&rig, "INV-11");
+        // The table and the records disagree about the last LSN.
+        let mut rig = rig_chain();
+        meta(&mut rig, 0).last_lsn += 1;
+        assert_both(&rig, "INV-11");
+    }
+
+    // What a crash leaves in the middle of a segment: a record whose header is
+    // whole and whose CRC is not. The quick check must not take it for one.
+    #[test]
+    fn a_torn_record_before_a_block_boundary_is_no_error() {
+        let mut rig = rig3();
+        let end = addr_of(&rig, b"b").offset() as usize + 48;
+        let mut torn = [0u8; 48];
+        let spec = RecordSpec {
+            lsn: 3,
+            epoch: EPOCH,
+            expire_at: 0,
+            class: Class::Durable,
+            tombstone: false,
+            home: None,
+            key: b"t",
+            value: b"torn",
+        };
+        let len = encode(&spec, &mut torn) as usize;
+        torn[len - 5] ^= 1;
+        image(&mut rig, 0)[end..end + len].copy_from_slice(&torn[..len]);
+        rig.check();
+    }
+
+    #[test]
+    fn a_segment_taken_at_its_reserve_is_inv_16() {
+        let mut rig = rig3();
+        let m = meta(&mut rig, 1);
+        m.free_at_alloc = m.reserve_at_alloc + 1;
+        rig.check();
+        let m = meta(&mut rig, 1);
+        m.free_at_alloc = m.reserve_at_alloc;
+        assert_both(&rig, "INV-16");
+    }
+
+    #[test]
+    fn records_that_count_as_durable_and_are_not_synced_are_inv_17() {
+        let mut rig = rig3();
+        // The header block: no slot points into it but through record "a".
+        rig.disk
+            .unsynced
+            .insert(ssd_offset(SegId(0), 0) / u64::from(BLOCK));
+        assert_both(&rig, "INV-17");
+        let mut rig = rig3();
+        meta(&mut rig, 0).durable -= BLOCK;
+        assert_both(&rig, "INV-17");
+        let mut rig = rig3();
+        meta(&mut rig, 0).durable += BLOCK;
+        assert_both(&rig, "INV-17");
+    }
+
+    // A reply before the `SyncDone` leaves an LSN past `durable_lsn` that no
+    // write waits for.
+    #[test]
+    fn a_write_answered_before_its_sync_is_inv_17() {
+        let mut rig = rig3();
+        rig.send(dput(b"d", b"value", 0));
+        rig.tick();
+        rig.step(); // WriteDone.
+        rig.check();
+        let (_, id) = rig.shard.committing[0];
+        let gone = rig.shard.ops.remove(id).expect("waiting");
+        assert_both(&rig, "INV-17");
+        let id = rig.shard.ops.insert(gone);
+        rig.check();
+        let Some(Pending::WriteDur(write)) = rig.shard.ops.get_mut(id) else {
+            panic!("not a write");
+        };
+        write.committed = true;
+        assert_both(&rig, "INV-17");
+    }
+
+    #[test]
+    fn a_slot_to_a_record_not_synced_is_inv_18() {
+        let mut rig = rig3();
+        rig.send(dput(b"d", b"value", 0));
+        let (_, id) = rig.shard.committing[0];
+        let Some(Pending::WriteDur(write)) = rig.shard.ops.get(id) else {
+            panic!("not a write");
+        };
+        let (probe, addr, span) = (write.probe, write.new_addr, write.span);
+        rig.tick();
+        rig.shard
+            .install(probe, None, Some((addr, span)))
+            .expect("room");
+        assert_both(&rig, "INV-18");
+    }
+
+    #[test]
+    fn a_slot_whose_record_is_not_the_one_on_disk_is_inv_18() {
+        // Offsets of the LSN and of the key in a record.
+        for field in [HEAD_LSN as u64, u64::from(REC_HDR)] {
+            let mut rig = rig3();
+            let addr = addr_of(&rig, b"b");
+            rig.disk.flip(ssd_offset(addr.seg(), addr.offset()) + field);
+            assert_both(&rig, "INV-18");
+        }
+        // The value is read by the full check only.
+        let mut rig = rig3();
+        let addr = addr_of(&rig, b"b");
+        let value = ssd_offset(addr.seg(), addr.offset()) + u64::from(REC_HDR) + 1;
+        rig.disk.flip(value);
+        let full = rig.shard.check_invariants(&rig.disk);
+        assert!(full.is_err_and(|e| e.starts_with("INV-18: ")));
+        assert_eq!(rig.shard.check_quick(&rig.disk), Ok(()));
+    }
+
+    // INV-15 counts the D0 images: each is in a place and in the counter.
+    #[test]
+    fn a_d0_image_out_of_place_or_not_counted_is_inv_15() {
+        let mut rig = rig_chain();
+        assert_eq!(rig.shard.segs.ram_used(), 3);
+        rig.shard.segs.skew_ram_used_for_test(-1);
+        assert_both(&rig, "INV-15");
+        rig.shard.segs.skew_ram_used_for_test(1);
+        rig.check();
+        let seg = rig.shard.new_area.pop_front().expect("queued");
+        assert_both(&rig, "INV-15");
+        rig.shard.d0_closing.push_back(seg);
+        rig.check();
+        rig.shard.new_area.push_back(seg);
+        assert_both(&rig, "INV-15");
+        rig.shard.d0_closing.clear();
+        rig.shard.evict.parked.clear();
+        rig.check();
+        rig.shard.new_area.push_back(SegId(3)); // The reserved one: no image.
+        assert_both(&rig, "INV-15");
     }
 }
