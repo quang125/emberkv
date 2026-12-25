@@ -86,3 +86,50 @@
 - Chưa thử EMFILE thật (phát hiện 2 được suy ra từ code).
 - `c6` gửi tín hiệu cho cả tiến trình, trong khi các test khác cùng binary chặn ở `read()` có `SO_RCVTIMEO`. Về lý thuyết, tín hiệu rơi vào luồng đó sẽ làm `read` trả EINTR và `expect` hoảng loạn. Thực tế kernel ưu tiên luồng chính (đang chờ futex), và các lượt chạy song song cũng như X3 không lần nào trượt, nên không ghi thành phát hiện.
 - Nhánh dựng trên T-2.8 chưa review xong; chỉ phần của T-2.9 được đánh giá.
+
+## Review lại lần 2
+
+- **Commit:** `c3ce2d9` (`T-2.9: SIGTERM while waiting, per the documentation update`), so với `0328935` của T-2.8
+- **Cổng chạy lại** (trên bản sao ở /tmp): `cargo fmt --all -- --check` qua; `cargo clippy --workspace --all-targets -- -D warnings` qua, không cảnh báo; `cargo test --workspace` qua, 0 trượt, 2 test bị `ignored`; `scripts/lint-core.sh` in `LINT OK`
+- **Kết luận:** ĐẠT
+
+### Phát hiện
+
+| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+|---|---|---|---|---|
+| 1 | NÊN SỬA | `crates/emberkv-uring/src/driver.rs:242-244` (`is_retry`), `:833-838` (`on_send`) | Tín hiệu còn một đường làm mất trả lời, ngoài `EINTR` của lời gọi chờ. Một lệnh gửi đang bị nghẽn (client đọc chậm) có thể hoàn tất với `-ECANCELED` dù driver không huỷ nó. Driver coi đó là lỗi chết, đóng kết nối và bỏ hết trả lời còn nợ. Trường hợp bắt được: 385 request còn ở máy, 639 trả lời chưa ghi xong. Client nhận EOF sau khoảng 1 370 trên 3 000 trả lời. Nguyên nhân có lẽ là kernel không tạo được luồng `iou-wrk` khi luồng driver đang có tín hiệu chờ. Đây là suy luận, chưa truy vết trong kernel. Không xếp CHẶN vì cần nhiều tín hiệu dồn dập: một tín hiệu đơn không tái hiện được. Đề nghị: driver chỉ tự huỷ lệnh của kết nối `closing`, nên `-ECANCELED` trên kết nối chưa `closing` cần được thử lại như `EINTR`. | 32 kết nối, mỗi cái 3 000 request (1/11 là `HELLO`), trả lời 3 000 byte, một nửa đóng một chiều, vài client chờ 300 ms mới đọc. Cùng lúc gửi `pthread_kill(SIGTERM)` dồn vào luồng driver. Số lượt trượt: không tín hiệu 0/40; gửi dồn 12/20; mỗi 50 µs 19/30; mỗi 200 µs 12/30; mỗi 1 ms 8/30; mỗi 5 ms 0/30. Mọi lượt trượt trong bảy lô này đều có `send res -125`. Thêm `ECANCELED` vào `is_retry`: 0/40 trượt, dù 24 lượt có gặp `-125`. |
+| 2 | NÊN SỬA | `crates/emberkv-uring/src/driver.rs:932-944` (`Drop`, dòng 940) | `Drop` chỉ đếm completion rồi bỏ kết quả. Nếu lệnh accept hoàn tất thành công lúc này, fd mới bị rò và kết nối đó không bao giờ đóng: client treo tới khi tiến trình thoát. Điều này trái chú thích "Dropping the driver closes every connection". Dòng code có từ T-2.8. Nó vẫn ảnh hưởng trình tự dừng của T-2.9, vì `run` trả về khi accept còn trong ring, trong khi nhánh `Stopped` của `complete` thì có đóng fd. Hại ít với server thoát ngay sau `run`; hại thật khi `Driver` bị huỷ mà tiến trình còn sống. Đề nghị: trong `Drop`, đóng fd của mọi completion `Kind::Accept` có `res >= 0`. | (a) `Driver::new`, client `connect`, `drop(driver)`, lặp 50 lần: rò 50 fd, 50/50 client không thấy đóng. (b) 200 vòng `run` rồi dừng, có một luồng `connect` liên tục: rò 200 fd; không có client thì rò 0. |
+| 3 | GHI CHÚ | `crates/emberkv-uring/src/driver.rs:473-477`, `:243` | Hai nhánh `EINTR` không có test hành vi. Bỏ nhánh `EINTR` trong `push`, hoặc bỏ `EINTR` khỏi `is_retry`, thì mọi test vẫn qua. Test `eintr_from_the_ring_is_not_an_error` chỉ kiểm hàm phân loại. Đọc code thì hai nhánh đúng; nhánh `push` gọi `submit` với `want = 0` nên khó gặp `EINTR` thật. | Mutant trên bản sao, chạy `cargo test -p emberkv-uring`. |
+| 4 | GHI CHÚ | `crates/emberkv-uring/src/driver.rs:519`, `:850` | Bỏ một hoặc cả hai phép kiểm `read_closed` thì không test nào trượt. Có vẻ vô hại: kết nối chỉ bị đọc thêm một lần và lại nhận 0. | Ba mutant trên bản sao. |
+| 5 | GHI CHÚ | `crates/emberkv-uring/tests/signal.rs` (`sigterm_thread`), `driver.rs:1290` (test) | Test gọi thẳng `libc::pthread_kill` và `libc::getsockopt`, trong khi spec và `architecture.md` mục 16 ghi "mọi lời gọi `libc` nằm trong module `sys`". Cả hai chỉ ở code test và có `// SAFETY:` đúng. Nên ghi rõ trong tài liệu là câu đó không áp cho test. | Đọc code. |
+
+### Đã kiểm những gì
+
+- **Phát hiện các lần trước.** Lần 1 không có CHẶN.
+  - NÊN SỬA số 1 (tính `HELLO` và khung hỏng vào giới hạn) đã được giải quyết bằng D-23. `architecture.md` mục 16, `protocol.md` mục 5 và code khớp nhau.
+  - GHI CHÚ số 2 (accept quay vòng khi hết fd) đã được sửa. Thử thật bằng `RLIMIT_NOFILE`: 20 `tick` mỗi giây, CPU khoảng 0,001 giây trong 1 giây. Kết nối cũ vẫn được phục vụ, kết nối đang chờ được nhận khoảng 100 ms sau khi có fd.
+- **(a) Phần ghép tay** (`git range-diff`, đọc toàn bộ `conn.rs` và `driver.rs`).
+  - `awaiting_replies` chỉ tăng ở `request_to_machine` và chỉ giảm ở `queue_response(Answer::Machine)`. Nó dùng chung cho `drained` và `unanswered`, không đếm hai lần.
+  - `reply_ends` chỉ giảm khi byte cuối đã ghi.
+  - Kết nối đóng một chiều khi đang bị ngừng đọc: EOF chỉ được thấy sau khi mở lại và cắt hết khung đã nhận. Kết nối chỉ đóng khi không còn nợ trả lời.
+  - Test bão với 32 kết nối, ở các lượt không gặp phát hiện 1: mỗi `req_id` được trả lời đúng một lần, request tới máy đúng thứ tự, `ConnClosed` đúng một lần, không đến khi còn nợ trả lời, và không có request nào sau nó.
+- **(b) EINTR.**
+  - `wait`, `finish_sends` và `Drop` đều coi `EINTR` là bình thường, và đều có hạn chờ nên không quay vô hạn.
+  - Thử lại `submit` không nộp hai lần: thư viện tính số lệnh từ đầu và đuôi hàng đợi, và kernel tự dời đầu hàng.
+  - Accept và recv gặp `EINTR` được gắn lại. Phần còn hở là phát hiện 1.
+- **(c) `unsafe`.** Hai commit mới không thêm khối `unsafe` nào ở code chính. Cửa sổ nhận và gửi vẫn được giữ bằng cờ `*_in_flight`. `Conn` chỉ rời bảng khi không còn lệnh nào. Đường mở lại đọc từ `on_send` chỉ chạy khi không có recv trong ring. Các chú thích `// SAFETY:` đúng với code.
+- **(d) Hẹn giờ và accept.** `wait_time`, việc bỏ mốc đã qua và khoảng nghỉ của accept đúng. Mốc `WakeAt` dày không rút ngắn khoảng nghỉ.
+- **(e) Chập chờn.** 16 tiến trình `signal` chạy song song, mỗi cái 12 lượt (192 lượt), cùng 6 lượt `flow` và 40 vòng lặp chiếm CPU trên máy 20 luồng: 0 lần trượt. Test tín hiệu nằm một mình trong file riêng, đúng nghiệm thu 6.
+- **Độ nhạy test.** Có 15 mutant chạy được:
+  - 10 bị giết: `EINTR` ở `wait` là lỗi (bị cả `signal.rs` giết), `drained` bỏ qua nợ, bỏ `close_if_drained`, đóng ngay khi EOF, gắn lại accept ngay, không bao giờ mở lại accept, bỏ hạn nghỉ, không xoá mốc nghỉ, không đọc tiếp sau khi gửi, bỏ giới hạn.
+  - 5 sống: xem phát hiện 3 và 4.
+- **Nghiệm thu 1 đến 6** đều có test tương ứng và qua. Hợp đồng của `sys` không đổi so với lần 1. `emberkv-core` không bị chạm (R4, D-21).
+- Worktree sạch sau khi review; các bản sao đã xoá.
+
+### Chưa kiểm được
+
+- `scripts/check.sh` và cổng mô phỏng: chưa chạy, vì không nằm trong danh sách lệnh của lần này.
+- Phát hiện 1 trên kernel khác 6.18 (WSL2). Một tín hiệu đơn được thử ở 361 thời điểm (cách nhau 250 µs, từ 0 đến 90 ms) và không lần nào trượt, nhưng điều đó không loại trừ hẳn. Kernel cũ hơn có thể dễ gặp hơn.
+- Chưa chạy ASan, Miri hay valgrind; an toàn bộ nhớ chỉ được kiểm bằng đọc code và test tích hợp.
+- Chưa gây được `EINTR` thật trong `push`.
+- Phần T-2.8 (`0328935`) do phiên khác review; ở đây chỉ nêu phát hiện 2 vì nó chạm trình tự dừng.
