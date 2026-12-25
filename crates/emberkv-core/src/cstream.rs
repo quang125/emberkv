@@ -188,6 +188,8 @@ mod tests {
     /// Fills `RAM_NEW` segments until `ram_free() == target`.
     fn fill_ram_to(rig: &mut D0Rig, next: &mut u32, target: u32) {
         let val = vec![7u8; BIG];
+        // The full checks after every PUT would take most of the test's time.
+        let unchecked = std::mem::replace(&mut rig.unchecked, true);
         while rig.shard.segs.ram_free() > target {
             let k = format!("fill-{next:05}");
             *next += 1;
@@ -195,6 +197,27 @@ mod tests {
             let replies = rig.take_replies();
             assert_eq!(replies, vec![(id, Response::Ok)]);
         }
+        rig.unchecked = unchecked;
+        rig.check();
+    }
+
+    #[test]
+    fn admitted_records_of_several_blocks_get_the_span_of_their_new_place() {
+        let mut rig = D0Rig::new();
+        for i in 0..20u32 {
+            let k = format!("big{i}");
+            assert_eq!(
+                rig.req(cput(k.as_bytes(), &vec![i as u8; 3_000], 3_600)),
+                Response::Ok
+            );
+            // The first one is not read, so offsets in C1 differ from those in RAM_NEW.
+            if i != 0 {
+                rig.req(cget(k.as_bytes()));
+            }
+        }
+        let seg = seal_open_new(&mut rig);
+        evict_now(&mut rig, Area::New, seg); // runs `check`, which compares every span
+        assert_eq!(rig.shard.stats().ram_to_ssd, 19);
     }
 
     #[test]
