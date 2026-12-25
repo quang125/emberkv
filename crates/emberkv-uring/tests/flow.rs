@@ -809,6 +809,9 @@ const STOP_DELAY_NS: u64 = 200_000_000;
 struct StopLog {
     shutdowns: usize,
     shutdown_at: Option<Instant>,
+    /// Deadline the machine set, and when it stopped, on the driver's clock.
+    stop_due_ns: u64,
+    stopped_ns: u64,
     stopped_at: Option<Instant>,
     /// Requests that arrived while draining.
     draining_requests: usize,
@@ -832,6 +835,7 @@ impl Machine for SlowStop {
                 log.shutdowns += 1;
                 log.shutdown_at = Some(Instant::now());
                 let at = now.mono_ns + STOP_DELAY_NS;
+                log.stop_due_ns = at;
                 self.stop_at = Some(at);
                 out.push(Action::WakeAt { mono_ns: at });
             }
@@ -850,7 +854,9 @@ impl Machine for SlowStop {
     fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
         if self.stop_at.is_some_and(|at| now.mono_ns >= at) && !self.stopped {
             self.stopped = true;
-            self.log.lock().expect("log").stopped_at = Some(Instant::now());
+            let mut log = self.log.lock().expect("log");
+            log.stopped_at = Some(Instant::now());
+            log.stopped_ns = emberkv_uring::sys::now().mono_ns;
             out.push(Action::Stopped);
         }
     }
@@ -887,10 +893,10 @@ fn c3_stop_sends_shutdown_and_run_returns_after_stopped() {
     let shutdown_at = log.shutdown_at.expect("Shutdown");
     let stopped_at = log.stopped_at.expect("Stopped before run returned");
     assert!(shutdown_at >= set);
-    assert!(
-        stopped_at.duration_since(shutdown_at) >= Duration::from_nanos(STOP_DELAY_NS),
-        "Stopped came early"
-    );
+    // Not `stopped_at - shutdown_at`: the thread may lose the CPU between the
+    // time of the turn, which the deadline counts from, and `shutdown_at`.
+    assert!(log.stopped_ns >= log.stop_due_ns, "Stopped came early");
+    assert!(stopped_at >= shutdown_at);
     assert!(returned >= stopped_at, "run returned before Stopped");
     let took = returned.duration_since(stopped_at);
     assert!(

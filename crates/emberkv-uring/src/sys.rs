@@ -152,16 +152,22 @@ pub fn allocate(file: &File, len: u64) -> io::Result<()> {
             format!("cannot allocate {len} bytes: past the largest file offset"),
         )
     })?;
-    loop {
+    until_not_interrupted(|| {
         // SAFETY: the call takes no pointer, and `file` keeps the fd open for
         // the whole call.
-        let rc = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len) };
-        if rc == 0 {
-            return Ok(());
+        match unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, len) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
         }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EINTR) {
-            return Err(err);
+    })
+}
+
+/// Makes `call` again for as long as a signal interrupts it (`EINTR`).
+fn until_not_interrupted(mut call: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    loop {
+        match call() {
+            Err(err) if err.raw_os_error() == Some(libc::EINTR) => {}
+            result => return result,
         }
     }
 }
@@ -245,6 +251,23 @@ mod tests {
         // The second try may fail too.
         let err = open_direct_or::<()>(true, |_| os(libc::EINVAL)).expect_err("refused twice");
         assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+    }
+
+    #[test]
+    fn only_an_interrupted_call_is_made_again() {
+        for last in [None, Some(libc::ENOSPC)] {
+            let mut calls = 0;
+            let result = until_not_interrupted(|| {
+                calls += 1;
+                match last {
+                    _ if calls < 3 => os(libc::EINTR),
+                    Some(errno) => os(errno),
+                    None => Ok(()),
+                }
+            });
+            assert_eq!(result.err().and_then(|e| e.raw_os_error()), last);
+            assert_eq!(calls, 3);
+        }
     }
 
     #[test]

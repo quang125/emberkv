@@ -146,6 +146,8 @@ struct Chunk {
     seq: u64,
     offset: u64,
     len: u64,
+    /// A held write waits for this chunk (kept up to date while it is queued).
+    awaited: bool,
 }
 
 /// A write put aside until the `Trim` chunks it touches are finished.
@@ -173,7 +175,8 @@ pub(crate) struct FileOps {
     /// stays in action order. No limit on the length.
     ready: BTreeMap<u64, FileOp>,
     held: BTreeMap<u64, HeldWrite>,
-    /// `Trim` chunks not submitted yet.
+    /// `Trim` chunks not submitted yet: first the awaited ones, in the order in
+    /// which writes began to wait for them, then the others.
     trims: VecDeque<Chunk>,
     /// `Trim` chunks with the kernel; each is in `in_kernel` too.
     trims_in_kernel: Vec<Chunk>,
@@ -206,7 +209,9 @@ impl FileOps {
     }
 
     /// Queues a write, or puts it aside if it touches a `Trim` chunk that is
-    /// not finished; the chunks it waits for go to the head of their queue.
+    /// not finished. The chunks it waits for go before those no write waits
+    /// for, but behind those awaited already, so newer writes cannot keep an
+    /// old one waiting for ever.
     pub(crate) fn write(&mut self, io: IoId, offset: u64, buf: IoBuf) -> io::Result<()> {
         let Some(bytes) = window(&buf) else {
             return Err(bad_action("Write", offset, 0, "window outside its buffer"));
@@ -229,10 +234,14 @@ impl FileOps {
             .filter(|c| touches(c))
             .map(|c| c.seq)
             .collect();
-        if self.trims.iter().any(touches) {
-            let (first, rest): (Vec<Chunk>, Vec<Chunk>) =
-                self.trims.drain(..).partition(|c| touches(c));
-            self.trims.extend(first.into_iter().chain(rest));
+        let mut newly_awaited = false;
+        for chunk in self.trims.iter_mut().filter(|c| !c.awaited) {
+            chunk.awaited = touches(chunk);
+            newly_awaited |= chunk.awaited;
+        }
+        if newly_awaited {
+            // Stable: the chunks awaited before stay first.
+            self.trims.make_contiguous().sort_by_key(|c| !c.awaited);
         }
         if waits_for.is_empty() {
             self.ready.insert(seq, op);
@@ -259,6 +268,7 @@ impl FileOps {
                 // No overflow: `check_range` bounds `offset + len`.
                 offset: offset + done,
                 len: TRIM_CHUNK.min(len - done),
+                awaited: false,
             };
             done += chunk.len;
             self.trims.push_back(chunk);
@@ -274,7 +284,9 @@ impl FileOps {
         let (seq, op) = if self.trims_in_kernel.len() < TRIM_OPS_MAX && !self.trims.is_empty() {
             let chunk = self.trims.pop_front()?;
             self.trims_in_kernel.push(chunk);
-            let Chunk { seq, offset, len } = chunk;
+            let Chunk {
+                seq, offset, len, ..
+            } = chunk;
             (seq, FileOp::Trim { offset, len })
         } else if ops_in_kernel < FILE_OPS_MAX {
             self.ready.pop_first()?
@@ -297,9 +309,9 @@ impl FileOps {
         let Some(entry) = self.in_kernel.remove(&seq) else {
             return;
         };
-        if let FileOp::Trim { offset, len } = entry.op {
-            self.trims_in_kernel.retain(|c| c.seq != seq);
-            self.trims.push_front(Chunk { seq, offset, len });
+        if let Some(at) = self.trims_in_kernel.iter().position(|c| c.seq == seq) {
+            let chunk = self.trims_in_kernel.remove(at);
+            self.trims.push_front(chunk);
         } else {
             self.ready.insert(seq, entry.op);
         }
@@ -550,6 +562,42 @@ mod tests {
         assert_eq!(f.waiting().1, 1);
         f.finish(next[1].0).expect("chunk");
         assert_eq!(f.waiting().1, 0);
+    }
+
+    // Awaited chunks are served oldest first: with a new `Trim` and a write
+    // into it at every step, faster than chunks end, the first held write still
+    // gets its chunk first.
+    #[test]
+    fn old_held_write_is_not_overtaken_for_ever() {
+        let mut f = FileOps::default();
+        f.trim(0, 8 * TRIM_CHUNK).expect("trim");
+        let mut running: VecDeque<u64> = start_all(&mut f).iter().map(|s| s.0).collect();
+        f.write(IoId(0), 7 * TRIM_CHUNK, owned(1)).expect("write");
+        // Given back by a full ring, the chunk keeps its place.
+        f.finish(running.pop_front().expect("chunk"))
+            .expect("chunk");
+        let (seq, _) = f.start_next().expect("chunk");
+        f.put_back(seq);
+        f.write(IoId(1), 6 * TRIM_CHUNK, owned(1)).expect("write");
+        let mut order = Vec::new();
+        for step in 0..10 {
+            for i in 0..2 {
+                let (io, at) = (2 + 2 * step + i, (100 + 2 * step + i) * TRIM_CHUNK);
+                f.trim(at, B).expect("trim");
+                f.write(IoId(io), at, owned(1)).expect("write");
+            }
+            for (seq, name) in start_all(&mut f) {
+                if name.starts_with('t') {
+                    running.push_back(seq);
+                } else {
+                    order.push(name);
+                }
+            }
+            f.finish(running.pop_front().expect("chunk"))
+                .expect("chunk");
+        }
+        // The three chunks running at the start end first, then one write a step.
+        assert_eq!(order, ["w0", "w1", "w2", "w3", "w4", "w5"]);
     }
 
     // A held write comes back under its own number: before what came after it.
