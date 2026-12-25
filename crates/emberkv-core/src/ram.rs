@@ -17,14 +17,20 @@
 //! read-only search for a segment that can be freed whole, skipping the ones
 //! that cannot, and the eviction of that segment. The PUT runs the second
 //! only once nothing can refuse it any more, so a refused PUT has no effect.
+//!
+//! The new area also holds the images of D0 segments that are sealed and
+//! durable (section 10.3). There is no way yet to read a record back from SSD
+//! (stage 4), so eviction passes over them: they stay queued, and a queue that
+//! holds nothing else counts as empty.
 
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use crate::consts::{NEW_AREA_PCT, RAM_FREE_MIN, SEG_HDR};
 use crate::index::Probe;
 use crate::ops::{is_expired, key_hash_of, lock_key, probe_of};
 use crate::record::{encoded_len, walk_segment, RecordSpec, WalkStop};
-use crate::segtab::{Fifo, SegImage};
+use crate::segtab::{Fifo, SegImage, SegState};
 use crate::shard::Shard;
 use crate::types::{span_of, Addr, Class, KeyHash, SegId, Stream, Time};
 
@@ -151,12 +157,6 @@ enum Inspect {
     },
 }
 
-/// The segment ids of a queue, oldest first.
-fn queued_ids(q: &Fifo) -> Vec<SegId> {
-    let mut q = q.clone();
-    std::iter::from_fn(move || q.pop_front()).collect()
-}
-
 /// Next step of a segment walk.
 enum Step {
     /// A valid record at `addr`; the walk goes on at `next`.
@@ -210,8 +210,7 @@ impl Shard {
     pub(crate) fn eviction_pending(&self) -> bool {
         self.evict.cursor.is_some()
             || !self.evict.parked.is_empty()
-            || (self.segs.ram_free() < RAM_FREE_MIN
-                && !(self.new_area.is_empty() && self.hot_area.is_empty()))
+            || (self.segs.ram_free() < RAM_FREE_MIN && self.next_area().is_some())
     }
 
     /// The segment emergency eviction (section 8.1) would free for a PUT that
@@ -235,13 +234,12 @@ impl Shard {
         {
             return Some(Urgent::Parked(i));
         }
-        let quota = new_area_quota(self.cfg.ram_segs);
-        let order = match pick_area(self.new_area.len(), self.hot_area.len(), quota)? {
+        let order = match self.next_area()? {
             Area::New => [Area::New, Area::Hot],
             Area::Hot => [Area::Hot, Area::New],
         };
         order.into_iter().find_map(|area| {
-            queued_ids(self.area(area))
+            self.evictable(area)
                 .into_iter()
                 .find(|&s| !self.walk_blocked(s, SEG_HDR, 0, &BTreeSet::new()))
                 .map(|seg| Urgent::Queued(area, seg))
@@ -262,12 +260,7 @@ impl Shard {
                 self.recheck_one(i, None, now);
             }
             Urgent::Queued(area, seg) => {
-                let queued = queued_ids(self.area(area));
-                let queue = self.area_mut(area);
-                *queue = Fifo::new();
-                for other in queued.into_iter().filter(|&s| s != seg) {
-                    queue.push_back(other);
-                }
+                self.unqueue(area, seg);
                 let saved = self.evict.cursor.replace(Cursor::new(seg));
                 self.walk_cursor(None, now);
                 self.evict.cursor = saved;
@@ -291,17 +284,67 @@ impl Shard {
         }
     }
 
-    /// Takes the next segment to evict off its queue and makes it the cursor.
-    /// False when both queues are empty.
-    fn start_next_segment(&mut self) -> bool {
-        let quota = new_area_quota(self.cfg.ram_segs);
-        let seg = match pick_area(self.new_area.len(), self.hot_area.len(), quota) {
-            Some(area) => self.area_mut(area).pop_front(),
-            None => None,
+    /// The segments of `area` that eviction may take, oldest first: all but the
+    /// D0 images.
+    fn evictable(&self, area: Area) -> Vec<SegId> {
+        let mut ids = self.area(area).ids();
+        ids.retain(|&s| self.segs.meta(s).map(|m| m.stream) != Some(Stream::D0));
+        ids
+    }
+
+    /// The area eviction takes its next segment from (`pick_area`). D0 images
+    /// count towards the quota of the new area, but a new area with nothing
+    /// else is empty here. `None` when neither area has a segment to take.
+    fn next_area(&self) -> Option<Area> {
+        let new_len = if self.evictable(Area::New).is_empty() {
+            0
+        } else {
+            self.new_area.len()
         };
-        let Some(seg) = seg else {
+        let quota = new_area_quota(self.cfg.ram_segs);
+        pick_area(new_len, self.hot_area.len(), quota)
+    }
+
+    /// Takes `seg` out of the queue of `area`, whose order is kept.
+    fn unqueue(&mut self, area: Area, seg: SegId) {
+        let ids = self.area(area).ids();
+        let queue = self.area_mut(area);
+        *queue = Fifo::new();
+        for other in ids.into_iter().filter(|&s| s != seg) {
+            queue.push_back(other);
+        }
+    }
+
+    /// Queues in the new area, with their image frozen, the D0 segments that
+    /// are sealed and whose bytes are all durable (section 10.3). Segments
+    /// become durable in chain order, the order of `d0_closing`.
+    pub(crate) fn queue_durable_d0(&mut self) {
+        while let Some(&seg) = self.d0_closing.front() {
+            let Some(meta) = self.segs.meta_mut(seg) else {
+                return;
+            };
+            if meta.state != SegState::Sealed || meta.durable < meta.fill {
+                return;
+            }
+            meta.image = meta.image.take().map(|image| match image {
+                SegImage::Mutable(buf) => SegImage::Frozen(Rc::new(buf)),
+                frozen => frozen,
+            });
+            self.d0_closing.pop_front();
+            self.new_area.push_back(seg);
+        }
+    }
+
+    /// Takes the next segment to evict off its queue and makes it the cursor.
+    /// False when there is none.
+    fn start_next_segment(&mut self) -> bool {
+        let Some(area) = self.next_area() else {
             return false;
         };
+        let Some(&seg) = self.evictable(area).first() else {
+            return false;
+        };
+        self.unqueue(area, seg);
         self.evict.cursor = Some(Cursor::new(seg));
         true
     }
@@ -342,7 +385,8 @@ impl Shard {
             return Step::Invalid;
         };
         let mut found = None;
-        match walk_segment(image_bytes(image), from, |offset, _| {
+        let crc = self.segs.record_crc();
+        match walk_segment(image_bytes(image), from, crc, |offset, _| {
             found = Some(offset);
             false
         }) {

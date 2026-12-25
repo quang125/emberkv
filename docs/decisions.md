@@ -181,7 +181,7 @@ D-1 đến D-19 được chốt lúc viết gói tài liệu ban đầu (2026-12
 - **Trạng thái:** ĐÃ DUYỆT
 - **Bối cảnh:** Review lần 2 của T-2.2 thấy `insert` panic khi chuỗi cần thêm bucket tràn mà vùng tràn đã chạm giới hạn và danh sách rỗi trống. PROCESS.md mục 6 cấm panic tới được, mà đường PUT và chạy lại D0 đều tới được nhánh này. Chữ ký `()` ở mục 6.1 không cho báo từ chối.
 - **Phương án:** Giữ panic và chứng minh nhánh bất khả đạt từ `max_keys`; cấp trước vùng tràn đủ lớn; cho `insert` trả lỗi.
-- **Chọn:** `insert` trả `Result<(), IndexFull>`. Khi trả `Err`, chỉ mục còn nguyên. Bên gọi coi `IndexFull` như hết chỗ: PUT trả `ERR_FULL` mà không để lại tác dụng nào, bằng cách chèn ô với địa chỉ giữ chỗ trước khi ghi segment (`architecture.md` mục 9.2); chạy lại D0 coi đó là lỗi khôi phục (`Fatal`).
+- **Chọn:** `insert` trả `Result<(), IndexFull>`. Khi trả `Err`, chỉ mục còn nguyên. Bên gọi coi `IndexFull` như hết chỗ: PUT trả `ERR_FULL` mà không để lại tác dụng nào, bằng cách chèn ô với địa chỉ giữ chỗ trước khi ghi segment (`architecture.md` mục 9.2); chạy lại D0 coi đó là lỗi khôi phục (`Fatal`). PUT bền xét chỗ trong chỉ mục trước khi nối; nếu lúc cài đặt mới gặp `IndexFull` (bản ghi đã nằm trong log) thì cũng là `Fatal`, không trả lời.
 - **Cái giá:** Một mã lỗi nữa phải xử lý ở mọi chỗ gọi `insert`. PUT phải chèn ô trước khi ghi bản ghi, để chỉ mục đầy thì chưa có gì cần hoàn tác.
 - **Ảnh hưởng:** `architecture.md` mục 6.1, 9.2, 13.2; T-2.2, T-2.4.
 
@@ -194,3 +194,30 @@ D-1 đến D-19 được chốt lúc viết gói tài liệu ban đầu (2026-12
 - **Cái giá:** Client gửi nhiều `HELLO` liền nhau có thể bị ngừng đọc sớm hơn một chút so với chữ cũ.
 - **Ảnh hưởng:** `architecture.md` mục 16; `protocol.md` mục 5; T-2.9.
 
+## D-24: `crc` của bản ghi phủ cả `store_id`
+
+- **Trạng thái:** ĐÃ DUYỆT
+- **Ngày:** 2026-12-25
+- **Bối cảnh:** `crc` cũ chỉ phủ byte của bản ghi, nên ai biết định dạng cũng tạo được một bản ghi hợp lệ và gửi nó trong một value. Khi mở kho, lõi đọc bản ghi ở đầu các khối, và đầu khối có thể nằm giữa value. BUG-1 cho thấy hai hậu quả: kho không mở lại được, và một lệnh chưa ai gửi được chạy lại, đè lên dữ liệu đã xác nhận.
+- **Phương án:** (A) Giữ nguyên và coi client là tin cậy. (B) Tìm cách nhận ra byte nằm giữa value lúc duyệt: không làm được khi phần đầu của bản ghi bao ngoài đã mất theo vết rách. (C) Cho `crc` phủ thêm một giá trị mà client không biết. (D) Như C, và phủ thêm địa chỉ của bản ghi.
+- **Chọn:** C, với 8 byte thấp của `store_id`, đúng số mà phần đầu segment đã mang. `store_id` lấy từ nguồn ngẫu nhiên của hệ điều hành lúc tạo kho, độc lập với `hash_seed`: không được sinh từ cùng bộ sinh, và không được suy ra từ `hash_seed`, vì `HELLO` gửi `hash_seed` cho client và client suy ra được `store_id` thì BUG-1 quay lại. D làm bộ dọn phải tính lại `crc` cho mỗi bản chép mà chỉ thêm được phần nêu ở mục giới hạn. Trạng thái CRC sau `store_id` được tính một lần cho mỗi kho (`RecordCrc`) và truyền tường minh vào `encode`, `decode`, `set_home`, `walk_segment`, nên mỗi bản ghi không tốn thêm byte CRC nào. `ver` của bản ghi và của superblock giữ nguyên 1, vì chưa có kho nào ngoài test.
+- **Điều phải giữ:** `store_id`, và mọi giá trị suy ra từ nó, kể cả `crc` của bản ghi, không được gửi cho client: không có trong `HELLO`, trong `STATS`, trong payload của trả lời lỗi. Đã kiểm lúc quyết định: không chỗ nào gửi, và không lý do `Fatal` nào in nó.
+- **Giới hạn:** Phép kiểm này chống trùng hợp và chống client, không chống người đọc được file của kho. Byte chép từ chính file của kho (ví dụ sao lưu file dữ liệu vào chính kho đó) vẫn qua được `crc`. `crc` dài 32 bit, nên mỗi lần đoán mò trúng với xác suất 2^-32.
+- **Cái giá:** Đổi định dạng bản ghi: file tạo trước thay đổi này không đọc được. Mọi nơi đọc bản ghi phải có `RecordCrc` của kho trong tay.
+- **Ảnh hưởng:** `formats.md` mục 6, 7.6; Hợp đồng T-2.1 ở `stages/stage-2.md`; BUG-1.
+
+## D-25: Log D0 hỏng giữa chừng là `Fatal`, không phải cuối log
+
+- **Trạng thái:** ĐÃ DUYỆT
+- **Ngày:** 2026-12-25
+- **Bối cảnh:** Review T-3.3 (phát hiện 1) thấy một bit hỏng giữa log làm chuỗi D0 kết thúc ở đó. Shard vẫn sang `Ready`, mọi lệnh đã xác nhận nằm sau mất mà không có báo hiệu nào, rồi `Trim` và các commit mới xoá nốt phần còn đọc được.
+- **Phương án:** (A) Giữ nguyên. (B) `Fatal` khi thấy bất kỳ bản ghi nào có `lsn` không nhỏ hơn `want` ở phía sau: báo oan, vì lô rách lỗ chỗ để lại đúng những bản ghi như vậy. (C) `Fatal` khi thấy ranh giới giữa hai lô ở phía sau, tức hai bản ghi `L >= want` và `L + 1` cùng `epoch`, cách nhau bằng phần đệm cuối khối. (D) Ghi vào định dạng mốc bền lúc mở kho và lúc mở segment.
+- **Chọn:** C. Lô sau chỉ được nộp sau khi lô trước đã sync (INV-17), nên ranh giới đó chứng minh mọi LSN tới `L` đã bền. Không đổi định dạng, và không thêm I/O ngoài một lần đọc lại khi có dấu hiệu. Segment được đọc lại một lần (nếu chưa) trước khi `Fatal`, nên cũng bắt được lần đọc đầu trả nhầm byte 0. Phép kiểm chạy khi duyệt hết mỗi segment và khi chuỗi kết thúc; `Fatal` ra trước mọi `Write` và `Trim`.
+- **Vì sao không báo oan:** Hai bản ghi cùng `epoch` thuộc cùng một lần chạy, vì `epoch` mới luôn lớn hơn `epoch` đã bền trong superblock. Lô rách, lô vắt qua hai segment, crash lúc đang mở, crash đôi và `Trim` không tác dụng chỉ để lại từng lô đơn lẻ chưa bền. Mọi cặp thật khác, kể cả trong byte cũ của một segment dùng lại, có `L < want`. Byte của client không qua được `crc` (D-24); D-25 dựa vào điều này.
+- **Giới hạn:** Hai trường hợp vẫn bị coi là cuối log mà không có báo hiệu, và muốn phủ chúng thì phải đổi định dạng (phương án D):
+  - Phía sau chỗ hỏng không còn ranh giới lô nào đọc được trong cùng segment và trong segment kế, ví dụ khi chỗ hỏng nằm ở lô cuối hoặc lô áp chót.
+  - Mọi lô phía sau kết thúc đúng ở cuối khối, nên không có phần đệm làm dấu.
+
+  Chiều ngược lại, `Fatal` oan chỉ còn có thể xảy ra với byte chép từ chính file của kho (giới hạn của D-24), hoặc khi superblock mới nhất hỏng làm một `epoch` bị dùng lại.
+- **Cái giá:** Kho hỏng giữa log không tự mở được nữa; người vận hành phải sửa đĩa hoặc khôi phục từ bản sao. Bản đầu chưa có công cụ cắt log có chủ ý.
+- **Ảnh hưởng:** `formats.md` mục 7.6; `architecture.md` mục 13.2, 18.

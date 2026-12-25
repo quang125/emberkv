@@ -78,6 +78,19 @@ pub struct CrashProfile {
     pub holes_pct: u8,
 }
 
+/// How many pending writes each fate took at one crash.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CrashFates {
+    /// Writes lost entirely.
+    pub lost: u32,
+    /// Writes of which a prefix was applied.
+    pub torn_prefix: u32,
+    /// Writes of which a random subset of pieces was applied.
+    pub torn_holes: u32,
+    /// Writes applied whole.
+    pub applied: u32,
+}
+
 /// What a crash does with one pending write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fate {
@@ -512,6 +525,22 @@ impl SimDisk {
         }
     }
 
+    /// A `Trim` that has no effect (`docs/sim.md` section 3): removes the INV-10 marks of
+    /// the range and nothing else. Contents and pending writes stay as they are.
+    ///
+    /// # Panics
+    ///
+    /// Panics when [`SimDisk::check_range`] rejects the range (a programming error).
+    pub fn trim_noop(&mut self, offset: u64, len: u64) {
+        let (first, end) = self
+            .checked_block_range(offset, len)
+            .unwrap_or_else(|e| panic!("trim_noop: {e}"));
+        let unmarked: Vec<u64> = self.marks.range(first..end).copied().collect();
+        for b in unmarked {
+            self.marks.remove(&b);
+        }
+    }
+
     /// Simulates a power loss. Pending writes, in submission order, each draw a fate
     /// from `rng` and `profile`: lost, torn prefix (a prefix of whole 512-byte pieces,
     /// at least one piece and shorter than the write), torn with holes (each 512-byte
@@ -523,7 +552,7 @@ impl SimDisk {
     /// # Panics
     ///
     /// Panics if the three percentages of `profile` add up to over 100.
-    pub fn crash(&mut self, rng: &mut Rng, profile: &CrashProfile) {
+    pub fn crash(&mut self, rng: &mut Rng, profile: &CrashProfile) -> CrashFates {
         assert!(
             profile.total() <= PCT_TOTAL,
             "CrashProfile adds up to over 100: {profile:?}"
@@ -532,19 +561,25 @@ impl SimDisk {
         // A write with no bytes left (trimmed whole, still waiting for its completion)
         // has nothing to decide: it draws nothing, so the random numbers used depend
         // only on the writes that still hold bytes.
+        let mut fates = CrashFates::default();
         for w in pending.values().filter(|w| !w.is_empty()) {
             // Every write holds at least one block, so at least TEARS_PER_BLOCK pieces.
             let pieces = w.blocks.len() * TEARS_PER_BLOCK;
             match profile.draw(rng) {
-                Fate::Lose => {}
-                Fate::Apply => (0..pieces).for_each(|p| self.apply_piece(w, p)),
+                Fate::Lose => fates.lost += 1,
+                Fate::Apply => {
+                    fates.applied += 1;
+                    (0..pieces).for_each(|p| self.apply_piece(w, p));
+                }
                 Fate::TornPrefix => {
+                    fates.torn_prefix += 1;
                     // Prefix of 1 to pieces - 1 pieces.
                     let span = (pieces - 1) as u64;
                     let kept = 1 + rng.below(span) as usize;
                     (0..kept).for_each(|p| self.apply_piece(w, p));
                 }
                 Fate::TornHoles => {
+                    fates.torn_holes += 1;
                     for p in 0..pieces {
                         if rng.chance(HOLE_APPLY_NUM, HOLE_APPLY_DEN) {
                             self.apply_piece(w, p);
@@ -559,6 +594,7 @@ impl SimDisk {
         self.marks.clear();
         self.run_first_write = self.next_write;
         self.run_first_sync = self.next_sync;
+        fates
     }
 
     /// Copies piece `piece` (512 bytes) of `w` into `stable`, unless its block was dropped.
@@ -1011,6 +1047,49 @@ mod tests {
         d.submit_write(SEG, &fill(1, OLD)).unwrap();
         let err = d.submit_write(SEG + B, &fill(1, OLD)).unwrap_err();
         assert!(err.starts_with("INV-10:"), "{err}");
+    }
+
+    // T-3.5 acceptance 6: `trim_noop` on a written, durable range: reads still see the
+    // old data, the range can be written again, and nothing but the marks of the range
+    // changed.
+    #[test]
+    fn trim_noop_keeps_the_data_and_unmarks_the_range() {
+        let mut d = disk();
+        durable_write(&mut d, SEG, &fill(2, NEW));
+        assert!(d.submit_write(SEG, &fill(1, OLD)).is_err());
+        d.trim_noop(SEG, B);
+        assert_eq!(d.read(SEG, 2 * BU as u32), fill(2, NEW));
+        // The first block takes a new write; the second still carries its mark.
+        let t = d
+            .submit_write(SEG, &fill(1, OLD))
+            .expect("unmarked by trim_noop");
+        let err = d.submit_write(SEG + B, &fill(1, OLD)).unwrap_err();
+        assert!(err.starts_with("INV-10:"), "{err}");
+        // The new write is an ordinary pending write; a crash that loses it leaves the old data.
+        d.complete_write(t);
+        assert_eq!(d.read(SEG, BU as u32), fill(1, OLD));
+        d.crash(&mut Rng::new(3), &LOSE_ALL);
+        assert_eq!(d.read(SEG, 2 * BU as u32), fill(2, NEW));
+    }
+
+    // `trim_noop` neither drops nor completes pending writes, and makes nothing durable.
+    #[test]
+    fn trim_noop_leaves_pending_writes_alone() {
+        let mut d = disk();
+        let t = d.submit_write(SEG, &fill(1, NEW)).unwrap();
+        d.trim_noop(SEG, B);
+        assert!(!d.is_stable(SEG, BU));
+        d.complete_write(t);
+        assert_eq!(d.read(SEG, BU as u32), fill(1, NEW));
+        // Still pending: a crash that loses everything loses it.
+        d.crash(&mut Rng::new(4), &LOSE_ALL);
+        assert_eq!(d.read(SEG, BU as u32), vec![0; BU]);
+    }
+
+    #[test]
+    #[should_panic(expected = "IO:")]
+    fn trim_noop_misaligned_panics() {
+        disk().trim_noop(SEG + 512, B);
     }
 
     // Acceptance 8: a crash removes every mark.

@@ -760,6 +760,7 @@ Lỗi đọc khi chạy lại D0:
 - Một lần đọc segment D0 được coi là hỏng khi `ReadDone` mang lỗi, hoặc khi việc duyệt gặp dữ liệu không hợp lệ mà không phải vùng trống: phần đầu segment không hợp lệ và không toàn byte 0, hoặc một bản ghi không hợp lệ theo `formats.md` mục 6 mà các byte từ vị trí của nó tới hết khối không toàn byte 0.
 - Lần đọc hỏng được đọc lại đúng một lần; việc duyệt làm tiếp từ vị trí đó với bộ đệm mới. Mỗi segment được đọc lại nhiều nhất một lần.
 - `ReadDone` vẫn mang lỗi sau khi đã đọc lại: `Fatal`. Dữ liệu vẫn không hợp lệ sau khi đã đọc lại: xử lý theo luật ở `formats.md` mục 7.6, như một bản ghi không được nhận hoặc một phần đầu không qua kiểm. Vết rách của lô cuối là bình thường, nên trường hợp này không tăng `err_corrupt`.
+- Có dấu hiệu thiếu dữ liệu bền (`formats.md` mục 7.6, D-25): đọc lại segment mang dấu hiệu nếu nó chưa được đọc lại, và duyệt tiếp từ cuối bản ghi được nhận cuối cùng của nó. Vẫn còn dấu hiệu thì `Fatal`. Lúc đó chưa có gì được ghi và chưa có `Trim`, nên phần còn lại của log còn nguyên trên đĩa.
 - Lần đọc xác minh khi chạy lại theo đúng quy tắc của lệnh bền (mục 9.3).
 
 Ảnh khi chạy lại: bộ đệm đọc của việc chạy lại không tính vào `ram_segs` (mục 8.1), và mỗi lúc chỉ có một bộ đệm như vậy. Segment chứa đuôi lấy bộ đệm của nó làm ảnh. Ở chặng 3, mọi segment D0 đã chạy lại cũng được giữ làm ảnh, nên bước xác minh luôn so key trong RAM.
@@ -951,7 +952,7 @@ Lỗi đọc. Quy tắc chung: mọi lần đọc SSD mà kết quả hỏng (b�
 | Hết hạn hoặc đẩy một segment cache | Quét toàn bộ chỉ mục bằng `remove_where` (mục 7.4) |
 | Superblock | Dùng bản còn lại; cả hai hỏng thì `Fatal` |
 | Checkpoint | `Fatal` |
-| Segment D0 khi chạy lại | `ReadDone` mang lỗi: `Fatal`. Dữ liệu không hợp lệ: theo luật ở `formats.md` mục 7.6 (mục 13.2) |
+| Segment D0 khi chạy lại | `ReadDone` mang lỗi: `Fatal`. Dữ liệu không hợp lệ: theo luật ở `formats.md` mục 7.6 (mục 13.2); có dấu hiệu thiếu dữ liệu bền thì `Fatal` (D-25) |
 | `Write` hoặc `Sync` lỗi | `Fatal` (không đọc lại, không thử lại) |
 
 - Bộ đếm: `ReadDone` vẫn mang lỗi sau khi đã đọc lại thì tăng `err_read`; bản ghi vẫn không hợp lệ sau khi đã đọc lại thì tăng `err_corrupt`, trừ segment D0 đọc lúc mở kho (mục 13.2). Hai bộ đếm không tăng cùng lúc cho một sự cố.

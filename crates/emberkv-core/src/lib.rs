@@ -4,13 +4,17 @@
 
 pub mod api;
 pub mod check;
+pub mod commit;
 pub mod consts;
 pub mod index;
+pub mod io;
 pub mod ops;
 pub mod ram;
 pub mod record;
+pub mod recover;
 pub mod sched;
 pub mod segtab;
 pub mod shard;
 pub mod stats;
+pub mod superblock;
 pub mod types;

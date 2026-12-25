@@ -6,8 +6,9 @@
 
 use emberkv_core::api::ShardConfig;
 use emberkv_core::consts::{
-    BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, SEG_BASE,
+    BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, SEG_BASE, SEG_SIZE,
 };
+use emberkv_core::superblock::FormatConfig;
 
 use crate::checker::CHECK_EVERY;
 use crate::disk::CrashProfile;
@@ -16,7 +17,7 @@ use crate::toy::ToyBug;
 use crate::workload::{COLLIDE_HASH_SEED, COLLIDE_NBUCKETS, COLLIDE_SETS, COLLIDE_SET_LEN};
 
 /// Scenario used when the command line names none (`docs/sim.md` section 7).
-pub const DEFAULT_SCENARIO: &str = "cache-ram";
+pub const DEFAULT_SCENARIO: &str = "durable-basic";
 
 /// The machine a scenario runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,17 @@ pub enum MachineKind {
         /// `nbuckets` of its configuration. The forced tag collision table
         /// collides only with `COLLIDE_NBUCKETS`.
         nbuckets: u32,
+    },
+    /// The real shard with a file: `ram_only` is false and the disk is formatted
+    /// before the first opening (T-3.5).
+    ShardFile {
+        /// `ram_segs` of its configuration.
+        ram_segs: u32,
+        /// `nbuckets` of the store; the forced tag collision table collides
+        /// only with `COLLIDE_NBUCKETS`.
+        nbuckets: u32,
+        /// Segments of the file, as `format` writes them into the superblock.
+        ssd_segs: u32,
     },
 }
 
@@ -77,6 +89,56 @@ pub struct HotMode {
     pub clock_jump: Chance,
     /// A jump moves `wall_s` forward by `1..=clock_jump_max_s` seconds, in this mode.
     pub clock_jump_max_s: u32,
+}
+
+/// The crashes of a scenario with a durable group (T-3.5, `docs/sim.md` section 8).
+///
+/// A seed draws how many crashes it has from `crashes_min..=crashes_max` and the
+/// steps they come at. On top of that two forced modes aim at the log bugs a
+/// random crash seldom finds: a crash between the commit writes of a batch
+/// that spans two segments and its `SyncDone`, and, after such a crash, a second
+/// crash once a few durable commands have been confirmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurableModes {
+    /// Fewest crashes a seed plans.
+    pub crashes_min: u32,
+    /// Most crashes a seed plans.
+    pub crashes_max: u32,
+    /// Chance, after a planned crash, that the next planned crash comes within
+    /// `reopen_window` steps: a crash while opening or observing.
+    pub reopen_crash: Chance,
+    /// Steps within which such a crash comes.
+    pub reopen_window: u32,
+    /// Chance that a commit batch with `Write`s to two different segments is
+    /// followed by a crash before its `SyncDone` (the straddling-batch mode).
+    pub straddle: Chance,
+    /// Most crashes of that mode in a seed.
+    pub straddle_max: u32,
+    /// Chance that a crash of that mode is followed by the double crash mode:
+    /// `double_cmds_min..=double_cmds_max` durable commands, confirmed, then a
+    /// second crash. At least one half (`docs/stages/stage-3.md`, T-3.5).
+    pub double: Chance,
+    /// Fewest durable commands of the double crash mode.
+    pub double_cmds_min: u32,
+    /// Most durable commands of the double crash mode.
+    pub double_cmds_max: u32,
+    /// Percent of the seeds that format the store with `small_ssd_segs` segments instead
+    /// of the scenario's `ssd_segs`, so that the SSD reserve runs out and `ERR_FULL`
+    /// comes from it. The file keeps its size.
+    pub small_ssd_pct: u8,
+    /// Segments of such a store.
+    pub small_ssd_segs: u32,
+    /// Percent of the seeds whose workload is `heavy_durable_pct` percent durable commands
+    /// instead of the scenario's `durable_pct`: the D0 images then fill the RAM and
+    /// `ERR_FULL` comes from there.
+    pub heavy_pct: u8,
+    /// See `heavy_pct`.
+    pub heavy_durable_pct: u8,
+    /// Percent of the planned crashes that wait, up to `inflight_wait` steps, for a
+    /// commit `Write` or `Sync` to be in flight.
+    pub inflight_pct: u8,
+    /// Most steps such a crash waits.
+    pub inflight_wait: u32,
 }
 
 /// A named set of parameters for the workload, the simulated disk and the
@@ -161,26 +223,54 @@ pub struct Scenario {
     pub toy_bug: ToyBug,
     /// A reading mode for a share of the seeds; `None` for no such seeds.
     pub hot: Option<HotMode>,
+    /// Crashes of a scenario with a durable group; `None` for none (`crash` may
+    /// still apply).
+    pub durable: Option<DurableModes>,
+    /// Chance that a `Trim` of the machine is carried out as `SimDisk::trim_noop`
+    /// (`docs/sim.md` section 4).
+    pub trim_noop: Chance,
 }
 
 impl Scenario {
-    /// The configuration of the real shard of a `MachineKind::Shard` scenario;
-    /// `None` for the toy store. RAM only, one shard of one, with the hash
-    /// seed of the forced tag collision table.
+    /// The configuration of the real shard of a scenario that runs it; `None`
+    /// for the toy store. One shard of one, with the hash seed of the forced
+    /// tag collision table; RAM only for `MachineKind::Shard`, with a file
+    /// for `MachineKind::ShardFile`.
     pub fn shard_config(&self) -> Option<ShardConfig> {
+        let (ram_segs, nbuckets, ram_only) = match self.machine {
+            MachineKind::Toy => return None,
+            MachineKind::Shard { ram_segs, nbuckets } => (ram_segs, nbuckets, true),
+            MachineKind::ShardFile {
+                ram_segs, nbuckets, ..
+            } => (ram_segs, nbuckets, false),
+        };
+        Some(ShardConfig {
+            shard_id: 0,
+            ram_segs,
+            ram_only,
+            nshards: 1,
+            hash_seed: COLLIDE_HASH_SEED,
+            nbuckets,
+            ckpt_d0_bytes: CKPT_D0_BYTES,
+            ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
+            ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+        })
+    }
+
+    /// What `format` needs to create the store of a scenario with a file; `None`
+    /// for the other scenarios. The store of a seed is formatted before its first
+    /// opening (T-3.5).
+    pub fn format_config(&self) -> Option<FormatConfig> {
         match self.machine {
-            MachineKind::Toy => None,
-            MachineKind::Shard { ram_segs, nbuckets } => Some(ShardConfig {
+            MachineKind::ShardFile {
+                nbuckets, ssd_segs, ..
+            } => Some(FormatConfig {
                 shard_id: 0,
-                ram_segs,
-                ram_only: true,
                 nshards: 1,
-                hash_seed: COLLIDE_HASH_SEED,
+                ssd_segs,
                 nbuckets,
-                ckpt_d0_bytes: CKPT_D0_BYTES,
-                ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
-                ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
             }),
+            MachineKind::Toy | MachineKind::Shard { .. } => None,
         }
     }
 }
@@ -243,6 +333,8 @@ fn toy() -> Scenario {
         machine: MachineKind::Toy,
         toy_bug: ToyBug::None,
         hot: None,
+        durable: None,
+        trim_noop: Chance::NEVER,
     }
 }
 
@@ -363,6 +455,70 @@ fn cache_ram() -> Scenario {
             },
             clock_jump_max_s: HOT_JUMP_MAX_S,
         }),
+        durable: None,
+        trim_noop: Chance::NEVER,
+    }
+}
+
+/// `ram_segs` of `durable-basic`.
+const DURABLE_BASIC_RAM_SEGS: u32 = 32;
+/// Segments of the file of `durable-basic`.
+const DURABLE_BASIC_SSD_SEGS: u32 = 256;
+/// Segments of the store of the seeds that run the SSD reserve out: the reserve of a
+/// durable PUT is `RESERVE_PUT` (10), so such a seed refuses durable PUTs once 14
+/// are in use.
+const DURABLE_BASIC_SMALL_SSD_SEGS: u32 = 24;
+/// Most keys of a class in `durable-basic`, collision table included.
+const DURABLE_BASIC_KEYS_MAX: u32 = 1024;
+
+/// The real shard with a file, both groups, crashes (T-3.5): half the commands
+/// on the durable class, DELETEs on both, values mostly of 2 to 8 KiB so that
+/// the D0 segments turn over often, 1 to 5 crashes in a seed with every fate of
+/// a pending write, and the two forced modes of `DurableModes`. The other
+/// parameters are those of `cache-ram`.
+fn durable_basic() -> Scenario {
+    Scenario {
+        name: "durable-basic",
+        steps: 30_000,
+        // Gaps of a tenth of the other scenarios: a commit is in flight when the
+        // next records arrive, so batches hold several records and one in a few
+        // spans two segments.
+        gap_max_ns: 40_000,
+        durable_pct: 50,
+        crash: Chance::NEVER,
+        crash_profile: CrashProfile {
+            lose_pct: 20,
+            torn_pct: 25,
+            holes_pct: 25,
+        },
+        disk_bytes: SEG_BASE + u64::from(DURABLE_BASIC_SSD_SEGS) * u64::from(SEG_SIZE),
+        keys_min: CACHE_RAM_KEYS_MIN - COLLIDE_KEYS_PER_CLASS,
+        keys_per_class: DURABLE_BASIC_KEYS_MAX - COLLIDE_KEYS_PER_CLASS,
+        machine: MachineKind::ShardFile {
+            ram_segs: DURABLE_BASIC_RAM_SEGS,
+            nbuckets: COLLIDE_NBUCKETS,
+            ssd_segs: DURABLE_BASIC_SSD_SEGS,
+        },
+        hot: None,
+        durable: Some(DurableModes {
+            crashes_min: 1,
+            crashes_max: 5,
+            reopen_crash: Chance { num: 1, den: 2 },
+            reopen_window: 40,
+            straddle: Chance { num: 3, den: 4 },
+            straddle_max: 4,
+            double: Chance::ALWAYS,
+            double_cmds_min: 1,
+            double_cmds_max: 8,
+            heavy_pct: 15,
+            heavy_durable_pct: 90,
+            small_ssd_pct: 20,
+            small_ssd_segs: DURABLE_BASIC_SMALL_SSD_SEGS,
+            inflight_pct: 50,
+            inflight_wait: 64,
+        }),
+        trim_noop: Chance { num: 1, den: 2 },
+        ..cache_ram()
     }
 }
 
@@ -375,6 +531,7 @@ const SCENARIOS: &[fn() -> Scenario] = &[
     toy_ignore_ttl,
     toy_non_deterministic,
     cache_ram,
+    durable_basic,
 ];
 
 /// The scenario called `name`, if there is one.
@@ -395,7 +552,7 @@ mod tests {
     // Acceptance 8.
     #[test]
     fn lookup_by_name() {
-        assert_eq!(DEFAULT_SCENARIO, "cache-ram");
+        assert_eq!(DEFAULT_SCENARIO, "durable-basic");
         let toy = scenario("toy").expect("toy exists");
         assert_eq!(toy.name, "toy");
         assert_eq!(scenario("khong-co"), None);
@@ -411,7 +568,8 @@ mod tests {
                 "toy-AckBeforeSync",
                 "toy-IgnoreTtl",
                 "toy-NonDeterministic",
-                "cache-ram"
+                "cache-ram",
+                "durable-basic"
             ]
         );
     }
@@ -491,8 +649,10 @@ mod tests {
             if let Some(cfg) = s.shard_config() {
                 assert_eq!(cfg.nbuckets, COLLIDE_NBUCKETS, "{name}");
                 assert_eq!(cfg.hash_seed, COLLIDE_HASH_SEED, "{name}");
-                assert!(
-                    cfg.ram_only && cfg.nshards == 1 && cfg.shard_id == 0,
+                assert!(cfg.nshards == 1 && cfg.shard_id == 0, "{name}");
+                assert_eq!(
+                    cfg.ram_only,
+                    matches!(s.machine, MachineKind::Shard { .. }),
                     "{name}"
                 );
             }
@@ -588,6 +748,71 @@ mod tests {
         for name in scenario_names() {
             if name != "cache-ram" {
                 assert_eq!(scenario(name).expect("exists").hot, None, "{name}");
+            }
+        }
+    }
+
+    // durable-basic (T-3.5): the real shard with a file, `shard_id` 0 of 1,
+    // `ram_segs` 32, 256 SSD segments, 64 buckets and the hash seed of the
+    // collision table; half the commands on the durable class, DELETEs on both;
+    // values mostly of 2 to 8 KiB; 1 to 5 crashes with all four fates; both forced
+    // modes, the double crash with a chance of at least a half; `Trim` without effect.
+    #[test]
+    fn durable_basic_parameters() {
+        let s = scenario("durable-basic").expect("durable-basic exists");
+        assert_eq!(DEFAULT_SCENARIO, s.name);
+        assert_eq!(
+            s.machine,
+            MachineKind::ShardFile {
+                ram_segs: 32,
+                nbuckets: 64,
+                ssd_segs: 256
+            }
+        );
+        let cfg = s.shard_config().expect("a shard scenario");
+        assert_eq!(
+            (cfg.shard_id, cfg.nshards, cfg.ram_segs, cfg.nbuckets),
+            (0, 1, 32, 64)
+        );
+        assert!(!cfg.ram_only);
+        assert_eq!(cfg.hash_seed, COLLIDE_HASH_SEED);
+        let f = s.format_config().expect("a scenario with a file");
+        assert_eq!(
+            f,
+            FormatConfig {
+                shard_id: 0,
+                nshards: 1,
+                ssd_segs: 256,
+                nbuckets: 64
+            }
+        );
+        assert_eq!(s.disk_bytes, SEG_BASE + 256 * u64::from(SEG_SIZE));
+        assert_eq!(s.durable_pct, 50);
+        assert!(s.collide_tags);
+        assert!(s.get_pct > 0 && s.put_pct > 0 && s.delete_pct > 0);
+        assert_eq!((s.value_min, s.value_max), (2 * 1024, 8 * 1024));
+        assert!(s.value_small_pct > 0 && s.value_small_pct <= 20);
+        assert!(s.ttl_pct > 0 && s.close_conn.num > 0 && s.bad_cmd.num > 0);
+        assert!(s.clock_jump.num > 0);
+        assert_eq!(s.hot, None);
+        let p = s.crash_profile;
+        assert!(p.lose_pct > 0 && p.torn_pct > 0 && p.holes_pct > 0);
+        assert!(u32::from(p.lose_pct) + u32::from(p.torn_pct) + u32::from(p.holes_pct) < 100);
+        let d = s.durable.expect("the durable modes");
+        assert_eq!((d.crashes_min, d.crashes_max), (1, 5));
+        assert!(d.straddle.num > 0 && d.straddle_max > 0);
+        // The double crash comes after at least a half of the straddling crashes.
+        assert!(2 * d.double.num >= d.double.den);
+        assert_eq!((d.double_cmds_min, d.double_cmds_max), (1, 8));
+        assert!(d.reopen_crash.num > 0 && d.reopen_window > 0);
+        assert!(s.trim_noop.num > 0);
+        // No other scenario has the modes; the cache scenario and the toy store never
+        // turn `Trim` into a no-op.
+        for name in scenario_names() {
+            let other = scenario(name).expect("exists");
+            if name != "durable-basic" {
+                assert_eq!(other.durable, None, "{name}");
+                assert_eq!(other.trim_noop, Chance::NEVER, "{name}");
             }
         }
     }

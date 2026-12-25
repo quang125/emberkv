@@ -1,26 +1,41 @@
 //! The shard state machine (`docs/architecture.md` sections 4.1 and 4.2).
 //!
-//! Stage 2 runs only RAM-only shards: `open` goes straight to `Ready`, every
-//! request is answered within the `handle` call that brings it, `tick` runs
-//! eviction from RAM (`sched`, `ram`), and `Shutdown` stops the shard at once.
+//! `handle` routes requests to `ops` and I/O completions to the D0 log; `tick`
+//! starts commits and runs eviction from RAM (`sched`, `ram`). After `Shutdown`
+//! the shard is `Draining` until every operation that arrived before has been
+//! answered, then `Stopped`. An I/O error on the write path is `Fatal`.
 
-use crate::api::{Action, DiskView, Event, Machine, Phase, Response, ShardConfig};
+use std::collections::VecDeque;
+
+use emberkv_buf::AlignedBuf;
+
+use crate::api::{Action, DiskView, Event, IoError, IoId, Machine, Phase, Response, ShardConfig};
 use crate::check;
-use crate::consts::{RAM_SEGS_MIN, RAM_SEG_BASE, SEG_ID_BITS};
+use crate::commit::D0Log;
+use crate::consts::{RAM_SEGS_MIN, RAM_SEGS_MIN_SSD, RAM_SEG_BASE, SEG_ID_BITS};
 use crate::index::Index;
-use crate::ops::{Ghost, KeyLocks};
+use crate::io::{IoPurpose, IoTable};
+use crate::ops::{Ghost, KeyLocks, OpId, OpTable};
 use crate::ram::Evictor;
+use crate::recover::Boot;
 use crate::segtab::{Fifo, SegTab};
 use crate::stats::Stats;
-use crate::types::{SegId, Time};
+use crate::types::{Lsn, SegId, Time};
 
 /// Most RAM segments a shard can address: RAM segment ids, from
 /// `RAM_SEG_BASE` up, must fit in the `SEG_ID_BITS` bits of an address.
 /// `SegTab::new` refuses more, so `open` turns a larger `ram_segs` into `Fatal`.
 const RAM_SEGS_ADDRESSABLE: u32 = (1 << SEG_ID_BITS) - RAM_SEG_BASE;
 
-/// Epoch of every record and segment header written in stage 2.
-const STAGE2_EPOCH: u32 = 0;
+/// Epoch of every record and segment header of a RAM-only shard.
+const RAM_ONLY_EPOCH: u32 = 0;
+
+/// Which completion event an I/O came back with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Done {
+    Write,
+    Sync,
+}
 
 /// One shard: the index, the segment table and the RAM areas, driven by
 /// `handle` and `tick`.
@@ -29,13 +44,19 @@ pub struct Shard {
     pub(crate) phase: Phase,
     /// Largest store time seen; store time is `max(now.wall_s, wall_floor)`.
     pub(crate) wall_floor: u32,
-    /// Epoch written into new records.
+    /// The opening of the store in progress, while `Booting`.
+    pub(crate) boot: Option<Boot>,
+    /// `Shutdown` came while `Booting`.
+    pub(crate) shutdown_seen: bool,
+    /// Epoch of this run, written into new cache records. `segs` and `d0` hold
+    /// the same value for the segment headers and the durable records.
     pub(crate) epoch: u32,
     pub(crate) index: Index,
     pub(crate) segs: SegTab,
     /// The open `RAM_NEW` segment, if any.
     pub(crate) open_new: Option<SegId>,
-    /// Sealed `RAM_NEW` segments, oldest first: the new area.
+    /// The new area, oldest first: sealed `RAM_NEW` segments, and the images of
+    /// sealed D0 segments that are durable.
     pub(crate) new_area: Fifo,
     /// The open `RAM_HOT` segment, if any.
     pub(crate) open_hot: Option<SegId>,
@@ -44,6 +65,20 @@ pub struct Shard {
     /// Eviction from RAM in progress.
     pub(crate) evict: Evictor,
     pub(crate) locks: KeyLocks,
+    /// Operations that wait for I/O or for a key lock.
+    pub(crate) ops: OpTable,
+    /// Durable writes whose commit is not over, in LSN order.
+    pub(crate) committing: VecDeque<(Lsn, OpId)>,
+    /// I/O actions in flight.
+    pub(crate) io: IoTable,
+    /// The D0 log; `None` in a RAM-only shard.
+    pub(crate) d0: Option<D0Log>,
+    /// The first segment of the D0 chain.
+    pub(crate) d0_first: SegId,
+    /// D0 segments that are sealed and not durable yet, in chain order.
+    pub(crate) d0_closing: VecDeque<SegId>,
+    /// D0 records not submitted yet.
+    pub(crate) d0_unsubmitted: u64,
     pub(crate) ghost: Ghost,
     pub(crate) stats: Stats,
     /// Scratch buffer for copying a record between segments.
@@ -52,17 +87,18 @@ pub struct Shard {
 
 impl Shard {
     /// Opens a shard. A RAM-only shard is `Ready` on return and emits nothing.
+    /// A shard with a file is `Booting` and reads its superblocks (`recover`).
     /// A configuration the shard cannot run emits `Fatal` and leaves it
-    /// `Stopped`: `ram_segs` below `RAM_SEGS_MIN` or above what an address can
-    /// name, or a store with a file (from stage 3).
+    /// `Stopped`: `ram_segs` below `RAM_SEGS_MIN` (`RAM_SEGS_MIN_SSD` with a
+    /// file) or above what an address can name.
     pub fn open(cfg: ShardConfig, now: Time, out: &mut Vec<Action>) -> Shard {
-        let fatal = if !cfg.ram_only {
-            Some("store with a file is not supported before stage 3".to_string())
-        } else if cfg.ram_segs < RAM_SEGS_MIN {
-            Some(format!(
-                "ram_segs {} below RAM_SEGS_MIN {RAM_SEGS_MIN}",
-                cfg.ram_segs
-            ))
+        let (least, name) = if cfg.ram_only {
+            (RAM_SEGS_MIN, "RAM_SEGS_MIN")
+        } else {
+            (RAM_SEGS_MIN_SSD, "RAM_SEGS_MIN_SSD")
+        };
+        let fatal = if cfg.ram_segs < least {
+            Some(format!("ram_segs {} below {name} {least}", cfg.ram_segs))
         } else if cfg.ram_segs > RAM_SEGS_ADDRESSABLE {
             Some(format!(
                 "ram_segs {} above {RAM_SEGS_ADDRESSABLE}, the most an address can name",
@@ -76,6 +112,8 @@ impl Shard {
                 out.push(Action::Fatal { reason });
                 (Phase::Stopped, Index::new(0), SegTab::new(0, 0, 0))
             }
+            // The superblock says how large both are.
+            None if !cfg.ram_only => (Phase::Booting, Index::new(0), SegTab::new(0, 0, 0)),
             None => (
                 Phase::Ready,
                 Index::new(cfg.nbuckets),
@@ -86,7 +124,9 @@ impl Shard {
             cfg,
             phase,
             wall_floor: 0,
-            epoch: STAGE2_EPOCH,
+            boot: None,
+            shutdown_seen: false,
+            epoch: RAM_ONLY_EPOCH,
             index,
             segs,
             open_new: None,
@@ -95,11 +135,46 @@ impl Shard {
             hot_area: Fifo::new(),
             evict: Evictor::new(),
             locks: KeyLocks::new(),
+            ops: OpTable::new(),
+            committing: VecDeque::new(),
+            io: IoTable::new(),
+            d0: None,
+            d0_first: SegId(0),
+            d0_closing: VecDeque::new(),
+            d0_unsubmitted: 0,
             ghost: Ghost::new(),
             stats: Stats::default(),
             copy_buf: Vec::new(),
         };
         shard.advance_wall(now);
+        if shard.phase == Phase::Booting {
+            shard.start_boot(out);
+        }
+        shard.refresh_gauges();
+        shard
+    }
+
+    /// A `Ready` shard with a file of `ssd_segs` segments and an empty D0 log,
+    /// as opening a new store leaves it, without the I/O of the start.
+    #[cfg(test)]
+    pub(crate) fn ready_with_d0(cfg: ShardConfig, ssd_segs: u32, epoch: u32, now: Time) -> Shard {
+        let ram_only = ShardConfig {
+            ram_only: true,
+            ..cfg
+        };
+        let mut out = Vec::new();
+        let mut shard = Shard::open(ram_only, now, &mut out);
+        assert!(out.is_empty(), "open emitted {out:?}");
+        shard.cfg.ram_only = false;
+        shard.epoch = epoch;
+        shard.segs = SegTab::new(shard.cfg.ram_segs, ssd_segs, 0xABCD);
+        shard.segs.set_epoch(epoch);
+        let first = shard
+            .segs
+            .reserve_ssd(crate::types::Stream::D0)
+            .expect("enough SSD segments");
+        shard.d0 = Some(D0Log::new(first, epoch));
+        shard.d0_first = first;
         shard.refresh_gauges();
         shard
     }
@@ -112,39 +187,109 @@ impl Shard {
         match ev {
             Event::Request { conn, req_id, op } => {
                 // Store time when the request reached the shard.
-                let wall = self.advance_wall(now);
-                let resp = match self.phase {
-                    Phase::Booting => Response::ErrNotReady,
-                    Phase::Draining | Phase::Stopped => Response::ErrShuttingDown,
-                    Phase::Ready => self.run_op(now, wall, op),
+                let now = self.store_time(now);
+                let refused = match self.phase {
+                    Phase::Booting => Some(Response::ErrNotReady),
+                    Phase::Draining | Phase::Stopped => Some(Response::ErrShuttingDown),
+                    Phase::Ready => None,
                 };
-                out.push(Action::Reply { conn, req_id, resp });
+                match refused {
+                    Some(resp) => out.push(Action::Reply { conn, req_id, resp }),
+                    None => self.submit_request(conn, req_id, op, now, out),
+                }
             }
-            Event::Shutdown => {
-                // Draining ends at once: stage 2 has no waiting operation and
-                // no shutdown step (section 4.2).
-                self.phase = Phase::Stopped;
-                out.push(Action::Stopped);
-            }
-            // Stage 2 issues no I/O and keeps no per-connection state.
-            Event::ConnClosed { .. }
-            | Event::ReadDone { .. }
-            | Event::WriteDone { .. }
-            | Event::SyncDone { .. } => {}
+            Event::Shutdown => match self.phase {
+                Phase::Booting => self.shutdown_seen = true,
+                Phase::Ready => self.phase = Phase::Draining,
+                Phase::Draining | Phase::Stopped => {}
+            },
+            Event::ConnClosed { conn } => self.forget_conn(conn),
+            Event::ReadDone { io, result } => self.read_done(io, result, now, out),
+            Event::WriteDone { io, result } => self.io_done(Done::Write, io, result, now, out),
+            Event::SyncDone { io, result } => self.io_done(Done::Sync, io, result, now, out),
         }
+        self.stop_if_drained(out);
         self.refresh_gauges();
     }
 
-    /// Advances background work (`docs/architecture.md` section 15). Only a
-    /// `Ready` shard does any.
+    /// A `Read` completed. An id this shard is not waiting for is ignored.
+    fn read_done(
+        &mut self,
+        io: IoId,
+        result: Result<AlignedBuf, IoError>,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(purpose) = self.io.take(io) else {
+            return;
+        };
+        let now = self.store_time(now);
+        match purpose {
+            IoPurpose::BootRead { item, reread } => {
+                self.boot_read_done(item, reread, result, now, out);
+            }
+            _ => self.fail(&format!("{purpose:?} completed as a read"), out),
+        }
+    }
+
+    /// A `Write` or `Sync` completed. An id this shard is not waiting for is
+    /// ignored. An error stops the shard: nothing is retried (section 18).
+    fn io_done(
+        &mut self,
+        done: Done,
+        io: IoId,
+        result: Result<(), IoError>,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
+        let Some(purpose) = self.io.take(io) else {
+            return;
+        };
+        if let Err(e) = result {
+            return self.fail(&format!("{purpose:?} failed: {e:?}"), out);
+        }
+        let now = self.store_time(now);
+        match (done, purpose, self.d0.as_mut()) {
+            (Done::Write, IoPurpose::CommitWrite, Some(d0)) => d0.on_write_done(io, out),
+            (Done::Sync, IoPurpose::CommitSync, Some(d0)) => {
+                let durable_lsn = d0.on_sync_done(io, &mut self.segs);
+                self.queue_durable_d0();
+                self.complete_durable(durable_lsn, now, out);
+                if self.phase != Phase::Stopped {
+                    // The next commit starts at once (section 10.2 step 5).
+                    self.pump_commit(out);
+                }
+            }
+            (Done::Write, IoPurpose::SbWrite, _) => self.superblock_written(out),
+            (Done::Sync, IoPurpose::SbSync, _) => self.superblock_synced(out),
+            _ => self.fail(&format!("{purpose:?} completed as {done:?}"), out),
+        }
+    }
+
+    /// Stops the shard for good, without `Stopped` (section 4.2).
+    pub(crate) fn fail(&mut self, reason: &str, out: &mut Vec<Action>) {
+        self.phase = Phase::Stopped;
+        out.push(Action::Fatal {
+            reason: reason.to_string(),
+        });
+    }
+
+    /// Ends a clean shutdown once every operation is over (section 13.3, steps
+    /// 1, 2 and 6). Every record not durable yet has its operation in `ops`, so
+    /// the last commit is over too.
+    fn stop_if_drained(&mut self, out: &mut Vec<Action>) {
+        if self.phase == Phase::Draining && self.ops.is_empty() {
+            self.phase = Phase::Stopped;
+            out.push(Action::Stopped);
+        }
+    }
+
+    /// Advances background work (`docs/architecture.md` section 15), in a
+    /// `Ready` or `Draining` shard.
     pub fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
-        if self.phase == Phase::Ready {
-            let wall = self.advance_wall(now);
-            let store_now = Time {
-                mono_ns: now.mono_ns,
-                wall_s: wall,
-            };
-            self.run_background(store_now, out);
+        if matches!(self.phase, Phase::Ready | Phase::Draining) {
+            let now = self.store_time(now);
+            self.run_background(now, out);
             self.refresh_gauges();
         }
     }
@@ -169,6 +314,11 @@ impl Shard {
         &self.stats
     }
 
+    /// The segment table, for tests and tools that look at the store.
+    pub fn segtab(&self) -> &SegTab {
+        &self.segs
+    }
+
     /// Store time at `now`: `max(now.wall_s, wall_floor)`, which also becomes
     /// the new `wall_floor` (`docs/architecture.md` section 4.1).
     pub(crate) fn advance_wall(&mut self, now: Time) -> u32 {
@@ -176,8 +326,17 @@ impl Shard {
         self.wall_floor
     }
 
+    /// `now` with store time in `wall_s` (`advance_wall`).
+    pub(crate) fn store_time(&mut self, now: Time) -> Time {
+        Time {
+            mono_ns: now.mono_ns,
+            wall_s: self.advance_wall(now),
+        }
+    }
+
     /// Copies the current-value counters from the structures they describe.
     pub(crate) fn refresh_gauges(&mut self) {
+        self.stats.segs_free = u64::from(self.segs.ssd_free());
         self.stats.ram_segs_used = u64::from(self.segs.ram_used());
         self.stats.index_used_slots = self.index.used_slots();
         self.stats.index_overflow_buckets = u64::from(self.index.overflow_buckets());
@@ -210,9 +369,14 @@ impl Machine for Shard {
 /// Helpers shared by the unit tests of the shard modules.
 #[cfg(test)]
 pub(crate) mod testkit {
+    use std::collections::{BTreeMap, BTreeSet};
+
     use super::*;
-    use crate::api::Op;
-    use crate::consts::{CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK};
+    use crate::api::{IoBuf, Op};
+    use crate::consts::{
+        BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, RAM_SEGS_MIN_SSD,
+    };
+    use crate::ops::{key_hash_of, lock_key};
     use crate::types::Class;
 
     /// Hash seed of the test configurations.
@@ -240,6 +404,239 @@ pub(crate) mod testkit {
         Time {
             mono_ns: u64::from(wall_s) * 1_000_000_000,
             wall_s,
+        }
+    }
+
+    /// Epoch of the shards of `D0Rig`.
+    pub const EPOCH: u32 = 5;
+    /// SSD segments of the shards of `D0Rig`.
+    pub const SSD_SEGS: u32 = 64;
+    /// `BLOCK` as a file offset.
+    const BLOCK_U64: u64 = BLOCK as u64;
+
+    /// A disk for unit tests: what completed writes left, and what is synced.
+    #[derive(Default)]
+    pub struct MemDisk {
+        blocks: BTreeMap<u64, Vec<u8>>,
+        /// Blocks submitted for writing and not synced yet.
+        pub unsynced: BTreeSet<u64>,
+    }
+
+    impl MemDisk {
+        /// Changes one byte in place.
+        pub fn flip(&mut self, offset: u64) {
+            let block = self.blocks.get_mut(&(offset / BLOCK_U64));
+            block.expect("written")[(offset % BLOCK_U64) as usize] ^= 0xFF;
+        }
+    }
+
+    impl DiskView for MemDisk {
+        fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+            (offset..offset + len as u64)
+                .map(|at| match self.blocks.get(&(at / BLOCK_U64)) {
+                    Some(b) => b[(at % BLOCK_U64) as usize],
+                    None => 0,
+                })
+                .collect()
+        }
+
+        fn is_stable(&self, offset: u64, len: usize) -> bool {
+            let last = (offset + len as u64 - 1) / BLOCK_U64;
+            let mut hit = self.unsynced.range(offset / BLOCK_U64..=last);
+            hit.next().is_none()
+        }
+    }
+
+    /// An I/O the shard waits for.
+    #[derive(Debug, Clone)]
+    pub enum Io {
+        Write {
+            io: IoId,
+            offset: u64,
+            data: Vec<u8>,
+        },
+        Sync {
+            io: IoId,
+            covers: BTreeSet<u64>,
+        },
+    }
+
+    /// A shard with a D0 log on a `MemDisk`. I/O completes only when the test
+    /// says so; both structural checks run after every event unless `unchecked`.
+    pub struct D0Rig {
+        pub shard: Shard,
+        pub now: Time,
+        pub disk: MemDisk,
+        /// I/O in submission order.
+        pub io: VecDeque<Io>,
+        /// Replies not taken yet: connection, request, response.
+        pub replies: Vec<(u64, u32, Response)>,
+        /// Everything else the shard emitted, `WakeAt` left out.
+        pub others: Vec<Action>,
+        pub unchecked: bool,
+        /// Blocks ever submitted: none may be submitted twice (INV-10).
+        submitted: BTreeSet<u64>,
+        next_req: u32,
+    }
+
+    impl D0Rig {
+        pub fn new() -> D0Rig {
+            D0Rig::with(cfg(RAM_SEGS_MIN_SSD), SSD_SEGS)
+        }
+
+        pub fn with(cfg: ShardConfig, ssd_segs: u32) -> D0Rig {
+            let now = at(1000);
+            D0Rig {
+                shard: Shard::ready_with_d0(cfg, ssd_segs, EPOCH, now),
+                now,
+                disk: MemDisk::default(),
+                io: VecDeque::new(),
+                replies: Vec::new(),
+                others: Vec::new(),
+                unchecked: false,
+                submitted: BTreeSet::new(),
+                next_req: 1,
+            }
+        }
+
+        fn take_actions(&mut self, out: Vec<Action>) {
+            for action in out {
+                match action {
+                    Action::Reply { conn, req_id, resp } => self.replies.push((conn, req_id, resp)),
+                    Action::Write {
+                        io,
+                        offset,
+                        buf: IoBuf::Owned(buf),
+                    } => {
+                        for b in offset / BLOCK_U64..(offset + buf.len() as u64) / BLOCK_U64 {
+                            assert!(self.submitted.insert(b), "block {b} submitted twice");
+                            self.disk.unsynced.insert(b);
+                        }
+                        let data = buf.as_slice().to_vec();
+                        self.io.push_back(Io::Write { io, offset, data });
+                    }
+                    Action::Sync { io } => {
+                        // A sync covers completed writes only; the shard may
+                        // not issue one while a write is still out.
+                        assert!(self.io.is_empty(), "Sync with I/O in flight");
+                        let covers = self.disk.unsynced.clone();
+                        self.io.push_back(Io::Sync { io, covers });
+                    }
+                    Action::WakeAt { .. } => {}
+                    other => self.others.push(other),
+                }
+            }
+            if !self.unchecked {
+                self.check();
+            }
+        }
+
+        /// Both structural checks.
+        pub fn check(&self) {
+            assert_eq!(self.shard.check_invariants(&self.disk), Ok(()));
+            assert_eq!(self.shard.check_quick(&self.disk), Ok(()));
+        }
+
+        /// `handle` alone.
+        pub fn event(&mut self, ev: Event) {
+            let mut out = Vec::new();
+            Machine::handle(&mut self.shard, self.now, ev, &mut out);
+            self.take_actions(out);
+        }
+
+        pub fn tick(&mut self) {
+            let mut out = Vec::new();
+            Machine::tick(&mut self.shard, self.now, &mut out);
+            self.take_actions(out);
+        }
+
+        /// Sends `op` on `conn` through `handle` alone; returns the request id.
+        pub fn send_on(&mut self, conn: u64, op: Op) -> u32 {
+            let req_id = self.next_req;
+            self.next_req += 1;
+            self.event(Event::Request { conn, req_id, op });
+            req_id
+        }
+
+        pub fn send(&mut self, op: Op) -> u32 {
+            self.send_on(CONN, op)
+        }
+
+        /// Completes the oldest I/O, then ticks. False when there is none.
+        pub fn step(&mut self) -> bool {
+            let Some(io) = self.io.pop_front() else {
+                return false;
+            };
+            let ev = match io {
+                Io::Write { io, offset, data } => {
+                    for (i, block) in data.chunks(BLOCK as usize).enumerate() {
+                        let b = offset / BLOCK_U64 + i as u64;
+                        self.disk.blocks.insert(b, block.to_vec());
+                    }
+                    Event::WriteDone { io, result: Ok(()) }
+                }
+                Io::Sync { io, covers } => {
+                    self.disk.unsynced.retain(|b| !covers.contains(b));
+                    Event::SyncDone { io, result: Ok(()) }
+                }
+            };
+            self.event(ev);
+            self.tick();
+            true
+        }
+
+        /// Ticks, then completes I/O until none is left.
+        pub fn settle(&mut self) {
+            self.tick();
+            while self.step() {}
+        }
+
+        pub fn take_replies(&mut self) -> Vec<(u32, Response)> {
+            let replies = std::mem::take(&mut self.replies);
+            replies
+                .into_iter()
+                .map(|(_, id, resp)| (id, resp))
+                .collect()
+        }
+
+        /// Sends `op`, runs everything to the end and returns its one reply.
+        pub fn req(&mut self, op: Op) -> Response {
+            assert!(self.replies.is_empty(), "{:?}", self.replies);
+            let id = self.send(op);
+            self.settle();
+            let mut replies = self.take_replies();
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            let (of, resp) = replies.remove(0);
+            assert_eq!(of, id);
+            resp
+        }
+
+        pub fn next_lsn(&self) -> Lsn {
+            self.shard.d0.as_ref().expect("D0 log").next_lsn()
+        }
+    }
+
+    /// The operations of the durable group.
+    pub fn dput(key: &[u8], value: &[u8], ttl_s: u32) -> Op {
+        Op::Put {
+            class: Class::Durable,
+            key: key.to_vec(),
+            value: value.to_vec(),
+            ttl_s,
+        }
+    }
+
+    pub fn dget(key: &[u8]) -> Op {
+        Op::Get {
+            class: Class::Durable,
+            key: key.to_vec(),
+        }
+    }
+
+    pub fn ddel(key: &[u8]) -> Op {
+        Op::Delete {
+            class: Class::Durable,
+            key: key.to_vec(),
         }
     }
 
@@ -284,11 +681,9 @@ pub(crate) mod testkit {
         pub fn req(&mut self, op: Op) -> Response {
             let req_id = self.next_req;
             self.next_req += 1;
-            let out = self.step(Event::Request {
-                conn: CONN,
-                req_id,
-                op,
-            });
+            let mut out = Vec::new();
+            self.give(req_id, op, &mut out);
+            Machine::tick(&mut self.shard, self.now, &mut out);
             match out.as_slice() {
                 [Action::Reply {
                     conn: CONN,
@@ -308,21 +703,36 @@ pub(crate) mod testkit {
             }
         }
 
+        /// Gives `op` to the shard. A lock with nothing behind it was taken by
+        /// the test itself, as no operation of a RAM-only shard takes one:
+        /// the request runs past it.
+        fn give(&mut self, req_id: u32, op: Op, out: &mut Vec<Action>) {
+            let lock = match &op {
+                Op::Stats => None,
+                Op::Get { class, key } | Op::Put { class, key, .. } | Op::Delete { class, key } => {
+                    let h = key_hash_of(SEED, *class, key);
+                    let bucket = h.bucket(self.shard.cfg.nbuckets);
+                    Some(lock_key(bucket, h.tag(), *class))
+                }
+            };
+            if lock.is_some_and(|l| self.shard.locks.is_held(l)) {
+                self.shard.run_past_lock(CONN, req_id, op, self.now, out);
+            } else {
+                let ev = Event::Request {
+                    conn: CONN,
+                    req_id,
+                    op,
+                };
+                Machine::handle(&mut self.shard, self.now, ev, out);
+            }
+        }
+
         /// Sends `op` through `handle` only, without the tick; returns the reply.
         pub fn req_no_tick(&mut self, op: Op) -> Response {
             let req_id = self.next_req;
             self.next_req += 1;
             let mut out = Vec::new();
-            Machine::handle(
-                &mut self.shard,
-                self.now,
-                Event::Request {
-                    conn: CONN,
-                    req_id,
-                    op,
-                },
-                &mut out,
-            );
+            self.give(req_id, op, &mut out);
             match out.as_slice() {
                 [Action::Reply {
                     conn: CONN,
@@ -451,14 +861,40 @@ mod tests {
         assert_eq!(shard.phase(), Phase::Stopped);
     }
 
+    // T-3.4, acceptance 24.
     #[test]
-    fn open_with_a_file_is_fatal_in_stage_2() {
-        let mut c = cfg(RAM_SEGS_MIN);
+    fn open_with_a_file_needs_ram_segs_min_ssd() {
+        let mut c = cfg(RAM_SEGS_MIN_SSD - 1);
         c.ram_only = false;
         let mut out = Vec::new();
-        let shard = Shard::open(c, at(1000), &mut out);
-        assert!(matches!(out.as_slice(), [Action::Fatal { .. }]), "{out:?}");
+        let shard = Shard::open(c.clone(), at(1000), &mut out);
+        assert!(
+            matches!(out.as_slice(), [Action::Fatal { reason }] if reason.contains("RAM_SEGS_MIN_SSD")),
+            "{out:?}"
+        );
         assert_eq!(shard.phase(), Phase::Stopped);
+        c.ram_segs = RAM_SEGS_MIN_SSD;
+        out.clear();
+        let shard = Shard::open(c, at(1000), &mut out);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [
+                    Action::Read {
+                        offset: 0,
+                        len: 4096,
+                        ..
+                    },
+                    Action::Read {
+                        offset: 4096,
+                        len: 4096,
+                        ..
+                    }
+                ]
+            ),
+            "{out:?}"
+        );
+        assert_eq!(shard.phase(), Phase::Booting);
     }
 
     #[test]

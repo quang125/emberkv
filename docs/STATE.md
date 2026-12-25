@@ -6,8 +6,8 @@ File này là nơi duy nhất ghi "đang ở đâu". Agent sửa file này theo 
 
 | Mục | Giá trị |
 |---|---|
-| Chặng đang mở | 2 |
-| Chặng đã đóng | 2 |
+| Chặng đang mở | 3 |
+| Chặng đã đóng | 3 |
 
 Ô "Chặng đang mở" giữ số chặng vừa đóng cho tới khi chặng sau được mở. Ô "Chặng đã đóng" ghi số chặng đã đóng gần nhất. Hai ô bằng nhau nghĩa là chưa có chặng nào đang mở. Trạng thái spec của một chặng nằm ở dòng đầu của `docs/stages/stage-N.md`.
 
@@ -19,17 +19,12 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 
 | Việc | Trạng thái | Ghi chú |
 |---|---|---|
-| T-2.1 | DONE | ĐẠT ở review lần 2; NÊN SỬA đã sửa |
-| T-2.2 | DONE | ĐẠT ở review lần 3; D-22 |
-| T-2.3 | DONE | segtab.rs: bảng segment, kho segment trong RAM, hàng đợi FIFO |
-| T-2.4 | DONE | ĐẠT ở review lần 2; bản cập nhật v6 ĐẠT cùng review T-2.5 |
-| T-2.5 | DONE | ĐẠT ở review lần 1; NÊN SỬA đã sửa |
-| T-2.6 | DONE | ĐẠT ở review lần 1; NÊN SỬA đã sửa |
-| T-2.7 | DONE | ĐẠT ở review lần 2 |
-| T-2.8 | DONE | ĐẠT ở review lần 2; NÊN SỬA đã sửa |
-| T-2.9 | DONE | ĐẠT ở review lần 2; NÊN SỬA đã sửa; D-23 |
-| T-2.10 | DONE | server một shard --ram-only, thư viện client |
-| T-2.11 | DONE | emberkv-bench fill, mix, stats; scripts/bench.sh h1 |
+| T-3.1 | DONE | ĐẠT ở review lần 1; NÊN SỬA đã sửa |
+| T-3.2 | DONE | ĐẠT ở review lần 1 (chung báo cáo review-T-3.1.md) |
+| T-3.3 | DONE | ĐẠT ở review lần 1 |
+| T-3.4 | DONE | ĐẠT ở review lần 1 (chung báo cáo review-T-3.3.md); phát hiện 1 thành D-25 |
+| T-3.5 | DONE | ĐẠT ở review lần 1 (chung với D-24, D-25); NÊN SỬA đã sửa |
+| T-3.6 | DONE | tests/stage3_groups.rs |
 
 ## Bug đang mở
 
@@ -55,5 +50,5 @@ Agent ghi vào đây khi tài liệu thiếu hoặc mâu thuẫn (luật R8), v�
 
 | Loại | Số kế tiếp |
 |---|---|
-| BUG | 1 |
-| D | 24 |
+| BUG | 2 |
+| D | 26 |

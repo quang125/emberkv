@@ -65,7 +65,7 @@ impl SegTab {
   - `format` không phải là một máy trạng thái. Nơi gọi thực hiện ba hành động lần lượt và chờ từng hành động hoàn tất: `Sync` chỉ được nộp sau khi cả hai `Write` đã hoàn tất.
   - `ssd_segs` lớn hơn `MAX_SSD_SEGS`: `format` chỉ phát một `Action::Fatal`.
   - Phần SSD của `SegTab`: danh sách rỗi là `BTreeSet<SegId>`, luôn lấy mã nhỏ nhất. `alloc_ssd` và `reserve_ssd` chỉ cấp khi số segment rỗi lớn hơn mức dự trữ áp cho dòng đó (`architecture.md` mục 7.2): CKPT là 0; D1, D2 là `RESERVE_CKPT`; D0 là `RESERVE_CLEAN`; dòng C là `RESERVE_PUT`. Lúc cấp, `SegMeta` ghi `free_at_alloc` (số segment rỗi ngay trước khi cấp) và `reserve_at_alloc` (mức vừa áp).
-  - `alloc_ssd`: `Free` sang `Open`. Segment có ảnh `Mutable` đã xoá trắng, phần đầu như của segment RAM (`first_lsn = 0`, `next_seg = NONE_U32`, `chain_seq = 0`), và `fill = 64`. Ảnh tính vào `ram_segs`; không còn segment RAM cho ảnh thì trả `None` và không lấy segment SSD nào.
+  - `alloc_ssd`: `Free` sang `Open`. Segment có ảnh `Mutable` đã xoá trắng, phần đầu như của segment RAM (`first_lsn = 0`, `next_seg = NONE_U32`, `chain_seq = 0`), và `fill = 64`. Ảnh tính vào `ram_segs`, trừ dòng CKPT (`architecture.md` mục 8.1); không còn segment RAM cho ảnh thì trả `None` và không lấy segment SSD nào.
   - `reserve_ssd`: `Free` sang `Reserved`, chưa có ảnh. D0 dùng nó để đặt trước segment kế tiếp.
   - `open_reserved`: `Reserved` sang `Open`. Nó cấp ảnh `Mutable` đã xoá trắng, ghi phần đầu vào ảnh (`seg_seq` kế tiếp của shard, `epoch` hiện tại, `store_id`, `created_s = now.wall_s`, cùng `first_lsn`, `next_seg`, `chain_seq` đã cho), và đặt `fill = 64`. Nó trả `false` và không đổi gì khi `seg` không ở `Reserved`, hoặc khi không còn segment RAM cho ảnh.
   - `set_epoch` đặt epoch mà `SegTab` ghi vào phần đầu của mọi segment mở sau đó, RAM lẫn SSD. Trước lần gọi đầu tiên epoch là 0.
@@ -150,7 +150,7 @@ impl D0Log {
 
 - **Mục tiêu:** Lệnh bền đi hết đường: nối, commit, cài đặt, trả lời.
 - **Đọc trước:** `architecture.md` mục 4.1, 4.2, 6.2, 6.3, 7.2, 8.1, 9.3, 9.4, 9.5, 10.3, 13.3 (bước 1 và 2), 15, 19; `sim.md` mục 6.4, 6.7; `invariants.md` INV-11, INV-16, INV-17, INV-18.
-- **Chạm file:** `crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/shard.rs`, `crates/emberkv-core/src/sched.rs`, `crates/emberkv-core/src/ram.rs`, `crates/emberkv-core/src/check.rs`.
+- **Chạm file:** `crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/shard.rs`, `crates/emberkv-core/src/sched.rs`, `crates/emberkv-core/src/ram.rs`, `crates/emberkv-core/src/check.rs`, `crates/emberkv-core/src/stats.rs`.
 - **Hợp đồng:**
   - Khi `ram_only = false`, `Shard` giữ một `IoTable` và một `D0Log`. `tick` bơm commit ở bước 1 của `architecture.md` mục 15. `handle` tra `IoTable` để chuyển `WriteDone` và `SyncDone` của commit về `D0Log`. `WriteDone` hoặc `SyncDone` mang lỗi: phát `Fatal`.
   - Bảng thao tác đang chờ là slab, với enum `Pending` và `Verify` đúng như `architecture.md` mục 9.5. Bảng I/O đang chờ là `IoTable` của T-3.2.
@@ -195,7 +195,7 @@ impl D0Log {
 
 - **Mục tiêu:** Mở một kho đã có dữ liệu và dựng lại chỉ mục nhóm bền.
 - **Đọc trước:** `architecture.md` mục 4.1, 4.2, 7.3, 13.1, 13.2, 13.5, 18; `formats.md` mục 7.4, 7.5, 7.6, 8.1.
-- **Chạm file:** `crates/emberkv-core/src/recover.rs`, `crates/emberkv-core/src/shard.rs`, `crates/emberkv-core/src/commit.rs`, `crates/emberkv-core/src/segtab.rs`, `crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/io.rs`, `crates/emberkv-sim/tests/stage3_recover.rs`.
+- **Chạm file:** `crates/emberkv-core/src/recover.rs`, `crates/emberkv-core/src/shard.rs`, `crates/emberkv-core/src/commit.rs`, `crates/emberkv-core/src/segtab.rs`, `crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/io.rs`, `crates/emberkv-core/src/check.rs`, `crates/emberkv-core/src/stats.rs`, `crates/emberkv-sim/tests/stage3_recover.rs`.
 - **Hợp đồng:** trình tự mở một kho có file.
   1. `Shard::open` với `ram_only = false`: `ram_segs` nhỏ hơn `RAM_SEGS_MIN_SSD` thì phát `Fatal`. Ngược lại vào `Booting` và phát hai `Read` cho hai superblock.
   2. Chọn superblock bằng `pick_superblock`. Không có bản hợp lệ: `Fatal`. `shard_id` của nó khác `cfg.shard_id`: `Fatal`. Lõi lấy `nshards`, `hash_seed`, `nbuckets`, `ssd_segs` từ superblock, rồi dựng `Index::new(nbuckets)` và `SegTab::new(cfg.ram_segs, ssd_segs, store_id)`. `store_id` ở đây là 8 byte đầu của `Superblock::store_id`, đọc little-endian.
@@ -274,7 +274,7 @@ impl D0Log {
 |---|---|---|
 | `T-3.5-a.patch` | Trả `OK` ngay sau `WriteDone`, trước `SyncDone` | `INV-17, INV-1` |
 | `T-3.5-b.patch` | Commit ghi lại khối cuối của lô trước thay vì bắt đầu khối mới | `INV-10` |
-| `T-3.5-c.patch` | Khi chạy lại, sau một bản ghi không được nhận ở giữa khối, đọc tiếp tại `p + total_len` đọc được thay vì nhảy tới đầu khối kế | `INV-1, INV-6, INV-11` |
+| `T-3.5-c.patch` | Khi chạy lại, sau một bản ghi không được nhận ở giữa khối, đọc tiếp tại `p + total_len` đọc được thay vì nhảy tới đầu khối kế | `INV-1, INV-6, INV-11, INV-19` (D-25 thấy trước: lần chạy lại nhảy qua các lô đã bền, và lần mở sau thấy chúng ở phía sau) |
 | `T-3.5-d.patch` | Cài đặt ô trước khi commit xong | `INV-18` |
 | `T-3.5-e.patch` | Bỏ kiểm LSN liên tiếp khi chạy lại | `INV-11` |
 | `T-3.5-f.patch` | Chạy lại bỏ kiểm `epoch` | `INV-11, INV-1, INV-6` |

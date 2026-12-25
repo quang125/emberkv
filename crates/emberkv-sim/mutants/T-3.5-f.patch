@@ -1,0 +1,14 @@
+# scenario: durable-basic
+# seeds: 1000
+# expect: INV-11, INV-1, INV-6
+diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recover.rs
+index b332c62..250e90b 100644
+--- a/crates/emberkv-core/src/recover.rs
++++ b/crates/emberkv-core/src/recover.rs
+@@ -148,5 +148,5 @@ impl Replay {
+ 
+     fn is_next(&self, rec: &RecordRef) -> bool {
+-        rec.class == Class::Durable && rec.lsn == self.want && rec.epoch >= self.prev_epoch
++        rec.class == Class::Durable && rec.lsn == self.want
+     }
+ 

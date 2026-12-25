@@ -72,3 +72,4 @@ Agent thêm một dòng mỗi khi một chặng đóng.
 | 0 | 2026-12-25 | `stage-0` | `docs/reports/stage-0-close.md` |
 | 1 | 2026-12-25 | `stage-1` | `docs/reports/stage-1-close.md` |
 | 2 | 2026-12-25 | `stage-2` | `docs/reports/stage-2-close.md` |
+| 3 | 2026-12-25 | `stage-3` | `docs/reports/stage-3-close.md` |

@@ -1553,6 +1553,27 @@ mod tests {
         assert_eq!(f.step, 0);
     }
 
+    // T-3.5: a panic of the real shard while it opens again after a crash of
+    // `durable-basic` is found, and fails at the step of that opening, not at 0.
+    #[test]
+    fn guard_locates_a_panic_when_reopening_after_a_crash() {
+        let sc = Scenario {
+            steps: 3_000,
+            ..default_scenario()
+        };
+        let cfg = sc.shard_config().expect("the real shard");
+        let mut opens = 0u32;
+        let f = locate_with(&sc, 3, move |now, out| {
+            opens += 1;
+            assert!(opens < 2, "planted panic at the first reopening");
+            Shard::open(cfg.clone(), now, out)
+        })
+        .expect("located");
+        assert_eq!(f.violation.inv, PANIC);
+        assert!(f.violation.detail.contains("planted panic"), "{f:?}");
+        assert!(f.step > 0, "{f:?}");
+    }
+
     // The guard drops what a panicking call emitted and stays stopped.
     #[test]
     fn guard_drops_actions_of_the_panicking_call() {

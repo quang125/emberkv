@@ -1,25 +1,42 @@
 //! Segment table and the RAM segment store (`docs/architecture.md` sections
-//! 7.1, 7.3 and 8.1): allocate, hold and free segments that live only in RAM,
-//! and the FIFO queues of sealed segments.
-//!
-//! The SSD part of the table (`alloc_ssd`, `reserve_ssd`, ...) comes in stage 3.
+//! 7.1 to 7.3 and 8.1): allocate and hold SSD segments and segments that live
+//! only in RAM, and the FIFO queues of sealed segments.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use emberkv_buf::AlignedBuf;
 
-use crate::consts::{NONE_U32, RAM_SEG_BASE, SEG_HDR, SEG_ID_BITS, SEG_SIZE};
-use crate::record::{
-    decode, encode, encode_seg_header, encoded_len, RecordError, RecordRef, RecordSpec, SegHeader,
+use crate::consts::{
+    BLOCK, MAX_SSD_SEGS, NONE_U32, RAM_SEG_BASE, RESERVE_CLEAN_SEGS, RESERVE_DELETE_SEGS,
+    RESERVE_PUT_SEGS, SEG_BASE, SEG_HDR, SEG_ID_BITS, SEG_SIZE,
 };
-use crate::types::{Addr, SegId, Stream, Time};
+use crate::record::{
+    decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordError,
+    RecordRef, RecordSpec, SegHeader,
+};
+use crate::types::{Addr, Lsn, SegId, Stream, Time};
 
 /// Most RAM-only segments a table can hold: their ids, from `RAM_SEG_BASE`
 /// up, must fit in the `SEG_ID_BITS` bits of an address.
 const RAM_SEGS_LIMIT: u32 = (1 << SEG_ID_BITS) - RAM_SEG_BASE;
 /// Size of a segment image buffer.
 const SEG_BYTES: usize = SEG_SIZE as usize;
+
+/// Segments one checkpoint needs: `N` of `docs/architecture.md` section 7.2.
+/// It is 0 until checkpoints exist (stage 6).
+const CKPT_SEGS_NEEDED: u32 = 0;
+/// `RESERVE_CKPT` is this many checkpoints...
+const RESERVE_CKPT_ROUNDS: u32 = 2;
+/// ...plus this many segments (`docs/architecture.md` section 7.2).
+const RESERVE_CKPT_EXTRA: u32 = 2;
+
+/// Offset in the shard file of byte `offset` of SSD segment `seg`
+/// (`docs/formats.md` section 8).
+pub fn ssd_offset(seg: SegId, offset: u32) -> u64 {
+    // Both factors are below 2^32 and SEG_SIZE is 2^20, so this fits in u64.
+    SEG_BASE + u64::from(seg.0) * u64::from(SEG_SIZE) + u64::from(offset)
+}
 
 /// State of a segment. The codes are the ones of the checkpoint segment table
 /// (`docs/formats.md` section 9.3).
@@ -43,7 +60,7 @@ pub enum SegImage {
 
 impl SegImage {
     /// The bytes of the image; byte 0 is byte 0 of the segment.
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         match self {
             SegImage::Mutable(buf) => buf.as_slice(),
             SegImage::Frozen(buf) => buf.as_slice(),
@@ -93,43 +110,78 @@ pub struct SegMeta {
     pub reserve_at_alloc: u32,
 }
 
-/// The segment table. In stage 2 it holds only RAM segments.
+impl SegMeta {
+    /// Entry of a segment set aside for `stream`, with the allocation fields.
+    fn reserved(stream: Stream, free_at_alloc: u32, reserve_at_alloc: u32) -> SegMeta {
+        SegMeta {
+            state: SegState::Reserved,
+            stream,
+            image: None,
+            fill: 0,
+            flushed: 0,
+            durable: 0,
+            rec_total: 0,
+            rec_live: 0,
+            max_expire: 0,
+            seg_seq: 0,
+            first_lsn: 0,
+            last_lsn: 0,
+            bad: false,
+            free_at_alloc,
+            reserve_at_alloc,
+        }
+    }
+}
+
+/// The segment table: SSD segments and RAM segments, in two separate id ranges.
 #[derive(Debug)]
 pub struct SegTab {
     ram_segs: u32,
-    #[allow(dead_code)] // T-3.1
-    ssd_segs: u32,
     store_id: u64,
+    /// CRC of the records of the store `store_id`.
+    crc: RecordCrc,
     /// Epoch written into the header of every segment opened from now on.
     epoch: u32,
     /// `seg_seq` of the next segment opened, any stream. Starts at 1.
     next_seg_seq: u64,
+    /// SSD segments by `seg_id`; `None` is a free segment.
+    ssd: Vec<Option<SegMeta>>,
+    /// Ids of the free SSD segments.
+    ssd_free: BTreeSet<SegId>,
     /// RAM segments by `seg_id - RAM_SEG_BASE`; `None` is a free segment.
     ram: Vec<Option<SegMeta>>,
     /// Indexes of `ram` that are `None`.
     ram_free_idx: BTreeSet<u32>,
-    /// RAM segments counted against `ram_segs` (INV-15).
+    /// RAM segments counted against `ram_segs` (INV-15): the entries of `ram`
+    /// and the images of SSD segments, CKPT ones excepted.
     ram_used: u32,
-    /// Image buffers of freed segments, kept for reuse. Never more than the
-    /// free RAM segments, so held buffers never exceed `ram_segs`.
+    /// Image buffers of freed segments, kept for reuse. Never more than
+    /// `ram_free`, so the buffers held within the budget never exceed `ram_segs`.
     spare: Vec<AlignedBuf>,
 }
 
 impl SegTab {
-    /// A table with `ram_segs` RAM segments, all free. Stage 2 calls it with
-    /// `(ram_segs, 0, 0)`. `ram_segs` above `2^SEG_ID_BITS - RAM_SEG_BASE` is a
-    /// programmer error (panic): those ids would not fit in an address.
+    /// A table with `ram_segs` RAM segments and `ssd_segs` SSD segments, all
+    /// free. A RAM-only shard passes `(ram_segs, 0, 0)`. `ram_segs` above
+    /// `2^SEG_ID_BITS - RAM_SEG_BASE`, or `ssd_segs` above `MAX_SSD_SEGS`, is a
+    /// programmer error (panic): those ids would not fit in their range.
     pub fn new(ram_segs: u32, ssd_segs: u32, store_id: u64) -> SegTab {
         assert!(
             ram_segs <= RAM_SEGS_LIMIT,
             "ram_segs {ram_segs} above {RAM_SEGS_LIMIT}: ids would not fit in an address"
         );
+        assert!(
+            ssd_segs <= MAX_SSD_SEGS,
+            "ssd_segs {ssd_segs} above {MAX_SSD_SEGS}"
+        );
         SegTab {
             ram_segs,
-            ssd_segs,
             store_id,
+            crc: RecordCrc::new(store_id),
             epoch: 0,
             next_seg_seq: 1,
+            ssd: (0..ssd_segs).map(|_| None).collect(),
+            ssd_free: (0..ssd_segs).map(SegId).collect(),
             ram: (0..ram_segs).map(|_| None).collect(),
             ram_free_idx: (0..ram_segs).collect(),
             ram_used: 0,
@@ -146,30 +198,257 @@ impl SegTab {
             matches!(stream, Stream::RamNew | Stream::RamHot),
             "alloc_ram for stream {stream:?}"
         );
-        if self.ram_free() == 0 {
-            return None;
-        }
         let idx = *self.ram_free_idx.first()?;
-        let mut buf = self.zeroed_image()?;
-        // Nothing can fail from here on.
-        self.ram_free_idx.remove(&idx);
         // idx < ram_segs <= RAM_SEGS_LIMIT, so the id fits in SEG_ID_BITS bits.
         let seg = SegId(RAM_SEG_BASE + idx);
+        let meta = self.opened(seg, stream, Chain::NONE, now)?;
+        // Nothing can fail from here on.
+        self.ram_free_idx.remove(&idx);
+        self.ram[idx as usize] = Some(meta);
+        Some(seg)
+    }
+
+    /// Epoch written into the header of every segment opened from now on, RAM
+    /// or SSD. It is 0 before the first call.
+    pub fn set_epoch(&mut self, epoch: u32) {
+        self.epoch = epoch;
+    }
+
+    /// Open the free SSD segment with the smallest id for `stream` (an SSD
+    /// stream; anything else is a programmer error). The image is zeroed and
+    /// starts with a header without chain fields, as for a RAM segment.
+    ///
+    /// `None`, with nothing changed, when the free SSD segments are not above
+    /// the reserve of `stream`, or when no RAM segment is left for the image.
+    pub fn alloc_ssd(&mut self, stream: Stream, now: Time) -> Option<SegId> {
+        let (seg, reserve) = self.pick_ssd(stream)?;
+        let free = self.ssd_free();
+        let mut meta = self.opened(seg, stream, Chain::NONE, now)?;
+        meta.free_at_alloc = free;
+        meta.reserve_at_alloc = reserve;
+        self.ssd_free.remove(&seg);
+        self.ssd[seg.0 as usize] = Some(meta);
+        Some(seg)
+    }
+
+    /// Set aside the free SSD segment with the smallest id for `stream` (an SSD
+    /// stream; anything else is a programmer error): it becomes `Reserved`, with
+    /// no image. `None` when the free SSD segments are not above the reserve of
+    /// `stream`.
+    pub fn reserve_ssd(&mut self, stream: Stream) -> Option<SegId> {
+        let (seg, reserve) = self.pick_ssd(stream)?;
+        let free_at_alloc = self.ssd_free();
+        self.ssd_free.remove(&seg);
+        self.ssd[seg.0 as usize] = Some(SegMeta::reserved(stream, free_at_alloc, reserve));
+        Some(seg)
+    }
+
+    /// Open the `Reserved` SSD segment `seg`: a zeroed image, a header with the
+    /// next `seg_seq` and the given chain fields, `fill` at `SEG_HDR`.
+    /// `false`, with nothing changed, when `seg` is not `Reserved` or no RAM
+    /// segment is left for the image.
+    pub fn open_reserved(
+        &mut self,
+        seg: SegId,
+        first_lsn: Lsn,
+        next_seg: Option<SegId>,
+        chain_seq: u64,
+        now: Time,
+    ) -> bool {
+        let Some(old) = self.meta(seg) else {
+            return false;
+        };
+        if old.state != SegState::Reserved {
+            return false;
+        }
+        let (stream, free, reserve) = (old.stream, old.free_at_alloc, old.reserve_at_alloc);
+        let chain = Chain {
+            first_lsn,
+            next_seg,
+            chain_seq,
+        };
+        let Some(mut meta) = self.opened(seg, stream, chain, now) else {
+            return false;
+        };
+        meta.free_at_alloc = free;
+        meta.reserve_at_alloc = reserve;
+        if let Some(entry) = self.meta_mut(seg) {
+            *entry = meta;
+        }
+        true
+    }
+
+    /// Return a segment set aside by `reserve_ssd` that was never opened, so
+    /// nothing was written to it. Segments in any other state are left alone.
+    pub(crate) fn cancel_reserved(&mut self, seg: SegId) {
+        if self
+            .meta(seg)
+            .is_some_and(|m| m.state == SegState::Reserved)
+        {
+            self.ssd[seg.0 as usize] = None;
+            self.ssd_free.insert(seg);
+        }
+    }
+
+    /// Rebuild a D0 segment found by the replay (`docs/architecture.md` section
+    /// 13.5): `Sealed`, with `image` as its image and no record counted yet
+    /// (`replayed` counts them). The image is counted against `ram_segs`.
+    /// `false`, with nothing changed, when `seg` is not free, the image does not
+    /// start with a valid header, or no RAM segment is left.
+    pub(crate) fn restore_d0(&mut self, seg: SegId, image: AlignedBuf) -> bool {
+        if image.len() != SEG_BYTES || self.ram_free() == 0 {
+            return false;
+        }
+        let Ok(header) = decode_seg_header(image.as_slice()) else {
+            return false;
+        };
+        if !self.restore_reserved(seg, Stream::D0) {
+            return false;
+        }
+        if let Some(meta) = self.meta_mut(seg) {
+            meta.state = SegState::Sealed;
+            meta.image = Some(SegImage::Mutable(image));
+            meta.fill = SEG_HDR;
+            meta.seg_seq = header.seg_seq;
+            meta.first_lsn = header.first_lsn;
+        }
+        self.ram_used += 1;
+        true
+    }
+
+    /// Rebuild a `Reserved` segment of `stream` when the store is opened. No
+    /// reserve applies: it was allocated in an earlier run. `false`, with
+    /// nothing changed, when `seg` is not free.
+    pub(crate) fn restore_reserved(&mut self, seg: SegId, stream: Stream) -> bool {
+        if !self.ssd_free.remove(&seg) {
+            return false;
+        }
+        self.ssd[seg.0 as usize] = Some(SegMeta::reserved(stream, NONE_U32, 0));
+        true
+    }
+
+    /// Count a replayed record of `seg`: it ends at `end` and everything before
+    /// is on disk, up to the end of its block.
+    pub(crate) fn replayed(&mut self, seg: SegId, end: u32, lsn: Lsn, expire_at: u32) {
+        let Some(meta) = self.meta_mut(seg) else {
+            return;
+        };
+        if meta.rec_total == 0 {
+            meta.first_lsn = lsn;
+        }
+        meta.max_expire = merge_expire(meta.max_expire, meta.rec_total, expire_at);
+        meta.rec_total += 1;
+        meta.last_lsn = lsn;
+        meta.fill = end;
+        meta.flushed = end.next_multiple_of(BLOCK);
+        meta.durable = meta.flushed;
+    }
+
+    /// `seg_seq` of the next segment opened, when the store is opened.
+    pub(crate) fn set_next_seg_seq(&mut self, seg_seq: u64) {
+        self.next_seg_seq = seg_seq;
+    }
+
+    /// The free SSD segments as runs of consecutive ids, in increasing order:
+    /// first id and number of segments.
+    pub(crate) fn free_ranges(&self) -> Vec<(SegId, u32)> {
+        let mut runs: Vec<(SegId, u32)> = Vec::new();
+        for &seg in &self.ssd_free {
+            match runs.last_mut() {
+                Some((first, count)) if first.0 + *count == seg.0 => *count += 1,
+                _ => runs.push((seg, 1)),
+            }
+        }
+        runs
+    }
+
+    /// SSD segments in state `Free`.
+    pub fn ssd_free(&self) -> u32 {
+        // At most ssd_segs ids, which is a u32.
+        self.ssd_free.len() as u32
+    }
+
+    /// Ids of the SSD segments not in state `Free`, in increasing order.
+    pub fn ssd_ids_in_use(&self) -> Vec<SegId> {
+        self.ssd
+            .iter()
+            .zip(0..)
+            .filter(|(m, _)| m.is_some())
+            .map(|(_, id)| SegId(id))
+            .collect()
+    }
+
+    /// `RESERVE_CKPT` of `docs/architecture.md` section 7.2. With no more free
+    /// SSD segments than this, only CKPT gets one.
+    pub fn reserve_ckpt(&self) -> u32 {
+        RESERVE_CKPT_ROUNDS * CKPT_SEGS_NEEDED + RESERVE_CKPT_EXTRA
+    }
+
+    /// `RESERVE_CLEAN`: with no more free SSD segments than this, D0 gets none.
+    pub fn reserve_clean(&self) -> u32 {
+        self.reserve_ckpt() + RESERVE_CLEAN_SEGS
+    }
+
+    /// `RESERVE_DELETE`: with no more free SSD segments than this, durable
+    /// DELETE is refused.
+    pub fn reserve_delete(&self) -> u32 {
+        self.reserve_clean() + RESERVE_DELETE_SEGS
+    }
+
+    /// `RESERVE_PUT`: with no more free SSD segments than this, durable PUT is
+    /// refused and the cache streams get none.
+    pub fn reserve_put(&self) -> u32 {
+        self.reserve_delete() + RESERVE_PUT_SEGS
+    }
+
+    /// The segment `stream` would get now and the reserve applied to it; `None`
+    /// when the free segments are not above that reserve.
+    fn pick_ssd(&self, stream: Stream) -> Option<(SegId, u32)> {
+        let reserve = match stream {
+            Stream::Ckpt => 0,
+            Stream::D1 | Stream::D2 => self.reserve_ckpt(),
+            Stream::D0 => self.reserve_clean(),
+            Stream::C(_) => self.reserve_put(),
+            Stream::RamNew | Stream::RamHot => panic!("{stream:?} is not an SSD stream"),
+        };
+        if self.ssd_free() <= reserve {
+            return None;
+        }
+        Some((*self.ssd_free.first()?, reserve))
+    }
+
+    /// Entry of segment `seg` as it is right after opening: a zeroed image that
+    /// starts with a valid header, the next `seg_seq`, `fill` at `SEG_HDR`, and
+    /// the allocation fields of a RAM segment. Counts the image against
+    /// `ram_segs`; the caller puts the entry in the table. `None`, with nothing
+    /// changed, when the RAM budget is used up.
+    ///
+    /// The buffer of a CKPT segment is outside the budget
+    /// (`docs/architecture.md` section 8.1).
+    fn opened(&mut self, seg: SegId, stream: Stream, chain: Chain, now: Time) -> Option<SegMeta> {
+        let budgeted = stream != Stream::Ckpt;
+        if budgeted && self.ram_free() == 0 {
+            return None;
+        }
+        let mut buf = self.zeroed_image()?;
         let seg_seq = self.next_seg_seq;
-        self.next_seg_seq += 1;
         let header = SegHeader {
             stream,
             seg_id: seg,
             created_s: now.wall_s,
             seg_seq,
-            first_lsn: 0,
-            next_seg: None,
+            first_lsn: chain.first_lsn,
+            next_seg: chain.next_seg,
             epoch: self.epoch,
             store_id: self.store_id,
-            chain_seq: 0,
+            chain_seq: chain.chain_seq,
         };
         encode_seg_header(&header, buf.as_mut_slice());
-        self.ram[idx as usize] = Some(SegMeta {
+        self.next_seg_seq += 1;
+        if budgeted {
+            self.ram_used += 1;
+        }
+        Some(SegMeta {
             state: SegState::Open,
             stream,
             image: Some(SegImage::Mutable(buf)),
@@ -180,14 +459,12 @@ impl SegTab {
             rec_live: 0,
             max_expire: 0,
             seg_seq,
-            first_lsn: 0,
+            first_lsn: chain.first_lsn,
             last_lsn: 0,
             bad: false,
             free_at_alloc: NONE_U32,
             reserve_at_alloc: 0,
-        });
-        self.ram_used += 1;
-        Some(seg)
+        })
     }
 
     /// Return a RAM segment and drop its image. Ids of free or unknown
@@ -209,21 +486,33 @@ impl SegTab {
             None => None,
         };
         if let Some(buf) = buf {
-            if buf.len() == SEG_BYTES && self.spare.len() < self.ram_free_idx.len() {
+            if buf.len() == SEG_BYTES && self.spare.len() < self.ram_free() as usize {
                 self.spare.push(buf);
             }
         }
     }
 
+    /// The CRC of the records of this store, to read the images with.
+    pub fn record_crc(&self) -> &RecordCrc {
+        &self.crc
+    }
+
     /// Entry of a segment in use; `None` for a free or unknown segment.
     pub fn meta(&self, seg: SegId) -> Option<&SegMeta> {
-        self.ram.get(self.ram_idx(seg)?)?.as_ref()
+        let entry = match self.ram_idx(seg) {
+            Some(idx) => self.ram.get(idx),
+            None => self.ssd.get(usize::try_from(seg.0).ok()?),
+        };
+        entry?.as_ref()
     }
 
     /// Mutable entry of a segment in use; `None` for a free or unknown segment.
     pub fn meta_mut(&mut self, seg: SegId) -> Option<&mut SegMeta> {
-        let idx = self.ram_idx(seg)?;
-        self.ram.get_mut(idx)?.as_mut()
+        let entry = match self.ram_idx(seg) {
+            Some(idx) => self.ram.get_mut(idx),
+            None => self.ssd.get_mut(usize::try_from(seg.0).ok()?),
+        };
+        entry?.as_mut()
     }
 
     /// Append the record `spec` at `fill` of the `Open` segment `seg` and
@@ -235,6 +524,8 @@ impl SegTab {
     /// the record. Key and value lengths outside the limits are a programmer
     /// error (`record::encode` panics): requests are checked before they get here.
     pub fn append(&mut self, seg: SegId, spec: &RecordSpec) -> Option<Addr> {
+        // A copy of 4 bytes: `meta` borrows the whole table.
+        let crc = self.crc.clone();
         let meta = self.meta_mut(seg)?;
         if meta.state != SegState::Open {
             return None;
@@ -249,7 +540,7 @@ impl SegTab {
             .filter(|&end| end <= SEG_SIZE)?;
         let addr = Addr::new(seg, start)?;
         let out = buf.as_mut_slice().get_mut(start as usize..end as usize)?;
-        encode(spec, out);
+        encode(spec, &crc, out);
         meta.max_expire = merge_expire(meta.max_expire, meta.rec_total, spec.expire_at);
         meta.fill = end;
         // At most SEG_SIZE / 40 records fit in a segment.
@@ -264,7 +555,7 @@ impl SegTab {
         let offset = addr.offset();
         let max_len = SEG_SIZE.saturating_sub(offset);
         Some(match bytes.get(offset as usize..) {
-            Some(rec) => decode(rec, max_len),
+            Some(rec) => decode(rec, max_len, &self.crc),
             None => Err(RecordError::TooShort),
         })
     }
@@ -284,7 +575,7 @@ impl SegTab {
     }
 
     /// RAM segments in use, counted as `docs/architecture.md` section 8.1
-    /// says. In stage 2: the RAM segments allocated.
+    /// says: RAM segments allocated and images of SSD segments (not CKPT).
     pub fn ram_used(&self) -> u32 {
         self.ram_used
     }
@@ -326,6 +617,22 @@ impl SegTab {
     }
 }
 
+/// The header fields that place a segment in a chain (D0 and CKPT).
+struct Chain {
+    first_lsn: Lsn,
+    next_seg: Option<SegId>,
+    chain_seq: u64,
+}
+
+impl Chain {
+    /// For a segment outside any chain.
+    const NONE: Chain = Chain {
+        first_lsn: 0,
+        next_seg: None,
+        chain_seq: 0,
+    };
+}
+
 /// `max_expire` after appending a record that expires at `expire_at` (0: never)
 /// to a segment holding `rec_total` records whose `max_expire` is `current`.
 fn merge_expire(current: u32, rec_total: u32, expire_at: u32) -> u32 {
@@ -335,6 +642,67 @@ fn merge_expire(current: u32, rec_total: u32, expire_at: u32) -> u32 {
         0
     } else {
         current.max(expire_at)
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    const NOW: Time = Time {
+        mono_ns: 0,
+        wall_s: 9,
+    };
+
+    /// The image of a D0 segment another table opened.
+    fn image(seg: SegId) -> AlignedBuf {
+        let mut t = SegTab::new(1, 20, 7);
+        assert!(t.restore_reserved(seg, Stream::D0));
+        t.set_next_seg_seq(41);
+        assert!(t.open_reserved(seg, 5, Some(SegId(9)), 3, NOW));
+        let mut buf = AlignedBuf::zeroed(SEG_BYTES).expect("buffer");
+        let bytes = t.meta(seg).and_then(|m| m.image.as_ref()).expect("image");
+        buf.as_mut_slice().copy_from_slice(bytes.bytes());
+        buf
+    }
+
+    #[test]
+    fn restored_segments_leave_the_free_list_and_count_their_image() {
+        let mut t = SegTab::new(1, 8, 7);
+        let seg = SegId(3);
+        assert!(t.restore_d0(seg, image(seg)));
+        let m = t.meta(seg).expect("in use");
+        assert_eq!((m.state, m.stream), (SegState::Sealed, Stream::D0));
+        assert_eq!((m.fill, m.flushed, m.durable), (SEG_HDR, 0, 0));
+        assert_eq!((m.seg_seq, m.first_lsn, m.last_lsn), (41, 5, 0));
+        let alloc = (m.free_at_alloc, m.reserve_at_alloc, m.bad);
+        assert_eq!(alloc, (NONE_U32, 0, false));
+        assert_eq!((t.ram_used(), t.ssd_free()), (1, 7));
+        t.replayed(seg, 200, 5, 90);
+        t.replayed(seg, BLOCK, 6, 80);
+        let m = t.meta(seg).expect("in use");
+        assert_eq!((m.first_lsn, m.last_lsn, m.rec_total), (5, 6, 2));
+        assert_eq!((m.fill, m.flushed, m.durable), (BLOCK, BLOCK, BLOCK));
+        assert_eq!(m.max_expire, 90);
+        // Not twice, not without RAM, not without a header.
+        assert!(!t.restore_reserved(seg, Stream::D0));
+        assert!(!t.restore_d0(SegId(4), image(SegId(4))));
+        assert!(t.restore_reserved(SegId(4), Stream::D0));
+        assert!(!t.restore_reserved(SegId(8), Stream::D0), "past the table");
+        let mut t = SegTab::new(1, 8, 7);
+        let blank = AlignedBuf::zeroed(SEG_BYTES).expect("buffer");
+        assert!(!t.restore_d0(seg, blank));
+        assert_eq!((t.ram_used(), t.ssd_free()), (0, 8));
+    }
+
+    #[test]
+    fn free_ranges_joins_consecutive_ids() {
+        let mut t = SegTab::new(0, 8, 7);
+        assert_eq!(t.free_ranges(), [(SegId(0), 8)]);
+        for s in [0, 3, 4, 7] {
+            assert!(t.restore_reserved(SegId(s), Stream::D0));
+        }
+        assert_eq!(t.free_ranges(), [(SegId(1), 2), (SegId(5), 2)]);
     }
 }
 
@@ -846,7 +1214,7 @@ mod tests {
         assert_eq!(img.len(), SEG_BYTES);
         assert!(img[SEG_HDR as usize..].iter().all(|&b| b == 0));
         let mut visited = 0;
-        let stop = walk_segment(img, SEG_HDR, |_, _| {
+        let stop = walk_segment(img, SEG_HDR, t.record_crc(), |_, _| {
             visited += 1;
             true
         });
@@ -1039,5 +1407,320 @@ mod tests {
         assert_eq!(q.pop_front(), Some(ram(2)));
         assert_eq!(q.pop_front(), Some(ram(3)));
         check(&q, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // SSD segments (T-3.1)
+    // -----------------------------------------------------------------------
+
+    const RAM: u32 = 64;
+    const SSD_STREAMS: [Stream; 7] = [
+        Stream::Ckpt,
+        Stream::D1,
+        Stream::D2,
+        Stream::D0,
+        Stream::C(0),
+        Stream::C(3),
+        Stream::C(7),
+    ];
+
+    /// The reserve of each stream with `N = 0`, as the stage 3 spec gives it.
+    fn reserve_in_spec(stream: Stream) -> u32 {
+        match stream {
+            Stream::Ckpt => 0,
+            Stream::D1 | Stream::D2 => 2,
+            Stream::D0 => 6,
+            _ => 10,
+        }
+    }
+
+    /// A table whose free SSD segments are exactly `free`, out of `ssd_segs`.
+    fn table_with_free(ssd_segs: u32, free: &[u32]) -> SegTab {
+        let mut t = SegTab::new(RAM, ssd_segs, STORE_ID);
+        while t.reserve_ssd(Stream::Ckpt).is_some() {}
+        assert_eq!(t.ssd_free(), 0);
+        for &i in free {
+            t.ssd[i as usize] = None;
+            t.ssd_free.insert(SegId(i));
+        }
+        t
+    }
+
+    #[test]
+    fn reserve_levels_match_the_stage_3_values() {
+        let t = SegTab::new(RAM, 0, 0);
+        assert_eq!(t.reserve_ckpt(), 2);
+        assert_eq!(t.reserve_clean(), 6);
+        assert_eq!(t.reserve_delete(), 8);
+        assert_eq!(t.reserve_put(), 10);
+    }
+
+    #[test]
+    fn ssd_offsets_start_at_seg_base() {
+        assert_eq!(ssd_offset(SegId(0), 0), 1_048_576);
+        assert_eq!(ssd_offset(SegId(3), 8192), 4 * 1_048_576 + 8192);
+        let last = SegId(MAX_SSD_SEGS - 1);
+        assert_eq!(ssd_offset(last, 0), u64::from(MAX_SSD_SEGS) * 1_048_576);
+    }
+
+    // Acceptance 4 and 6.
+    #[test]
+    fn ssd_allocation_takes_the_smallest_id_above_the_reserve_only() {
+        for stream in SSD_STREAMS {
+            for reserve_only in [false, true] {
+                let reserve = reserve_in_spec(stream);
+                // Holes in the table, so the smallest free id is not the count used.
+                let mut free: Vec<u32> = (0..reserve + 4).map(|i| 3 * i + 2).collect();
+                let mut t = table_with_free(3 * reserve + 20, &free);
+                while free.len() as u32 > reserve {
+                    let before = t.ssd_free();
+                    assert_eq!(before, free.len() as u32);
+                    let got = if reserve_only {
+                        t.reserve_ssd(stream)
+                    } else {
+                        t.alloc_ssd(stream, at(9))
+                    };
+                    let seg = SegId(free.remove(0));
+                    assert_eq!(got, Some(seg), "{stream:?}");
+                    assert_eq!(t.ssd_free(), before - 1);
+                    let m = t.meta(seg).expect("in use");
+                    assert_eq!(m.stream, stream);
+                    assert_eq!(m.free_at_alloc, before);
+                    assert_eq!(m.reserve_at_alloc, reserve);
+                    assert!(m.free_at_alloc > m.reserve_at_alloc, "INV-16");
+                }
+                // At the reserve: refused, and nothing taken.
+                let used = t.ram_used();
+                assert_eq!(t.alloc_ssd(stream, at(9)), None, "{stream:?}");
+                assert_eq!(t.reserve_ssd(stream), None, "{stream:?}");
+                assert_eq!(t.ssd_free(), reserve);
+                assert_eq!(t.ram_used(), used);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fresh_table_hands_out_ssd_ids_from_zero() {
+        let mut t = SegTab::new(RAM, 14, 0);
+        assert_eq!(t.ssd_free(), 14);
+        assert!(t.ssd_ids_in_use().is_empty());
+        assert_eq!(t.alloc_ssd(Stream::C(1), at(1)), Some(SegId(0)));
+        assert_eq!(t.reserve_ssd(Stream::D0), Some(SegId(1)));
+        assert_eq!(t.alloc_ssd(Stream::D1, at(1)), Some(SegId(2)));
+        assert_eq!(t.ssd_ids_in_use(), [SegId(0), SegId(1), SegId(2)]);
+        assert_eq!(t.ssd_free(), 11);
+        assert!(t.meta(SegId(3)).is_none());
+        assert!(t.meta(SegId(14)).is_none());
+        // RAM ids are a separate space.
+        assert_eq!(t.alloc_ram(Stream::RamNew, at(1)), Some(ram(0)));
+        assert_eq!(t.ram_ids_in_use(), [ram(0)]);
+    }
+
+    #[test]
+    fn alloc_ssd_opens_a_segment_like_a_ram_one() {
+        let mut t = SegTab::new(2, 40, STORE_ID);
+        t.set_epoch(5);
+        // Leave a dirty spare buffer behind.
+        let dirty = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        t.append(dirty, &cache_spec(b"stale", &[0xEE; 5000], 0))
+            .expect("room");
+        t.free_ram(dirty);
+
+        let seg = t.alloc_ssd(Stream::C(2), at(33)).expect("room");
+        assert_eq!(t.ram_used(), 1);
+        let m = t.meta(seg).expect("in use").clone();
+        assert_eq!(m.state, SegState::Open);
+        assert_eq!((m.fill, m.flushed, m.durable), (SEG_HDR, 0, 0));
+        assert_eq!((m.rec_total, m.rec_live, m.max_expire), (0, 0, 0));
+        assert_eq!((m.first_lsn, m.last_lsn, m.seg_seq), (0, 0, 2));
+        assert!(!m.bad);
+        assert!(matches!(m.image, Some(SegImage::Mutable(_))));
+        assert!(image(&t, seg)[SEG_HDR as usize..].iter().all(|&b| b == 0));
+        assert_eq!(
+            decode_seg_header(image(&t, seg)),
+            Ok(SegHeader {
+                stream: Stream::C(2),
+                seg_id: seg,
+                created_s: 33,
+                seg_seq: 2,
+                first_lsn: 0,
+                next_seg: None,
+                epoch: 5,
+                store_id: STORE_ID,
+                chain_seq: 0,
+            })
+        );
+        // Records go in and come back.
+        let addr = t.append(seg, &cache_spec(b"k", b"v", 0)).expect("room");
+        assert_eq!(addr, Addr::new(seg, SEG_HDR).expect("valid address"));
+        assert_eq!(t.read(addr).expect("image").expect("valid").key, b"k");
+    }
+
+    #[test]
+    fn images_of_ssd_segments_share_the_ram_budget() {
+        let mut t = SegTab::new(2, 40, 0);
+        let a = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        let next = t.reserve_ssd(Stream::D0).expect("room");
+        assert_eq!(t.ram_used(), 1, "a reserved segment has no image");
+        t.alloc_ssd(Stream::D1, at(1)).expect("room");
+        assert_eq!((t.ram_used(), t.ram_free()), (2, 0));
+
+        // No RAM segment left: nothing is taken, not even a seg_seq.
+        let (free, seq) = (t.ssd_free(), t.next_seg_seq);
+        assert_eq!(t.alloc_ssd(Stream::D1, at(1)), None);
+        assert_eq!(t.alloc_ram(Stream::RamNew, at(1)), None);
+        let before = t.meta(next).cloned();
+        assert!(!t.open_reserved(next, 1, None, 1, at(1)));
+        assert_eq!(t.meta(next).cloned(), before);
+        assert_eq!((t.ssd_free(), t.next_seg_seq), (free, seq));
+        assert_eq!(t.ram_used(), 2);
+
+        // The build buffer of a CKPT segment is outside the budget
+        // (`docs/architecture.md` section 8.1).
+        let ckpt = t.reserve_ssd(Stream::Ckpt).expect("room");
+        assert!(t.open_reserved(ckpt, 0, None, 1, at(1)));
+        assert_eq!(t.ram_used(), 2);
+
+        // Room again: spare buffers stay within the budget.
+        t.free_ram(a);
+        assert_eq!((t.ram_free(), t.spare.len()), (1, 1));
+        assert!(t.open_reserved(next, 1, None, 1, at(1)));
+        assert_eq!((t.ram_free(), t.spare.len()), (0, 0));
+    }
+
+    #[test]
+    fn spare_buffers_count_against_the_images_of_ssd_segments() {
+        let mut t = SegTab::new(3, 40, 0);
+        let a = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        let b = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        t.alloc_ssd(Stream::D1, at(1)).expect("room");
+        t.free_ram(a);
+        t.free_ram(b);
+        assert_eq!((t.spare.len(), t.ram_free()), (2, 2));
+        // A buffer from outside the budget must not raise the total held.
+        let c = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        t.spare
+            .push(AlignedBuf::zeroed(SEG_BYTES).expect("valid length"));
+        t.free_ram(c);
+        assert_eq!(t.spare.len(), 2);
+    }
+
+    #[test]
+    fn reserved_segments_have_no_image_and_take_no_seg_seq() {
+        let mut t = SegTab::new(RAM, 40, 0);
+        let seg = t.reserve_ssd(Stream::D0).expect("room");
+        let m = t.meta(seg).expect("in use");
+        assert_eq!(m.state, SegState::Reserved);
+        assert_eq!(m.image, None);
+        assert_eq!((m.fill, m.flushed, m.durable, m.seg_seq), (0, 0, 0, 0));
+        assert_eq!(t.append(seg, &cache_spec(b"k", b"v", 0)), None);
+        t.seal(seg);
+        assert_eq!(t.meta(seg).expect("in use").state, SegState::Reserved);
+        let first = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        assert_eq!(t.meta(first).expect("in use").seg_seq, 1);
+    }
+
+    #[test]
+    fn cancel_reserved_returns_only_reserved_segments() {
+        let mut t = SegTab::new(RAM, 40, 0);
+        let a = t.reserve_ssd(Stream::D0).expect("room");
+        let b = t.alloc_ssd(Stream::D1, at(1)).expect("room");
+        let r = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        for other in [b, r, SegId(5), SegId(40)] {
+            t.cancel_reserved(other);
+        }
+        assert_eq!(t.ssd_ids_in_use(), [a, b]);
+        assert!(t.meta(r).is_some());
+        assert_eq!(t.ssd_free(), 38);
+        t.cancel_reserved(a);
+        assert_eq!(t.ssd_ids_in_use(), [b]);
+        assert_eq!(t.ssd_free(), 39);
+        assert_eq!(t.reserve_ssd(Stream::D0), Some(a));
+    }
+
+    // Acceptance 7.
+    #[test]
+    fn open_reserved_writes_the_given_chain_fields() {
+        let mut t = SegTab::new(RAM, 40, STORE_ID);
+        t.set_epoch(3);
+        let seg = t.reserve_ssd(Stream::D0).expect("room");
+        let next = t.reserve_ssd(Stream::D0).expect("room");
+        // Segments opened in between take seg_seq 1 and 2.
+        t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        let other = t.alloc_ssd(Stream::D2, at(1)).expect("room");
+        assert_eq!(decode_seg_header(image(&t, other)).map(|h| h.epoch), Ok(3));
+        let alloc = t.meta(seg).map(|m| (m.free_at_alloc, m.reserve_at_alloc));
+        assert_eq!(alloc, Some((40, 6)));
+
+        t.set_epoch(4);
+        assert!(t.open_reserved(seg, 77, Some(next), 12, at(99)));
+        assert_eq!(
+            decode_seg_header(image(&t, seg)),
+            Ok(SegHeader {
+                stream: Stream::D0,
+                seg_id: seg,
+                created_s: 99,
+                seg_seq: 3,
+                first_lsn: 77,
+                next_seg: Some(next),
+                epoch: 4,
+                store_id: STORE_ID,
+                chain_seq: 12,
+            })
+        );
+        assert!(image(&t, seg)[SEG_HDR as usize..].iter().all(|&b| b == 0));
+        let m = t.meta(seg).expect("in use");
+        assert_eq!(m.state, SegState::Open);
+        assert!(matches!(m.image, Some(SegImage::Mutable(_))));
+        assert_eq!((m.fill, m.flushed, m.durable), (SEG_HDR, 0, 0));
+        assert_eq!((m.first_lsn, m.last_lsn, m.seg_seq), (77, 0, 3));
+        assert_eq!(Some((m.free_at_alloc, m.reserve_at_alloc)), alloc);
+        assert_eq!(t.ram_used(), 3);
+        assert_eq!(t.ssd_free(), 37);
+
+        // The epoch reaches RAM segments too.
+        let r = t.alloc_ram(Stream::RamHot, at(1)).expect("room");
+        assert_eq!(decode_seg_header(image(&t, r)).map(|h| h.epoch), Ok(4));
+    }
+
+    // Acceptance 7.
+    #[test]
+    fn open_reserved_refuses_any_other_state() {
+        let mut t = SegTab::new(RAM, 40, 0);
+        let seg = t.reserve_ssd(Stream::D0).expect("room");
+        let r = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        // Free, past the table, a RAM id, a free RAM id.
+        for other in [SegId(1), SegId(40), r, ram(5), SegId(u32::MAX)] {
+            assert!(!t.open_reserved(other, 1, None, 1, at(1)), "{other:?}");
+        }
+        assert!(t.meta(SegId(1)).is_none());
+        assert_eq!((t.ram_used(), t.next_seg_seq, t.ssd_free()), (1, 2, 39));
+
+        assert!(t.open_reserved(seg, 1, None, 1, at(1)));
+        for state in [SegState::Open, SegState::Sealed, SegState::PendingFree] {
+            t.meta_mut(seg).expect("in use").state = state;
+            let before = t.meta(seg).cloned();
+            assert!(!t.open_reserved(seg, 9, None, 9, at(9)), "{state:?}");
+            assert_eq!(t.meta(seg).cloned(), before);
+        }
+        assert_eq!((t.ram_used(), t.next_seg_seq), (2, 3));
+    }
+
+    #[test]
+    #[should_panic(expected = "not an SSD stream")]
+    fn alloc_ssd_for_a_ram_stream_is_a_programmer_error() {
+        let _ = SegTab::new(4, 40, 0).alloc_ssd(Stream::RamNew, at(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "not an SSD stream")]
+    fn reserve_ssd_for_a_ram_stream_is_a_programmer_error() {
+        let _ = SegTab::new(4, 40, 0).reserve_ssd(Stream::RamHot);
+    }
+
+    #[test]
+    #[should_panic(expected = "ssd_segs")]
+    fn ssd_ids_past_the_limit_are_a_programmer_error() {
+        let _ = SegTab::new(1, MAX_SSD_SEGS + 1, 0);
     }
 }

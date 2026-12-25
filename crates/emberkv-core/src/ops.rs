@@ -1,28 +1,31 @@
-//! Request handling (`docs/architecture.md` sections 9.1, 9.2 and 9.4, cache
-//! group), the key lock table (section 6.3) and the "recently evicted" filter
-//! (section 8.5).
+//! Request handling (`docs/architecture.md` section 9), the table of waiting
+//! operations (section 9.5), the key lock table (section 6.3) and the
+//! "recently evicted" filter (section 8.5).
 //!
 //! Every request goes through the same checks, in this order: length limits,
-//! group, shard, and only then the operation. Cache-group commands never wait
-//! for I/O, so each one is answered within the `handle` call that brought it.
+//! group, shard, the key lock, and only then the operation. Cache-group
+//! commands never wait for I/O, so each one is answered within the `handle`
+//! call that brought it. A durable PUT or DELETE holds its key lock from the
+//! append of its record until its reply, which comes after the `SyncDone` that
+//! covers the record; requests on the same lock wait behind it.
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::api::{Op, Response};
+use crate::api::{Action, Op, Phase, Response};
+use crate::commit::D0Record;
 use crate::consts::{GHOST_SLOTS, KEY_MAX, KEY_MIN, REC_ALIGN, SEG_SIZE, VAL_MAX};
-use crate::index::Probe;
+use crate::index::{IndexFull, Probe};
 use crate::record::{encoded_len, RecordSpec};
 use crate::segtab::SegState;
 use crate::shard::Shard;
-use crate::types::{span_of, Addr, Class, KeyHash, SegId, Slot, Stream, Time};
+use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Slot, Stream, Time};
 
 // ---------------------------------------------------------------------------
 // Key locks (`docs/architecture.md` section 6.3)
 // ---------------------------------------------------------------------------
 
 /// Id of an entry of the pending-operation table: a 32-bit slab index plus a
-/// 32-bit generation, so a stale id never names a reused entry. The table
-/// itself comes with T-3.3.
+/// 32-bit generation, so a stale id never names a reused entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OpId {
     pub index: u32,
@@ -42,8 +45,7 @@ pub fn lock_key(bucket: u32, tag: u16, class: Class) -> u64 {
 }
 
 /// The key lock table: for each held lock, the operations queued behind it,
-/// in arrival order. A lock is held while its key is in the map. In stage 2 no
-/// operation holds a lock; holding, queueing and releasing come with T-3.3.
+/// in arrival order. A lock is held while its key is in the map.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KeyLocks {
     pub queues: BTreeMap<u64, VecDeque<OpId>>,
@@ -58,6 +60,179 @@ impl KeyLocks {
     /// True while some operation holds the lock `key`.
     pub fn is_held(&self, key: u64) -> bool {
         self.queues.contains_key(&key)
+    }
+
+    /// Takes the free lock `key`; nothing is queued behind it yet.
+    fn hold(&mut self, key: u64) {
+        self.queues.entry(key).or_default();
+    }
+
+    /// Queues `op` behind the held lock `key`.
+    fn enqueue(&mut self, key: u64, op: OpId) {
+        self.queues.entry(key).or_default().push_back(op);
+    }
+
+    /// Frees the lock `key` and returns the operations queued behind it.
+    fn release(&mut self, key: u64) -> VecDeque<OpId> {
+        self.queues.remove(&key).unwrap_or_default()
+    }
+
+    /// Puts back what `release` returned, behind the operation that holds the
+    /// lock `key` now.
+    fn requeue(&mut self, key: u64, ops: VecDeque<OpId>) {
+        self.queues.entry(key).or_default().extend(ops);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Waiting operations (`docs/architecture.md` section 9.5)
+// ---------------------------------------------------------------------------
+
+/// A request that reached the shard. `conn` is `None` once the connection has
+/// closed: the operation runs on, without a reply.
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub conn: Option<u64>,
+    pub req_id: u32,
+    pub op: Op,
+    /// When the request reached the shard, with store time in `wall_s`.
+    pub arrived: Time,
+}
+
+/// The check of a durable write that looks for the key's old record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verify {
+    /// `waiting` reads are still out; `found` is the old record seen so far.
+    Pending { waiting: u32, found: Option<Addr> },
+    /// The key's old record, if it has one.
+    Done { old: Option<Addr> },
+}
+
+/// A durable PUT or DELETE whose record is in the D0 log.
+#[derive(Debug, Clone)]
+pub struct WriteDur {
+    pub conn: Option<u64>,
+    pub req_id: u32,
+    pub probe: Probe,
+    pub key: Vec<u8>,
+    pub is_delete: bool,
+    pub lsn: Lsn,
+    pub new_addr: Addr,
+    /// `span` of the record at `new_addr`, for its slot.
+    pub span: u8,
+    pub verify: Verify,
+    /// The commit that covers `lsn` is over.
+    pub committed: bool,
+    pub arrived: Time,
+}
+
+/// An operation that waits.
+#[derive(Debug, Clone)]
+pub enum Pending {
+    /// Queued behind a key lock.
+    Queued(Request),
+    /// A GET that reads cold candidates (from stage 4).
+    GetCold {
+        conn: Option<u64>,
+        req_id: u32,
+        probe: Probe,
+        key: Vec<u8>,
+        /// The candidate being read.
+        cur: Addr,
+        /// `cur` is being read for the second time.
+        reread: bool,
+        /// Some candidate was still damaged after its second read.
+        bad_seen: bool,
+        arrived: Time,
+    },
+    WriteDur(WriteDur),
+    /// A D0 record applied during recovery that waits for its verification
+    /// (from stage 4).
+    Replay {
+        probe: Probe,
+        key: Vec<u8>,
+        is_delete: bool,
+        lsn: Lsn,
+        new_addr: Addr,
+        verify: Verify,
+    },
+}
+
+/// One entry of the slab. `gen` grows each time the entry is released.
+#[derive(Debug, Clone, Default)]
+struct OpEntry {
+    gen: u32,
+    op: Option<Pending>,
+}
+
+/// Slab of the waiting operations.
+#[derive(Debug, Clone, Default)]
+pub struct OpTable {
+    entries: Vec<OpEntry>,
+    /// Indexes of `entries` that hold nothing.
+    free: Vec<u32>,
+}
+
+impl OpTable {
+    /// An empty table.
+    pub fn new() -> OpTable {
+        OpTable::default()
+    }
+
+    /// Adds `op` and returns its id.
+    pub fn insert(&mut self, op: Pending) -> OpId {
+        let index = self.free.pop().unwrap_or_else(|| {
+            // As many entries as operations waiting at once, far below 2^32.
+            let index = self.entries.len() as u32;
+            self.entries.push(OpEntry::default());
+            index
+        });
+        let entry = &mut self.entries[index as usize];
+        entry.op = Some(op);
+        OpId {
+            index,
+            gen: entry.gen,
+        }
+    }
+
+    /// The operation `id`; `None` when `id` is not waiting.
+    pub fn get(&self, id: OpId) -> Option<&Pending> {
+        let entry = self.entries.get(usize::try_from(id.index).ok()?)?;
+        entry.op.as_ref().filter(|_| entry.gen == id.gen)
+    }
+
+    /// Mutable `get`.
+    pub fn get_mut(&mut self, id: OpId) -> Option<&mut Pending> {
+        let entry = self.entries.get_mut(usize::try_from(id.index).ok()?)?;
+        entry.op.as_mut().filter(|_| entry.gen == id.gen)
+    }
+
+    /// Takes the operation `id` out; `None` when `id` is not waiting.
+    pub fn remove(&mut self, id: OpId) -> Option<Pending> {
+        self.get(id)?;
+        let entry = self.entries.get_mut(usize::try_from(id.index).ok()?)?;
+        entry.gen = entry.gen.wrapping_add(1);
+        self.free.push(id.index);
+        entry.op.take()
+    }
+
+    /// Operations waiting.
+    pub fn len(&self) -> usize {
+        self.entries.len() - self.free.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The waiting operations, in table order.
+    pub fn iter(&self) -> impl Iterator<Item = &Pending> {
+        self.entries.iter().filter_map(|e| e.op.as_ref())
+    }
+
+    /// Mutable `iter`.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Pending> {
+        self.entries.iter_mut().filter_map(|e| e.op.as_mut())
     }
 }
 
@@ -152,6 +327,24 @@ pub fn is_expired(expire_at: u32, wall: u32) -> bool {
 // Request handling
 // ---------------------------------------------------------------------------
 
+/// A key that passed `check_request`: its hash and group.
+#[derive(Debug, Clone, Copy)]
+struct Checked {
+    h: KeyHash,
+    class: Class,
+}
+
+/// A durable write whose record has just been appended to D0.
+struct Started {
+    probe: Probe,
+    is_delete: bool,
+    lsn: Lsn,
+    addr: Addr,
+    span: u8,
+    /// The key's old record.
+    old: Option<Addr>,
+}
+
 /// What a candidate slot holds, judged by comparing keys on the record
 /// (`docs/architecture.md` section 6.2: key bytes and group bit).
 enum Candidate {
@@ -160,63 +353,159 @@ enum Candidate {
     /// The record of another key with the same tag, or a slot that is skipped
     /// because its record cannot be read.
     Other,
-    /// The record is not in RAM (a shard with files only, from stage 5).
+    /// The record is not in RAM (a shard with a file only, from stage 4).
     Cold,
 }
 
 impl Shard {
-    /// Runs one request that reached a `Ready` shard at `now`, whose store
-    /// time is `wall`, and returns its reply.
-    pub(crate) fn run_op(&mut self, now: Time, wall: u32, op: Op) -> Response {
-        match op {
-            Op::Stats => {
-                self.refresh_gauges();
-                Response::Stats(self.stats.render())
-            }
-            Op::Get { class, key } => match self.check_request(class, &key, &[]) {
-                Ok(h) => self.get_cache(h, &key, wall),
-                Err(resp) => resp,
-            },
-            Op::Put {
-                class,
-                key,
-                value,
-                ttl_s,
-            } => match self.check_request(class, &key, &value) {
-                Ok(h) => {
-                    let clamped = Time {
-                        mono_ns: now.mono_ns,
-                        wall_s: wall,
-                    };
-                    self.put_cache(h, &key, &value, expire_at(wall, ttl_s), clamped)
+    /// Runs one request that reached a `Ready` shard: answers it, or queues it
+    /// behind the lock of its key, or (a durable write) starts it and leaves it
+    /// waiting for its commit. `now` carries store time in `wall_s`.
+    pub(crate) fn submit_request(
+        &mut self,
+        conn: u64,
+        req_id: u32,
+        op: Op,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
+        let req = Request {
+            conn: Some(conn),
+            req_id,
+            op,
+            arrived: now,
+        };
+        if matches!(req.op, Op::Stats) {
+            self.refresh_gauges();
+            let resp = Response::Stats(self.stats.render());
+            return reply(req.conn, req_id, resp, out);
+        }
+        let checked = match self.check_op(&req.op) {
+            Ok(checked) => checked,
+            Err(resp) => return reply(req.conn, req_id, resp, out),
+        };
+        let lock = self.lock_of(checked);
+        if self.locks.is_held(lock) {
+            let id = self.ops.insert(Pending::Queued(req));
+            self.locks.enqueue(lock, id);
+        } else {
+            self.start(checked, req, now, out);
+        }
+    }
+
+    /// Runs a checked, keyed request from the start. The lock of its key is free.
+    fn start(&mut self, checked: Checked, req: Request, now: Time, out: &mut Vec<Action>) {
+        // The deadline counts from the arrival, also for a request that has
+        // been queued (section 6.3).
+        let arrived_wall = req.arrived.wall_s;
+        let h = checked.h;
+        let resp = match (req.op, checked.class) {
+            (Op::Stats, _) => return, // Answered on arrival.
+            (Op::Get { key, .. }, class) => self.get(h, class, &key, now.wall_s),
+            (
+                Op::Put {
+                    key, value, ttl_s, ..
+                },
+                Class::Cache,
+            ) => self.put_cache(h, &key, &value, expire_at(arrived_wall, ttl_s), now),
+            (Op::Delete { key, .. }, Class::Cache) => self.delete_cache(h, &key),
+            (
+                Op::Put {
+                    key, value, ttl_s, ..
+                },
+                Class::Durable,
+            ) => {
+                let rec = D0Record {
+                    expire_at: expire_at(arrived_wall, ttl_s),
+                    tombstone: false,
+                    key: &key,
+                    value: &value,
+                };
+                match self.start_durable(checked, &rec, now) {
+                    Some(started) => {
+                        return self.wait_durable(started, req.conn, req.req_id, key, req.arrived)
+                    }
+                    None => Response::ErrFull,
                 }
-                Err(resp) => resp,
-            },
-            Op::Delete { class, key } => match self.check_request(class, &key, &[]) {
-                Ok(h) => self.delete_cache(h, &key),
-                Err(resp) => resp,
-            },
+            }
+            (Op::Delete { key, .. }, Class::Durable) => {
+                let rec = D0Record {
+                    expire_at: 0,
+                    tombstone: true,
+                    key: &key,
+                    value: &[],
+                };
+                match self.start_durable(checked, &rec, now) {
+                    Some(started) => {
+                        return self.wait_durable(started, req.conn, req.req_id, key, req.arrived)
+                    }
+                    None => Response::ErrFull,
+                }
+            }
+        };
+        reply(req.conn, req.req_id, resp, out);
+    }
+
+    /// Runs `op` although its key lock is held. The tests of the cache group
+    /// hold locks by hand, with no operation that would release them.
+    #[cfg(test)]
+    pub(crate) fn run_past_lock(
+        &mut self,
+        conn: u64,
+        req_id: u32,
+        op: Op,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
+        let now = self.store_time(now);
+        let req = Request {
+            conn: Some(conn),
+            req_id,
+            op,
+            arrived: now,
+        };
+        match self.check_op(&req.op) {
+            Ok(checked) => self.start(checked, req, now, out),
+            Err(resp) => reply(req.conn, req_id, resp, out),
+        }
+    }
+
+    /// `check_request` for the key and value of `op`, which is not `Stats`.
+    fn check_op(&self, op: &Op) -> Result<Checked, Response> {
+        match op {
+            Op::Stats => Err(Response::ErrBadRequest), // Not reached: it has no key.
+            Op::Get { class, key } | Op::Delete { class, key } => {
+                self.check_request(*class, key, &[])
+            }
+            Op::Put {
+                class, key, value, ..
+            } => self.check_request(*class, key, value),
         }
     }
 
     /// The checks every keyed request passes, in order: length limits, group,
-    /// shard. Returns the key hash, or the error reply.
-    fn check_request(&self, class: Class, key: &[u8], value: &[u8]) -> Result<KeyHash, Response> {
+    /// shard. Returns the hashed key, or the error reply.
+    fn check_request(&self, class: Class, key: &[u8], value: &[u8]) -> Result<Checked, Response> {
         if key.len() < KEY_MIN {
             return Err(Response::ErrBadRequest);
         }
         if key.len() > KEY_MAX || value.len() > VAL_MAX {
             return Err(Response::ErrTooLarge);
         }
-        // Stage 2 runs only RAM-only stores, which have no durable group.
-        if class == Class::Durable {
+        // A RAM-only store has no durable group.
+        if class == Class::Durable && self.cfg.ram_only {
             return Err(Response::ErrBadRequest);
         }
         let h = key_hash_of(self.cfg.hash_seed, class, key);
         if self.cfg.nshards > 1 && h.shard(self.cfg.nshards) != self.cfg.shard_id {
             return Err(Response::ErrWrongShard);
         }
-        Ok(h)
+        Ok(Checked { h, class })
+    }
+
+    /// The lock key of a checked key.
+    fn lock_of(&self, key: Checked) -> u64 {
+        lock_key(key.h.bucket(self.cfg.nbuckets), key.h.tag(), key.class)
     }
 
     /// Compares the key on the record of `slot` with `key` (bytes and group).
@@ -235,13 +524,18 @@ impl Shard {
         }
     }
 
-    /// GET in the cache group (`docs/architecture.md` section 9.1, steps 1 to 3).
-    fn get_cache(&mut self, h: KeyHash, key: &[u8], wall: u32) -> Response {
-        self.stats.get_cache += 1;
-        let probe = probe_of(h, Class::Cache);
+    /// GET (`docs/architecture.md` section 9.1, steps 1 to 3).
+    fn get(&mut self, h: KeyHash, class: Class, key: &[u8], wall: u32) -> Response {
+        let durable = class == Class::Durable;
+        if durable {
+            self.stats.get_durable += 1;
+        } else {
+            self.stats.get_cache += 1;
+        }
+        let probe = probe_of(h, class);
         for slot in self.index.candidates(probe).iter() {
-            let Candidate::Same { expire_at } = self.candidate(slot, Class::Cache, key) else {
-                // Another key with the same tag, or (from stage 5) a cold
+            let Candidate::Same { expire_at } = self.candidate(slot, class, key) else {
+                // Another key with the same tag, or (from stage 4) a cold
                 // candidate, which a later stage reads.
                 continue;
             };
@@ -256,10 +550,18 @@ impl Shard {
             };
             let value = rec.value.to_vec();
             self.index.bump_freq(probe, addr);
-            self.stats.hit_ram_cache += 1;
+            if durable {
+                self.stats.hit_ram_durable += 1;
+            } else {
+                self.stats.hit_ram_cache += 1;
+            }
             return Response::Value(value);
         }
-        self.stats.miss_cache += 1;
+        if durable {
+            self.stats.miss_durable += 1;
+        } else {
+            self.stats.miss_cache += 1;
+        }
         Response::NotFound
     }
 
@@ -397,6 +699,244 @@ impl Shard {
         Response::Ok
     }
 
+    /// Starts a durable PUT or DELETE (`docs/architecture.md` sections 9.3 and
+    /// 9.4, steps 1 and 2): takes the key lock and appends the record to D0.
+    /// `None` when the write is refused with `ERR_FULL`: nothing was appended,
+    /// no LSN taken and the lock is free.
+    ///
+    /// Once the record is in the log it reaches the disk and comes back at the
+    /// next recovery, so everything that can refuse the write runs before.
+    fn start_durable(&mut self, checked: Checked, rec: &D0Record, now: Time) -> Option<Started> {
+        let reserve = if rec.tombstone {
+            self.segs.reserve_delete()
+        } else {
+            self.segs.reserve_put()
+        };
+        if self.segs.ssd_free() <= reserve {
+            self.stats.full_ssd += 1;
+            return None;
+        }
+        let probe = probe_of(checked.h, Class::Durable);
+        // The verification: every durable record is in RAM at this stage, so
+        // it is over at once. The lock keeps the answer true until the install.
+        let old = self.find_in_ram(probe, rec.key);
+        if !rec.tombstone && old.is_none() && !self.index_has_room(probe) {
+            return None;
+        }
+        let len = encoded_len(rec.key.len(), rec.value.len(), false);
+        if self.d0_needs_segment(len) && self.segs.ram_free() == 0 {
+            // No RAM segment for the image: emergency eviction (section 8.1).
+            let victim = self.urgent_victim()?;
+            self.evict_urgent(victim, now);
+        }
+        let lock = self.lock_of(checked);
+        self.locks.hold(lock);
+        let Some((lsn, addr)) = self.append_d0(rec, now) else {
+            self.locks.release(lock);
+            return None;
+        };
+        if rec.tombstone {
+            self.stats.delete_durable += 1;
+        } else {
+            self.stats.put_durable += 1;
+            // Lengths are at most KEY_MAX + VAL_MAX, far below u64::MAX.
+            self.stats.client_bytes_durable += (rec.key.len() + rec.value.len()) as u64;
+        }
+        Some(Started {
+            probe,
+            is_delete: rec.tombstone,
+            lsn,
+            addr,
+            span: span_of(addr.offset(), len),
+            old,
+        })
+    }
+
+    /// Leaves a durable write waiting for its commit; `finish_durable` ends it.
+    fn wait_durable(
+        &mut self,
+        started: Started,
+        conn: Option<u64>,
+        req_id: u32,
+        key: Vec<u8>,
+        arrived: Time,
+    ) {
+        let id = self.ops.insert(Pending::WriteDur(WriteDur {
+            conn,
+            req_id,
+            probe: started.probe,
+            key,
+            is_delete: started.is_delete,
+            lsn: started.lsn,
+            new_addr: started.addr,
+            span: started.span,
+            verify: Verify::Done { old: started.old },
+            committed: false,
+            arrived,
+        }));
+        self.committing.push_back((started.lsn, id));
+    }
+
+    /// True when a D0 record of `len` bytes goes to a new segment.
+    fn d0_needs_segment(&self, len: u32) -> bool {
+        let open = self.d0.as_ref().and_then(|d0| d0.open_seg());
+        let fill = open.and_then(|seg| self.segs.meta(seg)).map(|m| m.fill);
+        !fill
+            .and_then(|fill| fill.checked_add(len))
+            .is_some_and(|end| end <= SEG_SIZE)
+    }
+
+    /// `D0Log::append`, and what the shard keeps of it: the segment it sealed,
+    /// if any, and the number of records waiting for a commit.
+    fn append_d0(&mut self, rec: &D0Record, now: Time) -> Option<(Lsn, Addr)> {
+        let d0 = self.d0.as_mut()?;
+        let before = d0.open_seg();
+        let appended = d0.append(&mut self.segs, rec, now)?;
+        self.d0_unsubmitted += 1;
+        if d0.open_seg() != before {
+            self.stats.segs_opened += 1;
+            self.d0_closing.extend(before);
+            // Its last commit may be over already.
+            self.queue_durable_d0();
+        }
+        Some(appended)
+    }
+
+    /// True when the index can take one more slot for `probe`. The slot is
+    /// taken and given back at once: a durable slot exists only from the
+    /// install on (INV-18).
+    fn index_has_room(&mut self, probe: Probe) -> bool {
+        let held = placeholder();
+        let room = self.index.insert(probe, held, 0, 0).is_ok();
+        if room {
+            self.index.remove(probe, held);
+        }
+        room
+    }
+
+    /// Address of the record of `key` in RAM that a slot of `probe` points at.
+    pub(crate) fn find_in_ram(&self, probe: Probe, key: &[u8]) -> Option<Addr> {
+        self.index
+            .candidates(probe)
+            .iter()
+            .find(|&s| matches!(self.candidate(s, probe.class, key), Candidate::Same { .. }))
+            .map(Slot::addr)
+    }
+
+    /// Ends the durable writes covered by `durable_lsn`, in LSN order: install,
+    /// reply, release of the lock, which runs the requests queued behind it.
+    pub(crate) fn complete_durable(&mut self, durable_lsn: Lsn, now: Time, out: &mut Vec<Action>) {
+        while let Some(&(lsn, id)) = self.committing.front() {
+            // A queued write that runs meanwhile gets an LSN past `durable_lsn`.
+            if lsn > durable_lsn || self.phase == Phase::Stopped {
+                return;
+            }
+            self.committing.pop_front();
+            if let Some(Pending::WriteDur(write)) = self.ops.get_mut(id) {
+                write.committed = true;
+            }
+            self.finish_durable(id, now, out);
+        }
+    }
+
+    /// Steps 3 to 5 of section 9.3 for operation `id`, once it is both
+    /// committed and verified; nothing before that.
+    fn finish_durable(&mut self, id: OpId, now: Time, out: &mut Vec<Action>) {
+        let old = match self.ops.get(id) {
+            Some(Pending::WriteDur(WriteDur {
+                committed: true,
+                verify: Verify::Done { old },
+                ..
+            })) => *old,
+            _ => return,
+        };
+        let Some(Pending::WriteDur(write)) = self.ops.remove(id) else {
+            return;
+        };
+        let new = (!write.is_delete).then_some((write.new_addr, write.span));
+        if self.install(write.probe, old, new).is_err() {
+            // `start_durable` found room, and slots added since took it. The
+            // record is durable, so ERR_FULL would be a lie (INV-6), and so
+            // would OK, as GET would not find it. Stop without an answer:
+            // recovery starts with no cache slot in the index.
+            self.fail("no index slot left for a committed record", out);
+            return;
+        }
+        reply(write.conn, write.req_id, Response::Ok, out);
+        let checked = Checked {
+            h: key_hash_of(self.cfg.hash_seed, Class::Durable, &write.key),
+            class: Class::Durable,
+        };
+        self.release_lock(self.lock_of(checked), now, out);
+    }
+
+    /// Step 4 of section 9.3, or its counterpart for DELETE (section 9.4): the
+    /// slot at `old` takes the address and span `new`, or goes away without
+    /// one; without `old`, a slot is added for `new`. The read counter starts
+    /// at 0. On `Err` nothing has changed.
+    pub(crate) fn install(
+        &mut self,
+        probe: Probe,
+        old: Option<Addr>,
+        new: Option<(Addr, u8)>,
+    ) -> Result<(), IndexFull> {
+        match (old, new) {
+            (Some(old), Some((addr, span))) => {
+                self.index.replace(probe, old, addr, span);
+                // `replace` keeps the old read counter.
+                self.index.set_freq(probe, addr, 0);
+            }
+            (None, Some((addr, span))) => self.index.insert(probe, addr, span, 0)?,
+            (Some(old), None) => {
+                self.index.remove(probe, old);
+            }
+            (None, None) => {}
+        }
+        if let Some((addr, _)) = new {
+            self.raise_live(addr.seg());
+        }
+        if let Some(old) = old {
+            self.lower_live(old.seg());
+        }
+        Ok(())
+    }
+
+    /// Releases a key lock and runs the requests queued behind it, in arrival
+    /// order, until one of them holds the lock again (section 6.3).
+    fn release_lock(&mut self, lock: u64, now: Time, out: &mut Vec<Action>) {
+        let mut waiting = self.locks.release(lock);
+        while let Some(id) = waiting.pop_front() {
+            let Some(Pending::Queued(req)) = self.ops.remove(id) else {
+                continue;
+            };
+            match self.check_op(&req.op) {
+                Ok(checked) => self.start(checked, req, now, out),
+                // Not reached: the request passed the same checks on arrival.
+                Err(resp) => reply(req.conn, req.req_id, resp, out),
+            }
+            if self.locks.is_held(lock) {
+                self.locks.requeue(lock, waiting);
+                return;
+            }
+        }
+    }
+
+    /// The connection `conn` is gone: its waiting operations run to their end
+    /// without a reply (section 9.5).
+    pub(crate) fn forget_conn(&mut self, conn: u64) {
+        for op in self.ops.iter_mut() {
+            let of_op = match op {
+                Pending::Queued(req) => &mut req.conn,
+                Pending::GetCold { conn, .. } => conn,
+                Pending::WriteDur(write) => &mut write.conn,
+                Pending::Replay { .. } => continue,
+            };
+            if *of_op == Some(conn) {
+                *of_op = None;
+            }
+        }
+    }
+
     /// True when `append_new` finds room for a record of `len` bytes: it fits
     /// in the open `RAM_NEW` segment, or a RAM segment is free. Changes nothing.
     fn has_room(&self, len: u32) -> bool {
@@ -448,10 +988,20 @@ impl Shard {
     }
 }
 
-/// Address of a new slot until its record is written (`put_cache`): offset
-/// `SEG_SIZE - REC_ALIGN`, where no record can start because every record is
-/// longer than `REC_ALIGN` bytes, in segment 0, which no RAM segment operation
-/// touches. So no slot and no record ever has this address.
+/// Emits a reply, unless the connection has closed (`conn` is `None`).
+fn reply(conn: Option<u64>, req_id: u32, resp: Response, out: &mut Vec<Action>) {
+    if let Some(conn) = conn {
+        out.push(Action::Reply { conn, req_id, resp });
+    }
+}
+
+/// Address of a new slot until its record is written (`put_cache`), and of the
+/// slot `index_has_room` takes and gives back: offset `SEG_SIZE - REC_ALIGN` of
+/// segment 0. In a store with a file segment 0 is a real segment, so it is the
+/// offset alone that keeps the address apart: a record is longer than
+/// `REC_ALIGN` bytes and ends within its segment, so none starts there, and no
+/// other slot ever has this address. The slot never outlives the call that
+/// added it, and nothing in between reads a record through it.
 fn placeholder() -> Addr {
     // Both parts are in range; `NONE` is never returned.
     Addr::new(SegId(0), SEG_SIZE - REC_ALIGN).unwrap_or(Addr::NONE)
@@ -1064,7 +1614,7 @@ mod tests {
 
     // Acceptance 9.
     #[test]
-    fn stats_counts_and_lists_stage2_names_in_order() {
+    fn stats_counts_and_lists_names_in_order() {
         let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
         assert_eq!(rig.put(b"key", b"value", 0), Response::Ok);
         assert_eq!(rig.get(b"key"), Response::Value(b"value".to_vec()));
@@ -1088,18 +1638,34 @@ mod tests {
             names,
             [
                 "get_cache",
+                "get_durable",
                 "put_cache",
+                "put_durable",
                 "delete_cache",
+                "delete_durable",
                 "hit_ram_cache",
+                "hit_ram_durable",
                 "miss_cache",
+                "miss_durable",
                 "client_bytes_cache",
+                "client_bytes_durable",
+                "ssd_bytes_d0",
+                "ssd_bytes_ckpt",
+                "segs_opened",
+                "segs_freed",
+                "segs_free",
                 "ram_segs_used",
+                "full_ssd",
                 "ram_drop_cold",
                 "ram_drop_expired",
                 "ram_to_hot",
+                "commits",
+                "commit_records",
+                "commit_pad_bytes",
                 "index_used_slots",
                 "index_overflow_buckets",
                 "index_bytes",
+                "recover_replayed",
             ]
         );
         let get = |n: &str| lines.iter().find(|l| l.0 == n).expect("listed").1;
@@ -1292,8 +1858,8 @@ mod tests {
     }
 
     // The address a new slot holds until its record is written can never be
-    // the address of a record: no record fits at that offset, and segment 0 is
-    // not a RAM segment.
+    // the address of a record: no record fits at that offset. Segment 0 is a
+    // real segment in a store with a file, so only the offset tells.
     #[test]
     fn placeholder_is_never_a_record_address() {
         let p = placeholder();
@@ -1559,5 +2125,780 @@ mod tests {
         let id = OpId { index: 1, gen: 2 };
         locks.queues.entry(base).or_default().push_back(id);
         assert_eq!(locks.queues[&base].front(), Some(&id));
+    }
+}
+
+/// The durable group: T-3.3. The test feeds `WriteDone` and `SyncDone` itself.
+#[cfg(test)]
+mod durable_tests {
+    use super::*;
+    use crate::api::{Event, IoError};
+    use crate::consts::{BLOCK, RAM_FREE_MIN, RAM_SEGS_MIN_SSD, SEG_HDR};
+    use crate::record::{walk_segment, WalkStop};
+    use crate::segtab::SegImage;
+    use crate::shard::testkit::*;
+
+    fn value_of(text: &str) -> Response {
+        Response::Value(text.as_bytes().to_vec())
+    }
+
+    fn cput(key: &[u8], value: &[u8]) -> Op {
+        Op::Put {
+            class: Class::Cache,
+            key: key.to_vec(),
+            value: value.to_vec(),
+            ttl_s: 0,
+        }
+    }
+
+    fn cget(key: &[u8]) -> Op {
+        Op::Get {
+            class: Class::Cache,
+            key: key.to_vec(),
+        }
+    }
+
+    /// The records of the D0 segments with an image, in segment order:
+    /// (lsn, epoch, tombstone, expire_at, key).
+    fn d0_records(rig: &D0Rig) -> Vec<(Lsn, u32, bool, u32, Vec<u8>)> {
+        let mut found = Vec::new();
+        for seg in rig.shard.segs.ssd_ids_in_use() {
+            let meta = rig.shard.segs.meta(seg).expect("in use");
+            let Some(image) = &meta.image else { continue };
+            let crc = rig.shard.segs.record_crc();
+            let stop = walk_segment(image.bytes(), SEG_HDR, crc, |_, r| {
+                found.push((r.lsn, r.epoch, r.tombstone, r.expire_at, r.key.to_vec()));
+                true
+            });
+            assert_eq!(stop, WalkStop::End);
+        }
+        found
+    }
+
+    /// Takes free SSD segments away until `left` remain.
+    fn leave_free(rig: &mut D0Rig, left: u32) {
+        while rig.shard.segs.ssd_free() > left {
+            rig.shard.segs.reserve_ssd(Stream::Ckpt).expect("free");
+        }
+    }
+
+    /// Both epochs a segment header can take are the shard's (review T-3.1).
+    fn assert_one_epoch(rig: &mut D0Rig) {
+        assert_eq!(rig.shard.epoch, EPOCH);
+        let seg = rig.shard.segs.alloc_ram(Stream::RamNew, rig.now);
+        let Some(seg) = seg else { return };
+        let image = rig.shard.segs.meta(seg).and_then(|m| m.image.as_ref());
+        let header = crate::record::decode_seg_header(image.expect("image").bytes());
+        assert_eq!(header.map(|h| h.epoch), Ok(EPOCH));
+        rig.shard.segs.free_ram(seg);
+    }
+
+    // Acceptance 1.
+    #[test]
+    fn put_is_answered_once_and_only_after_sync_done() {
+        let mut rig = D0Rig::new();
+        let id = rig.send(dput(b"k", b"v", 0));
+        assert!(rig.replies.is_empty());
+        assert!(rig.io.is_empty(), "handle alone starts no commit");
+        rig.tick();
+        assert!(matches!(rig.io.front(), Some(Io::Write { .. })));
+        assert!(rig.replies.is_empty());
+        // No slot before the commit is over (INV-18).
+        assert_eq!(rig.shard.index.used_slots(), 0);
+        assert!(rig.step(), "WriteDone");
+        assert!(matches!(rig.io.front(), Some(Io::Sync { .. })));
+        assert!(rig.replies.is_empty());
+        assert_eq!(rig.shard.index.used_slots(), 0);
+        assert!(rig.step(), "SyncDone");
+        assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+        assert_eq!(rig.shard.index.used_slots(), 1);
+        assert!(!rig.step());
+        assert!(rig.replies.is_empty());
+        assert_eq!(rig.req(dget(b"k")), value_of("v"));
+        assert!(rig.shard.ops.is_empty() && rig.shard.locks.queues.is_empty());
+    }
+
+    // Acceptance 2, and the order of a longer queue with writes in it.
+    #[test]
+    fn requests_on_a_held_key_wait_and_run_in_arrival_order() {
+        let mut rig = D0Rig::new();
+        let a = rig.send(dput(b"k", b"one", 0));
+        rig.tick();
+        let b = rig.send(dget(b"k"));
+        let c = rig.send_on(CONN + 1, dput(b"k", b"two", 0));
+        let d = rig.send(dget(b"k"));
+        let e = rig.send(ddel(b"k"));
+        let f = rig.send(dget(b"k"));
+        let g = rig.send(dput(b"k", b"three", 0));
+        let h = rig.send(dget(b"k"));
+        assert!(rig.replies.is_empty());
+        assert_eq!(rig.next_lsn(), 2, "a queued write has no LSN yet");
+        // A request on another key does not wait.
+        let other = rig.send(dget(b"other"));
+        assert_eq!(rig.take_replies(), [(other, Response::NotFound)]);
+        rig.step();
+        rig.step();
+        // The first commit: the PUT, then the GET behind it, no further.
+        assert_eq!(
+            rig.take_replies(),
+            [(a, Response::Ok), (b, value_of("one"))]
+        );
+        rig.settle();
+        assert_eq!(
+            rig.take_replies(),
+            [
+                (c, Response::Ok),
+                (d, value_of("two")),
+                (e, Response::Ok),
+                (f, Response::NotFound),
+                (g, Response::Ok),
+                (h, value_of("three")),
+            ]
+        );
+        assert!(rig.shard.ops.is_empty() && rig.shard.locks.queues.is_empty());
+    }
+
+    // Acceptance 3.
+    #[test]
+    fn two_puts_on_a_key_leave_the_second_value_and_one_slot() {
+        let mut rig = D0Rig::new();
+        let a = rig.send(dput(b"k", b"first", 0));
+        let b = rig.send(dput(b"k", b"second", 0));
+        rig.settle();
+        assert_eq!(rig.take_replies(), [(a, Response::Ok), (b, Response::Ok)]);
+        assert_eq!(rig.req(dget(b"k")), value_of("second"));
+        assert_eq!(rig.shard.index.used_slots(), 1);
+        let live = rig.shard.segs.meta(SegId(0)).expect("open").rec_live;
+        assert_eq!(live, 1);
+    }
+
+    // The install puts the read counter back to 0.
+    #[test]
+    fn install_resets_freq() {
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(b"k", b"1", 0)), Response::Ok);
+        assert_eq!(rig.req(dget(b"k")), value_of("1"));
+        let probe = probe_of(key_hash_of(SEED, Class::Durable, b"k"), Class::Durable);
+        let freq = |rig: &D0Rig| {
+            rig.shard
+                .index
+                .candidates(probe)
+                .iter()
+                .next()
+                .map(Slot::freq)
+        };
+        assert_eq!(freq(&rig), Some(1));
+        // Not even a hit in the "recently evicted" filter counts here.
+        rig.shard
+            .ghost
+            .insert(key_hash_of(SEED, Class::Durable, b"k"));
+        assert_eq!(rig.req(dput(b"k", b"2", 0)), Response::Ok);
+        assert_eq!(freq(&rig), Some(0));
+    }
+
+    // Acceptance 4, and what arrives during a commit goes in the next one.
+    #[test]
+    fn puts_of_different_keys_share_a_commit() {
+        let mut rig = D0Rig::new();
+        for k in [b"a", b"b", b"c"] {
+            rig.send(dput(k, b"v", 0));
+        }
+        rig.tick();
+        assert_eq!(rig.io.len(), 1, "one Write");
+        let late = rig.send(dput(b"d", b"v", 0));
+        rig.tick();
+        assert_eq!(rig.io.len(), 1, "one commit at a time");
+        assert_eq!(rig.shard.stats.commits, 1);
+        assert_eq!(rig.shard.stats.commit_records, 3);
+        rig.step();
+        // The next commit starts within the `handle` of `SyncDone`.
+        let Some(Io::Sync { io, covers }) = rig.io.pop_front() else {
+            panic!("no Sync");
+        };
+        rig.disk.unsynced.retain(|b| !covers.contains(b));
+        rig.event(Event::SyncDone { io, result: Ok(()) });
+        assert_eq!(rig.take_replies().len(), 3);
+        assert_eq!(rig.io.len(), 1);
+        assert_eq!(rig.shard.stats.commits, 2);
+        rig.settle();
+        assert_eq!(rig.take_replies(), [(late, Response::Ok)]);
+        assert_eq!(rig.shard.stats.commit_records, 4);
+    }
+
+    // Acceptance 5 and 6.
+    #[test]
+    fn delete_is_logged_and_ok_whether_or_not_the_key_exists() {
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(b"k", b"v", 0)), Response::Ok);
+        assert_eq!(rig.req(ddel(b"k")), Response::Ok);
+        assert_eq!(rig.req(dget(b"k")), Response::NotFound);
+        assert_eq!(rig.req(ddel(b"never")), Response::Ok);
+        assert_eq!(
+            d0_records(&rig),
+            [
+                (1, EPOCH, false, 0, b"k".to_vec()),
+                (2, EPOCH, true, 0, b"k".to_vec()),
+                (3, EPOCH, true, 0, b"never".to_vec()),
+            ]
+        );
+        assert_eq!(rig.shard.index.used_slots(), 0);
+        let stats = &rig.shard.stats;
+        assert_eq!((stats.put_durable, stats.delete_durable), (1, 2));
+        assert_eq!((stats.get_durable, stats.miss_durable), (1, 1));
+        assert_eq!(rig.shard.segs.meta(SegId(0)).expect("open").rec_live, 0);
+    }
+
+    // Acceptance 7, and a cache command does not wait for a durable one.
+    #[test]
+    fn the_groups_are_two_name_spaces_with_their_own_locks() {
+        let mut rig = D0Rig::new();
+        let d = rig.send(dput(b"k", b"durable", 0));
+        rig.tick();
+        let c = rig.send(cput(b"k", b"cache"));
+        let g = rig.send(cget(b"k"));
+        assert_eq!(
+            rig.take_replies(),
+            [(c, Response::Ok), (g, value_of("cache"))]
+        );
+        rig.settle();
+        assert_eq!(rig.take_replies(), [(d, Response::Ok)]);
+        assert_eq!(rig.req(dget(b"k")), value_of("durable"));
+        assert_eq!(rig.req(cget(b"k")), value_of("cache"));
+        // The cache record carries the epoch of the run.
+        let probe = probe_of(key_hash_of(SEED, Class::Cache, b"k"), Class::Cache);
+        let slot = rig
+            .shard
+            .index
+            .candidates(probe)
+            .iter()
+            .next()
+            .expect("slot");
+        let rec = rig
+            .shard
+            .segs
+            .read(slot.addr())
+            .expect("image")
+            .expect("valid");
+        assert_eq!(rec.epoch, EPOCH);
+        // Deleting one leaves the other.
+        assert_eq!(rig.req(ddel(b"k")), Response::Ok);
+        assert_eq!(rig.req(cget(b"k")), value_of("cache"));
+    }
+
+    // Acceptance 8, for a waiting write and for a queued one.
+    #[test]
+    fn a_closed_connection_gets_no_reply_but_its_writes_go_through() {
+        let mut rig = D0Rig::new();
+        rig.send_on(8, dput(b"k", b"one", 0));
+        rig.send_on(8, dput(b"k", b"two", 0));
+        let other = rig.send_on(9, dput(b"j", b"kept", 0));
+        rig.tick();
+        rig.event(Event::ConnClosed { conn: 8 });
+        rig.settle();
+        assert_eq!(rig.take_replies(), [(other, Response::Ok)]);
+        assert_eq!(rig.req(dget(b"k")), value_of("two"));
+        assert_eq!(rig.shard.stats.put_durable, 3);
+    }
+
+    // Acceptance 9.
+    #[test]
+    fn free_segments_at_the_reserve_refuse_durable_writes() {
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(b"k", b"v", 0)), Response::Ok);
+        let put_level = rig.shard.segs.reserve_put();
+        assert_eq!(put_level, 10);
+        leave_free(&mut rig, put_level + 1);
+        assert_eq!(rig.req(dput(b"k", b"w", 0)), Response::Ok);
+        assert_eq!(rig.shard.stats.full_ssd, 0);
+        leave_free(&mut rig, put_level);
+        let lsn = rig.next_lsn();
+        // Refused within `handle`.
+        let id = rig.send(dput(b"k", b"x", 0));
+        assert_eq!(rig.take_replies(), [(id, Response::ErrFull)]);
+        assert_eq!(rig.next_lsn(), lsn);
+        assert_eq!(d0_records(&rig).len(), 2);
+        assert_eq!(rig.shard.stats.full_ssd, 1);
+        assert_eq!(rig.shard.stats.put_durable, 2);
+        assert!(rig.shard.locks.queues.is_empty());
+        assert_eq!(rig.req(dget(b"k")), value_of("w"));
+        assert_eq!(rig.req(ddel(b"k")), Response::Ok);
+        leave_free(&mut rig, put_level - 1);
+        assert_eq!(rig.req(ddel(b"k")), Response::Ok);
+        assert_eq!(rig.shard.stats.full_ssd, 1);
+        let lsn = rig.next_lsn();
+        assert_eq!(rig.shard.segs.reserve_delete(), put_level - 2);
+        leave_free(&mut rig, put_level - 2);
+        assert_eq!(rig.req(ddel(b"k")), Response::ErrFull);
+        assert_eq!(rig.next_lsn(), lsn);
+        assert_eq!(rig.shard.stats.full_ssd, 2);
+        assert_eq!(rig.shard.stats.delete_durable, 2);
+        assert!(rig.shard.locks.queues.is_empty());
+        assert_eq!(rig.req(dget(b"k")), Response::NotFound);
+    }
+
+    // The threshold applies when the write starts, not when it arrives, and a
+    // refusal in the queue lets the next request run.
+    #[test]
+    fn a_queued_write_is_refused_when_its_turn_comes() {
+        let mut rig = D0Rig::new();
+        let a = rig.send(dput(b"k", b"one", 0));
+        let b = rig.send(dput(b"k", b"two", 0));
+        let c = rig.send(dget(b"k"));
+        rig.tick();
+        let level = rig.shard.segs.reserve_put();
+        leave_free(&mut rig, level);
+        rig.settle();
+        assert_eq!(
+            rig.take_replies(),
+            [
+                (a, Response::Ok),
+                (b, Response::ErrFull),
+                (c, value_of("one"))
+            ]
+        );
+        assert!(rig.shard.ops.is_empty() && rig.shard.locks.queues.is_empty());
+    }
+
+    // Acceptance 10.
+    #[test]
+    fn ttl_expires() {
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(b"k", b"v", 5)), Response::Ok);
+        rig.now = at(1004);
+        assert_eq!(rig.req(dget(b"k")), value_of("v"));
+        rig.now = at(1005);
+        assert_eq!(rig.req(dget(b"k")), Response::NotFound);
+        // The slot went with it.
+        assert_eq!(rig.shard.index.used_slots(), 0);
+    }
+
+    // Acceptance 11.
+    #[test]
+    fn ram_full_of_d0_images_refuses_only_writes_that_need_a_segment() {
+        let mut rig = D0Rig::new();
+        rig.unchecked = true;
+        let big = vec![7u8; VAL_MAX];
+        let mut i = 0u32;
+        let refused = loop {
+            let key = format!("key{i:05}");
+            // The room left in the open segment is looked at before the PUT.
+            let lsn = rig.next_lsn();
+            match rig.req(dput(key.as_bytes(), &big, 0)) {
+                Response::Ok => i += 1,
+                Response::ErrFull => {
+                    assert_eq!(rig.next_lsn(), lsn);
+                    break key;
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(rig.shard.segs.ram_used(), RAM_SEGS_MIN_SSD);
+        assert!(rig.shard.segs.ssd_free() > rig.shard.segs.reserve_put());
+        assert_eq!(rig.shard.stats.full_ssd, 0, "not for lack of SSD");
+        assert!(rig.shard.locks.queues.is_empty() && rig.shard.ops.is_empty());
+        rig.unchecked = false;
+        assert_eq!(rig.req(dget(refused.as_bytes())), Response::NotFound);
+        assert_eq!(rig.req(cput(b"cache", b"v")), Response::ErrFull);
+        // What is left of the open segment still takes a small record.
+        assert_eq!(rig.req(ddel(refused.as_bytes())), Response::Ok);
+        assert_one_epoch(&mut rig);
+    }
+
+    // RAM full of cache records: the PUT that needs a segment evicts one
+    // (section 8.1), and the cache PUTs before left no placeholder in segment 0.
+    #[test]
+    fn a_durable_put_takes_ram_from_the_cache() {
+        let mut rig = D0Rig::new();
+        rig.unchecked = true;
+        let big = vec![7u8; VAL_MAX];
+        let mut i = 0u32;
+        // No tick, so nothing is evicted ahead of need.
+        while rig.shard.segs.ram_free() > 0 {
+            rig.send(cput(format!("c{i}").as_bytes(), &big));
+            i += 1;
+        }
+        rig.take_replies();
+        let before = rig.shard.index.used_slots();
+        let id = rig.send(dput(b"k", b"v", 0));
+        assert_eq!(rig.shard.segs.ram_free(), 0);
+        assert!(rig.shard.index.used_slots() < before);
+        rig.unchecked = false;
+        rig.settle();
+        assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+        assert_eq!(rig.req(dget(b"k")), value_of("v"));
+        rig.shard
+            .index
+            .for_each_slot(|_, s| assert_ne!(s.addr(), placeholder()));
+    }
+
+    // Acceptance 12.
+    #[test]
+    fn the_deadline_counts_from_the_arrival_not_from_the_run() {
+        let mut rig = D0Rig::new();
+        rig.now = at(1000);
+        rig.send(dput(b"k", b"one", 0));
+        rig.tick();
+        rig.send(dput(b"k", b"two", 10));
+        rig.now = at(1100);
+        rig.settle();
+        assert_eq!(rig.take_replies().len(), 2);
+        let recs = d0_records(&rig);
+        assert_eq!((recs[1].0, recs[1].3), (2, 1010));
+        rig.now = at(1101);
+        assert_eq!(rig.req(dget(b"k")), Response::NotFound);
+    }
+
+    // The deadline uses store time, and a queued GET the time of its reply.
+    #[test]
+    fn a_queued_get_checks_the_deadline_when_it_is_answered() {
+        let mut rig = D0Rig::new();
+        rig.now = at(2000);
+        assert_eq!(rig.req(dget(b"k")), Response::NotFound);
+        rig.now = at(1500); // The clock goes back; store time does not.
+        rig.send(dput(b"k", b"v", 10));
+        let get = rig.send(dget(b"k"));
+        rig.tick();
+        rig.now = at(2010);
+        rig.settle();
+        assert_eq!(rig.take_replies()[1], (get, Response::NotFound));
+        assert_eq!(d0_records(&rig)[0].3, 2010);
+    }
+
+    // Acceptance 13.
+    #[test]
+    fn shutdown_finishes_what_arrived_before_it() {
+        let mut rig = D0Rig::new();
+        let put = rig.send(dput(b"k", b"v", 0));
+        rig.tick();
+        let get = rig.send(dget(b"k"));
+        // A write that is not even in a commit yet, and one still queued.
+        let late = rig.send(dput(b"j", b"w", 0));
+        let queued = rig.send(ddel(b"j"));
+        rig.event(Event::Shutdown);
+        assert_eq!(rig.shard.phase(), Phase::Draining);
+        let refused = rig.send(dget(b"k"));
+        assert_eq!(rig.take_replies(), [(refused, Response::ErrShuttingDown)]);
+        rig.event(Event::Shutdown);
+        rig.step();
+        assert!(rig.others.is_empty(), "{:?}", rig.others);
+        rig.step();
+        assert_eq!(
+            rig.take_replies(),
+            [(put, Response::Ok), (get, value_of("v"))]
+        );
+        assert_eq!(rig.shard.phase(), Phase::Draining);
+        rig.settle();
+        assert_eq!(
+            rig.take_replies(),
+            [(late, Response::Ok), (queued, Response::Ok)]
+        );
+        assert!(matches!(rig.others.as_slice(), [Action::Stopped]));
+        assert_eq!(rig.shard.phase(), Phase::Stopped);
+        rig.event(Event::Shutdown);
+        rig.tick();
+        assert_eq!(rig.others.len(), 1);
+    }
+
+    // With nothing waiting, `Shutdown` stops the shard at once.
+    #[test]
+    fn shutdown_of_an_idle_shard_is_immediate() {
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(b"k", b"v", 0)), Response::Ok);
+        rig.event(Event::Shutdown);
+        assert!(matches!(rig.others.as_slice(), [Action::Stopped]));
+    }
+
+    // Acceptance 14, and a completion of the wrong kind.
+    #[test]
+    fn a_failed_write_or_sync_is_fatal() {
+        for (steps, wrong_kind) in [(0, false), (1, false), (0, true), (1, true)] {
+            let mut rig = D0Rig::new();
+            rig.send(dput(b"k", b"v", 0));
+            rig.send(dget(b"k"));
+            rig.tick();
+            for _ in 0..steps {
+                rig.step();
+            }
+            let result = if wrong_kind {
+                Ok(())
+            } else {
+                Err(IoError::Os(5))
+            };
+            let ev = match rig.io.pop_front() {
+                Some(Io::Write { io, .. }) if !wrong_kind => Event::WriteDone { io, result },
+                Some(Io::Sync { io, .. }) if wrong_kind => Event::WriteDone { io, result },
+                Some(Io::Write { io, .. } | Io::Sync { io, .. }) => Event::SyncDone { io, result },
+                None => panic!("no I/O after {steps} steps"),
+            };
+            rig.unchecked = true;
+            rig.event(ev);
+            assert!(
+                matches!(rig.others.as_slice(), [Action::Fatal { .. }]),
+                "{:?}",
+                rig.others
+            );
+            assert_eq!(rig.shard.phase(), Phase::Stopped);
+            rig.send(dget(b"k"));
+            rig.settle();
+            assert!(rig.replies.is_empty(), "{:?}", rig.replies);
+            assert_eq!(rig.others.len(), 1);
+        }
+    }
+
+    // Completions of ids the shard does not wait for change nothing.
+    #[test]
+    fn unknown_completions_are_ignored() {
+        let mut rig = D0Rig::new();
+        let id = rig.send(dput(b"k", b"v", 0));
+        rig.tick();
+        for result in [Ok(()), Err(IoError::Os(5))] {
+            let io = crate::api::IoId(999);
+            rig.event(Event::SyncDone {
+                io,
+                result: result.clone(),
+            });
+            rig.event(Event::WriteDone { io, result });
+        }
+        assert!(rig.replies.is_empty() && rig.others.is_empty());
+        rig.settle();
+        assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+    }
+
+    // Acceptance 15.
+    #[test]
+    fn durable_d0_images_wait_in_the_new_area_and_are_never_evicted() {
+        let mut rig = D0Rig::new();
+        rig.unchecked = true;
+        let big = vec![3u8; VAL_MAX];
+        let mut keys = Vec::new();
+        while rig.shard.new_area.is_empty() {
+            let key = format!("d{:04}", keys.len());
+            assert_eq!(rig.req(dput(key.as_bytes(), &big, 0)), Response::Ok);
+            keys.push(key);
+        }
+        assert_eq!(rig.shard.new_area.ids(), [SegId(0)]);
+        let frozen = |rig: &D0Rig| {
+            let image = rig.shard.segs.meta(SegId(0)).and_then(|m| m.image.clone());
+            matches!(image, Some(SegImage::Frozen(_)))
+        };
+        assert!(frozen(&rig));
+        rig.check();
+        for i in 0..6000u32 {
+            assert_eq!(
+                rig.req(cput(format!("c{i:05}").as_bytes(), &big)),
+                Response::Ok
+            );
+        }
+        assert!(rig.shard.stats.ram_drop_cold > 0, "nothing was evicted");
+        assert!(rig.shard.segs.ram_free() >= RAM_FREE_MIN);
+        assert!(rig.shard.new_area.ids().contains(&SegId(0)));
+        assert!(frozen(&rig));
+        rig.check();
+        for key in &keys {
+            assert_eq!(
+                rig.req(dget(key.as_bytes())),
+                Response::Value(big.clone()),
+                "{key}"
+            );
+        }
+        rig.check();
+    }
+
+    // Section 10.3: a sealed segment waits for the sync that covers its end,
+    // unless its last commit was over before it was sealed.
+    #[test]
+    fn a_sealed_segment_joins_the_new_area_once_durable() {
+        let mut rig = D0Rig::new();
+        let big = vec![3u8; VAL_MAX];
+        let mut i = 0u32;
+        // One batch over two segments: segment 0 is sealed before any commit.
+        while rig.shard.d0.as_ref().and_then(|d| d.open_seg()) != Some(SegId(1)) {
+            rig.send(dput(format!("a{i}").as_bytes(), &big, 0));
+            i += 1;
+        }
+        assert_eq!(rig.shard.d0_closing, [SegId(0)]);
+        rig.tick();
+        assert_eq!(rig.io.len(), 2, "two Writes");
+        rig.step();
+        rig.step();
+        assert!(rig.shard.new_area.is_empty());
+        rig.step();
+        assert_eq!(rig.shard.new_area.ids(), [SegId(0)]);
+        assert!(rig.shard.d0_closing.is_empty());
+        assert_eq!(rig.take_replies().len(), i as usize);
+        // Segment 1 is durable to its last byte when a record that does not
+        // fit seals it.
+        while rig.shard.d0.as_ref().and_then(|d| d.open_seg()) == Some(SegId(1)) {
+            rig.settle();
+            rig.send(dput(format!("a{i}").as_bytes(), &big, 0));
+            i += 1;
+        }
+        assert_eq!(rig.shard.new_area.ids(), [SegId(0), SegId(1)]);
+        assert!(rig.shard.d0_closing.is_empty());
+        rig.settle();
+        assert_eq!(rig.shard.stats.segs_opened, 3);
+    }
+
+    // The new area with D0 images only counts as empty: no eviction to run, no
+    // `WakeAt` for ever. Its length still counts towards the quota.
+    #[test]
+    fn a_new_area_of_d0_images_only_is_empty_for_eviction() {
+        let mut rig = D0Rig::new();
+        rig.unchecked = true;
+        let big = vec![3u8; VAL_MAX];
+        let mut i = 0u32;
+        while rig.shard.segs.ram_free() >= RAM_FREE_MIN {
+            assert_eq!(
+                rig.req(dput(format!("d{i}").as_bytes(), &big, 0)),
+                Response::Ok
+            );
+            i += 1;
+        }
+        let mut out = Vec::new();
+        rig.shard.tick(rig.now, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        assert!(!rig.shard.eviction_pending());
+        assert_eq!(rig.shard.urgent_victim(), None);
+        rig.check();
+    }
+
+    // Acceptance 16.
+    #[test]
+    fn stats_count_the_durable_group() {
+        let mut rig = D0Rig::new();
+        rig.send(dput(b"key", b"value", 0));
+        rig.tick();
+        let Some(Io::Write { data, .. }) = rig.io.front() else {
+            panic!("no Write");
+        };
+        let written = data.len() as u64;
+        rig.settle();
+        rig.take_replies();
+        assert_eq!(rig.req(dget(b"key")), value_of("value"));
+        let Response::Stats(text) = rig.req(Op::Stats) else {
+            panic!("no text");
+        };
+        let get = |name: &str| -> u64 {
+            let line = text
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{name}=")));
+            line.expect(name).parse().expect("decimal")
+        };
+        assert_eq!(get("put_durable"), 1);
+        assert_eq!(get("commits"), 1);
+        assert_eq!(get("commit_records"), 1);
+        assert_eq!(get("ssd_bytes_d0"), written);
+        assert_eq!(written, u64::from(BLOCK));
+        let rec = u64::from(encoded_len(3, 5, false));
+        let header = u64::from(SEG_HDR);
+        assert_eq!(get("commit_pad_bytes"), written - header - rec);
+        assert_eq!(get("client_bytes_durable"), 8);
+        assert_eq!(get("hit_ram_durable"), 1);
+        assert_eq!(get("get_durable"), 1);
+        assert_eq!(get("segs_opened"), 1);
+        assert_eq!(get("segs_freed"), 0);
+        assert_eq!(get("segs_free"), u64::from(SSD_SEGS) - 2);
+        assert_eq!((get("put_cache"), get("get_cache")), (0, 0));
+        // The second commit has no segment header in it.
+        assert_eq!(rig.req(dput(b"key", b"value", 0)), Response::Ok);
+        assert_eq!(
+            rig.shard.stats.commit_pad_bytes,
+            2 * u64::from(BLOCK) - header - 2 * rec
+        );
+    }
+
+    /// A rig whose index holds seven slots in all.
+    fn tiny_index() -> D0Rig {
+        let mut c = cfg(RAM_SEGS_MIN_SSD);
+        c.nbuckets = 1;
+        let mut rig = D0Rig::with(c, SSD_SEGS);
+        rig.shard.index.limit_overflow_for_test(0);
+        rig
+    }
+
+    // D-22 for the durable group: with no slot left the PUT is refused before
+    // its record is in the log, so recovery cannot bring it back (INV-6).
+    #[test]
+    fn a_full_index_refuses_the_put_before_the_append() {
+        let mut rig = tiny_index();
+        for k in 0..7u8 {
+            assert_eq!(rig.req(dput(&[k], b"v", 0)), Response::Ok);
+        }
+        let lsn = rig.next_lsn();
+        assert_eq!(rig.req(dput(b"new", b"v", 0)), Response::ErrFull);
+        assert_eq!(rig.next_lsn(), lsn);
+        assert!(rig.shard.locks.queues.is_empty());
+        assert_eq!(rig.shard.stats.full_ssd, 0);
+        // An overwrite and a DELETE need no slot.
+        assert_eq!(rig.req(dput(&[3], b"w", 0)), Response::Ok);
+        assert_eq!(rig.req(ddel(&[4])), Response::Ok);
+        assert_eq!(rig.req(dput(b"new", b"v", 0)), Response::Ok);
+    }
+
+    // The last slot can go to another write while the commit runs. The record is
+    // then durable: neither OK nor ERR_FULL is true, so the shard stops.
+    #[test]
+    fn a_slot_lost_during_the_commit_is_fatal_and_not_a_false_reply() {
+        let mut rig = tiny_index();
+        for k in 0..6u8 {
+            assert_eq!(rig.req(dput(&[k], b"v", 0)), Response::Ok);
+        }
+        let a = rig.send(dput(b"a", b"v", 0));
+        rig.send(dput(b"b", b"v", 0));
+        rig.unchecked = true;
+        rig.settle();
+        assert_eq!(rig.take_replies(), [(a, Response::Ok)]);
+        assert!(matches!(rig.others.as_slice(), [Action::Fatal { .. }]));
+        assert!(rig.io.is_empty());
+    }
+
+    // Two keys with the same bucket and tag share a lock but not a record.
+    #[test]
+    fn keys_with_the_same_tag_do_not_replace_each_other() {
+        let mut c = cfg(RAM_SEGS_MIN_SSD);
+        c.nbuckets = 1;
+        let mut seen: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+        let mut i = 0u32;
+        let (a, b) = loop {
+            let key = format!("key-{i}").into_bytes();
+            let tag = key_hash_of(SEED, Class::Durable, &key).tag();
+            if let Some(first) = seen.insert(tag, key.clone()) {
+                break (first, key);
+            }
+            i += 1;
+        };
+        let mut rig = D0Rig::with(c, SSD_SEGS);
+        rig.send(dput(&a, b"va", 0));
+        rig.send(dput(&b, b"vb", 0));
+        assert_eq!(rig.next_lsn(), 2, "the second waits for the lock");
+        rig.settle();
+        rig.take_replies();
+        assert_eq!(rig.req(dget(&a)), value_of("va"));
+        assert_eq!(rig.req(dget(&b)), value_of("vb"));
+        assert_eq!(rig.req(ddel(&a)), Response::Ok);
+        assert_eq!(rig.req(dget(&a)), Response::NotFound);
+        assert_eq!(rig.req(dget(&b)), value_of("vb"));
+    }
+
+    #[test]
+    fn op_table_ids_are_not_reused() {
+        let mut t = OpTable::new();
+        let queued = || {
+            Pending::Queued(Request {
+                conn: None,
+                req_id: 0,
+                op: Op::Stats,
+                arrived: at(0),
+            })
+        };
+        let a = t.insert(queued());
+        let b = t.insert(queued());
+        assert_eq!(t.len(), 2);
+        assert!(t.remove(a).is_some());
+        assert!(t.remove(a).is_none() && t.get(a).is_none());
+        let c = t.insert(queued());
+        assert_ne!(a, c);
+        assert!(t.get_mut(a).is_none() && t.get(b).is_some() && t.get(c).is_some());
+        assert_eq!(t.iter().count(), 2);
     }
 }

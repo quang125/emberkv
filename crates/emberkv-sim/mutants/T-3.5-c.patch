@@ -1,0 +1,23 @@
+# scenario: durable-basic
+# seeds: 1000
+# expect: INV-1, INV-6, INV-11, INV-19
+diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recover.rs
+index b332c62..5103d38 100644
+--- a/crates/emberkv-core/src/recover.rs
++++ b/crates/emberkv-core/src/recover.rs
+@@ -382,5 +382,14 @@ impl Shard {
+                         break;
+                     }
+-                    r.at = r.at.next_multiple_of(BLOCK);
++                    let at = r.at as usize;
++                    let skip = image_of(&self.segs, r.seg)
++                        .and_then(|image| image.get(at + 4..at + 8))
++                        .and_then(|b| <[u8; 4]>::try_from(b).ok())
++                        .map_or(0, u32::from_le_bytes);
++                    r.at = if skip >= 40 && skip % 8 == 0 && skip <= SEG_SIZE - r.at {
++                        r.at + skip
++                    } else {
++                        r.at.next_multiple_of(BLOCK)
++                    };
+                 }
+             }
