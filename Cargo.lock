@@ -72,6 +72,7 @@ name = "emberkv-server"
 version = "0.1.0"
 dependencies = [
  "emberkv-buf",
+ "emberkv-client",
  "emberkv-core",
  "emberkv-proto",
  "emberkv-uring",
