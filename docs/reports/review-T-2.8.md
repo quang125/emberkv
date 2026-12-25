@@ -1,116 +1,116 @@
 # Review T-2.8
 
 - **Commit:** `0b68d64185fa20c7e9f2ef49bbac17dbde5eca7b`
-- **Cổng chạy lại:** `cargo fmt --all -- --check` qua. `cargo clippy --workspace --all-targets -- -D warnings` qua. `cargo test --workspace` qua: `emberkv-uring` có 15 unit test và 14 test tích hợp (`tests/net.rs`); các crate khác gồm `emberkv-buf` 6, `emberkv-core` 29, `emberkv-hash` 14, `emberkv-proto` 22. `scripts/lint-core.sh` qua (`LINT OK`). Kernel WSL `6.18.58.1`, cargo `1.101.0`.
-- **Kết luận:** ĐẠT
+- **Gates rerun:** `cargo fmt --all -- --check` passes. `cargo clippy --workspace --all-targets -- -D warnings` passes. `cargo test --workspace` passes: `emberkv-uring` has 15 unit tests and 14 integration tests (`tests/net.rs`); the other crates are `emberkv-buf` 6, `emberkv-core` 29, `emberkv-hash` 14, `emberkv-proto` 22. `scripts/lint-core.sh` passes (`LINT OK`). WSL kernel `6.18.58.1`, cargo `1.101.0`.
+- **Verdict:** PASS
 
-## Phát hiện
+## Findings
 
-| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+| # | Level (BLOCKER, SHOULD FIX, NOTE) | File:line | Problem | How to reproduce |
 |---|---|---|---|---|
-| 1 | NÊN SỬA | [driver.rs:590](crates/emberkv-uring/src/driver.rs:590), [driver.rs:479](crates/emberkv-uring/src/driver.rs:479), [driver.rs:514](crates/emberkv-uring/src/driver.rs:514) | Khi client chỉ đóng chiều ghi (`shutdown(Write)`), driver coi `recv` trả 0 là kết nối đã hết. `close_conn` gọi `shutdown(Both)`, huỷ send đang chạy và bỏ mọi response còn trong hàng. Client nhận một response bị cắt giữa khung. Không sai chữ của INV-22 ("trừ khi kết nối đóng trước"), nhưng client kiểu "gửi hết, đóng chiều ghi, rồi đọc" (như `nc -N`) mất trả lời của những request đã gửi đúng. Nên ngừng đọc khi gặp EOF nhưng vẫn gửi nốt response, rồi mới đóng hẳn, hoặc ghi rõ hành vi này vào `protocol.md`. | Trên bản sao trong `/tmp`, thêm test: gửi `GET huge` (máy giả trả 64 MiB), gọi `shutdown(Write)`, chờ 200 ms rồi đọc tới EOF. Client chỉ nhận 4 157 952 trên 67 108 876 byte, và máy nhận `ConnClosed`. |
-| 2 | NÊN SỬA | [driver.rs:546](crates/emberkv-uring/src/driver.rs:546) | Accept lỗi (ví dụ `EMFILE` khi hết fd) thì driver gắn lại accept ngay. Lệnh này lại lỗi ngay, nên vòng lặp quay liên tục, chiếm 100% CPU và gọi `tick` khoảng 1,9 triệu lần mỗi giây, trong khi lúc rảnh chỉ khoảng 9 lần. Dừng vẫn kịp (khoảng 0,3 ms). Nên có độ lùi cho lỗi accept không tạm thời, ví dụ gắn lại ở lượt sau khi đã chờ hết `IDLE_WAIT`. Nhánh lỗi accept chưa có test nào: đột biến "không gắn lại accept khi lỗi" vẫn qua toàn bộ test. | Chạy với `ulimit -n 40` một test mở 200 kết nối không gửi gì, rồi đếm `Seen::Tick` trong 1 giây: đếm được 1 907 973. |
-| 3 | NÊN SỬA | [driver.rs:311](crates/emberkv-uring/src/driver.rs:311) | `Driver::local_addr` là hàm `pub` ngoài Hợp đồng. Đánh giá: hàm có ích và vô hại (test dùng cổng 0, T-2.10 cũng sẽ cần biết cổng thật), nên giữ. Nhưng hàm không thuộc hai loại lệch được báo sau theo `PROCESS.md` mục 6. Cần ghi vào Hợp đồng T-2.8 theo thủ tục mục 10.3 (không cần `D-n`). | Đọc khối Hợp đồng ở `docs/stages/stage-2.md` T-2.8: `impl Driver` chỉ có `new` và `run`. |
-| 4 | GHI CHÚ | [driver.rs:713](crates/emberkv-uring/src/driver.rs:713) | Phần an toàn bộ nhớ khi drop `Driver` (huỷ bằng `CancelBuilder::any()`, chờ `in_flight` về 0 tối đa 1 s, nếu không thì `mem::forget` các `Conn`) đúng theo phân tích. Nhưng không test nào chứng minh nó. Đột biến "đặt `in_flight = 0`, bỏ bước chờ" và đột biến "bỏ `mem::forget`" đều qua toàn bộ test. ASan cũng không thấy được lỗi kiểu này, vì nó không theo dõi việc kernel đọc hay ghi vào bộ nhớ đã giải phóng. Nên có một test hộp trắng: drop driver khi có send đang bị chặn, rồi kiểm `in_flight == 0` trước khi `conns` bị giải phóng (ví dụ qua một bộ đếm chỉ dùng cho test). | Trên bản sao trong `/tmp`, chèn `self.in_flight = 0;` ở đầu `Drop::drop`: 29 test của `emberkv-uring` vẫn qua. |
-| 5 | GHI CHÚ | [driver.rs:448](crates/emberkv-uring/src/driver.rs:448) | `MSG_NOSIGNAL` có trên mọi send, đúng yêu cầu. Bỏ cờ này đi thì test vẫn qua, vì runtime của Rust đặt `SIGPIPE` thành bỏ qua cho cả binary test. Không có cách kiểm rẻ trong `cargo test`; cờ được giữ đúng nhờ review bằng mắt. | Đột biến xoá `.flags(libc::MSG_NOSIGNAL)`: toàn bộ test qua. |
-| 6 | GHI CHÚ | [driver.rs:363](crates/emberkv-uring/src/driver.rs:363), [driver.rs:387](crates/emberkv-uring/src/driver.rs:387) | Phần `# Safety` của `push` đòi "mọi fd mà lệnh nêu tên phải còn mở tới khi gặt completion". `// SAFETY:` của `arm_accept` nói listener chỉ đóng "sau khi `Drop` đã chờ xong hoặc đã huỷ". Ở nhánh `Drop` hết 1 s mà vẫn còn lệnh, listener vẫn bị đóng trong khi accept có thể còn ở kernel. Không gây UB: accept không dùng bộ nhớ của tiến trình, và io_uring giữ tham chiếu tới file. Câu chữ của chú thích chỉ chặt hơn thực tế; nên sửa cho khớp. | Đọc `Drop::drop`: `mem::forget` chỉ giữ `conns`; `listener` vẫn bị drop theo trường. |
-| 7 | GHI CHÚ | [driver.rs:532](crates/emberkv-uring/src/driver.rs:532) | Khi `complete` trả `Err` giữa chừng, các completion còn lại của lô bị bỏ, dù `in_flight` đã trừ cả chúng. Bộ nhớ vẫn an toàn: cờ `*_in_flight` còn bật chỉ làm `Conn` bị giữ lâu hơn. Nhưng nếu gọi lại `run` sau `Err`, kết nối đó không bao giờ đọc hay ghi tiếp, và fd của một accept thành công trong lô bị rò. Hiện `Err` coi như kết thúc nên chưa cần sửa; nên ghi trong doc của `run`. | Đọc `reap`: `break` ở lỗi đầu tiên, rồi `done.clear()`. |
-| 8 | GHI CHÚ | [conn.rs:186](crates/emberkv-uring/src/conn.rs:186) | Sau một response lớn, `wbuf` và `out` giữ nguyên dung lượng (`clear` không trả bộ nhớ, `swap` luân phiên hai bộ đệm), nên một kết nối từng nhận 64 MiB giữ 64 MiB tới khi đóng. `rbuf` thì đã co lại về `READ_BUF_INIT`. Đây là chuyện hiệu năng, không phải đúng sai. | Đọc `send_window` và `queue_response`. |
+| 1 | SHOULD FIX | [driver.rs:590](crates/emberkv-uring/src/driver.rs:590), [driver.rs:479](crates/emberkv-uring/src/driver.rs:479), [driver.rs:514](crates/emberkv-uring/src/driver.rs:514) | When a client only closes its write side (`shutdown(Write)`), the driver treats `recv` returning 0 as the connection being over. `close_conn` calls `shutdown(Both)`, cancels the running send, and drops every response still in the queue. The client receives one response cut off in the middle of a frame. This does not break the wording of INV-22 ("unless the connection closes first"). But a client that works as "send everything, close the write side, then read" (as `nc -N` does) loses the replies to requests it correctly sent. The driver should stop reading at EOF but still send the remaining responses, then close fully. Or this behavior should be written into `protocol.md`. | On the copy in `/tmp`, add a test: send `GET huge` (the fake machine returns 64 MiB), call `shutdown(Write)`, wait 200 ms, then read to EOF. The client receives only 4,157,952 of 67,108,876 bytes, and the machine receives `ConnClosed`. |
+| 2 | SHOULD FIX | [driver.rs:546](crates/emberkv-uring/src/driver.rs:546) | When accept fails (for example `EMFILE` when fds run out), the driver re-arms accept at once. That accept fails at once too, so the loop spins: it takes 100% CPU and calls `tick` about 1.9 million times per second, against about 9 times per second when idle. Shutdown still takes effect in time (about 0.3 ms). There should be a back-off for accept errors that are not temporary, for example re-arming on the next turn after `IDLE_WAIT` has passed. No test covers the accept error branch: the mutant "do not re-arm accept on error" passes the whole test suite. | Run a test with `ulimit -n 40` that opens 200 connections which send nothing, then count `Seen::Tick` over 1 second: 1,907,973 counted. |
+| 3 | SHOULD FIX | [driver.rs:311](crates/emberkv-uring/src/driver.rs:311) | `Driver::local_addr` is a `pub` function outside the Contract. Assessment: the function is useful and harmless (the tests use port 0, and T-2.10 will also need the real port), so keep it. But it does not fall into either of the two deviation kinds reported later under `PROCESS.md` section 6. It must be added to the T-2.8 Contract by the procedure in section 10.3 (no `D-n` needed). | Read the Contract block of T-2.8 in `docs/stages/stage-2.md`: `impl Driver` has only `new` and `run`. |
+| 4 | NOTE | [driver.rs:713](crates/emberkv-uring/src/driver.rs:713) | The memory safety when dropping `Driver` (cancel with `CancelBuilder::any()`, wait up to 1 s for `in_flight` to reach 0, otherwise `mem::forget` the `Conn`s) matches the analysis. But no test proves it. The mutant "set `in_flight = 0`, remove the wait step" and the mutant "remove `mem::forget`" both pass the whole test suite. ASan cannot see this kind of bug either, because it does not track the kernel reading or writing freed memory. A white-box test would help: drop the driver while a send is blocked, then check `in_flight == 0` before `conns` is freed (for example through a counter used only in tests). | On the copy in `/tmp`, insert `self.in_flight = 0;` at the start of `Drop::drop`: the 29 tests of `emberkv-uring` still pass. |
+| 5 | NOTE | [driver.rs:448](crates/emberkv-uring/src/driver.rs:448) | `MSG_NOSIGNAL` is set on every send, as required. Remove the flag and the tests still pass, because Rust's runtime sets `SIGPIPE` to ignored for the test binary. There is no cheap check in `cargo test`. The flag is kept correct only by eye review. | Mutant deleting `.flags(libc::MSG_NOSIGNAL)`: all tests pass. |
+| 6 | NOTE | [driver.rs:363](crates/emberkv-uring/src/driver.rs:363), [driver.rs:387](crates/emberkv-uring/src/driver.rs:387) | The `# Safety` section of `push` requires "every fd that the command names stays open until the completion is reaped". The `// SAFETY:` of `arm_accept` says the listener closes only "after `Drop` has waited or cancelled". In the `Drop` branch where 1 s passes and commands remain, the listener is still closed while accept may still be in the kernel. This causes no UB: accept does not use the process's memory, and io_uring holds a reference to the file. The comments are stricter than the reality; they should be changed to match. | Read `Drop::drop`: `mem::forget` only keeps `conns`; `listener` is still dropped with its field. |
+| 7 | NOTE | [driver.rs:532](crates/emberkv-uring/src/driver.rs:532) | When `complete` returns `Err` partway through, the remaining completions of the batch are dropped, even though `in_flight` has already subtracted all of them. Memory stays safe: the `*_in_flight` flags stay set, which only keeps `Conn` alive longer. But if `run` is called again after `Err`, that connection never reads or writes again, and the fd of a successful accept in the batch leaks. Today `Err` is treated as the end, so no fix is needed yet. The doc of `run` should say so. | Read `reap`: `break` on the first error, then `done.clear()`. |
+| 8 | NOTE | [conn.rs:186](crates/emberkv-uring/src/conn.rs:186) | After a large response, `wbuf` and `out` keep their capacity (`clear` does not return memory, and `swap` alternates the two buffers). So a connection that once received 64 MiB holds 64 MiB until it closes. `rbuf` has shrunk back to `READ_BUF_INIT`. This is a performance matter, not correctness. | Read `send_window` and `queue_response`. |
 
-## Đã kiểm những gì
+## What was checked
 
-- Đọc `AGENTS.md`, `PROCESS.md` mục 6 và 7 (thêm 10.3), spec T-2.8 cùng quy ước chung của chặng 2, `architecture.md` mục 2, 3, 4.1 đến 4.3 và 16, `protocol.md` mục 1 đến 5, INV-22 và INV-23 trong `invariants.md`, `sim.md` mục 6.6, D-21. Đọc `git log --oneline -5` và `git show` commit T-2.8. Commit chỉ chạm ba file trong "Chạm file", cộng `Cargo.toml` (thêm `io-uring = "0.7"` và `libc = "0.2"`, đúng bảng mục 2), dòng `mod`/`pub use` trong `lib.rs`, và `Cargo.lock`. Không chạm `emberkv-core`, nên R4 vẫn giữ (D-21: không có I/O, đồng hồ hay số ngẫu nhiên nào mới trong lõi; `lint-core.sh` qua).
-- Hợp đồng: `Driver::new` và `Driver::run` đúng chữ ký. `Driver` là `!Send`/`!Sync` nhờ `PhantomData<*mut ()>`, nên `new`, `run` và `Drop` bắt buộc chạy cùng một luồng với `SINGLE_ISSUER`. Ring mở với `SINGLE_ISSUER | DEFER_TASKRUN`, kernel từ chối thì mở lại không cờ và in cảnh báo (`open_ring_with` có unit test cho cả hai nhánh; nhánh thật không chạy được vì kernel 6.18 nhận cờ). Vòng lặp đi đúng bốn bước, `tick` được gọi mỗi lượt kể cả khi lượt đó không có sự kiện. `Reply` được đổi theo bảng trạng thái (`Value` và `Stats` thành `OK` kèm payload); có unit test cho đủ 11 biến thể và test qua TCP thấy đủ 9 mã trạng thái. `HELLO` do driver trả bằng `hello.encode`. Khung lỗi được trả thẳng mã của `parse_request`. `Fatal` đóng đúng kết nối đó. `ConnClosed` phát đúng một lần cho mỗi kết nối, nhờ cờ `closing`. `Read`/`Write`/`Sync`/`Trim` làm `run` trả `Unsupported`; `WakeAt`/`Stopped`/`Fatal` bị bỏ qua. `Time` lấy bằng `std::time`, không kẹp, `mono_ns` không giảm. Bảy tiêu chí nghiệm thu đều có test tương ứng (`c1` đến `c7`), và mỗi test kiểm đúng điều tiêu chí đòi.
-- An toàn bộ nhớ io_uring, đọc từng khối `unsafe` và từng `// SAFETY:`:
-  - Cửa sổ của recv (phần đuôi trống của `rbuf`) và của send (phần chưa gửi của `wbuf`) nằm trên heap, nên không di chuyển khi `Conn` bị dời trong `BTreeMap`.
-  - Các thao tác có thể làm dời hay giải phóng bộ đệm (`compact`, `resize`, `shrink_if_large`, `swap`) chỉ chạy khi cờ `*_in_flight` tương ứng đã tắt. Response mới luôn ghi vào `out`, tách khỏi `wbuf`.
-  - Cờ được bật trước `push` và trả lại nếu `push` lỗi. Lỗi của `push` chỉ đến từ `submit()`, lúc entry chưa vào hàng.
-  - `Conn` (và fd của nó) chỉ bị drop khi `idle()`.
-  - Lệnh huỷ dùng `user_data` chứ không dùng fd, và mã kết nối không bao giờ dùng lại, nên khi fd được tái dùng thì lệnh huỷ cũ không chạm được kết nối mới.
-  - `in_flight` khớp số lệnh thật: mỗi SQE có đúng một CQE, kể cả lệnh huỷ, và driver không dùng lệnh multishot.
-  - Đọc thêm `io-uring 0.7.17` (`submit_and_wait`, `submit_with_args`) để xác nhận cờ `GETEVENTS` và cách chạy deferred task work.
-- Cố phá, mọi thử nghiệm làm trong bản sao `/tmp`:
-  - 3 000 kết nối đồng thời, mỗi kết nối 4 request, để CQ (2 048 chỗ) có thể tràn: đủ trả lời và đủ `ConnClosed`.
-  - 200 vòng đóng kết nối khi send 64 MiB đang chạy, xen với kết nối mới (fd bị tái dùng): đúng hết.
-  - Drop driver khi 8 send đang bị chặn: drop xong trong 40 đến 53 ms.
-  - Sau 300 kết nối đóng giữa chừng (một nửa đang gửi dở, một nửa bị đóng vì `frame_len` sai): không rò fd (8 trước, 8 sau).
-  - Half-close (phát hiện 1) và accept `EMFILE` (phát hiện 2).
-  - 1 000 request PUT 8 KiB gửi dồn rồi client đóng: server không hoảng loạn.
-- Lỗi chập chờn: chạy `cargo test -p emberkv-uring` 30 lần ở bản release và 30 lần ở bản debug, rồi 10 đợt mỗi đợt 16 tiến trình test song song (12 bản `net`, 4 bản unit, release). Không lần nào trượt.
-- ASan: chạy `RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zsanitizer=address cargo test -p emberkv-uring --target x86_64-unknown-linux-gnu` trên toolchain stable có sẵn (đã kiểm binary có ký hiệu `__asan_report`). 29/29 test qua, không có báo cáo nào.
-- Độ nhạy của test, với 22 đột biến trên bản sao. Bị test bắt:
-  - `IDLE_WAIT` thành 1 500 ms (`c7`);
-  - bỏ `tick`;
-  - không gửi tiếp sau send ngắn (`reply_queued_behind_a_send_in_flight_goes_out`);
-  - bỏ cả `shutdown` lẫn lệnh huỷ trong `close_conn`, hoặc drop `Conn` khi lệnh còn trong kernel (`closed_connection_with_a_blocked_send_is_dropped`);
-  - đưa `HELLO` vào máy;
-  - không trả khung lỗi;
-  - `Fatal` không đóng kết nối;
-  - bỏ `ConnClosed`;
-  - đổi ánh xạ `Stats` hay `Value`;
-  - luôn mở ring không cờ;
-  - bỏ `compact` hoặc `shrink`;
-  - không gắn lại recv;
+- Read `AGENTS.md`, `PROCESS.md` sections 6 and 7 (plus 10.3), the T-2.8 spec and the general conventions of stage 2, `architecture.md` sections 2, 3, 4.1 to 4.3 and 16, `protocol.md` sections 1 to 5, INV-22 and INV-23 in `invariants.md`, `sim.md` section 6.6, D-21. Read `git log --oneline -5` and `git show` of the T-2.8 commit. The commit touches only the three files in "Files touched", plus `Cargo.toml` (adds `io-uring = "0.7"` and `libc = "0.2"`, matching the table in section 2), the `mod`/`pub use` lines in `lib.rs`, and `Cargo.lock`. It does not touch `emberkv-core`, so R4 still holds (D-21: no new I/O, clock or random numbers in the core; `lint-core.sh` passes).
+- Contract: `Driver::new` and `Driver::run` match their signatures. `Driver` is `!Send`/`!Sync` because of `PhantomData<*mut ()>`, so `new`, `run` and `Drop` must run on the same thread as `SINGLE_ISSUER`. The ring opens with `SINGLE_ISSUER | DEFER_TASKRUN`. If the kernel refuses, it reopens without the flags and prints a warning (`open_ring_with` has unit tests for both branches; the real fallback cannot run here because kernel 6.18 accepts the flags). The loop does the four steps in order, and `tick` is called every turn, even when the turn has no event. `Reply` is mapped by the state table (`Value` and `Stats` become `OK` with a payload). There are unit tests for all 11 variants, and a TCP test sees all 9 status codes. `HELLO` is answered by the driver with `hello.encode`. An error frame returns the code from `parse_request` as is. `Fatal` closes only that connection. `ConnClosed` fires exactly once per connection, thanks to the `closing` flag. `Read`/`Write`/`Sync`/`Trim` make `run` return `Unsupported`; `WakeAt`/`Stopped`/`Fatal` are ignored. `Time` comes from `std::time`, is not clamped, and `mono_ns` never decreases. All seven acceptance criteria have matching tests (`c1` to `c7`), and each test checks exactly what its criterion requires.
+- io_uring memory safety, reading every `unsafe` block and every `// SAFETY:`:
+  - The recv window (the empty tail of `rbuf`) and the send window (the unsent part of `wbuf`) are on the heap, so they do not move when `Conn` is moved inside the `BTreeMap`.
+  - The operations that can move or free a buffer (`compact`, `resize`, `shrink_if_large`, `swap`) run only when the matching `*_in_flight` flag is off. A new response is always written to `out`, separate from `wbuf`.
+  - The flag is set before `push`, and cleared again if `push` fails. Errors from `push` come only from `submit()`, when the entry has not yet entered the queue.
+  - `Conn` (and its fd) is dropped only when `idle()`.
+  - The cancel command uses `user_data`, not the fd, and connection IDs are never reused, so when an fd is reused the old cancel command cannot touch the new connection.
+  - `in_flight` matches the real number of commands: each SQE has exactly one CQE, including cancel commands, and the driver uses no multishot commands.
+  - Read `io-uring 0.7.17` (`submit_and_wait`, `submit_with_args`) to confirm the `GETEVENTS` flag and how deferred task work runs.
+- Attempts to break it, all done on the copy in `/tmp`:
+  - 3,000 concurrent connections, each with 4 requests, so the CQ (2,048 slots) can overflow: all replies arrive and all `ConnClosed` events fire.
+  - 200 rounds of closing connections while a 64 MiB send runs, mixed with new connections (fd reuse): all correct.
+  - Drop the driver while 8 sends are blocked: dropped within 40 to 53 ms.
+  - After 300 connections closed midway (half mid-send, half closed because `frame_len` was wrong): no fd leak (8 before, 8 after).
+  - Half-close (finding 1) and accept `EMFILE` (finding 2).
+  - 1,000 PUT requests of 8 KiB sent back to back, then the client closes: the server does not panic.
+- Flaky failures: `cargo test -p emberkv-uring` ran 30 times in release and 30 times in debug, then 10 batches of 16 test processes in parallel (12 `net` copies, 4 unit copies, release). Not one failure.
+- ASan: `RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zsanitizer=address cargo test -p emberkv-uring --target x86_64-unknown-linux-gnu` on the stable toolchain available (confirmed the binary has `__asan_report` symbols). 29/29 tests pass, with no reports.
+- Test sensitivity, with 22 mutants on the copy. Caught by tests:
+  - `IDLE_WAIT` set to 1,500 ms (`c7`);
+  - removing `tick`;
+  - not sending again after a short send (`reply_queued_behind_a_send_in_flight_goes_out`);
+  - removing both `shutdown` and the cancel command in `close_conn`, or dropping `Conn` while a command is still in the kernel (`closed_connection_with_a_blocked_send_is_dropped`);
+  - putting `HELLO` into the machine;
+  - not returning the error frame;
+  - `Fatal` not closing the connection;
+  - removing `ConnClosed`;
+  - changing the `Stats` or `Value` mapping;
+  - always opening the ring without flags;
+  - removing `compact` or `shrink`;
+  - not re-arming recv;
   - `READ_BUF_MAX - 1`.
 
-  Không bị bắt: bỏ `MSG_NOSIGNAL` (phát hiện 5); bỏ riêng `shutdown` hoặc riêng lệnh huỷ (hai cơ chế dự phòng cho nhau, chấp nhận được); bỏ bước chờ hoặc `mem::forget` trong `Drop` (phát hiện 4); không gắn lại accept khi lỗi (phát hiện 2).
-- Worktree `/home/a/code/wt/T-2.8` không bị sửa (`git status` sạch). Bản sao `/tmp` đã xoá.
+  Not caught: removing `MSG_NOSIGNAL` (finding 5); removing only `shutdown` or only the cancel command (the two mechanisms back each other up, which is acceptable); removing the wait step or `mem::forget` in `Drop` (finding 4); not re-arming accept on error (finding 2).
+- Worktree `/home/a/code/wt/T-2.8` was not changed (`git status` clean). The `/tmp` copies were deleted.
 
-## Chưa kiểm được
+## Not checked
 
-- `scripts/check.sh` và `scripts/sim.sh` chưa có trên nhánh này.
-- Valgrind không cài. Toolchain nightly không có (ASan chạy được nhờ `RUSTC_BOOTSTRAP` trên stable, nhưng không có `-Zbuild-std`, nên thư viện chuẩn không được dò). ASan và Valgrind đều không thấy được việc kernel đọc hay ghi vào bộ nhớ đã giải phóng, nên an toàn của bộ đệm cho kernel mượn ở đây được kiểm bằng phân tích và đột biến chứ không bằng công cụ.
-- Nhánh lùi khi kernel từ chối `SINGLE_ISSUER | DEFER_TASKRUN` chỉ được kiểm qua `open_ring_with` với closure giả. Kernel 6.18 của WSL nhận hai cờ nên không chạy được nhánh thật.
-- `docs/STATE.md` trên nhánh vẫn ghi chặng 0 và không có dòng T-2.8. Có vẻ trạng thái được ghi ở nhánh khác, nên phiên này không đối chiếu mục "STATE.md đã ghi trạng thái mới" của `PROCESS.md` mục 6.
+- `scripts/check.sh` and `scripts/sim.sh` are not on this branch yet.
+- Valgrind is not installed. No nightly toolchain is available. ASan runs thanks to `RUSTC_BOOTSTRAP` on stable, but without `-Zbuild-std` the standard library is not checked. Neither ASan nor Valgrind can see the kernel reading or writing freed memory, so the buffer safety for memory the kernel borrows here was checked by analysis and mutants, not by tools.
+- The fallback branch for when the kernel refuses `SINGLE_ISSUER | DEFER_TASKRUN` was checked only through `open_ring_with` with a fake closure. The WSL kernel 6.18 accepts both flags, so the real branch cannot run.
+- `docs/STATE.md` on the branch still shows stage 0 and has no T-2.8 line. The state may be recorded on another branch, so this session did not check the "STATE.md records the new state" item of `PROCESS.md` section 6.
 
 # Review T-2.8
 
-- **Commit:** `0328935681e174777d1db21694b21faf53009255` (lần 2; gồm cả `f8ea6f5`)
-- **Cổng chạy lại:** `scripts/check.sh` qua (`CHECK OK`; fmt, clippy, test, `LINT OK`); `emberkv-uring` có 20 unit test và 20 test tích hợp qua, 1 test `ignored` là phần tiến trình con của `accept_pauses_on_fd_shortage_and_recovers`. `scripts/sim.sh quick` qua (`SIM OK 0`; script ở nhánh này mới chỉ chạy `--regressions`). Kernel `6.18.58.1`, cargo `1.101.0`.
-- **Kết luận:** ĐẠT
+- **Commit:** `0328935681e174777d1db21694b21faf53009255` (round 2; includes `f8ea6f5`)
+- **Gates rerun:** `scripts/check.sh` passes (`CHECK OK`; fmt, clippy, test, `LINT OK`); `emberkv-uring` has 20 unit tests and 20 integration tests passing, with 1 test `ignored`, which is the child-process part of `accept_pauses_on_fd_shortage_and_recovers`. `scripts/sim.sh quick` passes (`SIM OK 0`; on this branch the script so far runs only `--regressions`). Kernel `6.18.58.1`, cargo `1.101.0`.
+- **Verdict:** PASS
 
-## Phát hiện
+## Findings
 
-| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+| # | Level (BLOCKER, SHOULD FIX, NOTE) | File:line | Problem | How to reproduce |
 |---|---|---|---|---|
-| 1 | NÊN SỬA | [driver.rs:575](crates/emberkv-uring/src/driver.rs:575), [driver.rs:826](crates/emberkv-uring/src/driver.rs:826), [driver.rs:1148](crates/emberkv-uring/src/driver.rs:1148) | Code đúng, nhưng test chưa chứng minh được "bộ đệm sống tới khi lệnh hoàn tất". `DropRecord` chỉ ghi bộ đếm `in_flight` và biến `leak`, không ghi lúc các `Conn` thật sự bị giải phóng. Ba đột biến giải phóng bộ đệm sớm vẫn qua toàn bộ test, kể cả nghiệm thu 8 và ba test hộp trắng mới. Tiêu chí 8 theo câu chữ (không treo, không hoảng loạn, có `// SAFETY:`) vẫn đạt, nên không CHẶN. Nên có một dấu chỉ dùng cho test, gắn vào từng `Conn`, để biết `Conn` được giải phóng lúc nào và khi đó còn lệnh nào trong kernel. | Trên bản sao trong `/tmp`, từng cái một: (a) chèn `self.conns.clear();` ngay trước `let deadline` trong `Drop::drop`; (b) xoá dòng `mem::forget`; (c) bỏ `&& c.idle()` trong `remove_if_done`. Cả ba: `cargo test -p emberkv-uring` vẫn qua. |
-| 2 | GHI CHÚ | [driver.rs:669](crates/emberkv-uring/src/driver.rs:669) | Sau khi nhận EOF, driver không còn lệnh nào trên kết nối cho tới khi có response. Vì vậy client đóng hẳn (không chỉ đóng chiều ghi) khi còn nợ phản hồi thì chỉ được phát hiện lúc gửi response. Nếu máy không bao giờ trả lời thì fd bị giữ mãi và `ConnClosed` không tới. Máy đúng INV-22 luôn trả lời nên không sai Hợp đồng, và `Driver` không treo. Nên nhớ điều này khi làm T-2.9 và khi lệnh phải chờ SSD. | Máy giả giữ mọi response; 50 client gửi 1 request rồi `drop`. Sau 0,5 s: 0 `ConnClosed`, số fd từ 8 lên 58. Cho máy trả lời: đủ `ConnClosed`, fd về 8. Nếu client đóng bằng RST khi `recv` còn chờ thì kết nối được đóng ngay. |
-| 3 | GHI CHÚ | [net.rs:964](crates/emberkv-uring/tests/net.rs:964) | `accept_shortage_child` giả định hai fd trống thấp nhất nằm liền nhau (`lowest_free + driver_fds`). Tiến trình chạy test mà thừa hưởng một fd nằm ngay sau fd trống đầu tiên thì `Driver::new` lỗi `EMFILE` và test trượt oan. | `(exec 4</dev/null; cargo test -p emberkv-uring --test net accept_pauses)`: trượt với `Driver::new: Os { code: 24 }`. |
-| 4 | GHI CHÚ | [conn.rs:87](crates/emberkv-uring/src/conn.rs:87) | Trong `drained()`, điều kiện `!has_unsent()` chưa có test nào bắt. Nó cần khi một send ngắn và EOF tới trong cùng một lô. Điều kiện `!send_in_flight` là thừa, vì `has_unsent()` đã bao cả send đang chạy; vô hại. Nên thêm unit test cho `drained()` trong `conn.rs`. | Bỏ `!has_unsent()`: toàn bộ test qua, kể cả test riêng với 400 kết nối đóng một chiều. |
-| 5 | GHI CHÚ | [driver.rs:432](crates/emberkv-uring/src/driver.rs:432), [driver.rs:361](crates/emberkv-uring/src/driver.rs:361), [driver.rs:1044](crates/emberkv-uring/src/driver.rs:1044) | Ba chỗ chữ chưa khớp. (a) `// SAFETY:` của `arm_accept` nói `Drop` nộp mọi entry trước khi các trường bị drop; ở nhánh `break` vì lỗi không tạm thời thì entry có thể chưa được nộp. Vô hại: entry không nộp thì kernel không bao giờ thấy. (b) Doc của `run` chưa nói rằng sau `Err`, fd của một accept thành công trong phần lô bị bỏ sẽ rò tới khi tiến trình thoát. (c) Chú thích của `closed_connection_with_a_blocked_send_is_dropped` nay nằm trên hàm phụ `driver_with_blocked_send`. | Đọc code. |
-| 6 | GHI CHÚ | [stage-2.md](docs/stages/stage-2.md) | `local_addr` đã vào Hợp đồng, đúng yêu cầu của lần 1. Nhưng việc sửa spec nằm trong commit `T-2.8:`, không phải commit `docs:`, và `STATE.md` không có câu hỏi kèm câu trả lời như `PROCESS.md` mục 10.3 đòi. | `git show --stat f8ea6f5`; `docs/STATE.md` mục "Câu hỏi mở". |
-| 7 | GHI CHÚ | [net.rs:100](crates/emberkv-uring/tests/net.rs:100), [driver.rs:1040](crates/emberkv-uring/src/driver.rs:1040) | Các test dùng response 64 MiB có thể trượt vì hết hạn chờ khi máy quá tải. Trong 5 đợt chạy 32 tiến trình song song, đợt 1 trượt 32/32 và đợt 2 trượt 15/32, ba đợt sau không trượt; chạy lại 3 đợt nữa thì 0/96. Chỉ test dùng 64 MiB trượt. Suy đoán: tiến trình kẹt lúc cấp phát 64 MiB, vì ở `half_closed_client_gets_every_reply` máy giả chưa kịp ghi nhận request (nó tạo giá trị 64 MiB trước khi ghi). Không thấy dấu hiệu lỗi ở driver, nhưng chưa tái hiện lại được để khẳng định. | Chạy đồng thời 16 bản `net` và 16 bản unit test (release) khi máy đang bận việc khác. |
+| 1 | SHOULD FIX | [driver.rs:575](crates/emberkv-uring/src/driver.rs:575), [driver.rs:826](crates/emberkv-uring/src/driver.rs:826), [driver.rs:1148](crates/emberkv-uring/src/driver.rs:1148) | The code is correct, but the tests do not prove "buffers live until the operation completes". `DropRecord` only records the `in_flight` counter and the `leak` variable, not when the real `Conn`s are freed. Three mutants that free buffers early still pass the whole test suite, including acceptance 8 and the three new white-box tests. Criterion 8, read literally (no hang, no panic, has `// SAFETY:`), still passes, so it is not a BLOCKER. There should be a test-only marker on each `Conn`, to record when the `Conn` is freed and which commands are still in the kernel at that point. | On the copy in `/tmp`, one at a time: (a) insert `self.conns.clear();` just before `let deadline` in `Drop::drop`; (b) delete the `mem::forget` line; (c) remove `&& c.idle()` in `remove_if_done`. In all three, `cargo test -p emberkv-uring` still passes. |
+| 2 | NOTE | [driver.rs:669](crates/emberkv-uring/src/driver.rs:669) | After EOF, the driver has no command on the connection until a response is sent. So a client that closes fully (not only the write side) while it still owes replies is detected only when a response is sent. If the machine never replies, the fd is held forever and `ConnClosed` never arrives. A machine that is correct per INV-22 always replies, so this does not violate the Contract, and `Driver` does not hang. Keep this in mind for T-2.9 and when a command must wait for the SSD. | Fake machine holds every response; 50 clients send 1 request and then `drop`. After 0.5 s: 0 `ConnClosed`, fd count rises from 8 to 58. Let the machine reply: all `ConnClosed` arrive, fds return to 8. If the client closes with RST while `recv` is still waiting, the connection closes at once. |
+| 3 | NOTE | [net.rs:964](crates/emberkv-uring/tests/net.rs:964) | `accept_shortage_child` assumes the two lowest free fds are adjacent (`lowest_free + driver_fds`). If the test process inherits an fd right after the first free fd, `Driver::new` fails with `EMFILE` and the test fails falsely. | `(exec 4</dev/null; cargo test -p emberkv-uring --test net accept_pauses)`: fails with `Driver::new: Os { code: 24 }`. |
+| 4 | NOTE | [conn.rs:87](crates/emberkv-uring/src/conn.rs:87) | In `drained()`, the condition `!has_unsent()` is not caught by any test. It is needed when a short send and EOF arrive in the same batch. The condition `!send_in_flight` is redundant, because `has_unsent()` already covers the send in flight; harmless. A unit test for `drained()` in `conn.rs` should be added. | Remove `!has_unsent()`: all tests pass, including the separate test with 400 connections closed one way. |
+| 5 | NOTE | [driver.rs:432](crates/emberkv-uring/src/driver.rs:432), [driver.rs:361](crates/emberkv-uring/src/driver.rs:361), [driver.rs:1044](crates/emberkv-uring/src/driver.rs:1044) | Three places where the wording does not match. (a) The `// SAFETY:` of `arm_accept` says `Drop` submits every entry before the fields are dropped; in the `break` branch for a non-temporary error, an entry may not have been submitted. Harmless: an entry that is never submitted is never seen by the kernel. (b) The doc of `run` does not say that after `Err`, the fd of a successful accept in the rest of the batch leaks until the process exits. (c) The comment of `closed_connection_with_a_blocked_send_is_dropped` now sits on the helper function `driver_with_blocked_send`. | Read the code. |
+| 6 | NOTE | [stage-2.md](docs/stages/stage-2.md) | `local_addr` is now in the Contract, as round 1 required. But the spec change is in the `T-2.8:` commit, not a `docs:` commit, and `STATE.md` has no open question with an answer, as `PROCESS.md` section 10.3 requires. | `git show --stat f8ea6f5`; `docs/STATE.md` section "Open questions". |
+| 7 | NOTE | [net.rs:100](crates/emberkv-uring/tests/net.rs:100), [driver.rs:1040](crates/emberkv-uring/src/driver.rs:1040) | The tests that use 64 MiB responses can fail from timeouts when the machine is overloaded. In 5 rounds of 32 parallel processes, round 1 failed 32/32 and round 2 failed 15/32; the next three rounds did not fail. 3 more rounds gave 0/96. Only the tests that use 64 MiB failed. Conjecture: a process gets stuck while allocating 64 MiB, because in `half_closed_client_gets_every_reply` the fake machine has not yet recorded the request (it builds the 64 MiB value before recording). No sign of a driver error, but it could not be reproduced to confirm. | Run 16 `net` instances and 16 unit-test instances at the same time (release), while the machine is busy with other work. |
 
-## Đã kiểm những gì
+## What was checked
 
-- **Phạm vi:** đọc `AGENTS.md`, `PROCESS.md` mục 6, 7, 8, 10, spec T-2.8 và T-2.9, `architecture.md` mục 3, 4.3, 16, `protocol.md` mục 1 đến 6, báo cáo lần 1, và toàn bộ `driver.rs`, `conn.rs`, `net.rs`. Hai commit chỉ chạm ba file của việc và một dòng trong `stage-2.md`. Không chạm `emberkv-core`, nên R4 và D-21 giữ nguyên.
-- **Đối chiếu phát hiện lần 1:**
-  - 1 (đóng một chiều): đã sửa, có ba test.
-  - 2 (accept quay vòng): đã sửa, có test tiến trình con.
-  - 3 (`local_addr`): đã vào Hợp đồng; xem phát hiện 6. Hàm có ích và vô hại, nên giữ.
-  - 4 (test cho `Drop`): sửa một phần; xem phát hiện 1.
-  - 6 và 7 (câu chữ): đã sửa; còn chi tiết nhỏ ở phát hiện 5.
-  - 5 (`MSG_NOSIGNAL` không có test) và 8 (bộ đệm ghi không co lại): giữ nguyên, chấp nhận được. Cờ vẫn có trên mọi send.
-- **Hợp đồng và nghiệm thu:** chữ ký ba hàm đúng. Tiêu chí 1 đến 7 có test `c1` đến `c7`; tiêu chí 8 có `dropping_the_driver_with_reads_in_flight_is_safe` (64 kết nối, 100 vòng) và bản hộp trắng. Lập luận "có response thì `recv` đã ở kernel" trong test 8 đúng, vì `recv` được đẩy vào hàng trước send. `SO_REUSEADDR` có hai test, cả hai trượt khi tắt cờ.
-- **An toàn bộ nhớ (đọc code):** từng ý trong `// SAFETY:` của `arm_recv` và `arm_send` đúng với code: cờ in-flight chặn việc dời hay co bộ đệm, `Conn` chỉ rời map khi `idle()`, `run` trả sớm hoặc hoảng loạn thì map còn nguyên, `Drop` chờ `in_flight` về 0 hoặc `mem::forget`. Lệnh huỷ dùng `user_data`, mã kết nối không dùng lại, nên fd tái dùng không bị ảnh hưởng.
-- **Cố phá (test thêm trong `/tmp`), tất cả đúng:**
-  - 64 kết nối đóng một chiều mà máy không bao giờ trả lời: `run` dừng sau 100 ms, drop mất 1 ms.
-  - Máy hoảng loạn khi 32 kết nối đang mở, có send 64 MiB đang chạy, 20 vòng: `Drop` luôn xong dưới 0,9 s.
-  - `run` trả `Err` khi 64 kết nối đang mở, client gửi thêm, 20 vòng: không treo.
-  - `HELLO`, request hợp lệ, khung lỗi và nửa khung trong một lần gửi rồi đóng chiều ghi, 200 vòng: đủ 4 response rồi mới đóng.
-  - Đóng một chiều rồi đóng hẳn khi send 64 MiB đang bị chặn, 30 vòng: không rò fd, mỗi kết nối đúng một `ConnClosed`.
-  - 400 kết nối đóng một chiều với 60 đến 259 response 8 KiB mỗi kết nối: đủ response.
-  - 60 kết nối khi server chỉ còn vài fd: tất cả được phục vụ dần, `tick` 72 đến 136 lần, không quay vòng.
-- **Chạy lặp:** 10 vòng debug và 10 vòng release nối tiếp, không trượt lần nào. Chạy song song: xem phát hiện 7.
-- **ASan** (`RUSTC_BOOTSTRAP=1`, `-Zsanitizer=address`): không có lỗi truy cập bộ nhớ. LeakSanitizer chỉ báo rò ở `drop_leaks_buffers_when_an_operation_never_completes` (67 175 836 byte), là phần cố ý `mem::forget`; bỏ test đó ra thì sạch.
-- **Độ nhạy, 17 đột biến:**
-  - Bị bắt (11): đóng ngay khi EOF; không nghỉ accept; nghỉ mà không gắn lại; bỏ `EMFILE` khỏi danh sách; `drained` bỏ qua response còn nợ; không đóng sau send cuối; không đóng khi EOF mà không nợ gì; không giảm `awaiting_replies`; `Drop` đặt `in_flight = 0`; `Drop` không huỷ lệnh; tắt `SO_REUSEADDR`.
-  - Không bị bắt (6): ba cái ở phát hiện 1; hai cái ở phát hiện 4; bỏ `shutdown` trong `Drop` (lệnh huỷ đã đủ, chấp nhận được).
-- Worktree `/home/a/code/wt/T-2.8` không bị sửa. Các bản sao trong `/tmp` đã xoá.
+- **Scope:** read `AGENTS.md`, `PROCESS.md` sections 6, 7, 8, 10, the T-2.8 and T-2.9 specs, `architecture.md` sections 3, 4.3, 16, `protocol.md` sections 1 to 6, the round 1 review, and all of `driver.rs`, `conn.rs`, `net.rs`. The two commits touch only the three files of the task and one line in `stage-2.md`. They do not touch `emberkv-core`, so R4 and D-21 still hold.
+- **Checking round 1's findings:**
+  - 1 (one-way close): fixed, with three tests.
+  - 2 (accept spin): fixed, with a child-process test.
+  - 3 (`local_addr`): now in the Contract; see finding 6. The function is useful and harmless, so keep it.
+  - 4 (tests for `Drop`): partly fixed; see finding 1.
+  - 6 and 7 (wording): fixed; small details remain in finding 5.
+  - 5 (`MSG_NOSIGNAL` has no test) and 8 (write buffer does not shrink): kept as they are, acceptable. The flag is still set on every send.
+- **Contract and acceptance:** the signatures of the three functions match. Criteria 1 to 7 have tests `c1` to `c7`. Criterion 8 has `dropping_the_driver_with_reads_in_flight_is_safe` (64 connections, 100 rounds) and a white-box version. The argument "if there is a reply, `recv` is already in the kernel" in test 8 is correct, because `recv` is queued before send. `SO_REUSEADDR` has two tests, and both fail when the flag is turned off.
+- **Memory safety (reading the code):** each point in the `// SAFETY:` of `arm_recv` and `arm_send` matches the code: the in-flight flags stop buffers from moving or shrinking, `Conn` leaves the map only when `idle()`, `run` returns early or panics and the map stays intact, and `Drop` waits for `in_flight` to reach 0 or calls `mem::forget`. The cancel command uses `user_data`, and connection IDs are not reused, so a reused fd is not affected.
+- **Attempts to break it (extra tests in `/tmp`), all behaved correctly:**
+  - 64 connections closed one way, where the machine never replies: `run` stops after 100 ms, drop takes 1 ms.
+  - The machine panics while 32 connections are open, with a 64 MiB send running, 20 rounds: `Drop` always finishes under 0.9 s.
+  - `run` returns `Err` while 64 connections are open, the client sends more, 20 rounds: no hang.
+  - `HELLO`, a valid request, an error frame, and half a frame in one send, then the write side closes, 200 rounds: all 4 replies arrive before the close.
+  - Close one way and then fully while a 64 MiB send is blocked, 30 rounds: no fd leak, exactly one `ConnClosed` per connection.
+  - 400 connections closed one way with 60 to 259 replies of 8 KiB each per connection: all replies arrive.
+  - 60 connections when the server has only a few fds left: all are served gradually, `tick` runs 72 to 136 times, no spin.
+- **Repeated runs:** 10 debug rounds and 10 release rounds in a row, with no failures. Parallel runs: see finding 7.
+- **ASan** (`RUSTC_BOOTSTRAP=1`, `-Zsanitizer=address`): no memory access errors. LeakSanitizer reports a leak only in `drop_leaks_buffers_when_an_operation_never_completes` (67,175,836 bytes), which is the deliberate `mem::forget`; without that test it is clean.
+- **Test sensitivity, 17 mutants:**
+  - Caught (11): closing right at EOF; not pausing accept; pausing without re-arming; removing `EMFILE` from the list; `drained` ignoring owed replies; not closing after the last send; not closing at EOF with nothing owed; not decreasing `awaiting_replies`; `Drop` setting `in_flight = 0`; `Drop` not cancelling commands; disabling `SO_REUSEADDR`.
+  - Not caught (6): three of those in finding 1; two of those in finding 4; removing `shutdown` in `Drop` (the cancel command is enough, acceptable).
+- The worktree `/home/a/code/wt/T-2.8` was not changed. The `/tmp` copies were deleted.
 
-## Chưa kiểm được
+## Not checked
 
-- Valgrind và toolchain nightly không có. ASan không thấy được việc kernel đọc hay ghi vào bộ nhớ đã giải phóng, nên phần này dựa vào đọc code.
-- Nhánh lùi khi kernel từ chối hai cờ chỉ được kiểm qua closure giả; kernel này nhận cả hai cờ.
-- Nguyên nhân các lần trượt ở phát hiện 7 chỉ là suy đoán; không tái hiện lại được.
-- `ENFILE`, `ENOBUFS`, `ENOMEM` khi accept chỉ được kiểm qua hàm phân loại, không gây lỗi thật.
+- Valgrind and the nightly toolchain are not available. ASan cannot see the kernel reading or writing freed memory, so that part rests on code reading.
+- The fallback branch for when the kernel refuses both flags was checked only with a fake closure; this kernel accepts both.
+- The cause of the failures in finding 7 is only a conjecture; it could not be reproduced.
+- `ENFILE`, `ENOBUFS`, `ENOMEM` on accept were checked only through the classifier function, without causing real errors.
