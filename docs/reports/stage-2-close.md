@@ -1,72 +1,72 @@
-# Đóng chặng 2
+# Stage 2 close
 
-- **Commit cuối:** `2c9c5ba` (trước commit `stage-2: close`)
-- **Ngày:** 2026-12-25
+- **Last commit:** `2c9c5ba` (before the commit `stage-2: close`)
+- **Date:** 2026-12-25
 
-## Việc
-| Việc | Commit | Review |
+## Tasks
+| Task | Commit | Review |
 |---|---|---|
-| T-2.1 | `9c65e18` | ĐẠT ở lần 2 |
-| T-2.2 | `5bae23d` | ĐẠT ở lần 3 |
-| T-2.3 | `e85ae93` | không cần |
-| T-2.4 | `c7252b3` | ĐẠT ở lần 2; phần cập nhật v6 ĐẠT |
-| T-2.5 | `094beeb` | ĐẠT ở lần 1 |
-| T-2.6 | `1e1bb83` | ĐẠT ở lần 1 |
-| T-2.7 | `52800a1` | ĐẠT ở lần 2 |
-| T-2.8 | `78cb432` | ĐẠT ở lần 2 |
-| T-2.9 | `cd07ffc` | ĐẠT ở lần 2 |
-| T-2.10 | `67a734c` | không cần |
-| T-2.11 | `9e94484` | không cần |
+| T-2.1 | `9c65e18` | PASS at round 2 |
+| T-2.2 | `5bae23d` | PASS at round 3 |
+| T-2.3 | `e85ae93` | not needed |
+| T-2.4 | `c7252b3` | PASS at round 2; the v6 update part PASS |
+| T-2.5 | `094beeb` | PASS at round 1 |
+| T-2.6 | `1e1bb83` | PASS at round 1 |
+| T-2.7 | `52800a1` | PASS at round 2 |
+| T-2.8 | `78cb432` | PASS at round 2 |
+| T-2.9 | `cd07ffc` | PASS at round 2 |
+| T-2.10 | `67a734c` | not needed |
+| T-2.11 | `9e94484` | not needed |
 
-## Cổng
-Mô phỏng đủ, lỗi cấy và H1 chạy ở `cf5ef46`. Sau đó `stage/2` chỉ đổi một file test của server (`crates/emberkv-server/tests/ram_only.rs`), và `check.sh` chạy lại ở `2c9c5ba`.
+## Gates
+Full simulation, planted bugs and H1 ran at `cf5ef46`. Afterwards `stage/2` only changed one server test file (`crates/emberkv-server/tests/ram_only.rs`), and `check.sh` was rerun at `2c9c5ba`.
 
-| Cổng | Lệnh | Kết quả (dòng cuối của lệnh) |
+| Gate | Command | Result (last line of the command) |
 |---|---|---|
-| Kiểm nhanh | `scripts/check.sh` | `CHECK OK` |
-| Mô phỏng đủ | `scripts/sim.sh full` (`sim-full: 20000 cache-ram`) | `SIM OK 20000` (1 182 giây) |
-| Lỗi cấy | `scripts/mutants.sh all` | `MUTANTS OK 4/4` |
-| Self-test lint | `scripts/lint-core.sh --self-test` | `LINT SELF-TEST OK` |
+| Quick check | `scripts/check.sh` | `CHECK OK` |
+| Full simulation | `scripts/sim.sh full` (`sim-full: 20000 cache-ram`) | `SIM OK 20000` (1,182 seconds) |
+| Planted bugs | `scripts/mutants.sh all` | `MUTANTS OK 4/4` |
+| Lint self-test | `scripts/lint-core.sh --self-test` | `LINT SELF-TEST OK` |
 
-## Phép đo
-Máy: AMD Ryzen AI 9 365 (20 CPU logic), 13,8 GB RAM, WSL2, kernel 6.18.58.1, bản release.
+## Measurements
+Machine: AMD Ryzen AI 9 365 (20 logical CPUs), 13.8 GB RAM, WSL2, kernel 6.18.58.1, release build.
 
-| Giả thuyết | Ngưỡng | Đo được | Kết quả |
+| Hypothesis | Threshold | Measured | Result |
 |---|---|---|---|
-| H1: RAM chỉ mục mỗi key, kho đủ `max_keys` = 10 000 000 key | không lớn hơn 13 byte | `index_bytes=128665344`, `index_used_slots=10000000`, 12,8665 byte | ĐẠT |
+| H1: RAM for the index per key, a store with enough `max_keys` = 10,000,000 keys | not larger than 13 bytes | `index_bytes=128665344`, `index_used_slots=10000000`, 12.8665 bytes | MET |
 
 `emberkv-bench mix --keys 1000000 --get-pct 90 --seconds 30 --conns 16 --zipf 0.99`:
 
 | `ops_per_s` | `p50_us` | `p99_us` | `p999_us` |
 |---|---|---|---|
-| 33226 | 461,8 | 755,7 | 1069,1 |
+| 33226 | 461.8 | 755.7 | 1069.1 |
 
-Thông lượng thấp hơn mốc 100 000 của spec nên đã điều tra. Server tốn khoảng 50 micro giây trong nhân và 3 micro giây trong code của dự án cho mỗi thao tác. Một server echo một luồng (`poll`, `read`, `write`, khung 40 byte, không có code emberkv) trên cùng máy đạt 34 675 thao tác mỗi giây với 16 kết nối, đo ngay sau `mix`. Vậy giới hạn nằm ở TCP loopback của WSL2, không ở driver. Gửi theo lô (`fill`): 1 000 000 PUT trong 2,47 giây, khoảng 400 000 lệnh mỗi giây. Cần đo lại trên Linux chạy thẳng trên máy.
+Throughput is lower than the spec's 100,000 milestone, so it was investigated. The server spends about 50 microseconds in the kernel and 3 microseconds in project code per operation. A single-thread echo server on the same machine (`poll`, `read`, `write`, 40-byte frames, no emberkv code) reached 34,675 operations per second with 16 connections, measured right after `mix`. So the limit is the TCP loopback of WSL2, not the driver. Batched sending (`fill`): 1,000,000 PUTs in 2.47 seconds, about 400,000 commands per second. This needs re-measuring on native Linux running directly on the machine.
 
-## Lệch so với tài liệu
-- D-22: `Index::insert` trả `Result<(), IndexFull>`; PUT chèn ô với địa chỉ giữ chỗ trước khi ghi bản ghi (`architecture.md` mục 9.2 đã sửa theo).
-- D-23: khung driver tự trả lời cũng tính vào giới hạn gửi dồn.
-- `Driver::local_addr` được thêm vào Hợp đồng T-2.8 (ghi ở `docs/STATE.md`).
-- `ERR_FULL` không xảy ra được trong kịch bản chỉ có nhóm cache: `tick` sau mỗi sự kiện luôn đẩy đủ chỗ. Đường đẩy khẩn được chạy ở `crates/emberkv-sim/tests/stage2_burst.rs`; `ERR_FULL` được unit test của lõi phủ.
-- Server nghe ở `127.0.0.1` vì spec không nêu địa chỉ. `emberkv-bench` có thêm lệnh con `stats` để `bench.sh` đọc bộ đếm.
-- Khi đẩy khẩn, bản ghi nóng không còn chỗ ở `RAM_HOT` thì bị bỏ. Đúng `architecture.md` mục 8.1, nhưng một đợt PUT dồn có thể bỏ cả một segment bản ghi đang được đọc.
+## Deviations from the documents
+- D-22: `Index::insert` returns `Result<(), IndexFull>`; PUT inserts the slot with a placeholder address before writing the record (`architecture.md` section 9.2 was updated accordingly).
+- D-23: frames the driver answers itself also count toward the burst-send limit.
+- `Driver::local_addr` was added to the T-2.8 contract (recorded in `docs/STATE.md`).
+- `ERR_FULL` cannot occur in a scenario with only cache classes: `tick` always pushes enough room after each event. The urgent-push path is run in `crates/emberkv-sim/tests/stage2_burst.rs`; `ERR_FULL` is covered by the core's unit tests.
+- The server listens on `127.0.0.1` because the spec gives no address. `emberkv-bench` gained a subcommand `stats` so `bench.sh` can read the counters.
+- When pushing urgently, a hot record with no room left in `RAM_HOT` is dropped. This is correct per `architecture.md` section 8.1, but a burst of PUTs can drop a whole segment of records being read.
 
-## Bug của chặng
-| Bug | Trạng thái | Bất biến |
+## Bugs of the stage
+| Bug | Status | Invariant |
 |---|---|---|
-| (không có) | | |
+| (none) | | |
 
-Hai lỗi được sửa trong review T-2.9, trước khi merge: kết nối bị đóng khi nhân huỷ một lần gửi lúc có tín hiệu dồn dập; kết nối vừa được nhận lúc driver bị huỷ thì không được đóng. Test của server từng trượt ngẫu nhiên vì tiến trình con thừa hưởng cổng của test khác; đã sửa ở `2c9c5ba`.
+Two bugs were fixed in review of T-2.9, before merge: a connection was closed when the kernel cancelled one send while signals came in a rapid burst; a connection that had just been accepted was not closed when the driver was cancelled. The server's tests once failed at random because a child process inherited the port of another test; fixed in `2c9c5ba`.
 
-## File lõi nên đọc lại
-- `crates/emberkv-core/src/ops.rs`: thứ tự các bước của PUT và bảng xử lý ứng viên.
-- `crates/emberkv-core/src/ram.rs`: đẩy vùng mới, vùng nóng và đẩy khẩn.
-- `crates/emberkv-core/src/check.rs`: cái gì được kiểm cho INV-7, INV-8, INV-15.
-- `crates/emberkv-uring/src/driver.rs`: các khối `unsafe`, tuổi thọ bộ đệm, trình tự dừng.
+## Core files to reread
+- `crates/emberkv-core/src/ops.rs`: the order of the PUT steps and the table of candidate handling.
+- `crates/emberkv-core/src/ram.rs`: pushing new regions out, the hot region, and urgent push.
+- `crates/emberkv-core/src/check.rs`: what is checked for INV-7, INV-8, INV-15.
+- `crates/emberkv-uring/src/driver.rs`: the `unsafe` blocks, buffer lifetimes, and the shutdown sequence.
 
-## Điều mang sang chặng sau
-- Địa chỉ giữ chỗ của PUT nằm ở segment 0. Từ chặng 3, segment 0 là segment SSD thật; an toàn chỉ nhờ không bản ghi nào ngắn bằng `REC_ALIGN`.
-- Client đóng hẳn khi còn nợ trả lời chỉ được phát hiện lúc gửi trả lời. Điều này đáng kể khi lệnh phải chờ SSD.
-- `check_ram_budget` chỉ đếm segment RAM; T-3.3 phải đếm cả ảnh D0.
-- T-3.1 và T-3.2 đã làm xong trên nhánh việc trước khi chặng 2 đóng.
-- Người xác nhận đóng chặng: người dùng uỷ quyền đóng chặng không cần chờ; người dùng đọc lại báo cáo này sau.
+## Carried to the next stage
+- The PUT placeholder address lives in segment 0. From stage 3, segment 0 is a real SSD segment; safety relies only on no record being as short as `REC_ALIGN`.
+- A client that closes while it still owes replies is detected only when a reply is sent. This matters when a command has to wait for the SSD.
+- `check_ram_budget` counts only RAM segments; T-3.3 must also count the D0 images.
+- T-3.1 and T-3.2 were finished on their task branch before stage 2 closed.
+- Who confirms the close: the human. The user authorized closing the stage without waiting (see session memory); the user reads this report later.

@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use emberkv_core::api::{Action, DiskView, Event, Machine, Op, Phase, Response};
+use emberkv_core::consts::VAL_MAX;
 use emberkv_core::shard::Shard;
 use emberkv_core::types::{Class, Time};
 use emberkv_sim::runner::{RunStats, Runner, OBSERVER_CONN};
-use emberkv_sim::scenario::{scenario, Scenario};
+use emberkv_sim::scenario::{scenario, Chance, Scenario};
 
 fn durable_basic() -> Scenario {
     scenario("durable-basic").expect("durable-basic exists")
@@ -283,7 +284,7 @@ fn measure_durable_basic_rates() {
 
 /// Seeds the next tests look at, run on `THREADS` threads.
 const SEEDS: u64 = 36;
-const THREADS: u64 = 12;
+const THREADS: u64 = 6;
 
 fn measure_many(sc: &Scenario, seeds: u64) -> Vec<(RunStats, Tally)> {
     std::thread::scope(|s| {
@@ -306,7 +307,7 @@ fn measure_many(sc: &Scenario, seeds: u64) -> Vec<(RunStats, Tally)> {
 
 // Acceptance 1 (a few seeds; the gate itself is `emberkv-sim --seeds 0..5000 --scenario
 // durable-basic`), and the shape of a run: 1 to 5 crashes, and every element the
-// scenario promises (T-3.5, and the "Rủi ro" section of stage 3) happens in the
+// scenario promises (T-3.5, and the "Risks" section of stage 3) happens in the
 // seeds, so that changing a probability or a mode to nothing fails here.
 #[test]
 fn every_element_of_durable_basic_happens() {
@@ -330,13 +331,37 @@ fn every_element_of_durable_basic_happens() {
         any(&|r| r.1.full_ssd > 0) > 0,
         "ERR_FULL from the SSD reserve"
     );
-    assert!(
-        any(&|r| u64::from(r.1.durable_full) > r.1.full_ssd) > 0,
-        "ERR_FULL from RAM"
-    );
     assert!(any(&|r| r.1.ttl_expiry > 0) > third);
     assert!(any(&|r| r.1.delete_then_reopen > 0) > third);
     assert!(any(&|r| r.1.durable_puts_ok > 100) > 2 * third);
+}
+
+// A durable image can now be evicted. To exercise a genuine RAM refusal,
+// fill the RAM with writes while the first commit is still in flight.
+#[test]
+fn an_uncommitted_burst_can_exhaust_ram_before_the_ssd_reserve() {
+    let mut sc = durable_basic();
+    sc.steps = 6000;
+    sc.durable = None;
+    sc.durable_pct = 100;
+    sc.get_pct = 0;
+    sc.put_pct = 100;
+    sc.delete_pct = 0;
+    sc.keys_min = 16384;
+    sc.keys_per_class = sc.keys_min;
+    sc.collide_tags = false;
+    sc.value_min = VAL_MAX as u32;
+    sc.value_max = sc.value_min;
+    sc.value_small_pct = 0;
+    sc.gap_max_ns = 100;
+    sc.io_lat_min_ns = 1_000_000;
+    sc.io_lat_max_ns = sc.io_lat_min_ns;
+    sc.bad_cmd = Chance::NEVER;
+    sc.close_conn = Chance::NEVER;
+    let (_, tally) = measure_seed(&sc, 0);
+    assert_eq!(tally.full_ssd, 0);
+    assert!(tally.durable_full > 0, "ERR_FULL from RAM");
+    assert!(tally.durable_puts_ok > 0);
 }
 
 // Acceptance 3 (a few seeds): the same seed run twice gives the same `digest`, crashes
@@ -387,7 +412,7 @@ use emberkv_buf::AlignedBuf;
 use emberkv_core::api::{IoBuf, IoId};
 use emberkv_core::consts::SB_SIZE;
 use emberkv_sim::runner::{Failure, FATAL};
-use emberkv_sim::scenario::{Chance, DurableModes};
+use emberkv_sim::scenario::DurableModes;
 
 const INV_19: &str = "INV-19";
 

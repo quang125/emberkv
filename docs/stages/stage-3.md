@@ -1,37 +1,37 @@
-# Chặng 3: Log bền D0
+# Stage 3: Durable log D0
 
-Trạng thái spec: ĐÃ DUYỆT
+Spec status: APPROVED
 
-## Mục tiêu
+## Goal
 
-Nhóm bền hoạt động và sống sót qua crash, trong bộ mô phỏng. Lệnh bền được ghi nối vào log D0, commit theo lô, và chỉ được xác nhận sau fsync. Khôi phục chạy lại toàn bộ chuỗi D0 từ đầu. Chưa có checkpoint, chưa đọc nguội, chưa chạy trên file thật.
+The durable class works and survives crashes, in the simulator. Durable commands are appended to the D0 log, committed in batches, and acknowledged only after fsync. Recovery replays the whole D0 chain from the start. There is no checkpoint yet, no cold read, and no run on real files.
 
-## Phạm vi
+## Scope
 
-- Làm: phần SSD của `segtab`, `superblock`, `io` (bảng I/O đang chờ), `commit`, lệnh nhóm bền trong `ops`, `recover` (chạy lại toàn bộ), kịch bản `durable-basic` với crash trên shard thật.
-- Không làm: đẩy ảnh D0 khỏi RAM, đọc SSD để phục vụ lệnh, dòng cache trên SSD, checkpoint, bộ dọn, I/O file thật.
+- In: the SSD part of `segtab`, `superblock`, `io` (the table of pending I/O), `commit`, the durable-class commands in `ops`, `recover` (full replay), the scenario `durable-basic` with crashes on a real shard.
+- Out: evicting D0 images from RAM, reading the SSD to serve commands, the cache stream on the SSD, checkpoint, the cleaner, real file I/O.
 
-Hai giới hạn tạm của chặng này:
+Two temporary limits of this stage:
 
-- Mọi segment D0 giữ ảnh trong RAM mãi. Ảnh của segment D0 đã bền hết vẫn vào hàng vùng mới (`architecture.md` mục 10.3), nhưng bộ đẩy bỏ qua nó vì chưa có đường đọc SSD. RAM hết chỗ cho ảnh D0 thì lệnh bền nhận `ERR_FULL`.
-- Khi khôi phục, mỗi segment D0 được đọc lên và giữ làm ảnh, nên bước xác minh luôn so key trong RAM.
+- Every D0 segment keeps its image in RAM forever. The image of a fully durable D0 segment still enters the new-region queue (`architecture.md` section 10.3), but the evictor skips it because there is no SSD read path yet. When RAM has no room left for D0 images, durable commands get `ERR_FULL`.
+- During recovery, every D0 segment is read in and kept as an image, so the verification step always compares keys in RAM.
 
-## Việc
+## Tasks
 
-Sáu việc, làm theo số thứ tự. Quy ước chung của chặng này:
+Six tasks, done in numeric order. Conventions common to this stage:
 
-- Quy ước về `pub`, về derive và về tiêu chí chạy bằng lệnh giống chặng 2 (`docs/stages/stage-2.md`, đầu mục "Việc").
-- Unit test nằm trong chính file nguồn của việc. Test cần đĩa giả đặt ở `crates/emberkv-sim/tests/stage3_*.rs` và dùng `Harness` (`docs/stages/stage-1.md`, T-1.8). Thứ được thử không phải một `Machine` (hàm `format`, `D0Log`) thì test gọi thẳng `SimDisk`.
-- Lần ghi mất, lần ghi rách và byte rác trên đĩa được dựng bằng `Harness::crash` với một `CrashProfile` ép một số phận, hoặc bằng `SimDisk::poke` cùng các hàm `encode_seg_header` và `encode`.
-- Số segment một checkpoint cần ở chặng này là `N = 0`. Theo bảng ở `architecture.md` mục 7.2 và các hằng ở `formats.md` mục 1, các mức dự trữ là: `RESERVE_CKPT = 2`, `RESERVE_CLEAN = 6`, `RESERVE_DELETE = 8`, `RESERVE_PUT = 10`.
-- Mọi bản ghi và mọi phần đầu segment ghi trong một lần chạy mang `epoch` của lần chạy đó (`formats.md` mục 8.1).
+- The conventions about `pub`, about derive, and about acceptance criteria that can be run as commands are the same as in stage 2 (`docs/stages/stage-2.md`, start of the section "Tasks").
+- Unit tests live in the task's own source file. Tests that need a fake disk are placed in `crates/emberkv-sim/tests/stage3_*.rs` and use `Harness` (`docs/stages/stage-1.md`, T-1.8). When the thing under test is not a `Machine` (the function `format`, `D0Log`), the test calls `SimDisk` directly.
+- Lost writes, torn writes and junk bytes on disk are built with `Harness::crash` using a `CrashProfile` that forces one fate, or with `SimDisk::poke` together with the functions `encode_seg_header` and `encode`.
+- The number of segments a checkpoint needs in this stage is `N = 0`. According to the table in `architecture.md` section 7.2 and the constants in `formats.md` section 1, the reserve levels are: `RESERVE_CKPT = 2`, `RESERVE_CLEAN = 6`, `RESERVE_DELETE = 8`, `RESERVE_PUT = 10`.
+- Every record and every segment header written in a run carries the `epoch` of that run (`formats.md` section 8.1).
 
-### T-3.1 Segment SSD, superblock, tạo kho
+### T-3.1 SSD segments, superblock, creating a store
 
-- **Mục tiêu:** Cấp phát segment SSD, đọc ghi superblock, và thủ tục tạo một kho mới.
-- **Đọc trước:** `formats.md` mục 7.1, 7.5, 8; `architecture.md` mục 7.1, 7.2, 7.3, 8.1, 17.
-- **Chạm file:** `crates/emberkv-core/src/superblock.rs`, `crates/emberkv-core/src/segtab.rs`, `crates/emberkv-sim/tests/stage3_format.rs`.
-- **Hợp đồng:**
+- **Goal:** Allocate SSD segments, read and write the superblock, and the procedure that creates a new store.
+- **Read first:** `formats.md` sections 7.1, 7.5, 8; `architecture.md` sections 7.1, 7.2, 7.3, 8.1, 17.
+- **Files touched:** `crates/emberkv-core/src/superblock.rs`, `crates/emberkv-core/src/segtab.rs`, `crates/emberkv-sim/tests/stage3_format.rs`.
+- **Contract:**
 
 ```rust
 // superblock.rs
@@ -41,57 +41,57 @@ pub struct Superblock { pub shard_id: u16, pub nshards: u16, pub store_id: [u8; 
                         pub epoch: u32 }
 pub fn encode_superblock(sb: &Superblock, out: &mut [u8; 4096]);
 pub fn decode_superblock(buf: &[u8]) -> Result<Superblock, RecordError>;
-pub fn pick_superblock(a: &[u8], b: &[u8]) -> Option<Superblock>;       // bản hợp lệ có sb_seq lớn nhất
-pub fn superblock_offset(sb_seq: u64) -> u64;                           // lẻ: 0; chẵn: 4096
+pub fn pick_superblock(a: &[u8], b: &[u8]) -> Option<Superblock>;       // the valid copy with the largest sb_seq
+pub fn superblock_offset(sb_seq: u64) -> u64;                           // odd: 0; even: 4096
 
 pub struct FormatConfig { pub shard_id: u16, pub nshards: u16, pub ssd_segs: u32, pub nbuckets: u32 }
-/// Phát các hành động ghi một kho mới: hai superblock, rồi Sync. Không ghi gì vào vùng segment.
+/// Emits the write actions for a new store: two superblocks, then Sync. Writes nothing to the segment area.
 pub fn format(cfg: &FormatConfig, store_id: [u8; 16], hash_seed: u64, now: Time, out: &mut Vec<Action>);
 
 // segtab.rs
 impl SegTab {
-    pub fn set_epoch(&mut self, epoch: u32);                                    // epoch ghi vào phần đầu của segment mở sau đó
-    pub fn alloc_ssd(&mut self, stream: Stream, now: Time) -> Option<SegId>;    // theo mức dự trữ ở mục 7.2
-    pub fn reserve_ssd(&mut self, stream: Stream) -> Option<SegId>;             // trạng thái Reserved
+    pub fn set_epoch(&mut self, epoch: u32);                                    // epoch written into the header of segments opened afterwards
+    pub fn alloc_ssd(&mut self, stream: Stream, now: Time) -> Option<SegId>;    // according to the reserve levels in section 7.2
+    pub fn reserve_ssd(&mut self, stream: Stream) -> Option<SegId>;             // state Reserved
     pub fn open_reserved(&mut self, seg: SegId, first_lsn: Lsn, next_seg: Option<SegId>, chain_seq: u64, now: Time) -> bool;
     pub fn ssd_free(&self) -> u32;
 }
 ```
 
-  - `Superblock` theo bảng ở `formats.md` mục 8.1. `ckpt_first_seg` là `None` khi trên đĩa là `NONE_U32`.
-  - `decode_superblock`: `buf` ngắn hơn 4096 byte là `TooShort`; sai `magic` là `BadMagic`; `ver` khác 1 là `BadVersion`; phần dự trữ khác 0 là `BadReserved`; `seg_size` khác `SEG_SIZE`, `block` khác `BLOCK`, hoặc `ssd_segs` lớn hơn `MAX_SSD_SEGS` là `BadLimits`; sai `crc` là `BadCrc`.
-  - `format` nằm ở `superblock.rs`. Nó phát đúng ba hành động: `Write` bản A (offset 0, `sb_seq = 1`, `IoId(1)`), `Write` bản B (offset 4096, `sb_seq = 2`, `IoId(2)`), rồi `Sync` (`IoId(3)`). Hai bản giống nhau ở mọi trường khác: `epoch = 0`, `clean = 0`, `ckpt_first_seg = NONE_U32`, `d0_first_seg = 0`, `ckpt_lsn = 0`, `wall_floor = now.wall_s`.
-  - `format` không ghi gì vào vùng segment, và giả định vùng đó toàn byte 0 (file vừa được tạo mới). Phần đầu của segment D0 đầu tiên xuống đĩa cùng commit đầu tiên, như mọi segment D0 khác.
-  - `format` không phải là một máy trạng thái. Nơi gọi thực hiện ba hành động lần lượt và chờ từng hành động hoàn tất: `Sync` chỉ được nộp sau khi cả hai `Write` đã hoàn tất.
-  - `ssd_segs` lớn hơn `MAX_SSD_SEGS`: `format` chỉ phát một `Action::Fatal`.
-  - Phần SSD của `SegTab`: danh sách rỗi là `BTreeSet<SegId>`, luôn lấy mã nhỏ nhất. `alloc_ssd` và `reserve_ssd` chỉ cấp khi số segment rỗi lớn hơn mức dự trữ áp cho dòng đó (`architecture.md` mục 7.2): CKPT là 0; D1, D2 là `RESERVE_CKPT`; D0 là `RESERVE_CLEAN`; dòng C là `RESERVE_PUT`. Lúc cấp, `SegMeta` ghi `free_at_alloc` (số segment rỗi ngay trước khi cấp) và `reserve_at_alloc` (mức vừa áp).
-  - `alloc_ssd`: `Free` sang `Open`. Segment có ảnh `Mutable` đã xoá trắng, phần đầu như của segment RAM (`first_lsn = 0`, `next_seg = NONE_U32`, `chain_seq = 0`), và `fill = 64`. Ảnh tính vào `ram_segs`, trừ dòng CKPT (`architecture.md` mục 8.1); không còn segment RAM cho ảnh thì trả `None` và không lấy segment SSD nào.
-  - `reserve_ssd`: `Free` sang `Reserved`, chưa có ảnh. D0 dùng nó để đặt trước segment kế tiếp.
-  - `open_reserved`: `Reserved` sang `Open`. Nó cấp ảnh `Mutable` đã xoá trắng, ghi phần đầu vào ảnh (`seg_seq` kế tiếp của shard, `epoch` hiện tại, `store_id`, `created_s = now.wall_s`, cùng `first_lsn`, `next_seg`, `chain_seq` đã cho), và đặt `fill = 64`. Nó trả `false` và không đổi gì khi `seg` không ở `Reserved`, hoặc khi không còn segment RAM cho ảnh.
-  - `set_epoch` đặt epoch mà `SegTab` ghi vào phần đầu của mọi segment mở sau đó, RAM lẫn SSD. Trước lần gọi đầu tiên epoch là 0.
-- **Nghiệm thu:**
-  1. Mã hoá rồi giải mã superblock cho lại đúng mọi trường, gồm `epoch`; một mẫu byte cố định giải mã đúng. Sai `magic` trả `BadMagic`.
-  2. `pick_superblock`: hai bản hợp lệ thì chọn `sb_seq` lớn hơn; một bản hỏng thì chọn bản kia; cả hai hỏng thì `None`.
+  - `Superblock` follows the table in `formats.md` section 8.1. `ckpt_first_seg` is `None` when the value on disk is `NONE_U32`.
+  - `decode_superblock`: a `buf` shorter than 4096 bytes is `TooShort`; a wrong `magic` is `BadMagic`; a `ver` other than 1 is `BadVersion`; a reserved area that is not 0 is `BadReserved`; a `seg_size` other than `SEG_SIZE`, a `block` other than `BLOCK`, or an `ssd_segs` greater than `MAX_SSD_SEGS` is `BadLimits`; a wrong `crc` is `BadCrc`.
+  - `format` is in `superblock.rs`. It emits exactly three actions: `Write` copy A (offset 0, `sb_seq = 1`, `IoId(1)`), `Write` copy B (offset 4096, `sb_seq = 2`, `IoId(2)`), then `Sync` (`IoId(3)`). The two copies are the same in every other field: `epoch = 0`, `clean = 0`, `ckpt_first_seg = NONE_U32`, `d0_first_seg = 0`, `ckpt_lsn = 0`, `wall_floor = now.wall_s`.
+  - `format` writes nothing to the segment area, and assumes that area is all 0 bytes (the file has just been created). The header of the first D0 segment reaches the disk with the first commit, like every other D0 segment.
+  - `format` is not a state machine. The caller performs the three actions in order and waits for each to complete: `Sync` is submitted only after both `Write`s have completed.
+  - `ssd_segs` greater than `MAX_SSD_SEGS`: `format` emits a single `Action::Fatal`.
+  - The SSD part of `SegTab`: the free list is a `BTreeSet<SegId>`, and the smallest id is always taken. `alloc_ssd` and `reserve_ssd` allocate only when the number of free segments is greater than the reserve level that applies to that stream (`architecture.md` section 7.2): CKPT is 0; D1, D2 are `RESERVE_CKPT`; D0 is `RESERVE_CLEAN`; stream C is `RESERVE_PUT`. At allocation time, `SegMeta` records `free_at_alloc` (the number of free segments just before the allocation) and `reserve_at_alloc` (the level just applied).
+  - `alloc_ssd`: `Free` to `Open`. The segment gets a `Mutable` image that has been zeroed, a header like that of a RAM segment (`first_lsn = 0`, `next_seg = NONE_U32`, `chain_seq = 0`), and `fill = 64`. The image counts toward `ram_segs`, except for the CKPT stream (`architecture.md` section 8.1); if there is no RAM segment left for an image, it returns `None` and takes no SSD segment.
+  - `reserve_ssd`: `Free` to `Reserved`, with no image yet. D0 uses it to reserve the next segment in advance.
+  - `open_reserved`: `Reserved` to `Open`. It allocates a `Mutable` image that has been zeroed, writes the header into the image (the shard's next `seg_seq`, the current `epoch`, `store_id`, `created_s = now.wall_s`, together with the given `first_lsn`, `next_seg`, `chain_seq`), and sets `fill = 64`. It returns `false` and changes nothing when `seg` is not `Reserved`, or when there is no RAM segment left for the image.
+  - `set_epoch` sets the epoch that `SegTab` writes into the header of every segment opened afterwards, RAM and SSD alike. Before the first call the epoch is 0.
+- **Acceptance:**
+  1. Encoding then decoding a superblock returns every field exactly, including `epoch`; a fixed byte sample decodes correctly. A wrong `magic` returns `BadMagic`.
+  2. `pick_superblock`: two valid copies choose the larger `sb_seq`; one corrupt copy chooses the other; both corrupt gives `None`.
   3. `superblock_offset(1) == 0`, `superblock_offset(2) == 4096`.
-  4. `alloc_ssd` và `reserve_ssd` luôn trả mã nhỏ nhất còn rỗi và tôn trọng mức dự trữ: dòng C không lấy được khi số rỗi không lớn hơn `RESERVE_PUT`; D0 không lấy được khi số rỗi không lớn hơn `RESERVE_CLEAN`; D1 và D2 không lấy được khi số rỗi không lớn hơn `RESERVE_CKPT`; CKPT lấy được chừng nào còn segment rỗi.
-  5. Sau `format` trên một `SimDisk` trống, đọc lại thấy hai superblock hợp lệ: bản A có `sb_seq = 1`, bản B có `sb_seq = 2`, mọi trường khác giống nhau (`epoch = 0`, `clean = 0`, không có checkpoint, `d0_first_seg = 0`, `ckpt_lsn = 0`). `format` không phát `Write` nào có offset từ `SEG_BASE`, và vùng segment vẫn toàn byte 0: chưa có phần đầu segment D0 nào trên đĩa.
-  6. Segment SSD vừa cấp có `free_at_alloc` bằng số segment rỗi ngay trước khi cấp, `reserve_at_alloc` bằng mức của dòng nó, và `free_at_alloc > reserve_at_alloc`.
-  7. `reserve_ssd` rồi `open_reserved`: segment sang `Open`; ảnh có phần đầu hợp lệ với đúng `first_lsn`, `next_seg`, `chain_seq` đã cho, `epoch` bằng giá trị của lần `set_epoch` gần nhất, `store_id` của `SegTab`, và `seg_seq` lớn hơn mọi `seg_seq` đã cấp trước đó, kể cả của segment RAM. `open_reserved` trên một segment `Free` trả `false`.
-  8. `format` với `ssd_segs = MAX_SSD_SEGS + 1` chỉ phát một `Fatal`.
-- **Bất biến liên quan:** INV-16, INV-19.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** chặng 2.
+  4. `alloc_ssd` and `reserve_ssd` always return the smallest id that is still free and respect the reserve levels: stream C cannot allocate when the free count is not greater than `RESERVE_PUT`; D0 cannot allocate when the free count is not greater than `RESERVE_CLEAN`; D1 and D2 cannot allocate when the free count is not greater than `RESERVE_CKPT`; CKPT can allocate as long as any segment is free.
+  5. After `format` on an empty `SimDisk`, reading back shows two valid superblocks: copy A has `sb_seq = 1`, copy B has `sb_seq = 2`, every other field is the same (`epoch = 0`, `clean = 0`, no checkpoint, `d0_first_seg = 0`, `ckpt_lsn = 0`). `format` emits no `Write` with an offset from `SEG_BASE` on, and the segment area is still all 0 bytes: there is no D0 segment header on disk yet.
+  6. A freshly allocated SSD segment has `free_at_alloc` equal to the number of free segments just before the allocation, `reserve_at_alloc` equal to the level of its stream, and `free_at_alloc > reserve_at_alloc`.
+  7. `reserve_ssd` then `open_reserved`: the segment goes to `Open`; the image has a valid header with exactly the given `first_lsn`, `next_seg`, `chain_seq`, an `epoch` equal to the value of the most recent `set_epoch`, the `store_id` of the `SegTab`, and a `seg_seq` greater than every `seg_seq` allocated before, including those of RAM segments. `open_reserved` on a `Free` segment returns `false`.
+  8. `format` with `ssd_segs = MAX_SSD_SEGS + 1` emits a single `Fatal`.
+- **Invariants:** INV-16, INV-19.
+- **Review:** required.
+- **Depends on:** stage 2.
 
-### T-3.2 Log D0 và commit
+### T-3.2 The D0 log and commit
 
-- **Mục tiêu:** Nối bản ghi vào D0 và đưa chúng xuống đĩa theo lô.
-- **Đọc trước:** `architecture.md` mục 4.1 (quy ước về `Sync`), 9.5, 10; `formats.md` mục 7.1, 7.4, 7.5.
-- **Chạm file:** `crates/emberkv-core/src/commit.rs`, `crates/emberkv-core/src/io.rs`, `crates/emberkv-core/src/segtab.rs`, `crates/emberkv-sim/tests/stage3_commit.rs`.
-- **Hợp đồng:**
+- **Goal:** Append records to D0 and push them to disk in batches.
+- **Read first:** `architecture.md` sections 4.1 (the convention on `Sync`), 9.5, 10; `formats.md` sections 7.1, 7.4, 7.5.
+- **Files touched:** `crates/emberkv-core/src/commit.rs`, `crates/emberkv-core/src/io.rs`, `crates/emberkv-core/src/segtab.rs`, `crates/emberkv-sim/tests/stage3_commit.rs`.
+- **Contract:**
 
 ```rust
-// io.rs: bảng I/O đang chờ
-pub struct IoTable { /* riêng tư */ }                                  // slab
+// io.rs: the table of pending I/O
+pub struct IoTable { /* private */ }                                  // slab
 impl IoTable {
     pub fn new() -> IoTable;
     pub fn alloc(&mut self, purpose: IoPurpose) -> IoId;
@@ -99,226 +99,226 @@ impl IoTable {
     pub fn len(&self) -> usize;
     pub fn is_empty(&self) -> bool;
 }
-pub enum IoPurpose { /* biến thể thêm dần theo chặng: CommitWrite, CommitSync, BootRead, SbWrite, SbSync, GetRead, VerifyRead, SegWrite, BgRead, CkptWrite, CkptSync */ }
+pub enum IoPurpose { /* variants are added stage by stage: CommitWrite, CommitSync, BootRead, SbWrite, SbSync, GetRead, VerifyRead, SegWrite, BgRead, CkptWrite, CkptSync */ }
 
 // commit.rs
 pub struct D0Record<'a> { pub expire_at: u32, pub tombstone: bool, pub key: &'a [u8], pub value: &'a [u8] }
 
-pub struct D0Log { /* riêng tư */ }
+pub struct D0Log { /* private */ }
 impl D0Log {
-    pub fn new(first_seg: SegId, epoch: u32) -> D0Log;                                   // kho vừa tạo
-    pub fn resume(tail: Addr, reserved: Option<SegId>, next_lsn: Lsn, chain_seq: u64, epoch: u32) -> D0Log;   // sau khôi phục
-    /// Nối một bản ghi; LSN kế tiếp chỉ được cấp khi nối thành công. None nếu không nối được.
+    pub fn new(first_seg: SegId, epoch: u32) -> D0Log;                                   // a store that was just created
+    pub fn resume(tail: Addr, reserved: Option<SegId>, next_lsn: Lsn, chain_seq: u64, epoch: u32) -> D0Log;   // after recovery
+    /// Appends one record; the next LSN is issued only when the append succeeds. None if it cannot append.
     pub fn append(&mut self, segtab: &mut SegTab, rec: &D0Record, now: Time) -> Option<(Lsn, Addr)>;
-    /// Bắt đầu một commit nếu đủ điều kiện. Trả true nếu đã phát hành động.
+    /// Starts a commit if the conditions are met. Returns true if it emitted an action.
     pub fn pump(&mut self, segtab: &mut SegTab, io: &mut IoTable, out: &mut Vec<Action>) -> bool;
     pub fn on_write_done(&mut self, io: IoId, out: &mut Vec<Action>);
-    /// Trả mốc LSN mới đã bền.
+    /// Returns the new LSN mark that is now durable.
     pub fn on_sync_done(&mut self, io: IoId, segtab: &mut SegTab) -> Lsn;
     pub fn durable_lsn(&self) -> Lsn;
     pub fn in_flight(&self) -> bool;
 }
 ```
 
-  - `IoTable` là slab. `alloc` cấp một `IoId` không trùng với `IoId` nào còn đang chờ; `take` lấy mục ra và trả mục đích của nó, hoặc `None` với `IoId` lạ. Việc này tạo hai biến thể `CommitWrite` và `CommitSync` của `IoPurpose`; T-3.4 thêm `BootRead`, `SbWrite`, `SbSync`; các biến thể còn lại thuộc chặng sau. Trường của mỗi biến thể do việc tạo nó đặt.
-  - Trạng thái segment do nơi gọi dựng sẵn trong `SegTab` trước khi tạo `D0Log`:
-    - `D0Log::new(first_seg, epoch)`: `first_seg` đang `Reserved` cho D0. Lần `append` đầu tiên mở nó với `chain_seq = 1` và `first_lsn = 1`. LSN đầu tiên được cấp là 1.
-    - `D0Log::resume(tail, reserved, next_lsn, chain_seq, epoch)`: `chain_seq` là của segment chứa `tail`. Hoặc segment đó đang `Open` (có ảnh, `fill` bằng offset của `tail`) và `reserved` là segment `Reserved` kế tiếp của nó; hoặc segment đó đang `Reserved`, `tail` ở offset 64 và `reserved` là `None`, khi đó lần `append` đầu tiên mở nó với `chain_seq` đã cho.
-  - `append` dựng một bản ghi nhóm bền từ `D0Record`: `lsn` kế tiếp, `epoch` của `D0Log`, không có `home`. Bản ghi được nối tại `fill` của segment D0 đang mở.
-  - Mở một segment D0 (lần nối đầu tiên, hoặc khi `fill + total_len > SEG_SIZE`): trước hết đặt trước segment kế tiếp bằng `reserve_ssd(Stream::D0)`, rồi gọi `open_reserved` với `next_seg` là segment vừa đặt trước và `chain_seq` bằng của segment trước cộng 1. Segment cũ, nếu có, được đóng (`seal`). Không đặt trước được segment kế tiếp, hoặc `open_reserved` trả `false`, thì không mở: `append` trả `None`, không cấp LSN, và mọi trạng thái giữ nguyên.
-  - Phần đầu của một segment D0, kèm `next_seg` đã đặt trước, nằm trong ảnh từ lúc mở và xuống đĩa trong lần ghi đầu tiên vào segment đó. Điều này đúng cho cả segment D0 đầu tiên của kho.
-  - Điều kiện bắt đầu một commit (`architecture.md` mục 10.2 bước 1): không có commit đang chạy, và có ít nhất một bản ghi chưa nộp. Segment chỉ mới có phần đầu thì chưa có gì để nộp.
-  - Đoạn ghi của mỗi segment trong một lô là `[flushed, round_up(fill, BLOCK))`, được chép sang một `AlignedBuf` mới.
-  - Sau khi nộp, `fill` của segment đang mở bằng `flushed`: bản ghi kế tiếp bắt đầu ở một khối mới.
-  - `pump` cấp qua `IoTable` một `IoId` cho mỗi `Write` của lô (`CommitWrite`) và một `IoId` cho `Sync` của lô (`CommitSync`). `Sync` chỉ được phát sau khi mọi `WriteDone` của lô đã về; `on_write_done` phát nó bằng `IoId` đã cấp sẵn.
-  - `on_sync_done` đặt `durable_lsn` bằng LSN cuối của lô, và `durable` của các segment trong lô bằng `flushed` lúc nộp.
-  - `on_write_done` và `on_sync_done` chỉ nhận sự kiện không mang lỗi. Sự kiện mang lỗi do `Shard::handle` xử lý ở T-3.3.
-- **Nghiệm thu:**
-  1. Nối ba bản ghi rồi `pump`: một `Write` bắt đầu ở offset 0 của segment (gồm phần đầu segment), có độ dài bội của `BLOCK`; sau `WriteDone` có đúng một `Sync`; sau `SyncDone`, `durable_lsn` bằng 3.
-  2. Nối thêm trong lúc commit đang chạy: `pump` không phát gì; sau `SyncDone`, `pump` phát lô kế tiếp, và lô đó bắt đầu ở một khối mới.
-  3. Nối cho tới khi tràn segment: segment kế tiếp chính là segment đã đặt trước; phần đầu của nó có `chain_seq` bằng của segment trước cộng 1, `seg_seq` lớn hơn của segment trước, và `next_seg` mới; lô vắt qua hai segment phát hai `Write` và một `Sync`.
-  4. Duyệt ảnh của một segment D0 bằng `walk_segment` trả đúng mọi bản ghi theo thứ tự LSN, nhảy qua phần đệm. Mọi bản ghi và phần đầu segment mang `epoch` đã truyền cho `D0Log`.
-  5. Không `Write` nào chạm vào một khối đã nộp trước đó: test ở `crates/emberkv-sim/tests/stage3_commit.rs` nộp mọi `Write` của nhiều lô liên tiếp vào `SimDisk::submit_write` và không lần nào bị từ chối.
-  6. Số segment rỗi không lớn hơn `RESERVE_CLEAN` lúc cần mở segment mới: `append` trả `None` và không cấp LSN. Một bản ghi nhỏ hơn, còn vừa segment đang mở, sau đó vẫn nối được và nhận LSN liền kề với LSN trước.
-  7. `D0Log::resume` trên một segment `Open` chỉ có phần đầu (`fill = 64`, `flushed = 0`): `pump` không phát gì cho tới khi có bản ghi được nối; lô đầu tiên sau đó ghi từ offset 0 của segment.
-  8. `IoTable`: `take` trả đúng mục đích đã `alloc`; `take` lần hai với cùng `IoId` trả `None`; `len` bằng số mục còn chờ.
-- **Bất biến liên quan:** INV-10, INV-11, INV-17.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-3.1.
+  - `IoTable` is a slab. `alloc` issues an `IoId` that does not collide with any `IoId` still pending; `take` removes the entry and returns its purpose, or `None` for an unknown `IoId`. This task creates the two variants `CommitWrite` and `CommitSync` of `IoPurpose`; T-3.4 adds `BootRead`, `SbWrite`, `SbSync`; the remaining variants belong to later stages. The fields of each variant are set by the task that creates it.
+  - The state of the segments is set up in advance by the caller in `SegTab` before creating the `D0Log`:
+    - `D0Log::new(first_seg, epoch)`: `first_seg` is `Reserved` for D0. The first `append` opens it with `chain_seq = 1` and `first_lsn = 1`. The first LSN issued is 1.
+    - `D0Log::resume(tail, reserved, next_lsn, chain_seq, epoch)`: `chain_seq` is that of the segment containing `tail`. Either that segment is `Open` (it has an image, and `fill` equals the offset of `tail`) and `reserved` is its next `Reserved` segment; or that segment is `Reserved`, `tail` is at offset 64 and `reserved` is `None`, in which case the first `append` opens it with the given `chain_seq`.
+  - `append` builds a durable-class record from the `D0Record`: the next `lsn`, the `epoch` of the `D0Log`, no `home`. The record is appended at `fill` of the open D0 segment.
+  - Opening a D0 segment (the first append, or when `fill + total_len > SEG_SIZE`): first reserve the next segment with `reserve_ssd(Stream::D0)`, then call `open_reserved` with `next_seg` being the segment just reserved and `chain_seq` equal to that of the previous segment plus 1. The old segment, if any, is closed (`seal`). If the next segment cannot be reserved, or `open_reserved` returns `false`, nothing is opened: `append` returns `None`, no LSN is issued, and all state stays unchanged.
+  - The header of a D0 segment, with the `next_seg` that was reserved, is in the image from the moment it is opened and reaches the disk in the first write into that segment. This holds for the first D0 segment of the store as well.
+  - The condition for starting a commit (`architecture.md` section 10.2 step 1): no commit is running, and there is at least one record not yet submitted. A segment that has only a header has nothing to submit.
+  - The write range of each segment in a batch is `[flushed, round_up(fill, BLOCK))`, copied into a new `AlignedBuf`.
+  - After submitting, `fill` of the open segment equals `flushed`: the next record starts in a new block.
+  - `pump` issues through `IoTable` one `IoId` for each `Write` of the batch (`CommitWrite`) and one `IoId` for the batch's `Sync` (`CommitSync`). `Sync` is emitted only after every `WriteDone` of the batch has arrived; `on_write_done` emits it with the `IoId` issued in advance.
+  - `on_sync_done` sets `durable_lsn` to the last LSN of the batch, and `durable` of the segments in the batch to the `flushed` value at submit time.
+  - `on_write_done` and `on_sync_done` accept only events that carry no error. Events that carry an error are handled by `Shard::handle` in T-3.3.
+- **Acceptance:**
+  1. Append three records then `pump`: one `Write` starting at offset 0 of the segment (including the segment header), with a length that is a multiple of `BLOCK`; after `WriteDone` there is exactly one `Sync`; after `SyncDone`, `durable_lsn` equals 3.
+  2. Append more while a commit is running: `pump` emits nothing; after `SyncDone`, `pump` emits the next batch, and that batch starts at a new block.
+  3. Append until the segment overflows: the next segment is exactly the one that was reserved; its header has a `chain_seq` equal to that of the previous segment plus 1, a `seg_seq` greater than that of the previous segment, and a new `next_seg`; a batch that straddles two segments emits two `Write`s and one `Sync`.
+  4. Walking the image of a D0 segment with `walk_segment` returns every record in LSN order, skipping the padding. Every record and the segment header carry the `epoch` that was passed to `D0Log`.
+  5. No `Write` touches a block that was submitted before: the test in `crates/emberkv-sim/tests/stage3_commit.rs` submits every `Write` of many consecutive batches to `SimDisk::submit_write` and none is ever rejected.
+  6. The number of free segments is not greater than `RESERVE_CLEAN` when a new segment must be opened: `append` returns `None` and issues no LSN. A smaller record that still fits in the open segment can be appended afterwards, and gets the LSN right after the previous LSN.
+  7. `D0Log::resume` on an `Open` segment that has only a header (`fill = 64`, `flushed = 0`): `pump` emits nothing until a record is appended; the first batch after that writes from offset 0 of the segment.
+  8. `IoTable`: `take` returns the purpose that was given to `alloc`; a second `take` with the same `IoId` returns `None`; `len` equals the number of entries still pending.
+- **Invariants:** INV-10, INV-11, INV-17.
+- **Review:** required.
+- **Depends on:** T-3.1.
 
-### T-3.3 PUT và DELETE nhóm bền
+### T-3.3 Durable PUT and DELETE
 
-- **Mục tiêu:** Lệnh bền đi hết đường: nối, commit, cài đặt, trả lời.
-- **Đọc trước:** `architecture.md` mục 4.1, 4.2, 6.2, 6.3, 7.2, 8.1, 9.3, 9.4, 9.5, 10.3, 13.3 (bước 1 và 2), 15, 19; `sim.md` mục 6.4, 6.7; `invariants.md` INV-11, INV-16, INV-17, INV-18.
-- **Chạm file:** `crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/shard.rs`, `crates/emberkv-core/src/sched.rs`, `crates/emberkv-core/src/ram.rs`, `crates/emberkv-core/src/check.rs`, `crates/emberkv-core/src/stats.rs`.
-- **Hợp đồng:**
-  - Khi `ram_only = false`, `Shard` giữ một `IoTable` và một `D0Log`. `tick` bơm commit ở bước 1 của `architecture.md` mục 15. `handle` tra `IoTable` để chuyển `WriteDone` và `SyncDone` của commit về `D0Log`. `WriteDone` hoặc `SyncDone` mang lỗi: phát `Fatal`.
-  - Bảng thao tác đang chờ là slab, với enum `Pending` và `Verify` đúng như `architecture.md` mục 9.5. Bảng I/O đang chờ là `IoTable` của T-3.2.
-  - Ngưỡng nhận lệnh, xét khi lệnh bắt đầu chạy, trước khi giữ khoá, nối bản ghi và cấp LSN (`architecture.md` mục 9.3 bước 1): PUT bền nhận `ERR_FULL` khi số segment SSD rỗi không lớn hơn `RESERVE_PUT`; DELETE bền nhận `ERR_FULL` khi số rỗi không lớn hơn `RESERVE_DELETE`.
-  - Sau đó: giữ khoá, nối bản ghi bằng `D0Log::append`. `append` trả `None` thì lệnh nhận `ERR_FULL` và khoá được nhả; không LSN nào bị cấp.
-  - PUT và DELETE bền giữ khoá theo key từ lúc bắt đầu chạy cho tới khi trả lời.
-  - Lệnh khác trên cùng khoá, kể cả GET, xếp hàng (`Pending::Queued`) và chạy lại từ đầu khi khoá nhả. Khoá gồm cả nhóm (`architecture.md` mục 6.3), nên lệnh nhóm cache không bao giờ chờ lệnh nhóm bền.
-  - Thao tác xếp hàng giữ `Time` lúc nó tới. `expire_at` luôn tính từ thời gian của kho lúc request tới shard, không phải lúc nó được chạy lại.
-  - Bước xác minh ở chặng này luôn xong ngay, vì mọi ứng viên bền đều có ảnh trong RAM.
-  - Ô nhóm bền chỉ được tạo hoặc đổi ở bước cài đặt, sau khi LSN của bản ghi không lớn hơn `durable_lsn`. Bước cài đặt đặt `freq` của ô bằng 0. Mốc cài đặt (`architecture.md` mục 9.3 bước 5) có từ chặng 6.
-  - DELETE bền được nhận thì trả `OK` dù key có tồn tại hay không.
-  - GET nhóm bền chạy như GET nhóm cache trong RAM.
-  - `ConnClosed` không huỷ thao tác đang chờ; chỉ bỏ `Reply`.
-  - Bản ghi bền có TTL: hết hạn thì coi như đã xoá; ô bị gỡ khi gặp.
-  - Segment D0 đã đóng và đã bền hết: ảnh chuyển sang `Frozen` và vào cuối hàng vùng mới (`architecture.md` mục 10.3). Ở chặng này bộ đẩy bỏ qua ảnh D0 trong hàng vùng mới, và coi một hàng chỉ còn ảnh D0 là rỗng khi chọn hàng để đẩy.
-  - `Shutdown`: sang `Draining`, chờ mọi thao tác đang chờ và commit cuối (`architecture.md` mục 13.3 bước 1 và 2) rồi phát `Stopped`; các bước 3 đến 5 thuộc chặng 6. Request đã tới trước `Shutdown`, kể cả đang xếp hàng sau khoá, được làm xong. Chỉ request tới sau khi shard đã `Draining` mới nhận `ERR_SHUTTING_DOWN`.
-  - `check_invariants` thêm INV-11, INV-16, INV-17, INV-18, theo phát biểu ở `invariants.md`. INV-17 và INV-18 dùng `DiskView::is_stable`. INV-16 đòi mọi segment SSD đang dùng có `free_at_alloc > reserve_at_alloc`. Ở chặng này chưa có mốc cài đặt, nên vế `ckpt_lsn <= install_mark <= durable_lsn < next_lsn` của INV-11 rút lại còn `durable_lsn < next_lsn`.
-  - `Stats` thêm các trường ghi "Từ chặng 3" trong bảng ở `architecture.md` mục 19, trừ `ssd_bytes_ckpt` và `recover_replayed` (T-3.4).
-  - Test của việc này là unit test trong `emberkv-core`: chúng tự đưa `WriteDone` và `SyncDone` vào `handle`. Chúng dựng một shard `Ready` có D0 rỗng bằng một hàm trợ giúp `#[cfg(test)]` trong `shard.rs`, vì đường khởi động từ đĩa thuộc T-3.4.
-- **Nghiệm thu:**
-  1. PUT bền không có `Reply` trước `SyncDone`; có đúng một `Reply` `OK` sau đó.
-  2. GET tới giữa lúc PUT cùng key đang chờ: `Reply` của GET tới sau `Reply` của PUT và mang value mới.
-  3. Hai PUT cùng key tới liền nhau: cả hai `OK`; GET sau đó trả value của lệnh sau; chỉ còn một ô cho key.
-  4. Ba PUT khác key trong cùng một lần `handle` dồn: chung một lô commit D0.
-  5. DELETE bền: sau `OK`, GET trả `NOT_FOUND`; trong D0 có một bản ghi xoá.
-  6. DELETE key không tồn tại: trả `OK`, và vẫn có bản ghi xoá trong D0.
-  7. PUT nhóm cache và PUT nhóm bền cùng chuỗi key: hai GET trả hai value khác nhau.
-  8. Kết nối đóng khi PUT bền đang chờ: không có `Reply`; GET từ kết nối khác sau đó thấy value mới.
-  9. Số segment SSD rỗi không lớn hơn `RESERVE_PUT`: PUT bền nhận `ERR_FULL` ngay, không bản ghi nào được nối và LSN kế tiếp không đổi; DELETE bền vẫn được nhận và trả `OK`. Số rỗi không lớn hơn `RESERVE_DELETE`: DELETE bền cũng nhận `ERR_FULL`. Mỗi lần như vậy `full_ssd` tăng 1. Sau mỗi `ERR_FULL`, khoá được nhả và lệnh kế tiếp trên key đó chạy được.
-  10. PUT bền với `ttl_s = 5`: sau 5 giây GET trả `NOT_FOUND`.
-  11. RAM hết chỗ cho ảnh D0: PUT bền cần mở segment mới nhận `ERR_FULL`; LSN kế tiếp không đổi; khoá được nhả.
-  12. PUT bền K đang chờ `SyncDone`. PUT bền thứ hai trên K với `ttl_s = 10` tới lúc `wall_s = 1000` và xếp hàng. Đồng hồ nhảy 100 giây rồi `SyncDone` về: bản ghi của lệnh thứ hai có `expire_at = 1010`, và GET lúc 1101 trả `NOT_FOUND`.
-  13. `Shutdown` tới khi một PUT bền đang chờ `SyncDone` và một GET cùng key đang xếp hàng sau nó: cả hai vẫn được trả lời đúng sau `SyncDone`; request tới sau `Shutdown` nhận `ERR_SHUTTING_DOWN`; rồi shard phát `Stopped` đúng một lần và `phase()` trả `Stopped`.
-  14. `WriteDone` mang lỗi: `Fatal`. `SyncDone` mang lỗi: `Fatal`.
-  15. Ghi cho tới khi một segment D0 đóng và bền hết: ảnh của nó nằm trong hàng vùng mới. Ghi tiếp nhóm cache cho tràn RAM: bộ đẩy không bao giờ bỏ ảnh D0, và GET key bền trong segment đó vẫn trả đúng value.
-  16. `STATS` có đủ các tên ghi "Từ chặng 3" thuộc việc này, theo đúng thứ tự bảng. Sau một PUT bền được xác nhận: `put_durable`, `commits`, `commit_records` mỗi cái bằng 1, và `ssd_bytes_d0` bằng độ dài của `Write` đã nộp.
-- **Bất biến liên quan:** INV-3, INV-6, INV-8, INV-11, INV-16, INV-17, INV-18, INV-22, INV-23.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-3.2.
+- **Goal:** Durable commands go the whole way: append, commit, install, reply.
+- **Read first:** `architecture.md` sections 4.1, 4.2, 6.2, 6.3, 7.2, 8.1, 9.3, 9.4, 9.5, 10.3, 13.3 (steps 1 and 2), 15, 19; `sim.md` sections 6.4, 6.7; `invariants.md` INV-11, INV-16, INV-17, INV-18.
+- **Files touched:** `crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/shard.rs`, `crates/emberkv-core/src/sched.rs`, `crates/emberkv-core/src/ram.rs`, `crates/emberkv-core/src/check.rs`, `crates/emberkv-core/src/stats.rs`.
+- **Contract:**
+  - When `ram_only = false`, `Shard` holds an `IoTable` and a `D0Log`. `tick` pumps the commit at step 1 of `architecture.md` section 15. `handle` looks up the `IoTable` to route the `WriteDone` and `SyncDone` of a commit back to `D0Log`. A `WriteDone` or `SyncDone` that carries an error: emit `Fatal`.
+  - The table of pending operations is a slab, with the enums `Pending` and `Verify` exactly as in `architecture.md` section 9.5. The table of pending I/O is the `IoTable` of T-3.2.
+  - The admission threshold, checked when a command starts running, before taking the lock, appending the record and issuing the LSN (`architecture.md` section 9.3 step 1): a durable PUT gets `ERR_FULL` when the number of free SSD segments is not greater than `RESERVE_PUT`; a durable DELETE gets `ERR_FULL` when the free count is not greater than `RESERVE_DELETE`.
+  - After that: take the lock, append the record with `D0Log::append`. If `append` returns `None`, the command gets `ERR_FULL` and the lock is released; no LSN is issued.
+  - Durable PUT and DELETE hold the per-key lock from the moment they start running until they reply.
+  - Another command on the same lock, GET included, is queued (`Pending::Queued`) and runs again from the start when the lock is released. The lock includes the class (`architecture.md` section 6.3), so a cache-class command never waits for a durable-class command.
+  - A queued operation keeps the `Time` at which it arrived. `expire_at` is always computed from the store time at the moment the request reached the shard, not the moment it was rerun.
+  - The verification step in this stage always finishes at once, because every durable candidate has its image in RAM.
+  - A durable-class slot is created or changed only at the install step, after the LSN of the record is not greater than `durable_lsn`. The install step sets `freq` of the slot to 0. The install mark (`architecture.md` section 9.3 step 5) exists from stage 6.
+  - A durable DELETE that is accepted returns `OK` whether or not the key exists.
+  - A durable-class GET runs like a cache-class GET in RAM.
+  - `ConnClosed` does not cancel a pending operation; it only drops the `Reply`.
+  - A durable record with a TTL: once expired it is treated as deleted; the slot is removed when it is met.
+  - A D0 segment that is closed and fully durable: its image changes to `Frozen` and goes to the end of the new-region queue (`architecture.md` section 10.3). In this stage the evictor skips D0 images in the new-region queue, and treats a queue that holds only D0 images as empty when choosing a queue to evict from.
+  - `Shutdown`: go to `Draining`, wait for every pending operation and the last commit (`architecture.md` section 13.3 steps 1 and 2) then emit `Stopped`; steps 3 to 5 belong to stage 6. A request that arrived before `Shutdown`, even one queued behind a lock, is completed. Only a request that arrives after the shard is `Draining` gets `ERR_SHUTTING_DOWN`.
+  - `check_invariants` adds INV-11, INV-16, INV-17, INV-18, as stated in `invariants.md`. INV-17 and INV-18 use `DiskView::is_stable`. INV-16 requires that every SSD segment in use has `free_at_alloc > reserve_at_alloc`. In this stage there is no install mark yet, so the clause `ckpt_lsn <= install_mark <= durable_lsn < next_lsn` of INV-11 shrinks to `durable_lsn < next_lsn`.
+  - `Stats` adds the fields marked "From stage 3" in the table in `architecture.md` section 19, except `ssd_bytes_ckpt` and `recover_replayed` (T-3.4).
+  - The tests of this task are unit tests in `emberkv-core`: they feed `WriteDone` and `SyncDone` into `handle` themselves. They build a `Ready` shard with an empty D0 using a `#[cfg(test)]` helper function in `shard.rs`, because the boot path from disk belongs to T-3.4.
+- **Acceptance:**
+  1. A durable PUT has no `Reply` before `SyncDone`; there is exactly one `Reply` `OK` after it.
+  2. A GET that arrives while a PUT on the same key is pending: the `Reply` of the GET comes after the `Reply` of the PUT and carries the new value.
+  3. Two PUTs on the same key arriving back to back: both `OK`; the GET after that returns the value of the later command; only one slot remains for the key.
+  4. Three PUTs on different keys in the same batched `handle` call: they share one D0 commit batch.
+  5. Durable DELETE: after `OK`, GET returns `NOT_FOUND`; there is one delete record in D0.
+  6. DELETE of a key that does not exist: returns `OK`, and there is still a delete record in D0.
+  7. A cache-class PUT and a durable-class PUT on the same key string: two GETs return two different values.
+  8. The connection closes while a durable PUT is pending: no `Reply`; a GET from another connection afterwards sees the new value.
+  9. The number of free SSD segments is not greater than `RESERVE_PUT`: a durable PUT gets `ERR_FULL` at once, no record is appended and the next LSN does not change; a durable DELETE is still accepted and returns `OK`. The free count is not greater than `RESERVE_DELETE`: a durable DELETE also gets `ERR_FULL`. Each time, `full_ssd` increases by 1. After each `ERR_FULL`, the lock is released and the next command on that key can run.
+  10. A durable PUT with `ttl_s = 5`: after 5 seconds a GET returns `NOT_FOUND`.
+  11. RAM has no room left for a D0 image: a durable PUT that needs to open a new segment gets `ERR_FULL`; the next LSN does not change; the lock is released.
+  12. A durable PUT on K is waiting for `SyncDone`. A second durable PUT on K with `ttl_s = 10` arrives at `wall_s = 1000` and is queued. The clock jumps 100 seconds and then `SyncDone` arrives: the record of the second command has `expire_at = 1010`, and a GET at 1101 returns `NOT_FOUND`.
+  13. `Shutdown` arrives while a durable PUT is waiting for `SyncDone` and a GET on the same key is queued behind it: both are still answered correctly after `SyncDone`; a request that arrives after `Shutdown` gets `ERR_SHUTTING_DOWN`; then the shard emits `Stopped` exactly once and `phase()` returns `Stopped`.
+  14. A `WriteDone` that carries an error: `Fatal`. A `SyncDone` that carries an error: `Fatal`.
+  15. Write until a D0 segment is closed and fully durable: its image is in the new-region queue. Keep writing the cache class until RAM overflows: the evictor never drops a D0 image, and a GET of a durable key in that segment still returns the correct value.
+  16. `STATS` has all the names marked "From stage 3" that belong to this task, in the exact order of the table. After one durable PUT is acknowledged: `put_durable`, `commits`, `commit_records` each equal 1, and `ssd_bytes_d0` equals the length of the `Write` that was submitted.
+- **Invariants:** INV-3, INV-6, INV-8, INV-11, INV-16, INV-17, INV-18, INV-22, INV-23.
+- **Review:** required.
+- **Depends on:** T-3.2.
 
-### T-3.4 Khởi động và chạy lại D0
+### T-3.4 Boot and replay of D0
 
-- **Mục tiêu:** Mở một kho đã có dữ liệu và dựng lại chỉ mục nhóm bền.
-- **Đọc trước:** `architecture.md` mục 4.1, 4.2, 7.3, 13.1, 13.2, 13.5, 18; `formats.md` mục 7.4, 7.5, 7.6, 8.1.
-- **Chạm file:** `crates/emberkv-core/src/recover.rs`, `crates/emberkv-core/src/shard.rs`, `crates/emberkv-core/src/commit.rs`, `crates/emberkv-core/src/segtab.rs`, `crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/io.rs`, `crates/emberkv-core/src/check.rs`, `crates/emberkv-core/src/stats.rs`, `crates/emberkv-sim/tests/stage3_recover.rs`.
-- **Hợp đồng:** trình tự mở một kho có file.
-  1. `Shard::open` với `ram_only = false`: `ram_segs` nhỏ hơn `RAM_SEGS_MIN_SSD` thì phát `Fatal`. Ngược lại vào `Booting` và phát hai `Read` cho hai superblock.
-  2. Chọn superblock bằng `pick_superblock`. Không có bản hợp lệ: `Fatal`. `shard_id` của nó khác `cfg.shard_id`: `Fatal`. Lõi lấy `nshards`, `hash_seed`, `nbuckets`, `ssd_segs` từ superblock, rồi dựng `Index::new(nbuckets)` và `SegTab::new(cfg.ram_segs, ssd_segs, store_id)`. `store_id` ở đây là 8 byte đầu của `Superblock::store_id`, đọc little-endian.
-  3. Chạy lại D0 theo đúng luật ở `formats.md` mục 7.6. Ở chặng này không có checkpoint: điểm chạy lại là offset 64 của `d0_first_seg`, `chain_seq` mong đợi là 1, LSN mong đợi đầu tiên là 1, và `prev_epoch` ban đầu là 0. Mỗi segment của chuỗi được đọc bằng một `Read` 1 MiB. Luật đó quyết định bản ghi nào được nhận, khi nào nhảy tới đầu khối kế, và việc luôn xét `next_seg` khi hết một segment. Không có chặn trên cho `epoch` của bản ghi.
-  4. Mỗi bản ghi được nhận được áp dụng theo thứ tự, như bước xác minh và cài đặt của PUT hoặc DELETE bền nhưng không commit và không trả lời ai (`architecture.md` mục 13.2): PUT thì thay hoặc chèn ô; bản ghi xoá thì gỡ ô; bản ghi đã hết hạn thì chỉ gỡ bản cũ.
-  5. Mỗi segment D0 đọc lên được giữ làm ảnh.
-  6. Đuôi D0 khi có ít nhất một bản ghi được nhận: gọi `e` là vị trí kết thúc của bản ghi được nhận cuối cùng, trong segment `S`. Đuôi là `round_up(e, BLOCK)`, tức chính `e` nếu `e` đã là bội của `BLOCK`. `S` thành `Open` với `fill = flushed = durable = đuôi`. Segment đặt trước là `next_seg` trong phần đầu của `S`; nội dung đang có trên đĩa của segment đó bị bỏ qua và sẽ bị ghi đè. Mọi byte của ảnh `S` từ `e` tới hết segment được đặt về 0, để phần đệm của các commit sau không mang byte cũ còn sót trên đĩa. Nếu đuôi bằng `SEG_SIZE` thì `S` thành `Sealed`, và đuôi là offset 64 của segment đặt trước; segment này được mở mới ở lần nối đầu tiên với `chain_seq` kế tiếp.
-  7. Đuôi D0 khi không bản ghi nào được nhận: đuôi là điểm chạy lại. Phần đầu của `d0_first_seg` hợp lệ với `chain_seq = 1` thì giữ nguyên phần đầu và `next_seg` của nó: segment thành `Open` với `fill = 64`, `flushed = 0`, ảnh của nó được đặt về 0 từ offset 64 trở đi, và segment `next_seg` thành `Reserved`. Phần đầu không hợp lệ thì segment thành `Reserved` và được mở mới ở lần nối đầu tiên với `chain_seq = 1`. Cả hai trường hợp, khối 0 của segment xuống đĩa cùng commit đầu tiên.
-  8. `next_lsn` bằng LSN được nhận cuối cộng 1, hoặc 1 nếu không bản ghi nào được nhận. Bộ đếm `seg_seq` kế tiếp bằng giá trị lớn nhất giữa 1 và `seg_seq` lớn nhất gặp trong mọi phần đầu segment đã đọc cộng 1.
-  9. Dựng lại bảng segment theo `architecture.md` mục 13.5: các segment D0 đã đi qua là `Sealed`; segment chứa đuôi là `Open`; segment đặt trước của nó là `Reserved` cho D0. Mọi segment SSD không thuộc chuỗi D0 và không phải segment đặt trước của nó là `Free`, kèm `Trim`; các dải liền nhau theo `seg_id` tăng dần được gộp thành một `Trim`. Segment dựng lại lúc mở kho có `bad = false`, `reserve_at_alloc = 0`, `free_at_alloc = NONE_U32`.
-  10. Epoch của lần chạy mới bằng `max(epoch trong superblock được chọn, epoch lớn nhất gặp khi chạy lại) + 1`. "Gặp" tính mọi phần đầu segment hợp lệ và mọi bản ghi hợp lệ đã đọc, kể cả bản ghi không được nhận. Lõi gọi `SegTab::set_epoch` với giá trị này và dựng `D0Log` bằng `D0Log::resume`, hoặc bằng `D0Log::new` khi `d0_first_seg` chưa có phần đầu hợp lệ.
-  11. Ghi superblock mới tại `superblock_offset(sb_seq)`, với `sb_seq` tăng 1, `epoch` mới, `clean = 0`, `wall_floor` cập nhật. `Sync` chỉ được phát sau khi `WriteDone` của superblock về. Chỉ sau `SyncDone` của nó shard mới sang `Ready`.
+- **Goal:** Open a store that already has data and rebuild the index of the durable class.
+- **Read first:** `architecture.md` sections 4.1, 4.2, 7.3, 13.1, 13.2, 13.5, 18; `formats.md` sections 7.4, 7.5, 7.6, 8.1.
+- **Files touched:** `crates/emberkv-core/src/recover.rs`, `crates/emberkv-core/src/shard.rs`, `crates/emberkv-core/src/commit.rs`, `crates/emberkv-core/src/segtab.rs`, `crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/io.rs`, `crates/emberkv-core/src/check.rs`, `crates/emberkv-core/src/stats.rs`, `crates/emberkv-sim/tests/stage3_recover.rs`.
+- **Contract:** the sequence for opening a store that has a file.
+  1. `Shard::open` with `ram_only = false`: if `ram_segs` is less than `RAM_SEGS_MIN_SSD`, emit `Fatal`. Otherwise go to `Booting` and emit two `Read`s for the two superblocks.
+  2. Choose the superblock with `pick_superblock`. No valid copy: `Fatal`. Its `shard_id` differs from `cfg.shard_id`: `Fatal`. The core takes `nshards`, `hash_seed`, `nbuckets`, `ssd_segs` from the superblock, then builds `Index::new(nbuckets)` and `SegTab::new(cfg.ram_segs, ssd_segs, store_id)`. Here `store_id` is the first 8 bytes of `Superblock::store_id`, read little-endian.
+  3. Replay D0 by exactly the rules in `formats.md` section 7.6. In this stage there is no checkpoint: the replay point is offset 64 of `d0_first_seg`, the expected `chain_seq` is 1, the first expected LSN is 1, and `prev_epoch` starts at 0. Each segment of the chain is read with one 1 MiB `Read`. Those rules decide which record is accepted, when to jump to the start of the next block, and that `next_seg` is always considered at the end of a segment. There is no upper bound on the `epoch` of a record.
+  4. Each accepted record is applied in order, like the verification and install steps of a durable PUT or DELETE but without committing and without replying to anyone (`architecture.md` section 13.2): a PUT replaces or inserts the slot; a delete record removes the slot; an expired record only removes the old version.
+  5. Each D0 segment that was read in is kept as an image.
+  6. The D0 tail when at least one record was accepted: let `e` be the end position of the last accepted record, in segment `S`. The tail is `round_up(e, BLOCK)`, which is `e` itself if `e` is already a multiple of `BLOCK`. `S` becomes `Open` with `fill = flushed = durable = tail`. The reserved segment is the `next_seg` in the header of `S`; whatever content that segment has on disk is ignored and will be overwritten. Every byte of the image of `S` from `e` to the end of the segment is set to 0, so that the padding of later commits does not carry stale bytes left on disk. If the tail equals `SEG_SIZE` then `S` becomes `Sealed`, and the tail is offset 64 of the reserved segment; this segment is opened fresh at the first append with the next `chain_seq`.
+  7. The D0 tail when no record was accepted: the tail is the replay point. If the header of `d0_first_seg` is valid with `chain_seq = 1`, keep its header and its `next_seg`: the segment becomes `Open` with `fill = 64`, `flushed = 0`, its image is set to 0 from offset 64 onward, and the `next_seg` segment becomes `Reserved`. If the header is not valid, the segment becomes `Reserved` and is opened fresh at the first append with `chain_seq = 1`. In both cases, block 0 of the segment reaches the disk with the first commit.
+  8. `next_lsn` equals the last accepted LSN plus 1, or 1 if no record was accepted. The next `seg_seq` counter equals the larger of 1 and the largest `seg_seq` seen in all segment headers that were read, plus 1.
+  9. Rebuild the segment table following `architecture.md` section 13.5: the D0 segments that were walked through are `Sealed`; the segment containing the tail is `Open`; its reserved segment is `Reserved` for D0. Every SSD segment that is not in the D0 chain and is not its reserved segment is `Free`, with a `Trim`; contiguous runs in increasing `seg_id` order are merged into one `Trim`. A segment rebuilt at store open has `bad = false`, `reserve_at_alloc = 0`, `free_at_alloc = NONE_U32`.
+  10. The epoch of the new run equals `max(epoch in the chosen superblock, largest epoch met during replay) + 1`. "Met" counts every valid segment header and every valid record that was read, including records that were not accepted. The core calls `SegTab::set_epoch` with this value and builds the `D0Log` with `D0Log::resume`, or with `D0Log::new` when `d0_first_seg` has no valid header yet.
+  11. Write the new superblock at `superblock_offset(sb_seq)`, with `sb_seq` increased by 1, the new `epoch`, `clean = 0`, and `wall_floor` updated. `Sync` is emitted only after the `WriteDone` of the superblock has arrived. Only after its `SyncDone` does the shard go to `Ready`.
 
-  Các quy tắc đi kèm:
-  - Trong `Booting`, mọi `Request` nhận `ERR_NOT_READY`, và `phase()` trả `Booting`.
-  - `Shutdown` tới khi đang `Booting`: ghi nhớ, và chuyển sang `Draining` ngay khi tới `Ready`.
-  - Mọi lần đọc lúc khởi động theo quy tắc đọc lại một lần ở `architecture.md` mục 18: kết quả hỏng (superblock, phần đầu segment hoặc bản ghi không hợp lệ) hoặc `ReadDone` mang lỗi thì đọc lại đúng một lần rồi mới kết luận. Sau lần đọc lại: superblock vẫn hỏng thì dùng bản còn lại, cả hai hỏng thì `Fatal`; `ReadDone` của một segment D0 vẫn mang lỗi thì `Fatal`; bản ghi vẫn không hợp lệ thì xử lý theo `formats.md` mục 7.6.
-  - `WriteDone` hoặc `SyncDone` của superblock mang lỗi: `Fatal`.
-  - Việc này thêm các biến thể `BootRead`, `SbWrite`, `SbSync` của `IoPurpose`, và hai bộ đếm `ssd_bytes_ckpt` (byte superblock đã nộp), `recover_replayed`.
-- **Nghiệm thu:** các test nằm ở `crates/emberkv-sim/tests/stage3_recover.rs`, dùng `Harness`.
-  1. Kho vừa tạo: mở lên sang `Ready` với chỉ mục rỗng. Superblock mới có `sb_seq = 3`, `epoch = 1`, `clean = 0`. Lệnh bền đầu tiên nhận LSN 1, và bản ghi của nó mang `epoch = 1`.
-  2. Ghi 1 000 key bền, dừng đột ngột sau lần `SyncDone` cuối, mở lại: đủ 1 000 key, đúng value.
-  3. Có PUT rồi DELETE cùng key trước khi dừng: sau khi mở lại, GET trả `NOT_FOUND`.
-  4. Lô cuối chưa được sync và bị mất: các key của lô đó có trạng thái của lần ghi trước; không có `Fatal`.
-  5. Lô cuối bị rách ở giữa một bản ghi: bản ghi rách không được nhận; lệnh ghi mới sau đó bắt đầu ở đầu khối kế tiếp sau bản ghi được nhận cuối, với LSN nối tiếp.
-  6. Sau khi mở lại rồi ghi tiếp và mở lại lần nữa: mọi dữ liệu của cả hai lần chạy đều còn.
-  7. Chuỗi D0 dài hơn một segment được chạy lại đủ.
-  8. Request tới trong lúc `Booting` nhận `ERR_NOT_READY`.
-  9. Cả hai superblock hỏng: `Fatal`.
-  10. Lô cuối rách giữa một bản ghi; mở lại; ghi tiếp và được xác nhận; crash; mở lại: dữ liệu của cả hai lần chạy còn đủ.
-  11. Lô vắt qua hai segment, lần ghi vào segment trước mất, lần ghi vào segment sau được áp; mở lại; ghi đúng số bản ghi đã mất và được xác nhận; crash; mở lại: bản ghi cũ ở segment sau không được nhận, value mới còn.
-  12. Segment D0 đóng khi còn khối cuối chưa ghi, khối đó chứa byte rác: chuỗi vẫn đi tiếp sang segment kế.
-  13. Bản ghi kết thúc đúng ở bội của `BLOCK`; mở lại; ghi tiếp; crash; mở lại: đủ dữ liệu.
-  14. Bản ghi được nhận cuối nằm ở khối cuối của một segment: sau khi mở lại, segment đó là `Sealed`; lệnh bền kế tiếp mở segment đặt trước của nó và ghi ở offset 64; crash rồi mở lại: đủ dữ liệu.
-  15. Superblock A bị làm hỏng bằng `SimDisk::poke`: `Read` tại offset 0 được phát đúng hai lần (lần đầu và một lần đọc lại), rồi kho mở bằng bản B.
-  16. Khi superblock mới nhất còn nguyên, `epoch` ghi ở mỗi lần mở kho bằng `epoch` cũ cộng 1 (nghiệm thu 17 là trường hợp còn lại). Ngay khi `phase()` trả `Ready`, vùng của superblock đó đã bền (`is_stable`). Bản ghi ghi sau đó mang epoch mới.
-  17. Sau một lần chạy đã ghi bản ghi với epoch `e + 1`, làm hỏng superblock mới nhất bằng `poke`: lần mở kế chọn bản cũ (epoch `e`), vẫn nhận các bản ghi mang `e + 1`, và ghi superblock mới với epoch `e + 2`.
-  18. Bảng segment sau khôi phục: các segment D0 đã đi qua là `Sealed`, segment chứa đuôi là `Open`, segment đặt trước của nó là `Reserved`, mọi segment SSD khác là `Free`. Các segment `Free` nhận `Trim`, mỗi dải liền nhau một hành động. Mọi segment dựng lại có `bad = false`, `reserve_at_alloc = 0`, `free_at_alloc = NONE_U32`.
-  19. Trong `action_log`, `Sync` của superblock đứng sau lần `step` đã hoàn tất `Write` của nó, và không `Reply` nào khác `ERR_NOT_READY` xuất hiện trước khi `Sync` đó hoàn tất.
-  20. Sau khôi phục, segment mở kế tiếp (RAM hoặc SSD) có `seg_seq` lớn hơn mọi `seg_seq` trong các phần đầu đã đọc.
-  21. `Shutdown` tới khi đang `Booting`: shard mở xong, sang `Draining` ngay khi tới `Ready`, rồi phát `Stopped`.
-  22. Sau mỗi kịch bản trên, `check_invariants` qua, với `SimDisk` của `Harness` làm `DiskView`.
-  23. `STATS` có `ssd_bytes_ckpt` và `recover_replayed` ở đúng vị trí trong bảng. Sau nghiệm thu 2, `recover_replayed` bằng 1 000.
-  24. `Shard::open` với `ram_only = false` và `ram_segs = RAM_SEGS_MIN_SSD - 1` phát `Fatal`.
-  25. Lô cuối dài nhiều khối bị rách lỗ chỗ, để lại byte cũ khác 0 sau đuôi. Mở lại, ghi một lệnh bền và để nó được xác nhận: đọc khối của lệnh đó trên đĩa giả, mọi byte từ cuối bản ghi tới hết khối đều bằng 0.
-- **Bất biến liên quan:** INV-1, INV-6, INV-10, INV-11, INV-16, INV-19, INV-23.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-3.3.
+  Accompanying rules:
+  - In `Booting`, every `Request` gets `ERR_NOT_READY`, and `phase()` returns `Booting`.
+  - `Shutdown` arrives while `Booting`: remember it, and go to `Draining` as soon as `Ready` is reached.
+  - Every read at boot follows the read-once-more rule in `architecture.md` section 18: a corrupt result (a superblock, segment header or record that is not valid) or a `ReadDone` that carries an error is read again exactly once before concluding. After the re-read: if a superblock is still corrupt, use the other copy, and if both are corrupt, `Fatal`; if the `ReadDone` of a D0 segment still carries an error, `Fatal`; if a record is still not valid, handle it by `formats.md` section 7.6.
+  - A `WriteDone` or `SyncDone` of the superblock that carries an error: `Fatal`.
+  - This task adds the variants `BootRead`, `SbWrite`, `SbSync` of `IoPurpose`, and the two counters `ssd_bytes_ckpt` (superblock bytes submitted) and `recover_replayed`.
+- **Acceptance:** the tests are in `crates/emberkv-sim/tests/stage3_recover.rs`, using `Harness`.
+  1. A store that was just created: it opens and goes to `Ready` with an empty index. The new superblock has `sb_seq = 3`, `epoch = 1`, `clean = 0`. The first durable command gets LSN 1, and its record carries `epoch = 1`.
+  2. Write 1,000 durable keys, stop abruptly after the last `SyncDone`, reopen: all 1,000 keys are there, with the right values.
+  3. A PUT then a DELETE on the same key before stopping: after reopening, GET returns `NOT_FOUND`.
+  4. The last batch was not synced and is lost: the keys of that batch have the state of the previous write; there is no `Fatal`.
+  5. The last batch is torn in the middle of a record: the torn record is not accepted; a new write after that starts at the beginning of the block following the last accepted record, with a consecutive LSN.
+  6. After reopening, writing more and reopening again: all data from both runs is still there.
+  7. A D0 chain longer than one segment is replayed in full.
+  8. A request that arrives during `Booting` gets `ERR_NOT_READY`.
+  9. Both superblocks corrupt: `Fatal`.
+  10. The last batch torn in the middle of a record; reopen; write more and get it acknowledged; crash; reopen: the data from both runs is all there.
+  11. A batch that straddles two segments, the write to the earlier segment is lost, the write to the later segment is applied; reopen; write exactly as many records as were lost and get them acknowledged; crash; reopen: the old record in the later segment is not accepted, and the new value is still there.
+  12. A D0 segment is closed while its last block was never written, and that block holds junk bytes: the chain still continues to the next segment.
+  13. A record that ends exactly at a multiple of `BLOCK`; reopen; write more; crash; reopen: all data is there.
+  14. The last accepted record is in the last block of a segment: after reopening, that segment is `Sealed`; the next durable command opens its reserved segment and writes at offset 64; crash then reopen: all data is there.
+  15. Superblock A is corrupted with `SimDisk::poke`: the `Read` at offset 0 is emitted exactly twice (the first time and one re-read), then the store opens with copy B.
+  16. When the newest superblock is intact, the `epoch` written at each store open equals the old `epoch` plus 1 (acceptance item 17 is the remaining case). As soon as `phase()` returns `Ready`, the area of that superblock is already durable (`is_stable`). Records written after that carry the new epoch.
+  17. After a run that has written records with epoch `e + 1`, corrupt the newest superblock with `poke`: the next open chooses the old copy (epoch `e`), still accepts the records that carry `e + 1`, and writes a new superblock with epoch `e + 2`.
+  18. The segment table after recovery: the D0 segments that were walked through are `Sealed`, the segment containing the tail is `Open`, its reserved segment is `Reserved`, every other SSD segment is `Free`. The `Free` segments get `Trim`, one action per contiguous run. Every rebuilt segment has `bad = false`, `reserve_at_alloc = 0`, `free_at_alloc = NONE_U32`.
+  19. In `action_log`, the `Sync` of the superblock comes after the `step` that completed its `Write`, and no `Reply` other than `ERR_NOT_READY` appears before that `Sync` completes.
+  20. After recovery, the next segment opened (RAM or SSD) has a `seg_seq` greater than every `seg_seq` in the headers that were read.
+  21. `Shutdown` arrives while `Booting`: the shard finishes opening, goes to `Draining` as soon as it reaches `Ready`, then emits `Stopped`.
+  22. After each scenario above, `check_invariants` passes, with the `SimDisk` of `Harness` as the `DiskView`.
+  23. `STATS` has `ssd_bytes_ckpt` and `recover_replayed` at the right position in the table. After acceptance item 2, `recover_replayed` equals 1,000.
+  24. `Shard::open` with `ram_only = false` and `ram_segs = RAM_SEGS_MIN_SSD - 1` emits `Fatal`.
+  25. The last batch spans many blocks and is torn in patches, leaving old non-zero bytes after the tail. Reopen, write one durable command and let it be acknowledged: read the block of that command on the fake disk, and every byte from the end of the record to the end of the block equals 0.
+- **Invariants:** INV-1, INV-6, INV-10, INV-11, INV-16, INV-19, INV-23.
+- **Review:** required.
+- **Depends on:** T-3.3.
 
-### T-3.5 Crash trong bộ mô phỏng
+### T-3.5 Crashes in the simulator
 
-- **Mục tiêu:** Bộ mô phỏng gây crash trên shard thật ở mọi thời điểm và kiểm lời hứa của nhóm bền.
-- **Đọc trước:** `sim.md` mục 2, 3, 4, 6.2, 6.4, 6.7, 7, 8, 10; `invariants.md` nhóm C; `docs/stages/stage-1.md` T-1.9.
-- **Chạm file:** `crates/emberkv-sim/src/disk.rs`, `crates/emberkv-sim/src/runner.rs`, `crates/emberkv-sim/src/scenario.rs`, `crates/emberkv-sim/src/workload.rs`, `crates/emberkv-sim/tests/stage3_runner.rs`, `crates/emberkv-sim/mutants/T-3.5-a.patch` đến `T-3.5-f.patch`.
-- **Hợp đồng:**
-  - Việc gây crash và mở lại trong `Runner` đã có từ T-1.9. Việc này mở rộng nó cho shard thật có file:
-    - `run_seed` dựng `Shard` cho kịch bản `durable-basic`. Trước lần mở đầu tiên, nó thực hiện các hành động của `format` trên `SimDisk`, chờ từng hành động hoàn tất. Hàm mở máy gọi `Shard::open` với `ram_only = false`.
-    - Sau mỗi lần mở lại, ngay khi `phase()` trả `Ready` và trước khi GET mọi key, `Runner` gọi `Checker::check_now`.
-    - Máy phát `Fatal` trong lúc mở lại sau một lần crash (từ lúc mở máy tới khi `Ready`): lần chạy trượt với ID `INV-19`, không phải nhãn `FATAL`. Kho phải mở lại được từ những gì đã bền.
-    - Phép kiểm superblock của INV-19 (`sim.md` mục 3): trước mỗi crash và sau mỗi `SyncDone`, `Runner` giải mã hai superblock trên phần đã bền và đòi ít nhất một bản hợp lệ. Một bản được tính khi cả 4096 byte của nó đã bền (`is_stable`) và nó giải mã đúng. Phép kiểm bắt đầu khi hai superblock của `format` đã bền.
-  - INV-10 do `SimDisk` tự kiểm (`sim.md` mục 3). `Runner` không đánh dấu vùng nào.
-  - `SimDisk` thêm `pub fn trim_noop(&mut self, offset: u64, len: u64)`: chỉ gỡ dấu INV-10 của vùng, giữ nguyên nội dung và danh sách lần ghi chưa bền. `Runner` gọi nó thay cho `trim` theo xác suất của kịch bản (`sim.md` mục 4). Từ `durable-basic` trở đi, mọi kịch bản có đĩa đều bật lỗi này.
-  - Kịch bản `durable-basic`:
-    - máy là `Shard` có file, với `shard_id = 0`, `nshards = 1`, `ram_segs = 32`, 256 segment SSD, `nbuckets = 64`, và `hash_seed` cố định của bảng key ép trùng tag ở `crates/emberkv-sim/src/workload.rs`;
-    - 50% lệnh nhóm bền, 50% lệnh nhóm cache; có DELETE ở cả hai nhóm;
-    - value phần lớn từ 2 đến 8 KiB, để segment D0 quay vòng thường xuyên;
-    - mỗi lần chạy có 1 đến 5 lần crash; `CrashProfile` có cả mất lần ghi, rách phần đầu, rách lỗ chỗ và áp trọn;
-    - chế độ ép lô vắt: khi một lô commit có `Write` vào hai segment khác nhau, `Runner` gây crash trước khi `SyncDone` của lô đó về, theo xác suất của kịch bản;
-    - chế độ crash đôi: sau một lần crash do chế độ ép lô vắt, với xác suất từ một nửa trở lên, workload chỉ gửi từ 1 đến 8 lệnh bền, chờ chúng được xác nhận, rồi `Runner` crash lần nữa. Bản ghi cũ còn sót chỉ có LSN đúng bằng LSN mong đợi trong tình huống này, nên không có chế độ này thì lỗi cấy `T-3.5-f` gần như không bao giờ bị bắt;
-    - các tham số còn lại như `cache-ram`: số key, TTL, đồng hồ nhảy, ép trùng tag, đóng và mở kết nối, lệnh cố ý sai;
-    - số bước mỗi seed được chọn sao cho chuỗi D0 dài từ ba segment trở lên mà RAM không hết chỗ cho ảnh D0.
-  - Việc này đổi `DEFAULT_SCENARIO` trong `crates/emberkv-sim/src/scenario.rs` thành `durable-basic`, trong cùng commit.
-  - Sáu lỗi cấy (`sim.md` mục 10), mỗi lỗi một file vá `crates/emberkv-sim/mutants/T-3.5-<chữ>.patch`, với ba dòng đầu `# scenario: durable-basic`, `# seeds: 1000`, và dòng `# expect:` theo bảng:
+- **Goal:** The simulator crashes the real shard at any moment and checks the promise of the durable class.
+- **Read first:** `sim.md` sections 2, 3, 4, 6.2, 6.4, 6.7, 7, 8, 10; `invariants.md` group C; `docs/stages/stage-1.md` T-1.9.
+- **Files touched:** `crates/emberkv-sim/src/disk.rs`, `crates/emberkv-sim/src/runner.rs`, `crates/emberkv-sim/src/scenario.rs`, `crates/emberkv-sim/src/workload.rs`, `crates/emberkv-sim/tests/stage3_runner.rs`, `crates/emberkv-sim/mutants/T-3.5-a.patch` to `T-3.5-f.patch`.
+- **Contract:**
+  - Causing a crash and reopening in `Runner` has existed since T-1.9. This task extends it to a real shard that has a file:
+    - `run_seed` builds a `Shard` for the scenario `durable-basic`. Before the first open, it performs the actions of `format` on `SimDisk`, waiting for each action to complete. The function that opens the machine calls `Shard::open` with `ram_only = false`.
+    - After each reopen, as soon as `phase()` returns `Ready` and before GETting every key, `Runner` calls `Checker::check_now`.
+    - The machine emits `Fatal` while reopening after a crash (from the time the machine is opened until `Ready`): the run fails with ID `INV-19`, not the label `FATAL`. The store must be able to reopen from what is durable.
+    - The superblock check of INV-19 (`sim.md` section 3): before each crash and after each `SyncDone`, `Runner` decodes the two superblocks on the durable part and requires at least one valid copy. A copy counts when all 4096 of its bytes are durable (`is_stable`) and it decodes correctly. The check starts once the two superblocks from `format` are durable.
+  - INV-10 is checked by `SimDisk` itself (`sim.md` section 3). `Runner` marks no area.
+  - `SimDisk` adds `pub fn trim_noop(&mut self, offset: u64, len: u64)`: it only clears the INV-10 mark of the area, and keeps the content and the list of writes that are not yet durable. `Runner` calls it instead of `trim` with the scenario's probability (`sim.md` section 4). From `durable-basic` on, every scenario that has a disk enables this fault.
+  - The scenario `durable-basic`:
+    - the machine is a `Shard` with a file, with `shard_id = 0`, `nshards = 1`, `ram_segs = 32`, 256 SSD segments, `nbuckets = 64`, and the fixed `hash_seed` of the table of keys that force a tag collision in `crates/emberkv-sim/src/workload.rs`;
+    - 50% of commands are durable class, 50% cache class; there are DELETEs in both classes;
+    - values are mostly 2 to 8 KiB, so that D0 segments turn over often;
+    - each run has 1 to 5 crashes; `CrashProfile` includes lost writes, torn headers, patchy tears, and fully applied writes;
+    - forced straddling-batch mode: when a commit batch has `Write`s into two different segments, `Runner` causes a crash before the `SyncDone` of that batch arrives, with the scenario's probability;
+    - double-crash mode: after a crash caused by the forced straddling-batch mode, with probability one half or more, the workload sends only 1 to 8 durable commands, waits for them to be acknowledged, and then `Runner` crashes again. A leftover old record has exactly the expected LSN only in this situation, so without this mode the planted bug `T-3.5-f` is almost never caught;
+    - the other parameters are like `cache-ram`: number of keys, TTL, clock jumps, forced tag collisions, closing and opening connections, deliberately wrong commands;
+    - the number of steps per seed is chosen so that the D0 chain is three or more segments long without RAM running out of room for D0 images.
+  - This task changes `DEFAULT_SCENARIO` in `crates/emberkv-sim/src/scenario.rs` to `durable-basic`, in the same commit.
+  - Six planted bugs (`sim.md` section 10), one patch file each `crates/emberkv-sim/mutants/T-3.5-<letter>.patch`, with the first three lines `# scenario: durable-basic`, `# seeds: 1000`, and a line `# expect:` according to the table:
 
-| File vá | Lỗi cấy vào lõi | `# expect:` |
+| Patch file | Bug planted in the core | `# expect:` |
 |---|---|---|
-| `T-3.5-a.patch` | Trả `OK` ngay sau `WriteDone`, trước `SyncDone` | `INV-17, INV-1` |
-| `T-3.5-b.patch` | Commit ghi lại khối cuối của lô trước thay vì bắt đầu khối mới | `INV-10` |
-| `T-3.5-c.patch` | Khi chạy lại, sau một bản ghi không được nhận ở giữa khối, đọc tiếp tại `p + total_len` đọc được thay vì nhảy tới đầu khối kế | `INV-1, INV-6, INV-11, INV-19` (D-25 thấy trước: lần chạy lại nhảy qua các lô đã bền, và lần mở sau thấy chúng ở phía sau) |
-| `T-3.5-d.patch` | Cài đặt ô trước khi commit xong | `INV-18` |
-| `T-3.5-e.patch` | Bỏ kiểm LSN liên tiếp khi chạy lại | `INV-11` |
-| `T-3.5-f.patch` | Chạy lại bỏ kiểm `epoch` | `INV-11, INV-1, INV-6` |
+| `T-3.5-a.patch` | Returns `OK` right after `WriteDone`, before `SyncDone` | `INV-17, INV-1` |
+| `T-3.5-b.patch` | Commit rewrites the last block of the previous batch instead of starting a new block | `INV-10` |
+| `T-3.5-c.patch` | During replay, after a record that is not accepted in the middle of a block, keeps reading at `p + total_len` of what was read instead of jumping to the start of the next block | `INV-1, INV-6, INV-11, INV-19` (foreseen by D-25: the replay skips over batches that are durable, and the next open sees them behind it) |
+| `T-3.5-d.patch` | Installs the slot before the commit is done | `INV-18` |
+| `T-3.5-e.patch` | Drops the check for consecutive LSNs during replay | `INV-11` |
+| `T-3.5-f.patch` | Replay drops the `epoch` check | `INV-11, INV-1, INV-6` |
 
-- **Nghiệm thu:**
-  1. `emberkv-sim --seeds 0..5000 --scenario durable-basic` in dòng cuối `PASS 5000`.
-  2. `scripts/mutants.sh T-3.5` in `MUTANTS OK 6/6`.
-  3. `scripts/sim.sh quick` in `SIM OK` với `DEFAULT_SCENARIO` mới: 200 seed `durable-basic`, mỗi seed chạy hai lần cho cùng `digest`, kể cả qua các lần crash.
-  4. Một máy giả ghi đè cả hai superblock bằng byte rác rồi `Sync`: lần chạy trượt với `INV-19`.
-  5. Một máy giả phát `Fatal` khi được mở lại sau crash: dòng `FAIL` có `inv=INV-19`. Máy giả phát `Fatal` giữa lúc chạy bình thường: nhãn vẫn là `FATAL`.
-  6. `trim_noop` trên một vùng đã ghi và đã bền: `read` vẫn thấy dữ liệu cũ, và `submit_write` vào vùng đó được nhận.
-  7. Một máy giả đếm số lần `check_invariants` bị gọi: sau mỗi lần mở lại có một lần gọi ngay khi nó sang `Ready`, trước GET đầu tiên của lượt quan sát.
-- **Bất biến liên quan:** INV-1, 4, 6, 10, 11, 13, 17, 18, 19.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-3.4.
+- **Acceptance:**
+  1. `emberkv-sim --seeds 0..5000 --scenario durable-basic` prints the last line `PASS 5000`.
+  2. `scripts/mutants.sh T-3.5` prints `MUTANTS OK 6/6`.
+  3. `scripts/sim.sh quick` prints `SIM OK` with the new `DEFAULT_SCENARIO`: 200 seeds of `durable-basic`, each seed run twice with the same `digest`, including across crashes.
+  4. A fake machine overwrites both superblocks with junk bytes and then `Sync`s: the run fails with `INV-19`.
+  5. A fake machine emits `Fatal` when it is reopened after a crash: the `FAIL` line has `inv=INV-19`. A fake machine that emits `Fatal` in the middle of a normal run: the label is still `FATAL`.
+  6. `trim_noop` on an area that has been written and is durable: `read` still sees the old data, and `submit_write` into that area is accepted.
+  7. A fake machine counts how many times `check_invariants` is called: after each reopen there is one call as soon as it goes to `Ready`, before the first GET of the observation pass.
+- **Invariants:** INV-1, 4, 6, 10, 11, 13, 17, 18, 19.
+- **Review:** required.
+- **Depends on:** T-3.4.
 
-### T-3.6 Hai nhóm cùng chạy
+### T-3.6 Two classes running together
 
-- **Mục tiêu:** Chắc rằng hai nhóm không lẫn vào nhau, và nhóm cache về rỗng sau crash.
-- **Đọc trước:** `design.md` mục 2; `architecture.md` mục 6.3, 13.2 bước 1.
-- **Chạm file:** `crates/emberkv-core/src/recover.rs`, `crates/emberkv-sim/tests/stage3_groups.rs`.
-- **Hợp đồng:**
-  - Sau khi mở lại, không còn ô nhóm cache nào và mọi segment `RAM_NEW`, `RAM_HOT` đều chưa được cấp.
-  - Khoá theo key gồm cả nhóm, nên lệnh nhóm cache không bao giờ chờ lệnh nhóm bền, kể cả khi hai lệnh có cùng chuỗi key.
-- **Nghiệm thu:** các test nằm ở `crates/emberkv-sim/tests/stage3_groups.rs`, dùng `Harness`.
-  1. Ghi lẫn hai nhóm, crash, mở lại: mọi key cache `NOT_FOUND`; mọi key bền đã xác nhận còn nguyên.
-  2. Key cache và key bền trùng (bucket, tag) nhưng khác nhóm: lệnh trên nhóm này không gỡ ô của nhóm kia.
-  3. PUT cache dồn dập trong lúc commit bền đang chạy: không lệnh cache nào phải chờ commit, kể cả lệnh cache có cùng chuỗi key với một lệnh bền đang chờ.
-- **Bất biến liên quan:** INV-2, INV-4.
-- **Review:** không cần.
-- **Phụ thuộc:** T-3.5.
+- **Goal:** Make sure the two classes do not mix, and that the cache class comes back empty after a crash.
+- **Read first:** `design.md` section 2; `architecture.md` sections 6.3, 13.2 step 1.
+- **Files touched:** `crates/emberkv-core/src/recover.rs`, `crates/emberkv-sim/tests/stage3_groups.rs`.
+- **Contract:**
+  - After reopening, there is no cache-class slot left and every `RAM_NEW`, `RAM_HOT` segment is unallocated.
+  - The per-key lock includes the class, so a cache-class command never waits for a durable-class command, even when the two commands have the same key string.
+- **Acceptance:** the tests are in `crates/emberkv-sim/tests/stage3_groups.rs`, using `Harness`.
+  1. Write to both classes, crash, reopen: every cache key is `NOT_FOUND`; every acknowledged durable key is intact.
+  2. A cache key and a durable key with the same (bucket, tag) but different classes: a command on one class does not remove the slot of the other.
+  3. A burst of cache PUTs while a durable commit is running: no cache command has to wait for the commit, even a cache command that has the same key string as a pending durable command.
+- **Invariants:** INV-2, INV-4.
+- **Review:** not needed.
+- **Depends on:** T-3.5.
 
-## Cổng chặng
+## Stage gates
 
-- `scripts/check.sh` in `CHECK OK`.
-- `scripts/sim.sh full` chạy mọi dòng `sim-full` dưới đây và in `SIM OK` kèm tổng số seed.
+- `scripts/check.sh` prints `CHECK OK`.
+- `scripts/sim.sh full` runs every `sim-full` line below and prints `SIM OK` with the total number of seeds.
 - sim-full: 100000 durable-basic
 - sim-full: 20000 cache-ram
-- `scripts/mutants.sh T-3.5` in `MUTANTS OK 6/6`.
-- Review T-3.1, T-3.2, T-3.3, T-3.4, T-3.5 đạt.
+- `scripts/mutants.sh T-3.5` prints `MUTANTS OK 6/6`.
+- Reviews of T-3.1, T-3.2, T-3.3, T-3.4, T-3.5 are PASS.
 
-## Rủi ro và điều cần người quyết
+## Risks and decisions for the human
 
-- **Đây là chặng dễ sinh lỗi mất dữ liệu nhất.** Khi đóng chặng, người nên đọc `commit.rs` và `recover.rs`, và dùng prompt P8 cho "đường ghi nhóm bền" và "khôi phục sau crash".
-- **Lỗi cấy khó bắt.** Trong một mô hình thử của riêng phần log, việc bỏ kiểm `epoch` chỉ lộ ra ở khoảng 1 đến 2 phần trăm số seed, và chỉ khi có chế độ crash đôi. Nếu `scripts/mutants.sh T-3.5` không bắt được một lỗi thì tăng xác suất của hai chế độ ép lô vắt và crash đôi, không tăng số seed và không bỏ lỗi cấy.
-- **Lãng phí chỗ do đệm.** Mỗi commit đệm tới hết khối. Với tải nhẹ, phần lớn D0 là byte đệm. Đây là cái giá đã chấp nhận; bộ dọn ở chặng 7 thu lại.
-- **Ảnh D0 chiếm RAM.** Giới hạn tạm của chặng này. Đừng tối ưu; chặng 4 gỡ nó.
+- **This is the stage most likely to produce data loss bugs.** When closing the stage, the human should read `commit.rs` and `recover.rs`, and use prompt P8 for "the durable-class write path" and "crash recovery".
+- **Planted bugs that are hard to catch.** In a trial model of the log part alone, dropping the `epoch` check showed up in only about 1 to 2 percent of seeds, and only when the double-crash mode was on. If `scripts/mutants.sh T-3.5` does not catch a bug, raise the probability of the two modes, forced straddling batch and double crash; do not raise the number of seeds and do not drop the planted bug.
+- **Space wasted by padding.** Every commit pads to the end of a block. Under light load, most of D0 is padding bytes. This cost is accepted; the cleaner in stage 7 reclaims it.
+- **D0 images occupy RAM.** A temporary limit of this stage. Do not optimize it; stage 4 removes it.

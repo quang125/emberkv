@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use emberkv_buf::AlignedBuf;
-use emberkv_core::api::{Action, DiskView, Event, IoBuf, IoId, Machine, Op, Phase};
+use emberkv_core::api::{Action, DiskView, Event, IoBuf, IoId, Machine, Op, Phase, Response};
 use emberkv_core::consts::{SB_SIZE, SEG_BASE, SEG_SIZE};
 use emberkv_core::shard::Shard;
 use emberkv_core::superblock::{decode_superblock, format, FormatConfig, Superblock};
@@ -96,7 +96,7 @@ pub struct Failure {
 
 /// What the crashes of a run did (T-3.5): counted by the runner, so that a
 /// scenario can be measured for the cases it is meant to reach (`docs/stages/stage-3.md`,
-/// "Rủi ro"). Counts of one run.
+/// "Risks"). Counts of one run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RunStats {
     /// Crashes, of any kind.
@@ -117,6 +117,26 @@ pub struct RunStats {
     pub double_crashes: u32,
     /// Times the machine was opened again after a crash.
     pub reopens: u32,
+}
+
+/// Counts of durable PUTs confirmed during one seed or summed over a run
+/// (`docs/sim.md` section 7).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunCounts {
+    /// Durable PUTs answered `OK`.
+    pub durable_puts_ok: u64,
+    /// Durable PUTs answered `OK` after the first reopen of the machine in the same seed.
+    pub durable_puts_ok_after_reopen: u64,
+}
+
+impl RunCounts {
+    /// Adds `other` to `self`.
+    pub fn add(&mut self, other: RunCounts) {
+        self.durable_puts_ok = self.durable_puts_ok.saturating_add(other.durable_puts_ok);
+        self.durable_puts_ok_after_reopen = self
+            .durable_puts_ok_after_reopen
+            .saturating_add(other.durable_puts_ok_after_reopen);
+    }
 }
 
 /// Why a crash happens.
@@ -462,6 +482,10 @@ pub struct Runner<M: Machine> {
     writes_in_flight: u32,
     syncs_in_flight: u32,
     stats: RunStats,
+    /// Pending durable PUTs on open connections, as `(conn, req_id)`.
+    pending_durable_puts: BTreeSet<(u64, u32)>,
+    /// Durable PUTs answered `OK` during this run.
+    counts: RunCounts,
 }
 
 /// The running digest at one point of a run: after an action (`end` false) or
@@ -529,6 +553,8 @@ impl<M: Machine> Runner<M> {
             writes_in_flight: 0,
             syncs_in_flight: 0,
             stats: RunStats::default(),
+            pending_durable_puts: BTreeSet::new(),
+            counts: RunCounts::default(),
         };
         // A scenario with a file starts on a store `format` has created.
         if let (Some(mut cfg), Some(shard)) = (sc.format_config(), sc.shard_config()) {
@@ -868,6 +894,7 @@ impl<M: Machine> Runner<M> {
         self.batch_segs.clear();
         self.writes_in_flight = 0;
         self.syncs_in_flight = 0;
+        self.pending_durable_puts.clear();
         if matches!(kind, CrashKind::Straddle | CrashKind::Double) {
             self.crash_plan.pop_back();
         }
@@ -991,6 +1018,11 @@ impl<M: Machine> Runner<M> {
     /// What the runner counted about the crashes of the run so far.
     pub fn stats(&self) -> RunStats {
         self.stats
+    }
+
+    /// Durable PUTs answered `OK` during the run so far.
+    pub fn counts(&self) -> RunCounts {
+        self.counts
     }
 
     fn phase(&self) -> Option<Phase> {
@@ -1158,11 +1190,23 @@ impl<M: Machine> Runner<M> {
                 op,
                 bad,
             }) => {
+                if matches!(
+                    op,
+                    Op::Put {
+                        class: Class::Durable,
+                        ..
+                    }
+                ) {
+                    self.pending_durable_puts.insert((conn, req_id));
+                } else {
+                    self.pending_durable_puts.remove(&(conn, req_id));
+                }
                 self.checker
                     .on_request(conn, req_id, &op, now, m.phase(), bad);
                 m.handle(now, Event::Request { conn, req_id, op }, &mut out);
             }
             Ev::Work(WorkItem::CloseConn { conn }) => {
+                self.pending_durable_puts.retain(|&(c, _)| c != conn);
                 self.checker.on_conn_closed(conn);
                 m.handle(now, Event::ConnClosed { conn }, &mut out);
             }
@@ -1249,12 +1293,14 @@ impl<M: Machine> Runner<M> {
             self.mark(false)?;
             match a {
                 Action::Reply { conn, req_id, resp } => {
+                    let is_ok = matches!(resp, Response::Ok);
                     let observed = match &mut self.mode {
                         Mode::Observing { waiting, .. } if conn == OBSERVER_CONN => {
                             Some(waiting.remove(&req_id))
                         }
                         _ => None,
                     };
+                    let is_observed = observed.is_some();
                     let judged = match observed {
                         Some(Some((class, key))) => {
                             self.checker.observe_after_restart(class, &key, &resp, now)
@@ -1269,6 +1315,12 @@ impl<M: Machine> Runner<M> {
                     };
                     if let Err(v) = judged {
                         return Err(self.failure(v));
+                    }
+                    if !is_observed && self.pending_durable_puts.remove(&(conn, req_id)) && is_ok {
+                        self.counts.durable_puts_ok += 1;
+                        if self.stats.reopens > 0 {
+                            self.counts.durable_puts_ok_after_reopen += 1;
+                        }
                     }
                 }
                 Action::Read { io, offset, len } => {
@@ -1509,16 +1561,20 @@ pub fn shard_runner(sc: &Scenario, seed: u64) -> Option<Runner<Shard>> {
     }))
 }
 
-/// Builds the scenario's machine and runs the seed once; returns the digest.
-pub fn run_seed(sc: &Scenario, seed: u64) -> Result<u32, Failure> {
+/// Builds the scenario's machine and runs the seed once; returns the digest
+/// and the confirmed durable PUT counts.
+pub fn run_seed(sc: &Scenario, seed: u64) -> Result<(u32, RunCounts), Failure> {
     match shard_runner(sc, seed) {
-        Some(mut runner) => runner.run(),
-        None => toy_runner(sc, seed).run(),
+        Some(mut runner) => runner.run().map(|digest| (digest, runner.counts())),
+        None => {
+            let mut runner = toy_runner(sc, seed);
+            runner.run().map(|digest| (digest, runner.counts()))
+        }
     }
 }
 
-/// Runs the seed twice; different digests are a failure with INV-13.
-pub fn check_seed(sc: &Scenario, seed: u64) -> Result<(), Failure> {
+/// Runs the seed twice; different digests or counts are a failure with INV-13.
+pub fn check_seed(sc: &Scenario, seed: u64) -> Result<RunCounts, Failure> {
     match (shard_runner(sc, seed), shard_runner(sc, seed)) {
         (Some(first), Some(second)) => check_pair(first, second),
         _ => check_with(|| toy_runner(sc, seed)),
@@ -1526,26 +1582,35 @@ pub fn check_seed(sc: &Scenario, seed: u64) -> Result<(), Failure> {
 }
 
 /// Builds two runners of one seed with `make` and checks them with `check_pair`.
-fn check_with<M: Machine>(mut make: impl FnMut() -> Runner<M>) -> Result<(), Failure> {
+fn check_with<M: Machine>(mut make: impl FnMut() -> Runner<M>) -> Result<RunCounts, Failure> {
     let first = make();
     let second = make();
     check_pair(first, second)
 }
 
 /// Runs `first`, then `second` against the running digests of `first`: the
-/// first action whose digest differs fails with INV-13.
-fn check_pair<M: Machine>(mut first: Runner<M>, mut second: Runner<M>) -> Result<(), Failure> {
+/// first action whose digest differs, or different counts, fails with INV-13.
+pub(crate) fn check_pair<M: Machine>(
+    mut first: Runner<M>,
+    mut second: Runner<M>,
+) -> Result<RunCounts, Failure> {
     #[cfg(test)]
     PAIRS.with(|pairs| pairs.set(pairs.get() + 1));
     first.record = true;
     let a = first.run()?;
+    let ca = first.counts();
     second.expect = Some(std::mem::take(&mut first.digests));
     let b = second.run()?;
+    let cb = second.counts();
     if a != b {
         let detail = format!("digest {a:#010x} then {b:#010x}");
         return Err(second.fail(INV_13, detail));
     }
-    Ok(())
+    if ca != cb {
+        let detail = format!("counts {ca:?} then {cb:?}");
+        return Err(second.fail(INV_13, detail));
+    }
+    Ok(ca)
 }
 
 #[cfg(test)]
@@ -1554,7 +1619,7 @@ mod tests {
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use emberkv_core::api::{DiskView, Op, Response};
+    use emberkv_core::api::{DiskView, Op};
     use emberkv_core::consts::{BLOCK, SEG_BASE};
 
     use super::*;
@@ -2227,7 +2292,7 @@ mod tests {
         let sc = stats_sc();
         assert_eq!(
             check_pair(runner(&sc, Mode::Stats).0, runner(&sc, Mode::Stats).0),
-            Ok(())
+            Ok(RunCounts::default())
         );
         let f = check_pair(runner(&sc, Mode::Counter).0, runner(&sc, Mode::Counter).0)
             .expect_err("differs");
@@ -2369,10 +2434,12 @@ mod tests {
         let runs = || RUNS.with(|r| r.get());
         let pairs = || PAIRS.with(|p| p.get());
         let (runs0, pairs0) = (runs(), pairs());
-        assert_eq!(check_seed(&sc, 0), Ok(()));
+        let checked = check_seed(&sc, 0).expect("passes");
+        assert!(checked.durable_puts_ok > 0 && checked.durable_puts_ok_after_reopen > 0);
         assert_eq!(runs() - runs0, 2);
         assert_eq!(pairs() - pairs0, 1);
-        assert!(run_seed(&sc, 0).is_ok());
+        let (_, once) = run_seed(&sc, 0).expect("passes");
+        assert_eq!(once, checked);
         assert_eq!(runs() - runs0, 3);
         assert_eq!(pairs() - pairs0, 1);
     }
@@ -2449,8 +2516,62 @@ mod tests {
         assert_eq!(built, 2);
         assert_eq!(
             check_with(|| runner(&sc, Mode::DifferAt(false, 7)).0),
-            Ok(())
+            Ok(RunCounts::default())
         );
+    }
+
+    // INV-13 covers RunCounts too: differing counts between the two runs are
+    // reported with INV-13 like a digest difference.
+    #[test]
+    fn check_pair_reports_count_mismatch_as_inv_13() {
+        let sc = stats_sc();
+        let (mut first, _) = runner(&sc, Mode::Stats);
+        let (second, _) = runner(&sc, Mode::Stats);
+        first.counts.durable_puts_ok = 1;
+        let f = check_pair(first, second).expect_err("counts differ");
+        assert_eq!(f.violation.inv, INV_13, "{f:?}");
+        assert!(f.violation.detail.contains("counts"), "{f:?}");
+    }
+
+    // Runner counts durable PUTs answered OK overall and after the first reopen,
+    // ignoring cache PUTs and durable DELETEs.
+    #[test]
+    fn counts_durable_puts_overall_and_after_reopen() {
+        let sc = scenario("toy").expect("toy exists");
+        let mut sum = RunCounts::default();
+        for seed in 0..5 {
+            let (_, c) = run_seed(&sc, seed).expect("passes");
+            assert!(c.durable_puts_ok >= c.durable_puts_ok_after_reopen);
+            sum.add(c);
+        }
+        assert!(sum.durable_puts_ok > sum.durable_puts_ok_after_reopen);
+        assert!(sum.durable_puts_ok_after_reopen > 0);
+
+        // No crashes -> after_reopen stays 0 while total is > 0.
+        let no_crash = Scenario {
+            crash: Chance::NEVER,
+            ..sc.clone()
+        };
+        let (_, nc) = run_seed(&no_crash, 0).expect("passes");
+        assert!(nc.durable_puts_ok > 0);
+        assert_eq!(nc.durable_puts_ok_after_reopen, 0);
+
+        // Cache-only -> both counts are 0.
+        let cache_only = Scenario {
+            durable_pct: 0,
+            ..sc.clone()
+        };
+        let (_, cc) = run_seed(&cache_only, 0).expect("passes");
+        assert_eq!(cc, RunCounts::default());
+
+        // Durable DELETEs without PUTs -> both counts are 0.
+        let deletes_only = Scenario {
+            put_pct: 0,
+            delete_pct: 50,
+            ..sc
+        };
+        let (_, dc) = run_seed(&deletes_only, 0).expect("passes");
+        assert_eq!(dc, RunCounts::default());
     }
 
     #[test]
@@ -2561,7 +2682,6 @@ mod tests {
 /// writes superblocks as a script says.
 #[cfg(test)]
 mod superblock_tests {
-    use emberkv_core::api::Response;
     use emberkv_core::superblock::{encode_superblock, pick_superblock, superblock_offset};
     use emberkv_core::types::SegId;
 

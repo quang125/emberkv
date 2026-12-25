@@ -1,54 +1,55 @@
-# Trạng thái dự án
+# Project state
 
-File này là nơi duy nhất ghi "đang ở đâu". Agent sửa file này theo lệnh của người và ở cuối mỗi việc.
+This file is the only place that records "where we are". The agent edits it on the human's command and at the end of every task.
 
-## Chặng
+## Stage
 
-| Mục | Giá trị |
+| Item | Value |
 |---|---|
-| Chặng đang mở | 3 |
-| Chặng đã đóng | 3 |
+| Open stage | 4 |
+| Closed stage | 3 |
 
-Ô "Chặng đang mở" giữ số chặng vừa đóng cho tới khi chặng sau được mở. Ô "Chặng đã đóng" ghi số chặng đã đóng gần nhất. Hai ô bằng nhau nghĩa là chưa có chặng nào đang mở. Trạng thái spec của một chặng nằm ở dòng đầu của `docs/stages/stage-N.md`.
+The "Open stage" cell holds the number of the stage just closed until the next stage is opened. The "Closed stage" cell holds the number of the most recently closed stage. When the two cells are equal, no stage is open. The spec status of a stage is on the first line of `docs/stages/stage-N.md`.
 
-## Việc của chặng đang mở
+## Tasks of the open stage
 
-Trạng thái: `TODO`, `DOING`, `REVIEW`, `DONE`, và `ĐÃ TÁCH` cho việc đã được tách thành việc khác. Mỗi lúc chỉ một việc ở `DOING`; ngoại lệ duy nhất là một việc vừa bị review trả về.
+Status: `TODO`, `DOING`, `REVIEW`, `DONE`, and `SPLIT` for a task that has been split into other tasks. At any moment only one task is `DOING`; the only exception is a task that a review has just sent back.
 
-Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline --grep='^T-N.x:'`.
+The table records no hashes. Look up the commit of a task with `git log --oneline --grep='^T-N.x:'`.
 
-| Việc | Trạng thái | Ghi chú |
+| Task | Status | Notes |
 |---|---|---|
-| T-3.1 | DONE | ĐẠT ở review lần 1; NÊN SỬA đã sửa |
-| T-3.2 | DONE | ĐẠT ở review lần 1 (chung báo cáo review-T-3.1.md) |
-| T-3.3 | DONE | ĐẠT ở review lần 1 |
-| T-3.4 | DONE | ĐẠT ở review lần 1 (chung báo cáo review-T-3.3.md); phát hiện 1 thành D-25 |
-| T-3.5 | DONE | ĐẠT ở review lần 1 (chung với D-24, D-25); NÊN SỬA đã sửa |
-| T-3.6 | DONE | tests/stage3_groups.rs |
+| T-4.1 | DONE | PASS at review 1; findings fixed |
+| T-4.2 | DONE | PASS at review 1; findings fixed; one of them led to D-27 |
+| T-4.3 | DONE | BLOCK at review 1, fixed; PASS |
+| T-4.4 | TODO | |
+| T-4.5 | DONE | PASS at review 1; SHOULD FIX fixed |
+| T-4.6 | DONE | review not needed; 200 kill -9 rounds passed, rerun after T-4.3 |
+| T-4.7 | TODO | |
 
-## Bug đang mở
+## Open bugs
 
-Chưa có.
+- **BUG-3** (minor, a test): `accept_pauses_on_fd_shortage_and_recovers` in `crates/emberkv-uring/tests/net.rs` failed 1 of 84 runs under load. Not analysed yet; the code may be right and the test too strict.
 
-## Câu hỏi mở
+## Open questions
 
-Agent ghi vào đây khi tài liệu thiếu hoặc mâu thuẫn (luật R8), và khi người đồng ý sửa spec giữa chặng. Câu trả lời của người được ghi ngay dưới câu hỏi.
+The agent writes here when the documents are missing something or contradict each other (rule R8), and when the human agrees to change a spec mid-stage. The human's answer is written right under the question.
 
-- **Trước khi mở chặng 3:** người phải xác nhận tài liệu của chặng 3 trở đi đã qua lượt soát cuối (có thể có bản cập nhật cho `docs/architecture.md`, `docs/formats.md` và `docs/stages/stage-3.md` đến `stage-9.md`). Chặng 0, 1, 2 không phụ thuộc điều này.
-  Trả lời (người, 2026-12-25): đã gộp bản cập nhật 2026-12-25, tài liệu chặng 3 trở đi đã qua lượt soát cuối.
-- **Ai chạy các bước của người ở chặng 0 đến 2?** (P0, 2026-12-25)
-  Trả lời (người): Agent được uỷ quyền tự mở, duyệt spec và đóng chặng 0, 1, 2. Việc có "Review: bắt buộc" được soát bởi một agent con có ngữ cảnh mới, theo đúng mục 5 "review T-N.x". Agent chỉ dừng hỏi khi tài liệu thiếu hoặc mâu thuẫn (R8), khi cần thư viện mới, nới bất biến hay đổi định dạng hoặc giao thức, hoặc khi cổng không qua sau ba lần sửa. Không mở chặng 3.
-  Trả lời (người, 2026-12-25, sau đó): xong chặng 2 thì chạy tiếp chặng 3 đến 9 theo cùng cách uỷ quyền.
-- T-2.6: mở rộng `locate_panic` trong `crates/emberkv-sim/src/cli.rs` cho máy `Shard` khi thêm kịch bản vào `runner.rs`, nếu không lỗi PANIC được báo mà không có số bước (quyết định của người điều phối khi đóng chặng 1)
-  Trả lời (2026-12-25): đã làm ở T-2.6.
-- T-2.8: `Driver::local_addr` không có trong Hợp đồng gốc, test cần nó để biết cổng khi bind cổng 0.
-  Trả lời (người điều phối, theo uỷ quyền, 2026-12-25): đồng ý, đã thêm vào Hợp đồng T-2.8 trong `docs/stages/stage-2.md`.
-- T-2.6: chuyển các test nhiều sự kiện của T-2.4 (Rig) sang Harness trong crates/emberkv-sim/tests/ khi mở chặng 2 (quyết định của người điều phối ở review T-2.4 lần 2)
-  Trả lời (2026-12-25): đã làm ở T-2.6.
+- **Before opening stage 3:** the human must confirm that the documents for stage 3 onward have passed the final review (there may be an update for `docs/architecture.md`, `docs/formats.md` and `docs/stages/stage-3.md` to `stage-9.md`). Stages 0, 1 and 2 do not depend on this.
+  Answer (the human, 2026-12-25): the update of 2026-12-25 has been merged; the documents for stage 3 onward have passed the final review.
+- **Who runs the human's steps in stages 0 to 2?** (P0, 2026-12-25)
+  Answer (the human): The agent is authorized to open stages 0, 1 and 2, approve their specs and close them itself. A task with "Review: required" is checked by a sub-agent with fresh context, exactly as in section 5 "review T-N.x". The agent stops to ask only when the documents are missing something or contradict each other (R8), when a new library is needed, an invariant must be relaxed or a format or protocol changed, or when a gate does not pass after three fixes. Do not open stage 3.
+  Answer (the human, 2026-12-25, later): once stage 2 is done, continue with stages 3 to 9 under the same authorization.
+- T-2.6: extend `locate_panic` in `crates/emberkv-sim/src/cli.rs` for the `Shard` machine when adding scenarios to `runner.rs`, otherwise a PANIC failure is reported without a step number (decision of the coordinator when closing stage 1)
+  Answer (2026-12-25): done in T-2.6.
+- T-2.8: `Driver::local_addr` is not in the original Contract; the test needs it to learn the port when binding port 0.
+  Answer (the coordinator, under the authorization, 2026-12-25): agreed, added to the T-2.8 Contract in `docs/stages/stage-2.md`.
+- T-2.6: move the multi-event tests of T-2.4 (Rig) to the Harness in crates/emberkv-sim/tests/ when opening stage 2 (decision of the coordinator at review T-2.4, re-review 2)
+  Answer (2026-12-25): done in T-2.6.
 
-## Bộ đếm ID
+## ID counters
 
-| Loại | Số kế tiếp |
+| Kind | Next number |
 |---|---|
-| BUG | 2 |
-| D | 26 |
+| BUG | 4 |
+| D | 28 |

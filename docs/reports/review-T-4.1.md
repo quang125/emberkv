@@ -1,0 +1,64 @@
+# Review T-4.1
+
+- **Commit:** `413baa7` (T-4.1: cold GET). Scope `git show 413baa7`.
+- **Gates rerun:** the author's full gate was not rerun (it passed). Only `cargo test -p emberkv-core cold` (36 tests) and `cargo test -p emberkv-sim --test stage4_get` (3 tests) were run, together with temporary extra boundary tests and planted-bug tests (restored cleanly to `HEAD`).
+- **Verdict: T-4.1 PASS.** No `BLOCK` (no violation of the Contract, acceptance criteria or related invariants).
+
+## Findings
+
+| # | Level (BLOCKER, SHOULD FIX, NOTE) | File:line | Problem | How to verify / reproduce |
+|---|---|---|---|---|
+| 1 | SHOULD FIX | `check.rs:322-352`, `check.rs:236-252` | In `check_chain`, when a cold D0 segment passes through `skip_cold`, the function returns `epoch = last.map_or(0, \|(_, epoch)\| epoch)` instead of using `header.epoch`, which was already decoded from the first 64 bytes on disk just above. When segment 0 (opened at epoch 5) skips its image, `last` moves to segment 1 with `epoch = 0`, so the "epoch does not decrease" check of INV-11 at the start of segment 1 is weaker than before the commit (when segment 0 still had its image). The T-4.1 Contract only requires `skip_cold` to check LSN continuity from `SegMeta`, so this is not a `BLOCK`. Even so, passing `header.epoch` into `skip_cold` and returning `last.map_or(0, \|(_, e)\| e).max(header.epoch)` is stricter at no cost (no extra I/O). | A temporary test on `cold_rig()` (cold segment 0 with `header.epoch = 5`): rewrite every record in segment 1 with `epoch = 3` (CRC still valid), call `check_chain` at both `Depth::Full` and `Depth::Quick`: both return `Ok(())`. |
+| 2 | NOTE | `ops.rs:782-785`, `ops.rs:620`, `ops.rs:685`, `check.rs:726-731` | The code at all four points matches the contract, but four subtle planted bugs in these branches pass `cargo test -p emberkv-core cold` and `stage4_get` (see "Planted bugs I set"): (a) `release_lock` before `reply` in `finish_get` is not caught, because the queue tests put only `GetCold`/`WriteDur` after `GetCold` and never a reply that comes at once (for example a GET that hits RAM with the same tag); (b) there is no test that combines a `Damaged` candidate in the SSD image with a `Cold` candidate in the same `(bucket, tag)`; (c) there is no test for a `ReadDone` that returns a valid record but with the wrong `class`; (d) there is no test for `check_invariants` detecting a cold record whose `total_len` exceeds `meta.fill` while still inside `cold_range` and `SEG_SIZE`. | Each bug was planted one at a time and the two test commands were run (table below). |
+| 3 | NOTE | `STATE.md:1-30` | Commit `413baa7` does not update `docs/STATE.md` (the file still shows the stage 3 state, with no `T-4.1` line at `REVIEW` as section 6 of `process/PROCESS.md` requires). Likely reason: the `task/T-4.1` branch split off right after `0b8609b`, before the `stage-3: close` / `stage-4: open` commits existed. | `git show --stat 413baa7`, `git log --oneline -n 5`, read `STATE.md`. |
+
+## Points checked closely and found correct
+
+- **Lifecycle of a waiting GET (lock, and reply exactly once on every path):**
+  - Matching read that has not expired (`ops.rs:713-724`): `bump_freq`, increase `hit_ssd_durable`, `finish_get` removes `op` from `ops`, sends `Reply`, then calls `release_lock`.
+  - Matching read that has expired at `ReadDone` (`ops.rs:714-717`): uses `now.wall_s` clamped through `self.store_time(now)` in `shard.rs:212` (verified by a test that moves the clock back between `Request` and `ReadDone`: it still expires according to `wall_floor`). Removes the slot with `drop_slot` (lowers `rec_live`), increases `miss_durable`, returns `NOT_FOUND` (even when `bad_seen = true`, which matches INV-8 because the record of the key was identified correctly), and releases the lock exactly once.
+  - Damaged record, I/O error (`IoError::Os` / `ShortRead`), buffer of the wrong length (`ops.rs:677-712`): `buf.len() != cold_range(cur, slot.span()).1 as usize` is placed in `ColdRead::Invalid` before decoding, so the code neither reads past the end of the buffer nor panics. No path emits `Fatal`.
+  - `ConnClosed` (`ops.rs:1164-1177`): `forget_conn` sets `conn = None` for both `Queued` and `GetCold`; the operation still runs to the end, still updates `freq` and the counters, drops the `Reply`, and still calls `release_lock`.
+  - `Shutdown` (`shard.rs:188-192`, `shard.rs:267-272`): `stop_if_drained` moves to `Stopped` only when `self.ops.is_empty()`. Also verified: a second `GetCold` on a still-open connection queued behind a `GetCold` on a closed connection, when `Shutdown` arrives: the first does not emit `Reply`, the second runs on and receives the full value, and only then does the shard emit `Stopped`.
+  - `Fatal` (`shard.rs:170-172`): `handle` ignores every event at the start of the function when `Phase::Stopped`, including a `ReadDone` still in flight.
+  - Unknown or late `IoId` (`io.rs:76-89`, `shard.rs:209-211`): `IoTable` uses a 32-bit index plus a 32-bit generation that increases on `take`; an unknown or old id returns `None` and is ignored entirely (it does not touch `wall_floor`, `ops` or `stats`).
+- **Re-read rule, counters, and `ERR_CORRUPT` vs `NOT_FOUND`:**
+  - All RAM candidates are checked first (`ops.rs:574-603`): verified by a test that puts a `Cold` slot before a `Same` slot in RAM. GET returns the value from RAM at once, issues no `Read`, and holds no lock.
+  - Exactly one re-read for each cold candidate (`reread` is set `true` when the first read is damaged or fails, and reset to `false` at `ops.rs:755-757` when moving to the next candidate).
+  - Counters: `ssd_reads_get` increases only in `issue_get_read` (including the re-read); `read_retries` increases in the re-read branch; after the second read only one of the two `err_read` (when `Err(_)`) or `err_corrupt` (for wrong length or decode error) increases, never both; `ERR_CORRUPT` does not increase `miss_durable` or `hit_ssd_durable`.
+  - `Candidate::Damaged` applies only to durable records in an SSD segment image (`!slot.addr().seg().is_ram_only()`); the `RAM_NEW`/`RAM_HOT` images remain `Candidate::Other`; `bad_seen` from the RAM scan is passed into `Pending::GetCold` (verified by an extra test that combines `Damaged` and `Cold`: a key that does not exist returns `ERR_CORRUPT`, and a matching cold key still returns its value).
+  - The five new counters (`hit_ssd_durable`, `ssd_reads_get`, `read_retries`, `err_corrupt`, `err_read`) are all present, in the order of the table in section 19, in all three places in `stats.rs`, in the test list in `ops.rs:1868-1889`, and in `stage4_get.rs:160-175`.
+- **Moved or vanished slots, and keeping a segment between submit and `ReadDone`:**
+  - `GetCold` holds the lock `(bucket, tag, Class::Durable)` from before the first `Read` until after `Reply`. Every command with the same lock queues behind it. The background work in `ram.rs:497-513` (`inspect`) and `ram.rs:688-701` (`clear_where`) both check `locks.is_held(lock_key(b, tag, class))`, so they neither remove nor move a slot and do not return a segment that holds a record with that lock.
+  - `index.rs:297-360`: `insert` and `remove` of other keys with a different tag in the same bucket never move existing slots, so the relative traversal order around `cur` does not change.
+  - At stage 4 (and later stages under INV-12 and INV-24), an SSD segment that still has a slot pointing into it cannot be reclaimed or reused while the lock is held. Even in the hypothetical case where `cur` disappears from the index, `ops.rs:671-677` looks up `slot` again before decoding, so it will not accept the bytes read and pass them into `next_cold` → `finish_get`, which releases the lock and returns a clean reply.
+- **Arithmetic of `cold_range` and `decode_cold` (`segtab.rs:44-66`):**
+  - `first_block = addr.offset() / BLOCK * BLOCK`, `len = (u32::from(span) + 1) * BLOCK`: `span <= 255`, so `(span + 1) * 4096 <= 1 MiB` does not overflow `u32`; `ssd_offset` is computed in `u64` with `seg_id < 2^23`, so it does not overflow `u64`.
+  - Verified by an extra test for the largest record (`KEY_MAX = 255`, `VAL_MAX = 8192`, `total_len = 8480`) at offsets `64` (`span = 2`), `4088` (`span = 3`, covering 4 blocks), `4096` (`span = 2`), and `SEG_SIZE - 8480` (`span = 2`, ending exactly at `SEG_SIZE`, so the read region does not go past `SEG_SIZE`); a record ending exactly at the end of a block (`off = 64, len = 4032 → span = 0`; `off = 4096, len = 4096 → span = 0`; `off = 4088, len = 4104 → span = 1`); a buffer shorter than `off % BLOCK` returns `TooShort`; a record going past `SEG_SIZE` is stopped by `SEG_SIZE.saturating_sub(addr.offset())` as `BadLength`.
+- **Comparing `check.rs` before and after the commit:**
+  - For a slot with an image in RAM: all earlier checks are kept, and they are **stricter** thanks to `check_found` (`check.rs:673-700`), which also checks `slot.span() == span_of(offset, total_len)` for both `Full` and `Quick`.
+  - For a cold slot (`meta.image.is_none()`): accepted only when `!ram_only && state == Sealed && !seg.is_ram_only()` (every other case, including `Open`, `PendingFree`, or a `ram_only` store, is reported as `INV-7`). `Full` reads through `cold_range` + `decode_cold` and checks `rec.total_len <= meta.fill - offset`; `Quick` reads the start of the record + `home` + key and checks through `read_head` + `check_found` (including `span`). `INV-8` checks `(class, key)` duplicates across the whole of RAM and cold slots using `Cow<[u8]>`. `INV-18` (`check_on_disk`) still runs for durable cold slots and checks `disk.is_stable`.
+  - `check_chain`: a cold D0 segment requires `want == Sealed && durable >= fill`, reads the first 64 bytes from disk to check `seg_id`, `chain_seq`, `next_seg`, still runs `check_synced`, and checks LSN continuity through `skip_cold` (except for the point about `epoch` weakening, noted in finding 1).
+- **The three refreshed planted-bug patch files (`T-2.6-b.patch`, `T-2.6-c.patch`, `T-2.6-d.patch`):**
+  - Each keeps its original planted bug: `b` treats every candidate with the same tag that is readable from RAM as matching the key (`INV-2`); `c` disables the expiry check with `false && is_expired(...)` (`INV-5`); `d` removes `self.index.remove(probe, addr)` in `drop_slot` (`INV-7`; although `get` now also calls `drop_slot` on expiry, it still returns `NotFound`, so the expected invariant is unchanged).
+  - Checked with `git apply --check`: all 10 `.patch` files in `crates/emberkv-sim/mutants/` apply cleanly to `413baa7`.
+- **Scope and other rules:** every touched file is in the "Files touched" of T-4.1 plus `crates/emberkv-sim/mutants/`; `#[allow(dead_code)] // T-4.2` is placed correctly on `drop_image` (`segtab.rs:526`); no `unwrap`/`expect`/`panic!` on the outer data path; no violation of R4.
+
+## Planted bugs I set
+
+Each bug was planted alone into the new code of `413baa7`, then `cargo test -p emberkv-core cold` and `cargo test -p emberkv-sim --test stage4_get` were run, then the code was restored to `HEAD`:
+
+| # | Location | Planted bug | Result | Caught by |
+|---|---|---|---|---|
+| 1 | `ops.rs:782-785` | In `finish_get`, call `release_lock` **before** `reply` | **SURVIVED** (36/36 + 3/3 pass) | none (see finding 2) |
+| 2 | `ops.rs:620` | Initialize `Pending::GetCold` with `bad_seen: false` instead of `bad_seen` from the RAM scan | **SURVIVED** (36/36 + 3/3 pass) | none (see finding 2) |
+| 3 | `ops.rs:685` | In `get_read_done`, drop the `rec.class == probe.class` check (compare only `rec.key`) | **SURVIVED** (36/36 + 3/3 pass) | none (see finding 2) |
+| 4 | `ops.rs:714` | In `get_read_done`, judge expiry by `arrived.wall_s` instead of `now.wall_s` | **CAUGHT** | `ops::cold_tests::a_cold_record_expires_by_the_clock_at_the_end_of_the_read` |
+| 5 | `ops.rs:756` | In `next_cold`, forget to reset `*reread = false` when moving to the next cold candidate | **CAUGHT** | `ops::cold_tests::every_candidate_gets_a_second_read_of_its_own` |
+| 6 | `segtab.rs:64` | In `decode_cold`, remove the `SEG_SIZE.saturating_sub(addr.offset())` cap (use only `in_buf`) | **CAUGHT** | `segtab::tests::decode_cold_stops_at_the_end_of_the_segment` |
+| 7 | `check.rs:726-731` | In `read_cold` (`Depth::Full`), remove the `rec.total_len > room` check (past `meta.fill`) | **SURVIVED** (36/36 + 3/3 pass) | none (see finding 2) |
+
+## Not checked
+
+- The author's full gate (`scripts/check.sh`, `scripts/sim.sh quick`, `scripts/mutants.sh`): not rerun, as the review request asked (and `mutants.sh` creates a copy outside the working directory).
+- Interaction between a cold GET and verification reads when a PUT/DELETE of a durable key overwrites a cold key (belongs to T-4.2), and with automatic D0 image push / hot copy / INV-24 checks in `check.rs` (belongs to T-4.3).

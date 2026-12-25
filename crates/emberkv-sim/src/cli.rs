@@ -8,11 +8,15 @@
 //!
 //! `--seed` and `--regressions` run every seed twice (`check_seed`); `--seeds`
 //! runs the first `CHECKED_SEEDS` seeds of its range twice and the rest once
-//! (`run_seed`). Every pass ends with `PASS <seeds>` and exit code 0. A failure
-//! prints the report of the smallest failing seed (a `FAIL ...` line, then the
-//! last events, one per line) and exits with 1. Bad arguments print the usage
-//! and exit with 2; so does an environment error (unreadable regression file,
-//! a worker process that cannot be started).
+//! (`run_seed`). Every pass prints `durable puts ok: <a>, after a reopen: <b>`
+//! and then `PASS <seeds>` with exit code 0. For `--seeds` of at least
+//! `MIN_DURABLE_CHECK_SEEDS` seeds on a scenario that sends durable PUTs and
+//! reopens the machine, either count being 0 fails with exit code 1 (a failing
+//! seed is still reported first). A seed failure prints the report of the
+//! smallest failing seed (a `FAIL ...` line, then the last events, one per
+//! line) and exits with 1. Bad arguments print the usage and exit with 2; so
+//! does an environment error (unreadable regression file, a worker process that
+//! cannot be started).
 //!
 //! `--jobs <n>` (more than 1) splits the range between `n` worker processes of
 //! this same program. Worker `k` runs the seeds `a + k`, `a + k + n`, ... in
@@ -20,7 +24,8 @@
 //! over all workers is the smallest failing seed of the range: the result does
 //! not depend on `--jobs`. A worker is started as
 //! `--worker <scenario> <first> <end> <stride> <check_end>` (internal, not in
-//! the usage) and writes one line per seed on its stdout: `ok <seed>`, or
+//! the usage) and writes one line per seed on its stdout:
+//! `ok <seed> <durable_puts_ok> <durable_puts_ok_after_reopen>`, or
 //! `fail <seed> <n>` followed by the `n` lines of the report.
 //!
 //! A panic inside a run is caught with `std::panic::catch_unwind` and reported
@@ -45,7 +50,7 @@ use emberkv_core::shard::Shard;
 use emberkv_core::types::Time;
 
 use crate::model::Violation;
-use crate::runner::{check_seed, run_seed, Failure, Runner, PANIC};
+use crate::runner::{check_seed, run_seed, Failure, RunCounts, Runner, PANIC};
 use crate::scenario::{scenario, scenario_names, Scenario, DEFAULT_SCENARIO};
 use crate::toy::{ToyConfig, ToyStore};
 
@@ -59,6 +64,9 @@ pub const EXIT_USAGE: i32 = 2;
 pub const CHECKED_SEEDS: u64 = 1_000;
 /// `--seeds` prints a progress line after this many seeds.
 pub const PROGRESS_EVERY: u64 = 1_000;
+/// Minimum number of seeds in `--seeds` at which zero durable PUT counts fail
+/// a scenario that sends durable PUTs and reopens the machine.
+pub const MIN_DURABLE_CHECK_SEEDS: u64 = 100;
 /// Every trace line of a report is shorter than this many characters.
 pub const TRACE_LINE_MAX: usize = 300;
 /// Marks a trace line cut to fit `TRACE_LINE_MAX`.
@@ -439,7 +447,7 @@ fn execute(cmd: Command, out: &mut dyn Write, err: &mut dyn Write) -> io::Result
     match cmd {
         Command::Seed { scenario, seed } => {
             let result = run_one(&scenario, seed, true);
-            finish(out, 1, result.err())
+            finish(out, 1, result)
         }
         Command::Seeds {
             scenario,
@@ -447,18 +455,17 @@ fn execute(cmd: Command, out: &mut dyn Write, err: &mut dyn Write) -> io::Result
             end,
             jobs,
         } => {
-            let check_end = check_end(first, end);
             let count = end - first;
             let workers = u64::try_from(jobs).unwrap_or(u64::MAX).min(count);
-            let failure = if workers <= 1 {
-                run_in_process(first, end, check_end, 1, out, |seed, double| {
+            if workers <= 1 {
+                run_seeds_in_process(&scenario, first, end, out, |seed, double| {
                     run_one(&scenario, seed, double)
-                })?
-                .map(|f| report_lines(&f))
+                })
             } else {
-                run_workers(&scenario, first, end, check_end, workers, out)?
-            };
-            finish_lines(out, count, failure)
+                let check_end = check_end(first, end);
+                let result = run_workers(&scenario, first, end, check_end, workers, out)?;
+                finish_seeds(out, &scenario, count, result)
+            }
         }
         Command::Regressions => {
             let list = match regressions::load(&regressions::default_path()) {
@@ -482,8 +489,8 @@ fn execute(cmd: Command, out: &mut dyn Write, err: &mut dyn Write) -> io::Result
                     }
                 }
             }
-            let failure = run_list(&runs, |sc, seed| run_one(sc, seed, true));
-            finish(out, runs.len() as u64, failure)
+            let result = run_list(&runs, |sc, seed| run_one(sc, seed, true));
+            finish(out, runs.len() as u64, result)
         }
         Command::Worker {
             scenario,
@@ -497,29 +504,82 @@ fn execute(cmd: Command, out: &mut dyn Write, err: &mut dyn Write) -> io::Result
     }
 }
 
+/// Runs `--seeds` in-process with `one` and finishes with `finish_seeds`.
+fn run_seeds_in_process(
+    sc: &Scenario,
+    first: u64,
+    end: u64,
+    out: &mut dyn Write,
+    one: impl FnMut(u64, bool) -> Result<RunCounts, Failure>,
+) -> io::Result<i32> {
+    let check_end = check_end(first, end);
+    let count = end - first;
+    let result = run_in_process(first, end, check_end, 1, out, one)?.map_err(|f| report_lines(&f));
+    finish_seeds(out, sc, count, result)
+}
+
 /// End of the seeds `--seeds` runs twice.
 fn check_end(first: u64, end: u64) -> u64 {
     first.saturating_add(CHECKED_SEEDS).min(end)
 }
 
-fn finish(out: &mut dyn Write, count: u64, failure: Option<Failure>) -> io::Result<i32> {
-    finish_lines(out, count, failure.map(|f| report_lines(&f)))
+/// Summary line printed right before `PASS <count>`.
+fn counts_line(counts: RunCounts) -> String {
+    format!(
+        "durable puts ok: {}, after a reopen: {}",
+        counts.durable_puts_ok, counts.durable_puts_ok_after_reopen
+    )
 }
 
-/// Prints `PASS <count>`, or the report of the failure.
-fn finish_lines(out: &mut dyn Write, count: u64, failure: Option<Vec<String>>) -> io::Result<i32> {
-    match failure {
-        None => {
+fn finish(out: &mut dyn Write, count: u64, result: Result<RunCounts, Failure>) -> io::Result<i32> {
+    finish_lines(out, count, result.map_err(|f| report_lines(&f)))
+}
+
+/// Prints the durable PUT counts and `PASS <count>`, or the report of the failure.
+fn finish_lines(
+    out: &mut dyn Write,
+    count: u64,
+    result: Result<RunCounts, Vec<String>>,
+) -> io::Result<i32> {
+    match result {
+        Ok(counts) => {
+            writeln!(out, "{}", counts_line(counts))?;
             writeln!(out, "PASS {count}")?;
             Ok(EXIT_PASS)
         }
-        Some(lines) => {
+        Err(lines) => {
             for line in lines {
                 writeln!(out, "{line}")?;
             }
             Ok(EXIT_FAIL)
         }
     }
+}
+
+/// Finishes a `--seeds` run: a seed failure is reported first; otherwise, on a
+/// run of at least `MIN_DURABLE_CHECK_SEEDS` seeds of a scenario that sends
+/// durable PUTs and reopens the machine, either count being 0 fails.
+fn finish_seeds(
+    out: &mut dyn Write,
+    sc: &Scenario,
+    count: u64,
+    result: Result<RunCounts, Vec<String>>,
+) -> io::Result<i32> {
+    let checked = match result {
+        Ok(counts)
+            if count >= MIN_DURABLE_CHECK_SEEDS
+                && sc.checks_durable_puts()
+                && (counts.durable_puts_ok == 0 || counts.durable_puts_ok_after_reopen == 0) =>
+        {
+            Err(vec![format!(
+                "FAIL scenario={} seeds={count}: {} (expected both > 0)",
+                sc.name,
+                counts_line(counts)
+            )])
+        }
+        other => other,
+    };
+    finish_lines(out, count, checked)
 }
 
 /// The report of a failure: the `FAIL` line, then one line per traced event.
@@ -574,13 +634,15 @@ fn run_in_process(
     check_end: u64,
     jobs: u64,
     out: &mut dyn Write,
-    mut one: impl FnMut(u64, bool) -> Result<(), Failure>,
-) -> io::Result<Option<Failure>> {
+    mut one: impl FnMut(u64, bool) -> Result<RunCounts, Failure>,
+) -> io::Result<Result<RunCounts, Failure>> {
     let started = Instant::now();
     let total = end - first;
+    let mut counts = RunCounts::default();
     for seed in first..end {
-        if let Err(f) = one(seed, seed < check_end) {
-            return Ok(Some(f));
+        match one(seed, seed < check_end) {
+            Ok(c) => counts.add(c),
+            Err(f) => return Ok(Err(f)),
         }
         let done = seed - first + 1;
         if done.is_multiple_of(PROGRESS_EVERY) {
@@ -589,24 +651,31 @@ fn run_in_process(
             out.flush()?;
         }
     }
-    Ok(None)
+    Ok(Ok(counts))
 }
 
-/// Runs every `(scenario, seed)`; returns the failure of the smallest failing
-/// seed, the earliest one in the list on a tie.
+/// Runs every `(scenario, seed)`; returns the summed counts when all pass, or
+/// the failure of the smallest failing seed (the earliest listed on a tie).
 fn run_list(
     runs: &[(Scenario, u64)],
-    mut one: impl FnMut(&Scenario, u64) -> Result<(), Failure>,
-) -> Option<Failure> {
+    mut one: impl FnMut(&Scenario, u64) -> Result<RunCounts, Failure>,
+) -> Result<RunCounts, Failure> {
+    let mut counts = RunCounts::default();
     let mut best: Option<Failure> = None;
     for (sc, seed) in runs {
-        if let Err(f) = one(sc, *seed) {
-            if best.as_ref().is_none_or(|b| f.seed < b.seed) {
-                best = Some(f);
+        match one(sc, *seed) {
+            Ok(c) => counts.add(c),
+            Err(f) => {
+                if best.as_ref().is_none_or(|b| f.seed < b.seed) {
+                    best = Some(f);
+                }
             }
         }
     }
-    best
+    match best {
+        None => Ok(counts),
+        Some(f) => Err(f),
+    }
 }
 
 /// One worker: the seeds `first, first + stride, ...` below `end`, in order,
@@ -617,12 +686,16 @@ fn run_worker(
     stride: u64,
     check_end: u64,
     out: &mut dyn Write,
-    mut one: impl FnMut(u64, bool) -> Result<(), Failure>,
+    mut one: impl FnMut(u64, bool) -> Result<RunCounts, Failure>,
 ) -> io::Result<i32> {
     let mut seed = first;
     while seed < end {
         match one(seed, seed < check_end) {
-            Ok(()) => writeln!(out, "ok {seed}")?,
+            Ok(c) => writeln!(
+                out,
+                "ok {seed} {} {}",
+                c.durable_puts_ok, c.durable_puts_ok_after_reopen
+            )?,
             Err(f) => {
                 let lines = report_lines(&f);
                 writeln!(out, "fail {seed} {}", lines.len())?;
@@ -645,7 +718,7 @@ fn run_worker(
 /// What a worker reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Msg {
-    Ok(u64),
+    Ok(u64, RunCounts),
     Fail(u64, Vec<String>),
     /// Its stdout closed.
     Eof,
@@ -653,21 +726,39 @@ enum Msg {
     Garbled(String),
 }
 
-/// Parses the line after which a worker report starts: `ok <seed>` gives
-/// `(seed, None)`, `fail <seed> <n>` gives `(seed, Some(n))`.
-fn parse_worker_line(line: &str) -> Option<(u64, Option<usize>)> {
+/// Header line a worker writes for one seed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerLine {
+    Ok(u64, RunCounts),
+    Fail(u64, usize),
+}
+
+/// Parses the line a worker writes for one seed:
+/// `ok <seed> <durable_puts_ok> <durable_puts_ok_after_reopen>`,
+/// or `fail <seed> <n>`.
+fn parse_worker_line(line: &str) -> Option<WorkerLine> {
     let mut fields = line.split(' ');
     let kind = fields.next()?;
     let seed = fields.next()?.parse::<u64>().ok()?;
-    let n = match kind {
-        "ok" => None,
-        "fail" => Some(fields.next()?.parse::<usize>().ok()?),
+    let parsed = match kind {
+        "ok" => {
+            let durable_puts_ok = fields.next()?.parse::<u64>().ok()?;
+            let durable_puts_ok_after_reopen = fields.next()?.parse::<u64>().ok()?;
+            WorkerLine::Ok(
+                seed,
+                RunCounts {
+                    durable_puts_ok,
+                    durable_puts_ok_after_reopen,
+                },
+            )
+        }
+        "fail" => WorkerLine::Fail(seed, fields.next()?.parse::<usize>().ok()?),
         _ => return None,
     };
     if fields.next().is_some() {
         return None;
     }
-    Some((seed, n))
+    Some(parsed)
 }
 
 /// Reads the messages of one worker until its stdout closes.
@@ -675,8 +766,8 @@ fn read_worker(stdout: impl io::Read, k: usize, tx: mpsc::Sender<(usize, Msg)>) 
     let mut lines = BufReader::new(stdout).lines();
     while let Some(Ok(line)) = lines.next() {
         let msg = match parse_worker_line(&line) {
-            Some((seed, None)) => Msg::Ok(seed),
-            Some((seed, Some(n))) => {
+            Some(WorkerLine::Ok(seed, counts)) => Msg::Ok(seed, counts),
+            Some(WorkerLine::Fail(seed, n)) => {
                 let report: Vec<String> = lines.by_ref().take(n).map_while(Result::ok).collect();
                 if report.len() == n {
                     Msg::Fail(seed, report)
@@ -703,7 +794,7 @@ struct Worker {
 }
 
 /// Runs the seeds `first..end` on `workers` worker processes; returns the
-/// report of the smallest failing seed.
+/// summed counts when all pass, or the report of the smallest failing seed.
 fn run_workers(
     sc: &Scenario,
     first: u64,
@@ -711,7 +802,7 @@ fn run_workers(
     check_end: u64,
     workers: u64,
     out: &mut dyn Write,
-) -> io::Result<Option<Vec<String>>> {
+) -> io::Result<Result<RunCounts, Vec<String>>> {
     let exe = std::env::current_exe()?;
     let started = Instant::now();
     let total = end - first;
@@ -757,6 +848,7 @@ fn run_workers(
 
     // (seed, report) of the smallest failure so far.
     let mut best: Option<(u64, Vec<String>)> = None;
+    let mut counts = RunCounts::default();
     let mut done: u64 = 0;
     while pool.iter().any(|w| !w.eof) {
         let Ok((k, msg)) = rx.recv() else {
@@ -767,14 +859,15 @@ fn run_workers(
             continue;
         }
         match msg {
-            Msg::Ok(seed) | Msg::Fail(seed, _) if w.next != Some(seed) => {
+            Msg::Ok(seed, _) | Msg::Fail(seed, _) if w.next != Some(seed) => {
                 kill_all(&mut pool);
                 return Err(io::Error::other(format!(
                     "worker {k} reported seed {seed}, expected {:?}",
                     pool[k].next
                 )));
             }
-            Msg::Ok(seed) => {
+            Msg::Ok(seed, seed_counts) => {
+                counts.add(seed_counts);
                 w.next = seed.checked_add(workers).filter(|&s| s < end);
                 done += 1;
                 if done.is_multiple_of(PROGRESS_EVERY) {
@@ -831,7 +924,10 @@ fn run_workers(
             "workers reported {done} of {total} seeds"
         )));
     }
-    Ok(best.map(|(_, report)| report))
+    Ok(match best {
+        None => Ok(counts),
+        Some((_, report)) => Err(report),
+    })
 }
 
 fn offer(best: &mut Option<(u64, Vec<String>)>, seed: u64, report: Vec<String>) {
@@ -899,7 +995,7 @@ fn catch<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 }
 
 /// Runs one seed, twice when `double`; a panic is a failure with `PANIC`.
-fn run_one(sc: &Scenario, seed: u64, double: bool) -> Result<(), Failure> {
+fn run_one(sc: &Scenario, seed: u64, double: bool) -> Result<RunCounts, Failure> {
     run_guarded(
         sc,
         seed,
@@ -907,7 +1003,7 @@ fn run_one(sc: &Scenario, seed: u64, double: bool) -> Result<(), Failure> {
             if double {
                 check_seed(sc, seed)
             } else {
-                run_seed(sc, seed).map(|_| ())
+                run_seed(sc, seed).map(|(_, counts)| counts)
             }
         },
         |msg| locate_panic(sc, seed, msg),
@@ -915,12 +1011,12 @@ fn run_one(sc: &Scenario, seed: u64, double: bool) -> Result<(), Failure> {
 }
 
 /// Runs `f`; on a panic, `locate` builds the failure from the panic message.
-fn run_guarded(
+fn run_guarded<T>(
     sc: &Scenario,
     seed: u64,
-    f: impl FnOnce() -> Result<(), Failure>,
+    f: impl FnOnce() -> Result<T, Failure>,
     locate: impl FnOnce(String) -> Option<Failure>,
-) -> Result<(), Failure> {
+) -> Result<T, Failure> {
     match catch(f) {
         Ok(result) => result,
         Err(msg) => {
@@ -1093,8 +1189,10 @@ impl<M: Machine> Machine for PanicGuard<M> {
 #[cfg(test)]
 mod tests {
     use emberkv_core::api::{Op, Response};
+    use emberkv_core::types::Class;
 
     use super::*;
+    use crate::runner::check_pair;
     use crate::scenario::Chance;
 
     fn args(s: &str) -> Vec<String> {
@@ -1274,10 +1372,19 @@ mod tests {
         let mut out = Vec::new();
         let got = run_in_process(first, end, check_end(first, end), 1, &mut out, |s, d| {
             calls.push((s, d));
-            Ok(())
+            Ok(RunCounts {
+                durable_puts_ok: 2,
+                durable_puts_ok_after_reopen: 1,
+            })
         })
         .expect("io");
-        assert!(got.is_none());
+        assert_eq!(
+            got,
+            Ok(RunCounts {
+                durable_puts_ok: 2 * 2003,
+                durable_puts_ok_after_reopen: 2003,
+            })
+        );
         let expect: Vec<(u64, bool)> = (first..end).map(|s| (s, s < first + 1000)).collect();
         assert_eq!(calls, expect);
         let text = String::from_utf8(out).expect("utf-8");
@@ -1301,11 +1408,11 @@ mod tests {
             if s == 17 || s == 30 {
                 Err(failure(s, "INV-1"))
             } else {
-                Ok(())
+                Ok(RunCounts::default())
             }
         })
         .expect("io");
-        assert_eq!(got.map(|f| f.seed), Some(17));
+        assert_eq!(got.err().map(|f| f.seed), Some(17));
         assert_eq!(ran, (0..=17).collect::<Vec<_>>());
     }
 
@@ -1320,7 +1427,10 @@ mod tests {
             if s == 15 {
                 Err(failure(s, "INV-2"))
             } else {
-                Ok(())
+                Ok(RunCounts {
+                    durable_puts_ok: s * 10,
+                    durable_puts_ok_after_reopen: s,
+                })
             }
         })
         .expect("io");
@@ -1332,9 +1442,9 @@ mod tests {
         let text = String::from_utf8(out).expect("utf-8");
         let report = report_lines(&failure(15, "INV-2"));
         let mut expect = vec![
-            "ok 3".to_string(),
-            "ok 7".to_string(),
-            "ok 11".to_string(),
+            "ok 3 30 3".to_string(),
+            "ok 7 70 7".to_string(),
+            "ok 11 110 11".to_string(),
             format!("fail 15 {}", report.len()),
         ];
         expect.extend(report.clone());
@@ -1344,28 +1454,64 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         read_worker(text.as_bytes(), 2, tx);
         let msgs: Vec<(usize, Msg)> = rx.iter().collect();
+        let c = |s: u64| RunCounts {
+            durable_puts_ok: s * 10,
+            durable_puts_ok_after_reopen: s,
+        };
         assert_eq!(
             msgs,
             vec![
-                (2, Msg::Ok(3)),
-                (2, Msg::Ok(7)),
-                (2, Msg::Ok(11)),
+                (2, Msg::Ok(3, c(3))),
+                (2, Msg::Ok(7, c(7))),
+                (2, Msg::Ok(11, c(11))),
                 (2, Msg::Fail(15, report)),
                 (2, Msg::Eof),
             ]
         );
 
         let mut out = Vec::new();
-        let code = run_worker(0, 3, 1, 0, &mut out, |_, _| Ok(())).expect("io");
+        let code = run_worker(0, 3, 1, 0, &mut out, |s, _| {
+            Ok(RunCounts {
+                durable_puts_ok: s,
+                durable_puts_ok_after_reopen: 0,
+            })
+        })
+        .expect("io");
         assert_eq!(code, EXIT_PASS);
-        assert_eq!(String::from_utf8(out).expect("utf-8"), "ok 0\nok 1\nok 2\n");
+        assert_eq!(
+            String::from_utf8(out).expect("utf-8"),
+            "ok 0 0 0\nok 1 1 0\nok 2 2 0\n"
+        );
     }
 
     #[test]
     fn worker_lines() {
-        assert_eq!(parse_worker_line("ok 12"), Some((12, None)));
-        assert_eq!(parse_worker_line("fail 12 51"), Some((12, Some(51))));
-        for bad in ["", "ok", "ok x", "ok 1 2", "fail 1", "fail 1 2 3", "PASS 3"] {
+        assert_eq!(
+            parse_worker_line("ok 12 34 5"),
+            Some(WorkerLine::Ok(
+                12,
+                RunCounts {
+                    durable_puts_ok: 34,
+                    durable_puts_ok_after_reopen: 5,
+                }
+            ))
+        );
+        assert_eq!(
+            parse_worker_line("fail 12 51"),
+            Some(WorkerLine::Fail(12, 51))
+        );
+        for bad in [
+            "",
+            "ok",
+            "ok 12",
+            "ok 12 34",
+            "ok x 1 2",
+            "ok 1 2 x",
+            "ok 1 2 3 4",
+            "fail 1",
+            "fail 1 2 3",
+            "PASS 3",
+        ] {
             assert_eq!(parse_worker_line(bad), None, "{bad}");
         }
         // A cut report is garbled.
@@ -1394,7 +1540,7 @@ mod tests {
         let got = run_list(&runs, |s, seed| {
             ran.push(seed);
             if seed == 1 {
-                return Ok(());
+                return Ok(RunCounts::default());
             }
             Err(Failure {
                 scenario: s.name.to_string(),
@@ -1402,9 +1548,18 @@ mod tests {
             })
         });
         assert_eq!(ran, vec![9, 4, 2, 2, 1]);
-        let got = got.expect("fails");
+        let got = got.expect_err("fails");
         assert_eq!((got.seed, got.scenario.as_str()), (2, "toy-StaleRead"));
-        assert!(run_list(&runs, |_, _| Ok(())).is_none());
+        assert_eq!(
+            run_list(&runs, |_, seed| Ok(RunCounts {
+                durable_puts_ok: seed,
+                durable_puts_ok_after_reopen: 1,
+            })),
+            Ok(RunCounts {
+                durable_puts_ok: 18,
+                durable_puts_ok_after_reopen: 5,
+            })
+        );
     }
 
     // A panic is caught, quietly, with its message and location.
@@ -1429,19 +1584,34 @@ mod tests {
     #[test]
     fn panic_without_location_is_panic() {
         let sc = toy();
-        let got = run_guarded(&sc, 33, || panic!("lost"), |_| None).expect_err("fails");
+        let got = run_guarded(
+            &sc,
+            33,
+            || -> Result<(), Failure> { panic!("lost") },
+            |_| None,
+        )
+        .expect_err("fails");
         assert_eq!(got.violation.inv, PANIC);
         assert_eq!((got.seed, got.scenario.as_str(), got.step), (33, "toy", 0));
         assert!(got.violation.detail.contains("lost"), "{got:?}");
         assert!(got.trace.is_empty());
         // A panic while locating is caught too.
-        let got = run_guarded(&sc, 3, || panic!("a"), |_| panic!("b")).expect_err("fails");
+        let got = run_guarded(
+            &sc,
+            3,
+            || -> Result<(), Failure> { panic!("a") },
+            |_| panic!("b"),
+        )
+        .expect_err("fails");
         assert_eq!(got.violation.inv, PANIC);
         assert!(got.violation.detail.contains('a'), "{got:?}");
         // No panic: the result goes through.
         assert_eq!(run_guarded(&sc, 3, || Ok(()), |_| None), Ok(()));
         let f = failure(3, "INV-4");
-        assert_eq!(run_guarded(&sc, 3, || Err(f.clone()), |_| None), Err(f));
+        assert_eq!(
+            run_guarded(&sc, 3, || Err::<(), _>(f.clone()), |_| None),
+            Err(f)
+        );
     }
 
     /// Replies `Stats` to every request; panics on request number `panic_at`.
@@ -1638,7 +1808,12 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run_with(&args("--seed 3 --steps 300"), &mut out, &mut err);
         assert_eq!(code, EXIT_PASS);
-        assert_eq!(String::from_utf8(out).expect("utf-8"), "PASS 1\n");
+        let text = String::from_utf8(out).expect("utf-8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].starts_with("durable puts ok: "), "{text}");
+        assert!(lines[0].contains(", after a reopen: "), "{text}");
+        assert_eq!(lines[1], "PASS 1");
         assert!(err.is_empty());
 
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -1647,9 +1822,200 @@ mod tests {
         let n = regressions::load(&regressions::default_path())
             .expect("parses")
             .len();
+        let text = String::from_utf8(out).expect("utf-8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].starts_with("durable puts ok: "), "{text}");
+        assert_eq!(lines[1], format!("PASS {n}"));
+    }
+
+    /// Wraps a real `Shard` and optionally answers `ERR_FULL` to every durable PUT.
+    struct ErrFullDurable {
+        inner: Shard,
+        refuse: bool,
+    }
+
+    impl Machine for ErrFullDurable {
+        fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>) {
+            if self.refuse && self.inner.phase() == Phase::Ready {
+                if let Event::Request {
+                    conn,
+                    req_id,
+                    op:
+                        Op::Put {
+                            class: Class::Durable,
+                            ..
+                        },
+                } = &ev
+                {
+                    out.push(Action::Reply {
+                        conn: *conn,
+                        req_id: *req_id,
+                        resp: Response::ErrFull,
+                    });
+                    return;
+                }
+            }
+            self.inner.handle(now, ev, out);
+        }
+
+        fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
+            self.inner.tick(now, out);
+        }
+
+        fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String> {
+            self.inner.check_invariants(disk)
+        }
+
+        fn check_quick(&self, disk: &dyn DiskView) -> Result<(), String> {
+            self.inner.check_quick(disk)
+        }
+
+        fn phase(&self) -> Phase {
+            self.inner.phase()
+        }
+    }
+
+    /// Short `durable-basic` scenario that still sends durable PUTs and reopens
+    /// the machine, so 100 seeds run quickly with the real shard.
+    fn short_durable_sc() -> Scenario {
+        let mut sc = default_scenario();
+        sc.steps = 600;
+        sc.bad_cmd = Chance::NEVER;
+        if let Some(d) = sc.durable.as_mut() {
+            d.crashes_min = 1;
+            d.crashes_max = 1;
+            d.straddle = Chance::NEVER;
+            d.double = Chance::NEVER;
+            d.small_ssd_pct = 0;
+        }
+        assert!(sc.checks_durable_puts());
+        sc
+    }
+
+    /// Runs `first..end` with `ErrFullDurable` wrapping the real `Shard`:
+    /// `refuse_from_open` is the opening number (0 = from start, 1 = after
+    /// first reopen, `u32::MAX` = never) from which durable PUTs get `ERR_FULL`.
+    fn run_shard_err_full(
+        sc: &Scenario,
+        first: u64,
+        end: u64,
+        refuse_from_open: u32,
+    ) -> (i32, String) {
+        let cfg = sc.shard_config().expect("real shard");
+        let mut out = Vec::new();
+        let code = run_seeds_in_process(sc, first, end, &mut out, |seed, double| {
+            let make = || {
+                let cfg = cfg.clone();
+                let mut opens = 0u32;
+                Runner::new(sc, seed, move |now, out| {
+                    let refuse = opens >= refuse_from_open;
+                    opens += 1;
+                    ErrFullDurable {
+                        inner: Shard::open(cfg.clone(), now, out),
+                        refuse,
+                    }
+                })
+            };
+            if double {
+                check_pair(make(), make())
+            } else {
+                let mut r = make();
+                r.run().map(|_| r.counts())
+            }
+        })
+        .expect("io");
+        (code, String::from_utf8(out).expect("utf-8"))
+    }
+
+    // Finding 4 of review-T-3.5: a shard that answers ERR_FULL to every durable
+    // PUT passes every individual seed, yet fails a 100-seed run.
+    #[test]
+    fn err_full_on_every_durable_put_fails_100_seed_run() {
+        let sc = short_durable_sc();
+        let (code, text) = run_shard_err_full(&sc, 0, MIN_DURABLE_CHECK_SEEDS, 0);
+        assert_eq!(code, EXIT_FAIL, "{text}");
+        assert!(text.contains("FAIL "), "{text}");
+        assert!(
+            text.contains("durable puts ok: 0, after a reopen: 0"),
+            "{text}"
+        );
+        assert!(!text.contains("PASS"), "{text}");
+    }
+
+    // Answering ERR_FULL to durable PUTs only after the first reopen fails too.
+    #[test]
+    fn err_full_after_first_reopen_fails_100_seed_run() {
+        let sc = short_durable_sc();
+        let (code, text) = run_shard_err_full(&sc, 0, MIN_DURABLE_CHECK_SEEDS, 1);
+        assert_eq!(code, EXIT_FAIL, "{text}");
+        assert!(text.contains("FAIL "), "{text}");
+        assert!(text.contains(", after a reopen: 0"), "{text}");
+        assert!(!text.contains("durable puts ok: 0,"), "{text}");
+        assert!(!text.contains("PASS"), "{text}");
+    }
+
+    // The real core passes a 100-seed durable run with both counts non-zero.
+    #[test]
+    fn real_shard_passes_100_seed_durable_run() {
+        let sc = short_durable_sc();
+        let (code, text) = run_shard_err_full(&sc, 0, MIN_DURABLE_CHECK_SEEDS, u32::MAX);
+        assert_eq!(code, EXIT_PASS, "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let (total, after) = parse_counts_line(lines[0]).expect("counts line");
+        assert!(total > 0 && after > 0 && total >= after, "{text}");
+        assert_eq!(lines[1], format!("PASS {MIN_DURABLE_CHECK_SEEDS}"));
+    }
+
+    // Fewer than 100 seeds, non-durable scenarios, and seed failures are handled
+    // according to docs/sim.md section 7.
+    #[test]
+    fn short_runs_non_durable_scenarios_and_seed_failures() {
+        let sc = short_durable_sc();
+        // Fewer than 100 seeds: zero counts do not fail.
+        let (code, text) = run_shard_err_full(&sc, 0, 5, 0);
+        assert_eq!(code, EXIT_PASS, "{text}");
+        assert_eq!(text, "durable puts ok: 0, after a reopen: 0\nPASS 5\n");
+
+        // Boundary 99 vs 100 seeds via finish_seeds.
+        let mut out = Vec::new();
+        let code = finish_seeds(&mut out, &sc, 99, Ok(RunCounts::default())).expect("io");
+        assert_eq!(code, EXIT_PASS);
         assert_eq!(
             String::from_utf8(out).expect("utf-8"),
-            format!("PASS {n}\n")
+            "durable puts ok: 0, after a reopen: 0\nPASS 99\n"
         );
+
+        // Scenario without durable commands: 100 seeds with 0 counts passes.
+        let cache = scenario("cache-ram").expect("exists");
+        let mut out = Vec::new();
+        let code = finish_seeds(&mut out, &cache, 100, Ok(RunCounts::default())).expect("io");
+        assert_eq!(code, EXIT_PASS);
+        assert_eq!(
+            String::from_utf8(out).expect("utf-8"),
+            "durable puts ok: 0, after a reopen: 0\nPASS 100\n"
+        );
+
+        // A failure found in a seed is still reported first.
+        let mut out = Vec::new();
+        let code = run_seeds_in_process(&sc, 0, 100, &mut out, |seed, _| {
+            if seed == 5 {
+                Err(failure(5, "INV-1"))
+            } else {
+                Ok(RunCounts::default())
+            }
+        })
+        .expect("io");
+        assert_eq!(code, EXIT_FAIL);
+        let text = String::from_utf8(out).expect("utf-8");
+        assert!(text.starts_with("FAIL seed=5 "), "{text}");
+        assert!(!text.contains("durable puts ok:"), "{text}");
+    }
+
+    fn parse_counts_line(line: &str) -> Option<(u64, u64)> {
+        let rest = line.strip_prefix("durable puts ok: ")?;
+        let (a, b) = rest.split_once(", after a reopen: ")?;
+        Some((a.parse().ok()?, b.parse().ok()?))
     }
 }

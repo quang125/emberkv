@@ -1,135 +1,135 @@
-# Mẫu tài liệu
+# Document templates
 
-Chép mẫu, điền vào, không đổi tên các mục.
+Copy the template, fill it in, do not rename the sections.
 
-## Mẫu việc (trong spec chặng)
-
-```
-### T-N.x <tên việc>
-
-- **Mục tiêu:** một câu.
-- **Đọc trước:** các mục tài liệu, ví dụ `formats.md` mục 3, `architecture.md` mục 6.
-- **Chạm file:** danh sách file hoặc thư mục. Ngoài danh sách này và ngoài danh sách "Luôn thuộc phạm vi" ở `AGENTS.md` là ngoài phạm vi.
-- **Hợp đồng:** kiểu dữ liệu và chữ ký hàm công khai mà việc phải tạo ra.
-- **Nghiệm thu:** danh sách đánh số. Mỗi dòng là một điều kiểm được bằng test hoặc bằng lệnh.
-- **Bất biến liên quan:** INV-a, INV-b.
-- **Review:** bắt buộc | không cần.
-- **Phụ thuộc:** các việc phải xong trước.
-```
-
-## Mẫu spec chặng
+## Task template (in the stage spec)
 
 ```
-# Chặng N: <tên>
+### T-N.x <task name>
 
-Trạng thái spec: NHÁP | ĐÃ DUYỆT
-
-## Mục tiêu
-Một đoạn: sau chặng này có gì chạy được mà trước đó chưa có.
-
-## Phạm vi
-- Làm: ...
-- Không làm: ...
-
-## Việc
-(các việc theo mẫu việc)
-
-## Cổng chặng
-- `scripts/check.sh` in `CHECK OK`.
-- `scripts/sim.sh full` qua với các dòng dưới.
-- sim-full: <số seed> <kịch bản>
-- `scripts/mutants.sh <T-N.x>` in `MUTANTS OK <n>/<n>` (nếu chặng có lỗi cấy).
-- Phép đo Hn đã chạy và có trong báo cáo đóng chặng (ngưỡng ...).
-- Review <các việc ghi "bắt buộc"> đạt.
-
-## Rủi ro và điều cần người quyết
+- **Goal:** one sentence.
+- **Read first:** document sections, for example `formats.md` section 3, `architecture.md` section 6.
+- **Files touched:** list of files or directories. Anything outside this list and outside the "Always in scope" list in `AGENTS.md` is out of scope.
+- **Contract:** the data types and public function signatures that the task must produce.
+- **Acceptance:** a numbered list. Each line is something checkable by a test or a command.
+- **Invariants:** INV-a, INV-b.
+- **Review:** required | not needed.
+- **Depends on:** the tasks that must be done first.
 ```
 
-## Mẫu quyết định
+## Stage spec template
 
 ```
-## D-n: <tiêu đề>
+# Stage N: <name>
 
-- **Trạng thái:** ĐỀ XUẤT | ĐÃ DUYỆT | BÁC
-- **Ngày:** YYYY-MM-DD
-- **Bối cảnh:** điều gì buộc phải chọn.
-- **Phương án:** A, B, ... (có cả "giữ nguyên").
-- **Chọn:** phương án nào và vì sao.
-- **Cái giá:** điều mất đi khi chọn như vậy.
-- **Ảnh hưởng:** tài liệu, bất biến, việc bị đổi.
+Spec status: DRAFT | APPROVED
+
+## Goal
+One paragraph: what runs after this stage that did not exist before.
+
+## Scope
+- In: ...
+- Out: ...
+
+## Tasks
+(the tasks, using the task template)
+
+## Stage gates
+- `scripts/check.sh` prints `CHECK OK`.
+- `scripts/sim.sh full` passes with the lines below.
+- sim-full: <number of seeds> <scenario>
+- `scripts/mutants.sh <T-N.x>` prints `MUTANTS OK <n>/<n>` (if the stage has planted bugs).
+- The measurement Hn has been run and is in the stage closing report (threshold ...).
+- Review of <the tasks marked "required"> passes.
+
+## Risks and decisions for the human
 ```
 
-D-1 đến D-19 được viết gọn lúc lập gói. Quyết định mới phải đủ mọi trường.
-
-## Mẫu bug
+## Decision template
 
 ```
-# BUG-n: <tiêu đề>
+## D-n: <title>
 
-- **Trạng thái:** MỞ | ĐÃ SỬA
-- **Mức:** CHẶN | THƯỜNG
-- **Phát hiện bởi:** mô phỏng (seed ...) | test | người
-- **Hiện tượng:** điều quan sát được.
-- **Tái hiện:** lệnh hoặc tên test.
-- **Bất biến bị vi phạm:** INV-n.
-- **Nguyên nhân gốc:** vì sao xảy ra, không chỉ ở đâu.
-- **Cách sửa:** tóm tắt. Commit sửa mang tiền tố `BUG-n:`.
-- **Test hồi quy:** tên test hoặc dòng trong regressions.txt.
+- **Status:** PROPOSED | APPROVED | REJECTED
+- **Date:** YYYY-MM-DD
+- **Context:** what forces a choice.
+- **Options:** A, B, ... (including "keep as is").
+- **Choice:** which option and why.
+- **Cost:** what is lost by choosing it.
+- **Affects:** documents, invariants, tasks that change.
 ```
 
-## Mẫu báo cáo review
+D-1 to D-19 were written briefly when the package was assembled. A new decision must have every field.
+
+## Bug template
+
+```
+# BUG-n: <title>
+
+- **Status:** OPEN | FIXED
+- **Level:** BLOCKER | NORMAL
+- **Found by:** simulation (seed ...) | test | the human
+- **Symptom:** what was observed.
+- **Reproduction:** a command or a test name.
+- **Invariant violated:** INV-n.
+- **Root cause:** why it happens, not only where.
+- **Fix:** a summary. The fix commit carries the prefix `BUG-n:`.
+- **Regression test:** a test name or a line in regressions.txt.
+```
+
+## Review report template
 
 ```
 # Review T-N.x
 
-- **Commit:** <hash, tìm bằng `git log --oneline --grep='^T-N.x:'`>
-- **Cổng chạy lại:** check.sh: qua | trượt. sim quick: qua | trượt.
-- **Kết luận:** ĐẠT | CHẶN
+- **Commit:** <hash, found with `git log --oneline --grep='^T-N.x:'`>
+- **Gates rerun:** check.sh: passed | failed. sim quick: passed | failed.
+- **Verdict:** PASS | BLOCK
 
-## Phát hiện
-| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+## Findings
+| # | Level (BLOCKER, SHOULD FIX, NOTE) | File:line | Problem | How to reproduce |
 |---|---|---|---|---|
 
-## Đã kiểm những gì
-Danh sách ngắn: bất biến nào, đường chạy nào, tiêu chí nghiệm thu nào.
+## What was checked
+A short list: which invariants, which paths, which acceptance criteria.
 
-## Chưa kiểm được
-Điều gì nằm ngoài khả năng kiểm của phiên này.
+## Not checked
+What lies beyond what this session could check.
 ```
 
-Lần review lại ghi tiếp vào cuối cùng file đó, dưới tiêu đề `## Review lại lần <k>`, với cùng các trường. Nó chỉ soát các commit có sau lần review trước.
+A re-review is appended at the very end of that file, under the heading `## Re-review <k>`, with the same fields. It examines only the commits made after the previous review.
 
-## Mẫu báo cáo đóng chặng
+## Stage closing report template
 
 ```
-# Đóng chặng N
+# Closing stage N
 
-- **Commit cuối:** <hash>
-- **Ngày:** YYYY-MM-DD
+- **Last commit:** <hash>
+- **Date:** YYYY-MM-DD
 
-## Việc
-| Việc | Commit | Review |
+## Tasks
+| Task | Commit | Review |
 |---|---|---|
 
-## Cổng
-| Cổng | Lệnh | Kết quả (dòng cuối của lệnh) |
+## Gates
+| Gate | Command | Result (last line of the command) |
 |---|---|---|
 
-## Phép đo
-| Giả thuyết | Ngưỡng | Đo được | Máy và cấu hình | Kết quả | Quyết định của người |
+## Measurements
+| Hypothesis | Threshold | Measured | Machine and configuration | Result | The human's decision |
 |---|---|---|---|---|---|
 
-Cột "Kết quả" nhận một trong ba giá trị: `ĐẠT`, `TRƯỢT`, `CHƯA KẾT LUẬN` (kèm lý do). Cột cuối: chấp nhận, hoặc số `D-n` được mở.
+The "Result" column takes one of three values: `MET`, `MISSED`, `INCONCLUSIVE` (with the reason). The last column: accepted, or the number of the `D-n` that was opened.
 
-## Lệch so với tài liệu
-Mỗi dòng: chỗ lệch, D-n tương ứng. Chỗ lệch chưa có D-n phải được xử lý trước khi đóng.
+## Deviations from the documents
+Each line: the deviation, and its D-n. A deviation with no D-n must be dealt with before closing.
 
-## Bug của chặng
-| Bug | Trạng thái | Bất biến |
+## Bugs of the stage
+| Bug | Status | Invariant |
 |---|---|---|
 
-## File lõi nên đọc lại
-Tối đa 5 file. Mỗi file một câu về điều cần hiểu.
+## Core files to reread
+At most 5 files. One sentence per file about what to understand.
 
-## Điều mang sang chặng sau
+## Carried to the next stage
 ```

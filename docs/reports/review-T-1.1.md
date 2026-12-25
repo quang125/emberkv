@@ -1,23 +1,23 @@
 # Review T-1.1
 
 - **Commit:** `ca40d8abe58c189533f74afccc6f10b1de0df6db`
-- **Cổng chạy lại:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` và `scripts/lint-core.sh` đều qua. `cargo +nightly miri test -p emberkv-buf` qua 6/6 test.
-- **Kết luận:** **ĐẠT**
+- **Gates rerun:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` and `scripts/lint-core.sh` all pass. `cargo +nightly miri test -p emberkv-buf` passes 6/6 tests.
+- **Verdict:** **PASS**
 
-## Phát hiện
+## Findings
 
-| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+| # | Level (BLOCKER, SHOULD FIX, NOTE) | File:line | Problem | How to reproduce |
 |---|---|---|---|---|
-| 1 | NÊN SỬA | [crates/emberkv-buf/src/lib.rs:148](crates/emberkv-buf/src/lib.rs:148) | Test căn lề dùng chính `ALIGN` làm số chia, nên có thể bỏ lọt thay đổi làm mất yêu cầu căn 4096 byte. | Trên bản sao trong `/tmp`, đổi `ALIGN` thành `2048`. `cargo test -p emberkv-buf` vẫn qua 6/6. |
-| 2 | NÊN SỬA | [crates/emberkv-buf/src/lib.rs:223](crates/emberkv-buf/src/lib.rs:223) | Test `Debug` dò chuỗi `ff5a`, nên bỏ lọt trường hợp byte thứ 17 được in ở một trường riêng. | Trên bản sao trong `/tmp`, thêm trường `extra` hiển thị `all[16..17]` vào `Debug`. Chuỗi in thêm `extra: 5a` và cả sáu test vẫn qua. |
+| 1 | SHOULD FIX | [crates/emberkv-buf/src/lib.rs:148](crates/emberkv-buf/src/lib.rs:148) | The alignment test uses `ALIGN` itself as the divisor, so a change that breaks the 4096-byte alignment requirement could slip through. | On a copy in `/tmp`, change `ALIGN` to `2048`. `cargo test -p emberkv-buf` still passes 6/6. |
+| 2 | SHOULD FIX | [crates/emberkv-buf/src/lib.rs:223](crates/emberkv-buf/src/lib.rs:223) | The `Debug` test searches for the string `ff5a`, so it can miss the case where byte 17 is printed in a separate field. | On a copy in `/tmp`, add an `extra` field that shows `all[16..17]` in `Debug`. The output gains `extra: 5a` and all six tests still pass. |
 
-## Đã kiểm những gì
+## What was checked
 
-- Soát cả bốn khối `unsafe` và chú thích `// SAFETY:`. `Layout` kiểm kích thước trước khi cấp phát, hai hàm tạo slice dùng đúng độ dài và mượn theo vòng đời của chủ sở hữu, `Clone` cấp phát vùng riêng, và `Drop` giải phóng bằng đúng `Layout` ban đầu. Miri không báo hành vi không xác định hay rò rỉ trên sáu test.
-- Đối chiếu API với hợp đồng T-1.1, `architecture.md` mục 3 và 4.1, `formats.md` mục 1. Kiểm đủ sáu tiêu chí nghiệm thu, gồm cả trường hợp độ dài là bội của `ALIGN` nhưng vượt giới hạn `Layout`. Không thấy đường tràn số hay `panic` do độ dài đầu vào.
-- Ghi và đọc lại đúng dữ liệu qua tệp mở với `O_DIRECT` ở ba kích thước 4096, 8192 và 1 048 576 byte. Các phép thử chạy trên bản sao commit trong `/tmp`.
+- Reviewed all four `unsafe` blocks and their `// SAFETY:` comments. `Layout` checks the size before allocating, the two slice constructors use the correct length and borrow for the owner's lifetime, `Clone` allocates its own region, and `Drop` frees with the original `Layout`. Miri reports no undefined behavior or leaks across the six tests.
+- Checked the API against the T-1.1 contract, `architecture.md` sections 3 and 4.1, and `formats.md` section 1. Checked all six acceptance criteria, including the case where the length is a multiple of `ALIGN` but exceeds the `Layout` limit. Found no overflow path or `panic` caused by the input length.
+- Wrote and read back the data correctly through a file opened with `O_DIRECT` at three sizes: 4096, 8192 and 1,048,576 bytes. These tests ran on a copy of the commit in `/tmp`.
 
-## Chưa kiểm được
+## Not checked
 
-- Nhánh này chưa có `scripts/check.sh` và `scripts/sim.sh`, nên chưa chạy được hai script. Bốn lệnh thay thế đã qua như ghi ở trên.
-- Nhánh xử lý khi bộ cấp phát hết bộ nhớ chỉ được soát tĩnh.
+- This branch does not have `scripts/check.sh` and `scripts/sim.sh` yet, so the two scripts could not be run. The four replacement commands passed, as noted above.
+- The out-of-memory path in the allocator was checked only by reading the code.
