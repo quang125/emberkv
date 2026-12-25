@@ -7,12 +7,14 @@
 //! - INV-7: every slot points at a valid record, in a segment that is not
 //!   `Free` or `Reserved`, whose key hashes to the slot's bucket, tag and group;
 //! - INV-8: no two slots point at records of the same (group, key);
-//! - INV-15: the RAM segments in use do not exceed `ram_segs`.
+//! - INV-15: the RAM segments in use, counted from the segment table, are each in
+//!   exactly one place (open, queued, walked or parked), match the counter, and
+//!   do not exceed `ram_segs`.
 //!
 //! Every error string starts with the id of the invariant, as `INV-7: ...`.
 //! Whatever structural invariant a later stage adds goes into both checks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::DiskView;
 use crate::consts::{KEY_MAX, KEY_MIN, REC_ALIGN, REC_HDR, SEG_SIZE, VAL_MAX};
@@ -20,7 +22,7 @@ use crate::ops::key_hash_of;
 use crate::record::encoded_len;
 use crate::segtab::{SegImage, SegState};
 use crate::shard::Shard;
-use crate::types::{Class, Slot};
+use crate::types::{Class, SegId, Slot, Stream};
 
 // ---------------------------------------------------------------------------
 // Record header, as `check_quick` reads it (`docs/formats.md` section 6)
@@ -76,17 +78,129 @@ pub fn check_quick(shard: &Shard, _disk: &dyn DiskView) -> Result<(), String> {
 
 fn check(shard: &Shard, depth: Depth) -> Result<(), String> {
     check_ram_budget(shard)?;
-    check_slots(shard, depth)
+    check_slots(shard, depth)?;
+    check_ram_places(shard)
 }
 
-/// INV-15.
+/// INV-15, counted as `docs/architecture.md` section 8.1 says: the RAM
+/// segments really in use are the entries of the segment table, and each one is
+/// in exactly one place (the open `RAM_NEW` or `RAM_HOT` segment, a queue of
+/// sealed segments, the segment eviction is walking, or a parked one). Their
+/// number is the counter `ram_used` and is at most `ram_segs`. An id in a
+/// queue whose segment is free (freed twice), a segment in two places, and a
+/// segment in use that is nowhere (leaked) are errors.
 fn check_ram_budget(shard: &Shard) -> Result<(), String> {
-    let used = shard.segs.ram_used();
-    if used > shard.cfg.ram_segs {
+    let ram_segs = shard.cfg.ram_segs;
+    let counter = shard.segs.ram_used();
+    if counter > ram_segs {
         return Err(format!(
-            "INV-15: {used} RAM segments in use, ram_segs is {}",
-            shard.cfg.ram_segs
+            "INV-15: {counter} RAM segments in use, ram_segs is {ram_segs}"
         ));
+    }
+    let in_use = shard.segs.ram_ids_in_use();
+    let real = u32::try_from(in_use.len()).unwrap_or(u32::MAX);
+    if real > ram_segs {
+        return Err(format!(
+            "INV-15: {real} RAM segments in use, ram_segs is {ram_segs}"
+        ));
+    }
+    if real != counter {
+        return Err(format!(
+            "INV-15: {real} RAM segments in the table, the counter says {counter}"
+        ));
+    }
+
+    let places = ram_places(shard);
+    let mut seen: BTreeMap<SegId, &'static str> = BTreeMap::new();
+    for &(seg, what, _) in &places {
+        if let Some(prev) = seen.insert(seg, what) {
+            return Err(format!(
+                "INV-15: segment {:#x} is in two places: {prev} and {what}",
+                seg.0
+            ));
+        }
+        if shard.segs.meta(seg).is_none() {
+            return Err(format!(
+                "INV-15: {what} holds segment {:#x}, which is free",
+                seg.0
+            ));
+        }
+    }
+    if let Some(&leak) = in_use.iter().find(|s| !seen.contains_key(s)) {
+        return Err(format!(
+            "INV-15: segment {:#x} is in use but is in no queue and is not open, walked or parked",
+            leak.0
+        ));
+    }
+    Ok(())
+}
+
+/// What a segment in a place must be: `Some((state, stream))`, or `None` for a
+/// segment eviction holds, which is `Sealed` whatever its stream.
+type Want = Option<(SegState, Stream)>;
+
+/// Every place that holds a RAM segment id: the open segments, the queues of
+/// sealed segments, the segment eviction is walking and the parked ones. The
+/// open segments are `Open`, everything else `Sealed`; the new area holds
+/// `RAM_NEW` segments and the hot area `RAM_HOT` ones (later stages add the D0
+/// images to the new area).
+fn ram_places(shard: &Shard) -> Vec<(SegId, &'static str, Want)> {
+    let mut v: Vec<(SegId, &'static str, Want)> = Vec::new();
+    if let Some(seg) = shard.open_new {
+        v.push((
+            seg,
+            "the open RAM_NEW segment",
+            Some((SegState::Open, Stream::RamNew)),
+        ));
+    }
+    if let Some(seg) = shard.open_hot {
+        v.push((
+            seg,
+            "the open RAM_HOT segment",
+            Some((SegState::Open, Stream::RamHot)),
+        ));
+    }
+    for seg in shard.new_area.ids() {
+        v.push((
+            seg,
+            "the new area",
+            Some((SegState::Sealed, Stream::RamNew)),
+        ));
+    }
+    for seg in shard.hot_area.ids() {
+        v.push((
+            seg,
+            "the hot area",
+            Some((SegState::Sealed, Stream::RamHot)),
+        ));
+    }
+    if let Some(cursor) = shard.evict.cursor.as_ref() {
+        v.push((cursor.seg, "the eviction cursor", None));
+    }
+    for parked in &shard.evict.parked {
+        v.push((parked.seg, "the parked segments", None));
+    }
+    v
+}
+
+/// INV-15, second part: each segment is in a place that fits its state and
+/// stream. Runs after the slot checks, so a slot into a segment of the wrong
+/// state is reported as INV-7 first.
+fn check_ram_places(shard: &Shard) -> Result<(), String> {
+    for (seg, what, want) in ram_places(shard) {
+        let Some(meta) = shard.segs.meta(seg) else {
+            continue; // `check_ram_budget` reported it.
+        };
+        let fits = match want {
+            Some((state, stream)) => meta.state == state && meta.stream == stream,
+            None => meta.state == SegState::Sealed,
+        };
+        if !fits {
+            return Err(format!(
+                "INV-15: {what} holds segment {:#x}, which is {:?} of stream {:?}",
+                seg.0, meta.state, meta.stream
+            ));
+        }
     }
     Ok(())
 }
@@ -385,11 +499,14 @@ mod tests {
         let (f, q) = both(&rig);
         starts_with(&f, "INV-7");
         assert_eq!(f, q);
-        // Sealed and open segments are fine.
-        for state in [SegState::Open, SegState::Sealed] {
-            rig.shard.segs.meta_mut(seg).expect("segment").state = state;
-            assert_eq!(both(&rig), (Ok(()), Ok(())), "{state:?}");
-        }
+        // Sealed and open segments are fine (a sealed one is in the new area).
+        rig.shard.segs.meta_mut(seg).expect("segment").state = SegState::Open;
+        assert_eq!(both(&rig), (Ok(()), Ok(())), "Open");
+        rig.shard.segs.meta_mut(seg).expect("segment").state = SegState::Sealed;
+        assert_eq!(rig.shard.open_new, Some(seg));
+        rig.shard.open_new = None;
+        rig.shard.new_area.push_back(seg);
+        assert_eq!(both(&rig), (Ok(()), Ok(())), "Sealed");
     }
 
     // A slot past the bytes appended to its segment, where nothing was written.
@@ -717,6 +834,90 @@ mod tests {
         let (f, q) = both(&rig);
         starts_with(&f, "INV-15");
         assert_eq!(f, q);
+    }
+
+    /// A rig whose new area holds sealed segments (large PUTs, no eviction yet).
+    fn rig_with_queue() -> Rig {
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        let mut i = 0;
+        while rig.shard.new_area.len() < 3 {
+            assert_eq!(rig.put(&key(i), &value(i, 8_000), 0), Response::Ok);
+            i += 1;
+            assert!(i < 2_000);
+        }
+        assert_eq!(both(&rig), (Ok(()), Ok(())));
+        rig
+    }
+
+    fn assert_inv_15(rig: &Rig, part: &str) {
+        let (f, q) = both(rig);
+        starts_with(&f, "INV-15");
+        assert!(f.as_ref().unwrap_err().contains(part), "{f:?}");
+        assert_eq!(f, q, "the quick check says the same");
+    }
+
+    // Planted bug: `alloc_ram` does not count the segment it hands out. The
+    // counter and `ram_segs` agree, the table does not.
+    #[test]
+    fn a_counter_below_the_segments_in_use_is_inv_15() {
+        let mut rig = rig_with_queue();
+        rig.shard.segs.skew_ram_used_for_test(-1);
+        assert_inv_15(&rig, "the counter says");
+    }
+
+    // Planted bug: `free_ram` does not count the segment it returns.
+    #[test]
+    fn a_counter_above_the_segments_in_use_is_inv_15() {
+        let mut rig = rig_with_queue();
+        let seg = rig.shard.new_area.pop_front().expect("queued");
+        rig.shard.segs.free_ram(seg);
+        rig.shard.segs.skew_ram_used_for_test(1);
+        assert_inv_15(&rig, "the counter says");
+    }
+
+    // Planted bug: the segment eviction took off the queue goes back on it
+    // after it was freed, so the queue holds the id of a free segment.
+    #[test]
+    fn a_freed_segment_left_in_a_queue_is_inv_15() {
+        let mut rig = rig_with_queue();
+        let seg = rig.shard.new_area.pop_front().expect("queued");
+        rig.shard.segs.free_ram(seg);
+        rig.shard.new_area.push_back(seg);
+        assert_inv_15(&rig, "which is free");
+        let mut rig = rig_with_queue();
+        let seg = rig.shard.new_area.pop_front().expect("queued");
+        rig.shard.segs.free_ram(seg);
+        rig.shard.new_area.push_back(seg);
+        rig.shard.hot_area.push_back(seg);
+        assert!(full(&rig).is_err());
+    }
+
+    #[test]
+    fn a_segment_in_use_that_is_nowhere_is_inv_15() {
+        let mut rig = rig_with_queue();
+        let seg = rig.shard.new_area.pop_front().expect("queued");
+        assert!(rig.shard.segs.meta(seg).is_some());
+        assert_inv_15(&rig, "is in use but is in no queue");
+    }
+
+    #[test]
+    fn a_segment_in_two_places_is_inv_15() {
+        let mut rig = rig_with_queue();
+        let seg = rig.shard.new_area.ids()[0];
+        rig.shard.new_area.push_back(seg);
+        assert_inv_15(&rig, "is in two places");
+        let mut rig = rig_with_queue();
+        let open = rig.shard.open_new.expect("open");
+        rig.shard.new_area.push_back(open);
+        assert_inv_15(&rig, "is in two places");
+    }
+
+    #[test]
+    fn a_queued_segment_of_the_wrong_state_or_stream_is_inv_15() {
+        let mut rig = rig_with_queue();
+        let seg = rig.shard.new_area.pop_front().expect("queued");
+        rig.shard.hot_area.push_back(seg);
+        assert_inv_15(&rig, "of stream");
     }
 
     // INV-15 comes first when everything is wrong, and ids are not mixed up:

@@ -12,7 +12,7 @@ use emberkv_core::types::Class;
 
 use crate::model::SIG_LEN;
 use crate::rng::Rng;
-use crate::scenario::{Chance, Scenario};
+use crate::scenario::{Chance, HotMode, Scenario};
 
 /// Hash seed of the forced tag collision table.
 pub const COLLIDE_HASH_SEED: u64 = 0x454D_4245_524B_5631;
@@ -122,6 +122,13 @@ pub struct Workload {
     conns: Vec<Conn>,
     next_conn: u64,
     next_seq: u64,
+    /// The reading mode, when this seed runs in it (`HotMode`).
+    hot: Option<HotMode>,
+    /// In that mode, the indexes of the keys last written, by class index: a
+    /// ring that grows to `HotMode::recent` and then overwrites its oldest.
+    recent: [Vec<usize>; 2],
+    /// Where the next index goes once a ring is full.
+    recent_at: [usize; 2],
 }
 
 /// Uniform draw from `lo..=hi`; `lo` when `hi <= lo`.
@@ -155,7 +162,18 @@ fn key_count(rng: &mut Rng, min: u32, max: u32) -> u32 {
 
 impl Workload {
     pub fn new(sc: &Scenario, mut rng: Rng) -> Workload {
-        let generated = key_count(&mut rng, sc.keys_min, sc.keys_per_class);
+        // The first draw of the stream, and only for a scenario with the mode:
+        // the others draw what they always drew.
+        let hot = sc.hot.filter(|h| rng.chance(u32::from(h.seed_pct), PCT));
+        let table = if sc.collide_tags {
+            (COLLIDE_SETS * COLLIDE_SET_LEN) as u32
+        } else {
+            0
+        };
+        let keys_min = hot.map_or(sc.keys_min, |h| {
+            sc.keys_min.max(h.keys_min.saturating_sub(table))
+        });
+        let generated = key_count(&mut rng, keys_min, sc.keys_per_class.max(keys_min));
         let keys = [Class::Cache, Class::Durable].map(|class| {
             let mut keys: Vec<Vec<u8>> = (0..generated)
                 .map(|i| format!("key-{i:04}").into_bytes())
@@ -191,6 +209,9 @@ impl Workload {
             conns: Vec::new(),
             next_conn: FIRST_CONN,
             next_seq: FIRST_SEQ,
+            hot,
+            recent: [Vec::new(), Vec::new()],
+            recent_at: [0, 0],
         };
         // At least one connection, so that every item has one to use.
         w.conns = (0..sc.conns.max(1)).map(|_| w.new_conn()).collect();
@@ -228,6 +249,29 @@ impl Workload {
                 bad,
             },
         )
+    }
+
+    /// The chance and longest length of a jump of `wall_s` in this seed's
+    /// mode, or `None` when the seed has no mode of its own.
+    pub fn clock_jump(&self) -> Option<(Chance, u32)> {
+        self.hot.map(|h| (h.clock_jump, h.clock_jump_max_s))
+    }
+
+    /// Notes that the key of index `ki` of `class` was written, for the GETs
+    /// of the reading mode.
+    fn written(&mut self, class: Class, ki: usize) {
+        let Some(h) = self.hot else {
+            return;
+        };
+        let c = class_index(class);
+        let cap = (h.recent as usize).max(1);
+        if self.recent[c].len() < cap {
+            self.recent[c].push(ki);
+        } else {
+            let at = self.recent_at[c] % cap;
+            self.recent[c][at] = ki;
+            self.recent_at[c] = (at + 1) % cap;
+        }
     }
 
     /// Every key of a class.
@@ -298,11 +342,22 @@ impl Workload {
         };
         let keys = &self.keys[class_index(class)];
         // A scenario has at least one key per class; a key count fits in u64.
-        let key = keys[self.rng.below(keys.len() as u64) as usize].clone();
+        let mut ki = self.rng.below(keys.len() as u64) as usize;
         let r = self.rng.below(u64::from(PCT)) as u32;
         if r < p.get_pct {
+            // The reading mode: most GETs go to a key written a moment ago.
+            if let Some(h) = self.hot {
+                let ring = &self.recent[class_index(class)];
+                if !ring.is_empty() && self.rng.chance(u32::from(h.recent_pct), PCT) {
+                    ki = ring[self.rng.below(ring.len() as u64) as usize];
+                }
+            }
+            let key = self.keys[class_index(class)][ki].clone();
             Op::Get { class, key }
         } else if r < p.get_pct + p.put_pct {
+            let key = keys[ki].clone();
+            self.written(class, ki);
+            let p = &self.params;
             let (value_min, value_max) = (p.value_min, p.value_max);
             let (ttl_pct, ttl_min, ttl_max) = (p.ttl_pct, p.ttl_min_s, p.ttl_max_s);
             let seq = self.next_seq;
@@ -331,6 +386,7 @@ impl Workload {
                 ttl_s,
             }
         } else if r < p.get_pct + p.put_pct + p.delete_pct {
+            let key = self.keys[class_index(class)][ki].clone();
             Op::Delete { class, key }
         } else {
             Op::Stats
@@ -562,21 +618,84 @@ mod tests {
         let sc = cache_ram();
         let table = COLLIDE_SETS * COLLIDE_SET_LEN;
         let mut counts = BTreeSet::new();
+        let mut hot_counts = BTreeSet::new();
         for seed in 0..300 {
             let w = Workload::new(&sc, Rng::new(seed));
             let n = w.keys(Class::Cache).len();
             assert!((64..=4096).contains(&n), "{n} keys");
             assert_eq!(w.keys(Class::Durable).len(), n);
-            counts.insert(n - table);
+            // A seed in the reading mode has at least 2048 keys.
+            if w.clock_jump().is_some() {
+                hot_counts.insert(n - table);
+            } else {
+                counts.insert(n - table);
+            }
         }
         assert_eq!(
             counts.into_iter().collect::<Vec<_>>(),
             vec![40, 80, 160, 320, 640, 1280, 2560, 4072]
         );
+        assert_eq!(
+            hot_counts.into_iter().collect::<Vec<_>>(),
+            vec![2024, 4048, 4072]
+        );
         // The same seed, the same count.
         let a = Workload::new(&sc, Rng::new(9));
         let b = Workload::new(&sc, Rng::new(9));
         assert_eq!(a.keys(Class::Cache), b.keys(Class::Cache));
+    }
+
+    // T-2.6 review, finding 3: a share of the seeds of `cache-ram` run in the
+    // reading mode, with a clock that jumps rarely and little, and their GETs
+    // go to keys written a moment ago; the other seeds read at random.
+    #[test]
+    fn a_share_of_the_seeds_reads_the_keys_it_wrote_last() {
+        let sc = cache_ram();
+        let hot = sc.hot.expect("cache-ram has the reading mode");
+        let mut hot_seeds = 0;
+        for seed in 0..60 {
+            let mut w = Workload::new(&sc, Rng::new(seed));
+            let is_hot = w.clock_jump().is_some();
+            let n_keys = w.keys(Class::Cache).len();
+            hot_seeds += u32::from(is_hot);
+            if let Some((chance, max_s)) = w.clock_jump() {
+                assert_eq!((chance, max_s), (hot.clock_jump, hot.clock_jump_max_s));
+                // Rarer and shorter than the jumps of the other seeds.
+                assert!(
+                    u64::from(chance.num) * u64::from(sc.clock_jump.den)
+                        < u64::from(sc.clock_jump.num) * u64::from(chance.den)
+                );
+                assert!(max_s < sc.clock_jump_max_s && max_s < sc.ttl_max_s);
+            }
+            // Of the GETs on a key written in the last `recent` PUTs.
+            let mut written: Vec<Vec<u8>> = Vec::new();
+            let (mut gets, mut recent_gets) = (0u32, 0u32);
+            for _ in 0..10_000 {
+                if let (_, WorkItem::Request { op, bad: false, .. }) = w.next_item() {
+                    match op {
+                        Op::Put { key, .. } => written.push(key),
+                        Op::Get { key, .. } if !written.is_empty() => {
+                            gets += 1;
+                            let from = written.len().saturating_sub(hot.recent as usize);
+                            recent_gets += u32::from(written[from..].contains(&key));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let share = f64::from(recent_gets) / f64::from(gets.max(1));
+            if is_hot {
+                assert!(share > 0.8, "seed {seed}: {share}");
+            } else if n_keys >= 1_500 {
+                // (With few keys, a random key is a recent one anyway.)
+                assert!(share < 0.4, "seed {seed}: {share}");
+            }
+        }
+        // About HOT_SEED_PCT of the seeds, and not all or none of them.
+        let pct = u32::from(hot.seed_pct);
+        assert!(hot_seeds + 25 > pct && hot_seeds < pct + 25, "{hot_seeds}");
+        // The other scenarios have no such seeds.
+        assert_eq!(toy().hot, None);
     }
 
     // A scenario whose key count is fixed draws nothing for it, so the other

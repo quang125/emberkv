@@ -26,6 +26,9 @@
 # "MUTANTS OK <n>/<n>".
 #
 # MUTANTS_JOBS sets --jobs of the runs (default: the cores, at most JOBS_MAX).
+# MUTANTS_TIMEOUT sets the seconds a run of one patch may take (default
+# TIMEOUT_DEFAULT_S). A run that goes past it is stopped and counts as a miss, with
+# the name of the patch: a planted bug can make the shard loop for ever.
 # Two runs at once, even from two working directories, take turns on a lock file.
 set -euo pipefail
 export LC_ALL=C
@@ -35,6 +38,9 @@ cd "$ROOT"
 
 # Most --jobs a run uses when MUTANTS_JOBS does not say.
 JOBS_MAX=12
+# Seconds a run of one patch may take when MUTANTS_TIMEOUT does not say. A clean
+# run of 500 seeds takes about a minute on 12 cores.
+TIMEOUT_DEFAULT_S=600
 MUTANTS_DIR="crates/emberkv-sim/mutants"
 BASE="${TMPDIR:-/tmp}/emberkv-mutants"
 SRC="$BASE/src"
@@ -59,6 +65,12 @@ else
 fi
 if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
     echo "$0: MUTANTS_JOBS must be a positive number, got '$JOBS'" >&2
+    exit 2
+fi
+
+LIMIT_S="${MUTANTS_TIMEOUT:-$TIMEOUT_DEFAULT_S}"
+if ! [[ "$LIMIT_S" =~ ^[1-9][0-9]*$ ]]; then
+    echo "$0: MUTANTS_TIMEOUT must be a positive number of seconds, got '$LIMIT_S'" >&2
     exit 2
 fi
 
@@ -150,8 +162,16 @@ for patch in "${PATCHES[@]}"; do
     echo "==> $name: emberkv-sim --seeds 0..$seeds --scenario $scenario"
     out="$(mktemp "$BASE/run.XXXXXX")"
     status=0
-    (cd "$SRC" && "$TARGET/release/emberkv-sim" --seeds "0..$seeds" --scenario "$scenario" --jobs "$JOBS") \
+    (cd "$SRC" && timeout -k 10 "$LIMIT_S" "$TARGET/release/emberkv-sim" \
+        --seeds "0..$seeds" --scenario "$scenario" --jobs "$JOBS") \
         < /dev/null > "$out" 2>&1 || status=$?
+    # 124: stopped by the limit; 137: it had to be killed.
+    if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+        tail -n 3 "$out" >&2
+        rm -f "$out"
+        fail "$name" "the run took more than $LIMIT_S seconds and was stopped (expected one of: $expect)"
+        continue
+    fi
     failline="$(grep -m1 '^FAIL seed=' "$out" || true)"
     inv="$(sed -n 's/^FAIL seed=[0-9]* scenario=[^ ]* step=[0-9]* inv=\([^ ]*\).*$/\1/p' <<< "$failline")"
     if [ "$status" -ne 1 ] || [ -z "$inv" ]; then

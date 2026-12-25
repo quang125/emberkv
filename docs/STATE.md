@@ -24,7 +24,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 | T-2.3 | DONE | segtab.rs: bảng segment, kho segment trong RAM, hàng đợi FIFO |
 | T-2.4 | DONE | ĐẠT ở review lần 2; bản cập nhật v6 ĐẠT cùng review T-2.5 |
 | T-2.5 | DONE | ĐẠT ở review lần 1; NÊN SỬA đã sửa |
-| T-2.6 | TODO | |
+| T-2.6 | DONE | ĐẠT ở review lần 1; NÊN SỬA đã sửa |
 | T-2.7 | DONE | ĐẠT ở review lần 2 |
 | T-2.8 | DONE | ĐẠT ở review lần 2; NÊN SỬA đã sửa |
 | T-2.9 | DONE | ĐẠT ở review lần 2; NÊN SỬA đã sửa; D-23 |
@@ -45,9 +45,11 @@ Agent ghi vào đây khi tài liệu thiếu hoặc mâu thuẫn (luật R8), v�
   Trả lời (người): Agent được uỷ quyền tự mở, duyệt spec và đóng chặng 0, 1, 2. Việc có "Review: bắt buộc" được soát bởi một agent con có ngữ cảnh mới, theo đúng mục 5 "review T-N.x". Agent chỉ dừng hỏi khi tài liệu thiếu hoặc mâu thuẫn (R8), khi cần thư viện mới, nới bất biến hay đổi định dạng hoặc giao thức, hoặc khi cổng không qua sau ba lần sửa. Không mở chặng 3.
   Trả lời (người, 2026-12-25, sau đó): xong chặng 2 thì chạy tiếp chặng 3 đến 9 theo cùng cách uỷ quyền.
 - T-2.6: mở rộng `locate_panic` trong `crates/emberkv-sim/src/cli.rs` cho máy `Shard` khi thêm kịch bản vào `runner.rs`, nếu không lỗi PANIC được báo mà không có số bước (quyết định của người điều phối khi đóng chặng 1)
+  Trả lời (2026-12-25): đã làm ở T-2.6.
 - T-2.8: `Driver::local_addr` không có trong Hợp đồng gốc, test cần nó để biết cổng khi bind cổng 0.
   Trả lời (người điều phối, theo uỷ quyền, 2026-12-25): đồng ý, đã thêm vào Hợp đồng T-2.8 trong `docs/stages/stage-2.md`.
 - T-2.6: chuyển các test nhiều sự kiện của T-2.4 (Rig) sang Harness trong crates/emberkv-sim/tests/ khi mở chặng 2 (quyết định của người điều phối ở review T-2.4 lần 2)
+  Trả lời (2026-12-25): đã làm ở T-2.6.
 
 ## Bộ đếm ID
 

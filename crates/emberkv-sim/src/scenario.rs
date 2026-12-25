@@ -54,6 +54,31 @@ impl Chance {
     }
 }
 
+/// The reading mode of a share of the seeds of a RAM scenario (T-2.6 review,
+/// finding 3). With uniform keys and a clock that jumps a minute or more every
+/// few hundred items, no record is read twice before its segment is evicted
+/// and every TTL runs out before the eviction, so the hot area never fills and
+/// no record with a TTL is ever copied into it. A seed in this mode reads the
+/// keys it wrote a moment ago, again and again, and its clock jumps rarely
+/// and by a few seconds. Everything else of the scenario stays as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotMode {
+    /// Percent of the seeds that run in this mode, chosen by the first draw of
+    /// the seed's workload stream.
+    pub seed_pct: u8,
+    /// Fewest generated keys of a class in this mode: enough that a record
+    /// is seldom overwritten before its segment is evicted.
+    pub keys_min: u32,
+    /// How many of the keys written last a GET can pick from.
+    pub recent: u32,
+    /// Percent of the GETs that pick one of the `recent` keys; the others are uniform.
+    pub recent_pct: u8,
+    /// Chance that `wall_s` jumps forward after a step, in this mode.
+    pub clock_jump: Chance,
+    /// A jump moves `wall_s` forward by `1..=clock_jump_max_s` seconds, in this mode.
+    pub clock_jump_max_s: u32,
+}
+
 /// A named set of parameters for the workload, the simulated disk and the
 /// injected faults.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +159,8 @@ pub struct Scenario {
     pub machine: MachineKind,
     /// Planted bug of the toy store, for the `toy` and `toy-*` scenarios.
     pub toy_bug: ToyBug,
+    /// A reading mode for a share of the seeds; `None` for no such seeds.
+    pub hot: Option<HotMode>,
 }
 
 impl Scenario {
@@ -215,6 +242,7 @@ fn toy() -> Scenario {
         clock_jump_max_s: 120,
         machine: MachineKind::Toy,
         toy_bug: ToyBug::None,
+        hot: None,
     }
 }
 
@@ -258,6 +286,19 @@ const COLLIDE_KEYS_PER_CLASS: u32 = (COLLIDE_SETS * COLLIDE_SET_LEN) as u32;
 const CACHE_RAM_KEYS_MIN: u32 = 64;
 /// Most keys of a class in `cache-ram`, collision table included.
 const CACHE_RAM_KEYS_MAX: u32 = 4096;
+
+/// Percent of the `cache-ram` seeds in the reading mode (`HotMode`).
+const HOT_SEED_PCT: u8 = 40;
+/// Fewest keys of a class in that mode, collision table included.
+const HOT_KEYS_MIN: u32 = 2048;
+/// Keys written last that a GET of that mode picks from.
+const HOT_RECENT: u32 = 400;
+/// Percent of the GETs of that mode that pick one of them.
+const HOT_RECENT_PCT: u8 = 90;
+/// Items between two jumps of the clock, on average, in that mode.
+const HOT_JUMP_EVERY: u32 = 4_000;
+/// Longest jump of the clock in that mode, in seconds.
+const HOT_JUMP_MAX_S: u32 = 8;
 
 /// The real shard, RAM only, in the cache group alone (T-2.6): 64 to 4096
 /// keys, values mostly of 2 to 8 KiB, a fifth of the PUTs with a TTL, DELETEs,
@@ -311,6 +352,17 @@ fn cache_ram() -> Scenario {
             nbuckets: COLLIDE_NBUCKETS,
         },
         toy_bug: ToyBug::None,
+        hot: Some(HotMode {
+            seed_pct: HOT_SEED_PCT,
+            keys_min: HOT_KEYS_MIN,
+            recent: HOT_RECENT,
+            recent_pct: HOT_RECENT_PCT,
+            clock_jump: Chance {
+                num: 1,
+                den: HOT_JUMP_EVERY,
+            },
+            clock_jump_max_s: HOT_JUMP_MAX_S,
+        }),
     }
 }
 
@@ -512,6 +564,32 @@ mod tests {
         assert_eq!(s.toy_bug, ToyBug::None);
         // Other scenarios are the toy store.
         assert_eq!(scenario("toy").expect("exists").shard_config(), None);
+    }
+
+    // T-2.6 review, finding 3: a share of the `cache-ram` seeds read the keys
+    // they wrote last and keep the clock nearly still, so that records are read
+    // again before eviction, the hot area fills and evicts, and records with a
+    // TTL are copied into it. No other scenario has the mode.
+    #[test]
+    fn cache_ram_has_a_reading_mode() {
+        let s = scenario("cache-ram").expect("cache-ram exists");
+        let h = s.hot.expect("a reading mode");
+        assert!(h.seed_pct > 0 && h.seed_pct < 100);
+        assert!(h.recent > 0 && h.recent_pct > 50 && h.recent_pct <= 100);
+        // Few keys are overwritten before their segment goes: many keys.
+        assert!(h.keys_min >= 2048 && h.keys_min <= s.keys_per_class + COLLIDE_KEYS_PER_CLASS);
+        // The clock jumps less often and by less than a TTL is long.
+        assert!(h.clock_jump.num > 0);
+        assert!(
+            u64::from(h.clock_jump.num) * u64::from(s.clock_jump.den)
+                < u64::from(s.clock_jump.num) * u64::from(h.clock_jump.den)
+        );
+        assert!(h.clock_jump_max_s > 0 && h.clock_jump_max_s < s.ttl_max_s);
+        for name in scenario_names() {
+            if name != "cache-ram" {
+                assert_eq!(scenario(name).expect("exists").hot, None, "{name}");
+            }
+        }
     }
 
     #[test]
