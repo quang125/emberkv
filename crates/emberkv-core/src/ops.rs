@@ -3960,6 +3960,170 @@ mod cold_tests {
         rig.check();
     }
 
+    /// All RAM is used, and a tick stopped inside segment 0 after leaving the
+    /// locked record of an uncommitted DELETE behind. Returns the DELETE's id.
+    fn half_walked_rig() -> (D0Rig, u32) {
+        let mut rig = D0Rig::new();
+        rig.unchecked = true;
+        put(&mut rig, b"locked", b"old", 0);
+        for i in 0..400u32 {
+            rig.send(dput(format!("small{i:04}").as_bytes(), b"v", 0));
+        }
+        rig.settle();
+        rig.take_replies();
+        rig.fill_first_segment();
+        fill_remaining_ram(&mut rig);
+        let del = rig.send(ddel(b"locked"));
+        rig.tick();
+        let cur = rig.shard.evict.cursor.clone().expect("half walked");
+        assert_eq!((cur.seg, cur.left.len(), cur.visited), (SegId(0), 1, 255));
+        assert_eq!(rig.shard.segs.ram_free(), 0);
+        (rig, del)
+    }
+
+    // Review of T-4.3, finding 1: the lock of a record left behind is free again
+    // before the emergency eviction, which must free the segment, not park it.
+    #[test]
+    fn urgent_eviction_rechecks_the_records_left_behind() {
+        let (mut rig, del) = half_walked_rig();
+        // Commit the DELETE: events only, as a driver that has several completions.
+        for _ in 0..2 {
+            let io = rig.io.pop_front().expect("io");
+            let ev = rig.complete(io);
+            rig.event(ev);
+        }
+        assert_eq!(rig.take_replies(), [(del, Response::Ok)]);
+        assert!(rig.shard.evict.cursor.is_some());
+        let queued = rig.shard.new_area.len();
+        let id = rig.send(Op::Put {
+            class: Class::Cache,
+            key: b"cache".to_vec(),
+            value: vec![1],
+            ttl_s: 0,
+        });
+        assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+        assert!(queued > 1, "evictable segments were queued");
+    }
+
+    fn cache_put(key: &[u8], v: &[u8]) -> Op {
+        Op::Put {
+            class: Class::Cache,
+            key: key.to_vec(),
+            value: v.to_vec(),
+            ttl_s: 0,
+        }
+    }
+
+    fn cache_get(key: &[u8]) -> Op {
+        Op::Get {
+            class: Class::Cache,
+            key: key.to_vec(),
+        }
+    }
+
+    // Same finding: the refused PUT also lost the old value of its key (D-22).
+    #[test]
+    fn a_put_that_evicts_the_cursor_segment_keeps_its_key() {
+        let mut rig = cold_rig(&[(b"key", b"old", 0)]);
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(b"key")), value_of(b"old"));
+        }
+        assert_eq!(rig.req(cache_put(b"c", b"1")), Response::Ok);
+        for _ in 0..2 {
+            assert_eq!(rig.req(cache_get(b"c")), value_of(b"1"));
+        }
+        let new = rig.shard.open_new.take().unwrap();
+        rig.shard.segs.seal(new);
+        rig.shard.new_area.push_back(new);
+        rig.shard.evict_urgent(
+            crate::ram::Urgent::Queued(crate::ram::Area::New, new),
+            rig.now,
+        );
+        let hot = seal_hot(&mut rig);
+        // Two reads less for the cache record: it leaves RAM at the next eviction.
+        let h = key_hash_of(SEED, Class::Cache, b"c");
+        let p = probe_of(h, Class::Cache);
+        let at = rig.shard.index.candidates(p).iter().next().unwrap().addr();
+        assert_eq!(at.seg(), hot);
+        rig.shard.index.set_freq(p, at, 0);
+        fill_remaining_ram(&mut rig);
+        rig.shard.hot_area.pop_front();
+        rig.shard.evict.cursor = Some(crate::ram::Cursor::new(hot));
+        let del = rig.send(ddel(b"key"));
+        rig.shard.evict_tick(1, rig.now);
+        assert_eq!(rig.shard.evict.cursor.as_ref().unwrap().left.len(), 1);
+        let mut out = Vec::new();
+        rig.shard.pump_commit(&mut out);
+        rig.take_actions(out);
+        for _ in 0..2 {
+            let io = rig.io.pop_front().expect("io");
+            let ev = rig.complete(io);
+            rig.event(ev);
+        }
+        assert_eq!(rig.take_replies(), [(del, Response::Ok)]);
+        let put = rig.send(cache_put(b"c", b"2"));
+        let get = rig.send(cache_get(b"c"));
+        assert_eq!(
+            rig.take_replies(),
+            [(put, Response::Ok), (get, value_of(b"2"))]
+        );
+    }
+
+    // Emergency eviction inside a durable write may move the key's own old record.
+    #[test]
+    fn urgent_eviction_may_move_the_old_record_of_the_write() {
+        let mut rig = cold_rig(&[(b"key", b"old", 0)]);
+        let home = slots(&rig, b"key")[0];
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(b"key")), value_of(b"old"));
+        }
+        let copy = assert_copy(&rig, b"key", home, 1);
+        rig.shard.index.set_freq(probe(b"key"), copy.addr(), 0);
+        let big = vec![1u8; VAL_MAX];
+        let mut i = 0u32;
+        while !rig.shard.d0_needs_segment(encoded_len(3, VAL_MAX, false)) {
+            assert_eq!(
+                rig.req(dput(format!("pad{i}").as_bytes(), &big, 0)),
+                Response::Ok
+            );
+            i += 1;
+        }
+        let hot = seal_hot(&mut rig);
+        rig.shard.new_area = crate::segtab::Fifo::new();
+        while let Some(seg) = rig.shard.segs.alloc_ram(Stream::RamHot, rig.now) {
+            rig.shard.segs.seal(seg);
+            rig.shard.hot_area.push_back(seg);
+        }
+        rig.unchecked = true; // D0 images taken out of the queue by hand.
+        let id = rig.send(dput(b"key", &big, 0));
+        assert_ne!(
+            rig.shard.segs.meta(hot).map(|m| m.stream),
+            Some(Stream::RamHot)
+        );
+        assert_eq!(
+            rig.shard
+                .check_invariants(&rig.disk)
+                .err()
+                .filter(|e| e.contains("INV-24")),
+            None
+        );
+        while let Some(io) = rig.io.pop_front() {
+            let ev = rig.complete(io);
+            rig.event(ev);
+        }
+        let mut out = Vec::new();
+        rig.shard.pump_commit(&mut out);
+        rig.take_actions(out);
+        while let Some(io) = rig.io.pop_front() {
+            let ev = rig.complete(io);
+            rig.event(ev);
+        }
+        assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+        assert_eq!(slots(&rig, b"key").len(), 1);
+        let get = rig.send(dget(b"key"));
+        assert_eq!(rig.take_replies(), [(get, value_of(&big))]);
+    }
+
     fn evict_first_d0(rig: &mut D0Rig) {
         rig.shard.evict_urgent(
             crate::ram::Urgent::Queued(crate::ram::Area::New, SegId(0)),

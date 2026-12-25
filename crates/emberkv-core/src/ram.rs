@@ -287,7 +287,13 @@ impl Shard {
     pub(crate) fn evict_urgent(&mut self, victim: Urgent, now: Time) {
         match victim {
             Urgent::Cursor => {
-                self.walk_cursor(None, now);
+                if self.walk_cursor(None, now) == 0 {
+                    // Parked because of records left behind, whose locks are
+                    // free by now: `urgent_victim` checked them.
+                    if let Some(last) = self.evict.parked.len().checked_sub(1) {
+                        self.recheck_one(last, None, now);
+                    }
+                }
             }
             Urgent::Parked(i) => {
                 self.recheck_one(i, None, now);
