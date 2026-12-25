@@ -5,13 +5,13 @@
 //! the shard is `Draining` until every operation that arrived before has been
 //! answered, then `Stopped`. An I/O error on the write path is `Fatal`.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use emberkv_buf::AlignedBuf;
 
 use crate::api::{Action, DiskView, Event, IoError, IoId, Machine, Phase, Response, ShardConfig};
 use crate::check;
-use crate::commit::D0Log;
+use crate::commit::{D0Log, InstallMark};
 use crate::consts::{RAM_SEGS_MIN, RAM_SEGS_MIN_SSD, RAM_SEG_BASE, SEG_ID_BITS};
 use crate::index::Index;
 use crate::io::{IoPurpose, IoTable};
@@ -20,7 +20,7 @@ use crate::ram::Evictor;
 use crate::recover::Boot;
 use crate::segtab::{Fifo, SegTab};
 use crate::stats::Stats;
-use crate::types::{Lsn, SegId, Time};
+use crate::types::{Addr, Lsn, SegId, Time};
 
 /// Most RAM segments a shard can address: RAM segment ids, from
 /// `RAM_SEG_BASE` up, must fit in the `SEG_ID_BITS` bits of an address.
@@ -73,6 +73,10 @@ pub struct Shard {
     pub(crate) io: IoTable,
     /// The D0 log; `None` in a RAM-only shard.
     pub(crate) d0: Option<D0Log>,
+    /// Checkpoint LSN from the superblock (0 until checkpoints load in T-6.3).
+    pub(crate) ckpt_lsn: Lsn,
+    /// Install mark and uninstalled D0 LSNs (`docs/architecture.md` section 12.2).
+    pub(crate) install: InstallMark,
     /// The first segment of the D0 chain.
     pub(crate) d0_first: SegId,
     /// D0 segments that are sealed and not durable yet, in chain order.
@@ -139,6 +143,8 @@ impl Shard {
             committing: VecDeque::new(),
             io: IoTable::new(),
             d0: None,
+            ckpt_lsn: 0,
+            install: InstallMark::new(0),
             d0_first: SegId(0),
             d0_closing: VecDeque::new(),
             d0_unsubmitted: 0,
@@ -324,6 +330,21 @@ impl Shard {
     /// The segment table, for tests and tools that look at the store.
     pub fn segtab(&self) -> &SegTab {
         &self.segs
+    }
+
+    /// Largest LSN such that every durable command up to it has been installed.
+    pub fn install_mark(&self) -> Lsn {
+        self.install.mark()
+    }
+
+    /// Issued durable LSNs not yet installed, mapped to their D0 record address.
+    pub fn uninstalled_lsns(&self) -> &BTreeMap<Lsn, Addr> {
+        self.install.uninstalled()
+    }
+
+    /// Checkpoint LSN loaded from the superblock (0 until T-6.3).
+    pub fn ckpt_lsn(&self) -> Lsn {
+        self.ckpt_lsn
     }
 
     /// Store time at `now`: `max(now.wall_s, wall_floor)`, which also becomes

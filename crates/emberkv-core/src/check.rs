@@ -127,6 +127,7 @@ fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String>
     check_reserves(shard)?;
     if let Some(d0) = &shard.d0 {
         check_waiting_writes(shard, d0)?;
+        check_install_mark(shard, d0)?;
         check_chain(shard, d0, disk, depth)?;
     }
     check_slots(shard, disk, depth)?;
@@ -225,6 +226,78 @@ fn check_waiting_writes(shard: &Shard, d0: &D0Log) -> Result<(), String> {
     if let Some(lost) = (durable + 1..next).find(|lsn| !waiting.contains(lsn)) {
         return Err(format!(
             "INV-17: LSN {lost} is past durable_lsn {durable} and no write waits for it"
+        ));
+    }
+    Ok(())
+}
+
+/// INV-11: `ckpt_lsn <= install_mark <= durable_lsn < next_lsn`, plus the
+/// consistency of `installed` and `uninstalled` (`architecture.md` section 12.2).
+/// Catches a frozen mark (with nothing in flight, `uninstalled` and `installed`
+/// must be empty and `install_mark == next_lsn - 1`) and a mark advancing over
+/// a gap.
+fn check_install_mark(shard: &Shard, d0: &D0Log) -> Result<(), String> {
+    let (ckpt, mark, durable, next) = (
+        shard.ckpt_lsn,
+        shard.install.mark(),
+        d0.durable_lsn(),
+        d0.next_lsn(),
+    );
+    if !(ckpt <= mark && mark <= durable && durable < next) {
+        return Err(format!(
+            "INV-11: ckpt_lsn {ckpt}, install_mark {mark}, durable_lsn {durable}, next_lsn {next}"
+        ));
+    }
+    let installed = shard.install.installed();
+    if let Some(&bad) = installed.iter().find(|&&lsn| lsn <= mark || lsn > durable) {
+        return Err(format!(
+            "INV-11: installed LSN {bad} is outside ({mark}, {durable}]"
+        ));
+    }
+    let uninstalled = shard.install.uninstalled();
+    if let Some((&min_lsn, _)) = uninstalled.first_key_value() {
+        if min_lsn != mark.saturating_add(1) {
+            return Err(format!(
+                "INV-11: smallest uninstalled LSN is {min_lsn}, expected {}",
+                mark.saturating_add(1)
+            ));
+        }
+    }
+    for (&lsn, &addr) in uninstalled {
+        if lsn <= mark || lsn >= next || installed.contains(&lsn) {
+            return Err(format!(
+                "INV-11: uninstalled LSN {lsn} inconsistent with mark {mark}, next {next}"
+            ));
+        }
+        if addr.seg().is_ram_only() {
+            return Err(format!(
+                "INV-11: uninstalled LSN {lsn} points to RAM segment {}",
+                addr.seg().0
+            ));
+        }
+    }
+    let mut waiting = BTreeMap::new();
+    let mut any_replay = false;
+    for op in shard.ops.iter() {
+        match op {
+            Pending::WriteDur(write) => {
+                waiting.insert(write.lsn, write.new_addr);
+            }
+            Pending::Replay { .. } => any_replay = true,
+            Pending::Queued(_) | Pending::GetCold { .. } => {}
+        }
+    }
+    if !any_replay && waiting != *uninstalled {
+        return Err(format!(
+            "INV-11: uninstalled table has {} entries, waiting durable writes have {}",
+            uninstalled.len(),
+            waiting.len()
+        ));
+    }
+    if waiting.is_empty() && !any_replay && (!installed.is_empty() || mark != next - 1) {
+        return Err(format!(
+            "INV-11: frozen install_mark {mark} with nothing in flight (next_lsn {next}, {} installed)",
+            installed.len()
         ));
     }
     Ok(())
@@ -2122,6 +2195,66 @@ mod cold_tests {
         let mut rig = cold_rig();
         let meta = rig.shard.segs.meta_mut(SegId(0)).expect("in use");
         meta.durable = meta.fill - 1;
+        assert_both(&rig, "INV-11");
+    }
+
+    // T-6.1 acceptance 7: ckpt_lsn <= install_mark <= durable_lsn < next_lsn.
+    #[test]
+    fn install_mark_ordering_is_inv_11() {
+        // ckpt_lsn > install_mark
+        let mut rig = cold_rig();
+        rig.shard.ckpt_lsn = rig.shard.install_mark() + 1;
+        assert_both(&rig, "INV-11");
+
+        // install_mark > durable_lsn
+        let mut rig = cold_rig();
+        let d0 = rig.shard.d0.as_ref().expect("d0");
+        rig.shard.install.mark_installed(d0.durable_lsn() + 1);
+        assert_both(&rig, "INV-11");
+
+        // frozen mark with nothing in flight
+        let mut rig = cold_rig();
+        let prev = rig.shard.install_mark() - 1;
+        rig.shard.install.reset(prev);
+        assert_both(&rig, "INV-11");
+    }
+
+    #[test]
+    fn uninstalled_gap_and_wrong_address_are_inv_11() {
+        // Mark advances over a gap (uninstalled min != mark + 1).
+        let mut rig = cold_rig();
+        rig.send(dput(b"g1", b"1", 0));
+        let (lsn, addr) = rig
+            .shard
+            .uninstalled_lsns()
+            .first_key_value()
+            .map(|(&l, &a)| (l, a))
+            .expect("waiting");
+        rig.shard.install.reset(lsn - 1);
+        rig.shard.install.issue(lsn + 1, addr);
+        assert_both(&rig, "INV-11");
+
+        // Wrong address in uninstalled (RAM segment).
+        let mut rig = cold_rig();
+        rig.send(dput(b"bad", b"1", 0));
+        let lsn = *rig.shard.uninstalled_lsns().keys().next().expect("waiting");
+        let ram_addr = Addr::new(SegId(crate::consts::RAM_SEG_BASE), SEG_HDR).expect("ram addr");
+        rig.shard.install.reset(lsn - 1);
+        rig.shard.install.issue(lsn, ram_addr);
+        assert_both(&rig, "INV-11");
+
+        // Wrong D0 address in uninstalled (doesn't match WriteDur.new_addr).
+        let mut rig = cold_rig();
+        rig.send(dput(b"bad2", b"1", 0));
+        let (lsn, addr) = rig
+            .shard
+            .uninstalled_lsns()
+            .first_key_value()
+            .map(|(&l, &a)| (l, a))
+            .expect("waiting");
+        let other = Addr::new(addr.seg(), addr.offset() + 8).expect("other addr");
+        rig.shard.install.reset(lsn - 1);
+        rig.shard.install.issue(lsn, other);
         assert_both(&rig, "INV-11");
     }
 }

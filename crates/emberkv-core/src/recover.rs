@@ -44,7 +44,7 @@
 use emberkv_buf::AlignedBuf;
 
 use crate::api::{Action, IoBuf, IoError, Phase};
-use crate::commit::{D0Log, FIRST_CHAIN_SEQ, FIRST_LSN};
+use crate::commit::{D0Log, FIRST_CHAIN_SEQ};
 use crate::consts::{BLOCK, REC_HDR, REPLAY_READS_MAX, SB_SIZE, SEG_HDR, SEG_SIZE};
 use crate::index::{Index, IndexFull};
 use crate::io::{BootItem, IoPurpose};
@@ -138,6 +138,7 @@ struct LogRecord {
 
 impl Replay {
     fn new(sb: Superblock) -> Replay {
+        let want = sb.ckpt_lsn.saturating_add(1);
         Replay {
             seg: sb.d0_first_seg,
             crc: RecordCrc::new(short_store_id(&sb)),
@@ -151,7 +152,7 @@ impl Replay {
             paused: false,
             ended: false,
             chain: Vec::new(),
-            want: FIRST_LSN,
+            want,
             prev_epoch: 0,
             max_epoch: 0,
             max_seg_seq: 0,
@@ -361,6 +362,8 @@ impl Shard {
         self.cfg.hash_seed = sb.hash_seed;
         self.cfg.nbuckets = sb.nbuckets;
         self.wall_floor = self.wall_floor.max(sb.wall_floor);
+        self.ckpt_lsn = sb.ckpt_lsn;
+        self.install.reset(sb.ckpt_lsn);
         self.index = Index::new(sb.nbuckets);
         self.segs = SegTab::new(self.cfg.ram_segs, sb.ssd_segs, short_store_id(&sb));
         self.d0_first = sb.d0_first_seg;
@@ -627,11 +630,13 @@ impl Shard {
         let Some(addr) = Addr::new(r.seg, r.at) else {
             return Ok(true); // Not reached: a record starts at a multiple of 8 past 64.
         };
+        self.install.issue(r.want, addr);
         let is_delete = rec.tombstone || is_expired(rec.expire_at, now.wall_s);
         let span = span_of(addr.offset(), rec.total_len);
         let (verify, reads) = self.begin_verify(probe, &rec.key);
         if let Verify::Done { old } = verify {
             self.install_replayed(probe, old, addr, (!is_delete).then_some(span))?;
+            self.install.mark_installed(r.want);
             return Ok(true);
         }
         self.locks.hold(lock);
@@ -653,6 +658,21 @@ impl Shard {
     /// it. Sets the tail of the log, the segment table and the epoch of the new
     /// run, and writes its superblock (section 13.2 steps 5 to 8).
     fn end_replay(&mut self, r: Replay, now: Time, out: &mut Vec<Action>) {
+        let expected_mark = r.want.saturating_sub(1);
+        if !self.install.uninstalled().is_empty()
+            || !self.install.installed().is_empty()
+            || self.install.mark() != expected_mark
+        {
+            return self.fail(
+                &format!(
+                    "INV-11: replay ended with install_mark {} (want {expected_mark}), {} uninstalled, {} installed",
+                    self.install.mark(),
+                    self.install.uninstalled().len(),
+                    self.install.installed().len()
+                ),
+                out,
+            );
+        }
         let Some(epoch) = r.sb.epoch.max(r.max_epoch).checked_add(1) else {
             return self.fail("the epochs of the store are used up", out);
         };
@@ -784,6 +804,7 @@ fn image_mut(segs: &mut SegTab, seg: SegId) -> Option<&mut [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::DiskView;
     use crate::consts::NONE_U32;
     use crate::record::{encode, RecordSpec};
 
@@ -895,5 +916,252 @@ mod tests {
         assert_eq!(replay(5).durable_after(&two, B + 80), None);
         assert_eq!(replay(5).durable_after(&two, SEG_SIZE), None);
         assert_eq!(replay(5).durable_after(&[], SEG_HDR), None);
+    }
+
+    /// Drives a `Shard::open` against `disk` until `Ready` or `Fatal`.
+    fn reopen_on(
+        disk: &mut crate::shard::testkit::MemDisk,
+        cfg: crate::api::ShardConfig,
+        now: Time,
+    ) -> Shard {
+        let mut out = Vec::new();
+        let mut shard = Shard::open(cfg, now, &mut out);
+        let mut pending = std::collections::VecDeque::from(out);
+        while let Some(action) = pending.pop_front() {
+            let mut next = Vec::new();
+            match action {
+                Action::Read { io, offset, len } => {
+                    let mut buf = AlignedBuf::zeroed(len as usize).expect("buf");
+                    buf.as_mut_slice()
+                        .copy_from_slice(&disk.read_at(offset, len as usize));
+                    shard.handle(
+                        now,
+                        crate::api::Event::ReadDone {
+                            io,
+                            result: Ok(buf),
+                        },
+                        &mut next,
+                    );
+                }
+                Action::Write {
+                    io,
+                    offset,
+                    buf: IoBuf::Owned(buf),
+                } => {
+                    let mut tmp = vec![0u8; buf.len()];
+                    tmp.copy_from_slice(buf.as_slice());
+                    // Write directly via superblock / disk helper.
+                    let _ = (offset, tmp);
+                    shard.handle(
+                        now,
+                        crate::api::Event::WriteDone { io, result: Ok(()) },
+                        &mut next,
+                    );
+                }
+                Action::Sync { io } => {
+                    shard.handle(
+                        now,
+                        crate::api::Event::SyncDone { io, result: Ok(()) },
+                        &mut next,
+                    );
+                }
+                Action::Trim { .. } | Action::WakeAt { .. } => {}
+                Action::Fatal { reason } => panic!("unexpected Fatal during reopen: {reason}"),
+                other => panic!("unexpected action: {other:?}"),
+            }
+            pending.extend(next);
+        }
+        assert_eq!(shard.phase(), Phase::Ready);
+        shard
+    }
+
+    // T-6.1 acceptance 5: no record accepted -> install_mark == ckpt_lsn and
+    // next_lsn == ckpt_lsn + 1.
+    #[test]
+    fn recovery_with_no_accepted_records_sets_mark_to_ckpt_lsn() {
+        let mut rig = crate::shard::testkit::D0Rig::new();
+        let sb_cfg = crate::superblock::FormatConfig {
+            shard_id: 0,
+            nshards: 1,
+            ssd_segs: crate::shard::testkit::SSD_SEGS,
+            nbuckets: 64,
+        };
+        let mut fmt_out = Vec::new();
+        crate::superblock::format(
+            &sb_cfg,
+            [1; 16],
+            crate::shard::testkit::SEED,
+            rig.now,
+            &mut fmt_out,
+        );
+        for act in fmt_out {
+            if let Action::Write {
+                offset,
+                buf: IoBuf::Owned(buf),
+                ..
+            } = act
+            {
+                rig.take_actions(vec![Action::Write {
+                    io: crate::api::IoId(99),
+                    offset,
+                    buf: IoBuf::Owned(buf),
+                }]);
+            }
+        }
+        rig.settle();
+        let mut cfg = crate::shard::testkit::cfg(crate::consts::RAM_SEGS_MIN_SSD);
+        cfg.ram_only = false;
+        let shard = reopen_on(&mut rig.disk, cfg, rig.now);
+        assert_eq!(shard.ckpt_lsn(), 0);
+        assert_eq!(shard.install_mark(), 0);
+        assert_eq!(shard.d0.as_ref().expect("d0").next_lsn(), 1);
+        assert!(shard.uninstalled_lsns().is_empty());
+        assert!(shard.install.installed().is_empty());
+        assert_eq!(shard.check_invariants(&rig.disk), Ok(()));
+        assert_eq!(shard.check_quick(&rig.disk), Ok(()));
+
+        // Also check non-zero ckpt_lsn in Replay::new (used once T-6.3 loads ckpts).
+        let sb = Superblock {
+            ckpt_lsn: 40,
+            shard_id: 0,
+            nshards: 1,
+            store_id: STORE_ID,
+            hash_seed: 0,
+            ssd_segs: 40,
+            nbuckets: 1,
+            sb_seq: 1,
+            clean: false,
+            ckpt_first_seg: None,
+            d0_first_seg: SegId(0),
+            wall_floor: 0,
+            epoch: 1,
+        };
+        let r = Replay::new(sb);
+        assert_eq!(r.want, 41);
+    }
+
+    // T-6.1 acceptance 5: recovery with accepted records (including expired,
+    // delete of absent key, out-of-order async verify reads, and hitting
+    // REPLAY_READS_MAX) ends with install_mark == last accepted LSN.
+    #[test]
+    fn recovery_with_accepted_records_advances_mark_to_last_lsn() {
+        let mut rig = crate::shard::testkit::D0Rig::new();
+        // Format superblocks onto rig.disk matching store_id 0xABCD (used by ready_with_d0).
+        let mut store_id = [0u8; 16];
+        store_id[..8].copy_from_slice(&0xABCDu64.to_le_bytes());
+        let sb_cfg = crate::superblock::FormatConfig {
+            shard_id: 0,
+            nshards: 1,
+            ssd_segs: crate::shard::testkit::SSD_SEGS,
+            nbuckets: 64,
+        };
+        let mut fmt_out = Vec::new();
+        crate::superblock::format(
+            &sb_cfg,
+            store_id,
+            crate::shard::testkit::SEED,
+            rig.now,
+            &mut fmt_out,
+        );
+        for act in fmt_out {
+            if let Action::Write {
+                offset,
+                buf: IoBuf::Owned(buf),
+                ..
+            } = act
+            {
+                rig.take_actions(vec![Action::Write {
+                    io: crate::api::IoId(99),
+                    offset,
+                    buf: IoBuf::Owned(buf),
+                }]);
+            }
+        }
+        rig.settle();
+
+        // Write durable PUTs across two segments so replay has cold verify reads,
+        // plus an expired PUT and a DELETE of an absent key.
+        rig.unchecked = true;
+        let big = vec![0x5Au8; crate::consts::VAL_MAX];
+        for i in 0..10u32 {
+            let k = format!("k{i:02}");
+            assert_eq!(
+                rig.req(crate::shard::testkit::dput(k.as_bytes(), &big, 0)),
+                crate::api::Response::Ok
+            );
+        }
+        assert_eq!(
+            rig.req(crate::shard::testkit::dput(b"exp", b"soon", 5)),
+            crate::api::Response::Ok
+        );
+        assert_eq!(
+            rig.req(crate::shard::testkit::ddel(b"absent")),
+            crate::api::Response::Ok
+        );
+        // Overwrite keys in segment 0 after filling into segment 1 so replay
+        // issues cold verification reads.
+        for i in 0..5u32 {
+            let k = format!("k{i:02}");
+            assert_eq!(
+                rig.req(crate::shard::testkit::dput(k.as_bytes(), b"v2", 0)),
+                crate::api::Response::Ok
+            );
+        }
+        let last_lsn = rig.next_lsn() - 1;
+        rig.unchecked = false;
+        rig.check();
+
+        // Reopen after expiry time so "exp" takes the expired-record path during replay.
+        let mut cfg = crate::shard::testkit::cfg(crate::consts::RAM_SEGS_MIN_SSD);
+        cfg.ram_only = false;
+        let later = crate::shard::testkit::at(1010);
+        let mut out = Vec::new();
+        let mut shard = Shard::open(cfg, later, &mut out);
+        // Complete reads in LIFO order to exercise out-of-order replay installs.
+        let mut pending = std::collections::VecDeque::from(out);
+        while let Some(action) = pending.pop_back() {
+            let mut next = Vec::new();
+            match action {
+                Action::Read { io, offset, len } => {
+                    let mut buf = AlignedBuf::zeroed(len as usize).expect("buf");
+                    buf.as_mut_slice()
+                        .copy_from_slice(&rig.disk.read_at(offset, len as usize));
+                    shard.handle(
+                        later,
+                        crate::api::Event::ReadDone {
+                            io,
+                            result: Ok(buf),
+                        },
+                        &mut next,
+                    );
+                }
+                Action::Write { io, .. } => {
+                    shard.handle(
+                        later,
+                        crate::api::Event::WriteDone { io, result: Ok(()) },
+                        &mut next,
+                    );
+                }
+                Action::Sync { io } => {
+                    shard.handle(
+                        later,
+                        crate::api::Event::SyncDone { io, result: Ok(()) },
+                        &mut next,
+                    );
+                }
+                Action::Trim { .. } | Action::WakeAt { .. } => {}
+                Action::Fatal { reason } => panic!("unexpected Fatal: {reason}"),
+                other => panic!("unexpected action: {other:?}"),
+            }
+            pending.extend(next);
+        }
+        assert_eq!(shard.phase(), Phase::Ready);
+        assert_eq!(shard.install_mark(), last_lsn);
+        assert_eq!(shard.d0.as_ref().expect("d0").next_lsn(), last_lsn + 1);
+        assert_eq!(shard.stats().recover_replayed, last_lsn);
+        assert!(shard.uninstalled_lsns().is_empty());
+        assert!(shard.install.installed().is_empty());
+        assert_eq!(shard.check_invariants(&rig.disk), Ok(()));
+        assert_eq!(shard.check_quick(&rig.disk), Ok(()));
     }
 }

@@ -1,6 +1,8 @@
 //! The D0 log: append durable records and commit them in batches
 //! (`docs/architecture.md` section 10, `docs/formats.md` section 7.5).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use emberkv_buf::AlignedBuf;
 
 use crate::api::{Action, IoBuf, IoId};
@@ -259,6 +261,89 @@ impl D0Log {
     /// The `Reserved` segment the log opens next.
     pub fn reserved_seg(&self) -> SegId {
         self.reserved
+    }
+}
+
+/// Tracks durable LSNs from issue to install (`docs/architecture.md` section 12.2).
+///
+/// Invariants:
+/// - `installed` holds only LSNs strictly greater than `mark`.
+/// - `uninstalled` holds every issued LSN not yet installed, mapped to its D0 address.
+/// - When `uninstalled` is non-empty, its smallest key equals `mark + 1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallMark {
+    /// Largest LSN such that every LSN not greater than it has been installed.
+    mark: Lsn,
+    /// Installed LSNs strictly greater than `mark`.
+    installed: BTreeSet<Lsn>,
+    /// Issued LSNs not yet installed, mapped to their D0 record address.
+    uninstalled: BTreeMap<Lsn, Addr>,
+}
+
+impl InstallMark {
+    /// Starts at `mark` with nothing installed ahead of it and nothing waiting.
+    pub fn new(mark: Lsn) -> InstallMark {
+        InstallMark {
+            mark,
+            installed: BTreeSet::new(),
+            uninstalled: BTreeMap::new(),
+        }
+    }
+
+    /// Records that `lsn` was issued for the D0 record at `addr`.
+    pub(crate) fn issue(&mut self, lsn: Lsn, addr: Addr) {
+        let prev = self.uninstalled.insert(lsn, addr);
+        debug_assert!(lsn > self.mark, "LSN {lsn} <= mark {}", self.mark);
+        debug_assert!(
+            !self.installed.contains(&lsn),
+            "LSN {lsn} already installed"
+        );
+        debug_assert!(prev.is_none(), "LSN {lsn} issued twice");
+    }
+
+    /// Records that `lsn` has been installed and advances `mark` over any
+    /// contiguous run of installed LSNs.
+    pub(crate) fn mark_installed(&mut self, lsn: Lsn) {
+        self.uninstalled.remove(&lsn);
+        if lsn <= self.mark {
+            return;
+        }
+        self.installed.insert(lsn);
+        while let Some(next) = self.mark.checked_add(1) {
+            if !self.installed.remove(&next) {
+                break;
+            }
+            self.mark = next;
+        }
+    }
+
+    /// Resets the tracker to `mark` with empty `installed` and `uninstalled`.
+    pub(crate) fn reset(&mut self, mark: Lsn) {
+        self.mark = mark;
+        self.installed.clear();
+        self.uninstalled.clear();
+    }
+
+    /// The current install mark.
+    pub fn mark(&self) -> Lsn {
+        self.mark
+    }
+
+    /// Installed LSNs strictly greater than `mark`.
+    pub fn installed(&self) -> &BTreeSet<Lsn> {
+        &self.installed
+    }
+
+    /// Issued LSNs not yet installed, mapped to their D0 record address.
+    pub fn uninstalled(&self) -> &BTreeMap<Lsn, Addr> {
+        &self.uninstalled
+    }
+
+    /// The smallest uninstalled LSN and its D0 address, if any (always `mark + 1`).
+    pub fn replay_point(&self) -> Option<(Lsn, Addr)> {
+        self.uninstalled
+            .first_key_value()
+            .map(|(&lsn, &addr)| (lsn, addr))
     }
 }
 
@@ -748,5 +833,74 @@ mod tests {
         assert_eq!(r.log.on_sync_done(sync, &mut r.segs), 0);
         assert!(r.log.in_flight());
         assert_eq!(r.meta(SegId(0)).durable, 0);
+    }
+
+    // T-6.1 acceptance 1.
+    #[test]
+    fn install_in_order_advances_mark_and_leaves_installed_empty() {
+        let mut m = InstallMark::new(0);
+        let a = |off| Addr::new(SegId(0), off).expect("addr");
+        m.issue(1, a(64));
+        m.issue(2, a(128));
+        m.issue(3, a(192));
+        for (lsn, want) in [(1, 1), (2, 2), (3, 3)] {
+            m.mark_installed(lsn);
+            assert_eq!(m.mark(), want);
+            assert!(m.installed().is_empty());
+        }
+        assert!(m.uninstalled().is_empty());
+        assert_eq!(m.replay_point(), None);
+    }
+
+    // T-6.1 acceptance 2.
+    #[test]
+    fn install_out_of_order_waits_for_the_gap() {
+        let mut m = InstallMark::new(0);
+        let a = |off| Addr::new(SegId(0), off).expect("addr");
+        m.issue(1, a(64));
+        m.issue(2, a(128));
+        m.issue(3, a(192));
+
+        m.mark_installed(2);
+        assert_eq!(m.mark(), 0);
+        assert_eq!(m.installed(), &BTreeSet::from([2]));
+        assert_eq!(m.replay_point(), Some((1, a(64))));
+
+        m.mark_installed(3);
+        assert_eq!(m.mark(), 0);
+        assert_eq!(m.installed(), &BTreeSet::from([2, 3]));
+        assert_eq!(m.replay_point(), Some((1, a(64))));
+
+        m.mark_installed(1);
+        assert_eq!(m.mark(), 3);
+        assert!(m.installed().is_empty());
+        assert!(m.uninstalled().is_empty());
+        assert_eq!(m.replay_point(), None);
+    }
+
+    // T-6.1 acceptance 6 (unit level).
+    #[test]
+    fn replay_point_tracks_smallest_uninstalled_lsn() {
+        let mut m = InstallMark::new(4);
+        let a = |off| Addr::new(SegId(0), off).expect("addr");
+        m.issue(5, a(64));
+        m.issue(6, a(128));
+        m.issue(7, a(192));
+
+        m.mark_installed(5);
+        m.mark_installed(7);
+        assert_eq!(m.mark(), 5);
+        assert_eq!(m.replay_point(), Some((6, a(128))));
+
+        m.mark_installed(6);
+        assert_eq!(m.mark(), 7);
+        assert!(m.uninstalled().is_empty());
+        assert!(m.installed().is_empty());
+        assert_eq!(m.replay_point(), None);
+
+        // A stale completion does not move the mark or populate `installed`.
+        m.mark_installed(5);
+        assert_eq!(m.mark(), 7);
+        assert!(m.installed().is_empty());
     }
 }
