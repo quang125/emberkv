@@ -4,7 +4,7 @@ Spec status: APPROVED
 
 ## Goal
 
-A pure-RAM cache server that runs over the network: GET, PUT, DELETE, TTL, and automatic eviction of cold data when full. There is no SSD yet and no durable class. Every data structure in RAM that later stages need (record, index, segment, new zone, hot zone) is built here.
+A pure-RAM cache server that runs over the network: GET, PUT, DELETE, TTL, and automatic eviction of cold data when full. There is no SSD yet and no durable class. Every data structure in RAM that later stages need (record, index, segment, new region, hot region) is built here.
 
 ## Scope
 
@@ -209,8 +209,8 @@ impl Fifo {
 - **Read first:** `architecture.md` section 6.3 (the paragraph "Background work and locks"), 8, 15, 19; `formats.md` section 7.4.
 - **Files touched:** `crates/emberkv-core/src/ram.rs`, `crates/emberkv-core/src/sched.rs`, `crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/shard.rs`.
 - **Contract:**
-  - The new zone and the hot zone are two `Fifo`s. The quota of the new zone is `max(1, ram_segs × NEW_AREA_PCT / 100)` (integer division); the hot zone gets the rest.
-  - Eviction runs when the number of free RAM segments is below `RAM_FREE_MIN`: it takes the head of the new-zone queue if the new zone exceeds its quota, otherwise the head of the hot-zone queue. If the chosen queue is empty, it takes the other one.
+  - The new region and the hot region are two `Fifo`s. The quota of the new region is `max(1, ram_segs × NEW_AREA_PCT / 100)` (integer division); the hot region gets the rest.
+  - Eviction runs when the number of free RAM segments is below `RAM_FREE_MIN`: it takes the head of the new-region queue if the new region exceeds its quota, otherwise the head of the hot-region queue. If the chosen queue is empty, it takes the other one.
   - Evicting a `RAM_NEW` segment follows the table in `architecture.md` section 8.3 (without the row "store with SSD"). Evicting a `RAM_HOT` segment follows the table in section 8.4 (without the hot copy row and the row "store with SSD").
   - The first row of both tables must be present, although in this stage no operation holds a lock: a live record whose lock is held is left in place; the segment is not freed and is considered again at the next `tick`.
   - If a `RAM_HOT` segment cannot be allocated to copy into, the record is handled as if it had `freq = 0`.
@@ -225,8 +225,8 @@ impl Fifo {
   3. A key that is never read: after writes overflow RAM, GET returns `NOT_FOUND`.
   4. A key that was dropped and then PUT again at once: the new record has `freq = 1` (the filter hits).
   5. An expired record in a segment being evicted: the slot is removed, and the record is not copied anywhere.
-  6. A record in the hot zone that is no longer read is copied back at most three times, and leaves the hot zone at the fourth eviction pass at the latest.
-  7. The quota of the new zone is 1 segment with `ram_segs` equal to 8 and to 16, and 3 segments with `ram_segs` equal to 32.
+  6. A record in the hot region that is no longer read is copied back at most three times, and leaves the hot region at the fourth eviction pass at the latest.
+  7. The quota of the new region is 1 segment with `ram_segs` equal to 8 and to 16, and 3 segments with `ram_segs` equal to 32.
   8. The test itself holds the lock of a live record by writing directly into the lock table. Eviction in `tick` leaves that record, its slot is unchanged, and the segment is not freed. Release the lock and `tick`: the segment is freed. While the lock is still held, urgent eviction skips that segment and takes the next segment in the queue.
   9. An eviction pass by `tick` stops in the middle (a segment with more than `TICK_BUDGET` records): that `tick` emits a `WakeAt` at `now.mono_ns + TICK_WAKE_NS`. At that moment, send a PUT when no free segment is left: urgent eviction continues that same unfinished segment to the end, and none of its records is considered twice. When there is no eviction work left, `tick` emits no `WakeAt`.
   10. After acceptance items 3 and 5, `ram_drop_cold` and `ram_drop_expired` are greater than 0. After acceptance item 2, `ram_to_hot` is greater than 0.

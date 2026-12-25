@@ -77,7 +77,7 @@ D-1 to D-19 were settled when the initial documentation package was written (202
 ## D-10: No TTL classes in RAM in the first version
 
 - **Status:** APPROVED
-- **Choice:** The new zone has one open segment for all TTLs. An expired record in RAM is removed when it is read or when its segment is evicted. The cache stream on the SSD is still divided into eight classes.
+- **Choice:** The new region has one open segment for all TTLs. An expired record in RAM is removed when it is read or when its segment is evicted. The cache stream on the SSD is still divided into eight classes.
 - **Cost:** Expired records occupy RAM a little longer.
 - **Affects:** `architecture.md` section 8.
 

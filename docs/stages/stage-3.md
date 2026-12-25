@@ -13,7 +13,7 @@ The durable class works and survives crashes, in the simulator. Durable commands
 
 Two temporary limits of this stage:
 
-- Every D0 segment keeps its image in RAM forever. The image of a fully durable D0 segment still enters the new-zone queue (`architecture.md` section 10.3), but the evictor skips it because there is no SSD read path yet. When RAM has no room left for D0 images, durable commands get `ERR_FULL`.
+- Every D0 segment keeps its image in RAM forever. The image of a fully durable D0 segment still enters the new-region queue (`architecture.md` section 10.3), but the evictor skips it because there is no SSD read path yet. When RAM has no room left for D0 images, durable commands get `ERR_FULL`.
 - During recovery, every D0 segment is read in and kept as an image, so the verification step always compares keys in RAM.
 
 ## Tasks
@@ -165,7 +165,7 @@ impl D0Log {
   - A durable-class GET runs like a cache-class GET in RAM.
   - `ConnClosed` does not cancel a pending operation; it only drops the `Reply`.
   - A durable record with a TTL: once expired it is treated as deleted; the slot is removed when it is met.
-  - A D0 segment that is closed and fully durable: its image changes to `Frozen` and goes to the end of the new-zone queue (`architecture.md` section 10.3). In this stage the evictor skips D0 images in the new-zone queue, and treats a queue that holds only D0 images as empty when choosing a queue to evict from.
+  - A D0 segment that is closed and fully durable: its image changes to `Frozen` and goes to the end of the new-region queue (`architecture.md` section 10.3). In this stage the evictor skips D0 images in the new-region queue, and treats a queue that holds only D0 images as empty when choosing a queue to evict from.
   - `Shutdown`: go to `Draining`, wait for every pending operation and the last commit (`architecture.md` section 13.3 steps 1 and 2) then emit `Stopped`; steps 3 to 5 belong to stage 6. A request that arrived before `Shutdown`, even one queued behind a lock, is completed. Only a request that arrives after the shard is `Draining` gets `ERR_SHUTTING_DOWN`.
   - `check_invariants` adds INV-11, INV-16, INV-17, INV-18, as stated in `invariants.md`. INV-17 and INV-18 use `DiskView::is_stable`. INV-16 requires that every SSD segment in use has `free_at_alloc > reserve_at_alloc`. In this stage there is no install mark yet, so the clause `ckpt_lsn <= install_mark <= durable_lsn < next_lsn` of INV-11 shrinks to `durable_lsn < next_lsn`.
   - `Stats` adds the fields marked "From stage 3" in the table in `architecture.md` section 19, except `ssd_bytes_ckpt` and `recover_replayed` (T-3.4).
@@ -185,7 +185,7 @@ impl D0Log {
   12. A durable PUT on K is waiting for `SyncDone`. A second durable PUT on K with `ttl_s = 10` arrives at `wall_s = 1000` and is queued. The clock jumps 100 seconds and then `SyncDone` arrives: the record of the second command has `expire_at = 1010`, and a GET at 1101 returns `NOT_FOUND`.
   13. `Shutdown` arrives while a durable PUT is waiting for `SyncDone` and a GET on the same key is queued behind it: both are still answered correctly after `SyncDone`; a request that arrives after `Shutdown` gets `ERR_SHUTTING_DOWN`; then the shard emits `Stopped` exactly once and `phase()` returns `Stopped`.
   14. A `WriteDone` that carries an error: `Fatal`. A `SyncDone` that carries an error: `Fatal`.
-  15. Write until a D0 segment is closed and fully durable: its image is in the new-zone queue. Keep writing the cache class until RAM overflows: the evictor never drops a D0 image, and a GET of a durable key in that segment still returns the correct value.
+  15. Write until a D0 segment is closed and fully durable: its image is in the new-region queue. Keep writing the cache class until RAM overflows: the evictor never drops a D0 image, and a GET of a durable key in that segment still returns the correct value.
   16. `STATS` has all the names marked "From stage 3" that belong to this task, in the exact order of the table. After one durable PUT is acknowledged: `put_durable`, `commits`, `commit_records` each equal 1, and `ssd_bytes_d0` equals the length of the `Write` that was submitted.
 - **Invariants:** INV-3, INV-6, INV-8, INV-11, INV-16, INV-17, INV-18, INV-22, INV-23.
 - **Review:** required.

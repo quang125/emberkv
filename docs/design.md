@@ -78,7 +78,7 @@ Five decisions shape the design:
 - No range scans. When the average record is under about 300 bytes, the index takes too much RAM.
 - No atomic operations across multiple keys.
 - Live durable data should stay under 75% of the SSD. Above that, the cleaner copies more and more, and from about 80% durable PUT may receive `ERR_FULL` in bursts.
-- No defense against a malicious client that deliberately builds bytes in a value to forge a log record after a torn write.
+- A client cannot forge a log record inside a value (D-24). Someone who can read the files of the store can.
 
 ## 6. Hypotheses to measure
 
