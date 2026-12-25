@@ -101,7 +101,7 @@ impl Ghost {
         }
     }
 
-    /// Record that the key with hash `h` was evicted. Written by eviction (T-2.5).
+    /// Record that the key with hash `h` was evicted. Written by eviction (`ram`).
     pub fn insert(&mut self, h: KeyHash) {
         let pos = Ghost::pos(h);
         if let Some(slot) = self.slots.get_mut(pos) {
@@ -293,26 +293,38 @@ impl Shard {
             .candidates(probe)
             .iter()
             .any(|s| matches!(self.candidate(s, Class::Cache, key), Candidate::Same { .. }));
-        // Step 1, the space. No room: no eviction before T-2.5, so the write
-        // is refused.
-        if !self.has_room(len) {
-            return Response::ErrFull;
-        }
+        // Step 1, the space. No room: emergency eviction (section 8.1) frees a
+        // segment, but it changes the shard, so for now only the segment it
+        // would free is found, read only. None: the write is refused.
+        let urgent = if self.has_room(len) {
+            None
+        } else {
+            match self.urgent_victim() {
+                Some(victim) => Some(victim),
+                None => return Response::ErrFull,
+            }
+        };
         // Then the new slot, before the record exists, so at a placeholder
         // address. On `IndexFull` the index is unchanged (D-22) and nothing
-        // else has changed yet. From here on the PUT goes through.
+        // else has changed yet: the emergency eviction has not run. From here
+        // on the PUT goes through.
         let held = placeholder();
         if !overwrite && self.index.insert(probe, held, 0, 0).is_err() {
             return Response::ErrFull;
         }
+        if let Some(victim) = urgent {
+            self.evict_urgent(victim, now);
+        }
         let Some(addr) = self.append_new(&spec, now) else {
-            // Not reached: `has_room` saw room. The new slot does not stay.
+            // Not reached: there was room, or the eviction freed a segment.
+            // The new slot does not stay.
             if !overwrite {
                 self.index.remove(probe, held);
             }
             return Response::ErrFull;
         };
         let span = span_of(addr.offset(), len);
+        // After the eviction, which may just have put the key in the filter.
         let freq = u8::from(self.ghost.contains(h));
 
         // Step 2: the slot of the key's old record takes the new address; every
@@ -341,10 +353,19 @@ impl Shard {
             }
         }
         if !overwrite {
-            // The new slot gets the record's address. Nothing changed the
-            // records of the tag since `overwrite` was found, so no slot was
-            // repointed above.
+            // The new slot gets the record's address. The eviction only drops
+            // or moves records, so it made no record of the key, and no slot
+            // was repointed above.
             self.index.replace(probe, held, addr, span);
+        } else if !replaced {
+            // The emergency eviction dropped the key's old record, and its
+            // slot with it. That left room in the chain: `remove` empties the
+            // slot and gives an emptied overflow bucket to the free list,
+            // where `insert` takes one first (section 6.1). So this insert
+            // does not fail; if it did, the record would stay unreferenced.
+            if self.index.insert(probe, addr, span, freq).is_err() {
+                return Response::ErrFull;
+            }
         }
         // `replace` keeps the old read counter; section 8.2 sets it.
         self.index.set_freq(probe, addr, freq);
@@ -395,7 +416,8 @@ impl Shard {
     /// Appends `spec` to the open `RAM_NEW` segment. When the record does not
     /// fit, opens another segment, then seals the old one and queues it in the
     /// new area. `None` when no RAM segment is free; the open segment is then
-    /// left as it was, so a refused PUT has no effect.
+    /// left as it was. `put_cache` runs the emergency eviction (section 8.1)
+    /// before it calls this.
     fn append_new(&mut self, spec: &RecordSpec, now: Time) -> Option<Addr> {
         if let Some(seg) = self.open_new {
             if let Some(addr) = self.segs.append(seg, spec) {
@@ -412,7 +434,7 @@ impl Shard {
     }
 
     /// A slot now points at a record of `seg`.
-    fn raise_live(&mut self, seg: SegId) {
+    pub(crate) fn raise_live(&mut self, seg: SegId) {
         if let Some(meta) = self.segs.meta_mut(seg) {
             meta.rec_live = meta.rec_live.saturating_add(1);
         }
@@ -849,10 +871,15 @@ mod tests {
                 &mut out,
             );
         }
+        let replies = out.len();
+        // The tick adds no reply; it may ask to be woken for eviction.
         shard.tick(at(2000), &mut out);
+        assert!(out[replies..]
+            .iter()
+            .all(|a| matches!(a, Action::WakeAt { .. })));
         let mut seen = vec![0u32; REQUESTS as usize];
         let mut full = 0;
-        for a in &out {
+        for a in &out[..replies] {
             let Action::Reply { conn, req_id, resp } = a else {
                 panic!("unexpected action {a:?}");
             };
@@ -863,7 +890,10 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&n| n == 1), "{seen:?}");
-        assert!(full > 0, "the mix reaches ERR_FULL, which is answered too");
+        // The mix writes far more than RAM without a tick; emergency eviction
+        // (T-2.5) keeps every PUT going.
+        assert_eq!(full, 0);
+        assert!(shard.evict.walked > 0, "RAM was overrun");
     }
 
     // Acceptance 8.
@@ -934,18 +964,32 @@ mod tests {
         }
     }
 
+    /// Holds the key lock of `key` (cache group), as a waiting operation
+    /// would from stage 3, so eviction cannot free its segment.
+    fn hold_lock(rig: &mut Rig, key: &[u8]) {
+        let h = hash(key);
+        let lk = lock_key(h.bucket(rig.shard.cfg.nbuckets), h.tag(), Class::Cache);
+        rig.shard.locks.queues.insert(lk, VecDeque::new());
+    }
+
+    // With eviction (T-2.5), RAM is full only when no segment can be freed:
+    // every key written holds its lock here.
     #[test]
     fn put_without_a_free_segment_is_err_full_and_changes_nothing() {
         let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
         let v = value(VAL_MAX, 9);
         assert_eq!(rig.put(b"keep", b"old", 0), Response::Ok);
+        hold_lock(&mut rig, b"keep");
         let mut i = 0u32;
         loop {
-            match rig.put(format!("fill{i}").as_bytes(), &v, 0) {
+            let k = format!("fill{i}").into_bytes();
+            match rig.put(&k, &v, 0) {
                 Response::Ok => i += 1,
                 Response::ErrFull => break,
                 other => panic!("{other:?}"),
             }
+            hold_lock(&mut rig, &k);
+            assert!(i < 10_000, "RAM never filled");
         }
         assert_eq!(rig.shard.segs.ram_used(), RAM_SEGS_MIN);
         let before = snapshot(&rig);
@@ -960,21 +1004,28 @@ mod tests {
     }
 
     /// Everything a PUT can change that a test can see: the whole index
-    /// (through its `Debug` form: buckets, overflow pages, free list), counters, open segment, new-area queue,
-    /// every segment entry (image bytes included), the "recently evicted"
-    /// filter and the wall floor. The segment counter of `SegTab` is private;
-    /// the two-shard tests see it through the next segment opened.
+    /// (through its `Debug` form: buckets, overflow pages, free list), counters,
+    /// every segment entry (image bytes included), open segments, both area
+    /// queues, eviction state, the "recently evicted" filter, the lock table
+    /// and the wall floor. The segment counter of `SegTab` is private; the
+    /// two-shard tests see it through the next segment opened.
     fn snapshot(rig: &Rig) -> impl PartialEq {
         let metas: Vec<_> = (0..rig.shard.cfg.ram_segs)
             .map(|i| rig.shard.segs.meta(SegId(RAM_SEG_BASE + i)).cloned())
             .collect();
         (
-            format!("{:?}", rig.shard.index),
-            rig.shard.stats.clone(),
-            rig.shard.open_new,
-            rig.shard.new_area.clone(),
-            metas,
-            rig.shard.ghost.clone(),
+            (
+                format!("{:?}", rig.shard.index),
+                rig.shard.stats.clone(),
+                metas,
+            ),
+            (rig.shard.open_new, rig.shard.new_area.clone()),
+            (rig.shard.open_hot, rig.shard.hot_area.clone()),
+            (
+                rig.shard.evict.clone(),
+                rig.shard.ghost.clone(),
+                rig.shard.locks.clone(),
+            ),
             rig.shard.wall_floor,
         )
     }
@@ -983,6 +1034,8 @@ mod tests {
     // get the same writes; one also gets a PUT too large for the space left in
     // its open segment, while no segment is free. Both must then answer the
     // next small PUT the same way, and the small PUT fits in the open segment.
+    // With eviction (T-2.5) no segment can be freed only because every key
+    // written holds its lock, so emergency eviction is tried and fails.
     #[test]
     fn err_full_put_does_not_change_the_next_put() {
         let mut probe = Rig::new(cfg(RAM_SEGS_MIN));
@@ -990,9 +1043,12 @@ mod tests {
         let v = value(VAL_MAX, 4);
         // 127 records of 8232 bytes per segment, 8 segments: RAM is full, and
         // the open segment keeps 3048 bytes.
-        for _ in 0..1016 {
-            assert_eq!(probe.put(b"k", &v, 0), Response::Ok);
-            assert_eq!(control.put(b"k", &v, 0), Response::Ok);
+        for i in 0..1016 {
+            let k = format!("k{i}").into_bytes();
+            assert_eq!(probe.put(&k, &v, 0), Response::Ok);
+            assert_eq!(control.put(&k, &v, 0), Response::Ok);
+            hold_lock(&mut probe, &k);
+            hold_lock(&mut control, &k);
         }
         assert_eq!(probe.shard.segs.ram_free(), 0);
         let open = probe.shard.open_new.expect("open segment");
@@ -1324,22 +1380,33 @@ mod tests {
 
     // D-22: a PUT refused for want of RAM, whose key would need a new
     // overflow bucket, leaves the index exactly as it was: the slot is not
-    // taken (and given back) before the space is known.
+    // taken (and given back) before the space is known. With eviction
+    // (T-2.5) RAM stays full only when no segment can be freed: every key
+    // written holds its lock. The keys fill whole buckets of one chain.
     #[test]
     fn ram_full_put_needing_an_overflow_bucket_changes_nothing() {
         let mut c = cfg(RAM_SEGS_MIN);
         c.nbuckets = 1;
         let mut rig = Rig::new(c);
         let v = value(VAL_MAX, 7);
-        for i in 0..PRIMARY_SLOTS {
-            assert_eq!(rig.put(format!("k{i}").as_bytes(), &v, 0), Response::Ok);
+        let key = |i: u32| format!("f{i:04}").into_bytes();
+        let rec = encoded_len(5, VAL_MAX, false);
+        let total = RAM_SEGS_MIN * ((crate::consts::SEG_SIZE - SEG_HDR) / rec);
+        let keys = (total - 1) / PRIMARY_SLOTS * PRIMARY_SLOTS;
+        for i in 0..keys {
+            assert_eq!(rig.put(&key(i), &v, 0), Response::Ok);
+            hold_lock(&mut rig, &key(i));
         }
-        // Overwrites need no slot: RAM fills, the primary bucket stays full.
-        while rig.put(b"k0", &v, 0) == Response::Ok {}
+        // Overwrites need no slot: they use up the rest of RAM.
+        while rig.shard.has_room(rec) {
+            assert_eq!(rig.put(&key(0), &v, 0), Response::Ok);
+        }
         assert_eq!(rig.shard.segs.ram_free(), 0);
-        assert_eq!(rig.shard.index.overflow_buckets(), 0);
+        assert!(rig.shard.urgent_victim().is_none());
+        assert_eq!(rig.shard.index.used_slots(), u64::from(keys));
+        assert_eq!(rig.shard.index.overflow_buckets(), keys / PRIMARY_SLOTS - 1);
         let before = snapshot(&rig);
-        assert_eq!(rig.put(b"new", &v, 0), Response::ErrFull);
+        assert_eq!(rig.put(b"fnew_", &v, 0), Response::ErrFull);
         assert!(snapshot(&rig) == before, "ERR_FULL changed the index");
     }
 
@@ -1382,6 +1449,82 @@ mod tests {
         assert_eq!(control.put(b"k1", &v, 0), Response::Ok);
         assert_ne!(probe.shard.open_new, open);
         assert!(snapshot(&probe) == snapshot(&control));
+    }
+
+    /// Fills the RAM of a `tiny_index_rig` without ticks, so nothing is
+    /// evicted on the way: `first` gets one record at the start, then the
+    /// other primary keys are written over and over. Every queued segment is
+    /// then free to evict; the oldest holds the live record of `first`.
+    fn fill_tiny_rig(rig: &mut Rig, first: &[u8], v: &[u8]) {
+        let rec = encoded_len(2, v.len(), false);
+        assert_eq!(rig.put_no_tick(first, v, 0), Response::Ok);
+        let mut i = 1;
+        while rig.shard.has_room(rec) {
+            assert_eq!(
+                rig.put_no_tick(format!("k{i}").as_bytes(), v, 0),
+                Response::Ok
+            );
+            i = (i % (PRIMARY_SLOTS - 1)) + 1;
+        }
+        assert_eq!(rig.shard.segs.ram_free(), 0);
+        assert_eq!(rig.shard.index.used_slots(), u64::from(PRIMARY_SLOTS));
+    }
+
+    // T-2.5 with D-22: RAM is full but emergency eviction could free a
+    // segment, and the index has no slot for the new key. The PUT is refused
+    // before the eviction runs, so it leaves no trace: the shard equals one
+    // that never saw it, and stays equal through the next PUT, which evicts.
+    #[test]
+    fn index_full_put_skips_the_emergency_eviction_and_leaves_no_trace() {
+        let v = value(VAL_MAX, 5);
+        let mut probe = tiny_index_rig();
+        let mut control = tiny_index_rig();
+        fill_tiny_rig(&mut probe, b"k0", &v);
+        fill_tiny_rig(&mut control, b"k0", &v);
+        assert!(probe.shard.urgent_victim().is_some());
+        let walked = probe.shard.evict.walked;
+        assert!(snapshot(&probe) == snapshot(&control));
+
+        assert_eq!(probe.put_no_tick(b"new", &v, 0), Response::ErrFull);
+        assert_eq!(probe.shard.evict.walked, walked, "no segment was walked");
+        assert!(
+            snapshot(&probe) == snapshot(&control),
+            "IndexFull left a trace"
+        );
+
+        assert_eq!(probe.put_no_tick(b"k3", &v, 0), Response::Ok);
+        assert_eq!(control.put_no_tick(b"k3", &v, 0), Response::Ok);
+        assert!(probe.shard.evict.walked > walked, "the overwrite evicted");
+        assert!(snapshot(&probe) == snapshot(&control));
+        assert_eq!(probe.get(b"new"), Response::NotFound);
+    }
+
+    // T-2.5: the emergency eviction run by an overwrite drops the key's old
+    // record and its slot (freq 0, section 8.3). The PUT still stores the key,
+    // in the slot the eviction freed, with freq 1 from the filter (section 8.2).
+    #[test]
+    fn overwrite_whose_old_record_the_emergency_eviction_drops_keeps_the_key() {
+        let v = value(VAL_MAX, 6);
+        let mut rig = tiny_index_rig();
+        fill_tiny_rig(&mut rig, b"k0", &v);
+        let old = slot_of(&rig, b"k0").expect("slot");
+        assert_eq!(old.freq(), 0);
+        let seg = old.addr().seg();
+        assert_eq!(
+            rig.shard.urgent_victim(),
+            Some(crate::ram::Urgent::Queued(crate::ram::Area::New, seg))
+        );
+        let seq = rig.shard.segs.meta(seg).expect("in use").seg_seq;
+
+        let w = value(VAL_MAX, 9);
+        assert_eq!(rig.put_no_tick(b"k0", &w, 0), Response::Ok);
+        // The segment was freed and opened again for the new record.
+        assert_ne!(rig.shard.segs.meta(seg).expect("in use").seg_seq, seq);
+        assert_eq!(rig.shard.open_new, Some(seg));
+        let new = slot_of(&rig, b"k0").expect("slot");
+        assert_eq!(new.freq(), 1, "ghost hit");
+        assert_eq!(rig.shard.index.used_slots(), u64::from(PRIMARY_SLOTS));
+        assert_eq!(rig.get(b"k0"), Response::Value(w));
     }
 
     // Section 6.2: "compare keys" compares the group bit of the record too. A

@@ -181,8 +181,8 @@ D-1 đến D-19 được chốt lúc viết gói tài liệu ban đầu (2026-12
 - **Trạng thái:** ĐÃ DUYỆT
 - **Bối cảnh:** Review lần 2 của T-2.2 thấy `insert` panic khi chuỗi cần thêm bucket tràn mà vùng tràn đã chạm giới hạn và danh sách rỗi trống. PROCESS.md mục 6 cấm panic tới được, mà đường PUT và chạy lại D0 đều tới được nhánh này. Chữ ký `()` ở mục 6.1 không cho báo từ chối.
 - **Phương án:** Giữ panic và chứng minh nhánh bất khả đạt từ `max_keys`; cấp trước vùng tràn đủ lớn; cho `insert` trả lỗi.
-- **Chọn:** `insert` trả `Result<(), IndexFull>`. Khi trả `Err`, chỉ mục còn nguyên. Bên gọi coi `IndexFull` như hết chỗ: PUT trả `ERR_FULL` và hoàn tác lần ghi segment của chính nó để không để lại tác dụng; chạy lại D0 coi đó là lỗi khôi phục (`Fatal`).
-- **Cái giá:** Một mã lỗi nữa phải xử lý ở mọi chỗ gọi `insert`. PUT phải sắp thứ tự sao cho hoàn tác được lần ghi segment khi chỉ mục đầy.
+- **Chọn:** `insert` trả `Result<(), IndexFull>`. Khi trả `Err`, chỉ mục còn nguyên. Bên gọi coi `IndexFull` như hết chỗ: PUT trả `ERR_FULL` mà không để lại tác dụng nào, bằng cách chèn ô với địa chỉ giữ chỗ trước khi ghi segment (`architecture.md` mục 9.2); chạy lại D0 coi đó là lỗi khôi phục (`Fatal`).
+- **Cái giá:** Một mã lỗi nữa phải xử lý ở mọi chỗ gọi `insert`. PUT phải chèn ô trước khi ghi bản ghi, để chỉ mục đầy thì chưa có gì cần hoàn tác.
 - **Ảnh hưởng:** `architecture.md` mục 6.1, 9.2, 13.2; T-2.2, T-2.4.
 
 ## D-23: Khung driver tự trả lời cũng tính vào giới hạn gửi dồn

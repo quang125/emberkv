@@ -520,11 +520,15 @@ Hạn: `expire_at` của một lệnh PUT tính từ thời gian của kho lúc 
 
 ### 9.2 PUT nhóm cache (chặng 2)
 
-1. Nối bản ghi vào segment `RAM_NEW` đang mở. Đầy thì đóng nó, đưa vào hàng vùng mới, mở segment mới.
-2. Duyệt ứng viên theo bảng 6.2. Ô cũ của chính key (nếu thấy trong RAM) bị thay bằng địa chỉ mới. Mọi ô cache nguội cùng tag bị gỡ. Nếu không thay ô nào thì chèn ô mới. Sau khi thay ô, đặt `freq` của ô theo mục 8.2 (0, hoặc 1 nếu trúng bộ lọc).
-3. Trả `OK`.
+PUT bị từ chối không để lại dấu vết (D-22), nên mọi thứ có thể từ chối nó chạy trước khi trạng thái đổi.
 
-Không có I/O. Không cấp được segment RAM thì đẩy khẩn (mục 8.1); vẫn không cấp được thì trả `ERR_FULL`.
+1. Chỉ đọc: tìm ô cũ của chính key trong các ứng viên; xem segment `RAM_NEW` đang mở, hoặc một segment RAM rỗi, có đủ chỗ cho bản ghi không. Không đủ thì tìm segment mà đẩy khẩn (mục 8.1) sẽ giải phóng; không có segment nào thì trả `ERR_FULL`.
+2. Key chưa có ô thì chèn một ô với địa chỉ giữ chỗ (một địa chỉ không bản ghi nào bắt đầu ở đó). `IndexFull` thì trả `ERR_FULL`.
+3. Chạy đẩy khẩn nếu bước 1 cần. Nối bản ghi vào segment `RAM_NEW` đang mở. Đầy thì đóng nó, đưa vào hàng vùng mới, mở segment mới.
+4. Duyệt ứng viên theo bảng 6.2. Ô cũ của chính key (nếu thấy trong RAM) bị thay bằng địa chỉ mới. Mọi ô cache nguội cùng tag bị gỡ. Ô giữ chỗ nhận địa chỉ mới. Đẩy khẩn vừa gỡ ô cũ của chính key thì chèn ô mới; việc gỡ đó đã để lại chỗ trong chuỗi. Đặt `freq` của ô theo mục 8.2 (0, hoặc 1 nếu trúng bộ lọc).
+5. Trả `OK`.
+
+Không có I/O.
 
 ### 9.3 PUT nhóm bền (chặng 3; phần đọc xác minh ở chặng 4)
 
