@@ -5,6 +5,9 @@
 pub mod api;
 pub mod consts;
 pub mod index;
+pub mod ops;
 pub mod record;
 pub mod segtab;
+pub mod shard;
+pub mod stats;
 pub mod types;
