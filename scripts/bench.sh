@@ -8,6 +8,11 @@
 #                          16-byte keys and values), read STATS, print
 #                          H1 = index_bytes / index_used_slots.
 #                          Exits non-zero unless index_used_slots equals the number of keys.
+#   scripts/bench.sh cold  cold durable GET read amplification (docs/stages/stage-4.md, T-4.7):
+#                          fill a 64-segment RAM store with COLD_KEYS durable keys
+#                          (default 160 000, 16-byte keys, 4 096-byte values), warm the hot
+#                          area, run Zipf 0.99 GETs for COLD_SECONDS (default 30), and print
+#                          ram_hit and reads_per_cold_get from STATS deltas.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,6 +20,7 @@ cd "$ROOT"
 
 SERVER_PID=""
 STATS_FILE=""
+DATA_DIR=""
 
 cleanup() {
     # Stop only the server this script started, by its own PID.
@@ -24,6 +30,10 @@ cleanup() {
     fi
     if [[ -n "$STATS_FILE" ]]; then
         rm -f "$STATS_FILE"
+    fi
+    # Remove only the temporary store directory this script created.
+    if [[ -n "$DATA_DIR" ]]; then
+        rm -rf "$DATA_DIR"
     fi
 }
 trap cleanup EXIT
@@ -41,9 +51,27 @@ free_port() {
     return 1
 }
 
-# Value of counter $1 in the STATS text in $STATS_FILE.
+# Value of counter $1 in the STATS text in $2 (default $STATS_FILE).
 counter() {
-    awk -F= -v name="$1" '$1 == name { print $2 }' "$STATS_FILE"
+    local file="${2:-$STATS_FILE}"
+    awk -F= -v name="$1" '$1 == name { print $2 }' "$file"
+}
+
+# Non-negative delta of counter $1 between STATS files $2 (before) and $3 (after).
+delta() {
+    local name="$1" before_file="$2" after_file="$3"
+    local before after
+    before="$(counter "$name" "$before_file")"
+    after="$(counter "$name" "$after_file")"
+    if [[ ! "$before" =~ ^[0-9]+$ || ! "$after" =~ ^[0-9]+$ ]]; then
+        echo "cold: missing or invalid counter $name in STATS" >&2
+        return 1
+    fi
+    if ((after < before)); then
+        echo "cold: counter $name decreased ($before -> $after)" >&2
+        return 1
+    fi
+    echo $((after - before))
 }
 
 bench_h1() {
@@ -94,12 +122,105 @@ bench_h1() {
     awk -v b="$bytes" -v u="$used" 'BEGIN { printf "H1=%.4f bytes per key\n", b / u }'
 }
 
+bench_cold() {
+    local keys="${COLD_KEYS:-160000}"
+    local seconds="${COLD_SECONDS:-30}"
+    local warmup="${COLD_WARMUP_SECONDS:-5}"
+    local conns="${COLD_CONNS:-16}"
+    local key_size=16 value_size=4096
+    local shard_gb=2 ram_gb=0.0625
+
+    local bin_dir="${BENCH_BIN_DIR:-$ROOT/target/release}"
+    if [[ -z "${BENCH_BIN_DIR:-}" ]]; then
+        cargo build --release -q -p emberkv-server -p emberkv-bench
+    fi
+    local server="$bin_dir/emberkv-server"
+    local bench="$bin_dir/emberkv-bench"
+
+    mkdir -p "$ROOT/target"
+    DATA_DIR="$(mktemp -d "$ROOT/target/bench-cold.XXXXXX")"
+
+    "$server" format --dir "$DATA_DIR" --shards 1 --shard-gb "$shard_gb" --max-keys "$keys"
+
+    local port
+    port="$(free_port)"
+    "$server" run --dir "$DATA_DIR" --port "$port" --ram-gb "$ram_gb" &
+    SERVER_PID=$!
+
+    # Wait until STATS succeeds (an open port is not enough while Booting).
+    local tries=0
+    until "$bench" stats --port "$port" >/dev/null 2>&1; do
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+            echo "cold: the server exited before becoming ready" >&2
+            exit 1
+        fi
+        tries=$((tries + 1))
+        if ((tries > 500)); then
+            echo "cold: the server never became ready" >&2
+            exit 1
+        fi
+        sleep 0.05
+    done
+
+    "$bench" fill --port "$port" --keys "$keys" --key-size "$key_size" \
+        --value-size "$value_size" --class durable
+
+    # Short warmup to populate the hot area before taking the baseline STATS.
+    "$bench" mix --port "$port" --keys "$keys" --key-size "$key_size" \
+        --value-size "$value_size" --class durable --get-pct 100 \
+        --seconds "$warmup" --conns "$conns" --zipf 0.99 >/dev/null
+
+    local stats_before="$DATA_DIR/stats-before"
+    local stats_after="$DATA_DIR/stats-after"
+    "$bench" stats --port "$port" >"$stats_before"
+
+    "$bench" mix --port "$port" --keys "$keys" --key-size "$key_size" \
+        --value-size "$value_size" --class durable --get-pct 100 \
+        --seconds "$seconds" --conns "$conns" --zipf 0.99 >/dev/null
+
+    "$bench" stats --port "$port" >"$stats_after"
+
+    local d_gets d_hit_ram d_hit_ssd d_miss d_ssd_reads d_retries d_corrupt d_err_read
+    d_gets="$(delta get_durable "$stats_before" "$stats_after")"
+    d_hit_ram="$(delta hit_ram_durable "$stats_before" "$stats_after")"
+    d_hit_ssd="$(delta hit_ssd_durable "$stats_before" "$stats_after")"
+    d_miss="$(delta miss_durable "$stats_before" "$stats_after")"
+    d_ssd_reads="$(delta ssd_reads_get "$stats_before" "$stats_after")"
+    d_retries="$(delta read_retries "$stats_before" "$stats_after")"
+    d_corrupt="$(delta err_corrupt "$stats_before" "$stats_after")"
+    d_err_read="$(delta err_read "$stats_before" "$stats_after")"
+
+    if ((d_gets == 0)); then
+        echo "cold: get_durable delta is 0" >&2
+        exit 1
+    fi
+    if ((d_hit_ssd == 0)); then
+        echo "cold: hit_ssd_durable delta is 0" >&2
+        exit 1
+    fi
+    if ((d_miss != 0 || d_corrupt != 0 || d_err_read != 0)); then
+        echo "cold: unexpected errors/misses (miss_durable=$d_miss err_corrupt=$d_corrupt err_read=$d_err_read)" >&2
+        exit 1
+    fi
+
+    LC_ALL=C awk \
+        -v ram="$d_hit_ram" \
+        -v gets="$d_gets" \
+        -v reads="$d_ssd_reads" \
+        -v cold="$d_hit_ssd" \
+        -v retries="$d_retries" \
+        'BEGIN { printf "cold: ram_hit=%.4f reads_per_cold_get=%.4f gets=%s cold_gets=%s read_retries=%s\n", ram / gets, reads / cold, gets, cold, retries }'
+}
+
 case "${1:-}" in
 h1)
     bench_h1
     ;;
+cold)
+    bench_cold
+    ;;
 *)
-    echo "usage: scripts/bench.sh h1" >&2
+    echo "usage: scripts/bench.sh h1|cold" >&2
     exit 2
     ;;
 esac
