@@ -1082,6 +1082,33 @@ mod tests {
         assert_eq!(s.get(Durable, K1, val(1)), Ok(()));
     }
 
+    /// Four bytes that, appended to `data`, leave its CRC32C unchanged.
+    fn crc_neutral_suffix(data: &[u8]) -> [u8; 4] {
+        const POLY: u32 = 0x82F6_3B78;
+        let state = crc32c(data) ^ u32::MAX;
+        // Undo 32 register shifts: the state that four zero bytes turn into `state`.
+        let mut before = state;
+        for _ in 0..u32::BITS {
+            before = if before >> 31 == 1 {
+                ((before ^ POLY) << 1) | 1
+            } else {
+                before << 1
+            };
+        }
+        (state ^ before).to_le_bytes()
+    }
+
+    // A longer value with the same signature and the same CRC32C is still INV-2.
+    #[test]
+    fn value_with_equal_crc_and_other_length_is_inv2() {
+        let mut s = Sim::new();
+        s.put_ok(Durable, K1, 1);
+        let mut longer = value(1);
+        longer.extend_from_slice(&crc_neutral_suffix(&value(1)));
+        assert_eq!(crc32c(&longer), crc32c(&value(1)));
+        assert_eq!(inv(s.get(Durable, K1, Response::Value(longer))), "INV-2");
+    }
+
     // Same key, other class: INV-2.
     #[test]
     fn value_of_other_class_is_inv2() {

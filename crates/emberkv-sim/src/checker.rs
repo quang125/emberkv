@@ -343,21 +343,21 @@ mod tests {
             assert_eq!(c.after_step(&m, &NoDisk), Ok(()));
             assert_eq!(m.calls.get(), step / 4, "step {step}");
         }
+        // 6 + 5 steps, so that the counts below tell whether they were counted.
         m.phase.set(Phase::Booting);
-        for _ in 0..8 {
+        for _ in 0..6 {
             assert_eq!(c.after_step(&m, &NoDisk), Ok(()));
         }
         assert_eq!(m.calls.get(), 3);
         m.phase.set(Phase::Stopped);
-        for _ in 0..8 {
+        for _ in 0..5 {
             assert_eq!(c.after_step(&m, &NoDisk), Ok(()));
         }
         assert_eq!(m.calls.get(), 3);
         // Draining is checked; the step count kept running meanwhile.
+        // That was step 23, so the next one is due.
         m.phase.set(Phase::Draining);
-        for _ in 0..4 {
-            assert_eq!(c.after_step(&m, &NoDisk), Ok(()));
-        }
+        assert_eq!(c.after_step(&m, &NoDisk), Ok(()));
         assert_eq!(m.calls.get(), 4);
     }
 

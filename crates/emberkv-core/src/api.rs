@@ -235,7 +235,7 @@ pub enum Event {
 }
 
 /// Output of the core, carried out by the control layer in emitted order.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Action {
     /// Send a reply to a client.
     Reply {
@@ -288,6 +288,61 @@ pub enum Action {
         /// Human-readable cause.
         reason: String,
     },
+}
+
+/// Most characters of a `Fatal` reason shown by the `Debug` of [`Action`].
+const DEBUG_REASON_CHARS: usize = 200;
+
+/// Shows a string like its own `Debug`, cut after `DEBUG_REASON_CHARS`.
+struct BriefText<'a>(&'a str);
+
+impl fmt::Debug for BriefText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = format!("{:?}", self.0);
+        match text.char_indices().nth(DEBUG_REASON_CHARS) {
+            None => f.write_str(&text),
+            Some((cut, _)) => write!(f, "{}... ({} bytes)", &text[..cut], self.0.len()),
+        }
+    }
+}
+
+impl fmt::Debug for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Action::Reply { conn, req_id, resp } => f
+                .debug_struct("Reply")
+                .field("conn", conn)
+                .field("req_id", req_id)
+                .field("resp", resp)
+                .finish(),
+            Action::Read { io, offset, len } => f
+                .debug_struct("Read")
+                .field("io", io)
+                .field("offset", offset)
+                .field("len", len)
+                .finish(),
+            Action::Write { io, offset, buf } => f
+                .debug_struct("Write")
+                .field("io", io)
+                .field("offset", offset)
+                .field("buf", buf)
+                .finish(),
+            Action::Sync { io } => f.debug_struct("Sync").field("io", io).finish(),
+            Action::Trim { offset, len } => f
+                .debug_struct("Trim")
+                .field("offset", offset)
+                .field("len", len)
+                .finish(),
+            Action::WakeAt { mono_ns } => {
+                f.debug_struct("WakeAt").field("mono_ns", mono_ns).finish()
+            }
+            Action::Stopped => f.write_str("Stopped"),
+            Action::Fatal { reason } => f
+                .debug_struct("Fatal")
+                .field("reason", &BriefText(reason))
+                .finish(),
+        }
+    }
 }
 
 // Tags that start each action and each response in a digest. They only need to
@@ -448,7 +503,7 @@ pub struct ShardConfig {
     pub ckpt_pages_per_tick: u32,
 }
 
-/// Read-only view of the shard file, given to `check_invariants`.
+/// Read-only view of the shard file, given to `check_invariants` and `check_quick`.
 pub trait DiskView {
     /// The durable bytes of `[offset, offset + len)` overlaid with every completed write.
     fn read_at(&self, offset: u64, len: usize) -> Vec<u8>;
@@ -466,7 +521,7 @@ pub trait Machine {
     /// for example `INV-7: ...`.
     fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String>;
     /// Light version of `check_invariants`: reads no value and computes no
-    /// record CRC (`docs/sim.md` section 6.4).
+    /// record CRC (`docs/sim.md` section 6.4). Its errors have the same form.
     fn check_quick(&self, disk: &dyn DiskView) -> Result<(), String> {
         self.check_invariants(disk)
     }
@@ -867,6 +922,17 @@ mod tests {
         let text = format!("{:?}", reply(Response::Stats("puts=1\n".repeat(1000))));
         assert!(text.len() < LIMIT && text.contains("len: 7000"), "{text}");
         assert!(!text.contains("puts"), "{text}");
+        // A long Fatal reason is cut, a short one is shown whole.
+        let fatal = |reason: &str| {
+            let reason = reason.to_string();
+            format!("{:?}", Action::Fatal { reason })
+        };
+        for long in ["r".repeat(400), "\u{1}".repeat(100), "é".repeat(400)] {
+            let text = fatal(&long);
+            assert!(text.chars().count() < LIMIT, "{text}");
+            assert!(text.contains(&format!("({} bytes)", long.len())), "{text}");
+        }
+        assert_eq!(fatal("bad \"x\""), r#"Fatal { reason: "bad \"x\"" }"#);
         // A short key is shown whole.
         let get = Op::Get {
             class: Class::Cache,
@@ -875,6 +941,65 @@ mod tests {
         assert_eq!(
             format!("{get:?}"),
             "Get { class: Cache, key: { len: 2, head: 0102 } }"
+        );
+    }
+
+    // The hand-written text names every reply and action correctly.
+    #[test]
+    fn debug_text_names_every_variant() {
+        let replies = [
+            (Response::Ok, "Ok"),
+            (Response::Value(vec![1]), "Value({ len: 1, head: 01 })"),
+            (Response::NotFound, "NotFound"),
+            (Response::Stats("ab".to_string()), "Stats({ len: 2 })"),
+            (Response::ErrFull, "ErrFull"),
+            (Response::ErrTooLarge, "ErrTooLarge"),
+            (Response::ErrBadRequest, "ErrBadRequest"),
+            (Response::ErrWrongShard, "ErrWrongShard"),
+            (Response::ErrCorrupt, "ErrCorrupt"),
+            (Response::ErrShuttingDown, "ErrShuttingDown"),
+            (Response::ErrNotReady, "ErrNotReady"),
+        ];
+        for (resp, want) in replies {
+            assert_eq!(format!("{resp:?}"), want);
+        }
+        let actions = [
+            (
+                Action::Reply {
+                    conn: 1,
+                    req_id: 2,
+                    resp: Response::Ok,
+                },
+                "Reply { conn: 1, req_id: 2, resp: Ok }",
+            ),
+            (
+                Action::Read {
+                    io: IoId(1),
+                    offset: 2,
+                    len: 3,
+                },
+                "Read { io: IoId(1), offset: 2, len: 3 }",
+            ),
+            (Action::Sync { io: IoId(4) }, "Sync { io: IoId(4) }"),
+            (
+                Action::Trim { offset: 5, len: 6 },
+                "Trim { offset: 5, len: 6 }",
+            ),
+            (Action::WakeAt { mono_ns: 7 }, "WakeAt { mono_ns: 7 }"),
+            (Action::Stopped, "Stopped"),
+        ];
+        for (action, want) in actions {
+            assert_eq!(format!("{action:?}"), want);
+        }
+        let write = Action::Write {
+            io: IoId(1),
+            offset: 2,
+            buf: IoBuf::Owned(patterned(0)),
+        };
+        let text = format!("{write:?}");
+        assert!(
+            text.starts_with("Write { io: IoId(1), offset: 2, buf: Owned("),
+            "{text}"
         );
     }
 
