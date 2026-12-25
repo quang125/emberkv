@@ -25,8 +25,9 @@ type H = Harness<Shard>;
 
 /// The counters of the read path, in the order of the table of
 /// `docs/architecture.md` section 19, with the names around them.
-const READ_PATH: [&str; 7] = [
+const READ_PATH: [&str; 8] = [
     "hit_ram_durable",
+    "hit_ssd_cache",
     "hit_ssd_durable",
     "commit_pad_bytes",
     "ssd_reads_get",
@@ -164,7 +165,8 @@ fn stats_lists_the_counters_of_the_read_path_in_table_order() {
     let at = |name: &str| all.iter().position(|c| c.0 == name).expect("listed");
     // Each one follows the one before it in the table, with nothing between
     // them, except the counters of later tasks and the other stages.
-    assert_eq!(at("hit_ssd_durable"), at("hit_ram_durable") + 1);
+    assert_eq!(at("hit_ssd_cache"), at("hit_ram_durable") + 1);
+    assert_eq!(at("hit_ssd_durable"), at("hit_ssd_cache") + 1);
     assert_eq!(at("ssd_reads_get"), at("commit_pad_bytes") + 1);
     assert_eq!(at("ssd_reads_verify"), at("ssd_reads_get") + 1);
     assert_eq!(at("ssd_reads_bg"), at("ssd_reads_verify") + 1);

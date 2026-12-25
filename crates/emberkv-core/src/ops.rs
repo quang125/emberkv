@@ -3,12 +3,13 @@
 //! "recently evicted" filter (section 8.5).
 //!
 //! Every request goes through the same checks, in this order: length limits,
-//! group, shard, the key lock, and only then the operation. Cache-group
-//! commands never wait for I/O, so each one is answered within the `handle`
-//! call that brought it. A durable PUT or DELETE holds its key lock from the
-//! append of its record until its reply, which comes after the `SyncDone` that
-//! covers the record and after every `Read` that looks for the key's old record;
-//! requests on the same lock wait behind it.
+//! group, shard, the key lock, and only then the operation. A PUT or DELETE of
+//! the cache group never waits for I/O: it is answered within the `handle` call
+//! that runs it. A GET that has to read the SSD holds its key lock from its
+//! first `Read` until its reply. A durable PUT or DELETE holds its key lock from
+//! the append of its record until its reply, which comes after the `SyncDone`
+//! that covers the record and after every `Read` that looks for the key's old
+//! record. Requests on the same lock wait behind it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -452,7 +453,7 @@ impl Shard {
                     key, value, ttl_s, ..
                 },
                 Class::Cache,
-            ) => self.put_cache(h, &key, &value, expire_at(arrived_wall, ttl_s), now),
+            ) => self.put_cache(h, &key, &value, expire_at(arrived_wall, ttl_s), now, out),
             (Op::Delete { key, .. }, Class::Cache) => self.delete_cache(h, &key),
             (
                 Op::Put {
@@ -466,7 +467,7 @@ impl Shard {
                     key: &key,
                     value: &value,
                 };
-                match self.start_durable(checked, &rec, now) {
+                match self.start_durable(checked, &rec, now, out) {
                     Some(started) => {
                         let (conn, req_id, arrived) = (req.conn, req.req_id, req.arrived);
                         return self.wait_durable(started, conn, req_id, key, arrived, out);
@@ -481,7 +482,7 @@ impl Shard {
                     key: &key,
                     value: &[],
                 };
-                match self.start_durable(checked, &rec, now) {
+                match self.start_durable(checked, &rec, now, out) {
                     Some(started) => {
                         let (conn, req_id, arrived) = (req.conn, req.req_id, req.arrived);
                         return self.wait_durable(started, conn, req_id, key, arrived, out);
@@ -621,11 +622,10 @@ impl Shard {
                     self.stats.err_corrupt += 1;
                     bad_seen = true;
                 }
-                // The cache group has no cold records before stage 5.
-                Candidate::Cold if durable => {
+                Candidate::Cold => {
                     first_cold.get_or_insert(slot);
                 }
-                Candidate::Cold | Candidate::Other => {}
+                Candidate::Other => {}
             }
         }
         let Some(first) = first_cold else {
@@ -649,21 +649,24 @@ impl Shard {
         self.issue_get_read(op, first, out);
     }
 
-    /// Counts a miss of `class` and answers `NOT_FOUND`.
-    fn answer_miss(&mut self, conn: Option<u64>, req_id: u32, class: Class, out: &mut Vec<Action>) {
+    /// Counts a GET of `class` answered `NOT_FOUND`.
+    fn count_miss(&mut self, class: Class) {
         if class == Class::Durable {
             self.stats.miss_durable += 1;
         } else {
             self.stats.miss_cache += 1;
         }
+    }
+
+    /// Counts a miss of `class` and answers `NOT_FOUND`.
+    fn answer_miss(&mut self, conn: Option<u64>, req_id: u32, class: Class, out: &mut Vec<Action>) {
+        self.count_miss(class);
         reply(conn, req_id, Response::NotFound, out);
     }
 
-    /// True when the record of `slot` is a durable one that is not in RAM.
+    /// True when the record of `slot` is on the SSD and not in RAM.
     fn is_cold(&self, slot: Slot) -> bool {
-        !self.cfg.ram_only
-            && slot.class() == Class::Durable
-            && self.segs.read(slot.addr()).is_none()
+        !self.cfg.ram_only && self.segs.read(slot.addr()).is_none()
     }
 
     /// Issues the `Read` of the record `slot` points at, for the GET `op`.
@@ -717,6 +720,7 @@ impl Shard {
             return;
         };
         let (probe, cur, reread) = (*probe, *cur, *reread);
+        let durable = probe.class == Class::Durable;
         // The lock keeps the slot of `cur` in place (INV-24).
         let Some(slot) = self
             .index
@@ -724,7 +728,7 @@ impl Shard {
             .iter()
             .find(|s| s.addr() == cur)
         else {
-            return self.next_cold(op, now, out);
+            return self.next_cold(op, false, now, out);
         };
         let read = self.judge_read(&result, cur, slot.span(), probe.class, key);
         match read {
@@ -741,37 +745,47 @@ impl Shard {
                 } else {
                     self.stats.err_corrupt += 1;
                 }
-                if let Some(Pending::GetCold { bad_seen, .. }) = self.ops.get_mut(op) {
-                    *bad_seen = true;
+                // Losing a cache record is allowed: its slot goes, and the GET
+                // goes on as if there were none. A durable one keeps its slot.
+                if durable {
+                    if let Some(Pending::GetCold { bad_seen, .. }) = self.ops.get_mut(op) {
+                        *bad_seen = true;
+                    }
                 }
-                self.next_cold(op, now, out);
+                self.next_cold(op, !durable, now, out);
             }
             ColdRead::Match(rec) => {
                 let resp = if is_expired(rec.expire_at, now.wall_s) {
                     self.unlink(probe, cur);
-                    self.stats.miss_durable += 1;
+                    self.count_miss(probe.class);
                     Response::NotFound
                 } else {
                     self.index.bump_freq(probe, cur);
                     if slot.freq().saturating_add(1) >= HOT_ENTRY_FREQ {
-                        let owned =
-                            OwnedRec::copy(&rec, Some(cur), std::mem::take(&mut self.copy_buf));
+                        // A durable record gets a hot copy; a cache record moves.
+                        let home = durable.then_some(cur);
+                        let owned = OwnedRec::copy(&rec, home, std::mem::take(&mut self.copy_buf));
                         self.copy_to_hot(probe, cur, &owned, HOT_ENTRY_NEW_FREQ, now);
                         self.copy_buf = owned.data;
                     }
-                    self.stats.hit_ssd_durable += 1;
+                    if durable {
+                        self.stats.hit_ssd_durable += 1;
+                    } else {
+                        self.stats.hit_ssd_cache += 1;
+                    }
                     Response::Value(rec.value.to_vec())
                 };
                 self.finish_get(op, resp, now, out);
             }
-            ColdRead::Other => self.next_cold(op, now, out),
+            ColdRead::Other => self.next_cold(op, false, now, out),
         }
     }
 
     /// Step 7 of section 9.1 for the GET `op`: reads the first cold candidate
     /// that follows the slot at `cur` in the traversal order, or ends the GET
-    /// when there is none.
-    fn next_cold(&mut self, op: OpId, now: Time, out: &mut Vec<Action>) {
+    /// when there is none. With `drop_cur` the slot at `cur` is removed, after
+    /// the search, which needs it.
+    fn next_cold(&mut self, op: OpId, drop_cur: bool, now: Time, out: &mut Vec<Action>) {
         let Some(Pending::GetCold {
             probe,
             cur,
@@ -791,6 +805,9 @@ impl Shard {
             }
             after_cur |= slot.addr() == cur;
         }
+        if drop_cur {
+            self.unlink(probe, cur);
+        }
         match next {
             Some(slot) => {
                 if let Some(Pending::GetCold { cur, reread, .. }) = self.ops.get_mut(op) {
@@ -801,7 +818,7 @@ impl Shard {
             }
             None if bad_seen => self.finish_get(op, Response::ErrCorrupt, now, out),
             None => {
-                self.stats.miss_durable += 1;
+                self.count_miss(probe.class);
                 self.finish_get(op, Response::NotFound, now, out);
             }
         }
@@ -827,7 +844,8 @@ impl Shard {
         self.release_lock(lock, now, out);
     }
 
-    /// PUT in the cache group (`docs/architecture.md` section 9.2).
+    /// PUT in the cache group (`docs/architecture.md` section 9.2). Emits only
+    /// what the emergency eviction does, and nothing when it refuses the PUT.
     fn put_cache(
         &mut self,
         h: KeyHash,
@@ -835,6 +853,7 @@ impl Shard {
         value: &[u8],
         expire_at: u32,
         now: Time,
+        out: &mut Vec<Action>,
     ) -> Response {
         let spec = RecordSpec {
             lsn: 0,
@@ -877,7 +896,7 @@ impl Shard {
             return Response::ErrFull;
         }
         if let Some(victim) = urgent {
-            self.evict_urgent(victim, now);
+            self.evict_urgent(victim, now, out);
         }
         let Some(addr) = self.append_new(&spec, now) else {
             // Not reached: there was room, or the eviction freed a segment.
@@ -954,12 +973,19 @@ impl Shard {
 
     /// Starts a durable PUT or DELETE (`docs/architecture.md` sections 9.3 and
     /// 9.4, steps 1 and 2): takes the key lock, appends the record to D0 and
-    /// looks for the key's old record among the candidates in RAM. `None` when the write is refused with `ERR_FULL`: nothing was appended,
-    /// no LSN taken and the lock is free.
+    /// looks for the key's old record among the candidates in RAM. `None` when the
+    /// write is refused with `ERR_FULL`: nothing was appended or emitted, no LSN
+    /// taken and the lock is free.
     ///
     /// Once the record is in the log it reaches the disk and comes back at the
     /// next recovery, so everything that can refuse the write runs before.
-    fn start_durable(&mut self, checked: Checked, rec: &D0Record, now: Time) -> Option<Started> {
+    fn start_durable(
+        &mut self,
+        checked: Checked,
+        rec: &D0Record,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) -> Option<Started> {
         let reserve = if rec.tombstone {
             self.segs.reserve_delete()
         } else {
@@ -987,7 +1013,7 @@ impl Shard {
             return None;
         }
         if let Some(victim) = victim {
-            self.evict_urgent(victim, now);
+            self.evict_urgent(victim, now, out);
         }
         let lock = self.lock_of(checked);
         self.locks.hold(lock);
@@ -2190,12 +2216,14 @@ mod tests {
                 "delete_durable",
                 "hit_ram_cache",
                 "hit_ram_durable",
+                "hit_ssd_cache",
                 "hit_ssd_durable",
                 "miss_cache",
                 "miss_durable",
                 "client_bytes_cache",
                 "client_bytes_durable",
                 "ssd_bytes_d0",
+                "ssd_bytes_c",
                 "ssd_bytes_ckpt",
                 "segs_opened",
                 "segs_freed",
@@ -2343,9 +2371,9 @@ mod tests {
     }
 
     // Section 6.2 and D-13: in a shard with files, a cache slot whose record
-    // is not in RAM is dropped by a PUT or DELETE with the same tag, and
-    // skipped by a GET. Stage 2 opens only RAM-only shards, so the flag is
-    // turned off after `open`.
+    // is not in RAM is dropped by a PUT or DELETE with the same tag, without a
+    // read. (A GET reads it: `cstream::write_tests`.) `Rig` opens only RAM-only
+    // shards, so the flag is turned off after `open`.
     #[test]
     fn cold_cache_slots_with_the_tag_are_removed_by_writes() {
         let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
@@ -2353,8 +2381,6 @@ mod tests {
         let probe = probe_of(hash(b"k"), Class::Cache);
         let cold = Addr::new(SegId(5), SEG_HDR).expect("valid address");
         rig.shard.index.insert(probe, cold, 0, 0).expect("room");
-        assert_eq!(rig.get(b"k"), Response::NotFound);
-        assert_eq!(rig.shard.index.used_slots(), 1, "GET leaves a cold slot");
         assert_eq!(rig.put(b"k", b"v", 0), Response::Ok);
         assert_eq!(slots_of(&rig, b"k").len(), 1);
         assert_eq!(rig.get(b"k"), Response::Value(b"v".to_vec()));
@@ -3364,7 +3390,7 @@ mod durable_tests {
             victim,
             crate::ram::Urgent::Queued(crate::ram::Area::New, origin)
         );
-        rig.shard.evict_urgent(victim, rig.now);
+        rig.shard.evict_urgent(victim, rig.now, &mut Vec::new());
         assert!(rig.shard.new_area.is_empty());
         assert!(rig.shard.segs.meta(origin).unwrap().image.is_none());
         assert_eq!(
@@ -4074,6 +4100,7 @@ mod cold_tests {
         rig.shard.evict_urgent(
             crate::ram::Urgent::Queued(crate::ram::Area::New, new),
             rig.now,
+            &mut Vec::new(),
         );
         let hot = seal_hot(&mut rig);
         // Two reads less for the cache record: it leaves RAM at the next eviction.
@@ -4086,7 +4113,7 @@ mod cold_tests {
         rig.shard.hot_area.pop_front();
         rig.shard.evict.cursor = Some(crate::ram::Cursor::new(hot));
         let del = rig.send(ddel(b"key"));
-        rig.shard.evict_tick(1, rig.now);
+        rig.shard.evict_tick(1, rig.now, &mut Vec::new());
         assert_eq!(rig.shard.evict.cursor.as_ref().unwrap().left.len(), 1);
         let mut out = Vec::new();
         rig.shard.pump_commit(&mut out);
@@ -4164,6 +4191,7 @@ mod cold_tests {
         rig.shard.evict_urgent(
             crate::ram::Urgent::Queued(crate::ram::Area::New, SegId(0)),
             rig.now,
+            &mut Vec::new(),
         );
         assert!(rig.shard.segs.meta(SegId(0)).unwrap().image.is_none());
     }
@@ -4173,6 +4201,7 @@ mod cold_tests {
         rig.shard.evict_urgent(
             crate::ram::Urgent::Queued(crate::ram::Area::Hot, seg),
             rig.now,
+            &mut Vec::new(),
         );
         assert!(rig.shard.segs.meta(seg).is_none());
         seg
@@ -4434,10 +4463,11 @@ mod cold_tests {
         std::rc::Rc::get_mut(image).unwrap().as_mut_slice()[damaged.addr().offset() as usize] ^= 1;
         rig.shard.new_area.pop_front();
         rig.shard.evict.cursor = Some(crate::ram::Cursor::new(damaged.addr().seg()));
-        assert_eq!(rig.shard.evict_tick(1, rig.now), 0);
+        assert_eq!(rig.shard.evict_tick(1, rig.now, &mut Vec::new()), 0);
         let cursor = rig.shard.evict.cursor.as_ref().unwrap();
         assert_eq!((cursor.next, cursor.visited), (BLOCK, 0));
-        rig.shard.evict_urgent(crate::ram::Urgent::Cursor, rig.now);
+        rig.shard
+            .evict_urgent(crate::ram::Urgent::Cursor, rig.now, &mut Vec::new());
         assert_copy(&rig, b"later", later, 1);
         assert_eq!(slots(&rig, b"damaged"), [damaged]);
         assert_eq!(rig.req(dget(b"damaged")), value_of(b"d"));
@@ -5069,33 +5099,35 @@ mod cold_tests {
         assert!(rig.reads().is_empty());
     }
 
-    // The cache group has no cold records before stage 5: a slot with no
-    // image there is skipped, with no read.
+    // From stage 5 a cache slot with no image points at a record on the SSD: a
+    // GET reads it, as for the durable group.
     #[test]
-    fn a_cache_slot_without_an_image_is_skipped_and_not_read() {
+    fn a_cache_slot_without_an_image_is_read() {
         let mut rig = D0Rig::new();
-        rig.unchecked = true;
         assert_eq!(rig.req(cput(b"cache-key", b"v")), Response::Ok);
-        let slot = {
-            let probe = probe_of(key_hash_of(SEED, Class::Cache, b"cache-key"), Class::Cache);
-            rig.shard
-                .index
-                .candidates(probe)
-                .iter()
-                .next()
-                .expect("a slot")
-        };
-        if let Some(meta) = rig.shard.segs.meta_mut(slot.addr().seg()) {
-            meta.image = None;
-        }
-        let id = rig.send(Op::Get {
+        let get = || Op::Get {
             class: Class::Cache,
             key: b"cache-key".to_vec(),
-        });
-        assert_eq!(rig.take_replies(), [(id, Response::NotFound)]);
-        assert!(rig.reads().is_empty() && rig.shard.ops.is_empty());
+        };
+        assert_eq!(rig.req(get()), value_of(b"v"));
+        // Read once, it goes to the stream without expiry when it leaves RAM.
+        let seg = rig.shard.open_new.take().expect("open");
+        rig.shard.segs.seal(seg);
+        rig.shard.new_area.push_back(seg);
+        let mut out = Vec::new();
+        let victim = crate::ram::Urgent::Queued(crate::ram::Area::New, seg);
+        rig.shard.evict_urgent(victim, rig.now, &mut out);
+        rig.shard.flush_cache_seg(7, false, &mut out);
+        rig.take_actions(out);
+        rig.settle();
+        let id = rig.send(get());
+        assert_eq!(rig.reads().len(), 1);
+        rig.settle();
+        assert_eq!(rig.take_replies(), [(id, value_of(b"v"))]);
+        assert!(rig.shard.ops.is_empty());
         let s = stats(&rig);
-        assert_eq!((s.get_cache, s.miss_cache, s.ssd_reads_get), (1, 1, 0));
+        assert_eq!((s.hit_ssd_cache, s.ssd_reads_get), (1, 1));
+        assert_eq!((s.miss_cache, s.hit_ssd_durable), (0, 0));
     }
 
     fn cput(key: &[u8], value: &[u8]) -> Op {
@@ -5598,6 +5630,7 @@ mod cold_tests {
                 rig.shard.evict_urgent(
                     crate::ram::Urgent::Queued(crate::ram::Area::New, seg),
                     rig.now,
+                    &mut Vec::new(),
                 );
                 let image = rig.shard.segs.meta(seg).expect("in use").image.is_some();
                 assert_eq!(image, pinned, "{what}");

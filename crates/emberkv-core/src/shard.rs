@@ -270,6 +270,9 @@ impl Shard {
                     self.pump_commit(out);
                 }
             }
+            (Done::Write, IoPurpose::CacheWrite { seg, seg_seq }, _) => {
+                self.cache_write_done(seg, seg_seq);
+            }
             (Done::Write, IoPurpose::SbWrite, _) => self.superblock_written(out),
             (Done::Sync, IoPurpose::SbSync, _) => self.superblock_synced(out),
             _ => self.fail(&format!("{purpose:?} completed as {done:?}"), out),
@@ -389,10 +392,12 @@ pub(crate) mod testkit {
     use super::*;
     use crate::api::{IoBuf, Op};
     use crate::consts::{
-        BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, RAM_SEGS_MIN_SSD, VAL_MAX,
+        BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, RAM_SEGS_MIN_SSD, SEG_BASE,
+        SEG_SIZE, VAL_MAX,
     };
     use crate::ops::{key_hash_of, lock_key};
-    use crate::types::Class;
+    use crate::segtab::SegState;
+    use crate::types::{Class, Stream};
 
     /// Hash seed of the test configurations.
     pub const SEED: u64 = 0x5EED;
@@ -524,16 +529,17 @@ pub(crate) mod testkit {
             for action in out {
                 match action {
                     Action::Reply { conn, req_id, resp } => self.replies.push((conn, req_id, resp)),
-                    Action::Write {
-                        io,
-                        offset,
-                        buf: IoBuf::Owned(buf),
-                    } => {
-                        for b in offset / BLOCK_U64..(offset + buf.len() as u64) / BLOCK_U64 {
+                    Action::Write { io, offset, buf } => {
+                        let data = match buf {
+                            IoBuf::Owned(buf) => buf.as_slice().to_vec(),
+                            IoBuf::Shared { buf, start, len } => {
+                                buf.as_slice()[start as usize..(start + len) as usize].to_vec()
+                            }
+                        };
+                        for b in offset / BLOCK_U64..(offset + data.len() as u64) / BLOCK_U64 {
                             assert!(self.submitted.insert(b), "block {b} submitted twice");
                             self.disk.unsynced.insert(b);
                         }
-                        let data = buf.as_slice().to_vec();
                         self.io.push_back(Io::Write { io, offset, data });
                     }
                     Action::Read { io, offset, len } => {
@@ -543,10 +549,15 @@ pub(crate) mod testkit {
                     }
                     Action::Sync { io } => {
                         // A sync covers completed writes only; the shard may
-                        // not issue one while a write is still out.
-                        let writing = self.io.iter().any(|i| matches!(i, Io::Write { .. }));
+                        // not issue one while a write of the commit is still
+                        // out. A cache write has no part in it: it may be in
+                        // flight, and it never counts as synced.
+                        let writing = self.io.iter().any(|i| {
+                            matches!(i, Io::Write { offset, .. } if !self.is_cache_block(offset / BLOCK_U64))
+                        });
                         assert!(!writing, "Sync with a Write in flight");
-                        let covers = self.disk.unsynced.clone();
+                        let unsynced = self.disk.unsynced.iter().copied();
+                        let covers = unsynced.filter(|&b| !self.is_cache_block(b)).collect();
                         self.io.push_back(Io::Sync { io, covers });
                     }
                     Action::WakeAt { .. } => {}
@@ -558,6 +569,16 @@ pub(crate) mod testkit {
             }
         }
 
+        /// True when block `b` of the file is in a segment of a cache stream.
+        fn is_cache_block(&self, b: u64) -> bool {
+            let Some(at) = (b * BLOCK_U64).checked_sub(SEG_BASE) else {
+                return false;
+            };
+            let seg = SegId((at / u64::from(SEG_SIZE)) as u32);
+            let meta = self.shard.segs.meta(seg);
+            meta.is_some_and(|m| matches!(m.stream, Stream::C(_)))
+        }
+
         /// Both structural checks, plus that every C segment in use sits in
         /// exactly one place (`docs/stages/stage-5.md`, "Life of a C segment").
         pub fn check(&self) {
@@ -567,35 +588,51 @@ pub(crate) mod testkit {
         }
 
         fn check_cstreams(&self) {
-            let mut in_open = BTreeSet::new();
-            for (class, slot) in self.shard.cstreams.open.iter().enumerate() {
-                if let Some(seg) = *slot {
-                    assert!(
-                        in_open.insert(seg),
-                        "C segment {} appears twice in cstreams.open",
-                        seg.0
-                    );
-                    let meta = self
-                        .shard
-                        .segs
-                        .meta(seg)
-                        .expect("open C segment must be in use");
-                    assert_eq!(meta.state, crate::segtab::SegState::Open);
-                    assert_eq!(meta.stream, crate::types::Stream::C(class as u8));
+            let c = &self.shard.cstreams;
+            let segs = &self.shard.segs;
+            // The state of a segment in each place, and whether it has an image.
+            let mut placed: BTreeMap<SegId, (SegState, bool)> = BTreeMap::new();
+            let mut place = |seg: SegId, state, image| {
+                let twice = placed.insert(seg, (state, image)).is_some();
+                assert!(!twice, "C segment {} is in two places", seg.0);
+            };
+            for (class, seg) in c.open.iter().enumerate() {
+                if let Some(seg) = *seg {
+                    place(seg, SegState::Open, true);
+                    let meta = segs.meta(seg).expect("open C segment must be in use");
+                    assert_eq!(meta.stream, Stream::C(class as u8));
+                    assert!(meta.rec_total > 0, "an open buffer without a record");
                 }
             }
-            for seg in self.shard.segs.ssd_ids_in_use() {
-                if let Some(meta) = self.shard.segs.meta(seg) {
-                    if matches!(meta.stream, crate::types::Stream::C(_)) {
-                        assert!(
-                            in_open.contains(&seg),
-                            "C segment {} of {:?} is in use but in no C stream place",
-                            seg.0,
-                            meta.stream
-                        );
-                    }
+            for &seg in &c.writing {
+                place(seg, SegState::Sealed, true);
+            }
+            let mut expiry = BTreeSet::new();
+            for (&seq, &seg) in &c.closed {
+                place(seg, SegState::Sealed, false);
+                let meta = segs.meta(seg).expect("closed C segment must be in use");
+                assert_eq!(meta.seg_seq, seq);
+                if meta.stream != Stream::C(7) && meta.max_expire != 0 {
+                    expiry.insert((meta.max_expire, seq, seg));
                 }
             }
+            assert_eq!(c.expiry, expiry);
+
+            // `rec_live` is exact for a C segment: no slot reaches it but directly.
+            let mut live: BTreeMap<SegId, u32> = BTreeMap::new();
+            self.shard
+                .index
+                .for_each_slot(|_, s| *live.entry(s.addr().seg()).or_default() += 1);
+            let mut in_use = BTreeMap::new();
+            for seg in segs.ssd_ids_in_use() {
+                let meta = segs.meta(seg).expect("in use");
+                if matches!(meta.stream, Stream::C(_)) {
+                    in_use.insert(seg, (meta.state, meta.image.is_some()));
+                    let live = live.get(&seg).copied().unwrap_or(0);
+                    assert_eq!(meta.rec_live, live, "rec_live of C segment {}", seg.0);
+                }
+            }
+            assert_eq!(in_use, placed, "C segments in use, and their places");
         }
 
         /// `handle` alone.

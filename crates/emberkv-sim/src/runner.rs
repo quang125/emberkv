@@ -30,9 +30,10 @@ use emberkv_core::api::{
     Action, DiskView, Event, IoBuf, IoError, IoId, Machine, Op, Phase, Response,
 };
 use emberkv_core::consts::{BLOCK, SB_SIZE, SEG_BASE, SEG_SIZE};
+use emberkv_core::record::decode_seg_header;
 use emberkv_core::shard::Shard;
 use emberkv_core::superblock::{decode_superblock, format, FormatConfig, Superblock};
-use emberkv_core::types::{Class, Time};
+use emberkv_core::types::{Class, Stream, Time};
 use emberkv_hash::Crc32c;
 
 use crate::checker::Checker;
@@ -205,6 +206,8 @@ enum Ev {
         /// Where the `Write` was, and how many bytes.
         offset: u64,
         len: u64,
+        /// It is the write of a cache segment, not of a commit.
+        cache: bool,
     },
     SyncDone {
         io: IoId,
@@ -438,6 +441,15 @@ pub(crate) fn io_bytes(buf: &IoBuf) -> Option<&[u8]> {
     }
 }
 
+/// True for the write of a cache segment: it starts at offset 0 of a segment, with a
+/// valid header of a stream `C(_)`. Every other write to a segment is one of a commit.
+fn is_cache_write(offset: u64, bytes: &[u8]) -> bool {
+    offset
+        .checked_sub(SEG_BASE)
+        .is_some_and(|at| at.is_multiple_of(u64::from(SEG_SIZE)))
+        && decode_seg_header(bytes).is_ok_and(|h| matches!(h.stream, Stream::C(_)))
+}
+
 /// The disk content of a checked read range, in an aligned buffer.
 pub(crate) fn read_buf(disk: &SimDisk, offset: u64, len: u32) -> Option<AlignedBuf> {
     let data = disk.read(offset, len);
@@ -558,7 +570,8 @@ pub struct Runner<M: Machine> {
     straddles: u32,
     /// The double crash mode, when it is on.
     double: Option<Double>,
-    /// Commit `Write`s submitted and not completed, and `Sync`s not completed.
+    /// `Write`s submitted and not completed, those of cache segments left out, and
+    /// `Sync`s not completed.
     writes_in_flight: u32,
     syncs_in_flight: u32,
     stats: RunStats,
@@ -1382,10 +1395,12 @@ impl<M: Machine> Runner<M> {
                 token,
                 offset,
                 len,
+                cache,
             } => {
                 self.disk.complete_write(token);
                 forget_blocks(&mut self.read_blocks, offset, len);
-                self.writes_in_flight = self.writes_in_flight.saturating_sub(1);
+                let done = u32::from(!cache);
+                self.writes_in_flight = self.writes_in_flight.saturating_sub(done);
                 m.handle(now, Event::WriteDone { io, result: Ok(()) }, &mut out);
             }
             Ev::SyncDone { io, token } => {
@@ -1515,8 +1530,12 @@ impl<M: Machine> Runner<M> {
                         Ok(token) => token,
                         Err(e) => return Err(self.disk_failure(e)),
                     };
-                    self.writes_in_flight += 1;
-                    if offset >= SEG_BASE {
+                    // A cache segment is no part of a commit: counted here, it would
+                    // look like a batch over two segments and draw the crash modes
+                    // away from the commits.
+                    let cache = is_cache_write(offset, bytes);
+                    self.writes_in_flight += u32::from(!cache);
+                    if offset >= SEG_BASE && !cache {
                         let seg = (offset - SEG_BASE) / u64::from(SEG_SIZE);
                         if self.batch_segs.insert(seg) && self.batch_segs.len() == 2 {
                             self.on_straddle();
@@ -1531,6 +1550,7 @@ impl<M: Machine> Runner<M> {
                             token,
                             offset,
                             len,
+                            cache,
                         },
                     );
                 }

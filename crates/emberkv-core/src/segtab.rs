@@ -115,7 +115,8 @@ pub struct SegMeta {
     pub image: Option<SegImage>,
     /// Bytes appended, header included.
     pub fill: u32,
-    /// Bytes submitted for writing (D streams and CKPT).
+    /// Bytes submitted for writing. A cache segment is submitted once, when it
+    /// is closed, and `durable` stays 0: nothing syncs it.
     pub flushed: u32,
     /// Bytes confirmed by a sync.
     pub durable: u32,
@@ -522,7 +523,9 @@ impl SegTab {
     /// Drops the image of the SSD segment `seg`: `ram_used` goes down by 1, the
     /// buffer goes to the spare ones, every other field stays. `false`, with
     /// nothing changed, when `seg` is not an SSD segment, has no image, or is
-    /// not `Sealed` with all its bytes durable.
+    /// not `Sealed` with all its bytes durable. For a cache segment, which no
+    /// sync covers, they must be submitted, and the caller answers for the
+    /// `WriteDone`: before it, the disk does not hold them.
     pub(crate) fn drop_image(&mut self, seg: SegId) -> bool {
         if seg.is_ram_only() {
             return false;
@@ -530,7 +533,11 @@ impl SegTab {
         let Some(meta) = self.meta_mut(seg) else {
             return false;
         };
-        if meta.state != SegState::Sealed || meta.durable < meta.fill || meta.image.is_none() {
+        let on_disk = match meta.stream {
+            Stream::C(_) => meta.flushed,
+            _ => meta.durable,
+        };
+        if meta.state != SegState::Sealed || on_disk < meta.fill || meta.image.is_none() {
             return false;
         }
         // The images of CKPT segments are outside the RAM budget (section 8.1).

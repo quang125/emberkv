@@ -5,7 +5,8 @@
 //!
 //! 1. the D0 commit: start one if none is in flight and records are waiting;
 //! 2. eviction from RAM while free RAM segments are below `RAM_FREE_MIN`, at
-//!    most `TICK_BUDGET` records;
+//!    most `TICK_BUDGET` records. It emits the `Write`s of the cache stream
+//!    buffers it fills or closes early;
 //! 6. `WakeAt` after `TICK_WAKE_NS` while background work is unfinished.
 //!
 //! The order and the budgets are part of the deterministic behaviour.
@@ -22,7 +23,7 @@ impl Shard {
         // Step 1: the D0 commit (section 10.2).
         self.pump_commit(out);
         // Step 2: eviction from RAM (section 8.1).
-        self.evict_tick(TICK_BUDGET, now);
+        self.evict_tick(TICK_BUDGET, now, out);
         // Step 6.
         if self.eviction_pending() {
             out.push(Action::WakeAt {
