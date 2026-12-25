@@ -25,7 +25,7 @@ Bảng không ghi hash. Commit của một việc tra bằng `git log --oneline 
 | T-1.4 | DONE | api.rs: Op, Event, Action, IoBuf, Machine, DiskView |
 | T-1.5 | DONE | rng.rs (xoshiro256**), clock.rs, queue.rs |
 | T-1.6 | DONE | ĐẠT ở review lần 3; NÊN SỬA đã sửa |
-| T-1.7 | TODO | |
+| T-1.7 | DONE | ĐẠT ở review lần 5 (4 lần sửa, vượt quy tắc dừng; người điều phối cho làm tiếp); NÊN SỬA đã sửa |
 | T-1.8 | TODO | |
 | T-1.9 | TODO | |
 | T-1.10 | TODO | |
