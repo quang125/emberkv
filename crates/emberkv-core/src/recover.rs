@@ -50,7 +50,7 @@ use crate::index::{Index, IndexFull};
 use crate::io::{BootItem, IoPurpose};
 use crate::ops::{is_expired, key_hash_of, lock_key, probe_of, OpId, Pending, Verify};
 use crate::record::{decode, decode_seg_header, RecordCrc, RecordRef};
-use crate::segtab::{ssd_offset, SegImage, SegState, SegTab};
+use crate::segtab::{ssd_offset, SegImage, SegTab};
 use crate::shard::Shard;
 use crate::superblock::{
     decode_superblock, encode_superblock, pick_superblock, superblock_offset, Superblock,
@@ -732,10 +732,11 @@ impl Shard {
             meta.fill = meta.flushed;
         }
         let full = meta.flushed >= SEG_SIZE;
+        let fill = meta.fill;
         if !full {
-            meta.state = SegState::Open;
+            self.segs.unseal(seg);
         }
-        (meta.fill, full)
+        (fill, full)
     }
 
     /// The superblock of the new run is written: sync it.

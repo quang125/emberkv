@@ -1513,16 +1513,12 @@ impl Shard {
 
     /// A slot now points at a record of `seg`.
     pub(crate) fn raise_live(&mut self, seg: SegId) {
-        if let Some(meta) = self.segs.meta_mut(seg) {
-            meta.rec_live = meta.rec_live.saturating_add(1);
-        }
+        self.segs.raise_live(seg);
     }
 
     /// A slot no longer points at a record of `seg`.
     pub(crate) fn lower_live(&mut self, seg: SegId) {
-        if let Some(meta) = self.segs.meta_mut(seg) {
-            meta.rec_live = meta.rec_live.saturating_sub(1);
-        }
+        self.segs.lower_live(seg);
     }
 }
 

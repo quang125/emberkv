@@ -130,7 +130,8 @@ fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String>
         check_chain(shard, d0, disk, depth)?;
     }
     check_slots(shard, disk, depth)?;
-    check_ram_places(shard)
+    check_ram_places(shard)?;
+    check_durable_totals(shard)
 }
 
 /// INV-24: each saved candidate address is still in the probe of the lock
@@ -156,6 +157,19 @@ fn check_pending_slots(shard: &Shard) -> Result<(), String> {
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// INV-12: the durable-class totals kept by `SegTab` match a full scan over
+/// all D0, D1, D2 segments in state `Sealed` with `bad == false`.
+fn check_durable_totals(shard: &Shard) -> Result<(), String> {
+    let (want_total, want_live) = shard.segs.scan_durable_totals();
+    let (got_total, got_live) = shard.segs.durable_totals();
+    if (got_total, got_live) != (want_total, want_live) {
+        return Err(format!(
+            "INV-12: durable totals ({got_total}, {got_live}) do not match scan ({want_total}, {want_live})"
+        ));
     }
     Ok(())
 }
@@ -1650,6 +1664,18 @@ mod durable_tests {
         assert_both(&rig, "INV-11");
         restamp(&mut rig, b"b", 2, EPOCH + 1);
         assert_both(&rig, "INV-11");
+    }
+
+    #[test]
+    fn a_skewed_durable_total_is_inv_12() {
+        let mut rig = rig_chain();
+        rig.shard.check_invariants(&rig.disk).expect("ok");
+        rig.shard.segs.skew_durable_totals_for_test(1, 0);
+        assert_both(&rig, "INV-12");
+
+        let mut rig = rig_chain();
+        rig.shard.segs.skew_durable_totals_for_test(0, 1);
+        assert_both(&rig, "INV-12");
     }
 
     #[test]

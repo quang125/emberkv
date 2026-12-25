@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod check;
+pub mod cleaner;
 pub mod commit;
 pub mod consts;
 pub mod index;

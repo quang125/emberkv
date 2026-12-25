@@ -8,8 +8,9 @@ use std::rc::Rc;
 use emberkv_buf::AlignedBuf;
 
 use crate::consts::{
-    BLOCK, MAX_SSD_SEGS, NONE_U32, RAM_SEG_BASE, RESERVE_CLEAN_SEGS, RESERVE_DELETE_SEGS,
-    RESERVE_PUT_SEGS, SEG_BASE, SEG_HDR, SEG_ID_BITS, SEG_SIZE,
+    BLOCK, LOW_WATER_MIN_SEGS, LOW_WATER_PCT, MAX_SSD_SEGS, NONE_U32, RAM_SEG_BASE,
+    RESERVE_CLEAN_SEGS, RESERVE_DELETE_SEGS, RESERVE_PUT_SEGS, SEG_BASE, SEG_HDR, SEG_ID_BITS,
+    SEG_SIZE,
 };
 use crate::record::{
     decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordError,
@@ -185,6 +186,10 @@ pub struct SegTab {
     /// Image buffers of freed segments, kept for reuse. Never more than
     /// `ram_free`, so the buffers held within the budget never exceed `ram_segs`.
     spare: Vec<AlignedBuf>,
+    /// Running sum of `rec_total` over D0/D1/D2 segments with `Sealed && !bad`.
+    durable_rec_total: u64,
+    /// Running sum of `rec_live` over D0/D1/D2 segments with `Sealed && !bad`.
+    durable_rec_live: u64,
 }
 
 impl SegTab {
@@ -213,6 +218,8 @@ impl SegTab {
             ram_free_idx: (0..ram_segs).collect(),
             ram_used: 0,
             spare: Vec::new(),
+            durable_rec_total: 0,
+            durable_rec_live: 0,
         }
     }
 
@@ -369,6 +376,9 @@ impl SegTab {
         meta.fill = end;
         meta.flushed = end.next_multiple_of(BLOCK);
         meta.durable = meta.flushed;
+        if is_counted_durable(meta) {
+            self.durable_rec_total += 1;
+        }
     }
 
     /// `seg_seq` of the next segment opened, when the store is opened.
@@ -393,6 +403,178 @@ impl SegTab {
     pub fn ssd_free(&self) -> u32 {
         // At most ssd_segs ids, which is a u32.
         self.ssd_free.len() as u32
+    }
+
+    /// Total number of SSD segments configured for this table.
+    pub fn ssd_segs(&self) -> u32 {
+        // At most MAX_SSD_SEGS, which fits in u32.
+        self.ssd.len() as u32
+    }
+
+    /// `LOW_WATER` of `docs/architecture.md` section 7.2:
+    /// `reserve_put() + max(LOW_WATER_MIN_SEGS, ssd_segs * LOW_WATER_PCT / 100)`.
+    pub fn low_water(&self) -> u32 {
+        let pct = u64::from(self.ssd_segs()) * u64::from(LOW_WATER_PCT) / 100;
+        let margin = u64::from(LOW_WATER_MIN_SEGS).max(pct);
+        self.reserve_put().saturating_add(margin as u32)
+    }
+
+    /// Number of SSD segments currently in state `PendingFree`.
+    pub fn pending_free_count(&self) -> u32 {
+        self.ssd
+            .iter()
+            .filter(|m| m.as_ref().is_some_and(|m| m.state == SegState::PendingFree))
+            .count() as u32
+    }
+
+    /// Maintained `(rec_total, rec_live)` sums over D0, D1, D2 segments in
+    /// state `Sealed` with `bad == false` (`docs/architecture.md` section 14.1).
+    pub fn durable_totals(&self) -> (u64, u64) {
+        (self.durable_rec_total, self.durable_rec_live)
+    }
+
+    /// Recomputes `(rec_total, rec_live)` over D0, D1, D2 segments in state
+    /// `Sealed` with `bad == false` by scanning the SSD segment table.
+    pub fn scan_durable_totals(&self) -> (u64, u64) {
+        let mut total = 0u64;
+        let mut live = 0u64;
+        for meta in self.ssd.iter().flatten() {
+            if is_counted_durable(meta) {
+                total += u64::from(meta.rec_total);
+                live += u64::from(meta.rec_live);
+            }
+        }
+        (total, live)
+    }
+
+    /// Increment `rec_live` of `seg` (saturating at `u32::MAX`) and keep the
+    /// durable-class totals in sync.
+    pub fn raise_live(&mut self, seg: SegId) {
+        let delta = match self.meta_mut(seg) {
+            Some(meta) => {
+                let old = meta.rec_live;
+                let new = old.saturating_add(1);
+                meta.rec_live = new;
+                if is_counted_durable(meta) {
+                    u64::from(new - old)
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        self.durable_rec_live += delta;
+    }
+
+    /// Decrement `rec_live` of `seg` (saturating at 0) and keep the
+    /// durable-class totals in sync.
+    pub fn lower_live(&mut self, seg: SegId) {
+        let delta = match self.meta_mut(seg) {
+            Some(meta) => {
+                let old = meta.rec_live;
+                let new = old.saturating_sub(1);
+                meta.rec_live = new;
+                if is_counted_durable(meta) {
+                    u64::from(old - new)
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        self.durable_rec_live = self.durable_rec_live.saturating_sub(delta);
+    }
+
+    /// Move a `Sealed` segment back to `Open` (used when reopening the D0 tail)
+    /// and remove it from the durable-class totals if it was counted.
+    pub(crate) fn unseal(&mut self, seg: SegId) {
+        let drop = match self.meta_mut(seg) {
+            Some(meta) if meta.state == SegState::Sealed => {
+                let drop = is_counted_durable(meta).then_some((meta.rec_total, meta.rec_live));
+                meta.state = SegState::Open;
+                drop
+            }
+            _ => None,
+        };
+        if let Some((total, live)) = drop {
+            self.durable_rec_total = self.durable_rec_total.saturating_sub(u64::from(total));
+            self.durable_rec_live = self.durable_rec_live.saturating_sub(u64::from(live));
+        }
+    }
+
+    /// Set or clear the quarantine flag `bad` on an SSD segment and keep the
+    /// durable-class totals in sync. Returns `true` if the flag changed.
+    pub fn set_bad(&mut self, seg: SegId, bad: bool) -> bool {
+        if seg.is_ram_only() {
+            return false;
+        }
+        let change = match self.meta_mut(seg) {
+            Some(meta) if meta.bad != bad => {
+                let was_counted = is_counted_durable(meta);
+                meta.bad = bad;
+                let now_counted = is_counted_durable(meta);
+                if was_counted && !now_counted {
+                    Some((false, meta.rec_total, meta.rec_live))
+                } else if !was_counted && now_counted {
+                    Some((true, meta.rec_total, meta.rec_live))
+                } else {
+                    None
+                }
+            }
+            Some(_) => return false,
+            None => return false,
+        };
+        match change {
+            Some((true, total, live)) => {
+                self.durable_rec_total += u64::from(total);
+                self.durable_rec_live += u64::from(live);
+            }
+            Some((false, total, live)) => {
+                self.durable_rec_total = self.durable_rec_total.saturating_sub(u64::from(total));
+                self.durable_rec_live = self.durable_rec_live.saturating_sub(u64::from(live));
+            }
+            None => {}
+        }
+        true
+    }
+
+    /// Move a durable (`D0`/`D1`/`D2`) `Sealed` segment to `PendingFree` and
+    /// remove it from the durable-class totals if it was counted. Returns
+    /// `true` if the transition happened.
+    pub fn mark_pending_free(&mut self, seg: SegId) -> bool {
+        if seg.is_ram_only() {
+            return false;
+        }
+        let drop = match self.meta_mut(seg) {
+            Some(meta) if is_durable_stream(meta.stream) && meta.state == SegState::Sealed => {
+                let drop = is_counted_durable(meta).then_some((meta.rec_total, meta.rec_live));
+                meta.state = SegState::PendingFree;
+                drop
+            }
+            _ => return false,
+        };
+        if let Some((total, live)) = drop {
+            self.durable_rec_total = self.durable_rec_total.saturating_sub(u64::from(total));
+            self.durable_rec_live = self.durable_rec_live.saturating_sub(u64::from(live));
+        }
+        true
+    }
+
+    /// Return a `PendingFree` SSD segment (with no RAM image) to `Free`.
+    /// Returns `true` if the transition happened.
+    pub fn free_pending(&mut self, seg: SegId) -> bool {
+        if seg.is_ram_only() {
+            return false;
+        }
+        let Some(meta) = self.meta(seg) else {
+            return false;
+        };
+        if meta.state != SegState::PendingFree || meta.image.is_some() {
+            return false;
+        }
+        self.ssd[seg.0 as usize] = None;
+        self.ssd_free.insert(seg);
+        true
     }
 
     /// Ids of the SSD segments not in state `Free`, in increasing order.
@@ -622,10 +804,16 @@ impl SegTab {
 
     /// Move an `Open` segment to `Sealed`. Other segments are left alone.
     pub fn seal(&mut self, seg: SegId) {
-        if let Some(meta) = self.meta_mut(seg) {
-            if meta.state == SegState::Open {
+        let add = match self.meta_mut(seg) {
+            Some(meta) if meta.state == SegState::Open => {
                 meta.state = SegState::Sealed;
+                is_counted_durable(meta).then_some((meta.rec_total, meta.rec_live))
             }
+            _ => None,
+        };
+        if let Some((total, live)) = add {
+            self.durable_rec_total += u64::from(total);
+            self.durable_rec_live += u64::from(live);
         }
     }
 
@@ -656,6 +844,13 @@ impl SegTab {
     #[cfg(test)]
     pub(crate) fn skew_ram_used_for_test(&mut self, delta: i32) {
         self.ram_used = self.ram_used.wrapping_add_signed(delta);
+    }
+
+    /// Skews the durable-class totals by `(dt, dl)`, as a counter bug would.
+    #[cfg(test)]
+    pub(crate) fn skew_durable_totals_for_test(&mut self, dt: i64, dl: i64) {
+        self.durable_rec_total = self.durable_rec_total.wrapping_add_signed(dt);
+        self.durable_rec_live = self.durable_rec_live.wrapping_add_signed(dl);
     }
 
     /// Index in `ram` of a RAM segment id; `None` for SSD ids and ids past the table.
@@ -691,6 +886,17 @@ impl Chain {
         next_seg: None,
         chain_seq: 0,
     };
+}
+
+/// True for the durable-class streams D0, D1, D2.
+fn is_durable_stream(stream: Stream) -> bool {
+    matches!(stream, Stream::D0 | Stream::D1 | Stream::D2)
+}
+
+/// True when `meta` contributes to the durable-class garbage totals
+/// (`docs/architecture.md` section 14.1).
+fn is_counted_durable(meta: &SegMeta) -> bool {
+    is_durable_stream(meta.stream) && meta.state == SegState::Sealed && !meta.bad
 }
 
 /// `max_expire` after appending a record that expires at `expire_at` (0: never)
