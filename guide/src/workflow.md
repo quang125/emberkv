@@ -48,8 +48,8 @@ Counted from the git history and the review reports on 25 December 2026, in the 
 | | |
 |---|---|
 | Stages closed | 4 (stages 0 to 3), in about 18 hours from the first commit |
-| Rust in the repository, tests included | about 54,000 lines |
-| Tests | about 950 |
+| Rust in the repository, tests included | about 59,000 lines (55,000 non-blank) |
+| Tests | about 1,040 |
 | Review reports on tasks | 21, up to T-4.6 |
 | Blocked at the first review | 10 of 21 |
 | Most review rounds for one task | 10 (T-0.3, the lint that guards the core) |

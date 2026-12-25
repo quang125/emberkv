@@ -2,6 +2,8 @@
 
 The design makes eight claims that can be measured. Each has a threshold written down before the measurement, and the result is published as `MET`, `MISSED` or `INCONCLUSIVE`. A missed threshold is not adjusted afterwards.
 
+*Write amplification* is the number of bytes written to the SSD for each byte the client sent. *p99* is the time within which 99% of the requests finish.
+
 | ID | Claim | Threshold | Result |
 |---|---|---|---|
 | H1 | Index RAM per key | at most 13 bytes | **MET**, 12.87 bytes with 10 million keys |
@@ -15,6 +17,6 @@ The design makes eight claims that can be measured. Each has a threshold written
 
 ## Throughput so far
 
-RAM only, one shard, 16 connections, 90% reads, on a laptop with an AMD Ryzen AI 9 365 under WSL2: **33,226 operations per second**, p99 756 microseconds.
+RAM only, one shard, 16 connections, 90% reads, on a machine with an AMD Ryzen AI 9 365 under WSL2: **33,226 operations per second**, p99 756 microseconds.
 
 That is below the 100,000 the plan had hoped for. A minimal echo server on the same machine reached 34,675, so the limit there is the TCP loopback of WSL2 and not the store. Batched writes reached about 400,000 commands per second. These numbers say little about real hardware and will be measured again on native Linux.

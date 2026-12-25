@@ -37,4 +37,4 @@ The contract of each later stage is completed when that stage opens, against the
 - **Separate budgets.** When one quota runs out, the work moves to another.
 - **Comparison.** The same process shows which model handles which kind of task.
 
-A typical chain in stage 4: Sonnet wrote the cold read path (T-4.1), Gemini reviewed it, GPT fixed the findings and Opus built the next task on top.
+A typical chain in stage 4: Sonnet wrote the cold read path (T-4.1), Gemini reviewed it, GPT fixed the findings, and Opus built T-4.2 on top.

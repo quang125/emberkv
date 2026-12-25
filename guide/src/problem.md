@@ -11,9 +11,9 @@ emberkv puts both kinds in one process, with one index and one pool of RAM and S
 
 | | Cache class | Durable class |
 |---|---|---|
-| Acknowledged when | It is in RAM | It is on the SSD (`fdatasync` finished) |
+| Acknowledged when | It is in RAM | It is on the SSD and synced (`fdatasync`), so a power loss cannot undo it |
 | RAM is full | Moves to the SSD if it is worth it, otherwise dropped | Only the RAM copy is dropped |
-| SSD is full | The oldest segment is dropped | The write is refused with an error |
+| SSD is full | The oldest cache segment is dropped | The write is refused with an error |
 | After a crash | Empty | Every acknowledged write is there |
 
 The client chooses the class per command.
@@ -28,6 +28,6 @@ Range scans, replication to other machines, transactions over several keys, and 
 
 ## Why both classes together
 
-- Overwriting a cold cache key needs no SSD read, because the cache class may lose data.
-- Cache space on the SSD is reclaimed by dropping whole segments. Copying is needed only for the durable class.
+- Overwriting a cache key that is only on the SSD needs no read, because the cache class may lose data.
+- Cache space on the SSD is reclaimed by dropping whole segments. Expired ones need no copying at all; when a segment is dropped early, at most a limited amount of its hot records is kept.
 - Hot durable records and hot cache records compete for the same RAM, so RAM goes where the reads are.
