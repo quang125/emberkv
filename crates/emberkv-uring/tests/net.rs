@@ -6,8 +6,11 @@
 //! timeout, so a hung ring fails the test instead of hanging the run.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -65,6 +68,9 @@ enum Mode {
     Echo,
     /// Hold every reply until the next `tick`.
     ReplyInTick,
+    /// Hold every reply until this many more `tick`s have passed after the
+    /// one that follows the request.
+    ReplyAfterTicks(u32),
     /// Emit these actions, then the reply, from `handle`. A function because
     /// actions are not `Send` and must be made on the driver thread.
     Extra(MakeActions),
@@ -111,7 +117,8 @@ fn answer(op: &Op) -> Response {
 struct TestMachine {
     mode: Mode,
     log: Log,
-    held: Vec<Action>,
+    /// Held replies, each with the number of ticks still to wait.
+    held: Vec<(u32, Action)>,
 }
 
 impl TestMachine {
@@ -137,7 +144,8 @@ impl Machine for TestMachine {
                 });
                 match self.mode {
                     Mode::Echo => out.push(reply),
-                    Mode::ReplyInTick => self.held.push(reply),
+                    Mode::ReplyInTick => self.held.push((0, reply)),
+                    Mode::ReplyAfterTicks(ticks) => self.held.push((ticks, reply)),
                     Mode::Extra(extra) => {
                         out.extend(extra());
                         out.push(reply);
@@ -151,7 +159,14 @@ impl Machine for TestMachine {
 
     fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
         self.record(Seen::Tick { now });
-        out.append(&mut self.held);
+        let mut still_held = Vec::new();
+        for (ticks, reply) in self.held.drain(..) {
+            match ticks.checked_sub(1) {
+                None => out.push(reply),
+                Some(left) => still_held.push((left, reply)),
+            }
+        }
+        self.held = still_held;
     }
 
     fn check_invariants(&self, _disk: &dyn DiskView) -> Result<(), String> {
@@ -817,6 +832,228 @@ fn closing_a_connection_stops_its_send_in_flight() {
     let whole = 4 + FRAME_RESP_MIN as usize + HUGE_REPLY_LEN;
     assert!(total < whole, "the whole reply ({total} bytes) was sent");
     server.stop().expect("run");
+}
+
+// A client that sends its requests, shuts down its sending side, then reads
+// (like `nc -N`) gets every reply in full, a 64 MiB one included, then the
+// close. The machine gets ConnClosed once the connection is really closed.
+#[test]
+fn half_closed_client_gets_every_reply() {
+    let server = start(Mode::Echo);
+    let mut client = Client::connect(server.addr);
+    let small = sample_request(2, 0);
+    client.send(&[
+        request(Opcode::Get, Class::Cache, 1, HUGE_KEY, b""),
+        small.clone(),
+    ]);
+    client.stream.shutdown(Shutdown::Write).expect("shutdown");
+    let conn = server.conn_of(2);
+
+    let mut all = Vec::new();
+    client
+        .stream
+        .read_to_end(&mut all)
+        .expect("read to the close");
+    let huge_frame = 4 + FRAME_RESP_MIN as usize + HUGE_REPLY_LEN;
+    assert!(all.len() > huge_frame, "got {} bytes", all.len());
+    let (huge, rest) = all.split_at(huge_frame);
+    assert_eq!(
+        u32::from_le_bytes([huge[0], huge[1], huge[2], huge[3]]) as usize,
+        huge_frame - 4
+    );
+    // frame_len, status, 3 reserved bytes, req_id (docs/protocol.md section 3).
+    assert_eq!(huge[4], Status::Ok as u8);
+    assert_eq!(
+        u32::from_le_bytes([huge[8], huge[9], huge[10], huge[11]]),
+        1
+    );
+    assert!(huge[4 + FRAME_RESP_MIN as usize..]
+        .iter()
+        .all(|&b| b == HUGE_BYTE));
+    match parse_response(rest) {
+        Parsed::Frame { frame, consumed } => {
+            assert_eq!(consumed, rest.len(), "bytes after the last reply");
+            check_answers(std::slice::from_ref(&small), vec![frame]);
+        }
+        other => panic!("second reply missing: {other:?}"),
+    }
+    server.wait_for("ConnClosed", |s| closed_in(s).contains(&conn));
+    server.stop().expect("run");
+}
+
+// A peer that shuts down its sending side when it is owed nothing is closed
+// at once: it reads the close, and the machine gets ConnClosed.
+#[test]
+fn half_close_with_nothing_owed_closes_at_once() {
+    let server = start(Mode::Echo);
+    let mut client = Client::connect(server.addr);
+    let req = sample_request(400, 0);
+    client.send(std::slice::from_ref(&req));
+    check_answers(std::slice::from_ref(&req), client.recv_n(1));
+    let conn = server.conn_of(400);
+    client.stream.shutdown(Shutdown::Write).expect("shutdown");
+    client.expect_closed();
+    server.wait_for("ConnClosed", |s| closed_in(s).contains(&conn));
+    server.stop().expect("run");
+}
+
+// After the peer shuts down its sending side, the connection stays open until
+// the machine has replied to every request it was handed, however late.
+#[test]
+fn half_close_waits_for_replies_still_with_the_machine() {
+    let server = start(Mode::ReplyAfterTicks(3));
+    let mut client = Client::connect(server.addr);
+    let reqs: Vec<RequestFrame> = (0..10)
+        .map(|i| sample_request(300 + i, i as usize))
+        .collect();
+    client.send(&reqs);
+    client.stream.shutdown(Shutdown::Write).expect("shutdown");
+    let conn = server.conn_of(309);
+    check_answers(&reqs, client.recv_n(reqs.len()));
+    client.expect_closed();
+    server.wait_for("ConnClosed", |s| closed_in(s).contains(&conn));
+    server.stop().expect("run");
+}
+
+/// Environment variable that makes `accept_shortage_child` do its work.
+const ACCEPT_CHILD_ENV: &str = "EMBERKV_URING_ACCEPT_CHILD";
+/// How long the child counts ticks while accepts fail.
+const MEASURE_WINDOW: Duration = Duration::from_secs(1);
+/// Most ticks allowed in that window. An idle loop turns about every
+/// 100 ms; a loop that re-arms a failing accept at once turns millions of times.
+const MAX_TICKS_PER_WINDOW: usize = 100;
+
+fn nofile_limit() -> libc::rlimit {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one `rlimit` into the struct passed, which
+    // lives for the whole call.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    assert_eq!(rc, 0, "getrlimit: {}", io::Error::last_os_error());
+    limit
+}
+
+fn set_nofile_limit(limit: &libc::rlimit) {
+    // SAFETY: setrlimit only reads the struct passed, which lives for the call.
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) };
+    assert_eq!(rc, 0, "setrlimit: {}", io::Error::last_os_error());
+}
+
+/// The server side of `accept_pauses_on_fd_shortage_and_recovers`. It changes
+/// the fd limit of its whole process, so it runs alone in a child process,
+/// driven over stdin and stdout. Without the environment variable it does
+/// nothing.
+#[test]
+#[ignore = "run in a child process by accept_pauses_on_fd_shortage_and_recovers"]
+fn accept_shortage_child() {
+    if std::env::var_os(ACCEPT_CHILD_ENV).is_none() {
+        return;
+    }
+    let original = nofile_limit();
+    // Linux gives out the lowest free fd number. The limit leaves room for
+    // exactly the two fds the driver opens (the ring and the listener); after
+    // that no new fd can be made, so every accept fails with EMFILE. The limit
+    // is lowered before the driver starts because the kernel reads it when an
+    // io_uring accept is prepared, not when the fd is made.
+    let lowest_free = File::open("/dev/null").expect("open").as_raw_fd();
+    let driver_fds = 2;
+    set_nofile_limit(&libc::rlimit {
+        rlim_cur: libc::rlim_t::try_from(lowest_free + driver_fds).expect("fd number"),
+        rlim_max: original.rlim_max,
+    });
+    let server = start(Mode::Echo);
+    let no_fd_left = File::open("/dev/null").map_err(|e| e.raw_os_error());
+    assert_eq!(
+        no_fd_left.err(),
+        Some(Some(libc::EMFILE)),
+        "an fd is still free"
+    );
+    println!("PORT {}", server.addr.port());
+    let mut lines = io::stdin().lock().lines();
+    let mut next_line = || lines.next().expect("parent line").expect("read stdin");
+    assert_eq!(next_line(), "MEASURE");
+    let ticks = |seen: &[Seen]| {
+        seen.iter()
+            .filter(|s| matches!(s, Seen::Tick { .. }))
+            .count()
+    };
+    let before = ticks(&server.seen());
+    thread::sleep(MEASURE_WINDOW);
+    let after = ticks(&server.seen());
+    println!("TICKS {}", after - before);
+    println!("REQUESTS {}", server.requests().len());
+    set_nofile_limit(&original);
+    println!("RESTORED");
+    assert_eq!(next_line(), "DONE");
+    server.stop().expect("run");
+    println!("STOPPED");
+}
+
+// An accept that fails for lack of fds (EMFILE) is not re-armed at once, so
+// the loop does not spin; once fds are available again, the waiting
+// connections are accepted and served.
+#[test]
+fn accept_pauses_on_fd_shortage_and_recovers() {
+    let mut child = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "accept_shortage_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(ACCEPT_CHILD_ENV, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn child");
+    let mut to_child = child.stdin.take().expect("child stdin");
+    let from_child = child.stdout.take().expect("child stdout");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(from_child).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let expect_line = |prefix: &str| -> String {
+        loop {
+            let line = rx
+                .recv_timeout(THREAD_TIMEOUT)
+                .unwrap_or_else(|_| panic!("child never printed {prefix:?}"));
+            // libtest may have written "test name ... " on the same line first.
+            if let Some((_, rest)) = line.split_once(prefix) {
+                return rest.to_string();
+            }
+        }
+    };
+
+    let port: u16 = expect_line("PORT ").parse().expect("port");
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let reqs: Vec<RequestFrame> = (0..4u32).map(|i| sample_request(i, i as usize)).collect();
+    let mut clients: Vec<Client> = reqs.iter().map(|_| Client::connect(addr)).collect();
+    for (client, req) in clients.iter_mut().zip(&reqs) {
+        client.send(std::slice::from_ref(req));
+    }
+    writeln!(to_child, "MEASURE").expect("to child");
+    let ticks: usize = expect_line("TICKS ").parse().expect("ticks");
+    let seen: usize = expect_line("REQUESTS ").parse().expect("requests");
+    assert_eq!(seen, 0, "a connection was accepted despite the fd limit");
+    assert!(
+        ticks > 0 && ticks < MAX_TICKS_PER_WINDOW,
+        "{ticks} ticks in {MEASURE_WINDOW:?}"
+    );
+    expect_line("RESTORED");
+    for (client, req) in clients.iter_mut().zip(&reqs) {
+        check_answers(std::slice::from_ref(req), client.recv_n(1));
+    }
+    writeln!(to_child, "DONE").expect("to child");
+    expect_line("STOPPED");
+    assert!(child.wait().expect("child exit").success());
 }
 
 // tick is called after each batch of events: a machine that answers only from

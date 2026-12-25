@@ -235,6 +235,15 @@ fn is_retry(res: i32) -> bool {
     res == -libc::EAGAIN || res == -libc::EINTR
 }
 
+/// True for an accept result saying the process or system is out of file
+/// descriptors or memory. Accepting again at once would fail the same way, so
+/// the accept waits out one `IDLE_WAIT` first.
+fn is_resource_shortage(res: i32) -> bool {
+    [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM]
+        .iter()
+        .any(|&errno| res == -errno)
+}
+
 // ---------------------------------------------------------------------------
 // Driver
 // ---------------------------------------------------------------------------
@@ -266,9 +275,25 @@ pub struct Driver<M: Machine> {
     completions: Vec<(u64, i32)>,
     /// Connections with response bytes to send.
     to_flush: Vec<u64>,
+    /// Set after an accept failed for lack of fds or memory: no accept is armed
+    /// until this time.
+    accept_paused_until: Option<Instant>,
     /// Makes the type `!Send` and `!Sync`: the ring belongs to the thread that
     /// opened it.
     _one_thread: PhantomData<*mut ()>,
+    /// What `Drop` saw, for the tests.
+    #[cfg(test)]
+    drop_record: std::rc::Rc<std::cell::Cell<Option<DropRecord>>>,
+}
+
+/// What `Drop` saw: operations in flight when it started and when it let the
+/// connections go, and whether it leaked them.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DropRecord {
+    in_flight_at_start: u64,
+    in_flight_at_release: u64,
+    leaked: bool,
 }
 
 impl<M: Machine> Driver<M> {
@@ -302,7 +327,10 @@ impl<M: Machine> Driver<M> {
             actions: Vec::new(),
             completions: Vec::new(),
             to_flush: Vec::new(),
+            accept_paused_until: None,
             _one_thread: PhantomData,
+            #[cfg(test)]
+            drop_record: Default::default(),
         };
         driver.arm_accept()?;
         Ok(driver)
@@ -321,6 +349,16 @@ impl<M: Machine> Driver<M> {
     /// emitted order. `Read`, `Write`, `Sync` and `Trim` make `run` return an
     /// `Unsupported` error; `WakeAt`, `Stopped` and `Fatal` are ignored until
     /// T-2.9.
+    ///
+    /// A peer that shuts down its sending side still gets every reply to the
+    /// requests already handed to the machine; the connection is closed (and
+    /// the machine gets `ConnClosed`) once the last one is written. An accept
+    /// that fails for lack of fds or memory is retried only after `IDLE_WAIT`.
+    ///
+    /// After `run` returns `Ok(())` it may be called again. After it returns
+    /// `Err`, the driver must not be run again, only dropped: the error may
+    /// have cut a batch of completions short, leaving some connections that
+    /// never read or write again.
     pub fn run(&mut self, stop: &AtomicBool) -> io::Result<()> {
         loop {
             if stop.load(Ordering::Acquire) {
@@ -328,6 +366,7 @@ impl<M: Machine> Driver<M> {
             }
             self.wait()?;
             self.reap()?;
+            self.resume_accept()?;
             let now = self.clock.now();
             let mut events = std::mem::take(&mut self.events);
             for ev in events.drain(..) {
@@ -360,7 +399,8 @@ impl<M: Machine> Driver<M> {
     /// Every buffer the entry points to must stay allocated, and must be
     /// neither read nor written by this process (beyond what the operation's
     /// direction allows the kernel), until the entry's completion is reaped.
-    /// Every fd it names must stay open until then.
+    /// Every fd it names must stay open at least until the entry has been
+    /// submitted; the kernel then holds its own reference to the file.
     unsafe fn push(&mut self, entry: &squeue::Entry) -> io::Result<()> {
         loop {
             // SAFETY: forwarded from this function's contract.
@@ -386,9 +426,23 @@ impl<M: Machine> Driver<M> {
         .user_data(pack(Kind::Accept, NO_CONN));
         // SAFETY: the accept passes no address buffer (both pointers are null),
         // so the kernel writes no memory of ours. The listening socket is owned
-        // by `self` and closed only when the driver is dropped, after `Drop`
-        // has drained or cancelled the operations in flight.
+        // by `self` and closed only when the driver is dropped, and `Drop`
+        // submits every queued entry before the fields are dropped. If `Drop`
+        // gives up waiting, the listener is closed while the accept may still
+        // be with the kernel; that is harmless, since the kernel holds its own
+        // reference to the file and the accept touches no memory of ours.
         unsafe { self.push(&entry) }
+    }
+
+    /// Arms the accept again once a pause after a resource shortage is over.
+    fn resume_accept(&mut self) -> io::Result<()> {
+        match self.accept_paused_until {
+            Some(until) if Instant::now() >= until => {
+                self.accept_paused_until = None;
+                self.arm_accept()
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Arms a receive into the free tail of a connection's read buffer.
@@ -546,7 +600,13 @@ impl<M: Machine> Driver<M> {
             Some((Kind::Accept, _)) => {
                 if res >= 0 {
                     self.add_conn(res)?;
+                } else if is_resource_shortage(res) {
+                    // Accepting again now would fail at once and spin the loop.
+                    self.accept_paused_until = Some(Instant::now() + IDLE_WAIT);
+                    return Ok(());
                 }
+                // Other errors concern one connection only (for example
+                // ECONNABORTED): accept the next at once.
                 self.arm_accept()
             }
             Some((Kind::Recv, id)) => self.on_recv(id, res),
@@ -587,7 +647,14 @@ impl<M: Machine> Driver<M> {
         if is_retry(res) {
             return self.arm_recv(id);
         }
-        // 0 is end of stream, negative an error: either way the connection is over.
+        if res == 0 {
+            // The peer shut down its sending side. Read no more (a partial
+            // frame left in the buffer can never complete), but write every
+            // reply it is still owed before closing.
+            conn.read_closed = true;
+            return self.close_if_drained(id);
+        }
+        // A receive error ends the connection.
         let Some(n) = usize::try_from(res).ok().filter(|&n| n > 0) else {
             return self.close_conn(id);
         };
@@ -606,11 +673,14 @@ impl<M: Machine> Driver<M> {
                 } => {
                     let req_id = frame.req_id;
                     match op_of(frame) {
-                        Some(op) => self.events.push(Event::Request {
-                            conn: id,
-                            req_id,
-                            op,
-                        }),
+                        Some(op) => {
+                            conn.awaiting_replies = conn.awaiting_replies.saturating_add(1);
+                            self.events.push(Event::Request {
+                                conn: id,
+                                req_id,
+                                op,
+                            });
+                        }
                         None => {
                             let hello = ResponseFrame {
                                 status: Status::Ok,
@@ -657,11 +727,35 @@ impl<M: Machine> Driver<M> {
                 return self.close_conn(id);
             }
         }
-        if conn.has_unsent() && !conn.flush_queued {
-            conn.flush_queued = true;
-            self.to_flush.push(id);
+        if conn.has_unsent() {
+            if !conn.flush_queued {
+                conn.flush_queued = true;
+                self.to_flush.push(id);
+            }
+            return Ok(());
+        }
+        self.close_if_drained(id)
+    }
+
+    /// Closes a half-closed connection once every reply it is owed has been
+    /// written to the socket.
+    fn close_if_drained(&mut self, id: u64) -> io::Result<()> {
+        if self
+            .conns
+            .get(&id)
+            .is_some_and(|c| !c.closing && c.drained())
+        {
+            return self.close_conn(id);
         }
         Ok(())
+    }
+
+    /// Queues the machine's reply to a request on its connection.
+    fn reply(&mut self, id: u64, frame: &ResponseFrame) {
+        if let Some(conn) = self.conns.get_mut(&id) {
+            conn.awaiting_replies = conn.awaiting_replies.saturating_sub(1);
+        }
+        self.queue(id, frame);
     }
 
     /// Carries out the actions of this batch in emitted order.
@@ -671,7 +765,7 @@ impl<M: Machine> Driver<M> {
         for action in actions.drain(..) {
             match action {
                 Action::Reply { conn, req_id, resp } => {
-                    self.queue(conn, &response_frame(req_id, resp));
+                    self.reply(conn, &response_frame(req_id, resp));
                 }
                 // Timers, the stop sequence and fatal errors belong to T-2.9.
                 Action::WakeAt { .. } | Action::Stopped | Action::Fatal { .. } => {}
@@ -711,6 +805,8 @@ impl<M: Machine> Drop for Driver<M> {
     /// within `DROP_DRAIN_WAIT`, leaks the connections rather than free memory
     /// the kernel may still write to.
     fn drop(&mut self) {
+        #[cfg(test)]
+        let in_flight_at_start = self.in_flight;
         for conn in self.conns.values() {
             let _ = conn.stream().shutdown(Shutdown::Both);
         }
@@ -735,7 +831,14 @@ impl<M: Machine> Drop for Driver<M> {
                 .in_flight
                 .saturating_sub(u64::try_from(reaped).unwrap_or(u64::MAX));
         }
-        if self.in_flight > 0 {
+        let leak = self.in_flight > 0;
+        #[cfg(test)]
+        self.drop_record.set(Some(DropRecord {
+            in_flight_at_start,
+            in_flight_at_release: self.in_flight,
+            leaked: leak,
+        }));
+        if leak {
             std::mem::forget(std::mem::take(&mut self.conns));
         }
     }
@@ -922,8 +1025,10 @@ mod tests {
     // Closing a connection whose send is blocked (the peer reads nothing and
     // stays connected) still frees it: the shutdown and the cancel end the send,
     // so the `Conn` is dropped without any help from the peer.
-    #[test]
-    fn closed_connection_with_a_blocked_send_is_dropped() {
+    /// A driver with one connection whose peer reads nothing and whose send is
+    /// blocked on the full socket. Returns the driver, the peer and the
+    /// connection id.
+    fn driver_with_blocked_send() -> (Driver<Idle>, TcpStream, u64) {
         let addr = "127.0.0.1:0".parse().expect("addr");
         let mut d = Driver::new(Idle, addr, hello()).expect("driver");
         let peer = TcpStream::connect(d.local_addr()).expect("connect");
@@ -948,6 +1053,13 @@ mod tests {
                 break;
             }
         }
+        (d, peer, id)
+    }
+
+    #[test]
+    fn closed_connection_with_a_blocked_send_is_dropped() {
+        let (mut d, peer, id) = driver_with_blocked_send();
+        let deadline = Instant::now() + SCENARIO_TIMEOUT;
         d.close_conn(id).expect("close");
         assert!(d
             .events
@@ -959,5 +1071,66 @@ mod tests {
         }
         assert_eq!(d.in_flight, 1, "only the accept is left");
         drop(peer);
+    }
+
+    // Dropping the driver while a receive and a blocked send are with the
+    // kernel waits for every operation to complete (or be cancelled) before
+    // the connection buffers are let go, and does not need to leak them.
+    #[test]
+    fn drop_waits_for_operations_in_flight_before_freeing_buffers() {
+        let (d, peer, id) = driver_with_blocked_send();
+        assert!(d.conns[&id].recv_in_flight && d.conns[&id].send_in_flight);
+        // The accept, the receive and the send.
+        assert_eq!(d.in_flight, 3);
+        let record = d.drop_record.clone();
+        let started = Instant::now();
+        drop(d);
+        assert!(started.elapsed() < DROP_DRAIN_WAIT, "drop gave up waiting");
+        assert_eq!(
+            record.get(),
+            Some(DropRecord {
+                in_flight_at_start: 3,
+                in_flight_at_release: 0,
+                leaked: false,
+            })
+        );
+        drop(peer);
+    }
+
+    // If an operation never completes within DROP_DRAIN_WAIT, Drop leaks the
+    // connections instead of freeing buffers the kernel may still use. The
+    // never-completing operation is faked by counting one more than was pushed.
+    #[test]
+    fn drop_leaks_buffers_when_an_operation_never_completes() {
+        let (mut d, peer, _id) = driver_with_blocked_send();
+        d.in_flight += 1;
+        let record = d.drop_record.clone();
+        let started = Instant::now();
+        drop(d);
+        assert!(
+            started.elapsed() >= DROP_DRAIN_WAIT,
+            "drop stopped waiting early"
+        );
+        assert_eq!(
+            record.get(),
+            Some(DropRecord {
+                in_flight_at_start: 4,
+                in_flight_at_release: 1,
+                leaked: true,
+            })
+        );
+        drop(peer);
+    }
+
+    #[test]
+    fn only_fd_and_memory_shortages_pause_the_accept() {
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(is_resource_shortage(-errno), "errno {errno}");
+        }
+        for errno in [libc::ECONNABORTED, libc::EINTR, libc::EAGAIN, libc::EPERM] {
+            assert!(!is_resource_shortage(-errno), "errno {errno}");
+        }
+        assert!(!is_resource_shortage(0));
+        assert!(!is_resource_shortage(5));
     }
 }

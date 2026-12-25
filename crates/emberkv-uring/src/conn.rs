@@ -55,6 +55,11 @@ pub(crate) struct Conn {
     pub(crate) closing: bool,
     /// The connection is on the driver's list of connections to flush.
     pub(crate) flush_queued: bool,
+    /// The peer has shut down its sending side (a receive returned 0): no more
+    /// receives, but replies still go out until none is owed.
+    pub(crate) read_closed: bool,
+    /// Requests handed to the machine whose reply has not been queued yet.
+    pub(crate) awaiting_replies: u64,
 }
 
 impl Conn {
@@ -72,7 +77,15 @@ impl Conn {
             send_in_flight: false,
             closing: false,
             flush_queued: false,
+            read_closed: false,
+            awaiting_replies: 0,
         }
+    }
+
+    /// True when the peer has stopped sending and every reply it is owed has
+    /// been written to the socket: the connection can be closed.
+    pub(crate) fn drained(&self) -> bool {
+        self.read_closed && self.awaiting_replies == 0 && !self.send_in_flight && !self.has_unsent()
     }
 
     /// The socket.
