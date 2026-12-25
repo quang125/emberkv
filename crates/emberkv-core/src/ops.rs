@@ -885,6 +885,11 @@ impl Shard {
             if !overwrite {
                 self.index.remove(probe, held);
             }
+            if urgent.is_some() {
+                self.urgent_evict_failed = Some(
+                    "INV-?: urgent eviction picked a victim, yet cache PUT was refused with ERR_FULL for lack of RAM".to_string(),
+                );
+            }
             return Response::ErrFull;
         };
         let span = span_of(addr.offset(), len);
@@ -992,7 +997,15 @@ impl Shard {
         let lock = self.lock_of(checked);
         self.locks.hold(lock);
         let Some((lsn, addr)) = self.append_d0(rec, now) else {
+            // Not reached when `victim` is Some: urgent eviction should have
+            // freed a RAM segment for D0.
             self.locks.release(lock);
+            if victim.is_some() {
+                let kind = if rec.tombstone { "DELETE" } else { "PUT" };
+                self.urgent_evict_failed = Some(format!(
+                    "INV-?: urgent eviction picked a victim, yet durable {kind} was refused with ERR_FULL for lack of RAM"
+                ));
+            }
             return None;
         };
         if rec.tombstone {

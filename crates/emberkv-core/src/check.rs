@@ -118,6 +118,9 @@ pub fn check_quick(shard: &Shard, disk: &dyn DiskView) -> Result<(), String> {
 }
 
 fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String> {
+    if let Some(reason) = shard.urgent_evict_failed.as_deref() {
+        return Err(reason.to_string());
+    }
     check_pending_slots(shard)?;
     if shard.phase == Phase::Booting {
         // Replay has a partial segment table and index.
@@ -2123,5 +2126,19 @@ mod cold_tests {
         let meta = rig.shard.segs.meta_mut(SegId(0)).expect("in use");
         meta.durable = meta.fill - 1;
         assert_both(&rig, "INV-11");
+    }
+
+    #[test]
+    fn urgent_evict_failed_is_reported_by_both_checks() {
+        let mut rig = cold_rig();
+        assert_eq!(rig.shard.check_quick(&rig.disk), Ok(()));
+        assert_eq!(rig.shard.check_invariants(&rig.disk), Ok(()));
+        rig.shard.urgent_evict_failed = Some(
+            "INV-?: urgent eviction picked a victim, yet cache PUT was refused with ERR_FULL for lack of RAM".to_string(),
+        );
+        assert_both(&rig, "INV-?");
+        // Also reported while Booting.
+        rig.shard.phase = Phase::Booting;
+        assert_both(&rig, "INV-?");
     }
 }

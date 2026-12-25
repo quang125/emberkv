@@ -69,6 +69,15 @@ fn a_seed_of_cold_read_runs_twice_with_the_same_digest() {
     }
 }
 
+// Batched scenario `burst` passes and stays deterministic across reruns.
+#[test]
+fn a_seed_of_burst_runs_twice_with_the_same_digest() {
+    let sc = scenario("burst").expect("burst exists");
+    for seed in [0, 1, 2] {
+        emberkv_sim::runner::check_seed(&sc, seed).unwrap_or_else(|f| panic!("{f:?}"));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The fate of a Read, with a machine that does what a script says
 // ---------------------------------------------------------------------------

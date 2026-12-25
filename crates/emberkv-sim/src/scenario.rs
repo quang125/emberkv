@@ -253,6 +253,11 @@ pub struct Scenario {
     pub slow_lat_min_ns: u64,
     /// Longest latency of a slow `Read`.
     pub slow_lat_max_ns: u64,
+    /// Events fed through `handle` before one `tick` (`docs/architecture.md`
+    /// section 4.3). 1 calls `tick` after every event and draws nothing from
+    /// `batch_rng`; values above 1 draw each batch limit uniformly from
+    /// `1..=batch_max`.
+    pub batch_max: u32,
 }
 
 impl Scenario {
@@ -382,6 +387,7 @@ fn toy() -> Scenario {
         read_slow: Chance::NEVER,
         slow_lat_min_ns: 0,
         slow_lat_max_ns: 0,
+        batch_max: 1,
     }
 }
 
@@ -512,6 +518,7 @@ fn cache_ram() -> Scenario {
         read_slow: Chance::NEVER,
         slow_lat_min_ns: 0,
         slow_lat_max_ns: 0,
+        batch_max: 1,
     }
 }
 
@@ -653,6 +660,82 @@ fn cold_read() -> Scenario {
     }
 }
 
+/// Batch size limit of `burst`: events fed through `handle` before one `tick`.
+const BURST_BATCH_MAX: u32 = 1536;
+/// Most keys of a class in `burst`, collision table included.
+const BURST_KEYS_MAX: u32 = 4096;
+/// Fewest keys of a class in `burst`'s reading mode, collision table included.
+const BURST_HOT_KEYS_MIN: u32 = 3000;
+
+/// Write-heavy batched workload that drives emergency eviction inside `handle`
+/// (`docs/architecture.md` sections 4.3 and 8.1, `docs/reports/review-T-4.4.md`
+/// finding 2): SSD machine with `ram_segs = 32`, mixed small and large values
+/// (some segments hold more than 256 records, the tick budget), hot reads on
+/// the durable class so hot copies go home, 1 to 3 crashes, and no injected
+/// read faults.
+///
+/// Measured over seeds 0 to 23 with temporary counters in `emberkv-core`:
+/// emergency eviction of the cursor in 24/24 seeds (208 total, max 16; cursor
+/// recheck after `walk_cursor` in 2/24 seeds, 2 total), of a parked segment
+/// in 23/24 seeds (97 total, max 10), of a queued segment in 24/24 seeds
+/// (255 total, max 23); hot copies sent home in 15/24 seeds (1407 total,
+/// max 386); RAM turned over 3.7 to 4.4 times (mean 4.4); 1 to 3 crashes;
+/// `full_ssd` 0/24; RAM-exhaustion `ERR_FULL` 0/24; `ssd_reads_get` 16 130,
+/// `ssd_reads_verify` 29 024, `recover_verify_reads` 2863, `ram_to_hot` 70 338.
+fn burst() -> Scenario {
+    Scenario {
+        name: "burst",
+        steps: 65_000,
+        check_every: 4096,
+        check_full_every: 32_768,
+        batch_max: BURST_BATCH_MAX,
+        gap_min_ns: 0,
+        gap_max_ns: 500,
+        io_lat_min_ns: 100_000,
+        io_lat_max_ns: 400_000,
+        durable_pct: 35,
+        get_pct: 40,
+        put_pct: 55,
+        delete_pct: 5,
+        value_min: 6000,
+        value_max: 8192,
+        value_small_pct: 20,
+        value_small_max: 256,
+        keys_min: CACHE_RAM_KEYS_MIN - COLLIDE_KEYS_PER_CLASS,
+        keys_per_class: BURST_KEYS_MAX - COLLIDE_KEYS_PER_CLASS,
+        hot: Some(HotMode {
+            seed_pct: 100,
+            keys_min: BURST_HOT_KEYS_MIN,
+            recent: 1000,
+            recent_pct: 80,
+            head_pct: 25,
+            head_keys: 250,
+            clock_jump: Chance {
+                num: 1,
+                den: HOT_JUMP_EVERY,
+            },
+            clock_jump_max_s: HOT_JUMP_MAX_S,
+        }),
+        durable: Some(DurableModes {
+            crashes_min: 1,
+            crashes_max: 3,
+            small_ssd_pct: 0,
+            heavy_pct: 0,
+            ..durable_basic()
+                .durable
+                .expect("durable-basic has the durable modes")
+        }),
+        trim_noop: Chance { num: 1, den: 2 },
+        crash: Chance::NEVER,
+        read_flip: Chance::NEVER,
+        read_err: Chance::NEVER,
+        read_slow: Chance::NEVER,
+        slow_lat_min_ns: 0,
+        slow_lat_max_ns: 0,
+        ..durable_basic()
+    }
+}
+
 /// Every scenario, in the order `scenario_names` lists them.
 const SCENARIOS: &[fn() -> Scenario] = &[
     toy,
@@ -664,6 +747,7 @@ const SCENARIOS: &[fn() -> Scenario] = &[
     cache_ram,
     durable_basic,
     cold_read,
+    burst,
 ];
 
 /// The scenario called `name`, if there is one.
@@ -702,7 +786,8 @@ mod tests {
                 "toy-NonDeterministic",
                 "cache-ram",
                 "durable-basic",
-                "cold-read"
+                "cold-read",
+                "burst"
             ]
         );
     }
@@ -790,6 +875,7 @@ mod tests {
                 );
             }
             assert!(s.check_every > 0, "{name}");
+            assert!(s.batch_max >= 1, "{name}");
             assert!(s.gap_min_ns <= s.gap_max_ns, "{name}");
             assert!(s.value_min <= s.value_max, "{name}");
             assert!(s.value_max as usize <= VAL_MAX, "{name}");
@@ -878,9 +964,9 @@ mod tests {
                 < u64::from(s.clock_jump.num) * u64::from(h.clock_jump.den)
         );
         assert!(h.clock_jump_max_s > 0 && h.clock_jump_max_s < s.ttl_max_s);
-        // Only the scenarios with the mode have it: `cache-ram` and `cold-read`.
+        // Only the scenarios with the mode have it: `cache-ram`, `cold-read` and `burst`.
         for name in scenario_names() {
-            if !["cache-ram", "cold-read"].contains(&name) {
+            if !["cache-ram", "cold-read", "burst"].contains(&name) {
                 assert_eq!(scenario(name).expect("exists").hot, None, "{name}");
             }
         }
@@ -944,7 +1030,7 @@ mod tests {
         // turn `Trim` into a no-op.
         for name in scenario_names() {
             let other = scenario(name).expect("exists");
-            if !["durable-basic", "cold-read"].contains(&name) {
+            if !["durable-basic", "cold-read", "burst"].contains(&name) {
                 assert_eq!(other.durable, None, "{name}");
                 assert_eq!(other.trim_noop, Chance::NEVER, "{name}");
             }
@@ -1006,6 +1092,35 @@ mod tests {
                 let o = scenario(name).expect("exists");
                 assert!(!o.injects_read_faults(), "{name}");
                 assert_eq!(o.read_slow, Chance::NEVER, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn burst_parameters() {
+        let s = scenario("burst").expect("burst exists");
+        assert!(s.batch_max > 1);
+        assert_eq!(
+            s.machine,
+            MachineKind::ShardFile {
+                ram_segs: 32,
+                nbuckets: 64,
+                ssd_segs: 256
+            }
+        );
+        assert!(s.put_pct > s.get_pct);
+        assert!(s.value_small_pct > 0 && s.value_small_pct < 100);
+        assert!(s.value_small_max < s.value_min);
+        assert!(s.hot.is_some());
+        let d = s.durable.expect("the durable modes");
+        assert_eq!((d.crashes_min, d.crashes_max), (1, 3));
+        assert!(!s.injects_read_faults());
+        assert_eq!(s.read_slow, Chance::NEVER);
+        assert!(s.checks_durable_puts());
+        // All older scenarios keep single-event stepping.
+        for name in scenario_names() {
+            if name != "burst" {
+                assert_eq!(scenario(name).expect("exists").batch_max, 1, "{name}");
             }
         }
     }
