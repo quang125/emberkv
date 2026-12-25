@@ -100,3 +100,13 @@ Urgent::Cursor => {
 - Injected read errors combined with eviction in the simulator (T-4.4).
 - `ram_segs` below 32 with an unmodified build: `Shard::open` refuses it.
 - Eviction speed, and the cost of `urgent_victim` when many segments are pinned.
+
+## After the fixes
+
+Checked by the coordinator at `6a301d6`. Verdict: PASS.
+
+- Finding 1: fixed as proposed. Without the fix, `urgent_eviction_rechecks_the_records_left_behind` and
+  `a_put_that_evicts_the_cursor_segment_keeps_its_key` fail; with it, they pass.
+- Finding 2: `urgent_eviction_may_move_the_old_record_of_the_write` holds the order.
+- Finding 3: goes to T-4.4, whose scenario must reach emergency evictions, parked segments and returns to `home`.
+- Findings 4 to 6: accepted, no change.
