@@ -28,7 +28,7 @@ The "Checked by" column uses these terms: **model** (compare answers with the re
 | INV-16 | The number of SSD segments in use does not exceed `ssd_segs`; the reserve levels in `architecture.md` section 7.2 are respected | structure: every SSD segment in use has `free_at_alloc > reserve_at_alloc`, two fields of `SegMeta` written at allocation (the number of free segments, and the reserve level that applies to its stream: CKPT is 0; D1, D2 are `RESERVE_CKPT`; D0 is `RESERVE_CLEAN`; stream C is `RESERVE_PUT`) | 3 |
 | INV-18 | The record that a durable-class slot points to (going through `home` if it is a hot copy) always has an fsynced copy, with the same key and the same `lsn`, in a segment that has not been reused | structure | 3 |
 | INV-21 | The shard rejects every key that does not belong to it with `ERR_WRONG_SHARD` | test | 8 |
-| INV-24 | While a per-key lock is held, only the operation holding the lock may change, remove, or move the slots that belong to that lock | structure: for every operation holding a lock, every candidate address it remembers (`cur` of `GetCold`; `found` and `old` of `Verify`) still has a slot belonging to that lock pointing to it | 4 |
+| INV-24 | While a per-key lock is held, only the operation holding the lock may change, remove, or move the slots that belong to that lock | structure: for every operation holding a lock, every candidate address it remembers (`cur` of `GetCold`; `found`, `damaged` and `old` of `Verify`) still has a slot belonging to that lock pointing to it | 4 |
 
 ## Group C: disk and durability
 

@@ -628,7 +628,8 @@ fn the_superblock_waits_for_a_read_that_the_walk_does_not_wait_for() {
 }
 
 // Acceptance 6 for the replay: bad once, the read is done again and nothing is
-// lost; bad twice, the candidate is the old record.
+// lost; nor is it when it is bad twice: the damaged candidate is the old record
+// of the key, or it stays next to the one that is (D-27).
 #[test]
 fn a_bad_verification_read_of_the_replay_is_done_again_once() {
     type Fault = fn(AlignedBuf) -> ReadResult;
@@ -672,11 +673,6 @@ fn a_bad_verification_read_of_the_replay_is_done_again_once() {
                         let at = b.io.iter().position(of).expect("in flight");
                         b.complete_with(at, fault);
                     }
-                    let is_key = {
-                        let bytes = b.disk.read(offset, BLOCK);
-                        let key = &keys[1];
-                        bytes.windows(key.len()).any(|w| w == key.as_slice())
-                    };
                     b.settle();
                     assert_eq!(b.shard.phase(), Phase::Ready, "{:?}", b.fatal);
                     b.check();
@@ -685,15 +681,112 @@ fn a_bad_verification_read_of_the_replay_is_done_again_once() {
                     let lasting = u64::from(times == 2);
                     let errors = if is_error { (0, lasting) } else { (lasting, 0) };
                     assert_eq!((s.err_corrupt, s.err_read), errors);
-                    // Damaged for good, the other key goes with the old record.
-                    let gone = times == 2 && !is_key;
-                    assert_eq!(s.index_used_slots, slots - u64::from(gone));
+                    assert_eq!(s.index_used_slots, slots);
                     let model = Model::from([
-                        (keys[0].clone(), (!gone).then(|| b"old".to_vec())),
+                        (keys[0].clone(), Some(b"old".to_vec())),
                         (keys[1].clone(), (!delete).then(|| b"new".to_vec())),
                     ]);
                     b.assert_model(&model);
                     d.disk = b.stop();
+                }
+            }
+        }
+    }
+}
+
+/// Offsets of the record reads in flight, in the order the records were written.
+fn record_offsets(d: &Driver) -> Vec<u64> {
+    let mut offsets: Vec<u64> =
+        d.io.iter()
+            .filter_map(|io| match io {
+                Io::Record { offset, .. } => Some(*offset),
+                _ => None,
+            })
+            .collect();
+    offsets.sort_unstable();
+    offsets
+}
+
+/// Completes the read of the record at `offset`; `damaged`, both reads of it fail.
+fn complete_record(d: &mut Driver, offset: u64, damaged: bool) {
+    for _ in 0..1 + usize::from(damaged) {
+        let of = |io: &Io| matches!(io, Io::Record { offset: o, .. } if *o == offset);
+        let at = d.io.iter().position(of).expect("in flight");
+        d.complete_with(at, if damaged { failed } else { Ok });
+    }
+}
+
+// D-27: keys 0, 1 and 2 share a tag and are cold, and the reads of 0 and 2 fail
+// for good. A command on key 1 finds its record, so the slots of 0 and 2 are
+// those of other keys and stay. A command on key 3 finds none: each of the two
+// may be its old record, and both go. The same for the command itself and for
+// its replay, in whatever order the reads end.
+#[test]
+fn damaged_candidates_stay_exactly_when_the_key_is_found() {
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let keys = colliding(16, 4);
+    for replay in [false, true] {
+        for target in [1, 3] {
+            for delete in [false, true] {
+                for order in ORDERS {
+                    let what = format!("{replay}, {target}, {delete}, {order:?}");
+                    let op = if delete {
+                        del(&keys[target])
+                    } else {
+                        put(&keys[target], b"new")
+                    };
+                    let mut d = Driver::open(new_disk(16));
+                    for key in &keys[..3] {
+                        assert_eq!(d.req(put(key, b"old")), Response::Ok);
+                    }
+                    d.next_segment();
+                    let slots = d.shard.stats().index_used_slots;
+                    if replay {
+                        assert_eq!(d.req(op), Response::Ok);
+                        d = Driver::start(d.stop(), WALL);
+                    } else {
+                        d = Driver::open(d.stop());
+                        d.send(op);
+                    }
+                    d.hold_records();
+                    let offsets = record_offsets(&d);
+                    assert_eq!(offsets.len(), 3, "{what}");
+                    let first = d.shard.stats().index_used_slots;
+                    for (n, &which) in order.iter().enumerate() {
+                        assert_eq!(d.shard.stats().index_used_slots, first, "{what}: {n} reads");
+                        complete_record(&mut d, offsets[which], which != 1);
+                    }
+                    d.settle();
+                    assert_eq!(d.shard.phase(), Phase::Ready, "{what}: {:?}", d.fatal);
+                    d.check();
+                    if !replay {
+                        assert_eq!(std::mem::take(&mut d.replies).len(), 1, "{what}");
+                    }
+                    let s = d.shard.stats();
+                    assert_eq!((s.read_retries, s.err_read), (2, 2), "{what}");
+
+                    let found = target == 1;
+                    let kept = || Some(b"old".to_vec());
+                    let mut model = Model::from([
+                        (keys[0].clone(), found.then(kept).flatten()),
+                        (keys[1].clone(), kept()),
+                        (keys[2].clone(), found.then(kept).flatten()),
+                    ]);
+                    model.insert(keys[target].clone(), (!delete).then(|| b"new".to_vec()));
+                    let lost = 3 - model.values().flatten().count() as u64;
+                    assert_eq!(s.index_used_slots, slots - lost, "{what}");
+                    d.assert_model(&model);
+                    if found {
+                        let mut d = Driver::open(d.stop());
+                        d.assert_model(&model);
+                    }
                 }
             }
         }
@@ -809,6 +902,69 @@ fn a_bad_first_read_of_a_middle_segment_loses_nothing() {
         d.assert_model(&model);
         disk = d.stop();
     }
+}
+
+// Damage right behind the log looks like a torn batch, and one more read of the
+// segment settles that. A segment that has had its second read gets no third
+// one, also when the walk stopped for a verification read in between.
+#[test]
+fn a_pause_does_not_give_a_segment_a_third_read() {
+    let mut disk = with_history(b"k", vec![put(b"k", b"1"), put(b"k", b"2")]);
+    let seg = ssd_offset(SegId(1), 0);
+    let used = disk.read(seg, SEG_SIZE);
+    let used = 1 + used.iter().rposition(|&b| b != 0).expect("records");
+    let fill = used.next_multiple_of(BLOCK as usize) as u64;
+    disk.poke(seg + fill, &[0xA5; BLOCK as usize]);
+
+    let mut d = Driver::start(disk, WALL);
+    let mut hit = 0;
+    while let Some(at) = d.io.iter().position(|io| !io.is_record()) {
+        let first = hit == 0 && matches!(d.io[at], Io::Boot { offset, .. } if offset == seg);
+        hit += u32::from(first);
+        d.complete_with(at, if first { failed } else { Ok });
+    }
+    // The second record of `k` waits for the first one.
+    assert_eq!((d.shard.phase(), hit), (Phase::Booting, 1));
+    assert_eq!((d.reads(), d.io.len()), (1, 1));
+    assert_eq!(d.shard.stats().read_retries, 1);
+    d.settle();
+    assert_eq!(d.shard.phase(), Phase::Ready, "{:?}", d.fatal);
+    d.check();
+    let s = d.shard.stats();
+    assert_eq!((s.read_retries, s.err_read, s.err_corrupt), (1, 0, 0));
+    d.assert_model(&Model::from([
+        (b"k".to_vec(), Some(b"2".to_vec())),
+        (b"last".to_vec(), Some(b"last".to_vec())),
+    ]));
+}
+
+// A record that has to wait at the limit of the reads is looked at once more for
+// every read that comes back, and counts in its segment only once.
+#[test]
+fn a_record_that_waits_at_the_limit_is_counted_once() {
+    let (disk, model) = overwritten(700);
+    let mut d = Driver::start(disk, WALL);
+    d.hold_records();
+    assert_eq!(d.shard.phase(), Phase::Booting);
+    assert_eq!(
+        (d.reads(), d.io.len()),
+        (REPLAY_READS_MAX, REPLAY_READS_MAX)
+    );
+    d.settle();
+    assert_eq!(d.shard.phase(), Phase::Ready, "{:?}", d.fatal);
+    d.check();
+    let segs = d.shard.segtab();
+    let mut records = 0;
+    for seg in segs.ssd_ids_in_use() {
+        let meta = segs.meta(seg).expect("in use");
+        if meta.rec_total > 0 {
+            let lsns = meta.last_lsn - meta.first_lsn + 1;
+            assert_eq!(u64::from(meta.rec_total), lsns, "{seg:?}");
+        }
+        records += u64::from(meta.rec_total);
+    }
+    assert_eq!(records, d.shard.stats().recover_replayed);
+    d.assert_model(&model);
 }
 
 // The same log gives the same store in whatever order its reads come back, one
