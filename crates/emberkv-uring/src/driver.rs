@@ -223,13 +223,19 @@ fn open_ring_with<R>(
     }
 }
 
+/// True for an `io_uring_enter` error saying a signal arrived during the call
+/// (`docs/architecture.md` section 16): not an error, the loop carries on.
+fn is_interrupted(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EINTR)
+}
+
 /// True for an `io_uring_enter` error after which the loop just reaps what is
 /// there: the wait timed out, a signal arrived, or completions overflowed.
 fn is_transient_enter_error(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
-        Some(libc::ETIME | libc::EINTR | libc::EBUSY | libc::EAGAIN)
-    )
+        Some(libc::ETIME | libc::EBUSY | libc::EAGAIN)
+    ) || is_interrupted(err)
 }
 
 /// True for a receive or send result that asks to try again.
@@ -481,7 +487,8 @@ impl<M: Machine> Driver<M> {
     }
 
     /// Submits queued operations and waits up to `timeout` for at least one
-    /// completion.
+    /// completion. A timeout, or a signal arriving during the wait (EINTR),
+    /// ends the wait without error; the caller then reaps what is there.
     fn wait(&mut self, timeout: Duration) -> io::Result<()> {
         let timeout = types::Timespec::from(timeout);
         let args = types::SubmitArgs::new().timespec(&timeout);
@@ -512,8 +519,15 @@ impl<M: Machine> Driver<M> {
                 self.ledger.borrow_mut().lent(entry.get_user_data());
                 return Ok(());
             }
-            // The submission queue is full: hand its entries to the kernel.
-            self.ring.submit()?;
+            // The submission queue is full: hand its entries to the kernel. A
+            // signal arriving meanwhile (EINTR, `docs/architecture.md`
+            // section 16) is no error: the entries left are submitted on the
+            // next try.
+            match self.ring.submit() {
+                Ok(_) => {}
+                Err(err) if is_interrupted(&err) => {}
+                Err(err) => return Err(err),
+            }
         }
     }
 
@@ -1398,5 +1412,48 @@ mod tests {
         }
         assert!(!is_resource_shortage(0));
         assert!(!is_resource_shortage(5));
+    }
+
+    // A signal arriving while the ring waits or submits (EINTR) is not an
+    // error (docs/architecture.md section 16); other failures still are.
+    #[test]
+    fn eintr_from_the_ring_is_not_an_error() {
+        let eintr = io::Error::from_raw_os_error(libc::EINTR);
+        assert!(is_interrupted(&eintr));
+        assert!(is_transient_enter_error(&eintr));
+        for errno in [libc::ETIME, libc::EBUSY, libc::EAGAIN] {
+            let err = io::Error::from_raw_os_error(errno);
+            assert!(is_transient_enter_error(&err), "errno {errno}");
+            assert!(!is_interrupted(&err), "errno {errno}");
+        }
+        for errno in [libc::EBADF, libc::EFAULT, libc::EINVAL, libc::ENXIO] {
+            let err = io::Error::from_raw_os_error(errno);
+            assert!(!is_transient_enter_error(&err), "errno {errno}");
+            assert!(!is_interrupted(&err), "errno {errno}");
+        }
+    }
+
+    // Timers make the loop turn more often, but the accept stays paused until
+    // its deadline however often the loop asks to resume it.
+    #[test]
+    fn frequent_turns_do_not_shorten_the_accept_pause() {
+        let addr = "127.0.0.1:0".parse().expect("addr");
+        let mut d = Driver::new(Idle, addr, hello()).expect("driver");
+        let until = Instant::now() + IDLE_WAIT;
+        d.accept_paused_until = Some(until);
+        let accepts_before = d.in_flight;
+        while d.accept_paused_until.is_some() {
+            d.resume_accept().expect("resume");
+            if d.accept_paused_until.is_some() {
+                assert_eq!(d.in_flight, accepts_before, "accept armed early");
+                // A 1 ms timer, as a busy machine would set.
+                d.wait(wait_time(0, Some(1_000_000))).expect("wait");
+            }
+        }
+        assert!(
+            Instant::now() >= until,
+            "accept resumed before its deadline"
+        );
+        assert_eq!(d.in_flight, accepts_before + 1);
     }
 }

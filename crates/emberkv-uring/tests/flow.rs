@@ -1,6 +1,6 @@
 //! Integration tests of the driver's flow control (T-2.9): timers, the limit
-//! on unanswered requests per connection, the stop sequence, `Action::Fatal`,
-//! and the signal-driven stop flag of `emberkv_uring::sys`.
+//! on unanswered requests per connection, the stop sequence and
+//! `Action::Fatal`. Tests that send signals are in `tests/signal.rs`.
 //!
 //! Each test runs a `Driver` on its own thread, listening on 127.0.0.1 port 0,
 //! with a test machine built on that thread. Every blocking step has a
@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -21,7 +21,7 @@ use emberkv_proto::{
     encode_request, parse_response, Hello, Opcode, Parsed, RequestFrame, ResponseFrame, Status,
     FRAME_RESP_MIN, PROTO_VER,
 };
-use emberkv_uring::{sys, Driver};
+use emberkv_uring::Driver;
 
 /// Longest a client read or write may block.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -230,8 +230,9 @@ fn proc_addr(addr: SocketAddr) -> String {
     )
 }
 
-/// `(tx_queue, rx_queue)` in bytes of the TCP socket from `local` to `remote`.
-fn socket_queues(local: SocketAddr, remote: SocketAddr) -> (u64, u64) {
+/// `(tx_queue, rx_queue)` in bytes of the TCP socket from `local` to
+/// `remote`, if there is one.
+fn socket_queues(local: SocketAddr, remote: SocketAddr) -> Option<(u64, u64)> {
     let table = std::fs::read_to_string("/proc/net/tcp").expect("read /proc/net/tcp");
     let (local, remote) = (proc_addr(local), proc_addr(remote));
     for line in table.lines().skip(1) {
@@ -240,10 +241,10 @@ fn socket_queues(local: SocketAddr, remote: SocketAddr) -> (u64, u64) {
             let (tx, rx) = fields[4].split_once(':').expect("tx:rx");
             let tx = u64::from_str_radix(tx, 16).expect("tx_queue");
             let rx = u64::from_str_radix(rx, 16).expect("rx_queue");
-            return (tx, rx);
+            return Some((tx, rx));
         }
     }
-    panic!("no socket {local} -> {remote}");
+    None
 }
 
 /// Bytes the server has written into its socket towards `client`: what the
@@ -251,8 +252,10 @@ fn socket_queues(local: SocketAddr, remote: SocketAddr) -> (u64, u64) {
 /// the server's send queue. Loopback has nothing on the wire in between.
 fn server_written_bytes(server: SocketAddr, client: &Client) -> u64 {
     let local = client.stream.local_addr().expect("local addr");
-    let (server_tx, _) = socket_queues(server, local);
-    let (_, client_rx) = socket_queues(local, server);
+    // The server socket is gone once the server has closed a half-closed
+    // connection, with nothing left to send.
+    let (server_tx, _) = socket_queues(server, local).unwrap_or((0, 0));
+    let (_, client_rx) = socket_queues(local, server).expect("client socket");
     client.read_bytes + client_rx + server_tx
 }
 
@@ -269,15 +272,20 @@ const FLOOD: u32 = 2000;
 /// How long counters must stay unchanged to call the server paused.
 const SETTLE: Duration = Duration::from_millis(400);
 
-/// Replies at once with `BIG_PAYLOAD` bytes; counts the requests it gets.
+/// Replies at once with `BIG_PAYLOAD` bytes; counts the requests and the
+/// closed connections it sees.
 struct BigReply {
     requests: Arc<AtomicUsize>,
+    closed: Arc<AtomicUsize>,
 }
 
 impl Machine for BigReply {
     fn handle(&mut self, _now: Time, ev: Event, out: &mut Vec<Action>) {
         if stop_at_once(&ev, out) {
             return;
+        }
+        if let Event::ConnClosed { .. } = ev {
+            self.closed.fetch_add(1, Ordering::SeqCst);
         }
         if let Event::Request { conn, req_id, .. } = ev {
             self.requests.fetch_add(1, Ordering::SeqCst);
@@ -310,39 +318,31 @@ fn check_big_reply(resp: &ResponseFrame) -> u32 {
     resp.req_id
 }
 
-// Criterion 1: 8 KiB replies fill the socket buffers of a client that sends
-// 2 000 requests and reads nothing. The machine never has more requests than
-// replies fully written into the socket plus CONN_PENDING_MAX; once the driver
-// is paused it has exactly that many. When the client reads, the rest is
-// served and all 2 000 replies arrive.
-#[test]
-fn c1_unanswered_requests_are_capped_until_the_client_reads() {
-    let requests = Arc::new(AtomicUsize::new(0));
-    let seen = requests.clone();
-    let server = start(move || BigReply { requests: seen });
-    let mut client = Client::connect(server.addr);
-    let reqs: Vec<RequestFrame> = (0..FLOOD).map(|i| get(i, b"k")).collect();
-    client.send(&reqs);
+/// Checks the bound of criterion 1 for the connection of `client`: the
+/// machine has no more requests than replies fully written plus
+/// `CONN_PENDING_MAX`. The request count is read before the written bytes,
+/// which only grow. Returns both counts.
+fn check_bound(server: SocketAddr, client: &Client, requests: &AtomicUsize) -> (usize, u64) {
+    let machine = requests.load(Ordering::SeqCst);
+    let replies = server_written_bytes(server, client) / BIG_REPLY_BYTES;
+    assert!(
+        machine as u64 <= replies + CONN_PENDING_MAX as u64,
+        "machine has {machine} requests, {replies} replies written"
+    );
+    (machine, replies)
+}
 
-    // The bound holds at every sample: the request count is read before the
-    // written bytes, which only grow.
-    let written = |client: &Client| server_written_bytes(server.addr, client) / BIG_REPLY_BYTES;
-    let check = |client: &Client| {
-        let machine = requests.load(Ordering::SeqCst);
-        let replies = written(client);
-        assert!(
-            machine as u64 <= replies + CONN_PENDING_MAX as u64,
-            "machine has {machine} requests, {replies} replies written"
-        );
-        (machine, replies)
-    };
+/// Checks the bound until both counts have stayed unchanged for `SETTLE`,
+/// then checks the driver is paused exactly at the limit, short of all
+/// `FLOOD` requests.
+fn expect_paused_at_limit(server: SocketAddr, client: &Client, requests: &AtomicUsize) {
     let deadline = Instant::now() + STATE_TIMEOUT;
-    let mut last = check(&client);
+    let mut last = check_bound(server, client, requests);
     let mut since = Instant::now();
     while since.elapsed() < SETTLE {
         assert!(Instant::now() < deadline, "server never paused");
         thread::sleep(POLL_STEP);
-        let now = check(&client);
+        let now = check_bound(server, client, requests);
         if now != last {
             last = now;
             since = Instant::now();
@@ -353,18 +353,66 @@ fn c1_unanswered_requests_are_capped_until_the_client_reads() {
     eprintln!("paused with {machine} requests at the machine, {replies} replies written");
     assert!(machine < FLOOD as usize, "the limit never applied");
     assert_eq!(machine as u64, replies + CONN_PENDING_MAX as u64);
+}
 
-    // Now read: the driver resumes and every request is answered, once.
+/// Reads all `FLOOD` replies, each once, checking the bound as it goes.
+fn read_every_reply(server: SocketAddr, client: &mut Client, requests: &AtomicUsize) {
     let mut ids = BTreeSet::new();
     for n in 0..FLOOD {
         let resp = client.recv();
         assert!(ids.insert(check_big_reply(&resp)), "two replies");
         if n % 50 == 0 {
-            check(&client);
+            check_bound(server, client, requests);
         }
     }
     assert_eq!(ids, (0..FLOOD).collect());
     assert_eq!(requests.load(Ordering::SeqCst), FLOOD as usize);
+}
+
+// Criterion 1: 8 KiB replies fill the socket buffers of a client that sends
+// 2 000 requests and reads nothing. The machine never has more requests than
+// replies fully written into the socket plus CONN_PENDING_MAX; once the driver
+// is paused it has exactly that many. When the client reads, the rest is
+// served and all 2 000 replies arrive.
+#[test]
+fn c1_unanswered_requests_are_capped_until_the_client_reads() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (seen, closed) = (requests.clone(), Arc::new(AtomicUsize::new(0)));
+    let server = start(move || BigReply {
+        requests: seen,
+        closed,
+    });
+    let mut client = Client::connect(server.addr);
+    let reqs: Vec<RequestFrame> = (0..FLOOD).map(|i| get(i, b"k")).collect();
+    client.send(&reqs);
+    expect_paused_at_limit(server.addr, &client, &requests);
+    // Now read: the driver resumes and every request is answered, once.
+    read_every_reply(server.addr, &mut client, &requests);
+    server.stop().expect("run");
+}
+
+// Criterion 1 with a half-closed connection: the client sends 2 000 requests,
+// shuts down its sending side and reads nothing. The driver still pauses at
+// the limit with requests owed, resumes as replies are written, answers all
+// 2 000, and only then closes the connection (the machine gets ConnClosed).
+#[test]
+fn c1_half_closed_connection_is_capped_and_gets_every_reply() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
+    let (seen, conn_closed) = (requests.clone(), closed.clone());
+    let server = start(move || BigReply {
+        requests: seen,
+        closed: conn_closed,
+    });
+    let mut client = Client::connect(server.addr);
+    let reqs: Vec<RequestFrame> = (0..FLOOD).map(|i| get(i, b"k")).collect();
+    client.send(&reqs);
+    client.stream.shutdown(Shutdown::Write).expect("half-close");
+    expect_paused_at_limit(server.addr, &client, &requests);
+    assert_eq!(closed.load(Ordering::SeqCst), 0, "closed with replies owed");
+    read_every_reply(server.addr, &mut client, &requests);
+    client.expect_closed();
+    wait_until("ConnClosed", || closed.load(Ordering::SeqCst) == 1);
     server.stop().expect("run");
 }
 
@@ -938,55 +986,4 @@ fn c4_fatal_makes_run_fail_with_the_reason() {
     let err = result.expect_err("run must fail");
     assert!(err.to_string().contains(FATAL_REASON), "{err}");
     client.expect_closed();
-}
-
-// ---------------------------------------------------------------------------
-// Criterion 6: the stop flag of sys
-// ---------------------------------------------------------------------------
-
-/// Sends `signal` (a `kill` signal name) to this test process.
-fn signal_self(signal: &str) {
-    let status = std::process::Command::new("kill")
-        .arg(format!("-{signal}"))
-        .arg(std::process::id().to_string())
-        .status()
-        .expect("run kill");
-    assert!(status.success(), "kill -{signal} failed");
-}
-
-// Criterion 6: after sys::stop_flag, a SIGTERM to this process sets the flag
-// and does not kill it; so does SIGINT. A second call returns the same flag.
-// A driver stopped by that flag goes through Shutdown and Stopped.
-#[test]
-fn c6_sigterm_and_sigint_set_the_stop_flag() {
-    let flag = sys::stop_flag().expect("stop_flag");
-    assert!(std::ptr::eq(flag, sys::stop_flag().expect("stop_flag")));
-    flag.store(false, Ordering::SeqCst);
-    signal_self("TERM");
-    wait_until("the flag after SIGTERM", || flag.load(Ordering::SeqCst));
-    flag.store(false, Ordering::SeqCst);
-    signal_self("INT");
-    wait_until("the flag after SIGINT", || flag.load(Ordering::SeqCst));
-    // Still alive, and the flag stops a driver.
-    flag.store(false, Ordering::SeqCst);
-    let (ready_tx, ready_rx) = mpsc::channel::<()>();
-    let driver_flag = thread::spawn(move || {
-        let listen = SocketAddr::from(([127, 0, 0, 1], 0));
-        let stop_log = Arc::new(Mutex::new(StopLog::default()));
-        let mut driver =
-            Driver::new(slow_stop(&stop_log)(), listen, test_hello()).expect("Driver::new");
-        let _ = ready_tx.send(());
-        let result = driver.run(sys::stop_flag().expect("stop_flag"));
-        let shutdowns = stop_log.lock().expect("log").shutdowns;
-        let stopped = stop_log.lock().expect("log").stopped_at.is_some();
-        (result.is_ok(), shutdowns, stopped)
-    });
-    ready_rx.recv_timeout(THREAD_TIMEOUT).expect("driver ready");
-    signal_self("TERM");
-    let deadline = Instant::now() + THREAD_TIMEOUT;
-    while !driver_flag.is_finished() {
-        assert!(Instant::now() < deadline, "signal did not stop the driver");
-        thread::sleep(POLL_STEP);
-    }
-    assert_eq!(driver_flag.join().expect("driver thread"), (true, 1, true));
 }
