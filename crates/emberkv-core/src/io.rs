@@ -2,6 +2,16 @@
 //! what each `IoId` was submitted for.
 
 use crate::api::IoId;
+use crate::types::SegId;
+
+/// What a read of the opening of a store brings (`recover`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootItem {
+    /// A superblock copy: 0 at offset 0, 1 after it.
+    Superblock(usize),
+    /// A whole D0 segment.
+    D0(SegId),
+}
 
 /// What an I/O action is for. Later tasks add their own variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,6 +20,13 @@ pub enum IoPurpose {
     CommitWrite,
     /// The `Sync` of the D0 commit in flight.
     CommitSync,
+    /// A `Read` while the store opens; `reread` when it is the second one of
+    /// the same item.
+    BootRead { item: BootItem, reread: bool },
+    /// The `Write` of a superblock.
+    SbWrite,
+    /// The `Sync` of a superblock.
+    SbSync,
 }
 
 /// Bits of an `IoId` that hold the entry index; the bits above hold the
@@ -69,6 +86,11 @@ impl IoTable {
         Some(purpose)
     }
 
+    /// Purposes of the actions still waiting, in table order.
+    pub fn purposes(&self) -> impl Iterator<Item = IoPurpose> + '_ {
+        self.entries.iter().filter_map(|e| e.purpose)
+    }
+
     /// Actions still waiting.
     pub fn len(&self) -> usize {
         self.entries.len() - self.free.len()
@@ -92,6 +114,8 @@ mod tests {
         let b = t.alloc(IoPurpose::CommitSync);
         let c = t.alloc(IoPurpose::CommitWrite);
         assert_eq!((t.len(), t.is_empty()), (3, false));
+        let syncs = t.purposes().filter(|&p| p == IoPurpose::CommitSync);
+        assert_eq!((t.purposes().count(), syncs.count()), (3, 1));
         assert_eq!(t.take(b), Some(IoPurpose::CommitSync));
         assert_eq!(t.take(b), None);
         assert_eq!(t.len(), 2);

@@ -8,11 +8,12 @@ use std::rc::Rc;
 use emberkv_buf::AlignedBuf;
 
 use crate::consts::{
-    MAX_SSD_SEGS, NONE_U32, RAM_SEG_BASE, RESERVE_CLEAN_SEGS, RESERVE_DELETE_SEGS,
+    BLOCK, MAX_SSD_SEGS, NONE_U32, RAM_SEG_BASE, RESERVE_CLEAN_SEGS, RESERVE_DELETE_SEGS,
     RESERVE_PUT_SEGS, SEG_BASE, SEG_HDR, SEG_ID_BITS, SEG_SIZE,
 };
 use crate::record::{
-    decode, encode, encode_seg_header, encoded_len, RecordError, RecordRef, RecordSpec, SegHeader,
+    decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordError, RecordRef,
+    RecordSpec, SegHeader,
 };
 use crate::types::{Addr, Lsn, SegId, Stream, Time};
 
@@ -107,6 +108,29 @@ pub struct SegMeta {
     pub free_at_alloc: u32,
     /// Reserve applied to its stream when it was allocated (INV-16); 0 for RAM segments.
     pub reserve_at_alloc: u32,
+}
+
+impl SegMeta {
+    /// Entry of a segment set aside for `stream`, with the allocation fields.
+    fn reserved(stream: Stream, free_at_alloc: u32, reserve_at_alloc: u32) -> SegMeta {
+        SegMeta {
+            state: SegState::Reserved,
+            stream,
+            image: None,
+            fill: 0,
+            flushed: 0,
+            durable: 0,
+            rec_total: 0,
+            rec_live: 0,
+            max_expire: 0,
+            seg_seq: 0,
+            first_lsn: 0,
+            last_lsn: 0,
+            bad: false,
+            free_at_alloc,
+            reserve_at_alloc,
+        }
+    }
 }
 
 /// The segment table: SSD segments and RAM segments, in two separate id ranges.
@@ -212,23 +236,7 @@ impl SegTab {
         let (seg, reserve) = self.pick_ssd(stream)?;
         let free_at_alloc = self.ssd_free();
         self.ssd_free.remove(&seg);
-        self.ssd[seg.0 as usize] = Some(SegMeta {
-            state: SegState::Reserved,
-            stream,
-            image: None,
-            fill: 0,
-            flushed: 0,
-            durable: 0,
-            rec_total: 0,
-            rec_live: 0,
-            max_expire: 0,
-            seg_seq: 0,
-            first_lsn: 0,
-            last_lsn: 0,
-            bad: false,
-            free_at_alloc,
-            reserve_at_alloc: reserve,
-        });
+        self.ssd[seg.0 as usize] = Some(SegMeta::reserved(stream, free_at_alloc, reserve));
         Some(seg)
     }
 
@@ -277,6 +285,78 @@ impl SegTab {
             self.ssd[seg.0 as usize] = None;
             self.ssd_free.insert(seg);
         }
+    }
+
+    /// Rebuild a D0 segment found by the replay (`docs/architecture.md` section
+    /// 13.5): `Sealed`, with `image` as its image and no record counted yet
+    /// (`replayed` counts them). The image is counted against `ram_segs`.
+    /// `false`, with nothing changed, when `seg` is not free, the image does not
+    /// start with a valid header, or no RAM segment is left.
+    pub(crate) fn restore_d0(&mut self, seg: SegId, image: AlignedBuf) -> bool {
+        if image.len() != SEG_BYTES || self.ram_free() == 0 {
+            return false;
+        }
+        let Ok(header) = decode_seg_header(image.as_slice()) else {
+            return false;
+        };
+        if !self.restore_reserved(seg, Stream::D0) {
+            return false;
+        }
+        if let Some(meta) = self.meta_mut(seg) {
+            meta.state = SegState::Sealed;
+            meta.image = Some(SegImage::Mutable(image));
+            meta.fill = SEG_HDR;
+            meta.seg_seq = header.seg_seq;
+            meta.first_lsn = header.first_lsn;
+        }
+        self.ram_used += 1;
+        true
+    }
+
+    /// Rebuild a `Reserved` segment of `stream` when the store is opened. No
+    /// reserve applies: it was allocated in an earlier run. `false`, with
+    /// nothing changed, when `seg` is not free.
+    pub(crate) fn restore_reserved(&mut self, seg: SegId, stream: Stream) -> bool {
+        if !self.ssd_free.remove(&seg) {
+            return false;
+        }
+        self.ssd[seg.0 as usize] = Some(SegMeta::reserved(stream, NONE_U32, 0));
+        true
+    }
+
+    /// Count a replayed record of `seg`: it ends at `end` and everything before
+    /// is on disk, up to the end of its block.
+    pub(crate) fn replayed(&mut self, seg: SegId, end: u32, lsn: Lsn, expire_at: u32) {
+        let Some(meta) = self.meta_mut(seg) else {
+            return;
+        };
+        if meta.rec_total == 0 {
+            meta.first_lsn = lsn;
+        }
+        meta.max_expire = merge_expire(meta.max_expire, meta.rec_total, expire_at);
+        meta.rec_total += 1;
+        meta.last_lsn = lsn;
+        meta.fill = end;
+        meta.flushed = end.next_multiple_of(BLOCK);
+        meta.durable = meta.flushed;
+    }
+
+    /// `seg_seq` of the next segment opened, when the store is opened.
+    pub(crate) fn set_next_seg_seq(&mut self, seg_seq: u64) {
+        self.next_seg_seq = seg_seq;
+    }
+
+    /// The free SSD segments as runs of consecutive ids, in increasing order:
+    /// first id and number of segments.
+    pub(crate) fn free_ranges(&self) -> Vec<(SegId, u32)> {
+        let mut runs: Vec<(SegId, u32)> = Vec::new();
+        for &seg in &self.ssd_free {
+            match runs.last_mut() {
+                Some((first, count)) if first.0 + *count == seg.0 => *count += 1,
+                _ => runs.push((seg, 1)),
+            }
+        }
+        runs
     }
 
     /// SSD segments in state `Free`.
@@ -552,6 +632,67 @@ fn merge_expire(current: u32, rec_total: u32, expire_at: u32) -> u32 {
         0
     } else {
         current.max(expire_at)
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    const NOW: Time = Time {
+        mono_ns: 0,
+        wall_s: 9,
+    };
+
+    /// The image of a D0 segment another table opened.
+    fn image(seg: SegId) -> AlignedBuf {
+        let mut t = SegTab::new(1, 20, 7);
+        assert!(t.restore_reserved(seg, Stream::D0));
+        t.set_next_seg_seq(41);
+        assert!(t.open_reserved(seg, 5, Some(SegId(9)), 3, NOW));
+        let mut buf = AlignedBuf::zeroed(SEG_BYTES).expect("buffer");
+        let bytes = t.meta(seg).and_then(|m| m.image.as_ref()).expect("image");
+        buf.as_mut_slice().copy_from_slice(bytes.bytes());
+        buf
+    }
+
+    #[test]
+    fn restored_segments_leave_the_free_list_and_count_their_image() {
+        let mut t = SegTab::new(1, 8, 7);
+        let seg = SegId(3);
+        assert!(t.restore_d0(seg, image(seg)));
+        let m = t.meta(seg).expect("in use");
+        assert_eq!((m.state, m.stream), (SegState::Sealed, Stream::D0));
+        assert_eq!((m.fill, m.flushed, m.durable), (SEG_HDR, 0, 0));
+        assert_eq!((m.seg_seq, m.first_lsn, m.last_lsn), (41, 5, 0));
+        let alloc = (m.free_at_alloc, m.reserve_at_alloc, m.bad);
+        assert_eq!(alloc, (NONE_U32, 0, false));
+        assert_eq!((t.ram_used(), t.ssd_free()), (1, 7));
+        t.replayed(seg, 200, 5, 90);
+        t.replayed(seg, BLOCK, 6, 80);
+        let m = t.meta(seg).expect("in use");
+        assert_eq!((m.first_lsn, m.last_lsn, m.rec_total), (5, 6, 2));
+        assert_eq!((m.fill, m.flushed, m.durable), (BLOCK, BLOCK, BLOCK));
+        assert_eq!(m.max_expire, 90);
+        // Not twice, not without RAM, not without a header.
+        assert!(!t.restore_reserved(seg, Stream::D0));
+        assert!(!t.restore_d0(SegId(4), image(SegId(4))));
+        assert!(t.restore_reserved(SegId(4), Stream::D0));
+        assert!(!t.restore_reserved(SegId(8), Stream::D0), "past the table");
+        let mut t = SegTab::new(1, 8, 7);
+        let blank = AlignedBuf::zeroed(SEG_BYTES).expect("buffer");
+        assert!(!t.restore_d0(seg, blank));
+        assert_eq!((t.ram_used(), t.ssd_free()), (0, 8));
+    }
+
+    #[test]
+    fn free_ranges_joins_consecutive_ids() {
+        let mut t = SegTab::new(0, 8, 7);
+        assert_eq!(t.free_ranges(), [(SegId(0), 8)]);
+        for s in [0, 3, 4, 7] {
+            assert!(t.restore_reserved(SegId(s), Stream::D0));
+        }
+        assert_eq!(t.free_ranges(), [(SegId(1), 2), (SegId(5), 2)]);
     }
 }
 

@@ -56,6 +56,8 @@ stats_fields! {
     client_bytes_durable,
     /// Bytes submitted for writing to D0, headers and padding included.
     ssd_bytes_d0,
+    /// Bytes submitted for writing for checkpoints and superblocks.
+    ssd_bytes_ckpt,
     /// SSD segments opened.
     segs_opened,
     /// SSD segments given back.
@@ -84,6 +86,8 @@ stats_fields! {
     index_overflow_buckets,
     /// Current value: bytes of the primary table and the overflow area.
     index_bytes,
+    /// D0 records replayed when the store was opened.
+    recover_replayed,
 }
 
 impl Stats {
@@ -105,7 +109,7 @@ mod tests {
 
     /// Names of the table in `docs/architecture.md` section 19 up to stage 3,
     /// in table order, written out by hand.
-    const NAMES: [&str; 27] = [
+    const NAMES: [&str; 29] = [
         "get_cache",
         "get_durable",
         "put_cache",
@@ -119,6 +123,7 @@ mod tests {
         "client_bytes_cache",
         "client_bytes_durable",
         "ssd_bytes_d0",
+        "ssd_bytes_ckpt",
         "segs_opened",
         "segs_freed",
         "segs_free",
@@ -133,6 +138,7 @@ mod tests {
         "index_used_slots",
         "index_overflow_buckets",
         "index_bytes",
+        "recover_replayed",
     ];
 
     #[test]
@@ -157,20 +163,22 @@ mod tests {
             client_bytes_cache: 11,
             client_bytes_durable: 12,
             ssd_bytes_d0: 13,
-            segs_opened: 14,
-            segs_freed: 15,
-            segs_free: 16,
-            ram_segs_used: 17,
-            full_ssd: 18,
-            ram_drop_cold: 19,
-            ram_drop_expired: 20,
-            ram_to_hot: 21,
-            commits: 22,
-            commit_records: 23,
-            commit_pad_bytes: 24,
-            index_used_slots: 25,
-            index_overflow_buckets: 26,
-            index_bytes: 27,
+            ssd_bytes_ckpt: 14,
+            segs_opened: 15,
+            segs_freed: 16,
+            segs_free: 17,
+            ram_segs_used: 18,
+            full_ssd: 19,
+            ram_drop_cold: 20,
+            ram_drop_expired: 21,
+            ram_to_hot: 22,
+            commits: 23,
+            commit_records: 24,
+            commit_pad_bytes: 25,
+            index_used_slots: 26,
+            index_overflow_buckets: 27,
+            index_bytes: 28,
+            recover_replayed: 29,
         };
         let text = s.render();
         assert!(text.ends_with('\n'));
