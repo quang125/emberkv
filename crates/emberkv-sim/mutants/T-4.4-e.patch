@@ -2,10 +2,10 @@
 # seeds: 1000
 # expect: INV-23, INV-3, INV-1, INV-6, INV-19
 diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
-index 22fe226..b83be72 100644
+index 02cb5f2..ecfa639 100644
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -722,7 +722,7 @@ impl Shard {
+@@ -728,7 +728,7 @@ impl Shard {
          };
          let read = self.judge_read(&result, cur, slot.span(), probe.class, key);
          match read {
@@ -14,10 +14,10 @@ index 22fe226..b83be72 100644
                  if let Some(Pending::GetCold { reread, .. }) = self.ops.get_mut(op) {
                      *reread = true;
                  }
-@@ -1145,7 +1145,7 @@ impl Shard {
-         };
-         // The old record known now, and the candidate that has to go for it.
-         let (found, dropped) = match self.judge_read(&result, addr, span, probe.class, key) {
+@@ -1175,7 +1175,7 @@ impl Shard {
+             return; // Not reached: `waiting` counts this read.
+         }
+         let (is_match, is_damaged) = match self.judge_read(&result, addr, span, probe.class, key) {
 -            ColdRead::Failed | ColdRead::Invalid if !reread => {
 +            ColdRead::Failed | ColdRead::Invalid if false => {
                  self.stats.read_retries += 1;
