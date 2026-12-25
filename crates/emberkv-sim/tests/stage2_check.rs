@@ -368,11 +368,13 @@ fn cache_ram() -> Scenario {
     scenario("cache-ram").expect("cache-ram exists")
 }
 
-// `DEFAULT_SCENARIO` is `cache-ram` (T-2.6 acceptance 4 runs it through `sim.sh quick`).
+// `DEFAULT_SCENARIO` was `cache-ram` for T-2.6 and is `durable-basic` from T-3.5 (the
+// task changes it in its own commit); `cache-ram` stays a scenario, and its gate is
+// `sim-full`.
 #[test]
-fn cache_ram_is_the_default_scenario() {
-    assert_eq!(DEFAULT_SCENARIO, "cache-ram");
-    assert_eq!(cache_ram().name, DEFAULT_SCENARIO);
+fn cache_ram_is_not_the_default_scenario_any_more() {
+    assert_eq!(DEFAULT_SCENARIO, "durable-basic");
+    assert_eq!(cache_ram().name, "cache-ram");
 }
 
 // `docs/sim.md` section 5: the steps of a seed are chosen so that the RAM

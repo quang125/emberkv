@@ -26,8 +26,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use emberkv_buf::AlignedBuf;
-use emberkv_core::api::{Action, Event, IoBuf, IoId, Machine, Op, Phase};
+use emberkv_core::api::{Action, DiskView, Event, IoBuf, IoId, Machine, Op, Phase};
+use emberkv_core::consts::{SB_SIZE, SEG_BASE, SEG_SIZE};
 use emberkv_core::shard::Shard;
+use emberkv_core::superblock::{decode_superblock, format, FormatConfig};
 use emberkv_core::types::{Class, Time};
 use emberkv_hash::Crc32c;
 
@@ -36,7 +38,7 @@ use crate::disk::{SimDisk, SyncToken, WriteToken};
 use crate::model::{Model, ModelConfig, Violation, INV_22, INV_IDS};
 use crate::queue::EventQueue;
 use crate::rng::Rng;
-use crate::scenario::Scenario;
+use crate::scenario::{DurableModes, Scenario};
 use crate::toy::{ToyConfig, ToyStore};
 use crate::workload::{WorkItem, Workload};
 
@@ -58,6 +60,20 @@ const NS_PER_S: u64 = 1_000_000_000;
 const INV_10: &str = INV_IDS[9];
 const INV_13: &str = INV_IDS[12];
 const INV_19: &str = INV_IDS[18];
+/// First byte of the second superblock, and the size of each.
+const SB_COPIES: [u64; 2] = [0, SB_SIZE];
+/// Mixed into the seed for the stream that decides on a small store.
+const SMALL_SSD_MIX: u64 = 0x5353_4453_4D41_4C4C;
+/// Mixed into the seed for the stream that decides on a seed of mostly durable commands.
+const HEAVY_MIX: u64 = 0x4845_4156_5944_5552;
+/// Bytes of the store id.
+const STORE_ID_LEN: usize = 16;
+/// Percentages are out of this.
+const PCT: u32 = 100;
+/// The last tenth of the steps of a seed holds no planned crash.
+const PLAN_TAIL_DIV: u64 = 10;
+/// A straddling batch crashes after at most this many steps, fewer if its `SyncDone` comes first.
+const STRADDLE_SLACK: u64 = 4;
 /// Unanswered requests listed in an INV-22 detail.
 const UNANSWERED_SHOWN: usize = 8;
 /// Steps one opening may take before it is INV-19, whatever the scenario's
@@ -76,6 +92,52 @@ pub struct Failure {
     pub violation: Violation,
     /// The last `TRACE_LEN` events as text, oldest first; each under 300 characters.
     pub trace: Vec<String>,
+}
+
+/// What the crashes of a run did (T-3.5): counted by the runner, so that a
+/// scenario can be measured for the cases it is meant to reach (`docs/stages/stage-3.md`,
+/// "Rủi ro"). Counts of one run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunStats {
+    /// Crashes, of any kind.
+    pub crashes: u32,
+    /// Crashes with at least one commit `Write` submitted and not completed.
+    pub crash_write_in_flight: u32,
+    /// Crashes with a commit `Sync` submitted and not completed.
+    pub crash_sync_in_flight: u32,
+    /// Crashes while the machine was opening or the runner was observing.
+    pub crash_while_opening: u32,
+    /// Crashes that tore a pending write (a prefix, or with holes).
+    pub crash_torn: u32,
+    /// Commit batches with `Write`s to two or more segments.
+    pub straddling_batches: u32,
+    /// Crashes the straddling-batch mode caused.
+    pub straddle_crashes: u32,
+    /// Crashes the double crash mode caused (the second crash).
+    pub double_crashes: u32,
+    /// Times the machine was opened again after a crash.
+    pub reopens: u32,
+}
+
+/// Why a crash happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrashKind {
+    /// A planned crash, or the scenario's `crash` chance.
+    Planned,
+    /// The straddling-batch mode.
+    Straddle,
+    /// The double crash mode.
+    Double,
+}
+
+/// The double crash mode after a crash of the straddling mode: a few durable
+/// commands, confirmed, then a second crash.
+#[derive(Debug, Clone, Copy)]
+struct Double {
+    /// Commands the workload still has to generate.
+    to_schedule: u32,
+    /// The last command has been taken from the queue.
+    sent_all: bool,
 }
 
 /// An event in the runner's queue.
@@ -381,6 +443,25 @@ pub struct Runner<M: Machine> {
     expect: Option<Vec<Mark>>,
     /// Marks made so far.
     marks: usize,
+    /// Steps at which the planned crashes come, ascending (T-3.5).
+    crash_plan: VecDeque<u64>,
+    /// Steps a due planned crash may still wait for I/O in flight; `None` until decided.
+    plan_wait: Option<u32>,
+    /// The superblock check of INV-19 runs: the two superblocks of `format` are durable.
+    sb_armed: bool,
+    /// Segments (indexes) the commit `Write`s since the last `Sync` went to.
+    batch_segs: BTreeSet<u64>,
+    /// A straddling batch is in flight: steps left before the crash; the crash comes
+    /// at once if the next event is a `SyncDone`.
+    armed: Option<u32>,
+    /// Crashes the straddling mode caused so far.
+    straddles: u32,
+    /// The double crash mode, when it is on.
+    double: Option<Double>,
+    /// Commit `Write`s submitted and not completed, and `Sync`s not completed.
+    writes_in_flight: u32,
+    syncs_in_flight: u32,
+    stats: RunStats,
 }
 
 /// The running digest at one point of a run: after an action (`end` false) or
@@ -402,7 +483,14 @@ impl<M: Machine> Runner<M> {
         let workload_rng = root.fork();
         let lat_rng = root.fork();
         let fault_rng = root.fork();
-        Runner {
+        // A share of the seeds send mostly durable commands.
+        let mut workload_sc = sc.clone();
+        if let Some(d) = sc.durable {
+            if Rng::new(seed ^ HEAVY_MIX).chance(u32::from(d.heavy_pct), PCT) {
+                workload_sc.durable_pct = d.heavy_durable_pct;
+            }
+        }
+        let mut runner = Runner {
             sc: sc.clone(),
             seed,
             open: Box::new(open),
@@ -410,7 +498,7 @@ impl<M: Machine> Runner<M> {
             mode: Mode::Opening { reopen: false },
             disk: SimDisk::new(sc.disk_bytes),
             checker: Checker::new(Model::new(ModelConfig::default()), sc.check_every),
-            workload: Workload::new(sc, workload_rng),
+            workload: Workload::new(&workload_sc, workload_rng),
             lat_rng,
             fault_rng,
             queue: EventQueue::new(),
@@ -431,7 +519,68 @@ impl<M: Machine> Runner<M> {
             digests: Vec::new(),
             expect: None,
             marks: 0,
+            crash_plan: VecDeque::new(),
+            plan_wait: None,
+            sb_armed: false,
+            batch_segs: BTreeSet::new(),
+            armed: None,
+            straddles: 0,
+            double: None,
+            writes_in_flight: 0,
+            syncs_in_flight: 0,
+            stats: RunStats::default(),
+        };
+        // A scenario with a file starts on a store `format` has created.
+        if let (Some(mut cfg), Some(shard)) = (sc.format_config(), sc.shard_config()) {
+            // A share of the seeds run the SSD reserve out. The draw has a stream of its
+            // own, so that the three streams of the seed do not depend on it.
+            if let Some(d) = sc.durable {
+                if Rng::new(seed ^ SMALL_SSD_MIX).chance(u32::from(d.small_ssd_pct), PCT) {
+                    cfg.ssd_segs = d.small_ssd_segs;
+                }
+            }
+            let mut store_id = [0u8; STORE_ID_LEN];
+            store_id[..8].copy_from_slice(&seed.to_le_bytes());
+            store_id[8..].copy_from_slice(&(!seed).to_le_bytes());
+            runner.format_disk(&cfg, store_id, shard.hash_seed);
         }
+        runner
+    }
+
+    /// Creates the store on the simulated disk before the first opening: the actions of
+    /// `format`, each carried out to its completion in turn, the `Sync` last. From then
+    /// on the runner checks that a valid superblock is durable (INV-19).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `format` emits an action other than a `Write` or a `Sync`, or the
+    /// disk refuses one: a programming error of the scenario.
+    pub fn format_disk(&mut self, cfg: &FormatConfig, store_id: [u8; 16], hash_seed: u64) {
+        let now = Time {
+            mono_ns: 0,
+            wall_s: WALL_BASE_S,
+        };
+        let mut out = Vec::new();
+        format(cfg, store_id, hash_seed, now, &mut out);
+        for action in out {
+            match action {
+                Action::Write { offset, buf, .. } => {
+                    let bytes =
+                        io_bytes(&buf).unwrap_or_else(|| panic!("format: bad write window"));
+                    let token = self
+                        .disk
+                        .submit_write(offset, bytes)
+                        .unwrap_or_else(|e| panic!("format: {e}"));
+                    self.disk.complete_write(token);
+                }
+                Action::Sync { .. } => {
+                    let token = self.disk.submit_sync();
+                    self.disk.complete_sync(token);
+                }
+                other => panic!("format: unexpected action {other:?}"),
+            }
+        }
+        self.sb_armed = true;
     }
 
     /// Runs the scenario's steps, then lets the machine answer every request
@@ -447,6 +596,9 @@ impl<M: Machine> Runner<M> {
         RUNS.with(|runs| runs.set(runs.get() + 1));
         let steps = u64::from(self.sc.steps);
 
+        if let Some(d) = self.sc.durable {
+            self.plan_crashes(&d);
+        }
         // Step 0 is the opening itself.
         self.open_machine(false)?;
         self.mark(true)?;
@@ -528,6 +680,9 @@ impl<M: Machine> Runner<M> {
     /// Opens a machine with the opening function and carries out what it
     /// emits; then `settle`.
     fn open_machine(&mut self, reopen: bool) -> Result<(), Failure> {
+        if reopen {
+            self.stats.reopens += 1;
+        }
         self.mode = Mode::Opening { reopen };
         let now = self.time();
         let mut out = std::mem::take(&mut self.out);
@@ -675,16 +830,24 @@ impl<M: Machine> Runner<M> {
         )
     }
 
-    /// Crash (`docs/sim.md` section 4): check, crash the disk, drop the
-    /// machine and every queued event, tell the checker and the workload;
-    /// the next step reopens.
-    fn crash(&mut self) -> Result<(), Failure> {
+    /// Crash (`docs/sim.md` section 4): check the machine and the superblocks, crash
+    /// the disk, drop the machine and every queued event, tell the checker and the
+    /// workload; the next step reopens.
+    fn crash(&mut self, kind: CrashKind) -> Result<(), Failure> {
         if let Some(m) = self.machine.as_ref() {
             if let Err(v) = self.checker.check_now(m, &self.disk) {
                 return Err(self.failure(v));
             }
         }
-        self.disk.crash(&mut self.fault_rng, &self.sc.crash_profile);
+        if let Err(detail) = superblock_problem(&self.disk, self.sb_armed) {
+            return Err(self.fail(INV_19, detail));
+        }
+        self.stats.crashes += 1;
+        self.stats.crash_write_in_flight += u32::from(self.writes_in_flight > 0);
+        self.stats.crash_sync_in_flight += u32::from(self.syncs_in_flight > 0);
+        self.stats.crash_while_opening += u32::from(!matches!(self.mode, Mode::Running));
+        let fates = self.disk.crash(&mut self.fault_rng, &self.sc.crash_profile);
+        self.stats.crash_torn += u32::from(fates.torn_prefix + fates.torn_holes > 0);
         self.machine = None;
         self.queue.clear();
         self.wakes.clear();
@@ -694,7 +857,134 @@ impl<M: Machine> Runner<M> {
         self.mode = Mode::Opening { reopen: true };
         self.open_steps = 0;
         self.queue.push(self.now_ns, Ev::Reopen);
+        self.armed = None;
+        self.double = None;
+        self.batch_segs.clear();
+        self.writes_in_flight = 0;
+        self.syncs_in_flight = 0;
+        if matches!(kind, CrashKind::Straddle | CrashKind::Double) {
+            self.crash_plan.pop_back();
+        }
+        let Some(d) = self.sc.durable else {
+            return Ok(());
+        };
+        match kind {
+            CrashKind::Straddle => {
+                self.straddles += 1;
+                self.stats.straddle_crashes += 1;
+                if !self.crash_plan.is_empty() && d.double.hit(&mut self.fault_rng) {
+                    let n = uniform(
+                        &mut self.fault_rng,
+                        u64::from(d.double_cmds_min),
+                        u64::from(d.double_cmds_max),
+                    );
+                    self.double = Some(Double {
+                        to_schedule: u32::try_from(n).unwrap_or(u32::MAX).max(1),
+                        sent_all: false,
+                    });
+                }
+            }
+            CrashKind::Double => self.stats.double_crashes += 1,
+            CrashKind::Planned => {
+                // Now and then the next planned crash comes while opening.
+                if d.reopen_crash.hit(&mut self.fault_rng) {
+                    let soon = self
+                        .step
+                        .saturating_add(1 + self.fault_rng.below(u64::from(d.reopen_window)));
+                    if let Some(next) = self.crash_plan.front_mut() {
+                        *next = (*next).min(soon);
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// The kind of crash that is due after this step, if any: a straddling batch
+    /// whose countdown is over, the end of the double crash mode, a planned crash.
+    fn due_crash(&mut self) -> Option<CrashKind> {
+        if self.crash_plan.is_empty() {
+            self.armed = None;
+            self.double = None;
+        }
+        if let Some(left) = self.armed {
+            if left == 0 {
+                return Some(CrashKind::Straddle);
+            }
+            self.armed = Some(left - 1);
+        }
+        if let Some(d) = self.double {
+            let quiet = matches!(self.mode, Mode::Running) && self.checker.unanswered().is_empty();
+            if d.sent_all && quiet {
+                return Some(CrashKind::Double);
+            }
+        }
+        if self.crash_plan.front().is_some_and(|&at| at <= self.step) {
+            let busy = self.writes_in_flight + self.syncs_in_flight > 0;
+            if !busy && self.wait_for_io() {
+                return None;
+            }
+            self.plan_wait = None;
+            self.crash_plan.pop_front();
+            return Some(CrashKind::Planned);
+        }
+        None
+    }
+
+    /// Draws how many crashes the seed plans and the steps they come at.
+    fn plan_crashes(&mut self, d: &DurableModes) {
+        let n = uniform(
+            &mut self.fault_rng,
+            u64::from(d.crashes_min),
+            u64::from(d.crashes_max),
+        );
+        // The last tenth of the steps is left for the last reopening and its observation.
+        let span = u64::from(self.sc.steps)
+            .saturating_sub(u64::from(self.sc.steps) / PLAN_TAIL_DIV)
+            .max(2);
+        let mut at: Vec<u64> = (0..n).map(|_| 1 + self.fault_rng.below(span - 1)).collect();
+        at.sort_unstable();
+        self.crash_plan = at.into();
+    }
+
+    /// True while a due planned crash should wait for I/O in flight: decides once, per
+    /// crash, whether it waits and for how many steps, then counts them down.
+    fn wait_for_io(&mut self) -> bool {
+        let Some(d) = self.sc.durable else {
+            return false;
+        };
+        let left = match self.plan_wait {
+            Some(left) => left,
+            None => {
+                if self.fault_rng.chance(u32::from(d.inflight_pct), PCT) {
+                    d.inflight_wait
+                } else {
+                    0
+                }
+            }
+        };
+        self.plan_wait = Some(left.saturating_sub(1));
+        left > 0
+    }
+
+    /// A commit batch now has `Write`s to two segments.
+    fn on_straddle(&mut self) {
+        self.stats.straddling_batches += 1;
+        let Some(d) = self.sc.durable else {
+            return;
+        };
+        if self.armed.is_none()
+            && !self.crash_plan.is_empty()
+            && self.straddles < d.straddle_max
+            && d.straddle.hit(&mut self.fault_rng)
+        {
+            self.armed = Some(u32::try_from(self.fault_rng.below(STRADDLE_SLACK)).unwrap_or(0));
+        }
+    }
+
+    /// What the runner counted about the crashes of the run so far.
+    pub fn stats(&self) -> RunStats {
+        self.stats
     }
 
     fn phase(&self) -> Option<Phase> {
@@ -712,7 +1002,15 @@ impl<M: Machine> Runner<M> {
     }
 
     fn schedule_work(&mut self, after_ns: u64) {
-        let (gap, item) = self.workload.next_item();
+        let (gap, item) = match &mut self.double {
+            // The double crash mode: a few durable commands, then nothing more.
+            Some(d) if d.to_schedule == 0 => return,
+            Some(d) => {
+                d.to_schedule -= 1;
+                self.workload.next_durable_item()
+            }
+            None => self.workload.next_item(),
+        };
         self.queue
             .push(after_ns.saturating_add(gap), Ev::Work(item));
     }
@@ -747,6 +1045,9 @@ impl<M: Machine> Runner<M> {
                     continue;
                 }
                 self.schedule_work(at);
+                if let Some(d) = &mut self.double {
+                    d.sent_all = d.to_schedule == 0;
+                }
             }
             break (at, ev);
         };
@@ -759,6 +1060,19 @@ impl<M: Machine> Runner<M> {
         self.own_step = opening || matches!(ev, Ev::Observe { .. });
         self.note(ev.seen());
         let now = self.time();
+        // The crashes of a seed are those it planned: a forced crash takes the place
+        // of the last of them, and none comes when they are used up.
+        if self.crash_plan.is_empty() {
+            self.armed = None;
+        }
+        if self.armed.is_some() && self.feeding && !self.stopped {
+            if let Ev::SyncDone { .. } = ev {
+                // The straddling batch is not durable yet: the crash comes first.
+                self.crash(CrashKind::Straddle)?;
+                self.mark(true)?;
+                return Ok(true);
+            }
+        }
 
         match ev {
             Ev::Reopen => self.open_machine(true)?,
@@ -796,9 +1110,12 @@ impl<M: Machine> Runner<M> {
             .workload
             .clock_jump()
             .unwrap_or((self.sc.clock_jump, self.sc.clock_jump_max_s));
-        let may_crash = self.feeding && !self.stopped && self.sc.crash.num > 0;
-        if may_crash && self.sc.crash.hit(&mut self.fault_rng) {
-            self.crash()?;
+        let can_crash = self.feeding && !self.stopped;
+        let due = if can_crash { self.due_crash() } else { None };
+        if let Some(kind) = due {
+            self.crash(kind)?;
+        } else if can_crash && self.sc.crash.num > 0 && self.sc.crash.hit(&mut self.fault_rng) {
+            self.crash(CrashKind::Planned)?;
         } else if jump_chance.hit(&mut self.fault_rng) {
             let max = u64::from(jump_max_s.max(1));
             let jump = 1 + self.fault_rng.below(max);
@@ -859,10 +1176,16 @@ impl<M: Machine> Runner<M> {
             }
             Ev::WriteDone { io, token } => {
                 self.disk.complete_write(token);
+                self.writes_in_flight = self.writes_in_flight.saturating_sub(1);
                 m.handle(now, Event::WriteDone { io, result: Ok(()) }, &mut out);
             }
             Ev::SyncDone { io, token } => {
                 self.disk.complete_sync(token);
+                self.syncs_in_flight = self.syncs_in_flight.saturating_sub(1);
+                // After every `SyncDone` a valid superblock is durable (INV-19).
+                if let Err(detail) = superblock_problem(&self.disk, self.sb_armed) {
+                    return Err(self.fail(INV_19, detail));
+                }
                 m.handle(now, Event::SyncDone { io, result: Ok(()) }, &mut out);
             }
             Ev::Wake { at } => {
@@ -958,11 +1281,20 @@ impl<M: Machine> Runner<M> {
                         Ok(token) => token,
                         Err(e) => return Err(self.disk_failure(e)),
                     };
+                    self.writes_in_flight += 1;
+                    if offset >= SEG_BASE {
+                        let seg = (offset - SEG_BASE) / u64::from(SEG_SIZE);
+                        if self.batch_segs.insert(seg) && self.batch_segs.len() == 2 {
+                            self.on_straddle();
+                        }
+                    }
                     let at = self.complete_at();
                     self.queue.push(at, Ev::WriteDone { io, token });
                 }
                 Action::Sync { io } => {
                     let token = self.disk.submit_sync();
+                    self.syncs_in_flight += 1;
+                    self.batch_segs.clear();
                     let at = self.complete_at();
                     self.queue.push(at, Ev::SyncDone { io, token });
                 }
@@ -970,7 +1302,14 @@ impl<M: Machine> Runner<M> {
                     if let Err(e) = self.disk.check_range(offset, len) {
                         return Err(self.disk_failure(e));
                     }
-                    self.disk.trim(offset, len);
+                    // A `Trim` that does nothing, now and then (`docs/sim.md` section 4).
+                    let noop =
+                        self.sc.trim_noop.num > 0 && self.sc.trim_noop.hit(&mut self.fault_rng);
+                    if noop {
+                        self.disk.trim_noop(offset, len);
+                    } else {
+                        self.disk.trim(offset, len);
+                    }
                 }
                 Action::WakeAt { mono_ns } => {
                     let at = mono_ns.max(self.now_ns);
@@ -1041,6 +1380,30 @@ impl<M: Machine> Runner<M> {
     }
 }
 
+/// `None` when at least one of the two superblocks is valid and durable, or the
+/// check has not begun (`armed` is false: `format` has not made them durable yet);
+/// otherwise what the two copies look like. A copy counts when its 4096 bytes are
+/// all durable and it decodes (`docs/sim.md` section 3).
+fn superblock_problem(disk: &SimDisk, armed: bool) -> Result<(), String> {
+    if !armed {
+        return Ok(());
+    }
+    let mut seen = Vec::new();
+    for (i, &at) in SB_COPIES.iter().enumerate() {
+        let len = SB_SIZE as usize;
+        let state = if !disk.is_stable(at, len) {
+            "not durable".to_string()
+        } else {
+            match decode_superblock(&disk.read_at(at, len)) {
+                Ok(_) => return Ok(()),
+                Err(e) => format!("durable but invalid ({e:?})"),
+            }
+        };
+        seen.push(format!("copy {} at {at}: {state}", i + 1));
+    }
+    Err(format!("no valid superblock: {}", seen.join("; ")))
+}
+
 /// The runner of one seed of a toy store scenario.
 fn toy_runner(sc: &Scenario, seed: u64) -> Runner<ToyStore> {
     let cfg = ToyConfig {
@@ -1053,7 +1416,7 @@ fn toy_runner(sc: &Scenario, seed: u64) -> Runner<ToyStore> {
 
 /// The runner of one seed of a scenario of the real shard; its opening
 /// function is `Shard::open`. `None` when the scenario runs the toy store.
-fn shard_runner(sc: &Scenario, seed: u64) -> Option<Runner<Shard>> {
+pub fn shard_runner(sc: &Scenario, seed: u64) -> Option<Runner<Shard>> {
     let cfg = sc.shard_config()?;
     Some(Runner::new(sc, seed, move |now, out| {
         Shard::open(cfg.clone(), now, out)

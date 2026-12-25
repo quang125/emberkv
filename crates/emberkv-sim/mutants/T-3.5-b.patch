@@ -1,0 +1,14 @@
+# scenario: durable-basic
+# seeds: 1000
+# expect: INV-10
+diff --git a/crates/emberkv-core/src/commit.rs b/crates/emberkv-core/src/commit.rs
+index e915568..c0160df 100644
+--- a/crates/emberkv-core/src/commit.rs
++++ b/crates/emberkv-core/src/commit.rs
+@@ -183,5 +183,5 @@ impl D0Log {
+             };
+             if let Some(meta) = segtab.meta_mut(seg) {
+-                meta.flushed = end;
++                meta.flushed = end.saturating_sub(BLOCK);
+                 if meta.state == SegState::Open {
+                     meta.fill = end;

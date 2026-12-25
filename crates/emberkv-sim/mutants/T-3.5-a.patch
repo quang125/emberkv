@@ -1,0 +1,18 @@
+# scenario: durable-basic
+# seeds: 1000
+# expect: INV-17, INV-1
+diff --git a/crates/emberkv-core/src/shard.rs b/crates/emberkv-core/src/shard.rs
+index 308e462..446a2b7 100644
+--- a/crates/emberkv-core/src/shard.rs
++++ b/crates/emberkv-core/src/shard.rs
+@@ -251,5 +251,9 @@ impl Shard {
+         let now = self.store_time(now);
+         match (done, purpose, self.d0.as_mut()) {
+-            (Done::Write, IoPurpose::CommitWrite, Some(d0)) => d0.on_write_done(io, out),
++            (Done::Write, IoPurpose::CommitWrite, Some(d0)) => {
++                d0.on_write_done(io, out);
++                let acked = d0.next_lsn().saturating_sub(1);
++                self.complete_durable(acked, now, out);
++            }
+             (Done::Sync, IoPurpose::CommitSync, Some(d0)) => {
+                 let durable_lsn = d0.on_sync_done(io, &mut self.segs);
