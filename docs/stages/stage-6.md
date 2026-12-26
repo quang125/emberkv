@@ -395,8 +395,8 @@ pub(crate) enum LoadStep { More(SegId), Done }
 #[derive(Debug)]
 pub(crate) struct CkptLoad { /* private */ }
 impl CkptLoad {
-    /// None when `sb` has no checkpoint.
-    pub(crate) fn new(sb: &Superblock) -> Option<CkptLoad>;
+    /// Ok(None) when the superblock has no checkpoint; Err when `ckpt_first_seg` is outside the file.
+    pub(crate) fn new(sb: &Superblock) -> Result<Option<CkptLoad>, String>;
     /// The segment to read next.
     pub(crate) fn seg(&self) -> SegId;
     /// Takes the whole image of `seg()`. On `Err`, which carries a reason, nothing has changed,

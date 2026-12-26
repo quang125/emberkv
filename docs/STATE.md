@@ -20,8 +20,8 @@ The table records no hashes. Look up the commit of a task with `git log --onelin
 | Task | Status | Notes |
 |---|---|---|
 | T-6.1 | DONE | review not required |
-| T-6.2 | DOING | part A coded and reviewed; part B being written |
-| T-6.3 | DOING | part A reviewed, BLOCK; findings being fixed |
+| T-6.2 | REVIEW | part A merged; part B in review |
+| T-6.3 | DOING | part A merged: BLOCK at review 1, fixed; part B after T-6.2 |
 | T-6.4 | TODO | |
 | T-6.5 | DOING | part A reviewed, BLOCK; findings to fix |
 | T-6.6 | DOING | part A merged |
