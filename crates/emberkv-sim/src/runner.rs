@@ -106,6 +106,8 @@ pub struct RunStats {
     pub crashes: u32,
     /// Crashes with at least one commit `Write` submitted and not completed.
     pub crash_write_in_flight: u32,
+    /// Crashes with at least one `Write` of a cache segment submitted and not completed.
+    pub crash_cache_write_in_flight: u32,
     /// Crashes with a commit `Sync` submitted and not completed.
     pub crash_sync_in_flight: u32,
     /// Crashes while the machine was opening or the runner was observing.
@@ -573,6 +575,8 @@ pub struct Runner<M: Machine> {
     /// `Write`s submitted and not completed, those of cache segments left out, and
     /// `Sync`s not completed.
     writes_in_flight: u32,
+    /// `Write`s of cache segments submitted and not completed.
+    cache_writes_in_flight: u32,
     syncs_in_flight: u32,
     stats: RunStats,
     /// Pending durable PUTs on open connections, as `(conn, req_id)`.
@@ -653,6 +657,7 @@ impl<M: Machine> Runner<M> {
             straddles: 0,
             double: None,
             writes_in_flight: 0,
+            cache_writes_in_flight: 0,
             syncs_in_flight: 0,
             stats: RunStats::default(),
             pending_durable_puts: BTreeSet::new(),
@@ -978,6 +983,7 @@ impl<M: Machine> Runner<M> {
         }
         self.stats.crashes += 1;
         self.stats.crash_write_in_flight += u32::from(self.writes_in_flight > 0);
+        self.stats.crash_cache_write_in_flight += u32::from(self.cache_writes_in_flight > 0);
         self.stats.crash_sync_in_flight += u32::from(self.syncs_in_flight > 0);
         self.stats.crash_while_opening += u32::from(!matches!(self.mode, Mode::Running));
         let fates = self.disk.crash(&mut self.fault_rng, &self.sc.crash_profile);
@@ -996,6 +1002,7 @@ impl<M: Machine> Runner<M> {
         self.double = None;
         self.batch_segs.clear();
         self.writes_in_flight = 0;
+        self.cache_writes_in_flight = 0;
         self.syncs_in_flight = 0;
         self.pending_durable_puts.clear();
         if matches!(kind, CrashKind::Straddle | CrashKind::Double) {
@@ -1399,8 +1406,12 @@ impl<M: Machine> Runner<M> {
             } => {
                 self.disk.complete_write(token);
                 forget_blocks(&mut self.read_blocks, offset, len);
-                let done = u32::from(!cache);
-                self.writes_in_flight = self.writes_in_flight.saturating_sub(done);
+                let in_flight = if cache {
+                    &mut self.cache_writes_in_flight
+                } else {
+                    &mut self.writes_in_flight
+                };
+                *in_flight = in_flight.saturating_sub(1);
                 m.handle(now, Event::WriteDone { io, result: Ok(()) }, &mut out);
             }
             Ev::SyncDone { io, token } => {
@@ -1535,6 +1546,7 @@ impl<M: Machine> Runner<M> {
                     // away from the commits.
                     let cache = is_cache_write(offset, bytes);
                     self.writes_in_flight += u32::from(!cache);
+                    self.cache_writes_in_flight += u32::from(cache);
                     if offset >= SEG_BASE && !cache {
                         let seg = (offset - SEG_BASE) / u64::from(SEG_SIZE);
                         if self.batch_segs.insert(seg) && self.batch_segs.len() == 2 {

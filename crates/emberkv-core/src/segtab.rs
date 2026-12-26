@@ -1999,6 +1999,26 @@ mod tests {
         assert!(!t.drop_image(open));
     }
 
+    // T-5.2: no sync covers a cache segment, so what counts is what was submitted.
+    #[test]
+    fn drop_image_of_a_cache_segment_asks_for_flushed_not_durable() {
+        let mut t = SegTab::new(4, 40, 9);
+        let seg = t.alloc_ssd(Stream::C(2), at(1)).expect("room");
+        t.append(seg, &spec_of_len(&[3u8; 100])).expect("room");
+        let fill = t.meta(seg).expect("in use").fill;
+        t.meta_mut(seg).expect("in use").flushed = fill;
+        assert!(!t.drop_image(seg), "open");
+        t.seal(seg);
+        for flushed in [0, fill - 1] {
+            t.meta_mut(seg).expect("in use").flushed = flushed;
+            assert!(!t.drop_image(seg), "flushed {flushed} of {fill}");
+        }
+        t.meta_mut(seg).expect("in use").flushed = fill;
+        assert_eq!(t.meta(seg).expect("in use").durable, 0);
+        assert!(t.drop_image(seg));
+        assert_eq!(t.ram_used(), 0);
+    }
+
     // T-4.1: a buffer that a write in flight still shares is not kept; the
     // build buffer of a CKPT segment was never counted.
     #[test]

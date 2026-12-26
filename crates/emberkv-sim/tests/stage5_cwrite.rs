@@ -405,15 +405,20 @@ impl Machine for Batches {
 /// Runs a machine that writes one block at each of `writes`: the offset, and the stream
 /// of the segment header in it, if any.
 fn run_batches(writes: &[(u64, Option<Stream>)]) -> RunStats {
+    run_batches_with(writes, 20, Chance::NEVER)
+}
+
+/// The same with `steps` steps and crashes; every life of the machine writes them again.
+fn run_batches_with(writes: &[(u64, Option<Stream>)], steps: u32, crash: Chance) -> RunStats {
     let toy = scenario("toy").expect("toy exists");
     let sc = Scenario {
         name: "batches",
-        steps: 20,
+        steps,
         get_pct: 100,
         put_pct: 0,
         delete_pct: 0,
         disk_bytes: SEG_BASE + 4 * u64::from(SEG_SIZE),
-        crash: Chance::NEVER,
+        crash,
         ..toy
     };
     let block = |stream: Option<Stream>| {
@@ -459,4 +464,17 @@ fn a_cache_write_is_not_part_of_a_commit() {
     // Only a write at the start of a segment has a header to look at.
     let inside = (seg(1) + u64::from(BLOCK), Some(Stream::C(3)));
     assert_eq!(straddles(&[commit, inside]), 1);
+}
+
+// A crash with a write in flight is counted for the kind of that write only.
+#[test]
+fn a_crash_counts_cache_writes_and_commit_writes_apart() {
+    let run = |stream| {
+        let s = run_batches_with(&[(SEG_BASE, Some(stream))], 400, Chance { num: 1, den: 4 });
+        (s.crash_write_in_flight, s.crash_cache_write_in_flight)
+    };
+    let (commit, cache) = run(Stream::C(2));
+    assert!(commit == 0 && cache > 0, "cache: {commit} {cache}");
+    let (commit, cache) = run(Stream::D0);
+    assert!(commit > 0 && cache == 0, "commit: {commit} {cache}");
 }
