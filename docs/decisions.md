@@ -253,8 +253,9 @@ D-1 to D-19 were settled when the initial documentation package was written (202
 - **Choice:** C. The workflows call the scripts of the repository and hold no test logic of their own, so a gate means the same in both places.
   - `ci.yml`, on every push and pull request: `scripts/check.sh` and `scripts/sim.sh quick`.
   - `nightly.yml`, on `main`: 2,000 seeds of each scenario with a storage shard, in a range that no earlier night has used, and `scripts/mutants.sh all`.
+  - `sim-full.yml`, started by hand when a stage closes: one `sim-full` line of the stage spec, the same seeds from 0, split over up to 20 machines. Its last job adds up the `PASS` lines and fails unless every seed passed. With `emberkv-sim --regressions` (part of `sim.sh quick`) on the same commit, it is worth the same as `scripts/sim.sh full`.
   - `guide.yml`: builds the guide when it changes and publishes it from `main`.
-- **Limits:** `scripts/sim.sh full` takes longer than the six hours a job may take, so it still runs on the development machine when a stage closes. `scripts/bench.sh` is not run there: a shared virtual machine gives no usable numbers. Nothing that needs an account of the human runs there.
+- **Limits:** `scripts/sim.sh full` in one piece takes longer than the six hours a job may take; hence the split. `scripts/bench.sh` is not run there: a shared virtual machine gives no usable numbers. Nothing that needs an account of the human runs there.
 - **Security:** Workflows get read access only; the job that publishes the guide also gets `pages: write` and `id-token: write`. Actions are pinned to a commit and the mdBook binaries to a SHA-256. No secret is stored.
 - **Cost:** Pinned versions must be raised by hand. A seed that fails at night must be copied into `regressions.txt` like any other.
 - **Affects:** `.github/workflows/`; `process/PROCESS.md` section 3; `README.md`.
