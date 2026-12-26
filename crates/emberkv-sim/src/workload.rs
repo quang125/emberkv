@@ -7,8 +7,8 @@
 //! the same seed give the same items.
 
 use emberkv_core::api::Op;
-use emberkv_core::consts::{KEY_MAX, VAL_MAX};
-use emberkv_core::types::Class;
+use emberkv_core::consts::{KEY_MAX, MIN_SSD_TTL, VAL_MAX};
+use emberkv_core::types::{ttl_class, Class};
 
 use crate::model::SIG_LEN;
 use crate::rng::Rng;
@@ -84,6 +84,56 @@ pub enum WorkItem {
     CloseConn { conn: u64 },
 }
 
+/// Highest TTL class given its own band by `Scenario::ttl_spread` (C4, up to
+/// `ttl_max_s`; `docs/stages/stage-5.md` T-5.5).
+const TTL_SPREAD_MAX_CLASS: u8 = 4;
+
+/// Lowest second `t` for which `ttl_class(Some(t)) >= Some(class)`.
+/// Probes the public `ttl_class` function because `TTL_CLASS_FLOOR_S` is private in
+/// `emberkv-core/src/types.rs`.
+fn ttl_class_floor(class: u8) -> Option<u32> {
+    let target = Some(class);
+    let mut lo = 0u64;
+    let mut hi = u64::from(u32::MAX) + 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ttl_class(Some(mid as u32)) >= target {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    u32::try_from(lo).ok()
+}
+
+/// Non-empty TTL bands for `Scenario::ttl_spread`, derived from `MIN_SSD_TTL` and
+/// `ttl_class` and clipped to `ttl_min..=ttl_max`: below `MIN_SSD_TTL`, then C0..C4
+/// with the last band running up to `ttl_max`.
+fn ttl_bands(ttl_min: u64, ttl_max: u64) -> Vec<(u64, u64)> {
+    let min_ssd = u64::from(MIN_SSD_TTL);
+    let floors: Vec<u64> = (0..=TTL_SPREAD_MAX_CLASS)
+        .map(|c| u64::from(ttl_class_floor(c).expect("TTL class C0..=C4 exists")))
+        .collect();
+    debug_assert_eq!(floors[0], min_ssd);
+
+    let mut raw = Vec::with_capacity(floors.len() + 1);
+    raw.push((0, min_ssd.saturating_sub(1)));
+    for pair in floors.windows(2) {
+        raw.push((pair[0], pair[1].saturating_sub(1)));
+    }
+    if let Some(&last_floor) = floors.last() {
+        raw.push((last_floor, ttl_max));
+    }
+
+    raw.into_iter()
+        .filter_map(|(lo, hi)| {
+            let lo = lo.max(ttl_min);
+            let hi = hi.min(ttl_max);
+            (lo <= hi).then_some((lo, hi))
+        })
+        .collect()
+}
+
 /// The workload parameters of a scenario.
 #[derive(Debug, Clone)]
 struct Params {
@@ -100,6 +150,8 @@ struct Params {
     ttl_pct: u32,
     ttl_min_s: u64,
     ttl_max_s: u64,
+    /// Non-empty bands for `ttl_spread = true`; empty when `ttl_spread = false`.
+    ttl_bands: Vec<(u64, u64)>,
     close_conn: Chance,
     bad_cmd: Chance,
 }
@@ -199,6 +251,11 @@ impl Workload {
             ttl_pct: u32::from(sc.ttl_pct),
             ttl_min_s: u64::from(sc.ttl_min_s),
             ttl_max_s: u64::from(sc.ttl_max_s),
+            ttl_bands: if sc.ttl_spread {
+                ttl_bands(u64::from(sc.ttl_min_s), u64::from(sc.ttl_max_s))
+            } else {
+                Vec::new()
+            },
             close_conn: sc.close_conn,
             bad_cmd: sc.bad_cmd,
         };
@@ -401,7 +458,14 @@ impl Workload {
         value[..SIG_LEN].copy_from_slice(&seq.to_le_bytes());
         self.rng.fill(&mut value[SIG_LEN..]);
         let ttl_s = if self.rng.chance(ttl_pct, PCT) {
-            u32::try_from(uniform(&mut self.rng, ttl_min, ttl_max)).unwrap_or(u32::MAX)
+            let p = &self.params;
+            let drawn = if p.ttl_bands.is_empty() {
+                uniform(&mut self.rng, ttl_min, ttl_max)
+            } else {
+                let (lo, hi) = p.ttl_bands[self.rng.below(p.ttl_bands.len() as u64) as usize];
+                uniform(&mut self.rng, lo, hi)
+            };
+            u32::try_from(drawn).unwrap_or(u32::MAX)
         } else {
             0
         };
@@ -970,5 +1034,181 @@ mod tests {
             println!("    ],");
         }
         println!("];");
+    }
+
+    // T-5.5 part A: banded TTL draws cover every band about evenly with exact limits
+    // derived from `MIN_SSD_TTL` and `ttl_class`.
+    #[test]
+    fn ttl_spread_draws_every_band_evenly_with_exact_limits() {
+        let sc = Scenario {
+            ttl_pct: 100,
+            get_pct: 0,
+            put_pct: 100,
+            delete_pct: 0,
+            close_conn: Chance::NEVER,
+            bad_cmd: Chance::NEVER,
+            ..scenario("cache-ssd").expect("cache-ssd exists")
+        };
+        let expected = ttl_bands(u64::from(sc.ttl_min_s), u64::from(sc.ttl_max_s));
+        assert_eq!(expected.len(), 6);
+        // Check limits against `MIN_SSD_TTL` and `ttl_class` directly.
+        assert_eq!(expected[0], (1, u64::from(MIN_SSD_TTL) - 1));
+        assert_eq!(ttl_class(Some(expected[0].1 as u32)), None);
+        for (idx, &(lo, hi)) in expected.iter().enumerate().skip(1) {
+            let class = (idx - 1) as u8;
+            assert_eq!(ttl_class(Some(lo as u32)), Some(class));
+            assert_eq!(ttl_class(Some((lo - 1) as u32)), class.checked_sub(1));
+            assert_eq!(ttl_class(Some(hi as u32)), Some(class));
+            if idx < expected.len() - 1 {
+                assert_eq!(ttl_class(Some((hi + 1) as u32)), Some(class + 1));
+            } else {
+                assert_eq!(hi, u64::from(sc.ttl_max_s));
+            }
+        }
+
+        let mut w = Workload::new(&sc, Rng::new(7));
+        let mut counts = vec![0usize; expected.len()];
+        let mut mins = vec![u64::MAX; expected.len()];
+        let mut maxs = vec![0u64; expected.len()];
+        let total = 24_000;
+        for _ in 0..total {
+            let (_, WorkItem::Request { op, .. }) = w.next_item() else {
+                panic!("only PUT requests");
+            };
+            let Op::Put { ttl_s, .. } = op else {
+                panic!("expected PUT");
+            };
+            let t = u64::from(ttl_s);
+            let bi = expected
+                .iter()
+                .position(|&(lo, hi)| (lo..=hi).contains(&t))
+                .unwrap_or_else(|| panic!("ttl {t} outside all bands: {expected:?}"));
+            counts[bi] += 1;
+            mins[bi] = mins[bi].min(t);
+            maxs[bi] = maxs[bi].max(t);
+        }
+        let ideal = total / expected.len();
+        for (bi, &count) in counts.iter().enumerate() {
+            assert!(
+                count > ideal * 9 / 10 && count < ideal * 11 / 10,
+                "band {bi} count {count}, ideal {ideal}"
+            );
+            // Both ends of every band are hit (wide bands are checked within margin).
+            let width = expected[bi].1 - expected[bi].0 + 1;
+            assert!(mins[bi] >= expected[bi].0 && maxs[bi] <= expected[bi].1);
+            assert!(mins[bi] - expected[bi].0 <= width / 50 + 1, "band {bi}");
+            assert!(expected[bi].1 - maxs[bi] <= width / 50 + 1, "band {bi}");
+        }
+    }
+
+    // T-5.5 part A: when `ttl_max_s` cuts a band, only bands up to `ttl_max_s` are kept
+    // and the cut band stops at `ttl_max_s`.
+    #[test]
+    fn ttl_spread_handles_ttl_max_cutting_a_band() {
+        let base = Scenario {
+            ttl_pct: 100,
+            get_pct: 0,
+            put_pct: 100,
+            delete_pct: 0,
+            close_conn: Chance::NEVER,
+            bad_cmd: Chance::NEVER,
+            ..scenario("cache-ssd").expect("cache-ssd exists")
+        };
+        // Cuts inside C2 (band index 3), dropping C3 and C4.
+        let cut_c2_max = ttl_class_floor(2).expect("C2") + 1_000;
+        // Cuts inside C0 (band index 1).
+        let cut_c0_max = MIN_SSD_TTL + 100;
+        // Cuts inside the below-MIN_SSD_TTL band (band index 0).
+        let cut_short_max = MIN_SSD_TTL / 2;
+
+        for (max_s, want_bands) in [(cut_c2_max, 4usize), (cut_c0_max, 2), (cut_short_max, 1)] {
+            let sc = Scenario {
+                ttl_max_s: max_s,
+                ..base.clone()
+            };
+            let bands = ttl_bands(u64::from(sc.ttl_min_s), u64::from(sc.ttl_max_s));
+            assert_eq!(bands.len(), want_bands, "ttl_max_s={max_s}: {bands:?}");
+            assert_eq!(bands.last().expect("non-empty").1, u64::from(max_s));
+
+            let mut w = Workload::new(&sc, Rng::new(13));
+            let mut counts = vec![0usize; want_bands];
+            let total = 12_000;
+            for _ in 0..total {
+                let (_, WorkItem::Request { op, .. }) = w.next_item() else {
+                    panic!("only PUT requests");
+                };
+                let Op::Put { ttl_s, .. } = op else {
+                    panic!("expected PUT");
+                };
+                let t = u64::from(ttl_s);
+                assert!((1..=u64::from(max_s)).contains(&t), "ttl {t} > {max_s}");
+                let bi = bands
+                    .iter()
+                    .position(|&(lo, hi)| (lo..=hi).contains(&t))
+                    .unwrap_or_else(|| panic!("ttl {t} not in {bands:?}"));
+                counts[bi] += 1;
+            }
+            let ideal = total / want_bands;
+            for (bi, &count) in counts.iter().enumerate() {
+                assert!(
+                    count > ideal * 9 / 10 && count < ideal * 11 / 10,
+                    "ttl_max_s={max_s} band {bi} count {count}, ideal {ideal}"
+                );
+            }
+        }
+    }
+
+    // T-5.5 part A: with `ttl_spread = false`, nothing extra is drawn and the TTLs
+    // match a plain `uniform(ttl_min_s, ttl_max_s)` draw on the same RNG stream.
+    #[test]
+    fn ttl_spread_off_draws_same_numbers_as_before() {
+        let sc = Scenario {
+            ttl_pct: 100,
+            ttl_min_s: 1,
+            ttl_max_s: 172_800,
+            ttl_spread: false,
+            get_pct: 0,
+            put_pct: 100,
+            delete_pct: 0,
+            value_small_pct: 0,
+            close_conn: Chance::NEVER,
+            bad_cmd: Chance::NEVER,
+            ..toy()
+        };
+        let mut w = Workload::new(&sc, Rng::new(42));
+        // Mirror `Workload::new` + `put_op` without `ttl_spread`.
+        let mut mirror_rng = Rng::new(42);
+        let _ = sc.hot;
+        let _ = key_count(&mut mirror_rng, sc.keys_min, sc.keys_per_class);
+        for _ in 0..200 {
+            let expected_gap = uniform(&mut mirror_rng, sc.gap_min_ns, sc.gap_max_ns);
+            let _slot = mirror_rng.below(u64::from(sc.conns));
+            let _close = sc.close_conn.hit(&mut mirror_rng);
+            let _class = mirror_rng.chance(u32::from(sc.durable_pct), PCT);
+            let _ki = mirror_rng.below(w.keys(Class::Cache).len() as u64);
+            let _op = mirror_rng.below(u64::from(PCT));
+            let len = uniform(
+                &mut mirror_rng,
+                u64::from(sc.value_min),
+                u64::from(sc.value_max),
+            ) as usize;
+            let mut val = vec![0u8; len];
+            mirror_rng.fill(&mut val[SIG_LEN..]);
+            let _has_ttl = mirror_rng.chance(u32::from(sc.ttl_pct), PCT);
+            let expected_ttl = uniform(
+                &mut mirror_rng,
+                u64::from(sc.ttl_min_s),
+                u64::from(sc.ttl_max_s),
+            ) as u32;
+
+            let (gap, WorkItem::Request { op, .. }) = w.next_item() else {
+                panic!("expected request");
+            };
+            let Op::Put { ttl_s, .. } = op else {
+                panic!("expected PUT");
+            };
+            assert_eq!(gap, expected_gap);
+            assert_eq!(ttl_s, expected_ttl);
+        }
     }
 }

@@ -25,6 +25,7 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+use crate::api::Action;
 use crate::consts::{BLOCK, NEW_AREA_PCT, RAM_FREE_MIN, SEG_HDR};
 use crate::index::Probe;
 use crate::ops::{is_expired, key_hash_of, lock_key, probe_of};
@@ -224,15 +225,28 @@ impl Shard {
     /// Step 2 of the tick (`docs/architecture.md` section 15): examines parked
     /// segments again, goes on with the segment a previous tick left half
     /// walked, then starts new segments while free RAM segments are below
-    /// `RAM_FREE_MIN`; at most `budget` records in all. Returns the segments freed.
-    pub(crate) fn evict_tick(&mut self, mut budget: u32, now: Time) -> u32 {
-        let mut freed = self.recheck_parked(Some(&mut budget), now);
-        freed += self.walk_cursor(Some(&mut budget), now);
+    /// `RAM_FREE_MIN`; at most `budget` records in all. With no free RAM segment
+    /// and nothing to free, closes one buffer of a cache stream early. Returns
+    /// the segments freed.
+    pub(crate) fn evict_tick(&mut self, mut budget: u32, now: Time, out: &mut Vec<Action>) -> u32 {
+        let mut freed = self.recheck_parked(Some(&mut budget), now, out);
+        freed += self.walk_cursor(Some(&mut budget), now, out);
         while self.evict.cursor.is_none() && budget > 0 && self.segs.ram_free() < RAM_FREE_MIN {
             if !self.start_next_segment() {
                 break;
             }
-            freed += self.walk_cursor(Some(&mut budget), now);
+            freed += self.walk_cursor(Some(&mut budget), now, out);
+        }
+        // RAM is full and eviction can free nothing: a buffer of a cache stream
+        // is written early (section 8.1). One at a time: until its `WriteDone`
+        // frees the image, closing more would not help. The search for a victim
+        // walks segments, so it comes last.
+        if self.segs.ram_free() == 0
+            && self.cstreams.writing.is_empty()
+            && self.cstreams.any_open()
+            && self.urgent_victim().is_none()
+        {
+            self.flush_fullest_open_cache(out);
         }
         freed
     }
@@ -279,29 +293,50 @@ impl Shard {
         })
     }
 
+    /// True when any candidate segment (cursor, parked, new area, or hot area)
+    /// can be freed whole right now. Used only on the RAM-refusal path to check
+    /// that `urgent_victim` did not falsely return `None`; does not call
+    /// `urgent_victim` or `next_area`.
+    pub(crate) fn has_evictable_segment(&self) -> bool {
+        if let Some(cur) = self.evict.cursor.as_ref() {
+            if !self.walk_blocked(cur.seg, cur.next, cur.visited, &cur.left) {
+                return true;
+            }
+        }
+        if self.evict.parked.iter().any(|p| !self.parked_blocked(p)) {
+            return true;
+        }
+        self.new_area
+            .ids()
+            .into_iter()
+            .chain(self.hot_area.ids())
+            .any(|seg| !self.walk_blocked(seg, SEG_HDR, 0, &BTreeSet::new()))
+    }
+
     /// Emergency eviction of `victim`, which `urgent_victim` returned with
     /// nothing changed since but slots of other addresses: frees that segment
     /// whole within `handle`. A segment the tick left half walked is finished
     /// first; a queued one leaves its queue and is walked to its end, while a
-    /// half-walked segment keeps its place as the cursor.
-    pub(crate) fn evict_urgent(&mut self, victim: Urgent, now: Time) {
+    /// half-walked segment keeps its place as the cursor. Records admitted to a
+    /// cache stream may fill its buffer, whose `Write` goes to `out`.
+    pub(crate) fn evict_urgent(&mut self, victim: Urgent, now: Time, out: &mut Vec<Action>) {
         match victim {
             Urgent::Cursor => {
-                if self.walk_cursor(None, now) == 0 {
+                if self.walk_cursor(None, now, out) == 0 {
                     // Parked because of records left behind, whose locks are
                     // free by now: `urgent_victim` checked them.
                     if let Some(last) = self.evict.parked.len().checked_sub(1) {
-                        self.recheck_one(last, None, now);
+                        self.recheck_one(last, None, now, out);
                     }
                 }
             }
             Urgent::Parked(i) => {
-                self.recheck_one(i, None, now);
+                self.recheck_one(i, None, now, out);
             }
             Urgent::Queued(area, seg) => {
                 self.unqueue(area, seg);
                 let saved = self.evict.cursor.replace(Cursor::new(seg));
-                self.walk_cursor(None, now);
+                self.walk_cursor(None, now, out);
                 self.evict.cursor = saved;
             }
         }
@@ -375,7 +410,12 @@ impl Shard {
     /// Walks the cursor segment, visiting at most `budget` records (no budget:
     /// to the end). At the end the segment is freed, or parked when some
     /// records were left. Returns the segments freed (0 or 1).
-    fn walk_cursor(&mut self, mut budget: Option<&mut u32>, now: Time) -> u32 {
+    fn walk_cursor(
+        &mut self,
+        mut budget: Option<&mut u32>,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) -> u32 {
         loop {
             let Some(cur) = self.evict.cursor.as_ref() else {
                 return 0;
@@ -385,7 +425,7 @@ impl Shard {
                     if !spend(&mut budget) {
                         return 0;
                     }
-                    let done = self.evict_record(addr, now);
+                    let done = self.evict_record(addr, now, out);
                     self.evict.walked += 1;
                     if let Some(cur) = self.evict.cursor.as_mut() {
                         cur.next = next;
@@ -481,11 +521,16 @@ impl Shard {
     /// Examines again the records left in parked segments, oldest segment
     /// first, at most `budget` records. Frees the segments with nothing left.
     /// Returns the segments freed.
-    fn recheck_parked(&mut self, mut budget: Option<&mut u32>, now: Time) -> u32 {
+    fn recheck_parked(
+        &mut self,
+        mut budget: Option<&mut u32>,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) -> u32 {
         let mut freed = 0;
         let mut i = 0;
         while i < self.evict.parked.len() {
-            let (was_freed, out_of_budget) = self.recheck_one(i, budget.as_deref_mut(), now);
+            let (was_freed, out_of_budget) = self.recheck_one(i, budget.as_deref_mut(), now, out);
             if was_freed {
                 freed += 1;
             } else {
@@ -501,7 +546,13 @@ impl Shard {
     /// Examines again the records left in parked segment `i`, at most
     /// `budget` of them, and frees it when nothing is left. Returns whether it
     /// was freed and whether the budget ran out.
-    fn recheck_one(&mut self, i: usize, mut budget: Option<&mut u32>, now: Time) -> (bool, bool) {
+    fn recheck_one(
+        &mut self,
+        i: usize,
+        mut budget: Option<&mut u32>,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) -> (bool, bool) {
         let Some(parked) = self.evict.parked.get(i) else {
             return (false, false);
         };
@@ -516,7 +567,7 @@ impl Shard {
             }
             let done = match Addr::new(seg, offset) {
                 Some(addr) if swept => self.clear_addr(addr),
-                Some(addr) => self.evict_record(addr, now),
+                Some(addr) => self.evict_record(addr, now, out),
                 None => true,
             };
             if done {
@@ -639,7 +690,7 @@ impl Shard {
     }
 
     /// Apply sections 8.3 and 8.4. False when the key lock pins a live slot.
-    fn evict_record(&mut self, addr: Addr, now: Time) -> bool {
+    fn evict_record(&mut self, addr: Addr, now: Time, out: &mut Vec<Action>) -> bool {
         let from_d0 = self.is_d0(addr.seg());
         let (h, probe, freq, expire_at, home, total_len) = match self.inspect(addr) {
             Inspect::Live {
@@ -685,16 +736,42 @@ impl Shard {
                 self.lower_live(addr.seg());
                 return true;
             }
-        } else if freq >= HOT_ENTRY_FREQ
-            && self.copy_from_image(probe, addr, HOT_ENTRY_NEW_FREQ, now)
-        {
-            self.stats.ram_to_hot += 1;
-            return true;
+            if !self.cfg.ram_only && self.admit_from_image(h, probe, addr, now, out) {
+                return true;
+            }
+        } else {
+            if freq >= HOT_ENTRY_FREQ && self.copy_from_image(probe, addr, HOT_ENTRY_NEW_FREQ, now)
+            {
+                self.stats.ram_to_hot += 1;
+                return true;
+            }
+            if freq >= 1 && !self.cfg.ram_only && self.admit_from_image(h, probe, addr, now, out) {
+                return true;
+            }
         }
 
         self.unlink(probe, addr);
         self.ghost.insert(h);
         self.stats.ram_drop_cold += 1;
+        true
+    }
+
+    /// `false`, and nothing changed, when the image cannot be read; the caller
+    /// then drops the record, so that no slot outlives its segment.
+    fn admit_from_image(
+        &mut self,
+        h: KeyHash,
+        probe: Probe,
+        addr: Addr,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let Some(Ok(rec)) = self.segs.read(addr) else {
+            return false;
+        };
+        let owned = OwnedRec::copy(&rec, None, std::mem::take(&mut self.copy_buf));
+        self.admit_cache(h, probe, addr, &owned, now, out);
+        self.copy_buf = owned.data;
         true
     }
 
@@ -714,7 +791,8 @@ impl Shard {
     }
 
     /// Copies a live record to RAM_HOT and points its slot at the copy.
-    /// A durable original remains live at its SSD address.
+    /// A durable original (`rec.home`) remains live at its SSD address; a cache
+    /// record promoted from a C segment leaves garbage behind.
     pub(crate) fn copy_to_hot(
         &mut self,
         probe: Probe,
@@ -741,7 +819,9 @@ impl Shard {
         self.index
             .replace(probe, addr, new, span_of(new.offset(), total_len));
         self.index.set_freq(probe, new, freq);
-        if addr.seg().is_ram_only() {
+        // Without a `home` the copy is the record from now on, and the one at
+        // `addr` is garbage, in a C segment too.
+        if addr.seg().is_ram_only() || rec.home.is_none() {
             self.lower_live(addr.seg());
         }
         self.raise_live(new.seg());
@@ -766,7 +846,7 @@ impl Shard {
 
     /// Removes every slot of `seg` whose lock is not held. Returns the offsets
     /// the remaining slots (lock held) point at.
-    fn sweep_segment(&mut self, seg: SegId) -> BTreeSet<u32> {
+    pub(crate) fn sweep_segment(&mut self, seg: SegId) -> BTreeSet<u32> {
         self.unlink_where(|a| a.seg() == seg)
     }
 
@@ -980,7 +1060,11 @@ mod tests {
     fn evict_segment_of(rig: &mut Rig, key: &[u8]) -> SegId {
         let seg = aim_at(rig, key);
         let now = rig.now;
-        assert_eq!(rig.shard.walk_cursor(None, now), 1, "segment freed");
+        assert_eq!(
+            rig.shard.walk_cursor(None, now, &mut Vec::new()),
+            1,
+            "segment freed"
+        );
         seg
     }
 
@@ -1406,7 +1490,11 @@ mod tests {
         let slot = slot_of(&rig, b"k").expect("slot");
         assert!(rig.shard.start_next_segment());
         let now = rig.now;
-        assert_eq!(rig.shard.walk_cursor(None, now), 1, "freed");
+        assert_eq!(
+            rig.shard.walk_cursor(None, now, &mut Vec::new()),
+            1,
+            "freed"
+        );
         assert_eq!(slot_of(&rig, b"k"), Some(slot));
         assert_eq!(rig.shard.stats.ram_drop_cold, 0);
     }
@@ -1747,7 +1835,11 @@ mod tests {
         assert_eq!(rig.shard.segs.meta(seg).expect("in use").rec_live, 2);
         let mut budget = 1;
         let now = rig.now;
-        assert_eq!(rig.shard.walk_cursor(Some(&mut budget), now), 0);
+        assert_eq!(
+            rig.shard
+                .walk_cursor(Some(&mut budget), now, &mut Vec::new()),
+            0
+        );
         assert_eq!(budget, 0);
         assert_eq!(rig.shard.evict.cursor.as_ref().map(|c| c.visited), Some(1));
         let hot = seg_of(&rig, b"h");
@@ -1808,7 +1900,11 @@ mod tests {
 
         aim_at(&mut rig, &key(0));
         let now = rig.now;
-        assert_eq!(rig.shard.walk_cursor(None, now), 1, "freed");
+        assert_eq!(
+            rig.shard.walk_cursor(None, now, &mut Vec::new()),
+            1,
+            "freed"
+        );
         assert_eq!(rig.shard.evict.walked, 1, "only the first record decoded");
         assert_eq!(rig.shard.index.used_slots(), 1);
         for i in 0..4 {
@@ -1838,7 +1934,11 @@ mod tests {
         corrupt(&mut rig, &key(0));
         aim_at(&mut rig, &key(2));
         let now = rig.now;
-        assert_eq!(rig.shard.walk_cursor(None, now), 0, "parked");
+        assert_eq!(
+            rig.shard.walk_cursor(None, now, &mut Vec::new()),
+            0,
+            "parked"
+        );
         assert_eq!(rig.shard.index.used_slots(), 1);
         assert_eq!(slot_of(&rig, &key(2)), Some(kept));
         assert!(rig.shard.evict.parked[0].swept);

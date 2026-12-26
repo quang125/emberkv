@@ -30,9 +30,10 @@ use emberkv_core::api::{
     Action, DiskView, Event, IoBuf, IoError, IoId, Machine, Op, Phase, Response,
 };
 use emberkv_core::consts::{BLOCK, SB_SIZE, SEG_BASE, SEG_SIZE};
+use emberkv_core::record::decode_seg_header;
 use emberkv_core::shard::Shard;
 use emberkv_core::superblock::{decode_superblock, format, FormatConfig, Superblock};
-use emberkv_core::types::{Class, Time};
+use emberkv_core::types::{Class, Stream, Time};
 use emberkv_hash::Crc32c;
 
 use crate::checker::Checker;
@@ -105,6 +106,8 @@ pub struct RunStats {
     pub crashes: u32,
     /// Crashes with at least one commit `Write` submitted and not completed.
     pub crash_write_in_flight: u32,
+    /// Crashes with at least one `Write` of a cache segment submitted and not completed.
+    pub crash_cache_write_in_flight: u32,
     /// Crashes with a commit `Sync` submitted and not completed.
     pub crash_sync_in_flight: u32,
     /// Crashes while the machine was opening or the runner was observing.
@@ -205,6 +208,8 @@ enum Ev {
         /// Where the `Write` was, and how many bytes.
         offset: u64,
         len: u64,
+        /// It is the write of a cache segment, not of a commit.
+        cache: bool,
     },
     SyncDone {
         io: IoId,
@@ -438,6 +443,15 @@ pub(crate) fn io_bytes(buf: &IoBuf) -> Option<&[u8]> {
     }
 }
 
+/// True for the write of a cache segment: it starts at offset 0 of a segment, with a
+/// valid header of a stream `C(_)`. Every other write to a segment is one of a commit.
+fn is_cache_write(offset: u64, bytes: &[u8]) -> bool {
+    offset
+        .checked_sub(SEG_BASE)
+        .is_some_and(|at| at.is_multiple_of(u64::from(SEG_SIZE)))
+        && decode_seg_header(bytes).is_ok_and(|h| matches!(h.stream, Stream::C(_)))
+}
+
 /// The disk content of a checked read range, in an aligned buffer.
 pub(crate) fn read_buf(disk: &SimDisk, offset: u64, len: u32) -> Option<AlignedBuf> {
     let data = disk.read(offset, len);
@@ -503,10 +517,16 @@ pub struct Runner<M: Machine> {
     /// Fate of every `Read` (T-4.4): split off after `fault_rng`, drawn only when the
     /// matching chance of the scenario is not 0, so the older scenarios keep their digests.
     read_rng: Rng,
+    /// Batch sizes (when `sc.batch_max > 1`): split off after `read_rng`, drawn
+    /// only when batching is enabled, so all existing scenarios keep their digests.
+    batch_rng: Rng,
     /// Blocks some `Read` of the machine has read since they were last written or
     /// trimmed, or since the last crash (`docs/sim.md` section 4). Kept only while the
     /// scenario injects read faults.
     read_blocks: BTreeSet<u64>,
+    /// `Read`s submitted and not completed: id, offset, length. The bytes under one may
+    /// not change before it completes (`docs/sim.md` section 3).
+    reads_in_flight: Vec<(IoId, u64, u64)>,
     queue: EventQueue<Ev>,
     /// Deadlines of the `Wake` events in the queue.
     wakes: BTreeSet<u64>,
@@ -547,6 +567,8 @@ pub struct Runner<M: Machine> {
     crash_plan: VecDeque<u64>,
     /// Steps a due planned crash may still wait for I/O in flight; `None` until decided.
     plan_wait: Option<u32>,
+    /// The same for a crash that waits for a cache segment `Write`.
+    plan_cache_wait: Option<u32>,
     /// The superblock check of INV-19 runs: the two superblocks of `format` are durable.
     sb_armed: bool,
     /// Segments (indexes) the commit `Write`s since the last `Sync` went to.
@@ -558,8 +580,11 @@ pub struct Runner<M: Machine> {
     straddles: u32,
     /// The double crash mode, when it is on.
     double: Option<Double>,
-    /// Commit `Write`s submitted and not completed, and `Sync`s not completed.
+    /// `Write`s submitted and not completed, those of cache segments left out, and
+    /// `Sync`s not completed.
     writes_in_flight: u32,
+    /// `Write`s of cache segments submitted and not completed.
+    cache_writes_in_flight: u32,
     syncs_in_flight: u32,
     stats: RunStats,
     /// Pending durable PUTs on open connections, as `(conn, req_id)`.
@@ -588,6 +613,7 @@ impl<M: Machine> Runner<M> {
         let lat_rng = root.fork();
         let fault_rng = root.fork();
         let read_rng = root.fork();
+        let batch_rng = root.fork();
         // A share of the seeds send mostly durable commands.
         let mut workload_sc = sc.clone();
         if let Some(d) = sc.durable {
@@ -613,7 +639,9 @@ impl<M: Machine> Runner<M> {
             lat_rng,
             fault_rng,
             read_rng,
+            batch_rng,
             read_blocks: BTreeSet::new(),
+            reads_in_flight: Vec::new(),
             queue: EventQueue::new(),
             wakes: BTreeSet::new(),
             now_ns: 0,
@@ -634,12 +662,14 @@ impl<M: Machine> Runner<M> {
             marks: 0,
             crash_plan: VecDeque::new(),
             plan_wait: None,
+            plan_cache_wait: None,
             sb_armed: false,
             batch_segs: BTreeSet::new(),
             armed: None,
             straddles: 0,
             double: None,
             writes_in_flight: 0,
+            cache_writes_in_flight: 0,
             syncs_in_flight: 0,
             stats: RunStats::default(),
             pending_durable_puts: BTreeSet::new(),
@@ -965,11 +995,13 @@ impl<M: Machine> Runner<M> {
         }
         self.stats.crashes += 1;
         self.stats.crash_write_in_flight += u32::from(self.writes_in_flight > 0);
+        self.stats.crash_cache_write_in_flight += u32::from(self.cache_writes_in_flight > 0);
         self.stats.crash_sync_in_flight += u32::from(self.syncs_in_flight > 0);
         self.stats.crash_while_opening += u32::from(!matches!(self.mode, Mode::Running));
         let fates = self.disk.crash(&mut self.fault_rng, &self.sc.crash_profile);
         self.stats.crash_torn += u32::from(fates.torn_prefix + fates.torn_holes > 0);
         self.read_blocks.clear();
+        self.reads_in_flight.clear();
         self.machine = None;
         self.queue.clear();
         self.wakes.clear();
@@ -983,6 +1015,7 @@ impl<M: Machine> Runner<M> {
         self.double = None;
         self.batch_segs.clear();
         self.writes_in_flight = 0;
+        self.cache_writes_in_flight = 0;
         self.syncs_in_flight = 0;
         self.pending_durable_puts.clear();
         if matches!(kind, CrashKind::Straddle | CrashKind::Double) {
@@ -1043,11 +1076,17 @@ impl<M: Machine> Runner<M> {
             }
         }
         if self.crash_plan.front().is_some_and(|&at| at <= self.step) {
-            let busy = self.writes_in_flight + self.syncs_in_flight > 0;
+            if self.cache_writes_in_flight == 0 && self.wait_for_cache_write() {
+                return None;
+            }
+            let waited = self.plan_cache_wait.is_some_and(|left| left > 0);
+            let hit = waited && self.cache_writes_in_flight > 0;
+            let busy = hit || self.writes_in_flight + self.syncs_in_flight > 0;
             if !busy && self.wait_for_io() {
                 return None;
             }
             self.plan_wait = None;
+            self.plan_cache_wait = None;
             self.crash_plan.pop_front();
             return Some(CrashKind::Planned);
         }
@@ -1068,6 +1107,27 @@ impl<M: Machine> Runner<M> {
         let mut at: Vec<u64> = (0..n).map(|_| 1 + self.fault_rng.below(span - 1)).collect();
         at.sort_unstable();
         self.crash_plan = at.into();
+    }
+
+    /// True while a due planned crash should wait for a cache segment `Write` in flight.
+    /// Decided once per crash, like `wait_for_io`; `inflight_cache_pct = 0` draws nothing.
+    fn wait_for_cache_write(&mut self) -> bool {
+        let Some(d) = self.sc.durable.filter(|d| d.inflight_cache_pct > 0) else {
+            return false;
+        };
+        let left = match self.plan_cache_wait {
+            Some(left) => left,
+            None => {
+                let pct = u32::from(d.inflight_cache_pct);
+                if self.fault_rng.chance(pct, PCT) {
+                    d.inflight_cache_wait
+                } else {
+                    0
+                }
+            }
+        };
+        self.plan_cache_wait = Some(left.saturating_sub(1));
+        left > 0
     }
 
     /// True while a due planned crash should wait for I/O in flight: decides once, per
@@ -1144,16 +1204,17 @@ impl<M: Machine> Runner<M> {
     }
 
     /// Decides the fate of a `Read` submitted now (`docs/sim.md` section 4) and records its
-    /// blocks as read. A `Read` none of whose blocks has been read since it was written,
-    /// trimmed or the last crash draws `read_err`, then `read_flip`; a chance of 0 draws
-    /// nothing. Nothing is kept or drawn in a scenario without read faults.
+    /// blocks as read. A `Read` with at least one block that has not been read since it
+    /// was written, trimmed or the last crash draws `read_err`, then `read_flip`; a chance
+    /// of 0 draws nothing. The same range read again has no such block (D-30).
+    /// Nothing is kept or drawn in a scenario without read faults.
     fn read_fate(&mut self, offset: u64, len: u32) -> ReadFault {
         if !self.sc.injects_read_faults() {
             return ReadFault::None;
         }
         let block = u64::from(BLOCK);
         let blocks = offset / block..(offset + u64::from(len)).div_ceil(block);
-        let fresh = blocks.clone().all(|b| !self.read_blocks.contains(&b));
+        let fresh = blocks.clone().any(|b| !self.read_blocks.contains(&b));
         self.read_blocks.extend(blocks);
         let mut fault = ReadFault::None;
         if fresh {
@@ -1181,6 +1242,17 @@ impl<M: Machine> Runner<M> {
             _ => {}
         }
         fault
+    }
+
+    /// The oldest `Read` in flight that shares a byte with `offset..offset + len`, as the
+    /// end of a failure message.
+    fn read_under(&self, offset: u64, len: u64) -> Option<String> {
+        let end = offset.saturating_add(len);
+        let under = |r: &&(IoId, u64, u64)| r.1 < end && offset < r.1.saturating_add(r.2);
+        let (io, at, n) = self.reads_in_flight.iter().filter(under).min()?;
+        Some(format!(
+            "while the read {io:?} of {n} bytes at {at} is in flight"
+        ))
     }
 
     /// Completion time of a `Read` submitted now: the slow range with the chance `read_slow`,
@@ -1217,12 +1289,11 @@ impl<M: Machine> Runner<M> {
         self.trace.push_back((self.step, self.now_ns, seen));
     }
 
-    /// One step. `Ok(false)` when the queue holds no event to process.
-    fn step_once(&mut self) -> Result<bool, Failure> {
-        let (at, ev) = loop {
-            let Some((at, ev)) = self.queue.pop() else {
-                return Ok(false);
-            };
+    /// Pops the next event to process, skipping un-sent workload items when no
+    /// longer feeding and scheduling the next workload item when one is taken.
+    fn pop_runnable(&mut self) -> Option<(u64, Ev)> {
+        loop {
+            let (at, ev) = self.queue.pop()?;
             if let Ev::Work(_) = ev {
                 if !self.feeding {
                     // Generated before the workload stopped: never sent.
@@ -1233,7 +1304,22 @@ impl<M: Machine> Runner<M> {
                     d.sent_all = d.to_schedule == 0;
                 }
             }
-            break (at, ev);
+            return Some((at, ev));
+        }
+    }
+
+    /// One step (or one batch of up to `batch_max` events while `Running` and
+    /// feeding). `Ok(false)` when the queue holds no event to process.
+    fn step_once(&mut self) -> Result<bool, Failure> {
+        if self.sc.batch_max > 1
+            && matches!(self.mode, Mode::Running)
+            && self.feeding
+            && !self.stopped
+        {
+            return self.step_batch();
+        }
+        let Some((at, ev)) = self.pop_runnable() else {
+            return Ok(false);
         };
         self.now_ns = self.now_ns.max(at);
         self.step += 1;
@@ -1286,10 +1372,80 @@ impl<M: Machine> Runner<M> {
                 return Err(self.failure(v));
             }
         }
-        // A crash or a jump of wall_s, from the fault stream. A scenario
-        // without crashes draws nothing for them, so its fault stream holds
-        // only the jumps.
-        // A seed in the reading mode jumps less, and by less.
+        self.after_step_faults()?;
+        self.mark(true)?;
+        Ok(true)
+    }
+
+    /// Feeds up to `limit` ready events (drawn uniformly from `1..=sc.batch_max`)
+    /// through `handle` before a single `tick` (`docs/architecture.md` section 4.3).
+    ///
+    /// Actions emitted by each `handle` are executed immediately so a later
+    /// `ConnClosed` in the same batch cannot hide an earlier `Reply` and I/O
+    /// state stays exact. A `Wake`, a phase change, leaving `Mode::Running`,
+    /// reaching `sc.steps`, or emptying the queue ends the batch and runs `tick`
+    /// once. `Checker::after_step`, crash checks, and clock jumps run after
+    /// every event; a crash skips `tick` and the rest of the batch.
+    fn step_batch(&mut self) -> Result<bool, Failure> {
+        let limit = 1 + self.batch_rng.below(u64::from(self.sc.batch_max));
+        let steps = u64::from(self.sc.steps);
+        let mut ran = 0u64;
+        while ran < limit {
+            let Some((at, ev)) = self.pop_runnable() else {
+                break;
+            };
+            self.now_ns = self.now_ns.max(at);
+            self.step += 1;
+            ran += 1;
+            self.own_step = false;
+            self.note(ev.seen());
+            let now = self.time();
+            if self.crash_plan.is_empty() {
+                self.armed = None;
+            }
+            if self.armed.is_some() && self.feeding && !self.stopped {
+                if let Ev::SyncDone { .. } = ev {
+                    self.crash(CrashKind::Straddle)?;
+                    self.mark(true)?;
+                    return Ok(true);
+                }
+            }
+
+            let phase_before = self.phase();
+            let is_wake = matches!(ev, Ev::Wake { .. });
+            self.process_no_tick(now, ev)?;
+            self.settle()?;
+            let phase_changed = self.phase() != phase_before;
+            let end_of_batch = ran == limit
+                || is_wake
+                || phase_changed
+                || !matches!(self.mode, Mode::Running)
+                || !self.feeding
+                || self.stopped
+                || self.step >= steps
+                || self.queue.is_empty();
+
+            if end_of_batch && !self.stopped && self.phase() != Some(Phase::Stopped) {
+                self.tick_machine(now)?;
+                self.settle()?;
+            }
+            if let Some(m) = self.machine.as_ref() {
+                if let Err(v) = self.checker.after_step(m, &self.disk) {
+                    return Err(self.failure(v));
+                }
+            }
+            let crashed = self.after_step_faults()?;
+            self.mark(true)?;
+            if crashed || end_of_batch {
+                return Ok(true);
+            }
+        }
+        Ok(ran > 0)
+    }
+
+    /// Post-step crash or `wall_s` jump from `fault_rng`. Returns `true` when a
+    /// crash happened.
+    fn after_step_faults(&mut self) -> Result<bool, Failure> {
         let (jump_chance, jump_max_s) = self
             .workload
             .clock_jump()
@@ -1298,16 +1454,27 @@ impl<M: Machine> Runner<M> {
         let due = if can_crash { self.due_crash() } else { None };
         if let Some(kind) = due {
             self.crash(kind)?;
+            return Ok(true);
         } else if can_crash && self.sc.crash.num > 0 && self.sc.crash.hit(&mut self.fault_rng) {
             self.crash(CrashKind::Planned)?;
+            return Ok(true);
         } else if jump_chance.hit(&mut self.fault_rng) {
             let max = u64::from(jump_max_s.max(1));
             let jump = 1 + self.fault_rng.below(max);
             let jump = u32::try_from(jump).unwrap_or(u32::MAX);
             self.jump_s = self.jump_s.saturating_add(jump);
         }
-        self.mark(true)?;
-        Ok(true)
+        Ok(false)
+    }
+
+    /// Calls `tick` on the machine and carries out its actions.
+    fn tick_machine(&mut self, now: Time) -> Result<(), Failure> {
+        let mut out = std::mem::take(&mut self.out);
+        if let Some(m) = self.machine.as_mut() {
+            m.tick(now, &mut out);
+        }
+        self.out = out;
+        self.execute(now)
     }
 
     /// Feeds `ev` to the machine, calls `tick`, and carries out the actions.
@@ -1324,6 +1491,17 @@ impl<M: Machine> Runner<M> {
     /// Feeds a workload, I/O or wake event to the machine, calls `tick`, and
     /// carries out the actions.
     fn process(&mut self, now: Time, ev: Ev) -> Result<(), Failure> {
+        self.handle_event(now, ev, true)
+    }
+
+    /// Feeds a workload, I/O or wake event to the machine and carries out its
+    /// actions without calling `tick`.
+    fn process_no_tick(&mut self, now: Time, ev: Ev) -> Result<(), Failure> {
+        self.handle_event(now, ev, false)
+    }
+
+    /// Shared body of `process` and `process_no_tick`.
+    fn handle_event(&mut self, now: Time, ev: Ev, tick: bool) -> Result<(), Failure> {
         let mut out = std::mem::take(&mut self.out);
         let Some(m) = self.machine.as_mut() else {
             self.out = out;
@@ -1362,6 +1540,10 @@ impl<M: Machine> Runner<M> {
                 len,
                 fault,
             } => {
+                let ended = (io, offset, u64::from(len));
+                if let Some(i) = self.reads_in_flight.iter().position(|r| *r == ended) {
+                    self.reads_in_flight.swap_remove(i);
+                }
                 let result = match fault {
                     ReadFault::Err => Err(IoError::Os(EIO)),
                     ReadFault::None | ReadFault::Flip { .. } => {
@@ -1382,10 +1564,16 @@ impl<M: Machine> Runner<M> {
                 token,
                 offset,
                 len,
+                cache,
             } => {
                 self.disk.complete_write(token);
                 forget_blocks(&mut self.read_blocks, offset, len);
-                self.writes_in_flight = self.writes_in_flight.saturating_sub(1);
+                let in_flight = if cache {
+                    &mut self.cache_writes_in_flight
+                } else {
+                    &mut self.writes_in_flight
+                };
+                *in_flight = in_flight.saturating_sub(1);
                 m.handle(now, Event::WriteDone { io, result: Ok(()) }, &mut out);
             }
             Ev::SyncDone { io, token } => {
@@ -1403,7 +1591,9 @@ impl<M: Machine> Runner<M> {
             // Handled by `step_once`.
             Ev::Reopen | Ev::Observe { .. } => {}
         }
-        m.tick(now, &mut out);
+        if tick {
+            m.tick(now, &mut out);
+        }
         self.out = out;
         self.execute(now)
     }
@@ -1486,6 +1676,7 @@ impl<M: Machine> Runner<M> {
                     if let Err(e) = self.disk.check_range(offset, u64::from(len)) {
                         return Err(self.disk_failure(e));
                     }
+                    self.reads_in_flight.push((io, offset, u64::from(len)));
                     let fault = self.read_fate(offset, len);
                     let at = self.read_done_at();
                     self.queue.push(
@@ -1503,6 +1694,10 @@ impl<M: Machine> Runner<M> {
                         let detail = format!("IO: write {io:?}: shared window outside its buffer");
                         return Err(self.fail(IO, detail));
                     };
+                    if let Some(read) = self.read_under(offset, bytes.len() as u64) {
+                        let detail = format!("IO: write {io:?} at {offset} {read}");
+                        return Err(self.fail(IO, detail));
+                    }
                     if self.sb_armed {
                         if let Err(detail) =
                             superblock_write_problem(&self.disk, offset, bytes.len())
@@ -1515,8 +1710,13 @@ impl<M: Machine> Runner<M> {
                         Ok(token) => token,
                         Err(e) => return Err(self.disk_failure(e)),
                     };
-                    self.writes_in_flight += 1;
-                    if offset >= SEG_BASE {
+                    // A cache segment is no part of a commit: counted here, it would
+                    // look like a batch over two segments and draw the crash modes
+                    // away from the commits.
+                    let cache = is_cache_write(offset, bytes);
+                    self.writes_in_flight += u32::from(!cache);
+                    self.cache_writes_in_flight += u32::from(cache);
+                    if offset >= SEG_BASE && !cache {
                         let seg = (offset - SEG_BASE) / u64::from(SEG_SIZE);
                         if self.batch_segs.insert(seg) && self.batch_segs.len() == 2 {
                             self.on_straddle();
@@ -1531,6 +1731,7 @@ impl<M: Machine> Runner<M> {
                             token,
                             offset,
                             len,
+                            cache,
                         },
                     );
                 }
@@ -1544,6 +1745,10 @@ impl<M: Machine> Runner<M> {
                 Action::Trim { offset, len } => {
                     if let Err(e) = self.disk.check_range(offset, len) {
                         return Err(self.disk_failure(e));
+                    }
+                    if let Some(read) = self.read_under(offset, len) {
+                        let detail = format!("IO: trim of {len} bytes at {offset} {read}");
+                        return Err(self.fail(IO, detail));
                     }
                     // A `Trim` that does nothing, now and then (`docs/sim.md` section 4).
                     let noop =
@@ -1861,6 +2066,13 @@ mod tests {
         DoubleWake,
         /// Write, Trim, Write on block SEG_BASE at requests 1, 2, 3; replies `Stats`.
         WriteTrimWrite,
+        /// The opening reads two blocks from SEG_BASE and emits, at once or (`true`) when
+        /// the read is done, a `Trim` or a `Write` of one block, `block` blocks further.
+        UnderRead {
+            trim: bool,
+            block: u64,
+            wait: bool,
+        },
         /// Replies `Stats`; in the second run (`true`) the reply to request n differs.
         DifferAt(bool, u32),
         /// The opening emits `Fatal`, then a write with a window outside its buffer.
@@ -1939,6 +2151,20 @@ mod tests {
         }
     }
 
+    /// The `Trim` or `Write` of `Mode::UnderRead`.
+    fn over_read(trim: bool, block: u64) -> Action {
+        let offset = SEG_BASE + block * u64::from(BLOCK);
+        if trim {
+            let len = u64::from(BLOCK);
+            return Action::Trim { offset, len };
+        }
+        Action::Write {
+            io: IoId(2),
+            offset,
+            buf: IoBuf::Owned(pattern()),
+        }
+    }
+
     impl Fake {
         fn open(mode: Mode, shared: Rc<Shared>, now: Time, out: &mut Vec<Action>) -> Fake {
             let phase = match mode {
@@ -1968,6 +2194,17 @@ mod tests {
                 }
                 Mode::WriteSyncAtOpen => {
                     out.extend(write_then_sync());
+                    Phase::Ready
+                }
+                Mode::UnderRead { trim, block, wait } => {
+                    out.push(Action::Read {
+                        io: IoId(1),
+                        offset: SEG_BASE,
+                        len: 2 * BLOCK,
+                    });
+                    if !wait {
+                        out.push(over_read(trim, block));
+                    }
                     Phase::Ready
                 }
                 Mode::WakeAtOpen => {
@@ -2029,6 +2266,7 @@ mod tests {
                         | Mode::Booting(_)
                         | Mode::Broken
                         | Mode::WriteSyncAtOpen
+                        | Mode::UnderRead { .. }
                         | Mode::WakeAtOpen => out.push(stats(conn, req_id, String::new())),
                         Mode::Counter => out.push(stats(conn, req_id, self.instance.to_string())),
                         Mode::NeverReply | Mode::WakeForever => {}
@@ -2125,6 +2363,16 @@ mod tests {
                         out.push(Action::Fatal {
                             reason: "read back other bytes".to_string(),
                         });
+                    }
+                }
+                Event::ReadDone { .. } => {
+                    if let Mode::UnderRead {
+                        trim,
+                        block,
+                        wait: true,
+                    } = self.mode
+                    {
+                        out.push(over_read(trim, block));
                     }
                 }
                 _ => {}
@@ -2345,6 +2593,293 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    // Finding 3 of review-T-4.4: Runner::new must wire sc.check_full_every into
+    // Checker::full_every. Dropping `.full_every(sc.check_full_every)` falls back
+    // to CHECK_FULL_EVERY (4096) and this test fails.
+    #[test]
+    fn runner_wires_check_full_every_into_checker() {
+        struct Counting {
+            full: Rc<Cell<u32>>,
+            quick: Rc<Cell<u32>>,
+        }
+        impl Machine for Counting {
+            fn handle(&mut self, _now: Time, ev: Event, out: &mut Vec<Action>) {
+                if let Event::Request { conn, req_id, op } = ev {
+                    let resp = match op {
+                        Op::Get { .. } => Response::NotFound,
+                        _ => Response::Stats(String::new()),
+                    };
+                    out.push(Action::Reply { conn, req_id, resp });
+                }
+            }
+            fn tick(&mut self, _now: Time, _out: &mut Vec<Action>) {}
+            fn check_invariants(&self, _disk: &dyn DiskView) -> Result<(), String> {
+                self.full.set(self.full.get() + 1);
+                Ok(())
+            }
+            fn check_quick(&self, _disk: &dyn DiskView) -> Result<(), String> {
+                self.quick.set(self.quick.get() + 1);
+                Ok(())
+            }
+            fn phase(&self) -> Phase {
+                Phase::Ready
+            }
+        }
+        let sc = Scenario {
+            steps: 30,
+            check_every: 1_000,
+            check_full_every: 7,
+            ..stats_sc()
+        };
+        let full = Rc::new(Cell::new(0));
+        let quick = Rc::new(Cell::new(0));
+        let (f, q) = (full.clone(), quick.clone());
+        Runner::new(&sc, SEED, move |_now, _out| Counting {
+            full: f.clone(),
+            quick: q.clone(),
+        })
+        .run()
+        .expect("ok");
+        // Steps 7, 14, 21, 28 plus the end-of-run check.
+        assert_eq!(full.get(), 5);
+        assert_eq!(quick.get(), 0);
+    }
+
+    // Batching: feeds multiple events through `handle` before one `tick`.
+    #[test]
+    fn batch_feeds_multiple_events_before_one_tick() {
+        struct BatchSpy {
+            run: Rc<Cell<u32>>,
+            max_run: Rc<Cell<u32>>,
+            ticks: Rc<Cell<u32>>,
+            handles: Rc<Cell<u32>>,
+        }
+        impl Machine for BatchSpy {
+            fn handle(&mut self, _now: Time, ev: Event, out: &mut Vec<Action>) {
+                let r = self.run.get() + 1;
+                self.run.set(r);
+                self.max_run.set(self.max_run.get().max(r));
+                self.handles.set(self.handles.get() + 1);
+                if let Event::Request { conn, req_id, op } = ev {
+                    let resp = match op {
+                        Op::Get { .. } => Response::NotFound,
+                        _ => Response::Stats(String::new()),
+                    };
+                    out.push(Action::Reply { conn, req_id, resp });
+                }
+            }
+            fn tick(&mut self, _now: Time, _out: &mut Vec<Action>) {
+                self.run.set(0);
+                self.ticks.set(self.ticks.get() + 1);
+            }
+            fn check_invariants(&self, _disk: &dyn DiskView) -> Result<(), String> {
+                Ok(())
+            }
+            fn phase(&self) -> Phase {
+                Phase::Ready
+            }
+        }
+        let sc = Scenario {
+            steps: 60,
+            batch_max: 8,
+            ..stats_sc()
+        };
+        let (run, max_run, ticks, handles) = (
+            Rc::new(Cell::new(0)),
+            Rc::new(Cell::new(0)),
+            Rc::new(Cell::new(0)),
+            Rc::new(Cell::new(0)),
+        );
+        let (r, m, t, h) = (run.clone(), max_run.clone(), ticks.clone(), handles.clone());
+        Runner::new(&sc, SEED, move |_now, _out| BatchSpy {
+            run: r.clone(),
+            max_run: m.clone(),
+            ticks: t.clone(),
+            handles: h.clone(),
+        })
+        .run()
+        .expect("ok");
+        assert_eq!(handles.get(), 60);
+        assert!(max_run.get() > 1, "expected multi-event batches");
+        assert!(
+            ticks.get() < handles.get(),
+            "expected fewer ticks than handles"
+        );
+    }
+
+    // Batching: a check due mid-batch runs at its exact step, and a crash due
+    // mid-batch stops the batch and reopens cleanly.
+    #[test]
+    fn batch_checks_and_crashes_mid_batch() {
+        struct CrashCheckSpy {
+            instance: u32,
+            checks: Rc<RefCell<Vec<u32>>>,
+            handles_in_instance: Rc<Cell<u32>>,
+        }
+        impl Machine for CrashCheckSpy {
+            fn handle(&mut self, _now: Time, ev: Event, out: &mut Vec<Action>) {
+                if self.instance == 0 {
+                    self.handles_in_instance
+                        .set(self.handles_in_instance.get() + 1);
+                }
+                if let Event::Request { conn, req_id, op } = ev {
+                    let resp = match op {
+                        Op::Get { .. } => Response::NotFound,
+                        _ => Response::Stats(String::new()),
+                    };
+                    out.push(Action::Reply { conn, req_id, resp });
+                }
+            }
+            fn tick(&mut self, _now: Time, _out: &mut Vec<Action>) {}
+            fn check_invariants(&self, _disk: &dyn DiskView) -> Result<(), String> {
+                self.checks.borrow_mut().push(self.instance);
+                Ok(())
+            }
+            fn phase(&self) -> Phase {
+                Phase::Ready
+            }
+        }
+        let sc = Scenario {
+            steps: 50,
+            batch_max: 16,
+            check_every: 1000,
+            check_full_every: 5,
+            crash: Chance { num: 1, den: 10 },
+            ..stats_sc()
+        };
+        let checks = Rc::new(RefCell::new(Vec::new()));
+        let first_handles = Rc::new(Cell::new(0));
+        let opened = Rc::new(Cell::new(0));
+        let (c, fh, o) = (checks.clone(), first_handles.clone(), opened.clone());
+        let mut r = Runner::new(&sc, 3, move |_now, _out| {
+            let instance = o.get();
+            o.set(instance + 1);
+            CrashCheckSpy {
+                instance,
+                checks: c.clone(),
+                handles_in_instance: fh.clone(),
+            }
+        });
+        r.run().expect("ok");
+        assert!(r.stats().crashes >= 1);
+        assert!(checks.borrow().len() >= 10);
+
+        // A check failing at step 5 inside a larger batch reports step 5.
+        let fail_sc = Scenario {
+            steps: 50,
+            batch_max: 16,
+            check_every: 5,
+            check_full_every: 1000,
+            ..stats_sc()
+        };
+        let f = runner(&fail_sc, Mode::Broken).0.run().expect_err("INV-7");
+        assert_failure(&f, "INV-7", 5);
+    }
+
+    // Batching: a phase change (e.g. Shutdown -> Draining) ends the batch and
+    // calls `tick` right away; `Fatal` stops the batch immediately.
+    #[test]
+    fn batch_ends_on_phase_change_and_close_conn_keeps_prior_reply() {
+        struct PhaseSpy {
+            phase: Phase,
+            run: Rc<Cell<u32>>,
+            ticks: Rc<Cell<u32>>,
+            reqs: u32,
+        }
+        impl Machine for PhaseSpy {
+            fn handle(&mut self, _now: Time, ev: Event, out: &mut Vec<Action>) {
+                self.run.set(self.run.get() + 1);
+                if let Event::Request { conn, req_id, .. } = ev {
+                    self.reqs += 1;
+                    if self.reqs == 3 {
+                        self.phase = Phase::Draining;
+                    }
+                    out.push(Action::Reply {
+                        conn,
+                        req_id,
+                        resp: Response::Stats(String::new()),
+                    });
+                }
+            }
+            fn tick(&mut self, _now: Time, _out: &mut Vec<Action>) {
+                if self.phase == Phase::Draining {
+                    // Record the tick right after the phase change.
+                    self.ticks.set(self.ticks.get() + 1);
+                    self.phase = Phase::Ready;
+                }
+                self.run.set(0);
+            }
+            fn check_invariants(&self, _disk: &dyn DiskView) -> Result<(), String> {
+                Ok(())
+            }
+            fn phase(&self) -> Phase {
+                self.phase
+            }
+        }
+        let sc = Scenario {
+            steps: 30,
+            batch_max: 16,
+            ..stats_sc()
+        };
+        let (run, ticks) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (rn, tk) = (run.clone(), ticks.clone());
+        Runner::new(&sc, 1, move |_now, _out| PhaseSpy {
+            phase: Phase::Ready,
+            run: rn.clone(),
+            ticks: tk.clone(),
+            reqs: 0,
+        })
+        .run()
+        .expect("ok");
+        assert_eq!(ticks.get(), 1);
+
+        // Fatal at request 2 stops inside the batch at step 2.
+        let fatal_sc = Scenario {
+            steps: 30,
+            batch_max: 16,
+            ..stats_sc()
+        };
+        let f = runner(&fatal_sc, Mode::FatalAt(2))
+            .0
+            .run()
+            .expect_err("fatal");
+        assert_failure(&f, FATAL, 2);
+
+        // A Request returning ERR_CORRUPT followed by ConnClosed in the same
+        // batch must still be caught as INV-23 (replies execute before the
+        // next event is popped).
+        struct CorruptThenClose;
+        impl Machine for CorruptThenClose {
+            fn handle(&mut self, _now: Time, ev: Event, out: &mut Vec<Action>) {
+                if let Event::Request { conn, req_id, .. } = ev {
+                    out.push(Action::Reply {
+                        conn,
+                        req_id,
+                        resp: Response::ErrCorrupt,
+                    });
+                }
+            }
+            fn tick(&mut self, _now: Time, _out: &mut Vec<Action>) {}
+            fn check_invariants(&self, _disk: &dyn DiskView) -> Result<(), String> {
+                Ok(())
+            }
+            fn phase(&self) -> Phase {
+                Phase::Ready
+            }
+        }
+        let cc_sc = Scenario {
+            steps: 40,
+            batch_max: 16,
+            conns: 1,
+            close_conn: Chance { num: 1, den: 2 },
+            ..stats_sc()
+        };
+        let f = Runner::new(&cc_sc, 1, |_now, _out| CorruptThenClose)
+            .run()
+            .expect_err("INV-23");
+        assert_eq!(f.violation.inv, "INV-23");
     }
 
     #[test]
@@ -2612,6 +3147,29 @@ mod tests {
     #[test]
     fn trim_allows_writing_a_block_again() {
         assert!(run(Mode::WriteTrimWrite).is_ok());
+    }
+
+    // Review of T-5.3: the bytes under a `Read` in flight may not change. Next to it, or
+    // once it is done, a `Trim` and a `Write` are fine.
+    #[test]
+    fn a_trim_or_write_under_a_read_in_flight_is_io() {
+        for trim in [true, false] {
+            for block in 0..3 {
+                for wait in [true, false] {
+                    let mode = Mode::UnderRead { trim, block, wait };
+                    if wait || block == 2 {
+                        assert!(run(mode).is_ok(), "{mode:?}");
+                        continue;
+                    }
+                    let f = fail(mode);
+                    assert_failure(&f, IO, 0);
+                    let what = if trim { "IO: trim" } else { "IO: write" };
+                    assert!(f.violation.detail.starts_with(what), "{f:?}");
+                    let read = "while the read IoId(1) of 8192 bytes";
+                    assert!(f.violation.detail.contains(read), "{f:?}");
+                }
+            }
+        }
     }
 
     // Review 1 and 2, finding 4/3: check_seed runs the seed twice through the

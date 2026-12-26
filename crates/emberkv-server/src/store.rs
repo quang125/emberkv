@@ -652,7 +652,7 @@ fn check_store(
             sb.nshards
         ));
     }
-    Ok(opened(file, &sb, ram_segs))
+    Ok(opened(file, &sb, ram_segs, args.no_ttl_classes))
 }
 
 /// Why `copy` is not a superblock, without any of its content.
@@ -666,7 +666,7 @@ fn why_invalid(copy: &[u8]) -> String {
     }
 }
 
-fn opened(file: File, sb: &Superblock, ram_segs: u32) -> OpenedStore {
+fn opened(file: File, sb: &Superblock, ram_segs: u32, no_ttl_classes: bool) -> OpenedStore {
     OpenedStore {
         file,
         cfg: ShardConfig {
@@ -679,6 +679,7 @@ fn opened(file: File, sb: &Superblock, ram_segs: u32) -> OpenedStore {
             ckpt_d0_bytes: CKPT_D0_BYTES,
             ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
             ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+            no_ttl_classes,
         },
         hello: Hello {
             proto_ver: PROTO_VER,
@@ -701,7 +702,8 @@ pub fn run_store(args: &StoreArgs) -> Result<(), String> {
     let mut driver = Driver::with_file(listener, hello, file, move |now, out| {
         Shard::open(cfg, now, out)
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?
+    .with_wall_scale(args.wall_scale);
     driver.run(stop).map_err(|e| e.to_string())
 }
 

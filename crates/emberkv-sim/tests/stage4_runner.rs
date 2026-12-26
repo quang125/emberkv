@@ -24,25 +24,40 @@ fn cold_read() -> Scenario {
 // The default scenario, and the scenarios of the older stages
 // ---------------------------------------------------------------------------
 
-// Acceptance 1: `cold-read` is the default scenario from T-4.4 (`docs/sim.md` section 7).
+// `cold-read` was the default scenario from T-4.4 to T-5.4; from T-5.5 it is `cache-ssd`
+// (`stage5_runner.rs`), and this one stays a scenario of the full gate.
 #[test]
-fn cold_read_is_the_default_scenario() {
-    assert_eq!(DEFAULT_SCENARIO, "cold-read");
-    assert_eq!(cold_read().name, DEFAULT_SCENARIO);
+fn cold_read_is_not_the_default_scenario_any_more() {
+    assert_eq!(DEFAULT_SCENARIO, "cache-ssd");
+    assert_eq!(cold_read().name, "cold-read");
 }
 
 // Read faults do not change the seeds of the scenarios that existed before: the digests
 // below were taken before this task, with the code of T-4.3. `read_rng` is split off
 // after `fault_rng` and drawn only when the matching chance is not 0.
+//
+// Taken again with T-5.1, which adds three lines to STATS and admits cache records to
+// the SSD: `durable-basic` seed 0 behaves differently, the others differ only in STATS.
+//
+// Taken again with T-5.2, which adds the STATS lines `hit_ssd_cache` and `ssd_bytes_c`.
+// All six differ in nothing else: rendered without these two lines, STATS gives the
+// digests of T-5.1. These seeds never fill a cache buffer.
+//
+// Taken again with T-5.3, which adds the STATS line `cseg_freed_expired`. Without that
+// line STATS gives the digests of T-5.2 for all six: no cache segment expires in them.
+//
+// Taken again with T-5.4, which adds the STATS lines `cseg_freed_evicted` and
+// `cseg_reinsert_bytes`. Without these two lines STATS gives the digests of T-5.3 for all
+// six: the new level of the cache streams and eviction change nothing in them.
 #[test]
 fn the_digests_of_the_older_scenarios_do_not_change() {
     let golden: [(&str, u64, u32, u64, u64); 6] = [
-        ("durable-basic", 0, 0x143f_8c9a, 7362, 7005),
-        ("durable-basic", 1, 0x9907_f7cc, 2191, 1833),
-        ("durable-basic", 42, 0xa4ee_cf26, 1919, 1762),
-        ("cache-ram", 0, 0xdaa0_5b58, 0, 0),
-        ("cache-ram", 1, 0xedd7_165e, 0, 0),
-        ("cache-ram", 42, 0x1af9_482c, 0, 0),
+        ("durable-basic", 0, 0x904c_23ce, 7360, 7003),
+        ("durable-basic", 1, 0x76b4_f779, 2191, 1833),
+        ("durable-basic", 42, 0x4230_2d83, 1919, 1762),
+        ("cache-ram", 0, 0xf358_83ed, 0, 0),
+        ("cache-ram", 1, 0xefcc_bf90, 0, 0),
+        ("cache-ram", 42, 0xe16a_ea8b, 0, 0),
     ];
     for (name, seed, digest, puts, after_reopen) in golden {
         let sc = scenario(name).expect("exists");
@@ -67,6 +82,40 @@ fn a_seed_of_cold_read_runs_twice_with_the_same_digest() {
     for seed in [0, 1, 2] {
         emberkv_sim::runner::check_seed(&sc, seed).unwrap_or_else(|f| panic!("{f:?}"));
     }
+}
+
+// Batched scenario `burst` passes and stays deterministic across reruns.
+#[test]
+fn a_seed_of_burst_runs_twice_with_the_same_digest() {
+    let sc = scenario("burst").expect("burst exists");
+    for seed in [0, 1, 2] {
+        emberkv_sim::runner::check_seed(&sc, seed).unwrap_or_else(|f| panic!("{f:?}"));
+    }
+}
+
+// Batched scenario `burst-fast` passes and stays deterministic across reruns.
+#[test]
+fn a_seed_of_burst_fast_runs_twice_with_the_same_digest() {
+    let sc = scenario("burst-fast").expect("burst-fast exists");
+    for seed in [0, 1, 2] {
+        emberkv_sim::runner::check_seed(&sc, seed).unwrap_or_else(|f| panic!("{f:?}"));
+    }
+}
+
+// Review of T-4.8, finding 1: `burst` must keep connections alive long enough
+// that most durable PUTs are acknowledged (previously < 1% with 1/50 closes).
+#[test]
+fn burst_acknowledges_most_durable_puts() {
+    let sc = scenario("burst").expect("burst exists");
+    let results = measure_many(&sc, 12, 4);
+    let sent: u64 = results.iter().map(|(_, t)| t.durable_puts_sent).sum();
+    let ok: u64 = results.iter().map(|(_, t)| t.durable_puts_ok).sum();
+    assert!(sent > 0);
+    assert!(
+        ok * 100 >= sent * 50,
+        "burst acknowledged only {ok}/{sent} ({:.1}%) durable PUTs",
+        ok as f64 * 100.0 / sent as f64
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -272,9 +321,45 @@ fn results(j: &Journal) -> BTreeMap<u64, &Result<Vec<u8>, IoError>> {
     j.got.iter().map(|g| (g.io, &g.bytes)).collect()
 }
 
-// Acceptance 1 and 4: a read fault is transient. A block that has been read does not fail
-// again; a `Read` that touches one such block is not faulted either, and a faulted `Read`
-// marks all its blocks.
+// A `Read` that succeeds marks its unread block too, in either order of the blocks.
+#[test]
+fn a_read_without_a_fault_marks_every_block() {
+    let sc = Scenario {
+        read_err: Chance { num: 1, den: 2 },
+        ..script_scenario(60)
+    };
+    let (mut clean, mut faulted) = (0, 0);
+    for seed in 0..64 {
+        for first in [A, B] {
+            let script = vec![
+                vec![read(1, first, 1)],
+                vec![read(2, A, 2)], // one block read, the other fresh: may fail
+                vec![read(3, A, 1)], // both were marked by it, whatever came of it
+                vec![read(4, B, 1)],
+                vec![read(5, A, 2)],
+            ];
+            let (j, _, result) = run_script(&sc, seed, script, false);
+            result.expect("the run passes");
+            let r = results(&j);
+            if r[&2].is_ok() {
+                clean += 1;
+            } else {
+                faulted += 1;
+            }
+            for io in 3..=5 {
+                assert!(r[&io].is_ok(), "seed {seed}, read {io}");
+            }
+        }
+    }
+    assert!(
+        clean > 20 && faulted > 20,
+        "{clean} clean, {faulted} faulted"
+    );
+}
+
+// Acceptance 1 and 4 (rule of D-30): a read fault is transient. A `Read` may fault only if
+// at least one of its blocks has not been read; the same range read again never faults, and
+// a faulted `Read` marks all its blocks.
 #[test]
 fn a_block_that_has_been_read_never_fails_again() {
     let sc = Scenario {
@@ -284,19 +369,23 @@ fn a_block_that_has_been_read_never_fails_again() {
     let script = vec![
         vec![read(1, A, 1)],        // fresh: EIO
         vec![read(2, A, 1)],        // read before: fine
-        vec![read(3, A, 2)],        // A and B, A was read: fine, and B is read now
-        vec![read(4, B, 1)],        // B was marked by the line above: fine
+        vec![read(3, A, 2)],        // A and B, B was not read: EIO, and B is read now
+        vec![read(4, A, 2)],        // the same range again: fine
+        vec![read(7, B, 1)],        // B was marked by the faulted read: fine
         vec![read(5, C, 2)],        // fresh: EIO
+        vec![read(8, C, 2)],        // the same range again: fine
         vec![read(6, C + 4096, 1)], // the second block of the faulted read: fine
     ];
     let (j, stats, result) = run_script(&sc, 1, script, false);
     result.expect("the run passes");
     let r = results(&j);
     assert!(is_eio(r[&1]), "{:?}", r[&1]);
-    assert!(r[&2].is_ok() && r[&3].is_ok() && r[&4].is_ok());
+    assert!(r[&2].is_ok());
+    assert!(is_eio(r[&3]), "B was never read");
+    assert!(r[&4].is_ok() && r[&7].is_ok());
     assert!(is_eio(r[&5]));
-    assert!(r[&6].is_ok());
-    assert_eq!(stats.read_errs, 2);
+    assert!(r[&8].is_ok() && r[&6].is_ok());
+    assert_eq!(stats.read_errs, 3);
 }
 
 // A `Write` that completes and a `Trim` (with an effect or without) make a block fresh
@@ -595,6 +684,9 @@ struct Tally {
     /// Most `RAM_HOT` segments at once, and `RAM_HOT` segments released.
     hot_segs_max: u64,
     hot_segs_released: u64,
+    /// Durable PUT requests sent and answered `OK`.
+    durable_puts_sent: u64,
+    durable_puts_ok: u64,
 }
 
 /// A hot copy seen at its creation.
@@ -622,6 +714,8 @@ struct Probe {
     writes: BTreeMap<Vec<u8>, u64>,
     /// For each hot copy (key, home), the segment that holds the newest one.
     newest: BTreeMap<(Vec<u8>, Addr), SegId>,
+    /// In-flight durable PUTs by `(conn, req_id)`.
+    pending_puts: BTreeSet<(u64, u32)>,
 }
 
 impl Probe {
@@ -633,6 +727,7 @@ impl Probe {
             hot: BTreeMap::new(),
             writes: BTreeMap::new(),
             newest: BTreeMap::new(),
+            pending_puts: BTreeSet::new(),
         }
     }
 
@@ -750,21 +845,35 @@ fn finish(
 
 impl Machine for Probe {
     fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>) {
-        if let Event::Request {
-            op:
-                Op::Put {
-                    class: Class::Durable,
-                    key,
-                    ..
-                }
-                | Op::Delete {
-                    class: Class::Durable,
-                    key,
-                },
-            ..
-        } = &ev
-        {
-            *self.writes.entry(key.clone()).or_insert(0) += 1;
+        match &ev {
+            Event::Request {
+                conn,
+                req_id,
+                op:
+                    Op::Put {
+                        class: Class::Durable,
+                        key,
+                        ..
+                    },
+            } => {
+                *self.writes.entry(key.clone()).or_insert(0) += 1;
+                self.tally.borrow_mut().durable_puts_sent += 1;
+                self.pending_puts.insert((*conn, *req_id));
+            }
+            Event::Request {
+                op:
+                    Op::Delete {
+                        class: Class::Durable,
+                        key,
+                    },
+                ..
+            } => {
+                *self.writes.entry(key.clone()).or_insert(0) += 1;
+            }
+            Event::ConnClosed { conn } => {
+                self.pending_puts.retain(|&(c, _)| c != *conn);
+            }
+            _ => {}
         }
         let first = out.len();
         self.shard.handle(now, ev, out);
@@ -793,14 +902,15 @@ impl Machine for Probe {
 }
 
 impl Probe {
-    fn note(&self, actions: &[Action]) {
+    fn note(&mut self, actions: &[Action]) {
         for a in actions {
-            if let Action::Reply {
-                resp: Response::ErrCorrupt,
-                ..
-            } = a
-            {
-                self.tally.borrow_mut().corrupt_replies += 1;
+            if let Action::Reply { conn, req_id, resp } = a {
+                if matches!(resp, Response::ErrCorrupt) {
+                    self.tally.borrow_mut().corrupt_replies += 1;
+                }
+                if self.pending_puts.remove(&(*conn, *req_id)) && matches!(resp, Response::Ok) {
+                    self.tally.borrow_mut().durable_puts_ok += 1;
+                }
             }
         }
     }

@@ -451,6 +451,8 @@ pub struct OpenedStore { pub file: File, pub cfg: ShardConfig, pub hello: Hello 
 - sim-full: 100000 cold-read
 - sim-full: 20000 durable-basic
 - sim-full: 20000 cache-ram
+- sim-full: 20000 burst
+- sim-full: 20000 burst-fast
 - `scripts/mutants.sh T-4.4` prints `MUTANTS OK 5/5`.
 - 200 rounds of `kill -9` (T-4.6 acceptance 3) lose no acknowledged key.
 - The result of `scripts/bench.sh cold` is in the stage close report, with the machine configuration.

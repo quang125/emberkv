@@ -1,0 +1,16 @@
+# scenario: cache-ssd
+# seeds: 1000
+# expect: INV-7, INV-15
+diff --git a/crates/emberkv-core/src/cstream.rs b/crates/emberkv-core/src/cstream.rs
+index 5db3cd6..89db2e7 100644
+--- a/crates/emberkv-core/src/cstream.rs
++++ b/crates/emberkv-core/src/cstream.rs
+@@ -277,6 +277,8 @@ impl Shard {
+             offset: ssd_offset(seg, 0),
+             buf: IoBuf::Shared { buf, start: 0, len },
+         });
++        // Planted: the image goes when the `Write` is submitted, not at `WriteDone`.
++        let _ = self.segs.drop_image(seg);
+     }
+ 
+     /// Closes early the open C segment with the largest `fill` (equal: the lower

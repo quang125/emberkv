@@ -57,8 +57,8 @@ diff --git a/crates/emberkv-core/src/segtab.rs b/crates/emberkv-core/src/segtab.
 index ee79669..73245ac 100644
 --- a/crates/emberkv-core/src/segtab.rs
 +++ b/crates/emberkv-core/src/segtab.rs
-@@ -12,7 +12,7 @@ use crate::consts::{
-     RESERVE_PUT_SEGS, SEG_BASE, SEG_HDR, SEG_ID_BITS, SEG_SIZE,
+@@ -13,7 +13,7 @@ use crate::consts::{
+     SEG_HDR, SEG_ID_BITS, SEG_SIZE,
  };
  use crate::record::{
 -    decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordError,
@@ -66,7 +66,7 @@ index ee79669..73245ac 100644
      RecordRef, RecordSpec, SegHeader,
  };
  use crate::types::{Addr, Lsn, SegId, Stream, Time};
-@@ -57,12 +57,22 @@ pub(crate) fn decode_cold<'a>(
+@@ -58,12 +58,22 @@ pub(crate) fn decode_cold<'a>(
      buf: &'a [u8],
      addr: Addr,
      crc: &RecordCrc,

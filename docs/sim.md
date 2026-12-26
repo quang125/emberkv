@@ -33,7 +33,7 @@ The event queue is a tree ordered by (virtual time, creation sequence number). L
 1. Take the event with the smallest key. Set the clock to its time.
 2. If it is a client request: record it in the model as "sent", then call `handle`. If it is a connection close: tell `Checker`, then call `handle` with `ConnClosed`.
 3. If it is an I/O completion: update `SimDisk`, then call `handle` with `ReadDone`, `WriteDone`, or `SyncDone`.
-4. Call `tick`. The simulator calls `tick` after each event; `emberkv-uring` calls it after each batch of events (`architecture.md` section 4.3).
+4. Call `tick`. By default (`batch_max = 1`) the simulator calls `tick` after each event; when a scenario sets `batch_max > 1`, `Runner` draws a batch limit uniformly from `1..=batch_max` from a separate random stream (`batch_rng`, forked after `read_rng`) and feeds up to that many ready events through `handle` before one `tick`. Unlike the real driver (which passes one `now` to the whole batch and carries out actions after `tick`), the simulator carries out the actions after each `handle`, lets virtual time advance inside a batch, and may take events that are not yet ready, so an I/O submitted in a batch may complete in the same batch with no `tick` between and `wall_s` can jump inside a batch. `Checker::after_step`, crash checks, and clock jumps run after every event. A `Wake`, a phase change, leaving `Mode::Running`, reaching `steps`, or emptying the queue ends the batch and calls `tick` once; a crash mid-batch skips `tick` and the rest of the batch.
 5. Carry out each action in order, and feed each action into the run's `digest` (section 6.5):
    - `Reply`: give it to `Checker`.
    - `Read`, `Write`, `Sync`: submit to `SimDisk`, then put a completion event in the queue, after a delay taken from `Rng`. If `SimDisk` rejects the command, the run fails.
@@ -74,10 +74,11 @@ pub fn trim(&mut self, offset: u64, len: u64);                                  
 pub fn crash(&mut self, rng: &mut Rng, profile: &CrashProfile);                            // see below
 ```
 
-**Checking the core's contract.** `SimDisk` also checks two things. A violation fails the run immediately.
+**Checking the core's contract.** `SimDisk` and `Runner` also check three things. A violation fails the run immediately.
 
 - `offset` and `len` of `Read`, `Write`, `Trim` are multiples of `BLOCK` and lie within the file.
 - INV-10: within one run (from open to stop or crash), a block with an offset from `SEG_BASE` that has had a write submitted must not have a write submitted again until the region containing it is `Trim`med. `SimDisk` marks every write with an offset from `SEG_BASE` by itself at submission. `Runner` does not need to know which stream a write belongs to. The superblock region (offsets below `SEG_BASE`) may be rewritten freely.
+- A `Trim`, with or without effect, or a `Write` must not share a byte with a `Read` that has been submitted and has not completed (`architecture.md` sections 6.3 and 7.3). `Runner` checks this, because it knows which reads are in flight. A violation has the label `IO`.
 
 The INV-10 mark is removed only by `trim` and `trim_noop` (for that region) and by `crash` (entirely).
 
@@ -117,7 +118,7 @@ Writes are applied in submission order. The probability of each fate comes from 
 | Crash in the middle of a sweep | Crash at each step of `architecture.md` section 14.3, and right before a sweep pass | 7 |
 | Clean shutdown then reopen | Send `Shutdown`, wait for `Stopped`, open a new machine, then check per section 6.3 | 6 |
 
-Read faults are **transient**: the data on the fake disk does not change, only the result of one read is corrupted (a bit flip or an error). The simulator never corrupts two consecutive reads of the same region. Specifically: the simulator remembers which blocks have been read by a `Read` command of the machine, and a `Read` is corrupted only if none of its blocks has been read that way before. A block returns to the not-yet-read state when a write to it completes, when it is `Trim`med, and at a crash. The reads of `check_invariants` through `DiskView` are not corrupted and are not counted. The "block has been read" state lives in `Runner`, next to the random stream of the injected faults; `SimDisk::read` always returns correct data and `Runner` corrupts the result before feeding `ReadDone` to the machine. This lets `SimDisk::read` keep `&self`. The state is kept only in scenarios that inject read faults. The random stream of the read faults also decides whether a read is slow and for how long; the latency stream is still drawn for every completion. In the trace, the `ReadDone` line of a corrupted read ends with `fault: Flip { bit: N }` or `fault: Err(EIO)`.
+Read faults are **transient**: the data on the fake disk does not change, only the result of one read is corrupted (a bit flip or an error). The simulator never corrupts the repetition of a read. Specifically: the simulator remembers which blocks have been read by a `Read` command of the machine, and a `Read` may be corrupted only if at least one of its blocks has not been read that way before. A `Read` marks all its blocks when it is submitted, so the same range read again is never corrupted. The core therefore always repeats a read with the same offset and length. A block may be hit twice in a row by reads of different ranges; each of them is then repeated on its own (D-30). A block returns to the not-yet-read state when a write to it completes, when it is `Trim`med, and at a crash. The reads of `check_invariants` through `DiskView` are not corrupted and are not counted. The "block has been read" state lives in `Runner`, next to the random stream of the injected faults; `SimDisk::read` always returns correct data and `Runner` corrupts the result before feeding `ReadDone` to the machine. This lets `SimDisk::read` keep `&self`. The state is kept only in scenarios that inject read faults. The random stream of the read faults also decides whether a read is slow and for how long; the latency stream is still drawn for every completion. In the trace, the `ReadDone` line of a corrupted read ends with `fault: Flip { bit: N }` or `fault: Err(EIO)`.
 
 Because of this, a re-read (`architecture.md` section 18) is never corrupted: it returns exactly the data on the fake disk. This holds even when two operations read the same block, and even when the first read was bad because the data on disk is genuinely invalid (the tear of a non-durable write after a crash) and not because of an injected fault. Therefore `ERR_CORRUPT` is never valid in simulation (section 6.7), and an injected read fault is never a reason for the machine to emit `Fatal`. Read faults are injected even when the machine is `Booting`.
 
@@ -212,7 +213,7 @@ The machine has two levels of checking:
 
 The two levels must be separate because the full version reads and computes the CRC of every live record, up to tens of MB each time. Calling it every 64 steps would make one seed cost tens of seconds, and the 100,000-seed gate could not run.
 
-The two functions check the invariants marked "structure" in `invariants.md` (INV-7, 8, 9, 11, 12, 15, 16, 17, 18, 20, 24) by reading the RAM image and the fake disk directly. The fake disk is read through `DiskView`: `read_at` for contents, `is_stable` to tell whether a region is durable yet (used for INV-17 and INV-18). The returned error string begins with the invariant ID, for example `INV-7: …`.
+The two functions check the invariants marked "structure" in `invariants.md` (INV-7, 8, 9, 11, 12, 15, 16, 17, 18, 20, 24) by reading the RAM image and the fake disk directly. For INV-7 they also compare `rec_live` of every cache segment with the number of slots that point into it (T-5.5). The fake disk is read through `DiskView`: `read_at` for contents, `is_stable` to tell whether a region is durable yet (used for INV-17 and INV-18). The returned error string begins with the invariant ID, for example `INV-7: …`.
 
 Each stage adds checks for the invariants that come into force in that stage:
 
@@ -221,6 +222,7 @@ Each stage adds checks for the invariants that come into force in that stage:
 | T-2.6 | INV-7, INV-8, INV-15 |
 | T-3.3 | INV-11, INV-16, INV-17, INV-18 |
 | T-4.3 | INV-9, INV-24; INV-7 and INV-8 read cold records through `DiskView` |
+| T-4.4 | INV-23: a command refused for lack of RAM although a segment could be evicted |
 | T-5.4 | INV-16 extended to the C streams |
 | T-6.1 | The clause `ckpt_lsn <= install_mark <= durable_lsn < next_lsn` of INV-11 |
 | T-6.5 | INV-20 |
@@ -253,7 +255,7 @@ Error codes by the circumstances in which they are valid:
 |---|---|
 | `ERR_NOT_READY` | Before the shard moves to `Ready` |
 | `ERR_SHUTTING_DOWN` | After `Shutdown` |
-| `ERR_FULL` | For PUT, and for durable-class DELETE |
+| `ERR_FULL` | For PUT, and for durable-class DELETE. Refused for lack of RAM while a segment could have been evicted: the shard records it, and both structure checks report `INV-23` |
 | `ERR_BAD_REQUEST`, `ERR_TOO_LARGE`, `ERR_WRONG_SHARD` | The workload deliberately sent a bad command |
 | `ERR_CORRUPT` | Never |
 
@@ -282,7 +284,7 @@ emberkv-sim --regressions                                          runs every se
 - When every seed passes: before the last line, it prints `durable puts ok: <a>, after a reopen: <b>` (the total number of durable-class PUT commands that received `OK`, and separately the number of commands that received `OK` after the first reopen within the same seed; these two numbers are also compared in the determinism check and summed across `--jobs`); the last line is still `PASS <number of seeds>`, exit code 0. For `--seeds` running 100 seeds or more on a scenario that sends durable-class PUT and reopens the machine, if either of the two numbers is 0, the run fails with an error message and exit code 1 (the errors of each seed are still reported first). Runs with fewer seeds, `--regressions`, and scenarios that do not have both of the conditions above are not subject to this check.
 - When a seed fails: print the report of the smallest failing seed and exit with code 1. The report consists of one line `FAIL seed=<n> scenario=<name> step=<step> inv=<ID> <detail>`, followed by the last 50 events, one per line, each shorter than 300 characters.
 - `<ID>` is the ID of the violated invariant. A machine that emits `Fatal` during a reopen is reported as `inv=INV-19` (section 2).
-- Three kinds of failure not tied to any invariant use their own labels: `FATAL` (the machine emits `Fatal` outside a reopen), `IO` (an I/O command that is misaligned or outside the file), `PANIC` (the machine panics).
+- Three kinds of failure not tied to any invariant use their own labels: `FATAL` (the machine emits `Fatal` outside a reopen), `IO` (an I/O command that is misaligned, outside the file, or a `Trim` or `Write` over a `Read` in flight), `PANIC` (the machine panics).
 - Wrong arguments or a scenario name that does not exist: print the usage, exit code 2.
 
 The default scenario is the constant `DEFAULT_SCENARIO` in `crates/emberkv-sim/src/scenario.rs`. The task that creates a stage's scenario changes `DEFAULT_SCENARIO` in the same commit:
@@ -293,6 +295,8 @@ The default scenario is the constant `DEFAULT_SCENARIO` in `crates/emberkv-sim/s
 | T-2.6 | `cache-ram` |
 | T-3.5 | `durable-basic` |
 | T-4.4 | `cold-read` |
+| `burst` | Batched write-heavy workload (`batch_max = 1536`, `close_conn = 1/2000`, `ram_segs = 32`, `ssd_segs = 256`, 65,000 steps, `io_lat` 100–400 us, up to 4,096 keys per class, mixed 256 B and 6–8 KiB values, hot reads on the durable class, 1–3 crashes, no read faults). Exercises emergency eviction (`Urgent::Cursor`, `Urgent::Parked` on D0, `Urgent::Queued` on `RAM_NEW`/`RAM_HOT`) inside `handle` and hot copies returning `home`; does not reach queued D0 segments | 4 (T-4.8) |
+| `burst-fast` | Companion to `burst` with `io_lat` 10–90 us, up to 8,192 keys per class, and `hot.keys_min = 6000`. Fewer uncommitted durable writes remain in flight during emergency eviction, reaching queued D0 segments, D0 cursors, and cursor rechecks after `walk_cursor` (queued `RAM_HOT` and hot copies sent home drop to 0/24) | 4 (T-4.8) |
 | T-5.5 | `cache-ssd` |
 | T-6.5 | `ckpt` |
 | T-7.5 | `all` |
