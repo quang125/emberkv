@@ -6,7 +6,7 @@ This guide covers two things.
 
 **The team that builds it.** One person directs a group of AI coding agents from three vendors. The agents write the code, review each other's work and try to break it. The second part describes the roles, the workflow, the way models are chosen and the mistakes made on the way.
 
-The project is in progress. Stages 0 to 3 of ten are closed and stage 4 is open. The numbers in this guide come from the git history and from the reports in `docs/reports/`.
+The project is in progress. Stages 0 to 4 of ten are closed. The numbers in this guide come from the git history and from the reports in `docs/reports/`.
 
 | Read this if you want | Start at |
 |---|---|
