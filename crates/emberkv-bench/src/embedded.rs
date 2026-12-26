@@ -818,8 +818,30 @@ mod tests {
         file.sync_all().expect("final sync");
     }
 
+    /// Runs `body` on its own thread and fails the test when it has not
+    /// finished by the deadline: a wrong reply channel only hangs a worker.
+    fn within_deadline(name: &str, body: impl FnOnce() + Send + 'static) {
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            body();
+            let _ = done_tx.send(());
+        });
+        match done_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(()) => handle.join().expect("body thread"),
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("{name}: no result after 30 s"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => match handle.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => panic!("{name}: the body ended without a result"),
+            },
+        }
+    }
+
     #[test]
     fn embedded_ram_only_runs_multi_shard_in_process_without_tcp() {
+        within_deadline("multi shard", multi_shard_body);
+    }
+
+    fn multi_shard_body() {
         let mut store = EmbeddedStore::open(&cfg(4), 1).expect("open");
         let mut s = store.take_session(0);
         for i in 0..200u64 {
@@ -1161,5 +1183,58 @@ mod tests {
             Err(Status::ErrTooLarge)
         );
         disk.shutdown().expect("shutdown dir");
+    }
+
+    // Review 2: the prefill of `run` (not only `call_batch`) must commit
+    // durable keys in batches (finding 5).
+    #[test]
+    fn run_prefill_of_durable_keys_commits_in_batches() {
+        let tmp = TempDir::new("rv2-prefill-batches");
+        format_shard_file(&tmp.0, 0, 1, 64, 512);
+        let out = tmp.0.join("report.txt");
+        let keys = 300u64;
+        crate::run(
+            &[
+                "ycsb",
+                "--workload",
+                "c",
+                "--embedded",
+                "--dir",
+                tmp.0.to_str().unwrap(),
+                "--keys",
+                "300",
+                "--seconds",
+                "0.1",
+                "--conns",
+                "1",
+                "--class",
+                "durable",
+                "--out",
+                out.to_str().unwrap(),
+            ]
+            .map(String::from),
+            &mut Vec::new(),
+        )
+        .expect("run");
+        let text = fs::read_to_string(&out).expect("report");
+        let before = text
+            .split("[stats_before:shard=0]\n")
+            .nth(1)
+            .expect("before");
+        let before = before.split("[stats_after").next().unwrap();
+        let get = |name: &str| -> u64 {
+            before
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .expect(name)
+                .parse()
+                .expect("number")
+        };
+        assert_eq!(get("commit_records="), keys);
+        assert!(
+            get("commits=") < keys / 4,
+            "prefill commits: {}",
+            get("commits=")
+        );
     }
 }

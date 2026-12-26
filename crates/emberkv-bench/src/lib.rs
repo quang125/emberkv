@@ -845,7 +845,22 @@ fn check_read_only_misses(
     Ok(())
 }
 
+/// `(p50, p99, p99.9)` of the latency histogram, in microseconds.
+fn latency_percentiles_us(hist: &Histogram) -> (f64, f64, f64) {
+    let us = |p: f64| hist.percentile(p) as f64 / 1000.0;
+    (us(50.0), us(99.0), us(99.9))
+}
+
 fn execute_run(spec: &RunSpec) -> Result<MixResult, BenchError> {
+    execute_run_with(spec, &|_| Ok(()))
+}
+
+/// `execute_run` with a hook that sees the embedded store right after the
+/// prefill (tests use it to damage the prefilled data).
+fn execute_run_with(
+    spec: &RunSpec,
+    after_prefill: &dyn Fn(&EmbeddedStore) -> Result<(), BenchError>,
+) -> Result<MixResult, BenchError> {
     let want_stats = spec.out_path.is_some();
     let embedded_prefilled = matches!(&spec.target, TargetCfg::Embedded(e) if e.prefill);
     let (mut sessions, mut embedded_store, mut stats_client) = match &spec.target {
@@ -865,6 +880,7 @@ fn execute_run(spec: &RunSpec) -> Result<MixResult, BenchError> {
             let mut store = EmbeddedStore::open(ecfg, spec.conns).map_err(BenchError::Failed)?;
             if ecfg.prefill {
                 prefill_store(&store, spec)?;
+                after_prefill(&store)?;
             }
             let sessions = (0..spec.conns)
                 .map(|i| Session::Embedded(store.take_session(i)))
@@ -964,7 +980,7 @@ fn execute_run(spec: &RunSpec) -> Result<MixResult, BenchError> {
         Mode::Open { .. } => elapsed.as_secs_f64().max(spec.seconds),
         Mode::Closed => elapsed.as_secs_f64(),
     };
-    let us = |p: f64| hist.percentile(p) as f64 / 1000.0;
+    let (p50_us, p99_us, p999_us) = latency_percentiles_us(&hist);
     Ok(MixResult {
         ops,
         requests,
@@ -974,9 +990,9 @@ fn execute_run(spec: &RunSpec) -> Result<MixResult, BenchError> {
         } else {
             0.0
         },
-        p50_us: us(50.0),
-        p99_us: us(99.0),
-        p999_us: us(99.9),
+        p50_us,
+        p99_us,
+        p999_us,
         hit_cache,
         miss_cache,
         hit_durable,
@@ -2675,5 +2691,151 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    // Review 2: every GET of a run is counted as a hit or a miss, also those of
+    // a read-modify-write, and a miss is not counted as a hit.
+    #[test]
+    fn hits_and_misses_add_up_to_the_gets_of_the_run() {
+        let out_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("emberkv-bench-rv2-hits-{}.txt", std::process::id()));
+        run(
+            &args(&[
+                "ycsb",
+                "--workload",
+                "f",
+                "--embedded",
+                "--no-prefill",
+                "--keys",
+                "50",
+                "--seconds",
+                "0.2",
+                "--conns",
+                "2",
+                "--out",
+                out_path.to_str().unwrap(),
+            ]),
+            &mut Vec::new(),
+        )
+        .expect("embedded f without prefill");
+        let text = std::fs::read_to_string(&out_path).expect("report");
+        let _ = std::fs::remove_file(&out_path);
+        let num = |name: &str| -> u64 {
+            text.lines()
+                .find_map(|l| l.strip_prefix(name))
+                .expect(name)
+                .parse()
+                .expect("number")
+        };
+        // Workload F does exactly one GET per logical op.
+        assert_eq!(num("hit_cache=") + num("miss_cache="), num("ops="));
+        // Nothing was loaded: the first GET of every key misses.
+        assert!(num("miss_cache=") > 0, "{text}");
+        assert_eq!(num("hit_durable=") + num("miss_durable="), 0);
+    }
+
+    // Review 2: the same --seed gives the same key choices, another seed does not.
+    #[test]
+    fn seed_decides_the_keys_a_connection_asks_for() {
+        fn keys_for(seed: &str) -> Vec<Vec<u8>> {
+            let fake = Arc::new(Fake::default());
+            let port = start_fake(&fake).to_string();
+            run(
+                &args(&[
+                    "ycsb",
+                    "--workload",
+                    "c",
+                    "--port",
+                    &port,
+                    "--keys",
+                    "100000",
+                    "--seconds",
+                    "0.2",
+                    "--conns",
+                    "1",
+                    "--seed",
+                    seed,
+                    "--mode",
+                    "open",
+                    "--rate",
+                    "500",
+                ]),
+                &mut Vec::new(),
+            )
+            .expect("run");
+            let log = fake.log.lock().expect("lock");
+            log.iter()
+                .filter(|(op, _)| *op == Opcode::Get)
+                .map(|(_, k)| k.clone())
+                .take(20)
+                .collect()
+        }
+        let a1 = keys_for("11");
+        let a2 = keys_for("11");
+        let b = keys_for("12");
+        assert!(a1.len() >= 10);
+        assert_eq!(a1, a2, "same seed must give the same keys");
+        assert_ne!(a1, b, "another seed must give other keys");
+    }
+
+    // Review 2 finding 5: p99_us is the 99th and p999_us the 99.9th percentile.
+    #[test]
+    fn latency_percentiles_map_to_p50_p99_and_p999() {
+        let mut h = Histogram::new();
+        for _ in 0..980 {
+            h.record(1_000); // 1 us
+        }
+        for _ in 0..10 {
+            h.record(100_000); // 100 us: ranks 981..=990
+        }
+        for _ in 0..10 {
+            h.record(10_000_000); // 10 ms: ranks 991..=1000
+        }
+        let (p50, p99, p999) = latency_percentiles_us(&h);
+        assert!((0.5..2.0).contains(&p50), "p50 {p50}");
+        assert!((50.0..200.0).contains(&p99), "p99 {p99}");
+        assert!((5_000.0..20_000.0).contains(&p999), "p999 {p999}");
+    }
+
+    // Review 2 finding 3: `execute_run` calls `check_read_only_misses`. The
+    // hook erases every prefilled key, so each GET really misses with no
+    // eviction or expiry.
+    fn read_only_embedded_spec(class_args: &[&str]) -> RunSpec {
+        let mut a = vec![
+            "--workload",
+            "c",
+            "--embedded",
+            "--keys",
+            "50",
+            "--seconds",
+            "0.1",
+            "--conns",
+            "1",
+        ];
+        a.extend_from_slice(class_args);
+        RunSpec::parse_ycsb(&args(&a)).expect("parse")
+    }
+
+    fn erase_all(spec: &RunSpec, store: &EmbeddedStore) -> Result<(), BenchError> {
+        for class in prefill_classes(spec.durable_pct) {
+            for i in 0..spec.keys {
+                let key = key_for(i, spec.key_size);
+                let op = emberkv_core::api::Op::Delete {
+                    class,
+                    key: key.clone(),
+                };
+                store.call(class, &key, op).map_err(BenchError::Failed)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_run_after_prefill_fails_on_a_cache_miss_without_eviction() {
+        let spec = read_only_embedded_spec(&["--durable-pct", "0"]);
+        assert!(execute_run(&spec).is_ok(), "control: nothing is damaged");
+        let err = execute_run_with(&spec, &|s| erase_all(&spec, s)).expect_err("must fail");
+        assert!(err.to_string().contains("cache GET miss"), "{err:?}");
     }
 }
