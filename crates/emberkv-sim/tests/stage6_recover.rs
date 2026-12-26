@@ -821,6 +821,18 @@ fn a_record_the_checkpoint_already_has_changes_nothing() {
     let slots = main_slots(&disk).into_iter().map(slot_place);
     let ahead = slots.filter(|&(seg, off)| (seg, off) >= (start.seg, start.off));
     assert_eq!(ahead.count(), 2);
+    // One bad read of the record the slot of `twice` points at, met first when the older
+    // record of the key is replayed: that is not an error yet.
+    let at = seg_offset(start.seg) + u64::from(find(&disk, start.seg, &twice)) + 40;
+    let faults = vec![(seg_offset(start.seg), Fault::Flip(at), 1)];
+    let mut bad = open_with(copy_of(&disk), c.clone(), faults);
+    assert_ready(&bad);
+    let s = stats(&bad);
+    assert_eq!((s.recover_replayed, s.index_used_slots), (3, 3));
+    assert_eq!((s.recover_verify_reads, s.read_retries), (1, 1));
+    assert_eq!((s.err_corrupt, s.err_read), (0, 0));
+    assert_value(&mut bad, &twice, b"second");
+
     let mut h = open(disk, c);
     let s = stats(&h);
     assert_eq!((s.recover_replayed, s.index_used_slots), (3, 3));
@@ -1016,6 +1028,12 @@ fn the_segment_table_is_rebuilt_from_the_checkpoint_and_the_replay() {
     want.sort_unstable();
     assert_eq!(segs_of(&h, |s| s == Stream::D0), want);
     assert!(segs_of(&h, is_c).is_empty());
+    for s in ckpt(&h.disk).0 {
+        assert_eq!(
+            (meta(s).state, meta(s).stream),
+            (SegState::Sealed, Stream::Ckpt)
+        );
+    }
     for s in segs.ssd_ids_in_use() {
         let m = segs.meta(s).expect("in use");
         let alloc = (m.free_at_alloc, m.reserve_at_alloc, m.bad);
@@ -1242,6 +1260,8 @@ fn data_of_every_run_since_the_checkpoint_is_there() {
         }
     }
     assert_eq!((n, stats(&h).ckpt_count), (10, 1));
+    // The segments of the old checkpoint are free again.
+    assert_eq!(segs_of(&h, |s| s == Stream::Ckpt), ckpt(&h.disk).0);
     // The last record was on its way to the disk when the checkpoint began.
     let mut h = open(crash(h, &LOSE_ALL), c);
     assert_eq!(stats(&h).recover_replayed, 1);
@@ -1300,6 +1320,14 @@ fn next_seg_seq_is_past_every_number_seen() {
     assert!(of_ckpt > of_d0);
     let mut h = open(disk, cfg(64));
     assert_eq!(next_seg_seq(&mut h), of_ckpt + 1);
+
+    // A state entry with a much larger one: segments were opened during the checkpoint.
+    let mut disk = crash(h, &LOSE_ALL);
+    edit_entry(&mut disk, STATE, |b| {
+        b[16..24].copy_from_slice(&(of_ckpt + 100).to_le_bytes());
+    });
+    let mut h = open(disk, cfg(64));
+    assert_eq!(next_seg_seq(&mut h), of_ckpt + 100);
 }
 
 fn checkpoint_after_put(h: &mut H) {
@@ -1742,7 +1770,11 @@ fn what_arrives_while_the_store_opens_and_how_long_it_takes() {
     let disk = with_checkpoint(nbuckets);
     let (segs, _) = ckpt(&disk);
     assert_eq!(segs.len(), 2);
-    let mut h = start_open(disk, cfg(nbuckets), clock0(), Faults::default());
+    let clock = Clock {
+        mono_ns: 5 * NS_PER_S,
+        ..clock0()
+    };
+    let mut h = start_open(disk, cfg(nbuckets), clock, Faults::default());
     // Superblocks, two CKPT segments, the replay segment and the one after it, the
     // superblock and its sync: 1 us, 10 us, 100 us and so on after each other.
     let mut step_ns = 1_000;
@@ -1799,6 +1831,20 @@ fn store_time_goes_on_from_the_state_entry() {
     // The clock says that the record is alive.
     let mut h = open(disk, cfg(64));
     assert_eq!(run(&mut h, get(Class::Durable, b"k")), Response::NotFound);
+}
+
+// The epoch of the new run is larger than the one of the state entry, too.
+#[test]
+fn the_epoch_goes_on_from_the_state_entry() {
+    let mut h = new_store(40, cfg(64));
+    put_ok(&mut h, b"k", b"v");
+    checkpoint(&mut h);
+    let mut disk = crash(h, &LOSE_ALL);
+    assert_eq!((state(&disk).epoch, superblock(&disk).epoch), (1, 1));
+    edit_entry(&mut disk, STATE, |b| b[52] = 9);
+    let mut h = open(disk, cfg(64));
+    assert_eq!(superblock(&h.disk).epoch, 10);
+    assert_value(&mut h, b"k", b"v");
 }
 
 // --- many crashes ----------------------------------------------------------------------------------------
