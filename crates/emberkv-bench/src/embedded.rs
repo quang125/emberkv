@@ -86,6 +86,12 @@ impl ShardSender {
         }
         Ok(())
     }
+
+    fn wake(&self) {
+        if let Some(waker) = &self.waker {
+            waker.wake();
+        }
+    }
 }
 
 /// In-process multi-shard store; each shard runs on its own thread with no
@@ -94,35 +100,44 @@ pub struct EmbeddedStore {
     nshards: u16,
     hash_seed: u64,
     senders: Vec<ShardSender>,
-    worker_receivers: Vec<Option<mpsc::Receiver<Response>>>,
+    worker_receivers: Vec<Option<Vec<mpsc::Receiver<Response>>>>,
     threads: Vec<JoinHandle<Result<(), String>>>,
     stopped: bool,
 }
 
-/// One worker's handle into an [`EmbeddedStore`]. Uses a pre-allocated reply
-/// channel so individual operations allocate no channels.
+/// One worker's handle into an [`EmbeddedStore`]. Uses one pre-allocated reply
+/// channel per shard so individual operations allocate no channels and a dead
+/// shard closes its channel immediately instead of hanging behind live shards.
 pub struct EmbeddedSession {
     worker: usize,
     nshards: u16,
     hash_seed: u64,
     senders: Vec<ShardSender>,
-    reply_rx: mpsc::Receiver<Response>,
+    reply_rxs: Vec<mpsc::Receiver<Response>>,
 }
 
 type WorkerChannels = (
-    Vec<mpsc::Sender<Response>>,
-    Vec<Option<mpsc::Receiver<Response>>>,
+    Vec<Vec<mpsc::Sender<Response>>>,
+    Vec<Option<Vec<mpsc::Receiver<Response>>>>,
 );
 
-fn make_worker_channels(workers: usize) -> WorkerChannels {
-    let mut txs = Vec::with_capacity(workers);
-    let mut rxs = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        let (tx, rx) = mpsc::channel();
-        txs.push(tx);
-        rxs.push(Some(rx));
+/// Builds one dedicated `(tx, rx)` pair per `(worker, shard)`. Each shard
+/// thread receives only its own `Vec<mpsc::Sender<Response>>` so no other
+/// shard keeps a dead shard's reply channel open.
+fn make_worker_channels(workers: usize, nshards: usize) -> WorkerChannels {
+    let mut shard_txs: Vec<Vec<mpsc::Sender<Response>>> =
+        (0..nshards).map(|_| Vec::with_capacity(workers)).collect();
+    let mut worker_rxs: Vec<Vec<mpsc::Receiver<Response>>> =
+        (0..workers).map(|_| Vec::with_capacity(nshards)).collect();
+    for worker_rx in &mut worker_rxs {
+        for shard_tx in &mut shard_txs {
+            let (tx, rx) = mpsc::channel();
+            shard_tx.push(tx);
+            worker_rx.push(rx);
+        }
     }
-    (txs, rxs)
+    let worker_receivers = worker_rxs.into_iter().map(Some).collect();
+    (shard_txs, worker_receivers)
 }
 
 impl EmbeddedStore {
@@ -155,10 +170,11 @@ impl EmbeddedStore {
             .unwrap_or(u32::MAX)
             .max(1);
 
-        let (worker_txs, worker_receivers) = make_worker_channels(workers);
+        let (mut shard_txs, worker_receivers) =
+            make_worker_channels(workers, usize::from(cfg.shards));
         let mut senders = Vec::with_capacity(usize::from(cfg.shards));
         let mut threads = Vec::with_capacity(usize::from(cfg.shards));
-        for shard_id in 0..cfg.shards {
+        for (shard_id, replies) in (0..cfg.shards).zip(shard_txs.drain(..)) {
             let shard_cfg = ShardConfig {
                 shard_id,
                 ram_segs,
@@ -172,7 +188,6 @@ impl EmbeddedStore {
             };
             let (tx, rx) = mpsc::channel();
             let (ready_tx, ready_rx) = mpsc::channel();
-            let replies = worker_txs.clone();
             let handle = thread::spawn(move || shard_loop_ram(shard_cfg, rx, replies, ready_tx));
             match ready_rx.recv() {
                 Ok(Ok(())) => {}
@@ -208,7 +223,8 @@ impl EmbeddedStore {
         let hash_seed = shard_cfg.hash_seed;
         let file = opened.file;
 
-        let (worker_txs, worker_receivers) = make_worker_channels(workers);
+        let (mut shard_txs, worker_receivers) = make_worker_channels(workers, 1);
+        let worker_txs = shard_txs.pop().expect("one shard tx vec");
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (waker, wake_rx) =
@@ -258,7 +274,7 @@ impl EmbeddedStore {
 
     /// Takes the pre-allocated session for worker `index`.
     pub fn take_session(&mut self, index: usize) -> EmbeddedSession {
-        let reply_rx = self.worker_receivers[index]
+        let reply_rxs = self.worker_receivers[index]
             .take()
             .expect("worker session already taken");
         EmbeddedSession {
@@ -266,11 +282,11 @@ impl EmbeddedStore {
             nshards: self.nshards,
             hash_seed: self.hash_seed,
             senders: self.senders.clone(),
-            reply_rx,
+            reply_rxs,
         }
     }
 
-    /// Routes one synchronous request outside worker threads (used for prefill).
+    /// Routes one synchronous request outside worker threads (used for tests).
     pub fn call(&self, class: Class, key: &[u8], op: Op) -> Result<Response, String> {
         let shard =
             usize::from(KeyHash(key_hash(self.hash_seed, class.code(), key)).shard(self.nshards));
@@ -279,6 +295,39 @@ impl EmbeddedStore {
             .send(ShardMsg::OneShotRequest { op, reply: tx })
             .map_err(|_| format!("shard {shard} is gone"))?;
         rx.recv().map_err(|_| format!("shard {shard} closed reply"))
+    }
+
+    /// Sends a batch of one-shot requests, waking each shard once after its
+    /// messages are queued so durable PUTs commit together instead of one
+    /// fsync per key.
+    pub fn call_batch(&self, ops: Vec<(Class, Vec<u8>, Op)>) -> Result<Vec<Response>, String> {
+        let mut rxs = Vec::with_capacity(ops.len());
+        let mut touched = vec![false; self.senders.len()];
+        for (class, key, op) in ops {
+            let shard = usize::from(
+                KeyHash(key_hash(self.hash_seed, class.code(), &key)).shard(self.nshards),
+            );
+            let (tx, rx) = mpsc::channel();
+            self.senders[shard]
+                .tx
+                .send(ShardMsg::OneShotRequest { op, reply: tx })
+                .map_err(|_| format!("shard {shard} is gone"))?;
+            touched[shard] = true;
+            rxs.push((shard, rx));
+        }
+        for (shard, was_touched) in touched.into_iter().enumerate() {
+            if was_touched {
+                self.senders[shard].wake();
+            }
+        }
+        let mut replies = Vec::with_capacity(rxs.len());
+        for (shard, rx) in rxs {
+            replies.push(
+                rx.recv()
+                    .map_err(|_| format!("shard {shard} closed reply"))?,
+            );
+        }
+        Ok(replies)
     }
 
     /// Collects the rendered `STATS` text of every shard in id order.
@@ -345,7 +394,7 @@ impl EmbeddedSession {
                 op,
             })
             .map_err(|_| format!("shard {shard} is gone"))?;
-        self.reply_rx
+        self.reply_rxs[shard]
             .recv()
             .map_err(|_| format!("shard {shard} closed reply"))
     }
@@ -907,5 +956,208 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.contains("RAM_SEGS_MIN"), "{err}");
+    }
+
+    // Finding 4: when one shard thread dies in a multi-shard RAM-only store,
+    // workers waiting on that shard must get an error immediately instead of
+    // hanging because live shards hold clones of the reply sender.
+    #[test]
+    fn embedded_dead_shard_returns_error_instead_of_hanging_worker() {
+        let nshards = 2u16;
+        let hash_seed = 0x1234u64;
+        let (mut shard_txs, mut worker_receivers) = make_worker_channels(1, usize::from(nshards));
+        let replies0 = shard_txs.remove(0);
+        let replies1 = shard_txs.remove(0);
+
+        let (tx0, rx0) = mpsc::channel::<ShardMsg>();
+        let (tx1, rx1) = mpsc::channel::<ShardMsg>();
+        let (ready1_tx, ready1_rx) = mpsc::channel();
+
+        // Shard 0 exits on its first worker request without replying.
+        let h0 = thread::spawn(move || {
+            let _replies = replies0;
+            let _ = rx0.recv();
+            Err::<(), String>("injected shard 0 failure".into())
+        });
+        // Shard 1 stays alive running the real RAM-only shard loop.
+        let shard1_cfg = ShardConfig {
+            shard_id: 1,
+            ram_segs: 16,
+            ram_only: true,
+            nshards,
+            hash_seed,
+            nbuckets: 100,
+            ckpt_d0_bytes: CKPT_D0_BYTES,
+            ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
+            ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+        };
+        let h1 = thread::spawn(move || shard_loop_ram(shard1_cfg, rx1, replies1, ready1_tx));
+        assert_eq!(ready1_rx.recv().expect("ready1"), Ok(()));
+
+        // Pick a key that routes to shard 0.
+        let key0 = (0u64..)
+            .map(|i| format!("k-{i}").into_bytes())
+            .find(|k| KeyHash(key_hash(hash_seed, Class::Cache.code(), k)).shard(nshards) == 0)
+            .expect("key routing to shard 0");
+
+        let mut session = EmbeddedSession {
+            worker: 0,
+            nshards,
+            hash_seed,
+            senders: vec![
+                ShardSender {
+                    tx: tx0,
+                    waker: None,
+                },
+                ShardSender {
+                    tx: tx1.clone(),
+                    waker: None,
+                },
+            ],
+            reply_rxs: worker_receivers[0].take().expect("worker 0 rx"),
+        };
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_thread = thread::spawn(move || {
+            let res = session.get(Class::Cache, &key0);
+            let _ = done_tx.send(res);
+        });
+
+        let res = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker hung after shard 0 died");
+        assert!(
+            res.is_err(),
+            "expected error from dead shard 0, got {res:?}"
+        );
+        let _ = tx1.send(ShardMsg::Shutdown);
+        let _ = worker_thread.join();
+        let _ = h0.join();
+        assert_eq!(h1.join().expect("shard 1 join"), Ok(()));
+    }
+
+    // Finding 5: batched durable prefill commits far fewer times than one
+    // commit per key.
+    #[test]
+    fn embedded_dir_call_batch_commits_durable_keys_in_batches() {
+        let tmp = TempDir::new("batch-prefill");
+        format_shard_file(&tmp.0, 0, 1, 64, 512);
+        let mut st = EmbeddedStore::open(&dir_cfg(tmp.0.clone()), 1).expect("open store");
+        let n = 100u64;
+        let ops: Vec<(Class, Vec<u8>, Op)> = (0..n)
+            .map(|i| {
+                let key = format!("batch-{i:04}").into_bytes();
+                let value = format!("val-{i:04}").into_bytes();
+                (
+                    Class::Durable,
+                    key.clone(),
+                    Op::Put {
+                        class: Class::Durable,
+                        key,
+                        value,
+                        ttl_s: 0,
+                    },
+                )
+            })
+            .collect();
+        let replies = st.call_batch(ops).expect("call_batch");
+        assert_eq!(replies.len(), n as usize);
+        assert!(replies.iter().all(|r| *r == Response::Ok));
+        let stats = st.stats_all().expect("stats");
+        let commits: u64 = stats[0]
+            .1
+            .lines()
+            .find_map(|l| l.strip_prefix("commits="))
+            .expect("commits")
+            .parse()
+            .expect("num");
+        let commit_records: u64 = stats[0]
+            .1
+            .lines()
+            .find_map(|l| l.strip_prefix("commit_records="))
+            .expect("commit_records")
+            .parse()
+            .expect("num");
+        assert_eq!(commit_records, n);
+        assert!(
+            commits < n / 2,
+            "expected batched commits for {n} durable PUTs, got {commits} commits"
+        );
+        st.shutdown().expect("shutdown");
+    }
+
+    // Kills P5: durable PUTs acknowledged by embedded --dir must already be
+    // stable on disk even if the process exits immediately without shutdown().
+    #[test]
+    fn embedded_dir_put_persists_without_shutdown() {
+        const ENV: &str = "EMBERKV_TEST_CRASH_DIR";
+        const KEYS: u64 = 20;
+        if let Ok(dir) = std::env::var(ENV) {
+            let mut st =
+                EmbeddedStore::open(&dir_cfg(PathBuf::from(dir)), 1).expect("open child store");
+            let mut s = st.take_session(0);
+            for i in 0..KEYS {
+                let k = format!("crash-{i:04}");
+                let v = format!("val-{i:04}");
+                assert_eq!(
+                    s.put(Class::Durable, k.as_bytes(), v.as_bytes(), 0)
+                        .expect("ipc"),
+                    Ok(())
+                );
+            }
+            // Exit immediately without running Drop or shutdown() so only
+            // writes actually persisted before Action::Reply survive.
+            std::process::exit(0);
+        }
+
+        let tmp = TempDir::new("crash-persist");
+        format_shard_file(&tmp.0, 0, 1, 64, 143);
+        let status = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "embedded::tests::embedded_dir_put_persists_without_shutdown",
+                "--nocapture",
+            ])
+            .env(ENV, &tmp.0)
+            .status()
+            .expect("spawn child");
+        assert!(status.success(), "child exited with {status}");
+
+        let mut st = EmbeddedStore::open(&dir_cfg(tmp.0.clone()), 1).expect("reopen store");
+        let mut s = st.take_session(0);
+        for i in 0..KEYS {
+            let k = format!("crash-{i:04}");
+            let v = format!("val-{i:04}");
+            assert_eq!(
+                s.get(Class::Durable, k.as_bytes()).expect("ipc"),
+                Ok(Some(v.into_bytes())),
+                "key {k} did not survive exit without shutdown"
+            );
+        }
+        st.shutdown().expect("shutdown");
+    }
+
+    // Also catches an early Ok(()) reply on invalid PUTs in both RAM-only and
+    // file-backed modes (P5).
+    #[test]
+    fn embedded_put_returns_core_rejection_status() {
+        let too_big = vec![0u8; emberkv_hash::VAL_MAX + 1];
+        let mut ram = EmbeddedStore::open(&cfg(1), 1).expect("open ram");
+        let mut rs = ram.take_session(0);
+        assert_eq!(
+            rs.put(Class::Cache, b"big", &too_big, 0).expect("ipc"),
+            Err(Status::ErrTooLarge)
+        );
+        ram.shutdown().expect("shutdown ram");
+
+        let tmp = TempDir::new("reject-put");
+        format_shard_file(&tmp.0, 0, 1, 64, 143);
+        let mut disk = EmbeddedStore::open(&dir_cfg(tmp.0.clone()), 1).expect("open dir");
+        let mut ds = disk.take_session(0);
+        assert_eq!(
+            ds.put(Class::Durable, b"big", &too_big, 0).expect("ipc"),
+            Err(Status::ErrTooLarge)
+        );
+        disk.shutdown().expect("shutdown dir");
     }
 }

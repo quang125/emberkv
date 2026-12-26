@@ -33,7 +33,7 @@ use emberkv_proto as _;
 
 use crate::embedded::{EmbeddedCfg, EmbeddedSession, EmbeddedStore, DEFAULT_RAM_GB_PER_SHARD};
 use crate::hist::Histogram;
-use crate::report::{collect_tcp_stats, RunReport, StatsSnapshot};
+use crate::report::{collect_tcp_stats, format_hit_rate, RunReport, StatsSnapshot};
 use crate::workload::{
     choose_class, digits, key_for, value_for, Mode, Rng, TtlDist, Workload, Zipf, SEED,
 };
@@ -181,6 +181,10 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
             p50_us: r.p50_us,
             p99_us: r.p99_us,
             p999_us: r.p999_us,
+            hit_cache: r.hit_cache,
+            miss_cache: r.miss_cache,
+            hit_durable: r.hit_durable,
+            miss_durable: r.miss_durable,
             stats_before: r.stats_before.clone(),
             stats_after: r.stats_after.clone(),
         };
@@ -437,8 +441,8 @@ fn mode_of(flags: &Flags) -> Result<Mode, BenchError> {
         (Some("closed"), Some(_)) => usage("--mode closed cannot be used with --rate"),
         (Some("closed"), None) | (None, None) => Ok(Mode::Closed),
         (Some("open") | None, Some(r)) => {
-            if !(r.is_finite() && r > 0.0 && r <= 1e9) {
-                return usage("--rate must be a positive number");
+            if !(r.is_finite() && (1e-6..=1e9).contains(&r)) {
+                return usage("--rate must be between 1e-6 and 1e9");
             }
             Ok(Mode::Open { rate: r })
         }
@@ -684,11 +688,15 @@ struct WorkerResult {
     hist: Histogram,
     ops: u64,
     requests: u64,
+    hit_cache: u64,
+    miss_cache: u64,
+    hit_durable: u64,
+    miss_durable: u64,
     elapsed: Duration,
     errors: Vec<String>,
 }
 
-/// Throughput, latency percentiles, and `STATS` snapshots of a run.
+/// Throughput, latency percentiles, hit/miss counts, and `STATS` snapshots of a run.
 #[derive(Debug, Clone)]
 struct MixResult {
     ops: u64,
@@ -698,12 +706,104 @@ struct MixResult {
     p50_us: f64,
     p99_us: f64,
     p999_us: f64,
+    hit_cache: u64,
+    miss_cache: u64,
+    hit_durable: u64,
+    miss_durable: u64,
     stats_before: StatsSnapshot,
     stats_after: StatsSnapshot,
 }
 
+fn prefill_classes(durable_pct: u8) -> Vec<Class> {
+    let mut classes = Vec::with_capacity(2);
+    if durable_pct < 100 {
+        classes.push(Class::Cache);
+    }
+    if durable_pct > 0 {
+        classes.push(Class::Durable);
+    }
+    classes
+}
+
+fn prefill_store(store: &EmbeddedStore, spec: &RunSpec) -> Result<(), BenchError> {
+    for class in prefill_classes(spec.durable_pct) {
+        let mut next = 0u64;
+        while next < spec.keys {
+            let end = spec.keys.min(next + FILL_BATCH as u64);
+            let mut ops = Vec::with_capacity((end - next) as usize);
+            for i in next..end {
+                let key = key_for(i, spec.key_size);
+                let value = value_for(i, spec.value_size);
+                ops.push((
+                    class,
+                    key.clone(),
+                    emberkv_core::api::Op::Put {
+                        class,
+                        key,
+                        value,
+                        ttl_s: 0,
+                    },
+                ));
+            }
+            let replies = store.call_batch(ops).map_err(BenchError::Failed)?;
+            for (i, resp) in (next..end).zip(replies) {
+                if resp != emberkv_core::api::Response::Ok {
+                    return failed(format!(
+                        "embedded prefill of {class:?} key {i} answered {resp:?}"
+                    ));
+                }
+            }
+            next = end;
+        }
+    }
+    Ok(())
+}
+
+fn sum_stat(stats: &StatsSnapshot, name: &str) -> u64 {
+    let prefix = format!("{name}=");
+    stats
+        .iter()
+        .filter_map(|(_, text)| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(&prefix))
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .sum()
+}
+
+fn check_read_only_misses(
+    hit_cache: u64,
+    miss_cache: u64,
+    hit_durable: u64,
+    miss_durable: u64,
+    stats_after: &StatsSnapshot,
+) -> Result<(), BenchError> {
+    let hr_cache = format_hit_rate(hit_cache, miss_cache);
+    let hr_durable = format_hit_rate(hit_durable, miss_durable);
+    if miss_durable > 0 {
+        return failed(format!(
+            "read-only run after prefill had {miss_durable}/{} durable GET miss(es) \
+             (hit_rate_durable={hr_durable}, hit_rate_cache={hr_cache})",
+            hit_durable + miss_durable
+        ));
+    }
+    if miss_cache > 0 {
+        let evicted = sum_stat(stats_after, "ram_drop_cold");
+        let expired = sum_stat(stats_after, "ram_drop_expired");
+        if evicted == 0 && expired == 0 {
+            return failed(format!(
+                "read-only run after prefill had {miss_cache}/{} cache GET miss(es) \
+                 with no eviction or expiry (hit_rate_cache={hr_cache}, hit_rate_durable={hr_durable})",
+                hit_cache + miss_cache
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn execute_run(spec: &RunSpec) -> Result<MixResult, BenchError> {
     let want_stats = spec.out_path.is_some();
+    let embedded_prefilled = matches!(&spec.target, TargetCfg::Embedded(e) if e.prefill);
     let (mut sessions, mut embedded_store, mut stats_client) = match &spec.target {
         TargetCfg::Tcp(target) => {
             let mut sessions = Vec::with_capacity(spec.conns);
@@ -720,30 +820,7 @@ fn execute_run(spec: &RunSpec) -> Result<MixResult, BenchError> {
         TargetCfg::Embedded(ecfg) => {
             let mut store = EmbeddedStore::open(ecfg, spec.conns).map_err(BenchError::Failed)?;
             if ecfg.prefill {
-                let prefill_class = if spec.durable_pct == 100 {
-                    Class::Durable
-                } else {
-                    Class::Cache
-                };
-                for i in 0..spec.keys {
-                    let key = key_for(i, spec.key_size);
-                    let value = value_for(i, spec.value_size);
-                    let resp = store
-                        .call(
-                            prefill_class,
-                            &key,
-                            emberkv_core::api::Op::Put {
-                                class: prefill_class,
-                                key: key.clone(),
-                                value,
-                                ttl_s: 0,
-                            },
-                        )
-                        .map_err(BenchError::Failed)?;
-                    if resp != emberkv_core::api::Response::Ok {
-                        return failed(format!("embedded prefill of key {i} answered {resp:?}"));
-                    }
-                }
+                prefill_store(&store, spec)?;
             }
             let sessions = (0..spec.conns)
                 .map(|i| Session::Embedded(store.take_session(i)))
@@ -785,7 +862,30 @@ fn execute_run(spec: &RunSpec) -> Result<MixResult, BenchError> {
             .collect()
     });
 
-    let stats_after = if want_stats {
+    let mut hist = Histogram::new();
+    let mut errors = Vec::new();
+    let mut elapsed = Duration::ZERO;
+    let mut ops = 0u64;
+    let mut requests = 0u64;
+    let mut hit_cache = 0u64;
+    let mut miss_cache = 0u64;
+    let mut hit_durable = 0u64;
+    let mut miss_durable = 0u64;
+    for r in &results {
+        hist.merge(&r.hist);
+        ops += r.ops;
+        requests += r.requests;
+        hit_cache += r.hit_cache;
+        miss_cache += r.miss_cache;
+        hit_durable += r.hit_durable;
+        miss_durable += r.miss_durable;
+        errors.extend(r.errors.iter().cloned());
+        elapsed = elapsed.max(r.elapsed);
+    }
+
+    let need_after_stats =
+        want_stats || (embedded_prefilled && spec.get_pct == 100 && miss_cache > 0);
+    let stats_after = if need_after_stats {
         match (&mut stats_client, &embedded_store) {
             (Some(c), _) => collect_tcp_stats(c).map_err(BenchError::Failed)?,
             (None, Some(store)) => store.stats_all().map_err(BenchError::Failed)?,
@@ -799,18 +899,6 @@ fn execute_run(spec: &RunSpec) -> Result<MixResult, BenchError> {
         store.shutdown().map_err(BenchError::Failed)?;
     }
 
-    let mut hist = Histogram::new();
-    let mut errors = Vec::new();
-    let mut elapsed = Duration::ZERO;
-    let mut ops = 0u64;
-    let mut requests = 0u64;
-    for r in &results {
-        hist.merge(&r.hist);
-        ops += r.ops;
-        requests += r.requests;
-        errors.extend(r.errors.iter().cloned());
-        elapsed = elapsed.max(r.elapsed);
-    }
     if !errors.is_empty() {
         let shown: Vec<&str> = errors.iter().take(5).map(String::as_str).collect();
         return failed(format!(
@@ -819,7 +907,19 @@ fn execute_run(spec: &RunSpec) -> Result<MixResult, BenchError> {
             shown.join("; ")
         ));
     }
-    let elapsed_s = elapsed.as_secs_f64();
+    if embedded_prefilled && spec.get_pct == 100 {
+        check_read_only_misses(
+            hit_cache,
+            miss_cache,
+            hit_durable,
+            miss_durable,
+            &stats_after,
+        )?;
+    }
+    let elapsed_s = match spec.mode {
+        Mode::Open { .. } => elapsed.as_secs_f64().max(spec.seconds),
+        Mode::Closed => elapsed.as_secs_f64(),
+    };
     let us = |p: f64| hist.percentile(p) as f64 / 1000.0;
     Ok(MixResult {
         ops,
@@ -833,6 +933,10 @@ fn execute_run(spec: &RunSpec) -> Result<MixResult, BenchError> {
         p50_us: us(50.0),
         p99_us: us(99.0),
         p999_us: us(99.9),
+        hit_cache,
+        miss_cache,
+        hit_durable,
+        miss_durable,
         stats_before,
         stats_after,
     })
@@ -844,12 +948,13 @@ fn do_get(
     key_id: u64,
     key: &[u8],
     value_size: usize,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     match session.get(class, key) {
         Ok(Ok(Some(v))) if v != value_for(key_id, value_size) => {
             Err(format!("GET of key {key_id} returned a wrong value"))
         }
-        Ok(Ok(_)) => Ok(()),
+        Ok(Ok(Some(_))) => Ok(true),
+        Ok(Ok(None)) => Ok(false),
         Ok(Err(status)) => Err(format!("GET of key {key_id} answered {status:?}")),
         Err(e) => Err(format!("GET of key {key_id}: {e}")),
     }
@@ -884,9 +989,20 @@ fn worker(
     let mut errors = Vec::new();
     let mut ops = 0u64;
     let mut requests = 0u64;
+    let mut hit_cache = 0u64;
+    let mut miss_cache = 0u64;
+    let mut hit_durable = 0u64;
+    let mut miss_durable = 0u64;
     let conns = spec.conns as u64;
     let is_latest = spec.workload == Some(Workload::D);
     let is_rmw = spec.workload == Some(Workload::F);
+
+    let mut record_get = |class: Class, hit: bool| match (class, hit) {
+        (Class::Cache, true) => hit_cache += 1,
+        (Class::Cache, false) => miss_cache += 1,
+        (Class::Durable, true) => hit_durable += 1,
+        (Class::Durable, false) => miss_durable += 1,
+    };
 
     start_line.wait();
     let begin = Instant::now();
@@ -897,7 +1013,10 @@ fn worker(
         let measure_from = match spec.mode {
             Mode::Closed => last,
             Mode::Open { rate } => {
-                let offset = Duration::from_secs_f64((n + step * conns) as f64 / rate);
+                let offset = match Duration::try_from_secs_f64((n + step * conns) as f64 / rate) {
+                    Ok(d) => d,
+                    Err(_) => break,
+                };
                 if offset >= duration && !(n == 0 && step == 0) {
                     break;
                 }
@@ -919,7 +1038,9 @@ fn worker(
                 let key_id = total.saturating_sub(1).saturating_sub(rank);
                 let key = key_for(key_id, spec.key_size);
                 requests += 1;
-                do_get(&mut session, class, key_id, &key, spec.value_size)
+                do_get(&mut session, class, key_id, &key, spec.value_size).map(|hit| {
+                    record_get(class, hit);
+                })
             } else {
                 let key_id = next_key.fetch_add(1, Ordering::Relaxed);
                 if (spec.key_size as u32) < digits(key_id) {
@@ -939,16 +1060,19 @@ fn worker(
             let key = key_for(key_id, spec.key_size);
             if is_get {
                 requests += 1;
-                do_get(&mut session, class, key_id, &key, spec.value_size)
+                do_get(&mut session, class, key_id, &key, spec.value_size).map(|hit| {
+                    record_get(class, hit);
+                })
             } else if is_rmw {
                 requests += 1;
-                let r = do_get(&mut session, class, key_id, &key, spec.value_size);
-                if r.is_ok() {
-                    let ttl_s = spec.ttl.sample(&mut rng);
-                    requests += 1;
-                    do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s)
-                } else {
-                    r
+                match do_get(&mut session, class, key_id, &key, spec.value_size) {
+                    Ok(hit) => {
+                        record_get(class, hit);
+                        let ttl_s = spec.ttl.sample(&mut rng);
+                        requests += 1;
+                        do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s)
+                    }
+                    Err(e) => Err(e),
                 }
             } else {
                 let ttl_s = spec.ttl.sample(&mut rng);
@@ -981,6 +1105,10 @@ fn worker(
         hist,
         ops,
         requests,
+        hit_cache,
+        miss_cache,
+        hit_durable,
+        miss_durable,
         elapsed: last - begin,
         errors,
     }
@@ -1558,6 +1686,12 @@ mod tests {
     fn ycsb_f_performs_get_then_put_on_same_key_from_client() {
         let fake = Arc::new(Fake::default());
         let port = start_fake(&fake).to_string();
+        let out_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!(
+                "emberkv-bench-t91-ycsb-f-{}.txt",
+                std::process::id()
+            ));
         run(
             &args(&[
                 "ycsb",
@@ -1571,6 +1705,8 @@ mod tests {
                 "0.25",
                 "--conns",
                 "1",
+                "--out",
+                out_path.to_str().unwrap(),
             ]),
             &mut Vec::new(),
         )
@@ -1603,6 +1739,28 @@ mod tests {
         assert!(rmws > 0 && plain_gets > 0, "rmws={rmws} plain={plain_gets}");
         let share = rmws as f64 / (rmws + plain_gets) as f64;
         assert!((0.40..=0.60).contains(&share), "rmw share {share:.3}");
+
+        // Finding 8 / P8: verify report counts 2 requests per RMW.
+        let text = std::fs::read_to_string(&out_path).expect("read report");
+        let _ = std::fs::remove_file(&out_path);
+        let ops: u64 = text
+            .lines()
+            .find_map(|l| l.strip_prefix("ops="))
+            .expect("ops=")
+            .parse()
+            .expect("ops num");
+        let requests: u64 = text
+            .lines()
+            .find_map(|l| l.strip_prefix("requests="))
+            .expect("requests=")
+            .parse()
+            .expect("requests num");
+        assert_eq!(ops, rmws + plain_gets, "ops mismatch in YCSB F report");
+        assert_eq!(
+            requests,
+            2 * rmws + plain_gets,
+            "requests mismatch in YCSB F report (expected 2 per RMW)"
+        );
     }
 
     // ----- T-9.1 criterion 2: mixed durable/cache, get/put, TTL -----
@@ -1670,11 +1828,13 @@ mod tests {
         let ops = fake.gets.load(Ordering::SeqCst);
         assert!((20..=35).contains(&ops), "open-loop sent {ops} ops");
 
-        // 2. Coordinated omission check: stall the first request for 60 ms at
-        // 100 ops/s (10 ms spacing) on 1 connection; queued later ops must
-        // report latency from their scheduled send time, so p99 >= 40 ms.
+        // 2. Coordinated omission check (Finding 2 / P1): stall the first
+        // request for 150 ms at 100 ops/s (10 ms spacing) on 1 connection over
+        // 0.2 s (20 ops). Op 10 (p50) is scheduled at 100 ms and finishes at
+        // ~150 ms, so p50 from scheduled time is ~50 ms while p50 from real
+        // send time is < 1 ms.
         let fake = Arc::new(Fake::default());
-        fake.delay_first_ms.store(60, Ordering::SeqCst);
+        fake.delay_first_ms.store(150, Ordering::SeqCst);
         let port = start_fake(&fake).to_string();
         let mut out = Vec::new();
         run(
@@ -1702,9 +1862,198 @@ mod tests {
         .expect("open stalled");
         let parsed: BTreeMap<String, f64> = lines(&out).into_iter().collect();
         assert!(
-            parsed["p99_us"] >= 40_000.0,
-            "expected open-loop p99 >= 40ms from scheduled time, got {} us",
+            parsed["p50_us"] >= 30_000.0,
+            "expected open-loop p50 >= 30ms from scheduled time, got {} us",
+            parsed["p50_us"]
+        );
+        assert!(
+            parsed["p99_us"] >= 100_000.0,
+            "expected open-loop p99 >= 100ms from scheduled time, got {} us",
             parsed["p99_us"]
+        );
+    }
+
+    // Finding 6: low-rate open-loop runs must divide by the run length, not
+    // the completion time of the single early request.
+    #[test]
+    fn open_loop_low_rate_divides_throughput_by_run_duration() {
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "10",
+                "--get-pct",
+                "100",
+                "--seconds",
+                "1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--mode",
+                "open",
+                "--rate",
+                "1",
+            ]),
+            &mut out,
+        )
+        .expect("low rate open loop");
+        let parsed: BTreeMap<String, f64> = lines(&out).into_iter().collect();
+        assert!(
+            parsed["ops_per_s"] <= 5.0,
+            "expected ~1 ops/s for --rate 1 --seconds 1, got {}",
+            parsed["ops_per_s"]
+        );
+    }
+
+    // Finding 1 (BLOCKER): mixed-class embedded --dir prefill must load both
+    // cache and durable classes so read-only YCSB C achieves 100% hit rate in
+    // both classes, and unexplained misses after prefill must fail.
+    #[test]
+    fn embedded_dir_mixed_prefill_hits_both_classes_and_fails_unexplained_misses() {
+        use emberkv_core::api::{Action, IoBuf};
+        use emberkv_core::consts::{SEG_BASE, SEG_SIZE};
+        use emberkv_core::superblock::{format, FormatConfig};
+        use emberkv_core::types::Time;
+        use std::fs::{self, OpenOptions};
+        use std::os::unix::fs::FileExt;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!(
+                "emberkv-bench-t91-mixed-dir-{}",
+                std::process::id()
+            ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let out_path = dir.join("report.txt");
+
+        let shard_path = emberkv_uring::store::shard_path(&dir, 0);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&shard_path)
+            .expect("create shard file");
+        let len = SEG_BASE + 64u64 * u64::from(SEG_SIZE);
+        emberkv_uring::sys::allocate(&file, len).expect("allocate");
+        let fcfg = FormatConfig {
+            shard_id: 0,
+            nshards: 1,
+            ssd_segs: 64,
+            nbuckets: 512,
+        };
+        let mut actions = Vec::new();
+        format(
+            &fcfg,
+            [0u8; 16],
+            0xBEEF_CAFE,
+            Time {
+                mono_ns: 0,
+                wall_s: 1_700_000_000,
+            },
+            &mut actions,
+        );
+        for action in actions {
+            match action {
+                Action::Write {
+                    offset,
+                    buf: IoBuf::Owned(buf),
+                    ..
+                } => file.write_all_at(buf.as_slice(), offset).expect("write sb"),
+                Action::Sync { .. } => file.sync_all().expect("sync sb"),
+                other => panic!("unexpected format action: {other:?}"),
+            }
+        }
+        file.sync_all().expect("final sync");
+        drop(file);
+
+        let res = run(
+            &args(&[
+                "ycsb",
+                "--workload",
+                "c",
+                "--embedded",
+                "--dir",
+                dir.to_str().unwrap(),
+                "--keys",
+                "200",
+                "--seconds",
+                "0.25",
+                "--conns",
+                "2",
+                "--durable-pct",
+                "50",
+                "--out",
+                out_path.to_str().unwrap(),
+            ]),
+            &mut Vec::new(),
+        );
+        assert!(res.is_ok(), "mixed embedded YCSB C failed: {res:?}");
+
+        let text = fs::read_to_string(&out_path).expect("read report");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            text.contains("miss_cache=0\nhit_rate_cache=1.0000\n"),
+            "unexpected cache hit rate in report:\n{text}"
+        );
+        assert!(
+            text.contains("miss_durable=0\nhit_rate_durable=1.0000\n"),
+            "unexpected durable hit rate in report:\n{text}"
+        );
+        let after = text.split("[stats_after:shard=0]\n").nth(1).unwrap();
+        let miss_dur: u64 = after
+            .lines()
+            .find_map(|l| l.strip_prefix("miss_durable="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let miss_cache: u64 = after
+            .lines()
+            .find_map(|l| l.strip_prefix("miss_cache="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(miss_dur, 0, "durable GETs missed after prefill");
+        assert_eq!(miss_cache, 0, "cache GETs missed after prefill");
+
+        // Verify read-only miss detection logic directly.
+        assert_eq!(prefill_classes(0), vec![Class::Cache]);
+        assert_eq!(prefill_classes(100), vec![Class::Durable]);
+        assert_eq!(prefill_classes(50), vec![Class::Cache, Class::Durable]);
+
+        let no_eviction = vec![(0u16, "ram_drop_cold=0\nram_drop_expired=0\n".to_string())];
+        let with_eviction = vec![(0u16, "ram_drop_cold=5\nram_drop_expired=0\n".to_string())];
+        assert!(check_read_only_misses(10, 0, 10, 0, &no_eviction).is_ok());
+        assert!(
+            matches!(
+                check_read_only_misses(10, 0, 5, 5, &no_eviction),
+                Err(BenchError::Failed(ref m)) if m.contains("durable") && m.contains("hit_rate_durable=0.5000")
+            ),
+            "durable miss must fail read-only run"
+        );
+        assert!(
+            matches!(
+                check_read_only_misses(10, 0, 5, 5, &with_eviction),
+                Err(BenchError::Failed(_))
+            ),
+            "durable miss must fail even if cache evicted"
+        );
+        assert!(
+            matches!(
+                check_read_only_misses(5, 5, 10, 0, &no_eviction),
+                Err(BenchError::Failed(ref m)) if m.contains("cache") && m.contains("hit_rate_cache=0.5000")
+            ),
+            "unexplained cache miss must fail read-only run"
+        );
+        assert!(
+            check_read_only_misses(5, 5, 10, 0, &with_eviction).is_ok(),
+            "cache miss with recorded eviction is allowed"
         );
     }
 
@@ -2201,6 +2550,14 @@ mod tests {
         let mut bad_rate = args(&mix_base);
         bad_rate.extend(args(&["--rate", "0"]));
         assert!(RunSpec::parse_mix(&bad_rate).is_err(), "--rate 0");
+        // Finding 7: very small --rate must return a usage error instead of panicking.
+        let mut tiny_rate = args(&["mix"]);
+        tiny_rate.extend(args(&mix_base));
+        tiny_rate.extend(args(&["--mode", "open", "--rate", "1e-30"]));
+        assert!(
+            matches!(run(&tiny_rate, &mut Vec::new()), Err(BenchError::Usage(_))),
+            "--rate 1e-30"
+        );
         assert_eq!(BenchError::Usage("x".into()).exit_code(), 2);
         assert_eq!(BenchError::Failed("x".into()).exit_code(), 1);
     }

@@ -714,6 +714,12 @@ impl<M: Machine> Driver<M> {
         mut on_turn: impl FnMut(&M, &mut Vec<Event>),
         mut on_reply: impl FnMut(u64, u32, Response),
     ) -> io::Result<()> {
+        if self.wake_rx.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "run_embedded may only be called once per Driver",
+            ));
+        }
         let signaled = wake.signaled;
         self.wake_rx = Some(wake.rx);
         self.wake_fired = true;
@@ -2873,5 +2879,249 @@ mod tests {
             assert_eq!(backlog_of(&d), [(Kind::Accept, NO_CONN)]);
             (d.submit_fault, d.wait_fault) = (None, None);
         }
+    }
+
+    // Minimal machine for testing `run_embedded`, wakeups, queued events, and
+    // delayed shutdown (`docs/stages/stage-9.md` T-9.1, Findings 3 & 9, P2/P3/P4/P9).
+    #[derive(Default)]
+    struct EmbeddedTestMachine {
+        stop_delay_ticks: u32,
+        shutting_down: bool,
+        stopped: std::sync::Arc<AtomicBool>,
+    }
+
+    impl Machine for EmbeddedTestMachine {
+        fn handle(&mut self, _now: Time, ev: Event, out: &mut Vec<Action>) {
+            match ev {
+                Event::Request { conn, req_id, .. } => {
+                    out.push(Action::Reply {
+                        conn,
+                        req_id,
+                        resp: Response::Ok,
+                    });
+                }
+                Event::Shutdown => {
+                    self.shutting_down = true;
+                    if self.stop_delay_ticks == 0 {
+                        self.stopped.store(true, Ordering::SeqCst);
+                        out.push(Action::Reply {
+                            conn: 0,
+                            req_id: 999,
+                            resp: Response::Ok,
+                        });
+                        out.push(Action::Stopped);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
+            if self.shutting_down && !self.stopped.load(Ordering::SeqCst) {
+                if self.stop_delay_ticks > 0 {
+                    self.stop_delay_ticks -= 1;
+                    out.push(Action::WakeAt {
+                        mono_ns: now.mono_ns.saturating_add(5_000_000),
+                    });
+                } else {
+                    self.stopped.store(true, Ordering::SeqCst);
+                    out.push(Action::Reply {
+                        conn: 0,
+                        req_id: 999,
+                        resp: Response::Ok,
+                    });
+                    out.push(Action::Stopped);
+                }
+            }
+        }
+
+        fn check_invariants(&self, _: &dyn emberkv_core::api::DiskView) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn phase(&self) -> emberkv_core::api::Phase {
+            if self.stopped.load(Ordering::SeqCst) {
+                emberkv_core::api::Phase::Stopped
+            } else {
+                emberkv_core::api::Phase::Ready
+            }
+        }
+    }
+
+    // Kills P2 (`drain_wake` never clears flag) and P3 (wake poll never re-armed).
+    #[test]
+    fn run_embedded_wakes_promptly_and_clears_signaled_flag() {
+        use std::sync::mpsc;
+
+        let tf = TestFile::new(0);
+        let (waker, wake_rx) = wake_pair().expect("wake_pair");
+        let signaled = wake_rx.signaled.clone();
+        let (req_tx, req_rx) = mpsc::channel::<Option<u32>>();
+        let (rep_tx, rep_rx) = mpsc::channel::<u32>();
+        let saw_stuck_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let stuck_flag_check = saw_stuck_flag.clone();
+        let mut reqs_seen = 0u32;
+
+        let driver_thread = std::thread::spawn(move || {
+            let mut d =
+                Driver::with_file_embedded(tf.open(), |_, _| EmbeddedTestMachine::default())
+                    .expect("with_file_embedded");
+            d.run_embedded(
+                wake_rx,
+                |_m, events| {
+                    while let Ok(item) = req_rx.try_recv() {
+                        match item {
+                            Some(id) => {
+                                if reqs_seen >= 1 && signaled.load(Ordering::SeqCst) {
+                                    stuck_flag_check.store(true, Ordering::SeqCst);
+                                }
+                                reqs_seen += 1;
+                                events.push(Event::Request {
+                                    conn: 1,
+                                    req_id: id,
+                                    op: Op::Stats,
+                                });
+                            }
+                            None => events.push(Event::Shutdown),
+                        }
+                    }
+                },
+                |_conn, req_id, _resp| {
+                    let _ = rep_tx.send(req_id);
+                },
+            )
+            .expect("run_embedded");
+        });
+
+        // Request 1 primes the loop so subsequent wakeups must arm and re-arm PollAdd.
+        req_tx.send(Some(1)).expect("send 1");
+        waker.wake();
+        assert_eq!(
+            rep_rx.recv_timeout(Duration::from_secs(2)).expect("rep 1"),
+            1
+        );
+
+        let mut wait_total = Duration::ZERO;
+        for id in 2..=5u32 {
+            // Let the driver thread park in io_uring_enter before signaling.
+            std::thread::sleep(Duration::from_millis(2));
+            let t0 = Instant::now();
+            req_tx.send(Some(id)).expect("send");
+            waker.wake();
+            assert_eq!(
+                rep_rx.recv_timeout(Duration::from_secs(2)).expect("reply"),
+                id
+            );
+            wait_total += t0.elapsed();
+        }
+        req_tx.send(None).expect("shutdown");
+        waker.wake();
+        driver_thread.join().expect("join driver");
+
+        assert!(
+            !saw_stuck_flag.load(Ordering::SeqCst),
+            "wake.signaled was still true when processing a subsequent wakeup (P2)"
+        );
+        // Each missed wakeup sleeps IDLE_WAIT (100 ms), so 4 missed wakeups take ~400 ms.
+        assert!(
+            wait_total < Duration::from_millis(200),
+            "4 embedded wakeups took {wait_total:?}, expected well below 4 * IDLE_WAIT (P2/P3)"
+        );
+    }
+
+    // Kills P4: the loop must not sleep for IDLE_WAIT when events are already queued.
+    #[test]
+    fn run_embedded_does_not_sleep_when_events_are_queued() {
+        let tf = TestFile::new(0);
+        let (_waker, wake_rx) = wake_pair().expect("wake_pair");
+        let mut d = Driver::with_file_embedded(tf.open(), |_, _| EmbeddedTestMachine::default())
+            .expect("with_file_embedded");
+        let mut sent = 0u32;
+        let mut replied = 0u32;
+        let started = Instant::now();
+        d.run_embedded(
+            wake_rx,
+            |_m, events| {
+                if sent < 5 {
+                    sent += 1;
+                    events.push(Event::Request {
+                        conn: 1,
+                        req_id: sent,
+                        op: Op::Stats,
+                    });
+                } else {
+                    events.push(Event::Shutdown);
+                }
+            },
+            |_conn, _req_id, _resp| {
+                replied += 1;
+            },
+        )
+        .expect("run_embedded");
+        let took = started.elapsed();
+        assert_eq!(replied, 6); // 5 requests + shutdown reply
+                                // With P4 each queued event sleeps IDLE_WAIT (100 ms) -> ~500 ms.
+        assert!(
+            took < Duration::from_millis(200),
+            "5 queued events took {took:?}, expected no IDLE_WAIT sleep (P4)"
+        );
+    }
+
+    // Kills P9: `run_embedded` must keep running until `Action::Stopped`, not
+    // return as soon as `Event::Shutdown` is queued.
+    #[test]
+    fn run_embedded_waits_for_stopped_after_shutdown() {
+        let tf = TestFile::new(0);
+        let (_waker, wake_rx) = wake_pair().expect("wake_pair");
+        let stopped = std::sync::Arc::new(AtomicBool::new(false));
+        let stopped_check = stopped.clone();
+        let mut d = Driver::with_file_embedded(tf.open(), |_, _| EmbeddedTestMachine {
+            stop_delay_ticks: 3,
+            shutting_down: false,
+            stopped,
+        })
+        .expect("with_file_embedded");
+        let mut shutdown_queued = false;
+        let mut got_shutdown_reply = false;
+        d.run_embedded(
+            wake_rx,
+            |_m, events| {
+                if !shutdown_queued {
+                    shutdown_queued = true;
+                    events.push(Event::Shutdown);
+                }
+            },
+            |conn, req_id, _resp| {
+                if conn == 0 && req_id == 999 {
+                    got_shutdown_reply = true;
+                }
+            },
+        )
+        .expect("run_embedded");
+        assert!(
+            stopped_check.load(Ordering::SeqCst),
+            "run_embedded returned before Action::Stopped (P9)"
+        );
+        assert!(
+            got_shutdown_reply,
+            "run_embedded returned before final shutdown reply (P9)"
+        );
+    }
+
+    // Finding 9: a second `run_embedded` call on the same Driver must fail
+    // instead of replacing `wake_rx` while a prior poll could still be in the ring.
+    #[test]
+    fn run_embedded_refuses_second_call() {
+        let tf = TestFile::new(0);
+        let (_w1, rx1) = wake_pair().expect("wake_pair 1");
+        let mut d = Driver::with_file_embedded(tf.open(), |_, _| EmbeddedTestMachine::default())
+            .expect("with_file_embedded");
+        d.run_embedded(rx1, |_m, events| events.push(Event::Shutdown), |_, _, _| {})
+            .expect("first run_embedded");
+        let (_w2, rx2) = wake_pair().expect("wake_pair 2");
+        let err = d
+            .run_embedded(rx2, |_m, _events| {}, |_, _, _| {})
+            .expect_err("second run_embedded must fail");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     }
 }
