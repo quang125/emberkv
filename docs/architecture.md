@@ -351,7 +351,7 @@ pub enum SegImage { Mutable(AlignedBuf), Frozen(Rc<AlignedBuf>) }
 - An address can be read from RAM when its segment has an `image`.
 - The image of a segment is zeroed on every allocation, including when the buffer is reused.
 - `seg_seq` is the shard-wide counter for all streams, including RAM segments, starting from 1. Each segment gets the next number when it is opened.
-- `rec_live` counts live records in the sense of section 14.3 step 4: a slot points directly at it, or a slot points at its hot copy. It decreases when such a slot is removed or replaced by another record. Copying a durable record into a hot copy, and pointing the slot back to `home` when the copy is evicted, do not change the `rec_live` of the segment holding the original. It is used only to decide when to sweep and which segment to choose, never to release a segment.
+- `rec_live` counts live records in the sense of section 14.3 step 4: a slot points directly at it, or a slot points at its hot copy. It decreases when such a slot is removed or replaced by another record. Copying a durable record into a hot copy, and pointing the slot back to `home` when the copy is evicted, do not change the `rec_live` of the segment holding the original. It is used to decide when to sweep and which segment to choose. For a D0, D1 or D2 segment it is an estimate and never a reason to release the segment. For a cache segment it is exact: it equals the number of slots that point into the segment, because no hot copy names a cache record. There `rec_live = 0` is a condition for release (section 7.4), never a sufficient one.
 - `free_at_alloc` and `reserve_at_alloc` are recorded when an SSD segment is taken from the free list. `free_at_alloc` is the number of free segments just before the take, counted the same way as in the allocation decision (section 7.2). `reserve_at_alloc` depends on the stream: CKPT is 0; D1, D2 are `RESERVE_CKPT`; D0 is `RESERVE_CLEAN`; the C streams are `RESERVE_PUT`. The structure checker requires `free_at_alloc > reserve_at_alloc` for every SSD segment in use (INV-16).
 - RAM segments, and every segment rebuilt when the store is opened (section 13.5), have `bad = false`, `free_at_alloc = NONE_U32`, `reserve_at_alloc = 0`.
 
@@ -399,7 +399,7 @@ Before walking a segment just read from the SSD, the background task sets to 0 e
 
 Reclaiming a closed segment (expiring or evicting a cache segment, sweeping a durable segment) requires finding every slot that still points into it, by walking its records. The walk rule in `formats.md` section 7.4 stops at the first invalid record, and after that the record boundaries are no longer known.
 
-**Cache segment.** The walk is sufficient when the number of records visited equals the segment's `rec_total`. If the number of records visited is smaller than `rec_total` (including when the walk reaches the end of the segment without meeting any corrupt record), or the `ReadDone` carries an error, read again exactly once (section 18) and walk again from offset 64 on the new buffer, counting from the start. A record handled in the earlier pass has no slot pointing at it, so it is skipped. If it is still short after the second read: call `remove_where` to remove every cache class slot whose segment ID in the address equals this segment, and only then return the segment. A slot whose lock is held waits for the lock to be released before it is removed (section 6.3). Counters: `err_corrupt` increases if the cause is invalid data, `err_read` increases if it is a `ReadDone` that carries an error.
+**Cache segment.** The walk is sufficient when it did not stop at an invalid record, the number of records visited equals the segment's `rec_total`, and, once every record found has been handled, `rec_live` of the segment is 0. The last condition catches a read that brought as many valid records as were written, but not the same ones. If the number of records visited is smaller than `rec_total` (including when the walk reaches the end of the segment without meeting any corrupt record), or the `ReadDone` carries an error, read again exactly once (section 18) and walk again from offset 64 on the new buffer, counting from the start. A record handled in the earlier pass has no slot pointing at it, so it is skipped. If it is still short after the second read: call `remove_where` to remove every cache class slot whose segment ID in the address equals this segment, and only then return the segment. A slot whose lock is held waits for the lock to be released before it is removed (section 6.3). Counters: `err_corrupt` increases if the cause is invalid data, `err_read` increases if it is a `ReadDone` that carries an error.
 
 **Durable segment (D0, D1, D2).** The torn remainder of a lost batch stays permanently in the D0 segment (the rule in `formats.md` section 7.6 jumps over it), so the cleaner must not stop at the first invalid record:
 
@@ -636,7 +636,7 @@ A closed segment of C0 to C6 whose `max_expire <= wall` has expired. It is handl
 - A C stream segment is considered for expiry or eviction only after its `WriteDone` has returned. By then the image has been dropped, so the walk always starts with a `Read` of the whole segment.
 - Handling: read the segment, walk the records, remove every slot still pointing into it, then put the segment back to `Free` and emit `Trim` (section 7.3). Write no bytes. `cseg_freed_expired` increases.
 - A live record whose lock is held is skipped and considered again later. The segment goes to `Free` only after every such record has been handled (section 6.3).
-- The walk is sufficient when the number of records visited equals the segment's `rec_total`. If it falls short, follow section 7.4.
+- When the walk is sufficient, and what follows when it is not, is in section 7.4.
 
 ### 11.3 Eviction when space is short
 
@@ -799,6 +799,7 @@ When the store is opened, the state of each SSD segment is rebuilt in the follow
 
 Details:
 
+- On warm startup, `rec_live` of every C segment is counted again from the slots of the loaded index; the value in the table is not used.
 - Item 2, when the segment holding the tail has no valid header yet: it is `Reserved` for D0, has no image and has no reserved segment yet (section 13.2 step 5).
 - Item 3, "located before the replay segment": a D0 segment in the table with a `seg_seq` smaller than the `seg_seq` of the replay segment. The `seg_seq` of the replay segment is taken from its header on the disk when that header passes the checks in `formats.md` section 7.6; otherwise from its entry in the table when that entry is not `Reserved`. Having neither means the replay segment has never been opened: every D0 segment opened in the table lies before it. Another D0 entry in the table that the chain does not reach falls under item 5.
 - A segment that goes to `Free` under item 4 also gets `Trim`, merged together with item 5.

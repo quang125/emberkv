@@ -2588,6 +2588,28 @@ mod reclaim_tests {
         assert_eq!(rig.shard.cstreams.sweeps, 0);
     }
 
+    // Acceptance 7: the count decides even when no slot is left, that is, when all the
+    // records the walk missed were garbage.
+    #[test]
+    fn a_walk_that_misses_only_garbage_is_repeated_too() {
+        let (mut rig, seg, keys) = reading_rig();
+        for key in &keys[2..] {
+            assert_eq!(now(&mut rig, cdel(key)), Response::Ok);
+        }
+        let result = bad_read(&rig, seg, Bad::Missing);
+        end_read(&mut rig, 0, result);
+        rig.tick();
+        assert_eq!(
+            (slots_into(&rig, seg).len(), phase_of(&rig)),
+            (0, "reading")
+        );
+        assert!(!is_free(&rig, seg));
+        rig.settle();
+        assert_freed(&rig, seg);
+        let s = stats(&rig);
+        assert_eq!((s.read_retries, s.err_corrupt), (1, 0));
+    }
+
     // Acceptance 7, one bad read of each kind: the second walk does the rest.
     #[test]
     fn one_bad_read_of_any_kind_needs_no_sweep() {
