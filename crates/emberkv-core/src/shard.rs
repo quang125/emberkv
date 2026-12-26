@@ -85,6 +85,10 @@ pub struct Shard {
     pub(crate) stats: Stats,
     /// Scratch buffer for copying a record between segments.
     pub(crate) copy_buf: Vec<u8>,
+    /// Set when a PUT (or durable write) is refused with `ERR_FULL` for lack of
+    /// RAM right after `urgent_victim` returned a victim (a bug in urgent
+    /// eviction). Not in `Stats`; `check_quick` and `check_invariants` report it.
+    pub(crate) urgent_evict_failed: Option<String>,
 }
 
 impl Shard {
@@ -148,6 +152,7 @@ impl Shard {
             cstreams: CacheStreams::default(),
             stats: Stats::default(),
             copy_buf: Vec::new(),
+            urgent_evict_failed: None,
         };
         shard.advance_wall(now);
         if shard.phase == Phase::Booting {

@@ -293,6 +293,26 @@ impl Shard {
         })
     }
 
+    /// True when any candidate segment (cursor, parked, new area, or hot area)
+    /// can be freed whole right now. Used only on the RAM-refusal path to check
+    /// that `urgent_victim` did not falsely return `None`; does not call
+    /// `urgent_victim` or `next_area`.
+    pub(crate) fn has_evictable_segment(&self) -> bool {
+        if let Some(cur) = self.evict.cursor.as_ref() {
+            if !self.walk_blocked(cur.seg, cur.next, cur.visited, &cur.left) {
+                return true;
+            }
+        }
+        if self.evict.parked.iter().any(|p| !self.parked_blocked(p)) {
+            return true;
+        }
+        self.new_area
+            .ids()
+            .into_iter()
+            .chain(self.hot_area.ids())
+            .any(|seg| !self.walk_blocked(seg, SEG_HDR, 0, &BTreeSet::new()))
+    }
+
     /// Emergency eviction of `victim`, which `urgent_victim` returned with
     /// nothing changed since but slots of other addresses: frees that segment
     /// whole within `handle`. A segment the tick left half walked is finished

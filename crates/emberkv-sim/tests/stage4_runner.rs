@@ -76,6 +76,40 @@ fn a_seed_of_cold_read_runs_twice_with_the_same_digest() {
     }
 }
 
+// Batched scenario `burst` passes and stays deterministic across reruns.
+#[test]
+fn a_seed_of_burst_runs_twice_with_the_same_digest() {
+    let sc = scenario("burst").expect("burst exists");
+    for seed in [0, 1, 2] {
+        emberkv_sim::runner::check_seed(&sc, seed).unwrap_or_else(|f| panic!("{f:?}"));
+    }
+}
+
+// Batched scenario `burst-fast` passes and stays deterministic across reruns.
+#[test]
+fn a_seed_of_burst_fast_runs_twice_with_the_same_digest() {
+    let sc = scenario("burst-fast").expect("burst-fast exists");
+    for seed in [0, 1, 2] {
+        emberkv_sim::runner::check_seed(&sc, seed).unwrap_or_else(|f| panic!("{f:?}"));
+    }
+}
+
+// Review of T-4.8, finding 1: `burst` must keep connections alive long enough
+// that most durable PUTs are acknowledged (previously < 1% with 1/50 closes).
+#[test]
+fn burst_acknowledges_most_durable_puts() {
+    let sc = scenario("burst").expect("burst exists");
+    let results = measure_many(&sc, 12, 4);
+    let sent: u64 = results.iter().map(|(_, t)| t.durable_puts_sent).sum();
+    let ok: u64 = results.iter().map(|(_, t)| t.durable_puts_ok).sum();
+    assert!(sent > 0);
+    assert!(
+        ok * 100 >= sent * 50,
+        "burst acknowledged only {ok}/{sent} ({:.1}%) durable PUTs",
+        ok as f64 * 100.0 / sent as f64
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The fate of a Read, with a machine that does what a script says
 // ---------------------------------------------------------------------------
@@ -602,6 +636,9 @@ struct Tally {
     /// Most `RAM_HOT` segments at once, and `RAM_HOT` segments released.
     hot_segs_max: u64,
     hot_segs_released: u64,
+    /// Durable PUT requests sent and answered `OK`.
+    durable_puts_sent: u64,
+    durable_puts_ok: u64,
 }
 
 /// A hot copy seen at its creation.
@@ -629,6 +666,8 @@ struct Probe {
     writes: BTreeMap<Vec<u8>, u64>,
     /// For each hot copy (key, home), the segment that holds the newest one.
     newest: BTreeMap<(Vec<u8>, Addr), SegId>,
+    /// In-flight durable PUTs by `(conn, req_id)`.
+    pending_puts: BTreeSet<(u64, u32)>,
 }
 
 impl Probe {
@@ -640,6 +679,7 @@ impl Probe {
             hot: BTreeMap::new(),
             writes: BTreeMap::new(),
             newest: BTreeMap::new(),
+            pending_puts: BTreeSet::new(),
         }
     }
 
@@ -757,21 +797,35 @@ fn finish(
 
 impl Machine for Probe {
     fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>) {
-        if let Event::Request {
-            op:
-                Op::Put {
-                    class: Class::Durable,
-                    key,
-                    ..
-                }
-                | Op::Delete {
-                    class: Class::Durable,
-                    key,
-                },
-            ..
-        } = &ev
-        {
-            *self.writes.entry(key.clone()).or_insert(0) += 1;
+        match &ev {
+            Event::Request {
+                conn,
+                req_id,
+                op:
+                    Op::Put {
+                        class: Class::Durable,
+                        key,
+                        ..
+                    },
+            } => {
+                *self.writes.entry(key.clone()).or_insert(0) += 1;
+                self.tally.borrow_mut().durable_puts_sent += 1;
+                self.pending_puts.insert((*conn, *req_id));
+            }
+            Event::Request {
+                op:
+                    Op::Delete {
+                        class: Class::Durable,
+                        key,
+                    },
+                ..
+            } => {
+                *self.writes.entry(key.clone()).or_insert(0) += 1;
+            }
+            Event::ConnClosed { conn } => {
+                self.pending_puts.retain(|&(c, _)| c != *conn);
+            }
+            _ => {}
         }
         let first = out.len();
         self.shard.handle(now, ev, out);
@@ -800,14 +854,15 @@ impl Machine for Probe {
 }
 
 impl Probe {
-    fn note(&self, actions: &[Action]) {
+    fn note(&mut self, actions: &[Action]) {
         for a in actions {
-            if let Action::Reply {
-                resp: Response::ErrCorrupt,
-                ..
-            } = a
-            {
-                self.tally.borrow_mut().corrupt_replies += 1;
+            if let Action::Reply { conn, req_id, resp } = a {
+                if matches!(resp, Response::ErrCorrupt) {
+                    self.tally.borrow_mut().corrupt_replies += 1;
+                }
+                if self.pending_puts.remove(&(*conn, *req_id)) && matches!(resp, Response::Ok) {
+                    self.tally.borrow_mut().durable_puts_ok += 1;
+                }
             }
         }
     }
