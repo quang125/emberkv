@@ -1,0 +1,25 @@
+# scenario: cache-ssd
+# seeds: 1000
+# expect: INV-7
+diff --git a/crates/emberkv-core/src/cstream.rs b/crates/emberkv-core/src/cstream.rs
+index 5db3cd6..1a66a18 100644
+--- a/crates/emberkv-core/src/cstream.rs
++++ b/crates/emberkv-core/src/cstream.rs
+@@ -408,7 +408,16 @@ impl Shard {
+             Some(&(_, seg_seq, seg)) => {
+                 self.cstreams.expiry.pop_first();
+                 self.cstreams.closed.remove(&seg_seq);
+-                (ReclaimKind::Expired, seg_seq, seg)
++                // Planted: freed at once, the slots that point into it stay.
++                if self.segs.free_ssd(seg) {
++                    self.stats.segs_freed += 1;
++                    self.stats.cseg_freed_expired += 1;
++                    out.push(Action::Trim {
++                        offset: ssd_offset(seg, 0),
++                        len: u64::from(SEG_SIZE),
++                    });
++                }
++                return None;
+             }
+             None if self.cstreams.evicting => {
+                 let Some((seg_seq, seg)) = self.cstreams.closed.pop_first() else {

@@ -8,8 +8,9 @@ use std::rc::Rc;
 use emberkv_buf::AlignedBuf;
 
 use crate::consts::{
-    BLOCK, MAX_SSD_SEGS, NONE_U32, RAM_SEG_BASE, RESERVE_CLEAN_SEGS, RESERVE_DELETE_SEGS,
-    RESERVE_PUT_SEGS, SEG_BASE, SEG_HDR, SEG_ID_BITS, SEG_SIZE,
+    BLOCK, LOW_WATER_MIN_SEGS, LOW_WATER_PCT, MAX_SSD_SEGS, NONE_U32, RAM_SEG_BASE,
+    RESERVE_CACHE_SEGS, RESERVE_CLEAN_SEGS, RESERVE_DELETE_SEGS, RESERVE_PUT_SEGS, SEG_BASE,
+    SEG_HDR, SEG_ID_BITS, SEG_SIZE,
 };
 use crate::record::{
     decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordError,
@@ -115,7 +116,8 @@ pub struct SegMeta {
     pub image: Option<SegImage>,
     /// Bytes appended, header included.
     pub fill: u32,
-    /// Bytes submitted for writing (D streams and CKPT).
+    /// Bytes submitted for writing. A cache segment is submitted once, when it
+    /// is closed, and `durable` stays 0: nothing syncs it.
     pub flushed: u32,
     /// Bytes confirmed by a sync.
     pub durable: u32,
@@ -389,6 +391,12 @@ impl SegTab {
         runs
     }
 
+    /// SSD segments of the store, free or not.
+    pub fn ssd_segs(&self) -> u32 {
+        // Built from a u32 in `new`.
+        self.ssd.len() as u32
+    }
+
     /// SSD segments in state `Free`.
     pub fn ssd_free(&self) -> u32 {
         // At most ssd_segs ids, which is a u32.
@@ -423,9 +431,23 @@ impl SegTab {
     }
 
     /// `RESERVE_PUT`: with no more free SSD segments than this, durable PUT is
-    /// refused and the cache streams get none.
+    /// refused.
     pub fn reserve_put(&self) -> u32 {
         self.reserve_delete() + RESERVE_PUT_SEGS
+    }
+
+    /// `RESERVE_CACHE` (D-28): with no more free SSD segments than this, the
+    /// cache streams get none.
+    pub fn reserve_cache(&self) -> u32 {
+        self.reserve_put() + RESERVE_CACHE_SEGS
+    }
+
+    /// `LOW_WATER`: with no more free SSD segments than this, segments are
+    /// reclaimed for lack of space.
+    pub fn low_water(&self) -> u32 {
+        let part = u64::from(self.ssd_segs()) * u64::from(LOW_WATER_PCT) / 100;
+        // At most ssd_segs, which is a u32.
+        self.reserve_put() + LOW_WATER_MIN_SEGS.max(part as u32)
     }
 
     /// The segment `stream` would get now and the reserve applied to it; `None`
@@ -435,7 +457,7 @@ impl SegTab {
             Stream::Ckpt => 0,
             Stream::D1 | Stream::D2 => self.reserve_ckpt(),
             Stream::D0 => self.reserve_clean(),
-            Stream::C(_) => self.reserve_put(),
+            Stream::C(_) => self.reserve_cache(),
             Stream::RamNew | Stream::RamHot => panic!("{stream:?} is not an SSD stream"),
         };
         if self.ssd_free() <= reserve {
@@ -522,7 +544,9 @@ impl SegTab {
     /// Drops the image of the SSD segment `seg`: `ram_used` goes down by 1, the
     /// buffer goes to the spare ones, every other field stays. `false`, with
     /// nothing changed, when `seg` is not an SSD segment, has no image, or is
-    /// not `Sealed` with all its bytes durable.
+    /// not `Sealed` with all its bytes durable. For a cache segment, which no
+    /// sync covers, they must be submitted, and the caller answers for the
+    /// `WriteDone`: before it, the disk does not hold them.
     pub(crate) fn drop_image(&mut self, seg: SegId) -> bool {
         if seg.is_ram_only() {
             return false;
@@ -530,7 +554,11 @@ impl SegTab {
         let Some(meta) = self.meta_mut(seg) else {
             return false;
         };
-        if meta.state != SegState::Sealed || meta.durable < meta.fill || meta.image.is_none() {
+        let on_disk = match meta.stream {
+            Stream::C(_) => meta.flushed,
+            _ => meta.durable,
+        };
+        if meta.state != SegState::Sealed || on_disk < meta.fill || meta.image.is_none() {
             return false;
         }
         // The images of CKPT segments are outside the RAM budget (section 8.1).
@@ -550,6 +578,23 @@ impl SegTab {
             }
         }
         true
+    }
+
+    /// Makes the SSD segment `seg` `Free`. `false`, with nothing changed, for a
+    /// RAM segment, a free segment, one that still has an image, or one that is
+    /// not `Sealed`. The caller answers for the rest: no slot points into the
+    /// segment, no `Write` of it and no `Read` by a background task is in
+    /// flight, and a `Trim` follows (`docs/architecture.md` section 7.3).
+    pub(crate) fn free_ssd(&mut self, seg: SegId) -> bool {
+        let reclaimable = !seg.is_ram_only()
+            && self
+                .meta(seg)
+                .is_some_and(|m| m.state == SegState::Sealed && m.image.is_none());
+        if reclaimable {
+            self.ssd[seg.0 as usize] = None;
+            self.ssd_free.insert(seg);
+        }
+        reclaimable
     }
 
     /// The CRC of the records of this store, to read the images with.
@@ -1484,13 +1529,14 @@ mod tests {
         Stream::C(7),
     ];
 
-    /// The reserve of each stream with `N = 0`, as the stage 3 spec gives it.
+    /// The reserve of each stream with `N = 0`, as the stage 3 spec gives it, and
+    /// D-28 for the cache streams.
     fn reserve_in_spec(stream: Stream) -> u32 {
         match stream {
             Stream::Ckpt => 0,
             Stream::D1 | Stream::D2 => 2,
             Stream::D0 => 6,
-            _ => 10,
+            _ => 14,
         }
     }
 
@@ -1513,6 +1559,28 @@ mod tests {
         assert_eq!(t.reserve_clean(), 6);
         assert_eq!(t.reserve_delete(), 8);
         assert_eq!(t.reserve_put(), 10);
+        assert_eq!(t.reserve_cache(), 14);
+    }
+
+    // T-5.4: `LOW_WATER` is RESERVE_PUT + max(16, 6 % rounded down).
+    #[test]
+    fn low_water_is_a_part_of_the_ssd_but_at_least_a_number_of_segments() {
+        let cases = [
+            (0, 26),
+            (24, 26),
+            (64, 26),
+            (283, 26),
+            (284, 27),
+            (1_000, 70),
+            (MAX_SSD_SEGS, 10 + 251_658),
+        ];
+        for (ssd_segs, low_water) in cases {
+            let mut t = SegTab::new(RAM, 0, 0);
+            t.ssd = (0..ssd_segs).map(|_| None).collect();
+            assert_eq!(t.ssd_segs(), ssd_segs);
+            assert_eq!(t.low_water(), low_water, "{ssd_segs} segments");
+            assert!(t.low_water() > t.reserve_cache());
+        }
     }
 
     #[test]
@@ -1561,16 +1629,16 @@ mod tests {
 
     #[test]
     fn a_fresh_table_hands_out_ssd_ids_from_zero() {
-        let mut t = SegTab::new(RAM, 14, 0);
-        assert_eq!(t.ssd_free(), 14);
+        let mut t = SegTab::new(RAM, 18, 0);
+        assert_eq!(t.ssd_free(), 18);
         assert!(t.ssd_ids_in_use().is_empty());
         assert_eq!(t.alloc_ssd(Stream::C(1), at(1)), Some(SegId(0)));
         assert_eq!(t.reserve_ssd(Stream::D0), Some(SegId(1)));
         assert_eq!(t.alloc_ssd(Stream::D1, at(1)), Some(SegId(2)));
         assert_eq!(t.ssd_ids_in_use(), [SegId(0), SegId(1), SegId(2)]);
-        assert_eq!(t.ssd_free(), 11);
+        assert_eq!(t.ssd_free(), 15);
         assert!(t.meta(SegId(3)).is_none());
-        assert!(t.meta(SegId(14)).is_none());
+        assert!(t.meta(SegId(18)).is_none());
         // RAM ids are a separate space.
         assert_eq!(t.alloc_ram(Stream::RamNew, at(1)), Some(ram(0)));
         assert_eq!(t.ram_ids_in_use(), [ram(0)]);
@@ -1990,6 +2058,60 @@ mod tests {
             "it can be dropped when it is sealed and durable"
         );
         assert!(!t.drop_image(open));
+    }
+
+    #[test]
+    fn free_ssd_takes_only_a_sealed_ssd_segment_without_an_image() {
+        let mut t = SegTab::new(4, 40, 7);
+        let ram = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        t.seal(ram);
+        let seg = t.alloc_ssd(Stream::C(2), at(1)).expect("room");
+        let reserved = t.reserve_ssd(Stream::D0).expect("room");
+        t.append(seg, &cache_spec(b"k", b"v", 9)).expect("fits");
+        let refused = |t: &mut SegTab, id| {
+            let before = (t.meta(id).cloned(), t.ssd_free(), t.ram_used());
+            assert!(!t.free_ssd(id), "{id:?}");
+            assert_eq!((t.meta(id).cloned(), t.ssd_free(), t.ram_used()), before);
+        };
+        for id in [ram, seg, reserved, SegId(30), SegId(40), SegId(u32::MAX)] {
+            refused(&mut t, id);
+        }
+        t.seal(seg);
+        refused(&mut t, seg); // Its image is still there.
+        t.meta_mut(seg).expect("in use").flushed = BLOCK;
+        assert!(t.drop_image(seg));
+        t.meta_mut(seg).expect("in use").state = SegState::Open;
+        refused(&mut t, seg);
+        t.meta_mut(seg).expect("in use").state = SegState::Sealed;
+
+        let free = t.ssd_free();
+        assert!(t.free_ssd(seg));
+        assert_eq!((t.meta(seg), t.ssd_free()), (None, free + 1));
+        refused(&mut t, seg);
+        // The smallest free id: the same segment, in another use.
+        assert_eq!(t.alloc_ssd(Stream::C(0), at(2)), Some(seg));
+        let again = t.meta(seg).map(|m| (m.rec_total, m.fill));
+        assert_eq!(again, Some((0, SEG_HDR)));
+    }
+
+    // T-5.2: no sync covers a cache segment, so what counts is what was submitted.
+    #[test]
+    fn drop_image_of_a_cache_segment_asks_for_flushed_not_durable() {
+        let mut t = SegTab::new(4, 40, 9);
+        let seg = t.alloc_ssd(Stream::C(2), at(1)).expect("room");
+        t.append(seg, &spec_of_len(&[3u8; 100])).expect("room");
+        let fill = t.meta(seg).expect("in use").fill;
+        t.meta_mut(seg).expect("in use").flushed = fill;
+        assert!(!t.drop_image(seg), "open");
+        t.seal(seg);
+        for flushed in [0, fill - 1] {
+            t.meta_mut(seg).expect("in use").flushed = flushed;
+            assert!(!t.drop_image(seg), "flushed {flushed} of {fill}");
+        }
+        t.meta_mut(seg).expect("in use").flushed = fill;
+        assert_eq!(t.meta(seg).expect("in use").durable, 0);
+        assert!(t.drop_image(seg));
+        assert_eq!(t.ram_used(), 0);
     }
 
     // T-4.1: a buffer that a write in flight still shares is not kept; the

@@ -1,0 +1,19 @@
+# scenario: cache-ssd
+# seeds: 1000
+# expect: INV-7
+diff --git a/crates/emberkv-core/src/cstream.rs b/crates/emberkv-core/src/cstream.rs
+index 5db3cd6..4324079 100644
+--- a/crates/emberkv-core/src/cstream.rs
++++ b/crates/emberkv-core/src/cstream.rs
+@@ -602,9 +602,8 @@ impl Shard {
+             return false;
+         };
+         let old = slot.addr();
+-        self.index
+-            .replace(probe, old, new, span_of(new.offset(), total_len));
+-        self.index.set_freq(probe, new, freq);
++        // Planted: the slot keeps pointing at the old record.
++        let _ = (probe, freq, span_of(new.offset(), total_len));
+         self.lower_live(old.seg());
+         self.raise_live(new.seg());
+         *handling.reinserted = reinserted;

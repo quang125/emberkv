@@ -50,6 +50,9 @@ pub struct RunArgs {
     pub max_keys: u64,
     /// Key hash seed (`--hash-seed`), 0 when absent.
     pub hash_seed: u64,
+    /// Store time runs this many times as fast as real time (`--wall-scale`),
+    /// 1 when absent. For measurement only.
+    pub wall_scale: u32,
 }
 
 /// Arguments of `emberkv-server run --dir`.
@@ -63,6 +66,11 @@ pub struct StoreArgs {
     pub ram_gb: f64,
     /// Open the file without `O_DIRECT` when the file system refuses the flag.
     pub allow_buffered: bool,
+    /// Store time runs this many times as fast as real time (`--wall-scale`),
+    /// 1 when absent. For measurement only: the store cannot be used again.
+    pub wall_scale: u32,
+    /// Every cache record goes to class C7 (`--no-ttl-classes`).
+    pub no_ttl_classes: bool,
 }
 
 /// Arguments of `emberkv-server format`.
@@ -109,8 +117,20 @@ struct Grammar {
 }
 
 const RUN_GRAMMAR: Grammar = Grammar {
-    with_value: &["--dir", "--port", "--ram-gb", "--max-keys", "--hash-seed"],
-    alone: &["--ram-only", "--allow-buffered", "--pin"],
+    with_value: &[
+        "--dir",
+        "--port",
+        "--ram-gb",
+        "--max-keys",
+        "--hash-seed",
+        "--wall-scale",
+    ],
+    alone: &[
+        "--ram-only",
+        "--allow-buffered",
+        "--pin",
+        "--no-ttl-classes",
+    ],
 };
 
 const FORMAT_GRAMMAR: Grammar = Grammar {
@@ -193,7 +213,20 @@ fn parse_run(args: &[String]) -> Result<Command, UsageError> {
         return usage_err("--port must not be 0");
     }
     let ram_gb = parse_gib("--ram-gb", flags.required("--ram-gb")?)?;
+    let wall_scale: u32 = match flags.value("--wall-scale") {
+        Some(text) => {
+            let k: u32 = parse_num("--wall-scale", text)?;
+            if k == 0 {
+                return usage_err("--wall-scale must be at least 1");
+            }
+            k
+        }
+        None => 1,
+    };
     if flags.has("--ram-only") {
+        if flags.has("--no-ttl-classes") {
+            return usage_err("--no-ttl-classes does not go with --ram-only");
+        }
         if flags.value("--dir").is_some() {
             return usage_err("--dir does not go with --ram-only");
         }
@@ -213,6 +246,7 @@ fn parse_run(args: &[String]) -> Result<Command, UsageError> {
             ram_gb,
             max_keys,
             hash_seed,
+            wall_scale,
         }));
     }
     let Some(dir) = flags.value("--dir") else {
@@ -230,6 +264,8 @@ fn parse_run(args: &[String]) -> Result<Command, UsageError> {
         port,
         ram_gb,
         allow_buffered: flags.has("--allow-buffered"),
+        wall_scale,
+        no_ttl_classes: flags.has("--no-ttl-classes"),
     }))
 }
 
@@ -316,6 +352,7 @@ pub fn shard_config(args: &RunArgs) -> ShardConfig {
         ckpt_d0_bytes: CKPT_D0_BYTES,
         ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
         ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+        no_ttl_classes: false,
     }
 }
 
@@ -357,7 +394,8 @@ fn run_machine<M: Machine>(
 ) -> Result<(), String> {
     let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), args.port);
     let mut driver = Driver::new(machine, listen, hello(args))
-        .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+        .map_err(|e| format!("cannot listen on {listen}: {e}"))?
+        .with_wall_scale(args.wall_scale);
     driver.run(stop).map_err(|e| e.to_string())
 }
 
@@ -404,7 +442,8 @@ mod tests {
                 port: 7000,
                 ram_gb: 2.0,
                 max_keys: 100,
-                hash_seed: 0
+                hash_seed: 0,
+                wall_scale: 1,
             }
         );
         assert_eq!(
@@ -533,6 +572,7 @@ mod tests {
             ram_gb,
             max_keys,
             hash_seed: seed,
+            wall_scale: 1,
         })
     }
 
@@ -598,6 +638,8 @@ mod tests {
                 port: 7001,
                 ram_gb: 0.5,
                 allow_buffered: false,
+                wall_scale: 1,
+                no_ttl_classes: false,
             }))
         );
         let cmd = parse_args(&args(&[
@@ -677,6 +719,37 @@ mod tests {
                 "{msg}"
             );
         }
+    }
+
+    const DIR_RUN: [&str; 7] = ["run", "--dir", "d", "--port", "1", "--ram-gb", "1"];
+
+    #[test]
+    fn wall_scale_is_a_whole_number_of_one_or_more_on_both_forms() {
+        assert_eq!(ok(&[]).wall_scale, 1);
+        assert_eq!(ok(&["--wall-scale", "60"]).wall_scale, 60);
+        match parse_args(&args(&[&DIR_RUN[..], &["--wall-scale", "7"]].concat())) {
+            Ok(Command::RunStore(a)) => assert_eq!(a.wall_scale, 7),
+            other => panic!("{other:?}"),
+        }
+        for bad in ["0", "x", "-1", "1.5", "", "4294967296"] {
+            let mut v = FULL.to_vec();
+            v.extend_from_slice(&["--wall-scale", bad]);
+            assert!(usage_of(&v).contains("--wall-scale"), "{bad}");
+            let mut v = DIR_RUN.to_vec();
+            v.extend_from_slice(&["--wall-scale", bad]);
+            assert!(usage_of(&v).contains("--wall-scale"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn no_ttl_classes_goes_with_dir_only() {
+        match parse_args(&args(&[&DIR_RUN[..], &["--no-ttl-classes"]].concat())) {
+            Ok(Command::RunStore(a)) => assert!(a.no_ttl_classes),
+            other => panic!("{other:?}"),
+        }
+        let mut v = FULL.to_vec();
+        v.push("--no-ttl-classes");
+        assert!(usage_of(&v).contains("--no-ttl-classes"));
     }
 
     const FORMAT: [&str; 9] = [

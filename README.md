@@ -25,7 +25,7 @@ Work in progress, not ready for real data. The project is built in ten stages; `
 | 2 | A pure-RAM cache server over the network | closed |
 | 3 | A durable class that survives crashes, in simulation | closed |
 | 4 | Data larger than RAM, running on real files | closed |
-| 5 | Cache spilling to SSD | planned |
+| 5 | Cache spilling to SSD | closed |
 | 6 | Checkpoints, fast recovery, clean shutdown | planned |
 | 7 | The durable-class cleaner (space reclamation) | planned |
 | 8 | Multiple shards | planned |

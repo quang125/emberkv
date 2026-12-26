@@ -25,7 +25,7 @@ Reviewers do the same by hand: they plant bugs of their own and report which sur
 |---|---|
 | `check.sh` | Format, clippy without warnings, about 1,040 tests, the core lint |
 | `sim.sh quick` | Regression seeds plus 200 seeds, on every change |
-| `sim.sh full` | The full seed set of the stage when it closes: 120,000 seeds in stage 3, 180,000 in stage 4 |
+| `sim.sh full` | The full seed set of the stage when it closes: 120,000 seeds in stage 3, 180,000 in stage 4, 160,000 in stage 5 |
 | `mutants.sh all` | All planted bugs |
 | Kill test | A real server on a real file, killed with `kill -9` 200 times under write load, then checked for lost keys |
 
