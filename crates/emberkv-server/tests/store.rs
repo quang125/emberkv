@@ -1463,6 +1463,11 @@ const CKPT_FLAGS: [&str; 4] = ["--ckpt-d0-mb", "1", "--ckpt-interval-s", "1"];
 /// interval is a second.
 const CKPT_WAIT: Duration = Duration::from_secs(10);
 
+/// Checkpoints a round tries to be stopped in; the writer may send one MiB for each.
+/// One try misses in about a quarter of the rounds: the checkpoint is over before the
+/// last STATS answer.
+const CKPT_TRIES: u32 = 6;
+
 /// The value of counter `name` in the STATS text, or `None` when this build of
 /// the server has no such counter.
 fn stat_counter(stats: &str, name: &str) -> Option<u64> {
@@ -1527,6 +1532,25 @@ impl CkptWatch {
         }
         true
     }
+
+    /// Waits for a checkpoint, then up to 6 ms more so that the stop is not always at
+    /// its first write. When it is over by then, tries the next one with half the
+    /// wait. Returns the counters just before the stop.
+    fn wait_inside(&mut self, rng: &mut Rng) -> (u64, u64) {
+        let mut sample = self.last;
+        for n in 0..CKPT_TRIES {
+            let seen = self.wait_until(CkptWatch::is_running);
+            thread::sleep(Duration::from_micros(rng.below(6_000) >> n));
+            sample = self.read();
+            if !seen || checkpoint_running(self.last, sample) {
+                break;
+            }
+            if n + 1 < CKPT_TRIES {
+                self.last = sample;
+            }
+        }
+        sample
+    }
 }
 
 /// The kill test: rounds of write load, stop the server (`stop`), start it
@@ -1535,8 +1559,8 @@ impl CkptWatch {
 /// A round of `delay_ms` alone is shorter than the time to a checkpoint: one MiB of
 /// D0 takes about 220 ms (a sync for every 32 commands), and the checkpoint then runs
 /// for 6 to 10 ms, a few in a hundred of the time. So every second round lasts until a
-/// checkpoint is seen running, and the stop comes within its few milliseconds; one
-/// round in four lasts until a checkpoint is over, and `delay_ms` more.
+/// checkpoint is seen running, and the stop comes within its few milliseconds
+/// (`CkptWatch::wait_inside`); one round in four lasts until a checkpoint is over, and `delay_ms` more.
 fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
     let dir = TestDir::new(name);
     let seed = cfg.seed;
@@ -1559,6 +1583,13 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
             server = Server::start(dir.path(), &CKPT_FLAGS);
             client = server.ready_client();
         }
+        let inside = round % 2 == 1;
+        let budget = cfg.bytes_per_round
+            + if inside {
+                (CKPT_TRIES as usize) << 20
+            } else {
+                0
+            };
         let mut rng = Rng(mix(seed ^ u64::from(round)));
         let delay = rng.below(cfg.delay_ms.end() - cfg.delay_ms.start() + 1) + cfg.delay_ms.start();
         let flag = Arc::new(AtomicBool::new(false));
@@ -1567,22 +1598,20 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
             model,
             Rng(mix(seed ^ 0x77 ^ u64::from(round))),
             flag.clone(),
-            cfg.bytes_per_round,
+            budget,
         );
         let mut watch = CkptWatch::new(&server);
-        if round % 2 == 1 {
-            watch.wait_until(CkptWatch::is_running);
-            // Not always at its first write.
-            thread::sleep(Duration::from_micros(rng.below(6_000)));
+        // The same last STATS answer serves both counts: a checkpoint seen before the
+        // delay may be over.
+        let sample = if inside {
+            watch.wait_inside(&mut rng)
         } else {
             if round % 4 == 2 {
                 watch.wait_until(|w| w.read().0 > 0);
             }
             thread::sleep(Duration::from_millis(delay));
-        }
-        // Use the same final STATS response for both counts. The checkpoint
-        // seen before the delay may already have finished.
-        let sample = watch.read();
+            watch.read()
+        };
         match stop {
             Stop::Kill => server.kill9(),
             Stop::Term => {

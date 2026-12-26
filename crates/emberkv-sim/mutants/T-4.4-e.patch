@@ -24,7 +24,7 @@ index 0eeed37..68e9731 100644
                  return self.issue_verify_read(op, addr, span, true, out);
              }
 diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recover.rs
-index 7e20f5b..8e4d7ec 100644
+index 0e253f4..b8353d2 100644
 --- a/crates/emberkv-core/src/recover.rs
 +++ b/crates/emberkv-core/src/recover.rs
 @@ -388,7 +388,7 @@ impl Shard {
@@ -63,16 +63,16 @@ index 7e20f5b..8e4d7ec 100644
                          return self.read_again(replay, 0, out);
                      }
                      false
-@@ -607,7 +607,7 @@ impl Shard {
+@@ -606,7 +606,7 @@ impl Shard {
+             };
+             // Confirm even a blank or unrelated header at the checkpoint cut.
+             // Without a checkpoint a new store has a blank first segment by design.
+-            if !ours && first && r.sb.ckpt_first_seg.is_some() && !r.reread {
++            if false {
+                 return self.read_again(replay, 0, out);
+             }
              if !ours && inside {
-                 // Going on would open the segment anew, over records that were
-                 // durable when the checkpoint was made (D-33).
--                if !r.reread {
-+                if false {
-                     return self.read_again(replay, 0, out);
-                 }
-                 let reason = format!(
-@@ -623,7 +623,7 @@ impl Shard {
+@@ -625,7 +625,7 @@ impl Shard {
              let mut before = Before::default();
              if inside {
                  before = r.walk_before(image);
@@ -81,7 +81,7 @@ index 7e20f5b..8e4d7ec 100644
                      return self.read_again(replay, bad_at, out);
                  }
              } else {
-@@ -633,7 +633,7 @@ impl Shard {
+@@ -635,7 +635,7 @@ impl Shard {
                  // commit an earlier crash has torn, and name a `next_seg` that has
                  // another use since.
                  match r.look(image, SEG_HDR) {
@@ -90,7 +90,7 @@ index 7e20f5b..8e4d7ec 100644
                      Seen::Accepted(_) => {}
                      _ if first && r.sb.ckpt_first_seg.is_none() => {}
                      _ => return self.leave_chain(replay, now, out),
-@@ -689,7 +689,7 @@ impl Shard {
+@@ -691,7 +691,7 @@ impl Shard {
                      r.want += 1;
                      r.prev_epoch = epoch;
                  }
@@ -99,7 +99,7 @@ index 7e20f5b..8e4d7ec 100644
                      let at = r.at;
                      return self.read_again(replay, at, out);
                  }
-@@ -797,7 +797,7 @@ impl Shard {
+@@ -799,7 +799,7 @@ impl Shard {
          from: u32,
          out: &mut Vec<Action>,
      ) {
