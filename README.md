@@ -1,5 +1,7 @@
 # emberkv
 
+[![CI](https://github.com/quang125/emberkv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/quang125/emberkv/actions/workflows/ci.yml) [![Nightly](https://github.com/quang125/emberkv/actions/workflows/nightly.yml/badge.svg?branch=main)](https://github.com/quang125/emberkv/actions/workflows/nightly.yml) [Guide](https://quang125.github.io/emberkv/)
+
 A single-machine key-value store that uses RAM and SSD as one system, written in Rust.
 
 Every key belongs to one of two classes. A write to the **durable** class is acknowledged only after it is on the SSD, and it survives a crash. The **cache** class trades that guarantee for speed and may be evicted at any time. Both share the same index, the same RAM and the same network protocol.

@@ -1,0 +1,64 @@
+# Builds the guide on every change and publishes it from main (D-29).
+name: Guide
+
+on:
+  push:
+    branches: [main, "stage/**", "docs/**", "decision/**"]
+    paths: ["guide/**", ".github/workflows/guide.yml"]
+  pull_request:
+    paths: ["guide/**", ".github/workflows/guide.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MDBOOK: v0.4.52
+  MDBOOK_SHA256: c0b903f01dd8f4edc644372ad2b80b1fdddd12552d37b6a098657cbd8eddd768
+  MERMAID: v0.15.0
+  MERMAID_SHA256: b8d5bcfc7047e4c13ad19c69be09fb7ca25734d767bee4f3a42a1dd910d60498
+
+defaults:
+  run:
+    shell: bash # with pipefail
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install mdBook and mdbook-mermaid
+        run: |
+          mkdir -p "$HOME/bin" && cd "$RUNNER_TEMP"
+          curl -sSfL -o mdbook.tar.gz "https://github.com/rust-lang/mdBook/releases/download/$MDBOOK/mdbook-$MDBOOK-x86_64-unknown-linux-gnu.tar.gz"
+          curl -sSfL -o mermaid.tar.gz "https://github.com/badboy/mdbook-mermaid/releases/download/$MERMAID/mdbook-mermaid-$MERMAID-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$MDBOOK_SHA256  mdbook.tar.gz" | sha256sum --check
+          echo "$MERMAID_SHA256  mermaid.tar.gz" | sha256sum --check
+          tar -xzf mdbook.tar.gz -C "$HOME/bin" && tar -xzf mermaid.tar.gz -C "$HOME/bin"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: mdbook-mermaid install guide && mdbook build guide
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: guide/book
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
