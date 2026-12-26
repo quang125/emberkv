@@ -1,6 +1,5 @@
 # Longer runs on main, once a night (D-29). They do not replace the gates that close a
-# stage: `scripts/sim.sh full` takes longer than a job may.
-name: Nightly
+# stage; for those see sim-full.yml.
 
 on:
   schedule:
