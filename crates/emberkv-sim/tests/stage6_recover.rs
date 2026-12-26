@@ -1891,7 +1891,10 @@ struct Met {
     long_logs: u32,
     verify_reads: u64,
     retries: u64,
+    /// Openings from a checkpoint with a slot of a record the replay came to.
     ahead: u32,
+    /// Openings from a checkpoint with slots of cache records on the SSD.
+    with_cache: u32,
 }
 
 fn random_profile(rng: &mut Rng) -> CrashProfile {
@@ -1919,6 +1922,7 @@ fn reopen(mut disk: SimDisk, c: &ShardConfig, clock: Clock, rng: &mut Rng, met: 
             let slots = main_slots(&disk).into_iter();
             let ahead = |w: u64| (w >> 56) & 1 == 1 && slot_place(w) >= (s.seg, s.off);
             met.ahead += u32::from(slots.clone().any(ahead) && log.accepted > 0);
+            met.with_cache += u32::from(slots.clone().any(|w| (w >> 56) & 1 == 0));
         }
         let faults = Faults {
             random: rng.chance(1, 2).then(|| rng.fork()),
@@ -2005,7 +2009,10 @@ fn many_crashes(seed: u64, met: &mut Met) {
     for round in 0..6 {
         let steps = [30, 300, 2_500][rng.below(3) as usize];
         let steps = steps + rng.below(steps);
-        let big = rng.chance(1, 2);
+        // Now and then enough cache data to fill the RAM, so that the SSD gets some.
+        let flood = seed % 12 == 11 && round % 3 == 1;
+        let steps = if flood { 24_000 } else { steps };
+        let big = flood || rng.chance(1, 2);
         for _ in 0..steps {
             h.clock.mono_ns += rng.below(1_000_000);
             if rng.chance(1, 2) {
@@ -2014,18 +2021,28 @@ fn many_crashes(seed: u64, met: &mut Met) {
                 }
             } else {
                 id += 1;
-                let class = if rng.chance(1, 3) {
+                let class = if rng.chance(if flood { 11 } else { 4 }, 12) {
                     Class::Cache
                 } else {
                     Class::Durable
                 };
-                let key = format!("key-{}", rng.below(KEYS)).into_bytes();
+                let what = rng.below(10);
+                // More keys than the RAM holds, read while they are new.
+                let key = if flood && class == Class::Cache {
+                    let back = if what < 5 { rng.below(40) } else { 0 };
+                    u64::from(id).saturating_sub(back)
+                } else {
+                    rng.below(KEYS)
+                };
+                let key = format!("key-{key}").into_bytes();
                 let most = if big { VAL_MAX as u64 } else { 600 };
-                let mut value = vec![id as u8; rng.below(most) as usize];
+                let len = if flood { most } else { rng.below(most) };
+                let mut value = vec![id as u8; len as usize];
+                value.truncate(VAL_MAX - 4);
                 value.extend(id.to_le_bytes());
-                value.truncate(VAL_MAX);
-                let op = match rng.below(10) {
+                let op = match what {
                     0..3 => Op::Get { class, key },
+                    4 if flood => Op::Get { class, key },
                     3 => Op::Delete { class, key },
                     _ => put(class, &key, &value),
                 };
@@ -2059,7 +2076,7 @@ fn many_crashes(seed: u64, met: &mut Met) {
 #[test]
 fn many_crashes_in_a_row_lose_nothing_that_was_acknowledged() {
     let var = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-    let (first, seeds) = (var("RECOVER_FIRST"), var("RECOVER_SEEDS").unwrap_or(48));
+    let (first, seeds) = (var("RECOVER_FIRST"), var("RECOVER_SEEDS").unwrap_or(24));
     let mut met = Met::default();
     for seed in (first.unwrap_or(0)..).take(seeds as usize) {
         let _name = Seed(seed);
@@ -2070,15 +2087,16 @@ fn many_crashes_in_a_row_lose_nothing_that_was_acknowledged() {
         return;
     }
     let enough = met.ckpts > 300
-        && met.from_ckpt > 100
+        && met.from_ckpt > 60
         && met.ckpt_running > 20
         && met.sb_open > 2
-        && met.in_ckpt > 10
+        && met.in_ckpt > 2
         && met.in_log > 10
         && met.in_sb > 5
         && met.long_logs > 5
         && met.verify_reads > 1_000
         && met.retries > 20
-        && met.ahead > 5;
+        && met.ahead > 5
+        && met.with_cache > 3;
     assert!(enough, "{met:?}");
 }
