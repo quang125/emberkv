@@ -618,6 +618,7 @@ pub struct CkptModes {
     /// Graceful shutdowns of a seed.
     pub shutdowns_min: u32, pub shutdowns_max: u32,
     /// Percent of the shutdowns that a crash interrupts.
+    /// Such a crash comes `1 + below(2^k)` steps after `Shutdown`, `k` drawn from 1 to 12, never past the workload.
     pub shutdown_crash_pct: u8,
     /// Percent of the graceful reopens followed by a crash within `warm_crash_window` steps.
     pub warm_crash_pct: u8, pub warm_crash_window: u32,
