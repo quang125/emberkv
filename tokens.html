@@ -186,10 +186,12 @@
 <tr><td><code>unsafe</code>, crash recovery, disk format, contracts of a stage</td><td>Opus</td><td>A subtle error loses data</td></tr>
 <tr><td>Large, hard tasks with a contract</td><td>GPT, high effort</td><td>Strong at long coding tasks, separate budget</td></tr>
 <tr><td>Ordinary coding with a complete contract, ordinary reviews</td><td>Gemini or Sonnet</td><td>The contract carries the difficulty</td></tr>
+<tr><td>Research on public web pages</td><td>Gemini web app, on trial</td><td>Reads many pages on a separate budget; every fact is checked afterwards</td></tr>
 <tr><td>Translation, lookups</td><td>Haiku</td><td>Volume, not depth</td></tr>
 <tr><td>Merges, gates, comparing files, reading quotas</td><td>A script</td><td>Costs no tokens and makes no typos</td></tr>
 </tbody></table>
 </div>
+<p><a href="team.html#which-model-did-what">Who does what</a> lists the exact models and their tasks.</p>
 <p>If a cheaper model fails twice on a task, the task moves up one level.</p>
 <h2 id="keep-contexts-small"><a class="header" href="#keep-contexts-small">Keep contexts small</a></h2>
 <ul>
@@ -200,7 +202,7 @@
 <li>Shared rules live in one file that every brief refers to.</li>
 </ul>
 <h2 id="budgets-with-floors"><a class="header" href="#budgets-with-floors">Budgets with floors</a></h2>
-<p>Each vendor has a floor. Before a job starts, a script reads the remaining quota and refuses below the floor, for example 30% for Gemini. When Claude ran low, work moved to GPT and Gemini, and it moved back after the reset.</p>
+<p>Each vendor has a floor. Before a job starts, a script reads the remaining quota and refuses below the floor, at the moment 20% for Gemini and 15% for GPT. During a Gemini run it reads the quota again every two minutes and stops the run at the floor. When Claude ran low, work moved to GPT and Gemini, and it moved back after the reset.</p>
 <p>Long jobs keep notes of their progress, so that another agent can continue if a quota runs out halfway.</p>
 <h2 id="verify-by-script-where-possible"><a class="header" href="#verify-by-script-where-possible">Verify by script where possible</a></h2>
 <p>When all documents were translated into English, eleven agents worked on it: nine translators in parallel, one second reader and the coordinator. A script compared every file with its original: headings, table rows, list items, code, IDs, numbers. It caught dropped list items that nobody had noticed. Only the core specifications were then read again for meaning.</p>

@@ -366,6 +366,7 @@
     O --&gt; HA[Claude Haiku&lt;br/&gt;translation, lookups]
     O --&gt; GP[GPT through Codex&lt;br/&gt;hard coding tasks, reviews]
     O --&gt; GE[Gemini through Antigravity&lt;br/&gt;ordinary coding, reviews]
+    O --&gt; GW[Gemini on the web, through Chrome&lt;br/&gt;web research, on trial]
     O --&gt; SC[Scripts&lt;br/&gt;merges, gates, quotas, comparisons]
 </pre>
 <div class="table-wrapper"><table><thead><tr><th>Role</th><th>Played by</th><th>Responsibility</th></tr></thead><tbody>
@@ -387,6 +388,34 @@
 <li><strong>Comparison.</strong> The same process shows which model handles which kind of task.</li>
 </ul>
 <p>A typical chain in stage 4: Sonnet wrote the cold read path (T-4.1), Gemini reviewed it, GPT fixed the findings, and Opus built T-4.2 on top.</p>
+<h2 id="which-model-did-what"><a class="header" href="#which-model-did-what">Which model did what</a></h2>
+<p>The exact models, taken from the run logs on 26 December 2026, in the middle of stages 4 and 5.</p>
+<div class="table-wrapper"><table><thead><tr><th>How it is called</th><th>Model</th><th>Used for</th></tr></thead><tbody>
+<tr><td>Claude Code, main session</td><td><code>claude-opus-5-5</code>, later <code>claude-opus-5-6</code></td><td>Coordination: briefs, gates, merges, decisions, small fixes</td></tr>
+<tr><td>Claude Code subagent</td><td><code>claude-opus-5-5</code>, <code>claude-opus-5-6</code></td><td>Most code of stages 1 and 2; T-3.1 to T-3.4, T-4.2, T-4.5, D-24, D-27, T-5.2; contracts of stages 4 and 5; reviews of risky tasks</td></tr>
+<tr><td>Claude Code subagent</td><td><code>claude-sonnet-5-5</code></td><td>T-2.6, T-2.10, T-2.11, T-3.5, T-3.6, T-4.1, T-4.4, T-4.6; translation of the specifications</td></tr>
+<tr><td>Claude Code subagent</td><td><code>claude-haiku-5-5</code></td><td>Translation of the reports</td></tr>
+<tr><td>Codex CLI, <code>codex exec</code></td><td><code>gpt-6.2-sol</code>, effort high</td><td>27 review runs in stages 0 to 2; code of T-4.3 and the fixes of T-4.1</td></tr>
+<tr><td>Codex CLI, <code>codex exec</code></td><td><code>gpt-6.3-astra</code>, effort high</td><td>Code of T-8.1, written ahead</td></tr>
+<tr><td>Antigravity CLI, <code>agy -p</code></td><td><code>gemini-4-neon-high</code></td><td>T-4.7, the draft of the stage 5 contracts, counting durable writes in the simulator, reviews of T-4.1 and T-4.6</td></tr>
+<tr><td>Antigravity CLI, <code>agy -p</code></td><td><code>gemini-helium-high</code></td><td>Code of BUG-2, T-5.1, T-5.5 part A, T-5.6 and the <code>burst</code> scenario; T-6.1, T-7.2, T-8.3, T-9.1 and T-9.2 written ahead; reviews of D-27, T-4.4 and T-5.2; checks of the translation and of this guide</td></tr>
+<tr><td>Gemini web app, driven through Claude in Chrome</td><td>Neon, as the app names it</td><td>Web research for T-9.3, one trial</td></tr>
+</tbody></table>
+</div>
+<ul>
+<li><strong>Written ahead</strong> means that the code waits on its own branch. It is reviewed and merged when its stage opens.</li>
+<li>Antigravity also offers Claude models. One run of T-4.3 with <code>claude-opus-5-5-high</code> used up its five-hour quota in about four minutes and returned nothing. GPT then did the task, and Claude models are no longer called that way.</li>
+</ul>
+<h3 id="the-gemini-web-app-what-the-trial-showed"><a class="header" href="#the-gemini-web-app-what-the-trial-showed">The Gemini web app: what the trial showed</a></h3>
+<p>The web app cannot see the working tree or run a test, so it gets no code to write. It suits questions whose answers are on public web pages.</p>
+<p>The trial asked how four other stores are installed, made durable and measured. Checked against GitHub:</p>
+<div class="table-wrapper"><table><thead><tr><th></th><th></th></tr></thead><tbody>
+<tr><td>Good</td><td>It wrote NOT FOUND instead of guessing, gave a link for each fact, and found an open issue that shows Garnet acknowledging writes without an <code>fsync</code></td></tr>
+<tr><td>Wrong</td><td>Two of the four main version numbers were out of date (RocksDB and CacheLib)</td></tr>
+<tr><td>Overstated</td><td>It said Garnet cannot make acknowledged writes durable. The issue it cited names a device type that opens its files with <code>O_SYNC</code> and lost nothing in the same test</td></tr>
+</tbody></table>
+</div>
+<p>So its answers are a first draft of research. The coordinator checks every version, flag and claim at the source before it enters a document.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="the-workflow"><a class="header" href="#the-workflow">The workflow</a></h1>
 <h2 id="one-task"><a class="header" href="#one-task">One task</a></h2>
 <pre class="mermaid">flowchart TD
@@ -405,7 +434,7 @@
 <li><strong>Isolation.</strong> Every agent has its own git worktree or clone, so several can work at once and a failed attempt costs nothing.</li>
 <li><strong>Tests first</strong>, at least one per acceptance criterion.</li>
 <li><strong>Trust, but rerun.</strong> A report is a claim. The coordinator runs the gates again before committing, also because some agents work in sandboxes that cannot run every test.</li>
-<li><strong>Review by fresh eyes.</strong> The reviewer sees the contract and the code, not the coder's reasoning. It may block only with a reproduction, and it plants bugs of its own to test the tests.</li>
+<li><strong>Review by fresh eyes.</strong> Where possible another vendor reviews: Gemini read the Opus code of T-5.2, and Opus read the Gemini code of T-5.1. The reviewer sees the contract and the code, not the coder's reasoning. It may block only with a reproduction, and it plants bugs of its own to test the tests.</li>
 <li><strong>Merge.</strong> Task branches go to <code>stage/N</code>. <code>main</code> moves only when a whole stage has closed.</li>
 </ol>
 <h2 id="one-stage"><a class="header" href="#one-stage">One stage</a></h2>
@@ -442,10 +471,12 @@
 <tr><td><code>unsafe</code>, crash recovery, disk format, contracts of a stage</td><td>Opus</td><td>A subtle error loses data</td></tr>
 <tr><td>Large, hard tasks with a contract</td><td>GPT, high effort</td><td>Strong at long coding tasks, separate budget</td></tr>
 <tr><td>Ordinary coding with a complete contract, ordinary reviews</td><td>Gemini or Sonnet</td><td>The contract carries the difficulty</td></tr>
+<tr><td>Research on public web pages</td><td>Gemini web app, on trial</td><td>Reads many pages on a separate budget; every fact is checked afterwards</td></tr>
 <tr><td>Translation, lookups</td><td>Haiku</td><td>Volume, not depth</td></tr>
 <tr><td>Merges, gates, comparing files, reading quotas</td><td>A script</td><td>Costs no tokens and makes no typos</td></tr>
 </tbody></table>
 </div>
+<p><a href="team.html#which-model-did-what">Who does what</a> lists the exact models and their tasks.</p>
 <p>If a cheaper model fails twice on a task, the task moves up one level.</p>
 <h2 id="keep-contexts-small"><a class="header" href="#keep-contexts-small">Keep contexts small</a></h2>
 <ul>
@@ -456,7 +487,7 @@
 <li>Shared rules live in one file that every brief refers to.</li>
 </ul>
 <h2 id="budgets-with-floors"><a class="header" href="#budgets-with-floors">Budgets with floors</a></h2>
-<p>Each vendor has a floor. Before a job starts, a script reads the remaining quota and refuses below the floor, for example 30% for Gemini. When Claude ran low, work moved to GPT and Gemini, and it moved back after the reset.</p>
+<p>Each vendor has a floor. Before a job starts, a script reads the remaining quota and refuses below the floor, at the moment 20% for Gemini and 15% for GPT. During a Gemini run it reads the quota again every two minutes and stops the run at the floor. When Claude ran low, work moved to GPT and Gemini, and it moved back after the reset.</p>
 <p>Long jobs keep notes of their progress, so that another agent can continue if a quota runs out halfway.</p>
 <h2 id="verify-by-script-where-possible"><a class="header" href="#verify-by-script-where-possible">Verify by script where possible</a></h2>
 <p>When all documents were translated into English, eleven agents worked on it: nine translators in parallel, one second reader and the coordinator. A script compared every file with its original: headings, table rows, list items, code, IDs, numbers. It caught dropped list items that nobody had noticed. Only the core specifications were then read again for meaning.</p>

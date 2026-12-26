@@ -189,6 +189,7 @@
     O --&gt; HA[Claude Haiku&lt;br/&gt;translation, lookups]
     O --&gt; GP[GPT through Codex&lt;br/&gt;hard coding tasks, reviews]
     O --&gt; GE[Gemini through Antigravity&lt;br/&gt;ordinary coding, reviews]
+    O --&gt; GW[Gemini on the web, through Chrome&lt;br/&gt;web research, on trial]
     O --&gt; SC[Scripts&lt;br/&gt;merges, gates, quotas, comparisons]
 </pre>
 <div class="table-wrapper"><table><thead><tr><th>Role</th><th>Played by</th><th>Responsibility</th></tr></thead><tbody>
@@ -210,6 +211,34 @@
 <li><strong>Comparison.</strong> The same process shows which model handles which kind of task.</li>
 </ul>
 <p>A typical chain in stage 4: Sonnet wrote the cold read path (T-4.1), Gemini reviewed it, GPT fixed the findings, and Opus built T-4.2 on top.</p>
+<h2 id="which-model-did-what"><a class="header" href="#which-model-did-what">Which model did what</a></h2>
+<p>The exact models, taken from the run logs on 26 December 2026, in the middle of stages 4 and 5.</p>
+<div class="table-wrapper"><table><thead><tr><th>How it is called</th><th>Model</th><th>Used for</th></tr></thead><tbody>
+<tr><td>Claude Code, main session</td><td><code>claude-opus-5-5</code>, later <code>claude-opus-5-6</code></td><td>Coordination: briefs, gates, merges, decisions, small fixes</td></tr>
+<tr><td>Claude Code subagent</td><td><code>claude-opus-5-5</code>, <code>claude-opus-5-6</code></td><td>Most code of stages 1 and 2; T-3.1 to T-3.4, T-4.2, T-4.5, D-24, D-27, T-5.2; contracts of stages 4 and 5; reviews of risky tasks</td></tr>
+<tr><td>Claude Code subagent</td><td><code>claude-sonnet-5-5</code></td><td>T-2.6, T-2.10, T-2.11, T-3.5, T-3.6, T-4.1, T-4.4, T-4.6; translation of the specifications</td></tr>
+<tr><td>Claude Code subagent</td><td><code>claude-haiku-5-5</code></td><td>Translation of the reports</td></tr>
+<tr><td>Codex CLI, <code>codex exec</code></td><td><code>gpt-6.2-sol</code>, effort high</td><td>27 review runs in stages 0 to 2; code of T-4.3 and the fixes of T-4.1</td></tr>
+<tr><td>Codex CLI, <code>codex exec</code></td><td><code>gpt-6.3-astra</code>, effort high</td><td>Code of T-8.1, written ahead</td></tr>
+<tr><td>Antigravity CLI, <code>agy -p</code></td><td><code>gemini-4-neon-high</code></td><td>T-4.7, the draft of the stage 5 contracts, counting durable writes in the simulator, reviews of T-4.1 and T-4.6</td></tr>
+<tr><td>Antigravity CLI, <code>agy -p</code></td><td><code>gemini-helium-high</code></td><td>Code of BUG-2, T-5.1, T-5.5 part A, T-5.6 and the <code>burst</code> scenario; T-6.1, T-7.2, T-8.3, T-9.1 and T-9.2 written ahead; reviews of D-27, T-4.4 and T-5.2; checks of the translation and of this guide</td></tr>
+<tr><td>Gemini web app, driven through Claude in Chrome</td><td>Neon, as the app names it</td><td>Web research for T-9.3, one trial</td></tr>
+</tbody></table>
+</div>
+<ul>
+<li><strong>Written ahead</strong> means that the code waits on its own branch. It is reviewed and merged when its stage opens.</li>
+<li>Antigravity also offers Claude models. One run of T-4.3 with <code>claude-opus-5-5-high</code> used up its five-hour quota in about four minutes and returned nothing. GPT then did the task, and Claude models are no longer called that way.</li>
+</ul>
+<h3 id="the-gemini-web-app-what-the-trial-showed"><a class="header" href="#the-gemini-web-app-what-the-trial-showed">The Gemini web app: what the trial showed</a></h3>
+<p>The web app cannot see the working tree or run a test, so it gets no code to write. It suits questions whose answers are on public web pages.</p>
+<p>The trial asked how four other stores are installed, made durable and measured. Checked against GitHub:</p>
+<div class="table-wrapper"><table><thead><tr><th></th><th></th></tr></thead><tbody>
+<tr><td>Good</td><td>It wrote NOT FOUND instead of guessing, gave a link for each fact, and found an open issue that shows Garnet acknowledging writes without an <code>fsync</code></td></tr>
+<tr><td>Wrong</td><td>Two of the four main version numbers were out of date (RocksDB and CacheLib)</td></tr>
+<tr><td>Overstated</td><td>It said Garnet cannot make acknowledged writes durable. The issue it cited names a device type that opens its files with <code>O_SYNC</code> and lost nothing in the same test</td></tr>
+</tbody></table>
+</div>
+<p>So its answers are a first draft of research. The coordinator checks every version, flag and claim at the source before it enters a document.</p>
 
                     </main>
 
