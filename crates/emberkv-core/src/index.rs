@@ -43,7 +43,7 @@ const _: () = assert!(ADDR_BITS == 40 && CLASS_SHIFT == 56 && FREQ_SHIFT == 57);
 const _: () = assert!(SPAN_SHIFT == 59 && RESERVED_SHIFT == 61);
 
 /// The 8-byte on-disk form of a slot.
-fn slot_word(s: Slot) -> u64 {
+pub(crate) fn slot_word(s: Slot) -> u64 {
     s.addr().raw()
         | (u64::from(s.tag()) << TAG_SHIFT)
         | (u64::from(s.class().code()) << CLASS_SHIFT)
@@ -54,7 +54,7 @@ fn slot_word(s: Slot) -> u64 {
 /// The slot of an 8-byte word. `Slot::EMPTY` for 0 and for any word that no
 /// valid slot encodes to: reserved bits set, or an address that is not a
 /// valid record position (including "no address" with other fields set).
-fn word_slot(w: u64) -> Slot {
+pub(crate) fn word_slot(w: u64) -> Slot {
     if w >> RESERVED_SHIFT != 0 {
         return Slot::EMPTY;
     }

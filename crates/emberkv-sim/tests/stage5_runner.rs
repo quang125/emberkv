@@ -36,6 +36,9 @@ struct Tally {
     err_corrupt_sb: u64,
     /// Any other `err_corrupt` (cache read, reclaim, verify, or cold GET).
     err_corrupt_other: u64,
+    /// Durable commands refused for want of an SSD segment (`full_ssd`) while more
+    /// segments than `RESERVE_PUT` were free.
+    full_ssd_early: u64,
 }
 
 impl Tally {
@@ -69,6 +72,7 @@ impl Probe {
         let mut t = tally.borrow_mut();
         let mut d_ram = 0;
         let mut d_corrupt = 0;
+        let mut d_full = 0;
         for (name, now) in self.shard.stats().fields() {
             let before = self.prev.insert(name, now).unwrap_or(0);
             let d = now.saturating_sub(before);
@@ -79,6 +83,9 @@ impl Probe {
                 }
                 if name == "err_corrupt" {
                     d_corrupt += d;
+                }
+                if name == "full_ssd" {
+                    d_full += d;
                 }
             }
         }
@@ -94,6 +101,11 @@ impl Probe {
             } else {
                 t.err_corrupt_other += d_corrupt;
             }
+        }
+        // A refused command takes no segment: what is free now is what it found.
+        let segs = self.shard.segtab();
+        if d_full > 0 && segs.ssd_free_counted() > segs.reserve_put() {
+            t.full_ssd_early += d_full;
         }
         t.ram_written += d_ram;
         let opened = self.prev.get("segs_opened").copied().unwrap_or(0);
@@ -422,20 +434,21 @@ fn measure_cache_ssd_rates() {
     );
 }
 
-/// Measured over seeds 0 to 99 of `cache-ssd` (`measure_cache_ssd_rates` below), summed
-/// over the openings of each seed. Seeds with the element, of 100 (total over the 100):
-/// RAM turned over 7 to 9 times (mean 8.6); `ram_to_ssd` 100 (707 009); `ram_drop_short_ttl`
-/// 100 (76 541); `ram_drop_cold` 100 (428 261); `ram_drop_no_space` 100 (47 576, 16 small-SSD
-/// seeds); `hit_ssd_cache` 100 (69 033); `read_retries` 100 (4 837); `cseg_freed_expired` 78
-/// (517, max 16); `cseg_freed_evicted` 80 (1 999, max 53); `cseg_reinsert_bytes` 79
-/// (40.6 MB); `ssd_bytes_c` 4.07 GB; segments of C0 to C4 and C7 opened in 100, of C5 and C6
-/// in 0 (the TTL stops at two days); `full_ssd` 0; `err_read` 0; `err_corrupt` 0 (total
-/// 0; the test allows only a superblock torn by a crash); crashes 100 (206; 38 while
-/// opening; 16 with a cache write in flight); bit flips 100 (4 236), `EIO` 98 (2 109), slow
-/// reads 100 (6 582); 16 small-SSD seeds; D0 over half of the 64 segments in no seed; C
-/// segments at once up to 34 (mean of the maxima 24.1). Time: about 1.1 to 1.4 s per seed in
-/// a release build on a loaded machine (`emberkv-sim --seed N`, which runs the seed twice,
-/// takes 2.2 s).
+/// Measured over seeds 0 to 99 of `cache-ssd` (`measure_cache_ssd_rates` below), with the
+/// reserves of T-6.2, summed over the openings of each seed. Seeds with the element, of 100
+/// (total over the 100): RAM turned over 7 to 9 times (mean 8.6); `ram_to_ssd` 100
+/// (663 839); `ram_drop_short_ttl` 100 (75 289); `ram_drop_cold` 100 (418 732);
+/// `ram_drop_no_space` 100 (77 583); `hit_ssd_cache` 95 (65 731); `read_retries` 100
+/// (4 698); `cseg_freed_expired` 78 (435, max 14); `cseg_freed_evicted` 84 (2 181, max 61);
+/// `cseg_reinsert_bytes` 70 (74.6 MB); `ssd_bytes_c` 3.83 GB; segments of C0 to C4 and C7
+/// opened in 90 to 100, of C5 and C6 in 0 (the TTL stops at two days); `full_ssd` 12 (1 857),
+/// all of them small-SSD seeds; `err_read` 0; `err_corrupt` 0 (the test allows only a
+/// superblock torn by a crash); crashes 100 (206; 36 while opening; 11 with a cache write in
+/// flight); bit flips 100 (4 089), `EIO` 98 (2 075), slow reads 100 (6 315); 16 small-SSD
+/// seeds; D0 over half of the 64 segments in no seed; C segments at once up to 31 (mean of
+/// the maxima 21.5). Time, measured with T-5.5: about 1.1 to 1.4 s per seed in a release
+/// build on a loaded machine (`emberkv-sim --seed N`, which runs the seed twice, takes
+/// 2.2 s).
 /// Seeds of the gate test below, as the contract says, run on `THREADS` threads.
 const SEEDS: u64 = 100;
 const THREADS: u64 = 6;
@@ -451,8 +464,10 @@ fn cache_ssd_is_the_default_scenario() {
 // promises happens in most seeds, so that changing a probability, a mode or the number of
 // steps to nothing fails here. "Most" is more than half of the 100 seeds. The RAM turns
 // over at least three times in every seed, and no seed has a read error that survived a
-// retry, a touch of `RESERVE_PUT`, or `ERR_CORRUPT` other than a torn superblock at a
-// reopening.
+// retry, or `ERR_CORRUPT` other than a torn superblock at a reopening. No seed with 64
+// segments touches `RESERVE_PUT`. Since T-6.2 it is 14, so that D0 can take 10 of the
+// segments of a small store and not 14, and a few of these stores use them up: there a
+// refusal must come at the reserve and not before.
 #[test]
 fn every_element_of_cache_ssd_happens() {
     let sc = cache_ssd();
@@ -466,7 +481,14 @@ fn every_element_of_cache_ssd_happens() {
             t.ram_written,
             3 * ram
         );
-        assert_eq!(t.c("full_ssd"), 0, "seed {seed}: touched RESERVE_PUT");
+        assert!(
+            t.ssd_segs < 64 || t.c("full_ssd") == 0,
+            "seed {seed}: touched RESERVE_PUT"
+        );
+        assert_eq!(
+            t.full_ssd_early, 0,
+            "seed {seed}: refused above RESERVE_PUT"
+        );
         assert_eq!(t.c("err_read"), 0, "seed {seed}: a retry failed");
         assert_eq!(
             t.err_corrupt_other, 0,

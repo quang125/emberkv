@@ -1,13 +1,15 @@
 //! Background work in `tick` (`docs/architecture.md` section 15).
 //!
 //! Each tick runs the jobs in a fixed order, each with its own budget. Up to
-//! stage 5 there are steps 1, 2, 3 and 6:
+//! stage 6 there are steps 1, 2, 3, 4 and 6:
 //!
 //! 1. the D0 commit: start one if none is in flight and records are waiting;
 //! 2. eviction from RAM while free RAM segments are below `RAM_FREE_MIN`, at
 //!    most `TICK_BUDGET` records. It emits the `Write`s of the cache stream
 //!    buffers it fills or closes early;
 //! 3. expiry of whole cache segments, at most `TICK_BUDGET` records;
+//! 4. one step of the checkpoint: it copies at most `ckpt_pages_per_tick` main
+//!    index pages (`ckpt`);
 //! 6. `WakeAt` after `TICK_WAKE_NS` while background work is unfinished.
 //!
 //! The order and the budgets are part of the deterministic behaviour.
@@ -27,8 +29,10 @@ impl Shard {
         self.evict_tick(TICK_BUDGET, now, out);
         // Step 3: expired and evicted cache segments (sections 11.2, 11.3).
         self.cache_reclaim_tick(TICK_BUDGET, now, out);
+        // Step 4: the checkpoint (section 12).
+        self.ckpt_tick(now, out);
         // Step 6.
-        if self.eviction_pending() || self.cache_reclaim_pending() {
+        if self.eviction_pending() || self.cache_reclaim_pending() || self.ckpt_pending() {
             out.push(Action::WakeAt {
                 mono_ns: now.mono_ns.saturating_add(TICK_WAKE_NS),
             });
@@ -49,6 +53,7 @@ impl Shard {
         }
         let written: u64 = out[first..].iter().map(write_len).sum();
         self.stats.ssd_bytes_d0 += written;
+        self.ckpt.d0_bytes += written;
         self.stats.commits += 1;
         self.stats.commit_records += std::mem::take(&mut self.d0_unsubmitted);
         self.stats.commit_pad_bytes += written.saturating_sub(used);

@@ -116,6 +116,10 @@ stats_fields! {
     index_overflow_buckets,
     /// Current value: bytes of the primary table and the overflow area.
     index_bytes,
+    /// Checkpoints that took effect.
+    ckpt_count,
+    /// Checkpoints cancelled because no SSD segment could be had.
+    ckpt_aborted,
     /// D0 records replayed when the store was opened.
     recover_replayed,
     /// `Read` actions issued to verify replayed records when the store was
@@ -140,9 +144,9 @@ impl Stats {
 mod tests {
     use super::*;
 
-    /// Names of the table in `docs/architecture.md` section 19 up to T-5.4,
+    /// Names of the table in `docs/architecture.md` section 19 up to T-6.2,
     /// in table order, written out by hand.
-    const NAMES: [&str; 45] = [
+    const NAMES: [&str; 47] = [
         "get_cache",
         "get_durable",
         "put_cache",
@@ -186,6 +190,8 @@ mod tests {
         "index_used_slots",
         "index_overflow_buckets",
         "index_bytes",
+        "ckpt_count",
+        "ckpt_aborted",
         "recover_replayed",
         "recover_verify_reads",
     ];
@@ -242,8 +248,10 @@ mod tests {
             index_used_slots: 41,
             index_overflow_buckets: 42,
             index_bytes: 43,
-            recover_replayed: 44,
-            recover_verify_reads: 45,
+            ckpt_count: 44,
+            ckpt_aborted: 45,
+            recover_replayed: 46,
+            recover_verify_reads: 47,
         };
         let text = s.render();
         assert!(text.ends_with('\n'));

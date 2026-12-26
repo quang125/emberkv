@@ -262,6 +262,11 @@ impl D0Log {
     pub fn reserved_seg(&self) -> SegId {
         self.reserved
     }
+
+    /// `chain_seq` the reserved segment will get.
+    pub(crate) fn next_chain_seq(&self) -> u64 {
+        self.next_chain_seq
+    }
 }
 
 /// Tracks durable LSNs from issue to install (`docs/architecture.md` section 12.2).
@@ -701,7 +706,7 @@ mod tests {
     #[test]
     fn append_without_a_segment_to_reserve_changes_nothing() {
         // After the first open the free segments are down to RESERVE_CLEAN.
-        let mut r = Rig::new(8, 8);
+        let mut r = Rig::new(8, 12);
         let n = r.fill_segment();
         assert_eq!(r.segs.ssd_free(), r.segs.reserve_clean());
         let before = r.state();
@@ -715,7 +720,7 @@ mod tests {
         assert_eq!(r.log.durable_lsn(), n + 1);
 
         // The very first append fails the same way.
-        let mut r = Rig::new(8, 7);
+        let mut r = Rig::new(8, 11);
         let before = r.state();
         assert_eq!(r.put(b"k", b"v"), None);
         assert!(r.state() == before);
