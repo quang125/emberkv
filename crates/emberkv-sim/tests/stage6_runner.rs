@@ -6,7 +6,7 @@
 //! Left for part B: the scenario `ckpt` itself, the counters test over real checkpoints,
 //! INV-20, the planted bugs, and `DEFAULT_SCENARIO`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -38,6 +38,8 @@ enum Quirk {
     NeverStops,
     /// `Shutdown` is swallowed, but the machine goes on waking itself: it never stops, busily.
     NeverStopsBusy,
+    /// Observation GETs go unanswered while the machine keeps waking itself.
+    NeverRepliesToObservation,
     /// `Shutdown` reaches the store only after `SLOW_STOP_TICKS` ticks.
     SlowStop,
     /// `Stopped` at once, with whatever requests are still unanswered.
@@ -70,6 +72,8 @@ struct Shared {
     stopped: Cell<u32>,
     /// Checkpoints (superblock `Sync` done) the fake completed.
     done: Cell<u32>,
+    /// Observer replies from each machine, in opening order.
+    observed: RefCell<Vec<u32>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +129,7 @@ impl Wrap {
         let inner = ToyStore::open(cfg, now, out);
         let after_clean = shared.stopped.get() > 0;
         shared.opened.set(shared.opened.get() + 1);
+        shared.observed.borrow_mut().push(0);
         Wrap {
             inner,
             quirk,
@@ -268,6 +273,12 @@ impl Machine for Wrap {
                 self.busy = true;
                 return;
             }
+            (Event::Request { conn, .. }, Quirk::NeverRepliesToObservation)
+                if *conn == OBSERVER_CONN =>
+            {
+                self.busy = true;
+                return;
+            }
             (Event::Shutdown, Quirk::SlowStop) => {
                 self.held = Some(SLOW_STOP_TICKS);
                 return;
@@ -299,7 +310,14 @@ impl Machine for Wrap {
             }
             _ => {}
         }
+        let from = out.len();
         self.forward(now, ev, out);
+        if out[from..]
+            .iter()
+            .any(|a| matches!(a, Action::Reply { conn, .. } if *conn == OBSERVER_CONN))
+        {
+            *self.shared.observed.borrow_mut().last_mut().unwrap() += 1;
+        }
     }
 
     fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
@@ -319,6 +337,10 @@ impl Machine for Wrap {
             None => {}
         }
         if self.busy {
+            if self.quirk == Quirk::NeverRepliesToObservation {
+                self.ticks += 1;
+                assert!(self.ticks < 10_000, "the observation never timed out");
+            }
             out.push(wake.clone());
         }
         let Some(f) = self.fake else {
@@ -879,4 +901,96 @@ fn a_selected_warm_crash_strikes_inside_the_warm_window() {
     let stats = toy_stats(&sc, 0).unwrap();
     assert!(stats.clean_reopens > 0, "{stats:?}");
     assert_eq!(stats.crash_after_warm, stats.clean_reopens, "{stats:?}");
+}
+
+#[test]
+fn a_busy_observer_without_replies_times_out() {
+    let mut sc = aimed(1, 800);
+    sc.steps = 600;
+    let failure = run(&sc, 0, Quirk::NeverRepliesToObservation, None).unwrap_err();
+    assert_eq!(failure.violation.inv, "INV-22");
+    assert!(failure.violation.detail.contains("GET(s) after the reopen"));
+    assert!(failure.step <= 1_400, "deadline at step {}", failure.step);
+}
+
+#[test]
+fn coincident_planned_crashes_each_get_a_reopen() {
+    let mut sc = aimed(5, 10);
+    sc.steps = 40;
+    let stats = toy_stats(&sc, 9).unwrap();
+    assert_eq!(stats.crashes, 5, "{stats:?}");
+    assert_eq!(stats.reopens, stats.crashes, "{stats:?}");
+}
+
+#[test]
+fn a_warm_crash_due_after_the_workload_still_strikes() {
+    let sc = Scenario {
+        steps: 40,
+        ckpt: Some(CkptModes {
+            shutdowns_min: 1,
+            shutdowns_max: 1,
+            warm_crash_pct: 100,
+            warm_crash_window: 1,
+            ..modes()
+        }),
+        ..base()
+    };
+    let stats = toy_stats(&sc, 39).unwrap();
+    assert_eq!(stats.clean_reopens, 1, "{stats:?}");
+    assert_eq!(stats.crashes, 1, "{stats:?}");
+    assert_eq!(stats.crash_after_warm, 1, "{stats:?}");
+}
+
+#[test]
+fn every_plan_in_the_drain_draws_and_accounts_for_its_aim() {
+    let mut sc = aimed(5, 800);
+    sc.steps = 600;
+    let stats = toy_stats(&sc, 0).unwrap();
+    assert_eq!(stats.crashes, 5, "{stats:?}");
+    assert_eq!(stats.aimed_crashes, stats.crashes, "{stats:?}");
+    assert_eq!(stats.aims_missed, stats.aimed_crashes, "{stats:?}");
+}
+
+#[test]
+fn short_workloads_finish_crashes_and_observations_across_300_seeds() {
+    let mut sc = aimed(5, 80);
+    sc.keys_min = 1;
+    sc.keys_per_class = 1;
+    sc.collide_tags = false;
+    let modes = sc.ckpt.as_mut().unwrap();
+    modes.shutdowns_min = 2;
+    modes.shutdowns_max = 3;
+    modes.warm_crash_pct = 100;
+    modes.warm_crash_window = 1;
+    let mut warm = 0;
+    let mut shutdowns = 0;
+    for seed in 0..300 {
+        sc.steps = 20 + (seed % 41) as u32;
+        let (mut r, shared) = runner(&sc, seed, Quirk::None, None);
+        r.run().unwrap_or_else(|f| panic!("seed {seed}: {f:?}"));
+        let st = r.stats();
+        // Warm crashes replace plans. Each crash must have its own reopening step.
+        assert_eq!(st.crashes, 5, "seed {seed}: {st:?}");
+        assert_eq!(st.aims_missed, st.crashes, "seed {seed}: {st:?}");
+        assert_eq!(st.reopens, st.crashes + st.shutdowns, "seed {seed}: {st:?}");
+        assert_eq!(shared.opened.get(), st.reopens + 1, "seed {seed}: {st:?}");
+        assert_eq!(st.crash_after_warm, st.clean_reopens, "seed {seed}: {st:?}");
+
+        let observed = shared.observed.borrow();
+        let reopens = &observed[1..];
+        // A warm crash can interrupt after the first GET. All other observations finish.
+        assert!(
+            reopens.iter().all(|n| matches!(n, 1 | 2)),
+            "seed {seed}: {observed:?}"
+        );
+        assert_eq!(
+            reopens.iter().filter(|&&n| n == 1).count(),
+            st.crash_after_warm as usize,
+            "seed {seed}: {observed:?}"
+        );
+        assert_eq!(reopens.last(), Some(&2), "seed {seed}: {observed:?}");
+        warm += st.crash_after_warm;
+        shutdowns += st.shutdowns;
+    }
+    assert!(warm > 0 && shutdowns > 0);
 }
