@@ -7,8 +7,8 @@ The design makes eight claims that can be measured. Each has a threshold written
 | ID | Claim | Threshold | Result |
 |---|---|---|---|
 | H1 | Index RAM per key | at most 13 bytes | **MET**, 12.87 bytes with 10 million keys |
-| H2 | SSD bytes written per client byte, cache class | at most 0.6 | stage 5 |
-| H3 | Cache space reclaimed by expiry instead of eviction | at least 70% | stage 5 |
+| H2 | SSD bytes written per client byte, cache class | at most 0.6 | **INCONCLUSIVE**, no public trace replayed yet |
+| H3 | Cache space reclaimed by expiry instead of eviction | at least 70% | **INCONCLUSIVE**, no public trace replayed yet |
 | H4 | Write amplification of the durable class at 75% full | at most 2 | stage 7 |
 | H5 | Throughput against RocksDB, data ten times RAM | at least 3 times | stage 9 |
 | H6 | p99 of a durable write against a bare sync | at most 2 times | stage 9 |

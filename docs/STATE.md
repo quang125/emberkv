@@ -7,7 +7,7 @@ This file is the only place that records "where we are". The agent edits it on t
 | Item | Value |
 |---|---|
 | Open stage | 5 |
-| Closed stage | 4 |
+| Closed stage | 5 |
 
 The "Open stage" cell holds the number of the stage just closed until the next stage is opened. The "Closed stage" cell holds the number of the most recently closed stage. When the two cells are equal, no stage is open. The spec status of a stage is on the first line of `docs/stages/stage-N.md`.
 
