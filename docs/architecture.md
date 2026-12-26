@@ -761,7 +761,7 @@ Reapplying a record that is already in the index is harmless: if the slot alread
 
 Read errors when replaying D0:
 
-- A read of a D0 segment is considered bad when `ReadDone` carries an error, or when the walk meets invalid data that is not an empty region: an invalid segment header that is not all 0 bytes, or a record that is invalid under `formats.md` section 6 where the bytes from its position to the end of the block are not all 0.
+- A D0 read is bad if `ReadDone` carries an error, a nonzero header fails to decode, the replay segment header fails any check in `formats.md` section 7.6 when opening from a checkpoint (even an all-zero header), or a record fails section 6 and the bytes from its position to the end of the block are not all 0.
 - A bad read is read again exactly once; the walk continues from that position with the new buffer. Each segment is reread at most once.
 - `ReadDone` still carries an error after the reread: `Fatal`. Data still invalid after the reread: handle it under the rule in `formats.md` section 7.6, as a record not accepted or a header that fails the check. A tear in the last batch is normal, so this case does not increase `err_corrupt`.
 - A sign of missing durable data (`formats.md` section 7.6, D-25): reread the segment that carries the sign if it has not been reread, and continue the walk from the end of its last accepted record. If the sign is still there, `Fatal`. At that point nothing has been written and there has been no `Trim`, so the rest of the log is intact on the disk.
