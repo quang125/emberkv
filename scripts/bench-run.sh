@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 # Run one benchmark configuration under the Stage 9 measurement protocol
 # (docs/stages/stage-9.md, T-9.2 acceptance 2 to 5):
 #
@@ -13,11 +13,11 @@
 #      read it again; refuse counters that go backwards or wrap.
 #   6. Repeat at least MIN_RUNS times and report median, min, max, and range.
 #
-# SAFETY: --dry-run is the default and only prints commands.
+# SAFETY: --dry-run is the default and only prints commands. A run without
+# --wipe is diagnostic and does not satisfy the preparation protocol.
 #
-# Test hooks (environment variables; default to live system paths):
-#   BENCH_PROC_ROOT  (default: /proc)
-#   BENCH_SYS_ROOT   (default: /sys)
+# Executions require live procfs and sysfs. The metadata collector has its own
+# read-only test hooks; inherited hook variables are rejected here.
 set -euo pipefail
 
 LC_ALL=C
@@ -43,9 +43,11 @@ readonly MIN_RUNS=3
 # Linux /sys/block/<drive>/stat field 7 ("sectors written") is always counted
 # in 512-byte sectors regardless of logical or physical sector size.
 readonly SECTOR_BYTES=512
+readonly MAX_SIGNED=9223372036854775807
 
-readonly PROC_ROOT="${BENCH_PROC_ROOT:-/proc}"
-readonly SYS_ROOT="${BENCH_SYS_ROOT:-/sys}"
+readonly SAFE_BIN=/usr/bin SAFE_SBIN=/usr/sbin
+readonly LIVE_PROC_ROOT=/proc LIVE_SYS_ROOT=/sys
+readonly PROC_ROOT="$LIVE_PROC_ROOT" SYS_ROOT="$LIVE_SYS_ROOT"
 
 # --- Defaults for CLI arguments ---
 RUN_NAME=""
@@ -54,7 +56,6 @@ MEM_LIMIT=""
 CGROUP_MODE="systemd"
 CGROUP_DIR=""
 RUNS="$MIN_RUNS"
-EXECUTE=0
 DRY_RUN=1
 WIPE_DEV=""
 CONFIRM_WIPE=""
@@ -93,13 +94,14 @@ Protocol options:
 Execution & safety options:
   --dry-run                       Print planned commands only (DEFAULT)
   --execute                       Actually execute the protocol
-  --wipe <device>                 Wipe whole block device before each run
-  --i-know-this-erases <device>   Must match --wipe <device> exactly (literal and canonical path)
+  --wipe <device>                 Wipe whole block device before each run (otherwise diagnostic only)
+  --i-know-this-erases <device>   Must match the --wipe argument exactly
   --prepare-mode <blkdiscard|mkfs|both>  Prepare step when wiping (default: both)
-  --fs <fstype>                   Filesystem for mkfs (default: ext4)
-  --mkfs-opts <opts>              Extra flags passed to mkfs.<fstype>
-  --mount-opts <opts>             Mount options (default: noatime)
-  --mount-point <dir>             Mount point (required when prepare-mode is mkfs or both with --wipe)
+  --fs <fstype>                   Filesystem for mkfs (ext4)
+  --mkfs-opts <opts>              Supported ext4 options: -q, -b, -i, -I, -m
+  --mount-opts <opts>             Allowed flags: noatime, relatime, strictatime, nodiratime,
+                                  discard, nodiscard, sync, async (default: noatime)
+  --mount-point <dir>             Mount point (required when prepare-mode is mkfs or both with --wipe, must already exist)
   -h, --help                      Show this help
 
 Stability rule (fixed constants):
@@ -133,29 +135,29 @@ json_escape() {
     s="${s//$'\n'/\\n}"
     s="${s//$'\r'/\\r}"
     s="${s//$'\t'/\\t}"
-    s="$(printf '%s' "$s" | tr -d '\001-\010\013\014\016-\037')"
+    s="$(printf '%s' "$s" | iconv -c -f UTF-8 -t UTF-8 | tr -d '\001-\007\013\016-\037')"
     printf '"%s"' "$s"
 }
 
-# Convert size string (e.g. 8G, 512M, 4096K, 8589934592) to integer bytes.
+# Compare nonnegative, normalized decimal strings without parsing as octal or float.
+decimal_le() {
+    ((${#1} < ${#2})) || { ((${#1} == ${#2})) && [[ "$1" == "$2" || "$1" < "$2" ]]; }
+}
+
 parse_size_bytes() {
-    local raw="$1"
-    if [[ "$raw" =~ ^[0-9]+$ ]] && ((raw > 0)); then
-        printf '%s' "$raw"
-        return 0
-    fi
-    if [[ "$raw" =~ ^([0-9]+)([KkMmGgTt])[Bb]?$ ]]; then
-        local num="${BASH_REMATCH[1]}" unit="${BASH_REMATCH[2]}" mult=1
-        case "$unit" in
-        K | k) mult=1024 ;;
-        M | m) mult=$((1024 * 1024)) ;;
-        G | g) mult=$((1024 * 1024 * 1024)) ;;
-        T | t) mult=$((1024 * 1024 * 1024 * 1024)) ;;
-        esac
-        awk -v n="$num" -v m="$mult" 'BEGIN { v = n * m; if (v <= 0) exit 1; printf "%.0f", v }'
-        return $?
-    fi
-    return 1
+    local raw="$1" num unit mult=1 ceiling
+    [[ "$raw" =~ ^0*([1-9][0-9]*)([KkMmGgTt][Bb]?)?$ ]] || return 1
+    num="${BASH_REMATCH[1]}"
+    unit="${BASH_REMATCH[2]}"
+    case "$unit" in
+        [Kk]*) mult=1024 ;;
+        [Mm]*) mult=$((1024 ** 2)) ;;
+        [Gg]*) mult=$((1024 ** 3)) ;;
+        [Tt]*) mult=$((1024 ** 4)) ;;
+    esac
+    ceiling=$((MAX_SIGNED / mult))
+    decimal_le "$num" "$ceiling" || return 1
+    printf '%s' "$((num * mult))"
 }
 
 # Return 0 if the STABLE_WINDOW_COUNT throughput values are stable within
@@ -179,7 +181,7 @@ is_stable_window() {
             if (n == 0) exit 1
             mean = sum / n
             if (mean <= 0) exit 1
-            if ((max - min) * 100 <= spread * mean + 1e-9) exit 0
+            if ((max - min) * 100 <= (spread + 1e-12) * mean) exit 0
             exit 1
         }
     ' "$@"
@@ -208,7 +210,7 @@ compute_stats() {
             } else {
                 med = (a[n / 2] + a[n / 2 + 1]) / 2
             }
-            printf "%.6g %.6g %.6g %.6g\n", med, min, max, range
+            printf "%.17g %.17g %.17g %.17g\n", med, min, max, range
         }
     '
 }
@@ -222,7 +224,14 @@ read_sectors_written() {
         return 1
     fi
     local val
-    val="$(awk '{ if (NF < 7) exit 1; print $7; exit }' "$stat_file")" || {
+    val="$(awk '
+        NR != 1 || NF < 11 { exit 1 }
+        {
+            for (i = 1; i <= NF; i++) if ($i !~ /^[0-9]+$/) exit 1
+            sectors = $7
+        }
+        END { if (sectors == "") exit 1; print sectors }
+    ' "$stat_file")" || {
         echo "bench-run: error: malformed stat file $stat_file" >&2
         return 1
     }
@@ -241,280 +250,392 @@ sector_delta_bytes() {
         echo "bench-run: error: invalid sector counter values: before=$before after=$after" >&2
         return 1
     fi
-    awk -v b="$before" -v a="$after" -v sb="$SECTOR_BYTES" '
-        BEGIN {
-            if (a + 0 < b + 0) {
-                exit 2
-            }
-            delta = (a + 0) - (b + 0)
-            printf "%.0f\n", delta * sb
-        }
-    ' || {
-        local rc=$?
-        if ((rc == 2)); then
-            echo "bench-run: error: drive stat sectors_written went backwards or wrapped ($before -> $after)" >&2
-        fi
+    [[ "$before" =~ ^0*([0-9]+)$ ]]
+    before="${BASH_REMATCH[1]}"
+    [[ "$after" =~ ^0*([0-9]+)$ ]]
+    after="${BASH_REMATCH[1]}"
+    if ! decimal_le "$before" "$after"; then
+        echo "bench-run: error: drive stat sectors_written went backwards or wrapped ($before -> $after)" >&2
         return 1
-    }
+    fi
+    # Subtract digit by digit so even a one-sector change above 2^53 is exact.
+    local i j digit sub borrow=0 delta=""
+    j=$(("${#before}" - 1))
+    for ((i = ${#after} - 1; i >= 0; i--)); do
+        sub=0
+        if ((j >= 0)); then
+            sub="${before:j:1}"
+            j=$((j - 1))
+        fi
+        digit=$((${after:i:1} - sub - borrow))
+        borrow=0
+        if ((digit < 0)); then
+            digit=$((digit + 10))
+            borrow=1
+        fi
+        delta="$digit$delta"
+    done
+    [[ "$delta" =~ ^0*([0-9]+)$ ]]
+    delta="${BASH_REMATCH[1]}"
+    if ! decimal_le "$delta" "$((MAX_SIGNED / SECTOR_BYTES))"; then
+        echo "bench-run: error: byte delta exceeds supported integer range" >&2
+        return 1
+    fi
+    printf '%s
+' "$((delta * SECTOR_BYTES))"
+}
+
+compute_byte_stats() {
+    local ordered count min max lo hi mid
+    ordered="$(printf '%s
+' "$@" | sort -n)" || return 1
+    local values=()
+    mapfile -t values <<<"$ordered"
+    count="${#values[@]}"
+    min="${values[0]}"
+    max="${values[count-1]}"
+    lo="${values[(count-1)/2]}"
+    hi="${values[count/2]}"
+    mid=$((lo + (hi - lo) / 2))
+    if (((hi - lo) % 2)); then mid+=.5; fi
+    printf '%s %s %s %s
+' "$mid" "$min" "$max" "$((max - min))"
 }
 
 # Extract a metric (e.g. ops_per_s) from command output.
 extract_metric() {
     local text="$1" key="$2"
     local val
-    val="$(printf '%s\n' "$text" | awk -F= -v k="$key" '$1 == k { print $2 }' | tail -n1)"
-    val="$(trim "$val")"
-    if [[ -z "$val" && "$key" == "ops_per_s" ]]; then
-        # Accept a bare numeric last line as throughput if ops_per_s= is absent.
-        val="$(printf '%s\n' "$text" | awk 'NF == 1 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ { v = $1 } END { print v }')"
-        val="$(trim "$val")"
-    fi
-    printf '%s' "$val"
+    val="$(awk -v k="$key" '
+        BEGIN { prefix = k "=" }
+        index($0, prefix) == 1 { found = 1; value = substr($0, length(prefix) + 1); next }
+        NF == 1 && $1 ~ /^[0-9]+(\.[0-9]+)?$/ { fallback = $1 }
+        END {
+            if (found) print value
+            else if (k == "ops_per_s") print fallback
+        }
+    ' <<<"$text")" || return 1
+    trim "$val"
 }
 
-# Canonicalize a path if readlink is available.
-canon_path() {
-    local p="$1"
-    if command -v readlink >/dev/null 2>&1; then
-        readlink -f -- "$p" 2>/dev/null || printf '%s' "$p"
-    else
-        printf '%s' "$p"
-    fi
+# The destructive path only uses these installed tools, with an empty environment.
+# Bash -p prevents startup files and exported functions from running in this script.
+clean_exec() (
+    exec -c "$@"
+)
+
+canonical_path() {
+    local path
+    path="$(clean_exec "$SAFE_BIN/readlink" -e -- "$1" && printf '.')" || return 1
+    path="${path%$'\n.'}"
+    [[ "$path" != *$'\n'* ]] || return 1
+    printf '%s' "$path"
 }
 
-# Return 0 if needle is present in newline-separated haystack lines.
-in_list() {
-    local needle="$1" list="$2" line
-    while IFS= read -r line; do
-        if [[ -n "$line" && "$line" == "$needle" ]]; then
-            return 0
-        fi
-    done <<<"$list"
-    return 1
+wipe_refusal() {
+    die "refusing to wipe $WIPE_DEV: $*"
 }
 
-# Collect device, all partitions, and all sysfs holders into stdout (one per line).
-collect_device_tree() {
-    local dev="$1"
-    local canon_dev="$2"
-    local base_name="${canon_dev##*/}"
+block_id() {
+    local info
+    info="$(clean_exec "$SAFE_BIN/stat" -Lc '%F:%Hr:%Lr' -- "$1")" || return 1
+    [[ "$info" =~ ^block\ special\ file:([0-9]+:[0-9]+)$ ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}"
+}
 
-    local nodes=""
-    local seen_names=""
-    local queue=("$base_name")
+sys_entry() {
+    local entry
+    entry="$(canonical_path "$SYS_ROOT/dev/block/$1")" || return 1
+    [[ "$entry" == "$SYS_ROOT"/devices/* ]] || return 1
+    printf '%s' "$entry"
+}
 
-    # Add lsblk descendants (partitions, dm/lvm/crypt holders, etc.).
-    local lsblk_out=""
-    if ! lsblk_out="$(lsblk -nr -o KNAME,PATH -- "$canon_dev" 2>/dev/null)"; then
-        die "refusing to wipe $dev: lsblk failed while inspecting device tree"
-    fi
+# Linux encodes these four characters in mountinfo and /proc/swaps paths.
+decode_proc_path() {
+    local path="$1"
+    path="${path//\\040/ }"
+    path="${path//\\011/$'\t'}"
+    path="${path//\\012/$'\n'}"
+    path="${path//\\134/\\}"
+    printf '%s.' "$path"
+}
 
-    local kname path
-    while read -r kname path; do
-        [[ -z "$kname" ]] && continue
-        if [[ -z "$path" ]]; then
-            path="/dev/$kname"
-        fi
-        if ! in_list "$kname" "$seen_names"; then
-            seen_names+="$kname"$'\n'
-            queue+=("$kname")
-        fi
-        nodes+="$kname $path"$'\n'
-    done <<<"$lsblk_out"
+# Include partitions and recursive holders in mount and swap checks.
+# An active mapping or array also blocks a wipe by itself.
+collect_wipe_ids() {
+    local -A seen=()
+    local queue=("$WIPE_SYS") entry id children name child holders
+    local index=0
+    WIPE_IDS=""
+    WIPE_HOLDER=""
+    while ((index < ${#queue[@]})); do
+        entry="${queue[index]}"
+        index=$((index + 1))
+        IFS= read -r id <"$entry/dev" || wipe_refusal "cannot read $entry/dev"
+        [[ "$id" =~ ^[0-9]+:[0-9]+$ ]] || wipe_refusal "invalid device number in $entry/dev"
+        [[ -z "${seen[$id]+yes}" ]] || continue
+        seen[$id]=1
+        WIPE_IDS+="$id"$'\n'
 
-    # Also walk sysfs holders recursively in case lsblk misses a holder.
-    local idx=0 cur holder hname hdir
-    while ((idx < ${#queue[@]})); do
-        cur="${queue[$idx]}"
-        idx=$((idx + 1))
-        shopt -s nullglob
-        for hdir in "$SYS_ROOT/block/$cur/holders"/* "$SYS_ROOT/block/"*"/$cur/holders"/*; do
-            [[ -e "$hdir" ]] || continue
-            hname="${hdir##*/}"
-            if ! in_list "$hname" "$seen_names"; then
-                seen_names+="$hname"$'\n'
-                queue+=("$hname")
-                nodes+="$hname /dev/$hname"$'\n'
+        children="$(clean_exec "$SAFE_BIN/ls" -1A -- "$entry")" ||
+            wipe_refusal "cannot enumerate partitions of $entry"
+        while IFS= read -r name; do
+            [[ -n "$name" ]] || continue
+            child="$entry/$name"
+            if [[ -d "$child" && ! -L "$child" ]]; then
+                [[ -r "$child" && -x "$child" ]] || wipe_refusal "cannot inspect $child"
+                if [[ -e "$child/partition" ]]; then
+                    queue+=("$child")
+                fi
             fi
-        done
-        shopt -u nullglob
+        done <<<"$children"
+
+        holders="$(clean_exec "$SAFE_BIN/ls" -1A -- "$entry/holders")" ||
+            wipe_refusal "cannot read holders of $entry"
+        while IFS= read -r name; do
+            [[ -n "$name" ]] || continue
+            child="$(canonical_path "$entry/holders/$name")" ||
+                wipe_refusal "cannot resolve holder $name"
+            [[ "$child" == "$SYS_ROOT"/devices/* ]] || wipe_refusal "invalid holder $name"
+            WIPE_HOLDER="$name"
+            queue+=("$child")
+        done <<<"$holders"
     done
-
-    printf '%s' "$nodes"
 }
 
-# Check all wipe safety refusals. Exits non-zero on ANY unsafe or unreadable state.
+path_ids() {
+    local info
+    info="$(clean_exec "$SAFE_BIN/stat" -Lc '%Hd:%Ld %F:%Hr:%Lr' -- "$1")" || return 1
+    [[ "$info" =~ ^([0-9]+:[0-9]+)\ .+:([0-9]+:[0-9]+)$ ]] || return 1
+    printf '%s\n%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+}
+
+check_mounts() {
+    local snapshot="$1" local_view="$2" line id parent dev root target fs src opts path
+    local has_root=0
+    while IFS= read -r line; do
+        [[ "$line" == *' - '* ]] || wipe_refusal "malformed mountinfo"
+        IFS=' ' read -r id parent dev root target _ <<<"${line%% - *}"
+        IFS=' ' read -r fs src opts <<<"${line#* - }"
+        [[ "$id" =~ ^[0-9]+$ && "$parent" =~ ^[0-9]+$ && "$dev" =~ ^[0-9]+:[0-9]+$ &&
+           "$root" == /* && "$target" == /* && -n "$fs" && -n "$src" && -n "$opts" ]] ||
+            wipe_refusal "malformed mountinfo"
+        [[ "$target" != / ]] || has_root=1
+        if [[ $'\n'$WIPE_IDS$'\n' == *$'\n'"$dev"$'\n'* ]]; then
+            if [[ "$target" == / ]]; then
+                wipe_refusal "a device in the wipe tree holds the root filesystem"
+            fi
+            wipe_refusal "a device in the wipe tree is mounted at $target"
+        fi
+
+        path="$(decode_proc_path "$target")"
+        if ((local_view)) && [[ "${path%.}" == "$MOUNT_PATH" ]]; then
+            [[ -z "$MOUNT_AT_POINT" ]] || wipe_refusal "stacked mounts at the mount point"
+            MOUNT_AT_POINT="$id $dev"
+        fi
+
+        # Btrfs and some other filesystems report an anonymous device number.
+        # Check Btrfs membership separately. Refuse unknown anonymous backings.
+        if [[ "$fs" == btrfs ]]; then
+            check_btrfs_devices
+        elif [[ "$dev" == 0:* ]]; then
+            case "$fs" in
+                autofs|bpf|cgroup|cgroup2|configfs|debugfs|devpts|devtmpfs|efivarfs|fusectl|hugetlbfs|mqueue|nsfs|proc|pstore|ramfs|rpc_pipefs|securityfs|selinuxfs|sysfs|tmpfs|tracefs) ;;
+                *)
+                    wipe_refusal "cannot establish backing devices for $fs mounted at $target"
+                    ;;
+            esac
+        fi
+    done <<<"$snapshot"
+    ((has_root)) || wipe_refusal "root filesystem missing from mountinfo"
+}
+
+# Kernel threads and zombies have no mount namespace to inspect. The comm
+# field of /proc/.../stat can contain spaces and parentheses.
+task_has_no_mount_namespace() {
+    local line state flags
+    line="$(clean_exec "$SAFE_BIN/cat" -- "$1/stat")" || return 1
+    [[ "$line" == *') '* ]] || return 1
+    IFS=' ' read -r state _ _ _ _ _ flags _ <<<"${line##*) }"
+    if [[ "$state" == Z || "$state" == X ]]; then
+        return 0
+    fi
+    [[ "$flags" =~ ^[0-9]{1,10}$ ]] && (((10#$flags & 0x00200000) != 0))
+}
+
+# Check other live mount namespaces visible through procfs as well as our own.
+# A disappearing task is harmless; a live task we cannot inspect is ambiguous.
+check_other_mount_namespaces() {
+    local task ns snapshot
+    local -A scanned=()
+    for task in "$PROC_ROOT"/[1-9]*/task/[1-9]*; do
+        [[ -d "$task" ]] || continue
+        [[ ! "$task/ns/mnt" -ef "$PROC_ROOT/self/ns/mnt" ]] || continue
+        if ! ns="$(clean_exec "$SAFE_BIN/readlink" -- "$task/ns/mnt")"; then
+            if [[ -d "$task" ]] && ! task_has_no_mount_namespace "$task"; then
+                wipe_refusal "cannot identify mount namespace of task ${task##*/}"
+            fi
+            continue
+        fi
+        [[ "$ns" =~ ^mnt:\[[0-9]+\]$ ]] || wipe_refusal "invalid mount namespace for task ${task##*/}"
+        [[ -z "${scanned[$ns]+yes}" ]] || continue
+        if ! snapshot="$(clean_exec "$SAFE_BIN/cat" -- "$task/mountinfo")"; then
+            [[ ! -d "$task" ]] || wipe_refusal "cannot read mountinfo of task ${task##*/}"
+            continue
+        fi
+        # Verify the task did not switch namespaces while its snapshot was read.
+        [[ "$(clean_exec "$SAFE_BIN/readlink" -- "$task/ns/mnt")" == "$ns" ]] ||
+            wipe_refusal "mount namespace changed during inspection"
+        check_mounts "$snapshot" 0
+        scanned[$ns]=1
+    done
+}
+
+check_btrfs_devices() {
+    local fs dev id found=0
+    [[ -r "$SYS_ROOT/fs/btrfs" && -x "$SYS_ROOT/fs/btrfs" ]] ||
+        wipe_refusal "cannot read Btrfs mount membership"
+    for fs in "$SYS_ROOT"/fs/btrfs/*/devices; do
+        [[ -d "$fs" ]] || continue
+        [[ -r "$fs" && -x "$fs" ]] || wipe_refusal "cannot read Btrfs mount membership"
+        for dev in "$fs"/*; do
+            [[ -L "$dev" ]] || wipe_refusal "cannot resolve Btrfs devices"
+            IFS= read -r id <"$dev/dev" || wipe_refusal "cannot read Btrfs device number"
+            [[ "$id" =~ ^[0-9]+:[0-9]+$ ]] || wipe_refusal "invalid Btrfs device number"
+            if [[ $'\n'$WIPE_IDS$'\n' == *$'\n'"$id"$'\n'* ]]; then
+                wipe_refusal "a device in the wipe tree belongs to a mounted Btrfs filesystem"
+            fi
+            found=1
+        done
+    done
+    ((found)) || wipe_refusal "no devices found for mounted Btrfs"
+}
+
+check_swaps_and_loops() {
+    local snapshot source type size used priority extra path ids id entries name backing
+    snapshot="$(clean_exec "$SAFE_BIN/cat" -- "$PROC_ROOT/swaps")" || wipe_refusal "cannot read swaps"
+    [[ "${snapshot%%$'\n'*}" =~ ^Filename[[:space:]]+Type[[:space:]]+Size[[:space:]]+Used[[:space:]]+Priority[[:space:]]*$ ]] ||
+        wipe_refusal "malformed swaps header"
+    if [[ "$snapshot" == *$'\n'* ]]; then
+        while IFS=$' \t' read -r source type size used priority extra; do
+            [[ "$source" == /* && ( "$type" == partition || "$type" == file ) &&
+               "$size" =~ ^[0-9]+$ && "$used" =~ ^[0-9]+$ && "$priority" =~ ^-?[0-9]+$ && -z "$extra" ]] ||
+                wipe_refusal "malformed swaps entry"
+            path="$(decode_proc_path "$source")"
+            ids="$(path_ids "${path%.}")" || wipe_refusal "cannot identify active swap source $source"
+            while IFS= read -r id; do
+                if [[ $'\n'$WIPE_IDS$'\n' == *$'\n'"$id"$'\n'* ]]; then
+                    wipe_refusal "active swap uses a device in the wipe tree"
+                fi
+            done <<<"$ids"
+        done <<<"${snapshot#*$'\n'}"
+    fi
+
+    entries="$(clean_exec "$SAFE_BIN/ls" -1A -- "$SYS_ROOT/block")" || wipe_refusal "cannot enumerate loop devices"
+    while IFS= read -r name; do
+        [[ "$name" =~ ^loop[0-9]+$ ]] || continue
+        path="$SYS_ROOT/block/$name"
+        [[ -d "$path" && -r "$path" && -x "$path" ]] || wipe_refusal "cannot inspect loop device $name"
+        [[ -e "$path/loop" ]] || continue
+        backing="$(clean_exec "$SAFE_BIN/cat" -- "$path/loop/backing_file" && printf '.')" ||
+            wipe_refusal "cannot read backing file for $name"
+        backing="${backing%$'\n.'}"
+        [[ "$backing" == /* ]] || wipe_refusal "invalid backing file for $name"
+        ids="$(path_ids "$backing")" || wipe_refusal "cannot identify backing device for $name"
+        while IFS= read -r id; do
+            if [[ $'\n'$WIPE_IDS$'\n' == *$'\n'"$id"$'\n'* ]]; then
+                wipe_refusal "$name uses a device in the wipe tree"
+            fi
+        done <<<"$ids"
+    done <<<"$entries"
+}
+
+check_wipe_identity() {
+    local path id node entry diskseq drive_id
+    path="$(canonical_path "$WIPE_DEV")" || wipe_refusal "cannot resolve wipe device"
+    [[ "$path" == "$WIPE_PATH" ]] || wipe_refusal "wipe path changed"
+    id="$(block_id "$path")" || wipe_refusal "cannot identify wipe path"
+    [[ "$id" == "$WIPE_ID" ]] || wipe_refusal "wipe device number changed"
+    id="$(block_id "$WIPE_FD_PATH")" || wipe_refusal "cannot identify opened device"
+    [[ "$id" == "$WIPE_ID" ]] || wipe_refusal "opened device number changed"
+    node="$(clean_exec "$SAFE_BIN/stat" -Lc '%d:%i' -- "$path")" ||
+        wipe_refusal "cannot identify wipe device node"
+    [[ "$node" == "$WIPE_NODE" ]] || wipe_refusal "wipe device node changed"
+    node="$(clean_exec "$SAFE_BIN/stat" -Lc '%d:%i' -- "$WIPE_FD_PATH")" ||
+        wipe_refusal "cannot identify opened device node"
+    [[ "$node" == "$WIPE_NODE" ]] || wipe_refusal "opened device node changed"
+    drive_id="$(block_id "$DRIVE")" || wipe_refusal "cannot identify --drive"
+    [[ "$drive_id" == "$WIPE_ID" ]] || wipe_refusal "--drive and --wipe identify different devices"
+    entry="$(sys_entry "$id")" || wipe_refusal "cannot resolve opened device in sysfs"
+    [[ "$entry" == "$WIPE_SYS" ]] || wipe_refusal "sysfs device changed"
+    IFS= read -r diskseq <"$entry/diskseq" || wipe_refusal "cannot read disk sequence number"
+    [[ "$diskseq" == "$WIPE_DISKSEQ" ]] || wipe_refusal "disk sequence number changed"
+}
+
 check_wipe_safety() {
-    local dev="$1"
-    local confirm="$2"
+    local snapshot
+    check_wipe_identity
+    collect_wipe_ids
+    [[ "${WIPE_IDS%%$'\n'*}" == "$WIPE_ID" ]] || wipe_refusal "sysfs device number changed"
+    snapshot="$(clean_exec "$SAFE_BIN/cat" -- "$PROC_ROOT/self/mountinfo")" ||
+        wipe_refusal "cannot read mountinfo"
+    MOUNT_AT_POINT=""
+    check_mounts "$snapshot" 1
+    check_other_mount_namespaces
+    check_swaps_and_loops
+    [[ -z "$WIPE_HOLDER" ]] || wipe_refusal "a device in the wipe tree has active holder $WIPE_HOLDER"
+    check_wipe_identity
+}
 
-    # 1. Explicit confirmation must match both literally and canonically.
-    if [[ -z "$confirm" ]]; then
-        die "refusing to wipe $dev: missing --i-know-this-erases <same device>"
+open_wipe_device() {
+    local type
+    [[ -n "$CONFIRM_WIPE" ]] || wipe_refusal "missing --i-know-this-erases <same device>"
+    [[ "$CONFIRM_WIPE" == "$WIPE_DEV" ]] || wipe_refusal "confirmation does not match --wipe"
+    [[ "$(clean_exec "$SAFE_BIN/stat" -fc %T -- "$PROC_ROOT")" == proc &&
+       "$(clean_exec "$SAFE_BIN/stat" -fc %T -- "$SYS_ROOT")" == sysfs ]] ||
+        wipe_refusal "live procfs and sysfs are required"
+    [[ "$PROC_ROOT/self/ns/mnt" -ef "$PROC_ROOT/1/ns/mnt" ]] ||
+        wipe_refusal "cannot establish the same mount namespace as PID 1"
+
+    WIPE_PATH="$(canonical_path "$WIPE_DEV")" || wipe_refusal "cannot resolve wipe device"
+    WIPE_NODE="$(clean_exec "$SAFE_BIN/stat" -Lc '%d:%i' -- "$WIPE_PATH")" ||
+        wipe_refusal "cannot identify wipe device node"
+    WIPE_ID="$(block_id "$WIPE_PATH")" || wipe_refusal "not a block device"
+    WIPE_SYS="$(sys_entry "$WIPE_ID")" || wipe_refusal "cannot resolve wipe device in sysfs"
+    type="$(clean_exec "$SAFE_BIN/lsblk" -dnro TYPE,MAJ:MIN -- "$WIPE_PATH")" ||
+        wipe_refusal "lsblk failed while checking device type"
+    [[ "$type" == "disk $WIPE_ID" && ! -e "$WIPE_SYS/partition" ]] ||
+        wipe_refusal "not a whole block device"
+    IFS= read -r WIPE_DISKSEQ <"$WIPE_SYS/diskseq" || wipe_refusal "cannot read disk sequence number"
+    [[ "$WIPE_DISKSEQ" =~ ^[0-9]+$ ]] || wipe_refusal "invalid disk sequence number"
+    exec {WIPE_FD}<"$WIPE_PATH" || wipe_refusal "cannot open wipe device"
+    WIPE_FD_PATH="$PROC_ROOT/$$/fd/$WIPE_FD"
+
+    DRIVE_NAME="${WIPE_SYS##*/}"
+    MOUNT_PATH=""
+    if [[ "$PREPARE_MODE" != blkdiscard ]]; then
+        MOUNT_PATH="$(canonical_path "$MOUNT_POINT")" || wipe_refusal "cannot resolve mount point"
+        [[ -d "$MOUNT_PATH" && "$MOUNT_PATH" != / ]] || wipe_refusal "invalid mount point"
+        # These options cannot select another device, invoke a helper, or force a wipe.
+        [[ "$FS_TYPE" == ext4 ]] || wipe_refusal "supported wipe filesystem is ext4"
+        [[ "$MOUNT_OPTS" =~ ^(noatime|relatime|strictatime|nodiratime|discard|nodiscard|sync|async)(,(noatime|relatime|strictatime|nodiratime|discard|nodiscard|sync|async))*$ ]] ||
+            wipe_refusal "unsupported mount options"
+        [[ "$MKFS_OPTS" != *$'\n'* ]] || wipe_refusal "unsupported mkfs options"
+        IFS=$' \t' read -r -a MKFS_ARGS <<<"$MKFS_OPTS"
+        local i=0
+        while ((i < ${#MKFS_ARGS[@]})); do
+            case "${MKFS_ARGS[i]}" in
+                -q) i=$((i + 1)) ;;
+                -b|-i|-I|-m)
+                    [[ "${MKFS_ARGS[i+1]:-}" =~ ^[0-9]+$ ]] || wipe_refusal "invalid mkfs option value"
+                    i=$((i + 2))
+                    ;;
+                *) wipe_refusal "unsupported mkfs option: ${MKFS_ARGS[i]}" ;;
+            esac
+        done
     fi
-    if [[ "$confirm" != "$dev" ]]; then
-        die "refusing to wipe $dev: --i-know-this-erases '$confirm' does not match --wipe '$dev'"
-    fi
-    local canon_dev canon_confirm
-    canon_dev="$(canon_path "$dev")"
-    canon_confirm="$(canon_path "$confirm")"
-    if [[ "$canon_dev" != "$canon_confirm" ]]; then
-        die "refusing to wipe $dev: canonical paths differ ('$canon_dev' vs '$canon_confirm')"
-    fi
-
-    # 2. Must be a whole block device (not a regular file, char dev, partition, dm, loop, etc.).
-    local ftype=""
-    if ! ftype="$(stat -c '%F' -- "$canon_dev" 2>/dev/null)"; then
-        die "refusing to wipe $dev: stat failed on $canon_dev"
-    fi
-    ftype="$(trim "$ftype")"
-    if [[ "$ftype" != "block special file" ]]; then
-        die "refusing to wipe $dev: not a block device (stat type: '$ftype')"
-    fi
-
-    local dev_type="" pkname=""
-    if ! dev_type="$(lsblk -dn -o TYPE -- "$canon_dev" 2>/dev/null)"; then
-        die "refusing to wipe $dev: lsblk failed while checking device type"
-    fi
-    dev_type="$(trim "$(printf '%s\n' "$dev_type" | head -n1)")"
-    if [[ "$dev_type" != "disk" ]]; then
-        die "refusing to wipe $dev: not a whole block device (lsblk TYPE='$dev_type')"
-    fi
-
-    if ! pkname="$(lsblk -dn -o PKNAME -- "$canon_dev" 2>/dev/null)"; then
-        die "refusing to wipe $dev: lsblk failed while checking parent device"
-    fi
-    pkname="$(trim "$(printf '%s\n' "$pkname" | head -n1)")"
-    if [[ -n "$pkname" ]]; then
-        die "refusing to wipe $dev: has parent device '$pkname' (not a whole block device)"
-    fi
-
-    # 3. Collect device, all partitions, and all holders.
-    local tree
-    tree="$(collect_device_tree "$dev" "$canon_dev")"
-    if [[ -z "$tree" ]]; then
-        die "refusing to wipe $dev: empty device tree from lsblk"
-    fi
-
-    local node_paths="" node_knames=""
-    local k p cp
-    while read -r k p; do
-        [[ -z "$k" ]] && continue
-        cp="$(canon_path "$p")"
-        node_knames+="$k"$'\n'
-        node_paths+="$p"$'\n'
-        if [[ "$cp" != "$p" ]]; then
-            node_paths+="$cp"$'\n'
-        fi
-    done <<<"$tree"
-
-    matches_tree() {
-        local candidate="$1"
-        [[ -n "$candidate" ]] || return 1
-        candidate="${candidate%%\[*}"
-        local cc base
-        cc="$(canon_path "$candidate")"
-        base="${cc##*/}"
-        if in_list "$candidate" "$node_paths" || in_list "$cc" "$node_paths" || in_list "$base" "$node_knames"; then
-            return 0
-        fi
-        return 1
-    }
-
-    # 4. Require readable /proc/mounts and /proc/swaps (fail closed).
-    local mounts_file="$PROC_ROOT/mounts"
-    local swaps_file="$PROC_ROOT/swaps"
-    if [[ ! -r "$mounts_file" ]]; then
-        die "refusing to wipe $dev: cannot read $mounts_file"
-    fi
-    if [[ ! -r "$swaps_file" ]]; then
-        die "refusing to wipe $dev: cannot read $swaps_file"
-    fi
-
-    # 5. Check root filesystem (/) first for a clear message.
-    local root_src=""
-    if command -v findmnt >/dev/null 2>&1; then
-        root_src="$(findmnt -rn -o SOURCE / 2>/dev/null | head -n1 || true)"
-        root_src="$(trim "$root_src")"
-        if [[ -n "$root_src" ]] && matches_tree "$root_src"; then
-            die "refusing to wipe $dev: device, partition, or holder '$root_src' holds the root filesystem (/)"
-        fi
-    fi
-    local m_src m_tgt _rest
-    while read -r m_src m_tgt _rest; do
-        if [[ "$m_tgt" == "/" ]] && matches_tree "$m_src"; then
-            die "refusing to wipe $dev: device, partition, or holder '$m_src' holds the root filesystem (/)"
-        fi
-    done <"$mounts_file"
-
-    # Also check lsblk mountpoints for root or [SWAP].
-    local lsblk_mp=""
-    if ! lsblk_mp="$(lsblk -nr -o PATH,MOUNTPOINT -- "$canon_dev" 2>/dev/null)"; then
-        die "refusing to wipe $dev: lsblk failed while checking mountpoints"
-    fi
-    local mp_dev mp_tgt
-    while read -r mp_dev mp_tgt; do
-        [[ -z "$mp_tgt" ]] && continue
-        if [[ "$mp_tgt" == "/" ]]; then
-            die "refusing to wipe $dev: '$mp_dev' holds the root filesystem (/)"
-        fi
-    done <<<"$lsblk_mp"
-
-    # 6. Check swap (/proc/swaps, swapon, and lsblk [SWAP]).
-    local sw_dev _sw_rest
-    while read -r sw_dev _sw_rest; do
-        [[ "$sw_dev" == "Filename" || -z "$sw_dev" ]] && continue
-        if matches_tree "$sw_dev"; then
-            die "refusing to wipe $dev: device, partition, or holder '$sw_dev' is active swap"
-        fi
-    done <"$swaps_file"
-
-    if command -v swapon >/dev/null 2>&1; then
-        local sw_out=""
-        sw_out="$(swapon --show=NAME --noheadings 2>/dev/null || true)"
-        while IFS= read -r sw_dev; do
-            sw_dev="$(trim "$sw_dev")"
-            [[ -z "$sw_dev" ]] && continue
-            if matches_tree "$sw_dev"; then
-                die "refusing to wipe $dev: device, partition, or holder '$sw_dev' is active swap"
-            fi
-        done <<<"$sw_out"
-    fi
-
-    while read -r mp_dev mp_tgt; do
-        [[ -z "$mp_tgt" ]] && continue
-        if [[ "$mp_tgt" == "[SWAP]" ]]; then
-            die "refusing to wipe $dev: '$mp_dev' is active swap"
-        fi
-    done <<<"$lsblk_mp"
-
-    # 7. Check any mount (device, partition, or holder).
-    if command -v findmnt >/dev/null 2>&1; then
-        local fm_all=""
-        if ! fm_all="$(findmnt -rn -o SOURCE,TARGET 2>/dev/null)"; then
-            die "refusing to wipe $dev: findmnt failed while checking mounted filesystems"
-        fi
-        while read -r m_src m_tgt; do
-            [[ -z "$m_src" ]] && continue
-            if matches_tree "$m_src"; then
-                die "refusing to wipe $dev: device, partition, or holder '$m_src' is mounted at '$m_tgt'"
-            fi
-        done <<<"$fm_all"
-    fi
-
-    while read -r m_src m_tgt _rest; do
-        [[ -z "$m_src" ]] && continue
-        if matches_tree "$m_src"; then
-            die "refusing to wipe $dev: device, partition, or holder '$m_src' is mounted at '$m_tgt'"
-        fi
-    done <"$mounts_file"
-
-    while read -r mp_dev mp_tgt; do
-        [[ -z "$mp_tgt" ]] && continue
-        die "refusing to wipe $dev: '$mp_dev' is mounted at '$mp_tgt'"
-    done <<<"$lsblk_mp"
-
-    return 0
+    check_wipe_safety
+    [[ -z "$MOUNT_AT_POINT" ]] || wipe_refusal "mount point is already mounted"
 }
 
 # Print a command array safely for dry-run and logs.
@@ -526,30 +647,105 @@ format_cmd() {
     printf '%s' "${out% }"
 }
 
-# Execute a command string inside the configured cgroup v2 memory limit.
+# Hold one cgroup for load, all warm-up windows, and measurement. Destroying
+# the scope between phases can reparent the cache charges before measurement.
 run_in_cgroup() {
-    local cmd="$1"
-    if [[ "$CGROUP_MODE" == "systemd" ]]; then
-        systemd-run --scope -p "MemoryMax=$MEM_LIMIT_BYTES" -p "MemorySwapMax=0" -- bash -c "$cmd"
+    local script="$1" run_idx="$2"
+    local args=("$run_idx" "$OUT_DIR" "$SYS_ROOT" "$PROC_ROOT" "$DRIVE_NAME"
+        "$LOAD_CMD" "$WARMUP_CMD" "$MEASURE_CMD" "$WARMUP_MAX_WINDOWS" "$MEM_LIMIT_BYTES" "$CGROUP_DIR")
+    if [[ "$CGROUP_MODE" == systemd ]]; then
+        "$SAFE_BIN/systemd-run" --scope -p "MemoryMax=$MEM_LIMIT_BYTES" -p "MemorySwapMax=0" -- \
+            /bin/bash -peuo pipefail -c "$script" bench-run-worker "${args[@]}"
     else
-        if [[ ! -d "$CGROUP_DIR" ]]; then
-            die "cgroup directory does not exist: $CGROUP_DIR"
-        fi
-        if [[ ! -e "$CGROUP_DIR/memory.max" ]]; then
-            die "cgroup v2 memory.max not found in $CGROUP_DIR"
-        fi
-        printf '%s\n' "$MEM_LIMIT_BYTES" >"$CGROUP_DIR/memory.max" \
-            || die "failed to write memory.max in $CGROUP_DIR"
-        if [[ -e "$CGROUP_DIR/memory.swap.max" ]]; then
-            printf '0\n' >"$CGROUP_DIR/memory.swap.max" \
-                || die "failed to write memory.swap.max in $CGROUP_DIR"
-        fi
+        local members
+        members="$(clean_exec "$SAFE_BIN/cat" -- "$CGROUP_DIR/cgroup.procs")" || die "cannot read cgroup.procs"
+        [[ -z "$members" ]] || die "cgroup already contains processes"
+        printf '%s\n' "$MEM_LIMIT_BYTES" >"$CGROUP_DIR/memory.max" || die "cannot set memory.max"
+        printf '0\n' >"$CGROUP_DIR/memory.swap.max" || die "cannot set memory.swap.max"
         (
-            printf '%s\n' "$BASHPID" >"$CGROUP_DIR/cgroup.procs" \
-                || { echo "bench-run: error: failed to write cgroup.procs in $CGROUP_DIR" >&2; exit 1; }
-            exec bash -c "$cmd"
+            printf '%s\n' "$BASHPID" >"$CGROUP_DIR/cgroup.procs" || die "cannot enter cgroup"
+            exec /bin/bash -peuo pipefail -c "$script" bench-run-worker "${args[@]}"
         )
     fi
+}
+
+check_cgroup() {
+    local root="$SYS_ROOT/fs/cgroup"
+    [[ "$(clean_exec "$SAFE_BIN/stat" -fc %T -- "$root")" == cgroup2fs ]] || die "cgroup v2 is required"
+    if [[ "$CGROUP_MODE" == dir ]]; then
+        CGROUP_DIR="$(canonical_path "$CGROUP_DIR")" || die "cannot resolve cgroup directory"
+        [[ "$(clean_exec "$SAFE_BIN/stat" -fc %T -- "$CGROUP_DIR")" == cgroup2fs &&
+           -w "$CGROUP_DIR/memory.max" && -w "$CGROUP_DIR/memory.swap.max" &&
+           -w "$CGROUP_DIR/cgroup.procs" ]] || die "a writable cgroup v2 memory leaf is required"
+        # The kernel rejects processes in non-leaf domain cgroups with active controllers.
+        local child
+        for child in "$CGROUP_DIR"/*/cgroup.procs; do
+            [[ ! -e "$child" ]] || die "cgroup must have no child cgroups"
+        done
+    else
+        [[ -x "$SAFE_BIN/systemd-run" ]] || die "systemd-run is unavailable"
+    fi
+}
+
+verify_worker_cgroup() {
+    local membership root limit swap
+    IFS= read -r membership <"$PROC_ROOT/self/cgroup" || die "cannot read cgroup membership"
+    [[ "$membership" == 0::/* && "$membership" != 0::/ ]] || die "worker did not enter a cgroup v2 leaf"
+    root="$SYS_ROOT/fs/cgroup${membership#0::}"
+    [[ -z "$CGROUP_DIR" || "$root" -ef "$CGROUP_DIR" ]] || die "worker joined the wrong cgroup"
+    IFS= read -r limit <"$root/memory.max" || die "cannot read effective cgroup memory.max"
+    IFS= read -r swap <"$root/memory.swap.max" || die "cannot read effective cgroup memory.swap.max"
+    [[ "$limit" == "$MEM_LIMIT_BYTES" && "$swap" == 0 ]] || die "cgroup memory or swap limit did not take effect"
+}
+
+run_workload() {
+    local i="$1"
+    verify_worker_cgroup
+
+    echo "==> load"
+    /bin/bash -c "$LOAD_CMD" >"$OUT_DIR/run-${i}-load.log" 2>&1
+
+    echo "==> warmup (need $STABLE_WINDOW_COUNT consecutive windows within $STABLE_SPREAD_PCT% spread)"
+    local window_history=()
+    local w=0 stabilized=0 w_out w_ops start
+    while ((w < WARMUP_MAX_WINDOWS)); do
+        w=$((w + 1))
+        w_out="$(/bin/bash -c "$WARMUP_CMD")"
+        printf '%s\n' "$w_out" >"$OUT_DIR/run-${i}-warmup-${w}.log"
+        w_ops="$(extract_metric "$w_out" ops_per_s)"
+        [[ ${#w_ops} -le 64 && "$w_ops" =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
+            die "warmup window $w did not emit a valid ops_per_s"
+        window_history+=("$w_ops")
+        echo "    window $w: ops_per_s=$w_ops"
+        if (("${#window_history[@]}" >= STABLE_WINDOW_COUNT)); then
+            start=$(("${#window_history[@]}" - STABLE_WINDOW_COUNT))
+            if is_stable_window "${window_history[@]:start:STABLE_WINDOW_COUNT}"; then
+                stabilized=1
+                break
+            fi
+        fi
+    done
+    ((stabilized)) || die "run $i: warm-up did not stabilize within $WARMUP_MAX_WINDOWS windows"
+    echo "    warm-up stabilized at window $w"
+
+    local sec_before sec_after bytes_written m_out m_ops
+    sec_before="$(read_sectors_written "$DRIVE_NAME")"
+    echo "==> measure (sectors_written before=$sec_before)"
+    m_out="$(/bin/bash -c "$MEASURE_CMD")"
+    sec_after="$(read_sectors_written "$DRIVE_NAME")"
+    printf '%s\n' "$m_out" >"$OUT_DIR/run-${i}-measure.log"
+    echo "    measure complete (sectors_written after=$sec_after)"
+
+    if ! bytes_written="$(sector_delta_bytes "$sec_before" "$sec_after")"; then
+        printf '%s %s %s\n' "$w" "$sec_before" "$sec_after" >"$OUT_DIR/run-${i}-counter-error"
+        die "run $i: aborting due to invalid drive stat counter ($sec_before -> $sec_after)"
+    fi
+    m_ops="$(extract_metric "$m_out" ops_per_s)"
+    [[ ${#m_ops} -le 64 && "$m_ops" =~ ^0*([0-9]+)(\.[0-9]+)?$ ]] ||
+        die "run $i: measure command did not emit a valid ops_per_s"
+    m_ops="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    printf '%s %s %s\n' "$w" "$m_ops" "$bytes_written" >"$OUT_DIR/run-${i}-metrics"
+    echo "    result: ops_per_s=$m_ops bytes_written=$bytes_written"
 }
 
 print_cgroup_cmd() {
@@ -563,42 +759,59 @@ print_cgroup_cmd() {
 }
 
 run_prepare() {
-    local run_idx="$1"
-    if [[ -z "$WIPE_DEV" ]]; then
-        return 0
+    [[ -n "$WIPE_DEV" ]] || return 0
+    check_wipe_safety
+    if [[ -n "$MOUNT_PATH" ]]; then
+        [[ "$(canonical_path "$MOUNT_POINT")" == "$MOUNT_PATH" ]] || wipe_refusal "mount point changed"
+        [[ -z "$MOUNT_AT_POINT" ]] || wipe_refusal "mount point is already mounted"
     fi
 
-    # Between runs, unmount only the mount point we prepared earlier if it is mounted.
-    if ((run_idx > 1)) && [[ -n "$MOUNT_POINT" ]] && [[ "$PREPARE_MODE" == "mkfs" || "$PREPARE_MODE" == "both" ]]; then
-        echo "==> umount $MOUNT_POINT"
-        umount -- "$MOUNT_POINT"
+    if [[ "$PREPARE_MODE" != mkfs ]]; then
+        echo "==> $(format_cmd blkdiscard -- "$WIPE_PATH")"
+        clean_exec "$SAFE_SBIN/blkdiscard" -- "$WIPE_FD_PATH"
     fi
+    if [[ "$PREPARE_MODE" != blkdiscard ]]; then
+        check_wipe_safety
+        [[ -z "$MOUNT_AT_POINT" ]] || wipe_refusal "mount point is already mounted"
+        echo "==> $(format_cmd mkfs.ext4 "${MKFS_ARGS[@]}" -- "$WIPE_PATH")"
+        clean_exec "$SAFE_SBIN/mkfs.ext4" "${MKFS_ARGS[@]}" -- "$WIPE_FD_PATH"
 
-    # Re-check safety right before every destructive prepare.
-    check_wipe_safety "$WIPE_DEV" "$CONFIRM_WIPE"
-
-    if [[ "$PREPARE_MODE" == "blkdiscard" || "$PREPARE_MODE" == "both" ]]; then
-        local cmd=(blkdiscard -- "$WIPE_DEV")
-        echo "==> $(format_cmd "${cmd[@]}")"
-        "${cmd[@]}"
+        check_wipe_safety
+        [[ "$(canonical_path "$MOUNT_POINT")" == "$MOUNT_PATH" ]] || wipe_refusal "mount point changed"
+        [[ -z "$MOUNT_AT_POINT" ]] || wipe_refusal "mount point is already mounted"
+        echo "==> $(format_cmd mount -t ext4 -o "$MOUNT_OPTS" -- "$WIPE_PATH" "$MOUNT_PATH")"
+        clean_exec "$SAFE_BIN/mount" -i -c -t ext4 -o "$MOUNT_OPTS" -- "$WIPE_FD_PATH" "$MOUNT_PATH"
+        local snapshot
+        snapshot="$(clean_exec "$SAFE_BIN/cat" -- "$PROC_ROOT/self/mountinfo")" ||
+            wipe_refusal "cannot verify new mount"
+        PREPARED_MOUNT_ID="$(mount_id_at_point "$snapshot")" || wipe_refusal "cannot verify new mount"
     fi
+}
 
-    if [[ "$PREPARE_MODE" == "mkfs" || "$PREPARE_MODE" == "both" ]]; then
-        local mkfs_bin="mkfs.$FS_TYPE"
-        local cmd=("$mkfs_bin")
-        if [[ -n "$MKFS_OPTS" ]]; then
-            local extra=()
-            read -r -a extra <<<"$MKFS_OPTS"
-            cmd+=("${extra[@]}")
+mount_id_at_point() {
+    local snapshot="$1" id dev target path found=""
+    while IFS=' ' read -r id _ dev _ target _; do
+        path="$(decode_proc_path "$target")"
+        if [[ "${path%.}" == "$MOUNT_PATH" ]]; then
+            [[ -z "$found" && "$dev" == "$WIPE_ID" && "$id" =~ ^[0-9]+$ ]] || return 1
+            found="$id"
         fi
-        cmd+=(-- "$WIPE_DEV")
-        echo "==> $(format_cmd "${cmd[@]}")"
-        "${cmd[@]}"
+    done <<<"$snapshot"
+    [[ -n "$found" ]] || return 1
+    printf '%s' "$found"
+}
 
-        local mcmd=(mount -t "$FS_TYPE" -o "$MOUNT_OPTS" -- "$WIPE_DEV" "$MOUNT_POINT")
-        echo "==> $(format_cmd "${mcmd[@]}")"
-        "${mcmd[@]}"
-    fi
+unmount_prepared() {
+    [[ -n "${PREPARED_MOUNT_ID:-}" ]] || return 0
+    local snapshot
+    [[ "$(canonical_path "$MOUNT_POINT")" == "$MOUNT_PATH" ]] || wipe_refusal "mount point changed"
+    snapshot="$(clean_exec "$SAFE_BIN/cat" -- "$PROC_ROOT/self/mountinfo")" ||
+        wipe_refusal "cannot verify mount before unmounting"
+    [[ "$(mount_id_at_point "$snapshot")" == "$PREPARED_MOUNT_ID" ]] ||
+        wipe_refusal "prepared mount was replaced"
+    echo "==> $(format_cmd umount -- "$MOUNT_PATH")"
+    clean_exec "$SAFE_BIN/umount" -i -c -- "$MOUNT_PATH"
+    PREPARED_MOUNT_ID=""
 }
 
 print_dry_run_plan() {
@@ -612,24 +825,25 @@ print_dry_run_plan() {
             if ((i > 1)) && [[ -n "$MOUNT_POINT" ]] && [[ "$PREPARE_MODE" == "mkfs" || "$PREPARE_MODE" == "both" ]]; then
                 echo "umount -- $(printf '%q' "$MOUNT_POINT")"
             fi
-            echo "# safety check: confirm, whole block device, not mounted, not swap, not root (/), no mounted/swap holders"
+            echo "# safety check: confirmation, whole disk, no mounts, swap, or active block-device holders"
             if [[ "$PREPARE_MODE" == "blkdiscard" || "$PREPARE_MODE" == "both" ]]; then
                 echo "blkdiscard -- $(printf '%q' "$WIPE_DEV")"
             fi
             if [[ "$PREPARE_MODE" == "mkfs" || "$PREPARE_MODE" == "both" ]]; then
-                if [[ -n "$MKFS_OPTS" ]]; then
-                    echo "mkfs.$FS_TYPE $MKFS_OPTS -- $(printf '%q' "$WIPE_DEV")"
-                else
-                    echo "mkfs.$FS_TYPE -- $(printf '%q' "$WIPE_DEV")"
-                fi
-                echo "mount -t $FS_TYPE -o $MOUNT_OPTS -- $(printf '%q' "$WIPE_DEV") $(printf '%q' "$MOUNT_POINT")"
+                local extra=()
+                IFS=$'\t ' read -r -a extra <<<"$MKFS_OPTS"
+                echo "$(format_cmd "mkfs.$FS_TYPE" "${extra[@]}" -- "$WIPE_DEV")"
+                echo "$(format_cmd mount -i -c -t "$FS_TYPE" -o "$MOUNT_OPTS" -- "$WIPE_DEV" "$MOUNT_POINT")"
             fi
         fi
-        echo "$(print_cgroup_cmd "$LOAD_CMD")"
+        echo "# one cgroup for the entire run"
+        print_cgroup_cmd '<load, warm-up and measure below>'
+        printf '\n'
+        echo "# load: $(format_cmd /bin/bash -c "$LOAD_CMD")"
         echo "# warmup: repeat up to $WARMUP_MAX_WINDOWS windows until $STABLE_WINDOW_COUNT consecutive windows have spread <= $STABLE_SPREAD_PCT%"
-        echo "$(print_cgroup_cmd "$WARMUP_CMD")"
+        echo "# warmup window: $(format_cmd /bin/bash -c "$WARMUP_CMD")"
         echo "# read sectors_written (field 7) from $SYS_ROOT/block/$DRIVE_NAME/stat -> before"
-        echo "$(print_cgroup_cmd "$MEASURE_CMD")"
+        echo "# measure: $(format_cmd /bin/bash -c "$MEASURE_CMD")"
         echo "# read sectors_written (field 7) from $SYS_ROOT/block/$DRIVE_NAME/stat -> after"
         echo "# bytes_written = (after - before) * $SECTOR_BYTES (refuse if after < before)"
     done
@@ -673,11 +887,12 @@ parse_args() {
             (($# >= 2)) || die_usage "--out-dir requires a value"
             OUT_DIR="$2"; shift 2 ;;
         --dry-run)
-            DRY_RUN=1; EXECUTE=0; shift ;;
+            DRY_RUN=1; shift ;;
         --execute)
-            EXECUTE=1; DRY_RUN=0; shift ;;
+            DRY_RUN=0; shift ;;
         --wipe)
             (($# >= 2)) || die_usage "--wipe requires a value"
+            [[ -n "$2" ]] || die_usage "--wipe requires a nonempty device"
             WIPE_DEV="$2"; shift 2 ;;
         --i-know-this-erases)
             (($# >= 2)) || die_usage "--i-know-this-erases requires a value"
@@ -725,13 +940,13 @@ parse_args() {
         ;;
     esac
 
-    if [[ ! "$RUNS" =~ ^[0-9]+$ ]] || ((RUNS < MIN_RUNS)); then
-        die_usage "--runs must be an integer >= $MIN_RUNS (got '$RUNS')"
-    fi
+    [[ "$RUNS" =~ ^0*([1-9][0-9]{0,8})$ ]] || die_usage "invalid --runs: $RUNS"
+    RUNS="${BASH_REMATCH[1]}"
+    ((RUNS >= MIN_RUNS)) || die_usage "--runs must be an integer >= $MIN_RUNS"
 
-    if [[ ! "$WARMUP_MAX_WINDOWS" =~ ^[0-9]+$ ]] || ((WARMUP_MAX_WINDOWS < STABLE_WINDOW_COUNT)); then
-        die_usage "--warmup-max-windows must be an integer >= $STABLE_WINDOW_COUNT (got '$WARMUP_MAX_WINDOWS')"
-    fi
+    [[ "$WARMUP_MAX_WINDOWS" =~ ^0*([1-9][0-9]{0,8})$ ]] || die_usage "invalid --warmup-max-windows: $WARMUP_MAX_WINDOWS"
+    WARMUP_MAX_WINDOWS="${BASH_REMATCH[1]}"
+    ((WARMUP_MAX_WINDOWS >= STABLE_WINDOW_COUNT)) || die_usage "--warmup-max-windows must be >= $STABLE_WINDOW_COUNT"
 
     case "$PREPARE_MODE" in
     blkdiscard | mkfs | both) ;;
@@ -749,6 +964,8 @@ parse_args() {
     fi
 
     DRIVE_NAME="${DRIVE##*/}"
+    [[ -n "$DRIVE_NAME" && "$DRIVE_NAME" != . && "$DRIVE_NAME" != .. ]] ||
+        die_usage "--drive must name a device"
 }
 
 write_summary_json() {
@@ -761,7 +978,8 @@ write_summary_json() {
     local run_bw_list="$2"
     local run_warm_list="$3"
 
-    local out="$OUT_DIR/summary.json"
+    local out
+    out="$(mktemp -- "$OUT_DIR/.summary.XXXXXX")" || die "cannot create summary file"
     {
         printf '{\n'
         printf '  "schema_version": 1,\n'
@@ -773,6 +991,9 @@ write_summary_json() {
             printf '  "error": null,\n'
         fi
         printf '  "drive": %s,\n' "$(json_escape "$DRIVE_NAME")"
+        local preparation=none
+        if [[ -n "$WIPE_DEV" ]]; then preparation="$PREPARE_MODE"; fi
+        printf '  "preparation": %s,\n' "$(json_escape "$preparation")"
         printf '  "mem_limit_bytes": %s,\n' "$MEM_LIMIT_BYTES"
         printf '  "cgroup_mode": %s,\n' "$(json_escape "$CGROUP_MODE")"
         printf '  "runs_requested": %s,\n' "$RUNS"
@@ -809,95 +1030,73 @@ write_summary_json() {
         printf '  "warmup_windows": [%s]\n' "$run_warm_list"
         printf '}\n'
     } >"$out"
+    mv -fT -- "$out" "$OUT_DIR/summary.json"
 }
 
 execute_runs() {
-    mkdir -p "$OUT_DIR"
-
-    # Pre-flight wipe safety check before running anything at all.
+    check_cgroup
     if [[ -n "$WIPE_DEV" ]]; then
-        check_wipe_safety "$WIPE_DEV" "$CONFIRM_WIPE"
+        open_wipe_device
     fi
+    mkdir -p -- "$OUT_DIR"
+    write_summary_json "incomplete" "run did not finish" "" "" "" "" "" "" "" "" "" "" ""
 
     local ops_values=()
     local bw_values=()
     local warm_counts=()
-    local i
+    local i worker w m_ops bytes_written sec_before sec_after stats
+    worker="$(
+        declare -p STABLE_WINDOW_COUNT STABLE_SPREAD_PCT SECTOR_BYTES MAX_SIGNED
+        declare -f die trim decimal_le is_stable_window read_sectors_written sector_delta_bytes extract_metric verify_worker_cgroup run_workload
+        cat <<'WORKER'
+export LC_ALL=C
+OUT_DIR="$2" SYS_ROOT="$3" PROC_ROOT="$4" DRIVE_NAME="$5"
+LOAD_CMD="$6" WARMUP_CMD="$7" MEASURE_CMD="$8" WARMUP_MAX_WINDOWS="$9"
+MEM_LIMIT_BYTES="${10}" CGROUP_DIR="${11}"
+run_workload "$1"
+WORKER
+    )"
 
     for ((i = 1; i <= RUNS; i++)); do
         echo "=== run $i/$RUNS: $RUN_NAME ==="
-        run_prepare "$i"
+        if ((i > 1)); then unmount_prepared; fi
+        run_prepare
 
-        echo "==> load"
-        run_in_cgroup "$LOAD_CMD" >"$OUT_DIR/run-${i}-load.log" 2>&1
-
-        echo "==> warmup (need $STABLE_WINDOW_COUNT consecutive windows within $STABLE_SPREAD_PCT% spread)"
-        local window_history=()
-        local w=0 stabilized=0 w_out="" w_ops=""
-        while ((w < WARMUP_MAX_WINDOWS)); do
-            w=$((w + 1))
-            w_out="$(run_in_cgroup "$WARMUP_CMD")"
-            printf '%s\n' "$w_out" >"$OUT_DIR/run-${i}-warmup-${w}.log"
-            w_ops="$(extract_metric "$w_out" "ops_per_s")"
-            if [[ -z "$w_ops" || ! "$w_ops" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-                die "warmup window $w did not emit a valid ops_per_s (got '$w_ops')"
-            fi
-            window_history+=("$w_ops")
-            echo "    window $w: ops_per_s=$w_ops"
-            if ((${#window_history[@]} >= STABLE_WINDOW_COUNT)); then
-                local start=$((${#window_history[@]} - STABLE_WINDOW_COUNT))
-                if is_stable_window "${window_history[@]:$start:$STABLE_WINDOW_COUNT}"; then
-                    stabilized=1
-                    break
-                fi
-            fi
-        done
-
-        if ((stabilized == 0)); then
-            die "run $i: warm-up did not stabilize within $WARMUP_MAX_WINDOWS windows"
-        fi
-        warm_counts+=("$w")
-        echo "    warm-up stabilized at window $w"
-
-        local sec_before sec_after bytes_written m_out m_ops
-        sec_before="$(read_sectors_written "$DRIVE_NAME")"
-        echo "==> measure (sectors_written before=$sec_before)"
-        m_out="$(run_in_cgroup "$MEASURE_CMD")"
-        printf '%s\n' "$m_out" >"$OUT_DIR/run-${i}-measure.log"
-        sec_after="$(read_sectors_written "$DRIVE_NAME")"
-        echo "    measure complete (sectors_written after=$sec_after)"
-
-        if ! bytes_written="$(sector_delta_bytes "$sec_before" "$sec_after")"; then
-            local join_ops="" join_bw="" join_warm=""
-            join_ops="$(IFS=,; echo "${ops_values[*]+"${ops_values[*]}"}")"
-            join_bw="$(IFS=,; echo "${bw_values[*]+"${bw_values[*]}"}")"
-            if [[ -n "$join_bw" ]]; then
-                join_bw+=",null"
+        local error_file="$OUT_DIR/run-${i}-counter-error"
+        local metrics_file="$OUT_DIR/run-${i}-metrics"
+        rm -f -- "$error_file" "$metrics_file"
+        # Keep the wipe descriptor in the controller, outside arbitrary workload commands.
+        if ! (
+            if [[ -n "$WIPE_DEV" ]]; then exec {WIPE_FD}<&-; fi
+            run_in_cgroup "$worker" "$i"
+        ); then
+            if [[ -f "$error_file" ]]; then
+                read -r w sec_before sec_after <"$error_file" || die "cannot read counter error"
+                warm_counts+=("$w")
+                bw_values+=(null)
+                write_summary_json "error" \
+                    "invalid drive stat counter ($sec_before -> $sec_after)" "" "" "" "" "" "" "" "" \
+                    "$(IFS=,; echo "${ops_values[*]}")" "$(IFS=,; echo "${bw_values[*]}")" \
+                    "$(IFS=,; echo "${warm_counts[*]}")"
             else
-                join_bw="null"
+                write_summary_json "error" "run $i failed" "" "" "" "" "" "" "" "" \
+                    "$(IFS=,; echo "${ops_values[*]}")" "$(IFS=,; echo "${bw_values[*]}")" \
+                    "$(IFS=,; echo "${warm_counts[*]}")"
             fi
-            join_warm="$(IFS=,; echo "${warm_counts[*]+"${warm_counts[*]}"}")"
-            write_summary_json "error" \
-                "drive stat sectors_written went backwards or wrapped ($sec_before -> $sec_after)" \
-                "" "" "" "" "" "" "" "" \
-                "$join_ops" "$join_bw" "$join_warm"
-            die "run $i: aborting due to invalid drive stat counter ($sec_before -> $sec_after)"
+            die "run $i failed"
         fi
-
-        m_ops="$(extract_metric "$m_out" "ops_per_s")"
-        if [[ -z "$m_ops" || ! "$m_ops" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-            die "run $i: measure command did not emit a valid ops_per_s (got '$m_ops')"
-        fi
-
+        if [[ -n "$WIPE_DEV" ]]; then check_wipe_identity; fi
+        read -r w m_ops bytes_written <"$metrics_file" || die "cannot read run metrics"
+        warm_counts+=("$w")
         ops_values+=("$m_ops")
         bw_values+=("$bytes_written")
-        echo "    result: ops_per_s=$m_ops bytes_written=$bytes_written"
     done
 
-    local ops_med ops_min ops_max ops_range
-    read -r ops_med ops_min ops_max ops_range <<<"$(compute_stats "${ops_values[@]}")"
-    local bw_med bw_min bw_max bw_range
-    read -r bw_med bw_min bw_max bw_range <<<"$(compute_stats "${bw_values[@]}")"
+    local ops_med ops_min ops_max ops_range bw_med bw_min bw_max bw_range
+    stats="$(compute_stats "${ops_values[@]}")" || die "cannot summarize throughput"
+    read -r ops_med ops_min ops_max ops_range <<<"$stats"
+    stats="$(compute_byte_stats "${bw_values[@]}")" || die "cannot summarize device writes"
+    read -r bw_med bw_min bw_max bw_range <<<"$stats"
 
     local join_ops join_bw join_warm
     join_ops="$(IFS=,; echo "${ops_values[*]}")"
@@ -921,6 +1120,9 @@ main() {
         print_dry_run_plan
         exit 0
     fi
+    [[ ! -v BENCH_SYS_ROOT ]] || die "BENCH_SYS_ROOT is set and cannot be used with --execute"
+    [[ ! -v BENCH_PROC_ROOT ]] || die "BENCH_PROC_ROOT is set and cannot be used with --execute"
+    [[ $- == *p* ]] || die "invoke this script directly to use its privileged Bash startup mode"
     execute_runs
 }
 

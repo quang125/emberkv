@@ -59,9 +59,25 @@ assert_not_contains() {
 make_stub_env() {
     local sub="$1"
     local d="$TMP/$sub"
+    mkdir -p "$d/proc/self/ns" "$d/proc/1/ns" "$d/sys/dev/block" "$d/sys/fs/cgroup" "$d/mnt"
     mkdir -p "$d/bin" "$d/proc/sys/kernel" "$d/sys/block/nvme0n1/device" \
         "$d/sys/block/nvme0n1/holders" "$d/sys/block/nvme0n1/nvme0n1p1/holders" \
         "$d/sys/devices/system/cpu/cpu0/cpufreq" "$d/dev" "$d/cg" "$d/log"
+
+    # Sysfs and procfs topology for the isolated wipe entry point.
+    mv "$d/sys/block/nvme0n1" "$d/sys/devices/nvme0n1"
+    ln -s ../devices/nvme0n1 "$d/sys/block/nvme0n1"
+    ln -s ../../devices/nvme0n1 "$d/sys/dev/block/259:0"
+    ln -s ../../devices/nvme0n1/nvme0n1p1 "$d/sys/dev/block/259:1"
+    printf '259:0\n' >"$d/sys/block/nvme0n1/dev"
+    printf '259:1\n' >"$d/sys/block/nvme0n1/nvme0n1p1/dev"
+    printf '1\n' >"$d/sys/block/nvme0n1/nvme0n1p1/partition"
+    printf '100\n' >"$d/sys/block/nvme0n1/diskseq"
+    : >"$d/proc/self/ns/mnt"
+    ln "$d/proc/self/ns/mnt" "$d/proc/1/ns/mnt"
+    printf '1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:2 / /tmp rw - tmpfs tmpfs rw\n' >"$d/proc/self/mountinfo"
+    printf '0::/worker\n' >"$d/proc/self/cgroup"
+    ln -s "$d/cg" "$d/sys/fs/cgroup/worker"
 
     # Fake /proc files
     cat >"$d/proc/cpuinfo" <<'EOF'
@@ -86,10 +102,6 @@ EOF
     printf 'MemTotal:       8388608 kB\n' >"$d/proc/meminfo"
     printf '6.12.0-stub-generic\n' >"$d/proc/sys/kernel/osrelease"
     printf 'Linux version 6.12.0-stub (secretuser@secrethost) #1 SMP\n' >"$d/proc/version"
-    cat >"$d/proc/mounts" <<'EOF'
-/dev/sda1 / ext4 rw,relatime 0 0
-tmpfs /tmp tmpfs rw,nosuid 0 0
-EOF
     cat >"$d/proc/swaps" <<'EOF'
 Filename				Type		Size		Used		Priority
 /dev/sda2                               partition	2097152		0		-2
@@ -102,44 +114,101 @@ EOF
     printf 'performance\n' >"$d/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
     printf '0 0 0 0 0 0 1000 0 0 0 0\n' >"$d/sys/block/nvme0n1/stat"
 
-    # Fake device placeholders (regular files; stub stat/lsblk classify them)
+    # Fake device placeholders (regular files; stub stat/lsblk classify them).
     : >"$d/dev/nvme0n1"
     : >"$d/dev/nvme0n1p1"
     : >"$d/dev/dm-0"
 
-    # Safe recording stubs for destructive/privileged commands
+    # Safe recording stubs for destructive/privileged commands.
     local cmd
     for cmd in blkdiscard mkfs.ext4 mount umount sudo systemd-run; do
-        cat >"$d/bin/$cmd" <<EOF
-#!/usr/bin/env bash
-printf '%s %s\n' '$cmd' "\$*" >>"$d/log/invoked.log"
-if [[ '$cmd' == "systemd-run" ]]; then
-    while ((\$# > 0)); do
-        if [[ "\$1" == "--" ]]; then
-            shift
-            exec "\$@"
-        fi
+        cat >"$d/bin/$cmd" <<'STUB'
+#!/bin/bash
+set -eu
+dir="$(cd -- "${0%/*}/.." && pwd)"
+cmd="${0##*/}"
+printf '%s %s\n' "$cmd" "$*" >>"$dir/log/invoked.log"
+case "$cmd" in
+    systemd-run)
+        for arg in "$@"; do
+            if [[ "$arg" == MemoryMax=* ]]; then
+                printf '%s\n' "${arg#MemoryMax=}" >"$dir/cg/memory.max"
+            fi
+        done
+        printf '0\n' >"$dir/cg/memory.swap.max"
+        while [[ "$1" != -- ]]; do shift; done
         shift
-    done
-fi
-exit 0
-EOF
+        exec "$@" ;;
+    mount)
+        point="${!#}"
+        point="${point//\\/\\134}"
+        point="${point// /\\040}"
+        printf '99 1 259:0 / %s rw - ext4 /dev/nvme0n1 rw\n' "$point" >>"$dir/proc/self/mountinfo" ;;
+    umount)
+        sed -i '/^99 /d' "$dir/proc/self/mountinfo" ;;
+    blkdiscard)
+        if [[ "${STUB_RETARGET_AFTER_DISCARD:-0}" == 1 ]]; then
+            ln -sfn ./nvme1n1 "$dir/dev/by-id"
+        fi
+        if [[ "${STUB_REPLACE_NODE_AFTER_DISCARD:-0}" == 1 ]]; then
+            mv -- "$dir/dev/nvme0n1" "$dir/dev/previous-node"
+            : >"$dir/dev/nvme0n1"
+        fi ;;
+esac
+STUB
         chmod +x "$d/bin/$cmd"
     done
 
-    # Default stub stat: reports fake /dev/* as block special file
-    cat >"$d/bin/stat" <<'EOF'
-#!/usr/bin/env bash
-if [[ "${1:-}" == "-c" && "${2:-}" == "%F" ]]; then
-    shift 2
-    [[ "${1:-}" == "--" ]] && shift
-    case "${STUB_STAT_TYPE:-block special file}" in
-    *) printf '%s\n' "${STUB_STAT_TYPE:-block special file}"; exit 0 ;;
-    esac
-fi
-exec /usr/bin/stat "$@"
-EOF
+    cat >"$d/bin/stat" <<'STUB'
+#!/bin/bash
+arg="${!#}"
+case "${1:-} ${2:-}" in
+    '-fc %T')
+        case "$arg" in
+            */proc) echo proc ;;
+            */sys) echo sysfs ;;
+            */cg|*/sys/fs/cgroup) echo "${STUB_CGROUP_TYPE:-cgroup2fs}" ;;
+            *) exit 1 ;;
+        esac ;;
+    '-Lc %F:%Hr:%Lr')
+        case "$arg" in
+            */proc/*/fd/*|*/dev/nvme0n1) echo "${STUB_STAT_TYPE:-block special file}:259:0" ;;
+            */dev/nvme0n1p1) echo 'block special file:259:1' ;;
+            */dev/nvme1n1) echo 'block special file:259:9' ;;
+            *) exit 1 ;;
+        esac ;;
+    '-Lc %Hd:%Ld %F:%Hr:%Lr')
+        case "$arg" in
+            /dev/sda2) echo '0:9 block special file:8:2' ;;
+            /dev/nvme0n1) echo '0:9 block special file:259:0' ;;
+            /dev/nvme0n1p1) echo '0:9 block special file:259:1' ;;
+            /dev/dm-0) echo '0:9 block special file:253:0' ;;
+            */swapfile|*/loopfile) echo '259:1 regular file:0:0' ;;
+            *) exit 1 ;;
+        esac ;;
+    '-Lc %d:%i')
+        case "$arg" in
+            */proc/*/fd/*) echo '17:100' ;;
+            */dev/nvme0n1)
+                if [[ -e "${arg%/*}/previous-node" ]]; then echo '17:101'; else echo '17:100'; fi ;;
+            */dev/nvme0n1p1) echo '17:102' ;;
+            *) exit 1 ;;
+        esac ;;
+    *) exec /usr/bin/stat "$@" ;;
+esac
+STUB
     chmod +x "$d/bin/stat"
+
+    cat >"$d/bin/cat" <<'STUB'
+#!/bin/bash
+if [[ "${1:-}" == -- && "${2:-}" == */cgroup.procs ]]; then
+    if [[ "${STUB_CGROUP_BUSY:-0}" == 1 ]]; then echo 42; fi
+    exit 0
+fi
+exec /usr/bin/cat "$@"
+STUB
+    chmod +x "$d/bin/cat"
+    ln -s /usr/bin/ls "$d/bin/ls"
 
     # Default stub lsblk: clean unmounted whole disk nvme0n1 with partition nvme0n1p1
     cat >"$d/bin/lsblk" <<'EOF'
@@ -148,26 +217,14 @@ if [[ "${STUB_LSBLK_FAIL:-0}" == "1" ]]; then
     exit 1
 fi
 args="$*"
-if [[ "$args" == *"-o MODEL"* ]]; then
+if [[ "$args" == *"TYPE,MAJ:MIN"* ]]; then
+    if [[ "$args" == */nvme0n1p1 ]]; then echo 'part 259:1'; else echo 'disk 259:0'; fi
+elif [[ "$args" == *"-o MODEL"* ]]; then
     printf 'StubSSD-990\n'
 elif [[ "$args" == *"-o REV"* ]]; then
     printf 'FW1.2.3\n'
-elif [[ "$args" == *"-o TYPE"* ]]; then
-    printf '%s\n' "${STUB_LSBLK_TYPE:-disk}"
 elif [[ "$args" == *"-o PKNAME"* ]]; then
     printf '%s\n' "${STUB_LSBLK_PKNAME:-}"
-elif [[ "$args" == *"-o KNAME,PATH"* ]]; then
-    if [[ -n "${STUB_LSBLK_TREE:-}" ]]; then
-        printf '%b' "$STUB_LSBLK_TREE"
-    else
-        printf 'nvme0n1 /dev/nvme0n1\nnvme0n1p1 /dev/nvme0n1p1\n'
-    fi
-elif [[ "$args" == *"-o PATH,MOUNTPOINT"* ]]; then
-    if [[ -n "${STUB_LSBLK_MP:-}" ]]; then
-        printf '%b' "$STUB_LSBLK_MP"
-    else
-        printf '/dev/nvme0n1\n/dev/nvme0n1p1\n'
-    fi
 fi
 exit 0
 EOF
@@ -176,19 +233,8 @@ EOF
     # Default stub findmnt
     cat >"$d/bin/findmnt" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${STUB_FINDMNT_FAIL:-0}" == "1" ]]; then
-    exit 1
-fi
 args="$*"
-if [[ "$args" == *"-o SOURCE /"* ]]; then
-    printf '%s\n' "${STUB_ROOT_SRC:-/dev/sda1}"
-elif [[ "$args" == *"-o SOURCE,TARGET"* ]]; then
-    if [[ -n "${STUB_FINDMNT_ALL:-}" ]]; then
-        printf '%b' "$STUB_FINDMNT_ALL"
-    else
-        printf '/dev/sda1 /\ntmpfs /tmp\n'
-    fi
-elif [[ "$args" == *"-T "* ]]; then
+if [[ "$args" == *"-T "* ]]; then
     printf '%s\n' "${STUB_FINDMNT_TARGET:-tmpfs tmpfs rw,nosuid}"
 elif [[ "$args" == *"-S "* ]]; then
     exit 1
@@ -196,14 +242,6 @@ fi
 exit 0
 EOF
     chmod +x "$d/bin/findmnt"
-
-    # Default stub swapon
-    cat >"$d/bin/swapon" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "${STUB_SWAPON:-/dev/sda2}"
-exit 0
-EOF
-    chmod +x "$d/bin/swapon"
 
     # Default stub systemd-detect-virt
     cat >"$d/bin/systemd-detect-virt" <<'EOF'
@@ -230,6 +268,29 @@ fi
 exec /usr/bin/readlink "$@"
 EOF
     chmod +x "$d/bin/readlink"
+
+    # The installed script has no switch to enable fake roots or destructive tools.
+    # Compile those paths into a private copy. Every destructive entry is a stub.
+    python3 - "$RUN_SCRIPT" "$d" <<'PYTEST'
+from pathlib import Path
+from shlex import quote
+import sys
+
+source, fixture = map(Path, sys.argv[1:])
+script = source.read_text()
+for old, new in {
+    "readonly SAFE_BIN=/usr/bin SAFE_SBIN=/usr/sbin":
+        f"readonly SAFE_BIN={quote(str(fixture / 'bin'))} SAFE_SBIN={quote(str(fixture / 'bin'))}",
+    "readonly LIVE_PROC_ROOT=/proc LIVE_SYS_ROOT=/sys":
+        f"readonly LIVE_PROC_ROOT={quote(str(fixture / 'proc'))} LIVE_SYS_ROOT={quote(str(fixture / 'sys'))}",
+    'exec -c "$@"': 'exec "$@"',
+}.items():
+    assert script.count(old) == 1, old
+    script = script.replace(old, new)
+runnable = fixture / "bench-run"
+runnable.write_text(script)
+runnable.chmod(0o700)
+PYTEST
 
     printf '%s' "$d"
 }
@@ -290,7 +351,7 @@ assert d["target"]["ssd_firmware"] == "FW1.2.3", d["target"]
 assert d["target"]["filesystem"] is None and "target.filesystem" in d["reasons"], d["reasons"]
 assert d["git"]["commit"] and len(d["git"]["commit"]) == 40, d["git"]
 assert isinstance(d["git"]["dirty"], bool), d["git"]
-assert d["systems"]["goodsys"] == "stubdb 1.2.3", d["systems"]
+assert d["systems"]["goodsys"] == "1.2.3", d["systems"]
 assert d["systems"]["badsys"] is None and "systems.badsys" in d["reasons"], d["reasons"]
 assert d["systems"]["missingsys"] is None and "systems.missingsys" in d["reasons"], d["reasons"]
 print("ENV_JSON_OK")
@@ -440,85 +501,138 @@ assert_contains "default dry-run prints systemd-run MemoryMax" "MemoryMax=107374
 assert_no_destructive_invoked "default dry-run" "$R"
 
 echo "=== bench-run.sh wipe safety refusals ==="
+REF="$(make_stub_env refusal)"
+DEV="$REF/dev/nvme0n1"
+REF_ARGS=(--name refusal --drive "$DEV" --mem-limit 1G --out-dir "$REF/out"
+    --load-cmd true --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100"
+    --execute --mount-point "$REF/mnt" --cgroup-mode dir --cgroup-dir "$REF/cg")
+: >"$REF/cg/memory.max"
+: >"$REF/cg/memory.swap.max"
+: >"$REF/cg/cgroup.procs"
 run_refusal_test() {
-    local label="$1" expected_msg="$2"
+    local label="$1" expected="$2" err
     shift 2
-    local d
-    d="$(make_stub_env "ref_$label")"
-    local rc=0 err=""
-    err="$(
-        PATH="$d/bin:$PATH" BENCH_PROC_ROOT="$d/proc" BENCH_SYS_ROOT="$d/sys" \
-            "$RUN_SCRIPT" "${BASE_ARGS[@]}" --execute --mount-point "$d/mnt" --out-dir "$d/out" "$@" 2>&1
-    )" || rc=$?
-    if ((rc != 0)); then
-        assert_contains "refusal[$label] message" "$expected_msg" "$err"
-    else
+    if err="$(PATH="$REF/bin:$PATH" "$REF/bench-run" "${REF_ARGS[@]}" "$@" 2>&1)"; then
         fail "refusal[$label] unexpectedly succeeded"
+    else
+        assert_contains "refusal[$label] message" "$expected" "$err"
     fi
-    assert_no_destructive_invoked "refusal[$label]" "$d"
+    assert_no_destructive_invoked "refusal[$label]" "$REF"
 }
 
-run_refusal_test "missing_confirm" "missing --i-know-this-erases" \
-    --wipe /dev/nvme0n1
+CONFIRMED=(--wipe "$DEV" --i-know-this-erases "$DEV")
+run_refusal_test missing_confirm "missing --i-know-this-erases" --wipe "$DEV"
+run_refusal_test mismatch_confirm "does not match --wipe" --wipe "$DEV" --i-know-this-erases "$REF/dev/nvme1n1"
+STUB_STAT_TYPE="regular file" run_refusal_test not_block_dev "not a block device" "${CONFIRMED[@]}"
+PART="$REF/dev/nvme0n1p1"
+run_refusal_test is_partition "not a whole block device" --wipe "$PART" --i-know-this-erases "$PART"
+STUB_LSBLK_FAIL=1 run_refusal_test lsblk_fail "lsblk failed" "${CONFIRMED[@]}"
 
-run_refusal_test "mismatch_confirm" "does not match --wipe" \
-    --wipe /dev/nvme0n1 --i-know-this-erases /dev/nvme9n9
+reset_mountinfo() {
+    printf '1 0 8:1 / / rw - ext4 /dev/sda1 rw\n' >"$REF/proc/self/mountinfo"
+}
+for id in 259:0 259:1 253:0; do
+    if [[ "$id" == 253:0 ]]; then
+        mkdir -p "$REF/sys/devices/dm-0/holders"
+        printf '253:0\n' >"$REF/sys/devices/dm-0/dev"
+        ln -s "$REF/sys/devices/dm-0" "$REF/sys/block/nvme0n1/nvme0n1p1/holders/dm-0"
+    fi
+    reset_mountinfo
+    printf '2 1 %s / /mnt/with\\040spaces rw - ext4 /dev/by-alias rw\n' "$id" >>"$REF/proc/self/mountinfo"
+    run_refusal_test "mount $id" "is mounted" "${CONFIRMED[@]}"
+    printf '1 0 %s / / rw - ext4 /dev/by-alias rw\n' "$id" >"$REF/proc/self/mountinfo"
+    run_refusal_test "root $id" "root filesystem" "${CONFIRMED[@]}"
+done
+reset_mountinfo
 
-STUB_STAT_TYPE="regular file" run_refusal_test "not_block_dev" "not a block device" \
-    --wipe /dev/nvme0n1 --i-know-this-erases /dev/nvme0n1
+mkdir -p "$REF/proc/82/task/82/ns"
+ln -s 'mnt:[404]' "$REF/proc/82/task/82/ns/mnt"
+printf '1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 259:1 / /external rw - ext4 /dev/alias rw\n' >"$REF/proc/82/task/82/mountinfo"
+run_refusal_test other_namespace "is mounted" "${CONFIRMED[@]}"
+rm "$REF/proc/82/task/82/mountinfo"
+run_refusal_test unreadable_namespace "cannot read mountinfo of task" "${CONFIRMED[@]}"
+rm -r "$REF/proc/82"
+mkdir -p "$REF/proc/2/task/2/ns"
+printf '2 (kthreadd) S 0 0 0 0 -1 2097152 0 0\n' >"$REF/proc/2/task/2/stat"
+mv "$REF/proc/swaps" "$REF/hidden-swaps"
+run_refusal_test kernel_thread "cannot read swaps" "${CONFIRMED[@]}"
+mv "$REF/hidden-swaps" "$REF/proc/swaps"
+rm -r "$REF/proc/2"
 
-STUB_LSBLK_TYPE="part" STUB_LSBLK_PKNAME="nvme0n1" run_refusal_test "is_partition" "not a whole block device" \
-    --wipe /dev/nvme0n1p1 --i-know-this-erases /dev/nvme0n1p1
 
-STUB_FINDMNT_ALL='/dev/sda1 /\n/dev/nvme0n1 /mnt/data\n' run_refusal_test "device_mounted" "is mounted" \
-    --wipe /dev/nvme0n1 --i-know-this-erases /dev/nvme0n1
+reset_swaps() {
+    printf 'Filename Type Size Used Priority\n' >"$REF/proc/swaps"
+}
+for swap in /dev/nvme0n1 /dev/nvme0n1p1 /dev/dm-0; do
+    reset_swaps
+    printf '%s partition 1024 0 -2\n' "$swap" >>"$REF/proc/swaps"
+    run_refusal_test "swap $swap" "active swap" "${CONFIRMED[@]}"
+done
+reset_swaps
+printf '%s file 1024 0 -2\n' "$REF/swapfile" >>"$REF/proc/swaps"
+run_refusal_test swapfile "active swap" "${CONFIRMED[@]}"
+reset_swaps
+printf '/dev/missing partition 1024 0 -2\n' >>"$REF/proc/swaps"
+run_refusal_test missing_swap_identity "cannot identify active swap" "${CONFIRMED[@]}"
+reset_swaps
 
-STUB_FINDMNT_ALL='/dev/sda1 /\n/dev/nvme0n1p1 /mnt/data\n' run_refusal_test "partition_mounted" "is mounted" \
-    --wipe /dev/nvme0n1 --i-know-this-erases /dev/nvme0n1
+rm -- "$REF/sys/block/nvme0n1/nvme0n1p1/holders/dm-0"
+for holder in dm-0 md0; do
+    mkdir -p "$REF/sys/devices/$holder/holders"
+    printf '253:0\n' >"$REF/sys/devices/$holder/dev"
+    ln -s "$REF/sys/devices/$holder" "$REF/sys/block/nvme0n1/nvme0n1p1/holders/$holder"
+    run_refusal_test "idle holder $holder" "active holder" "${CONFIRMED[@]}" --prepare-mode blkdiscard
+    rm -- "$REF/sys/block/nvme0n1/nvme0n1p1/holders/$holder"
+    : >"$REF/log/invoked.log"
+done
 
-STUB_LSBLK_TREE='nvme0n1 /dev/nvme0n1\nnvme0n1p1 /dev/nvme0n1p1\ndm-0 /dev/mapper/crypt0\n' \
-STUB_FINDMNT_ALL='/dev/sda1 /\n/dev/mapper/crypt0 /mnt/crypt\n' \
-    run_refusal_test "holder_mounted" "is mounted" \
-    --wipe /dev/nvme0n1 --i-know-this-erases /dev/nvme0n1
+mkdir -p "$REF/sys/block/loop0/loop"
+printf '%s\n' "$REF/loopfile" >"$REF/sys/block/loop0/loop/backing_file"
+run_refusal_test loop_backing "loop0 uses a device in the wipe tree" "${CONFIRMED[@]}"
+rm -r "$REF/sys/block/loop0"
+mv "$REF/sys/block/nvme0n1/nvme0n1p1/holders" "$REF/hidden-holders"
+run_refusal_test missing_holders "cannot read holders" "${CONFIRMED[@]}"
+mv "$REF/hidden-holders" "$REF/sys/block/nvme0n1/nvme0n1p1/holders"
 
-STUB_SWAPON='/dev/nvme0n1' run_refusal_test "device_swap" "active swap" \
-    --wipe /dev/nvme0n1 --i-know-this-erases /dev/nvme0n1
+: >"$REF/proc/self/mountinfo"
+run_refusal_test empty_mountinfo "malformed mountinfo" "${CONFIRMED[@]}"
+reset_mountinfo
+mv "$REF/proc/self/mountinfo" "$REF/hidden-mountinfo"
+run_refusal_test missing_mountinfo "cannot read mountinfo" "${CONFIRMED[@]}"
+mv "$REF/hidden-mountinfo" "$REF/proc/self/mountinfo"
 
-STUB_SWAPON='/dev/nvme0n1p1' run_refusal_test "partition_swap" "active swap" \
-    --wipe /dev/nvme0n1 --i-know-this-erases /dev/nvme0n1
+run_refusal_test external_journal "unsupported mkfs option" "${CONFIRMED[@]}" --mkfs-opts "-J device=/dev/sda"
+run_refusal_test force_wipe "unsupported mkfs option" "${CONFIRMED[@]}" --mkfs-opts "-F"
+run_refusal_test mount_option "unsupported mount options" "${CONFIRMED[@]}" --mount-opts bind
+STUB_CGROUP_TYPE=tmpfs run_refusal_test cgroup_v1 "cgroup v2 is required" "${CONFIRMED[@]}"
 
-# Holder via sysfs holders directory being swap
-DSW="$(make_stub_env ref_holder_swap)"
-: >"$DSW/sys/block/nvme0n1/nvme0n1p1/holders/dm-0"
-err=""
+: >"$REF/dev/nvme1n1"
+ln -s ./nvme0n1 "$REF/dev/by-id"
+ALIAS="$REF/dev/by-id"
 rc=0
-err="$(
-    PATH="$DSW/bin:$PATH" BENCH_PROC_ROOT="$DSW/proc" BENCH_SYS_ROOT="$DSW/sys" STUB_SWAPON='/dev/dm-0' \
-        "$RUN_SCRIPT" "${BASE_ARGS[@]}" --execute --wipe /dev/nvme0n1 --i-know-this-erases /dev/nvme0n1 --mount-point "$DSW/mnt" --out-dir "$DSW/out" 2>&1
-)" || rc=$?
-if ((rc != 0)); then
-    assert_contains "refusal[holder_swap] message" "active swap" "$err"
-else
-    fail "refusal[holder_swap] unexpectedly succeeded"
-fi
-assert_no_destructive_invoked "refusal[holder_swap]" "$DSW"
+err="$(PATH="$REF/bin:$PATH" STUB_RETARGET_AFTER_DISCARD=1 "$REF/bench-run" "${REF_ARGS[@]}" \
+    --wipe "$ALIAS" --i-know-this-erases "$ALIAS" 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && assert_contains "retarget refused between tools" "wipe path changed" "$err" || fail "retarget unexpectedly succeeded"
+assert_contains "discard used a descriptor" "$REF/proc/" "$(cat "$REF/log/invoked.log")"
+assert_not_contains "no mkfs after retarget" "mkfs.ext4" "$(cat "$REF/log/invoked.log")"
 
-STUB_ROOT_SRC='/dev/nvme0n1' run_refusal_test "device_root" "root filesystem" \
-    --wipe /dev/nvme0n1 --i-know-this-erases /dev/nvme0n1
-
-STUB_ROOT_SRC='/dev/nvme0n1p1' run_refusal_test "partition_root" "root filesystem" \
-    --wipe /dev/nvme0n1 --i-know-this-erases /dev/nvme0n1
-
-STUB_LSBLK_TREE='nvme0n1 /dev/nvme0n1\nnvme0n1p1 /dev/nvme0n1p1\ndm-0 /dev/dm-0\n' \
-STUB_ROOT_SRC='/dev/dm-0' \
-    run_refusal_test "holder_root" "root filesystem" \
-    --wipe /dev/nvme0n1 --i-know-this-erases /dev/nvme0n1
-
-STUB_LSBLK_FAIL=1 run_refusal_test "lsblk_fail" "lsblk failed" \
-    --wipe /dev/nvme0n1 --i-know-this-erases /dev/nvme0n1
+: >"$REF/log/invoked.log"
+rc=0
+err="$(PATH="$REF/bin:$PATH" STUB_REPLACE_NODE_AFTER_DISCARD=1 "$REF/bench-run" "${REF_ARGS[@]}" \
+    "${CONFIRMED[@]}" 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && assert_contains "replacement at same device number refused" "wipe device node changed" "$err" ||
+    fail "device node replacement unexpectedly succeeded"
+assert_not_contains "no mkfs after node replacement" "mkfs.ext4" "$(cat "$REF/log/invoked.log")"
 
 echo "=== bench-run.sh end-to-end execute with stubs ==="
-EX="$(make_stub_env exec_ok)"
+EX="$(make_stub_env 'exec ok [disk]')"
+ln -s nvme0n1 "$EX/dev/by-id [SSD]"
+mkdir -- "$EX/shadow"
+for tool in blkdiscard mkfs.ext4 mount umount; do
+    printf '#!/bin/bash\nprintf "unexpected PATH lookup\\n" >>%q\nexit 99\n' \
+        "$EX/log/path-spoof" >"$EX/shadow/$tool"
+    chmod +x "$EX/shadow/$tool"
+done
 # Fake cgroup v2 directory mode files
 : >"$EX/cg/memory.max"
 : >"$EX/cg/memory.swap.max"
@@ -535,16 +649,16 @@ MEAS_CMD="idx=\$(cat '$EX/log/meas_idx'); idx=\$((idx+1)); echo \$idx >'$EX/log/
 LOAD_CMD="echo '0 0 0 0 0 0 1000 0 0 0 0' >'$EX/sys/block/nvme0n1/stat'; echo loaded"
 
 EXEC_OUT="$(
-    PATH="$EX/bin:$PATH" BENCH_PROC_ROOT="$EX/proc" BENCH_SYS_ROOT="$EX/sys" \
-        "$RUN_SCRIPT" \
+    PATH="$EX/shadow:$EX/bin:$PATH" \
+        "$EX/bench-run" \
         --name e2e \
-        --drive /dev/nvme0n1 \
+        --drive "$EX/dev/nvme0n1" \
         --mem-limit 2G \
         --cgroup-mode dir \
         --cgroup-dir "$EX/cg" \
         --runs 3 \
-        --wipe /dev/nvme0n1 \
-        --i-know-this-erases /dev/nvme0n1 \
+        --wipe "$EX/dev/by-id [SSD]" \
+        --i-know-this-erases "$EX/dev/by-id [SSD]" \
         --mount-point "$EX/mnt" \
         --out-dir "$EX/out" \
         --load-cmd "$LOAD_CMD" \
@@ -555,16 +669,17 @@ EXEC_OUT="$(
 assert_contains "e2e stabilized at window 6" "warm-up stabilized at window 6" "$EXEC_OUT"
 assert_eq "e2e cgroup memory.max written" "2147483648" "$(cat "$EX/cg/memory.max")"
 assert_eq "e2e cgroup memory.swap.max written" "0" "$(cat "$EX/cg/memory.swap.max")"
-assert_contains "e2e wipe ran blkdiscard" "blkdiscard -- /dev/nvme0n1" "$(cat "$EX/log/invoked.log")"
-assert_contains "e2e wipe ran mkfs.ext4" "mkfs.ext4 -- /dev/nvme0n1" "$(cat "$EX/log/invoked.log")"
-assert_contains "e2e wipe ran mount" "mount -t ext4 -o noatime -- /dev/nvme0n1 $EX/mnt" "$(cat "$EX/log/invoked.log")"
-assert_contains "e2e umount between runs" "umount -- $EX/mnt" "$(cat "$EX/log/invoked.log")"
+assert_contains "e2e wipe ran blkdiscard" "blkdiscard -- $EX/proc/" "$(cat "$EX/log/invoked.log")"
+assert_contains "e2e wipe ran mkfs.ext4" "mkfs.ext4 -- $EX/proc/" "$(cat "$EX/log/invoked.log")"
+assert_contains "e2e wipe ran mount" "mount -i -c -t ext4 -o noatime -- $EX/proc/" "$(cat "$EX/log/invoked.log")"
+assert_contains "e2e umount between runs" "umount -i -c -- $EX/mnt" "$(cat "$EX/log/invoked.log")"
+[[ ! -e "$EX/log/path-spoof" ]] && pass "wipe tools ignore PATH" || fail "wipe tools ignore PATH"
 
 python3 - "$EX/out/summary.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
     d = json.load(f)
-assert d["status"] == "ok", d
+assert d["status"] == "ok" and d["preparation"] == "both", d
 assert d["ops_per_s"]["runs"] == [1200, 1000, 1100], d["ops_per_s"]
 assert d["ops_per_s"]["median"] == 1100, d["ops_per_s"]
 assert d["ops_per_s"]["min"] == 1000 and d["ops_per_s"]["max"] == 1200 and d["ops_per_s"]["range"] == 200, d["ops_per_s"]
@@ -581,8 +696,8 @@ pass "e2e summary.json verified (median, range, bytes_written, warmup_windows)"
 EB="$(make_stub_env exec_backwards)"
 rc=0
 err="$(
-    PATH="$EB/bin:$PATH" BENCH_PROC_ROOT="$EB/proc" BENCH_SYS_ROOT="$EB/sys" \
-        "$RUN_SCRIPT" \
+    PATH="$EB/bin:$PATH" \
+        "$EB/bench-run" \
         --name back \
         --drive /dev/nvme0n1 \
         --mem-limit 1G \
@@ -614,8 +729,8 @@ printf '0\n' >"$EU/log/idx"
 UNST_WARM="i=\$(cat '$EU/log/idx'); i=\$((i+1)); echo \$i >'$EU/log/idx'; echo ops_per_s=\$((i * 50))"
 rc=0
 err="$(
-    PATH="$EU/bin:$PATH" BENCH_PROC_ROOT="$EU/proc" BENCH_SYS_ROOT="$EU/sys" \
-        "$RUN_SCRIPT" \
+    PATH="$EU/bin:$PATH" \
+        "$EU/bench-run" \
         --name unstable \
         --drive /dev/nvme0n1 \
         --mem-limit 1G \
@@ -636,6 +751,121 @@ if ((rc != 0)); then
     fi
 else
     fail "e2e unstable warmup should have failed"
+fi
+
+
+echo "=== review regressions ==="
+REV="$(make_stub_env 'review odd [dir]')"
+for hook in BENCH_SYS_ROOT BENCH_PROC_ROOT; do
+    for value in "" "$REV/sys"; do
+        rc=0
+        err="$(env -u BENCH_SYS_ROOT -u BENCH_PROC_ROOT "PATH=$REV/bin:$PATH" "$hook=$value" \
+            "$REV/bench-run" "${BASE_ARGS[@]}" --execute --wipe "$REV/dev/nvme0n1" \
+            --i-know-this-erases "$REV/dev/nvme0n1" --mount-point "$REV/mnt" --out-dir "$REV/out" 2>&1)" || rc=$?
+        [[ "$rc" != 0 && "$err" == *"$hook"* ]] && pass "wipe rejects $hook" || fail "wipe rejects $hook"
+    done
+done
+assert_no_destructive_invoked "wipe with root overrides" "$REV"
+
+for drive in / /dev/. /dev/..; do
+    if "$RUN_SCRIPT" "${BASE_ARGS[@]}" --drive "$drive" >/dev/null 2>&1; then
+        fail "invalid drive name $drive is rejected"
+    else
+        pass "invalid drive name $drive is rejected"
+    fi
+done
+
+printf 'printf compromised >%q\n' "$REV/log/startup" >"$REV/rc"
+PATH="$REV/bin:$PATH" BASH_ENV="$REV/rc" "$RUN_SCRIPT" "${BASE_ARGS[@]}" >/dev/null
+if [[ -e "$REV/log/startup" ]]; then
+    fail "privileged Bash bypasses BASH_ENV startup injection"
+else
+    pass "privileged Bash bypasses BASH_ENV startup injection"
+fi
+
+assert_eq "sector counter past exact double precision" "512" "$(sector_delta_bytes 9007199254740992 9007199254740993)"
+if sector_delta_bytes 9007199254740993 9007199254740992 >/dev/null 2>&1; then
+    fail "single-sector counter decrease above 2^53 refused"
+else
+    pass "single-sector counter decrease above 2^53 refused"
+fi
+assert_eq "byte summary keeps exact digits" "1234568 1234567 1234569 2" "$(compute_stats 1234569 1234567 1234568)"
+if is_stable_window 0.0000000000001 0.000000000001 0.000000000002; then
+    fail "small, widely spaced throughput is unstable"
+else
+    pass "small, widely spaced throughput is unstable"
+fi
+
+LOG="$(cat "$EB/log/invoked.log")"
+assert_eq "load, warm-up and measure share one systemd scope per run" "1" "$(grep -c '^systemd-run ' <<<"$LOG")"
+
+privacy_json="$(
+    PATH="$REV/bin:$PATH" BENCH_PROC_ROOT="$REV/proc" BENCH_SYS_ROOT="$REV/sys" \
+    STUB_FINDMNT_TARGET='/dev/nvme0n1 ext4 rw,noatime,lowerdir=/home/secretuser,addr=192.0.2.13' \
+        "$ENV_SCRIPT" --path "$REV/dev" 'db=echo "stubdb 1.2.3 host secretuser@secrethost serial X1-PRIVATE address 192.0.2.13 mac 00:11:22:33:44:55"'
+)"
+for secret in secretuser secrethost X1-PRIVATE 192.0.2.13 00:11:22:33:44:55; do
+    assert_not_contains "metadata omits $secret" "$secret" "$privacy_json"
+done
+
+printf 'Strange "CPU" \\ tab\t umlaut \303\244 invalid \377\n' >"$REV/sys/block/nvme0n1/device/model"
+if PATH="$REV/bin:$PATH" BENCH_PROC_ROOT="$REV/proc" BENCH_SYS_ROOT="$REV/sys" \
+    "$ENV_SCRIPT" --device /dev/nvme0n1 >"$REV/odd.json" && \
+    python3 -c 'import json,sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$REV/odd.json"; then
+    pass "odd model is valid UTF-8 JSON"
+else
+    fail "odd model is valid UTF-8 JSON"
+fi
+
+# A failed attempt cannot retain the preceding invocation's successful summary.
+printf '{"status":"ok"}\n' >"$EU/out/summary.json"
+rc=0
+PATH="$EU/bin:$PATH" "$EU/bench-run" "${BASE_ARGS[@]}" --execute --out-dir "$EU/out" \
+    --load-cmd false >"$EU/log/rerun" 2>&1 || rc=$?
+if ((rc != 0)) && ! grep -q '"status"[[:space:]]*:[[:space:]]*"ok"' "$EU/out/summary.json"; then
+    pass "failed rerun cannot retain a successful summary"
+else
+    fail "failed rerun cannot retain a successful summary"
+fi
+
+mkdir -p "$REV/relative-output"
+if (cd "$REV/relative-output" && PATH="$REV/bin:$PATH" BENCH_PROC_ROOT="$REV/proc" BENCH_SYS_ROOT="$REV/sys" \
+    "$ENV_SCRIPT" --out "-odd [file].json" && [[ -s "./-odd [file].json" ]]); then
+    pass "metadata output supports a leading dash"
+else
+    fail "metadata output supports a leading dash"
+fi
+
+# Dispatch the legacy hypotheses without building Rust or running a server.
+mkdir -p "$REV/legacy-bin"
+printf '#!/bin/bash\nprintf "legacy cargo: %%s\\n" "$*"\nexit 73\n' >"$REV/legacy-bin/cargo"
+chmod +x "$REV/legacy-bin/cargo"
+for subcommand in h1 cold; do
+    rc=0
+    err="$(PATH="$REV/legacy-bin:$PATH" "$ROOT/scripts/bench.sh" "$subcommand" 2>&1)" || rc=$?
+    assert_eq "legacy $subcommand dispatch status" "73" "$rc"
+    assert_contains "legacy $subcommand reaches its build" "legacy cargo: build" "$err"
+done
+for subcommand in h2 h3; do
+    rc=0
+    err="$(env -u TRACE_FILE "$ROOT/scripts/bench.sh" "$subcommand" 2>&1)" || rc=$?
+    assert_eq "legacy $subcommand dispatch status" "3" "$rc"
+    assert_contains "legacy $subcommand reports missing trace" "${subcommand^^}=INCONCLUSIVE" "$err"
+done
+
+printf '1 2 3 4 5 6 7\n' >"$REV/sys/block/nvme0n1/stat"
+rc=0
+err="$(PATH="$REV/bin:$PATH" "$REV/bench-run" "${BASE_ARGS[@]}" --execute --out-dir "$REV/short-stat" 2>&1)" || rc=$?
+if ((rc != 0)); then
+    assert_contains "short device stat is rejected" "malformed stat file" "$err"
+else
+    fail "short device stat is rejected"
+fi
+
+if [[ "$(extract_metric 'ops_per_s=100=unexpected' ops_per_s)" == 100 ]]; then
+    fail "an extra equals sign cannot hide an invalid throughput value"
+else
+    pass "an extra equals sign cannot hide an invalid throughput value"
 fi
 
 echo "=== results: $PASS_COUNT passed, $FAIL_COUNT failed ==="

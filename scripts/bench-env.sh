@@ -7,7 +7,7 @@
 #   - Kernel release and architecture
 #   - Virtualization status (WSL / VM booleans and type only; no raw /proc/version)
 #   - For --path or --device: kernel disk name, SSD model and firmware,
-#     filesystem type, and mount options
+#     filesystem type, and non-identifying mount flags
 #   - Git commit hash and dirty boolean
 #   - Versions of compared systems given as name=command arguments
 #
@@ -52,9 +52,8 @@ Options:
   -h, --help         Show this help
 
 Positional arguments:
-  name=command       Run <command> and record its first non-empty output line under
-                     systems.<name>. Pass only version commands that do not emit
-                     usernames, hostnames, serial numbers, or network addresses.
+  name=command       Run <command> and extract a dotted release number from its
+                     first non-empty line under systems.<name>. Use public system names.
 
 Missing or unreadable values are recorded as null with an entry in "reasons".
 EOF
@@ -76,8 +75,8 @@ json_escape() {
     s="${s//$'\n'/\\n}"
     s="${s//$'\r'/\\r}"
     s="${s//$'\t'/\\t}"
-    # Strip any remaining ASCII control characters (< 0x20).
-    s="$(printf '%s' "$s" | tr -d '\001-\010\013\014\016-\037')"
+    # Drop malformed UTF-8 and control bytes JSON cannot carry unescaped.
+    s="$(printf '%s' "$s" | iconv -c -f UTF-8 -t UTF-8 | tr -d '\001-\007\013\016-\037')"
     printf '"%s"' "$s"
 }
 
@@ -92,8 +91,8 @@ json_str_or_null() {
 
 json_int_or_null() {
     local val="$1"
-    if [[ "$val" =~ ^[0-9]+$ ]]; then
-        printf '%s' "$val"
+    if [[ "$val" =~ ^0*([0-9]+)$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
     else
         printf 'null'
     fi
@@ -116,10 +115,9 @@ trim() {
 
 read_first_line() {
     local file="$1"
-    if [[ -r "$file" ]]; then
-        local line=""
-        IFS= read -r line <"$file" || true
-        trim "$line"
+    local data
+    if [[ -f "$file" ]] && data="$(cat -- "$file" 2>/dev/null)"; then
+        trim "${data%%$'\n'*}"
     fi
 }
 
@@ -196,8 +194,6 @@ parse_args() {
 # Resolve a block device (possibly a partition or symlink) to its whole-disk kernel name.
 resolve_whole_disk() {
     local dev="$1"
-    # Strip any trailing [...] bind-mount/subvolume suffix before resolving.
-    dev="${dev%%\[*}"
     local resolved=""
     if command -v readlink >/dev/null 2>&1; then
         resolved="$(readlink -f -- "$dev" 2>/dev/null || printf '%s' "$dev")"
@@ -230,7 +226,9 @@ resolve_whole_disk() {
             fi
         done
     fi
-    printf '%s' "$name"
+    if [[ "$name" =~ ^[A-Za-z0-9_.!-]+$ && -d "$SYS_ROOT/block/$name" ]]; then
+        printf '%s' "$name"
+    fi
 }
 
 collect_cpu() {
@@ -249,11 +247,11 @@ collect_cpu() {
                 sub(/[[:space:]]+$/, "", val)
                 if (val != "") { print val; exit }
             }
-        ' "$cpuinfo")"
+        ' "$cpuinfo" 2>/dev/null)" || CPU_MODEL=""
         [[ -n "$CPU_MODEL" ]] || add_reason "cpu.model" "no model name field in cpuinfo"
 
         local count
-        count="$(awk '/^processor[[:space:]]*:/ { c++ } END { print c + 0 }' "$cpuinfo")"
+        count="$(awk '/^processor[[:space:]]*:/ { c++ } END { print c + 0 }' "$cpuinfo" 2>/dev/null)" || count=0
         if ((count > 0)); then
             CPU_LOGICAL="$count"
         fi
@@ -271,15 +269,15 @@ collect_cpu() {
                 n = 0; for (k in cores) n++
                 if (n > 0) print n
             }
-        ' "$cpuinfo")"
+        ' "$cpuinfo" 2>/dev/null)" || phys=""
         if [[ "$phys" =~ ^[0-9]+$ ]] && ((phys > 0)); then
             CPU_PHYSICAL="$phys"
         else
             add_reason "cpu.physical_cores" "physical id/core id not present in cpuinfo"
         fi
     else
-        add_reason "cpu.model" "cannot read $cpuinfo"
-        add_reason "cpu.physical_cores" "cannot read $cpuinfo"
+        add_reason "cpu.model" "cannot read cpuinfo"
+        add_reason "cpu.physical_cores" "cannot read cpuinfo"
     fi
 
     if [[ -z "$CPU_LOGICAL" ]] && command -v nproc >/dev/null 2>&1; then
@@ -296,17 +294,23 @@ collect_cpu() {
     gov_files=("$SYS_ROOT"/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_governor "$SYS_ROOT"/devices/system/cpu/cpufreq/policy[0-9]*/scaling_governor)
     shopt -u nullglob
     if ((${#gov_files[@]} > 0)); then
-        unique_govs="$(
-            for f in "${gov_files[@]}"; do
-                g="$(read_first_line "$f")"
-                [[ -n "$g" ]] && printf '%s\n' "$g"
-            done | sort -u | paste -sd, -
-        )"
+        local governors=()
+        for f in "${gov_files[@]}"; do
+            g="$(read_first_line "$f")"
+            if [[ ! "$g" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+                governors=()
+                break
+            fi
+            governors+=("$g")
+        done
+        if (("${#governors[@]}")); then
+            unique_govs="$(printf '%s\n' "${governors[@]}" | sort -u | paste -sd, -)" || unique_govs=""
+        fi
     fi
     if [[ -n "$unique_govs" ]]; then
         CPU_GOVERNOR="$unique_govs"
     else
-        add_reason "cpu.frequency_governor" "cpufreq scaling_governor not exposed"
+        add_reason "cpu.frequency_governor" "cpufreq scaling_governor missing or unreadable"
     fi
 }
 
@@ -315,15 +319,12 @@ collect_ram() {
     local meminfo="$PROC_ROOT/meminfo"
     if [[ -r "$meminfo" ]]; then
         local kib
-        kib="$(awk '/^MemTotal:/ { print $2; exit }' "$meminfo")"
+        kib="$(awk '/^MemTotal:/ { print $2; exit }' "$meminfo" 2>/dev/null)" || kib=""
         if [[ "$kib" =~ ^[0-9]+$ ]]; then
-            RAM_BYTES="$(awk -v k="$kib" 'BEGIN { printf "%.0f", k * 1024 }')"
-        else
-            add_reason "ram.total_bytes" "MemTotal not found in meminfo"
+            RAM_BYTES="$(awk -v k="$kib" 'BEGIN { if (k + 0 > 0 && k + 0 < 9007199254740992) printf "%.0f", k * 1024 }')"
         fi
-    else
-        add_reason "ram.total_bytes" "cannot read $meminfo"
     fi
+    [[ -n "$RAM_BYTES" ]] || add_reason "ram.total_bytes" "MemTotal unavailable in meminfo"
 }
 
 collect_kernel() {
@@ -392,7 +393,7 @@ collect_virt() {
                 IS_VM="false"
                 VM_TYPE=""
                 add_reason "virtualization.vm_type" "not a VM"
-            else
+            elif ((dv_any_rc == 0)) && [[ -n "$dv_any" ]]; then
                 IS_VM="true"
                 VM_TYPE="$dv_any"
             fi
@@ -418,6 +419,21 @@ collect_virt() {
             add_reason "virtualization.vm_type" "systemd-detect-virt unavailable and cannot read cpuinfo"
         fi
     fi
+}
+
+# Mount options can contain arbitrary paths, credentials and network addresses.
+# Keep flags whose entire spelling is known and has no attached value.
+public_mount_flags() {
+    local flags="$1" flag output=""
+    local entries=()
+    IFS=, read -r -a entries <<<"$flags"
+    for flag in "${entries[@]}"; do
+        case "$flag" in
+            rw|ro|noatime|relatime|strictatime|nodiratime|lazytime|sync|async|dirsync|discard|nodiscard|nosuid|suid|nodev|dev|noexec|exec|acl|noacl)
+                output+="${output:+,}$flag" ;;
+        esac
+    done
+    printf '%s' "$output"
 }
 
 collect_target() {
@@ -452,6 +468,7 @@ collect_target() {
             fm_line="$(findmnt -rn -T "$TARGET_PATH" -o SOURCE,FSTYPE,OPTIONS 2>/dev/null | head -n1 || true)"
             if [[ -n "$fm_line" ]]; then
                 read -r source_dev TGT_FS TGT_MOUNT_OPTS <<<"$fm_line"
+                TGT_MOUNT_OPTS="$(public_mount_flags "$TGT_MOUNT_OPTS")"
             fi
         fi
         if [[ -z "$TGT_FS" ]]; then
@@ -478,6 +495,7 @@ collect_target() {
             fm_line="$(findmnt -rn -S "$TARGET_DEVICE" -o FSTYPE,OPTIONS 2>/dev/null | head -n1 || true)"
             if [[ -n "$fm_line" ]]; then
                 read -r TGT_FS TGT_MOUNT_OPTS <<<"$fm_line"
+                TGT_MOUNT_OPTS="$(public_mount_flags "$TGT_MOUNT_OPTS")"
             fi
         fi
         if [[ -z "$TGT_FS" ]]; then
@@ -522,7 +540,11 @@ collect_git() {
     fi
     local sha=""
     if sha="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)"; then
-        GIT_COMMIT="$(trim "$sha")"
+        if [[ "$sha" =~ ^([[:xdigit:]]{40}|[[:xdigit:]]{64})$ ]]; then
+            GIT_COMMIT="$sha"
+        else
+            add_reason "git.commit" "HEAD did not resolve to an object ID"
+        fi
     else
         add_reason "git.commit" "not a git repository or HEAD unavailable"
     fi
@@ -542,6 +564,7 @@ collect_systems() {
     SYS_NAMES=()
     SYS_VERS=()
     local spec name cmd out rc first_line
+    local release_pattern='(^|[[:space:]=])v?([0-9]+\.[0-9]+(\.[0-9]+)?(-(alpha|beta|rc)\.?[0-9]+)?)([[:space:],)]|$)'
     for spec in "${SYSTEM_ARGS[@]+"${SYSTEM_ARGS[@]}"}"; do
         name="${spec%%=*}"
         cmd="${spec#*=}"
@@ -550,14 +573,14 @@ collect_systems() {
         first_line="$(printf '%s\n' "$out" | awk 'NF { print; exit }')"
         first_line="$(trim "$first_line")"
         SYS_NAMES+=("$name")
-        if ((rc == 0)) && [[ -n "$first_line" ]]; then
-            SYS_VERS+=("$first_line")
+        if ((rc == 0)) && [[ "$first_line" =~ $release_pattern ]]; then
+            SYS_VERS+=("${BASH_REMATCH[2]}")
         elif ((rc != 0)); then
             SYS_VERS+=("")
             add_reason "systems.$name" "version command exited with status $rc"
         else
             SYS_VERS+=("")
-            add_reason "systems.$name" "version command produced no output"
+            add_reason "systems.$name" "version command did not report a supported release number"
         fi
     done
 }
@@ -652,8 +675,8 @@ main() {
 
     if [[ -n "$OUT_FILE" ]]; then
         local out_dir
-        out_dir="$(dirname "$OUT_FILE")"
-        mkdir -p "$out_dir"
+        out_dir="$(dirname -- "$OUT_FILE")"
+        mkdir -p -- "$out_dir"
         render_json >"$OUT_FILE"
     else
         render_json
