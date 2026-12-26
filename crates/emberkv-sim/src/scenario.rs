@@ -599,7 +599,7 @@ const DURABLE_BASIC_RAM_SEGS: u32 = 32;
 /// Segments of the file of `durable-basic`.
 const DURABLE_BASIC_SSD_SEGS: u32 = 256;
 /// Segments of the store of the seeds that run the SSD reserve out: the reserve of a
-/// durable PUT is `RESERVE_PUT` (10), so such a seed refuses durable PUTs once 14
+/// durable PUT is `RESERVE_PUT` (14), so such a seed refuses durable PUTs once 10
 /// are in use.
 const DURABLE_BASIC_SMALL_SSD_SEGS: u32 = 24;
 /// Most keys of a class in `durable-basic`, collision table included.

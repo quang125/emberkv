@@ -785,16 +785,18 @@ fn no_older_scenario_has_ckpt_modes() {
 }
 
 /// Digests of seeds 0 to 2 of every older scenario that passes, recorded before part A.
+/// Taken again after T-6.2 and T-6.3 for the scenarios that read STATS or have stores of 24
+/// segments; `stage4_runner.rs` says why and has the same values for the seeds in both tables.
 const GOLDEN: [(&str, u64, u32); 21] = [
     ("toy", 0, 0xdbab_b10c),
     ("toy", 1, 0x928d_8397),
     ("toy", 2, 0xad3f_9053),
-    ("cache-ram", 0, 0xf358_83ed),
-    ("cache-ram", 1, 0xefcc_bf90),
-    ("cache-ram", 2, 0x451a_edb6),
-    ("durable-basic", 0, 0x904c_23ce),
-    ("durable-basic", 1, 0x76b4_f779),
-    ("durable-basic", 2, 0xb722_8c56),
+    ("cache-ram", 0, 0x7d43_21b6),
+    ("cache-ram", 1, 0x2079_ba4d),
+    ("cache-ram", 2, 0x2ee0_62a0),
+    ("durable-basic", 0, 0x4725_0faa),
+    ("durable-basic", 1, 0x319e_3a35),
+    ("durable-basic", 2, 0xb0d4_54a6),
     ("cold-read", 0, 0x10b5_f4b1),
     ("cold-read", 1, 0x2530_f4a9),
     ("cold-read", 2, 0x0347_5cca),
@@ -804,9 +806,9 @@ const GOLDEN: [(&str, u64, u32); 21] = [
     ("burst-fast", 0, 0xbc45_d791),
     ("burst-fast", 1, 0xd275_34cd),
     ("burst-fast", 2, 0x91ff_f292),
-    ("cache-ssd", 0, 0x6037_35cb),
+    ("cache-ssd", 0, 0x2429_efd4),
     ("cache-ssd", 1, 0xa45a_8d01),
-    ("cache-ssd", 2, 0xbcdc_2bdd),
+    ("cache-ssd", 2, 0xb1b2_b231),
 ];
 
 // The older scenarios behave exactly as before part A: same digests, and none of the new
@@ -845,10 +847,11 @@ fn the_digests_of_the_older_scenarios_are_unchanged() {
     }
 }
 
-// ---- the real shard of stage/5 -------------------------------------------------------
+// ---- the real shard ------------------------------------------------------------------
 
-// The core of `stage/5` writes no checkpoint and stops without a clean superblock, so the cache
-// is lost at every graceful reopen, which section 6.3 allows. The durable class is not.
+// The real shard writes checkpoints and opens from them. Until T-6.4 it stops without a clean
+// superblock, so the cache is lost at every graceful reopen, which section 6.3 allows. The
+// durable class is not. 300 seeds with 2 604 checkpoints passed when this was written.
 #[test]
 fn the_real_shard_stops_and_reopens() {
     let mut sc = scenario("cache-ssd").expect("exists");
@@ -861,16 +864,17 @@ fn the_real_shard_stops_and_reopens() {
         warm_crash_pct: 30,
         ..modes()
     });
-    let (mut shutdowns, mut clean) = (0, 0);
+    let (mut shutdowns, mut clean, mut checkpoints) = (0, 0, 0);
     for seed in 0..4 {
         let mut r = shard_runner(&sc, seed).expect("the real shard");
         r.run().unwrap_or_else(|f| panic!("seed {seed}: {f:?}"));
         let st = r.stats();
         shutdowns += st.shutdowns;
         clean += st.clean_reopens;
-        assert_eq!(st.checkpoints, 0, "stage/5 writes none: {st:?}");
+        checkpoints += st.checkpoints;
     }
     assert!(shutdowns >= 2 && clean == shutdowns, "{shutdowns} {clean}");
+    assert!(checkpoints >= 4, "{checkpoints}");
 }
 
 #[test]

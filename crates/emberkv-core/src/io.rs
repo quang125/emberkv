@@ -12,9 +12,11 @@ pub enum BootItem {
     Superblock(usize),
     /// A whole D0 segment.
     D0(SegId),
+    /// A whole CKPT segment.
+    Ckpt(SegId),
 }
 
-/// What an I/O action is for. Later tasks add their own variants.
+/// What an I/O action is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoPurpose {
     /// A `Write` of the D0 commit in flight.
@@ -49,6 +51,11 @@ pub enum IoPurpose {
         seg_seq: u64,
         reread: bool,
     },
+    /// The one `Write` of the CKPT segment `seg`, in its use `seg_seq`.
+    CkptWrite { seg: SegId, seg_seq: u64 },
+    /// The `Sync` after the last `CkptWrite` of a checkpoint. It is never the
+    /// `Sync` of a commit, whatever it happens to cover, nor the other way round.
+    CkptSync,
 }
 
 /// Bits of an `IoId` that hold the entry index; the bits above hold the
@@ -106,6 +113,15 @@ impl IoTable {
         entry.generation = entry.generation.wrapping_add(1);
         self.free.push(index);
         Some(purpose)
+    }
+
+    /// What `io` was submitted for; `None` for an id that is not waiting.
+    #[cfg(test)]
+    pub(crate) fn purpose(&self, io: IoId) -> Option<IoPurpose> {
+        let entry = self.entries.get(io.0 as u32 as usize)?;
+        entry
+            .purpose
+            .filter(|_| u64::from(entry.generation) == io.0 >> INDEX_BITS)
     }
 
     /// Purposes of the actions still waiting, in table order.

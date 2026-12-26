@@ -1459,6 +1459,10 @@ fn format_store_for_test(dir: &Path, gb: &str, force: bool) {
 /// every second (T-6.6, D-34). With the defaults no round would reach one.
 const CKPT_FLAGS: [&str; 4] = ["--ckpt-d0-mb", "1", "--ckpt-interval-s", "1"];
 
+/// The longest wait for a checkpoint: `bytes_per_round` is enough D0 for one, and the
+/// interval is a second.
+const CKPT_WAIT: Duration = Duration::from_secs(10);
+
 /// The value of counter `name` in the STATS text, or `None` when this build of
 /// the server has no such counter.
 fn stat_counter(stats: &str, name: &str) -> Option<u64> {
@@ -1468,17 +1472,71 @@ fn stat_counter(stats: &str, name: &str) -> Option<u64> {
     })
 }
 
-/// `ckpt_count` of the running server, read on a connection of its own while
-/// the writer uses the other. `None` until the core counts checkpoints (T-6.2 B).
-fn ckpt_count_of(server: &Server) -> Option<u64> {
-    let mut c = Client::connect("127.0.0.1", server.port).expect("connect for STATS");
-    let stats = c.stats(0).expect("STATS");
-    stat_counter(&stats, "ckpt_count")
+/// What the running server says of its checkpoints, on a connection of its own while
+/// the writer uses the other.
+struct CkptWatch {
+    client: Client,
+    /// `ckpt_count` and `ssd_bytes_ckpt` when `ckpt_count` was last seen to change.
+    last: (u64, u64),
+}
+
+#[test]
+fn a_checkpoint_completed_during_the_delay_does_not_count_as_running() {
+    let last = (2, 8192);
+    assert!(checkpoint_running(last, (2, 12288)));
+    assert!(!checkpoint_running(last, (3, 12288)));
+}
+
+fn checkpoint_running(last: (u64, u64), now: (u64, u64)) -> bool {
+    now.0 == last.0 && now.1 > last.1
+}
+
+impl CkptWatch {
+    fn new(server: &Server) -> CkptWatch {
+        let client = Client::connect("127.0.0.1", server.port).expect("connect for STATS");
+        let mut watch = CkptWatch {
+            client,
+            last: (0, 0),
+        };
+        watch.last = watch.read();
+        watch
+    }
+
+    fn read(&mut self) -> (u64, u64) {
+        let stats = self.client.stats(0).expect("STATS");
+        let of = |name: &str| stat_counter(&stats, name).unwrap_or_else(|| panic!("no {name}"));
+        (of("ckpt_count"), of("ssd_bytes_ckpt"))
+    }
+
+    /// True while a checkpoint runs: it has written, and is not counted yet.
+    fn is_running(&mut self) -> bool {
+        let now = self.read();
+        if now.0 != self.last.0 {
+            self.last = now;
+        }
+        checkpoint_running(self.last, now)
+    }
+
+    /// Reads the counters until `seen` is true, or `CKPT_WAIT` is over (false).
+    fn wait_until(&mut self, seen: fn(&mut CkptWatch) -> bool) -> bool {
+        let deadline = Instant::now() + CKPT_WAIT;
+        while !seen(self) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// The kill test: rounds of write load, stop the server (`stop`), start it
-/// again, wait for it, read every key. The servers run with `CKPT_FLAGS`, and
-/// `ckpt_count` is read before each stop.
+/// again, wait for it, read every key. The servers run with `CKPT_FLAGS`.
+///
+/// A round of `delay_ms` alone is shorter than the time to a checkpoint: one MiB of
+/// D0 takes about 220 ms (a sync for every 32 commands), and the checkpoint then runs
+/// for 6 to 10 ms, a few in a hundred of the time. So every second round lasts until a
+/// checkpoint is seen running, and the stop comes within its few milliseconds; one
+/// round in four lasts until a checkpoint is over, and `delay_ms` more.
 fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
     let dir = TestDir::new(name);
     let seed = cfg.seed;
@@ -1489,7 +1547,8 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
     // `ckpt_count` of the server of each round, read just before it is stopped.
     // A server restarts with 0, so the rounds are summed.
     let mut ckpt_total = 0u64;
-    let mut ckpt_seen = false;
+    // Rounds stopped while a checkpoint ran.
+    let mut during_ckpt = 0u32;
     for round in 0..cfg.rounds {
         let ctx = format!("seed {seed}, {stop:?} round {round}");
         if round > 0 && round % cfg.format_every == 0 {
@@ -1510,11 +1569,20 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
             flag.clone(),
             cfg.bytes_per_round,
         );
-        thread::sleep(Duration::from_millis(delay));
-        if let Some(n) = ckpt_count_of(&server) {
-            ckpt_seen = true;
-            ckpt_total += n;
+        let mut watch = CkptWatch::new(&server);
+        if round % 2 == 1 {
+            watch.wait_until(CkptWatch::is_running);
+            // Not always at its first write.
+            thread::sleep(Duration::from_micros(rng.below(6_000)));
+        } else {
+            if round % 4 == 2 {
+                watch.wait_until(|w| w.read().0 > 0);
+            }
+            thread::sleep(Duration::from_millis(delay));
         }
+        // Use the same final STATS response for both counts. The checkpoint
+        // seen before the delay may already have finished.
+        let sample = watch.read();
         match stop {
             Stop::Kill => server.kill9(),
             Stop::Term => {
@@ -1527,6 +1595,8 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
                 assert!(err.trim().is_empty(), "{ctx}: stderr after SIGTERM: {err}");
             }
         }
+        ckpt_total += sample.0;
+        during_ckpt += u32::from(checkpoint_running(watch.last, sample));
         flag.store(true, Ordering::Relaxed);
         model = writer
             .join()
@@ -1544,23 +1614,16 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
         cfg.rounds
     );
     // Acceptance 4: a run in which no checkpoint ran proves nothing about them.
-    // Gated: before T-6.2 B the core has no `ckpt_count`, and no checkpoint is written.
-    if ckpt_seen {
-        assert!(
-            ckpt_total > 0,
-            "seed {seed}: no checkpoint ran in {} rounds with {CKPT_FLAGS:?}",
-            cfg.rounds
-        );
-    }
+    assert!(
+        ckpt_total > 0 && during_ckpt > 0,
+        "seed {seed}: {ckpt_total} checkpoints ran in {} rounds with {CKPT_FLAGS:?}, \
+         {during_ckpt} rounds were stopped during one",
+        cfg.rounds
+    );
     println!(
-        "{name}: {} writes answered in {} rounds, seed {seed}, ckpt_count summed {}",
-        model.acked,
-        cfg.rounds,
-        if ckpt_seen {
-            ckpt_total.to_string()
-        } else {
-            "absent".to_string()
-        }
+        "{name}: {} writes answered in {} rounds, seed {seed}, ckpt_count summed {ckpt_total}, \
+         {during_ckpt} rounds stopped during a checkpoint",
+        model.acked, cfg.rounds
     );
 }
 

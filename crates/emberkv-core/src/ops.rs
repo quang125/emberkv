@@ -566,7 +566,11 @@ impl Shard {
             // Only an image read from the SSD can be damaged: the image of a
             // RAM-only segment is written by this shard.
             Some(Err(_)) if class == Class::Durable && !slot.addr().seg().is_ram_only() => {
-                Candidate::Damaged
+                if self.is_ahead_of_replay(slot.addr()) {
+                    Candidate::Cold
+                } else {
+                    Candidate::Damaged
+                }
             }
             // A record that does not decode is not the key's record. In a
             // RAM-only shard every record is in RAM, so a slot with no RAM
@@ -575,6 +579,18 @@ impl Shard {
             // reports them (INV-7, T-2.6). Stage 2 spec, T-2.4 contract.
             Some(_) | None => Candidate::Other,
         }
+    }
+
+    /// A slot of a checkpoint may point at a record the replay has not come to
+    /// yet, in the segment it is walking. The walk has not looked at those bytes,
+    /// so damage there may be one bad read: the record is read by itself, like a
+    /// record of the segments that follow.
+    fn is_ahead_of_replay(&self, addr: Addr) -> bool {
+        self.phase == Phase::Booting
+            && self
+                .segs
+                .meta(addr.seg())
+                .is_some_and(|m| addr.offset() >= m.fill)
     }
 
     /// GET (`docs/architecture.md` section 9.1, steps 1 to 4). Answers at once,
@@ -1000,12 +1016,13 @@ impl Shard {
         now: Time,
         out: &mut Vec<Action>,
     ) -> Option<Started> {
+        self.note_index_size();
         let reserve = if rec.tombstone {
             self.segs.reserve_delete()
         } else {
             self.segs.reserve_put()
         };
-        if self.segs.ssd_free() <= reserve {
+        if self.segs.ssd_free_counted() <= reserve {
             self.stats.full_ssd += 1;
             return None;
         }
@@ -1342,6 +1359,7 @@ impl Shard {
     /// `D0Log::append`, and what the shard keeps of it: the segment it sealed,
     /// if any, and the number of records waiting for a commit.
     fn append_d0(&mut self, rec: &D0Record, now: Time) -> Option<(Lsn, Addr)> {
+        self.note_index_size();
         let d0 = self.d0.as_mut()?;
         let before = d0.open_seg();
         let appended = d0.append(&mut self.segs, rec, now)?;
@@ -2289,8 +2307,13 @@ mod tests {
                 "index_used_slots",
                 "index_overflow_buckets",
                 "index_bytes",
+                "ckpt_count",
+                "ckpt_aborted",
                 "recover_replayed",
                 "recover_verify_reads",
+                "recover_ckpt_us",
+                "recover_replay_us",
+                "recover_total_us",
             ]
         );
         let get = |n: &str| lines.iter().find(|l| l.0 == n).expect("listed").1;
@@ -2800,9 +2823,7 @@ mod durable_tests {
 
     /// Takes free SSD segments away until `left` remain.
     fn leave_free(rig: &mut D0Rig, left: u32) {
-        while rig.shard.segs.ssd_free() > left {
-            rig.shard.segs.reserve_ssd(Stream::Ckpt).expect("free");
-        }
+        rig.leave_free(left);
     }
 
     /// Both epochs a segment header can take are the shard's (review T-3.1).
@@ -3029,7 +3050,7 @@ mod durable_tests {
         let mut rig = D0Rig::new();
         assert_eq!(rig.req(dput(b"k", b"v", 0)), Response::Ok);
         let put_level = rig.shard.segs.reserve_put();
-        assert_eq!(put_level, 10);
+        assert_eq!(put_level, 14);
         leave_free(&mut rig, put_level + 1);
         assert_eq!(rig.req(dput(b"k", b"w", 0)), Response::Ok);
         assert_eq!(rig.shard.stats.full_ssd, 0);
@@ -6026,8 +6047,8 @@ mod cold_tests {
     fn err_full_before_lsn_leaves_no_gap_in_install_mark() {
         let mut c = cfg(RAM_SEGS_MIN_SSD);
         c.nbuckets = 1;
-        // `reserve_put()` is 10; with 12 SSD segments (1 reserved for D0), 11 are free.
-        let mut rig = D0Rig::with(c, 12);
+        // `reserve_put()` is 14; with 16 SSD segments (1 reserved for D0), 15 are free.
+        let mut rig = D0Rig::with(c, 16);
         assert_eq!(rig.req(dput(b"a", b"1", 0)), Response::Ok);
         assert_eq!(rig.shard.install_mark(), 1);
         assert_eq!(rig.next_lsn(), 2);

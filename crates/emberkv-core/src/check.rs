@@ -10,8 +10,8 @@
 //!   segment that has no image is read from the disk (`cold_range`);
 //! - INV-8: no two slots point at records of the same (group, key);
 //! - INV-9: a hot copy points back to a valid SSD original;
-//! - INV-11: along the D0 chain, LSNs go up by 1 and epochs never go down, up to
-//!   the last LSN given out; `durable_lsn < next_lsn`; the segment after the
+//! - INV-11: along the D0 chain, from `Shard::d0_base` on, LSNs go up by 1 and
+//!   epochs never go down, up to the last LSN given out; `durable_lsn < next_lsn`; the segment after the
 //!   open one is `Reserved`, and no segment of the chain is free;
 //! - INV-15: the RAM segments in use and the images of D0 and C segments, counted
 //!   from the segment table, are each in exactly one place (open, closing, being
@@ -34,12 +34,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::{DiskView, Phase};
 use crate::commit::D0Log;
-use crate::consts::{BLOCK, KEY_MAX, KEY_MIN, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX};
+use crate::consts::{
+    BLOCK, KEY_MAX, KEY_MIN, NONE_U32, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX,
+};
 use crate::cstream::C_STREAMS;
 use crate::io::IoPurpose;
 use crate::ops::{key_hash_of, lock_key, Pending, Verify, WriteDur};
 use crate::record::{decode, decode_seg_header, encoded_len, RecordCrc, RecordRef};
-use crate::segtab::{cold_range, decode_cold, ssd_offset, SegMeta, SegState};
+use crate::segtab::{cold_range, decode_cold, ssd_offset, SegMeta, SegState, SegTab};
 use crate::shard::Shard;
 use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Slot, Stream};
 
@@ -167,13 +169,19 @@ fn check_pending_slots(shard: &Shard) -> Result<(), String> {
 }
 
 /// INV-16: every SSD segment in use was taken while the free segments were
-/// above the reserve of its stream, and that of a cache stream is at least
-/// `RESERVE_CACHE`, which is constant until stage 6.
+/// above the reserve of its stream, and that of a cache stream is at least the
+/// lowest `RESERVE_CACHE` this store can have: the level itself moves with the
+/// index and with the segments in use. An entry rebuilt when the store was opened
+/// was allocated in an earlier run and says nothing.
 fn check_reserves(shard: &Shard) -> Result<(), String> {
+    let level = SegTab::lowest_reserve_cache(shard.index.main_pages());
     for seg in shard.segs.ssd_ids_in_use() {
         let Some(meta) = shard.segs.meta(seg) else {
             continue;
         };
+        if meta.free_at_alloc == NONE_U32 {
+            continue;
+        }
         if meta.free_at_alloc <= meta.reserve_at_alloc {
             return Err(format!(
                 "INV-16: segment {} of stream {:?} was allocated with {} free, its reserve is {}",
@@ -182,7 +190,6 @@ fn check_reserves(shard: &Shard) -> Result<(), String> {
         }
         // A stream that took a segment below its own level passes the check
         // above when the lower level was the one recorded.
-        let level = shard.segs.reserve_cache();
         if matches!(meta.stream, Stream::C(_)) && meta.reserve_at_alloc < level {
             return Err(format!(
                 "INV-16: segment {} of stream {:?} was allocated with a reserve of {}, below {level}",
@@ -332,12 +339,14 @@ fn verify_reads_counted(shard: &Shard) -> usize {
 }
 
 /// INV-11 along the D0 chain, from its first segment to the reserved one, and
-/// the part of INV-17 about the disk.
+/// the part of INV-17 about the disk. The LSNs count from `Shard::d0_base` on:
+/// the segments before it come from the table of a checkpoint, without them.
 fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> Result<(), String> {
     let reserved = d0.reserved_seg();
     let mut chain: BTreeSet<SegId> = BTreeSet::new();
     let mut seg = shard.d0_first;
     // Last LSN, lower bound on the last epoch, and `chain_seq` of the last segment.
+    let (base, base_lsn) = shard.d0_base;
     let mut last: Option<(Lsn, u32)> = None;
     let mut chain_seq: Option<u64> = None;
     while seg != reserved {
@@ -382,10 +391,15 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
             )));
         }
         check_synced(seg, meta, disk)?;
+        if seg == base {
+            last = Some((base_lsn, 0));
+        }
         // A torn record left by a crash can look whole to the quick walk, which
         // reads no CRC, and lead it astray: only the full walk can blame.
         let crc = shard.segs.record_crc();
-        let walked = if cold {
+        let walked = if last.is_none() {
+            Ok(None)
+        } else if cold {
             skip_cold(meta, last, header.epoch)
         } else {
             check_records(meta, image, crc, last, d0.durable_lsn(), depth)
@@ -418,7 +432,13 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
             ))
         }
     }
-    let end = last.map_or(0, |(lsn, _)| lsn);
+    if last.is_none() && base != reserved {
+        return Err(format!(
+            "INV-11: D0 segment {}, where the LSNs start, is not in the chain",
+            base.0
+        ));
+    }
+    let end = last.map_or(base_lsn, |(lsn, _)| lsn);
     if end + 1 != d0.next_lsn() {
         return Err(format!(
             "INV-11: the chain ends at LSN {end}, next_lsn is {}",

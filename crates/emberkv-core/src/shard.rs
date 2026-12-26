@@ -1,9 +1,10 @@
 //! The shard state machine (`docs/architecture.md` sections 4.1 and 4.2).
 //!
-//! `handle` routes requests to `ops` and I/O completions to the D0 log; `tick`
-//! starts commits and runs eviction from RAM (`sched`, `ram`). After `Shutdown`
-//! the shard is `Draining` until every operation that arrived before has been
-//! answered, then `Stopped`. An I/O error on the write path is `Fatal`.
+//! `handle` routes requests to `ops` and I/O completions to the D0 log and to the
+//! checkpoint; `tick` starts commits, runs eviction from RAM and goes on with the
+//! checkpoint (`sched`, `ram`, `ckpt`). After `Shutdown` the shard is `Draining`
+//! until every operation that arrived before has been answered and a running
+//! checkpoint is over, then `Stopped`. An I/O error on the write path is `Fatal`.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -11,6 +12,7 @@ use emberkv_buf::AlignedBuf;
 
 use crate::api::{Action, DiskView, Event, IoError, IoId, Machine, Phase, Response, ShardConfig};
 use crate::check;
+use crate::ckpt::Checkpointer;
 use crate::commit::{D0Log, InstallMark};
 use crate::consts::{RAM_SEGS_MIN, RAM_SEGS_MIN_SSD, RAM_SEG_BASE, SEG_ID_BITS};
 use crate::cstream::CacheStreams;
@@ -21,6 +23,7 @@ use crate::ram::Evictor;
 use crate::recover::Boot;
 use crate::segtab::{Fifo, SegTab};
 use crate::stats::Stats;
+use crate::superblock::Superblock;
 use crate::types::{Addr, Lsn, SegId, Time};
 
 /// Most RAM segments a shard can address: RAM segment ids, from
@@ -74,12 +77,22 @@ pub struct Shard {
     pub(crate) io: IoTable,
     /// The D0 log; `None` in a RAM-only shard.
     pub(crate) d0: Option<D0Log>,
-    /// Checkpoint LSN from the superblock (0 until checkpoints load in T-6.3).
+    /// The superblock in effect. `None` in a RAM-only shard and while `Booting`.
+    pub(crate) sb: Option<Superblock>,
+    /// The checkpoint in effect and the one being written.
+    pub(crate) ckpt: Checkpointer,
+    /// `ckpt_lsn` of the checkpoint in effect; 0 while there is none.
     pub(crate) ckpt_lsn: Lsn,
     /// Install mark and uninstalled D0 LSNs (`docs/architecture.md` section 12.2).
     pub(crate) install: InstallMark,
     /// The first segment of the D0 chain.
     pub(crate) d0_first: SegId,
+    /// Where `check_chain` starts to count LSNs: a D0 segment, and the LSN before
+    /// its first record. `(d0_first, 0)` without a checkpoint: with one, the LSNs
+    /// of the segments before the replay segment are not known.
+    pub(crate) d0_base: (SegId, Lsn),
+    /// `mono_ns` of `open`.
+    pub(crate) opened_ns: u64,
     /// D0 segments that are sealed and not durable yet, in chain order.
     pub(crate) d0_closing: VecDeque<SegId>,
     /// D0 records not submitted yet.
@@ -149,9 +162,13 @@ impl Shard {
             committing: VecDeque::new(),
             io: IoTable::new(),
             d0: None,
+            sb: None,
+            ckpt: Checkpointer::default(),
             ckpt_lsn: 0,
             install: InstallMark::new(0),
             d0_first: SegId(0),
+            d0_base: (SegId(0), 0),
+            opened_ns: now.mono_ns,
             d0_closing: VecDeque::new(),
             d0_unsubmitted: 0,
             ghost: Ghost::new(),
@@ -189,6 +206,24 @@ impl Shard {
             .expect("enough SSD segments");
         shard.d0 = Some(D0Log::new(first, epoch));
         shard.d0_first = first;
+        shard.d0_base = (first, 0);
+        shard.sb = Some(Superblock {
+            shard_id: shard.cfg.shard_id,
+            nshards: shard.cfg.nshards,
+            store_id: 0xABCDu128.to_le_bytes(),
+            hash_seed: shard.cfg.hash_seed,
+            ssd_segs,
+            nbuckets: shard.cfg.nbuckets,
+            // `format` writes 1 and 2, the opening 3.
+            sb_seq: 3,
+            clean: false,
+            ckpt_first_seg: None,
+            d0_first_seg: first,
+            ckpt_lsn: 0,
+            wall_floor: now.wall_s,
+            epoch,
+        });
+        shard.ckpt.last_ns = now.mono_ns;
         shard.refresh_gauges();
         shard
     }
@@ -289,8 +324,22 @@ impl Shard {
             (Done::Write, IoPurpose::CacheWrite { seg, seg_seq }, _) => {
                 self.cache_write_done(seg, seg_seq);
             }
-            (Done::Write, IoPurpose::SbWrite, _) => self.superblock_written(out),
-            (Done::Sync, IoPurpose::SbSync, _) => self.superblock_synced(out),
+            // Two things write a superblock, and never both: the opening, which is
+            // over before `Ready`, and the checkpoint.
+            (Done::Write, IoPurpose::SbWrite, _) if self.boot.is_some() => {
+                self.superblock_written(out);
+            }
+            (Done::Sync, IoPurpose::SbSync, _) if self.boot.is_some() => {
+                self.superblock_synced(now, out);
+            }
+            (Done::Write, IoPurpose::CkptWrite { seg, seg_seq }, _) => {
+                self.ckpt_write_done(seg, seg_seq, now, out);
+            }
+            // The `Sync` of a checkpoint never touches the D0 log, even when it
+            // happened to cover the writes of the commit in flight.
+            (Done::Sync, IoPurpose::CkptSync, _) => self.ckpt_synced(now, out),
+            (Done::Write, IoPurpose::SbWrite, _) => self.ckpt_sb_written(out),
+            (Done::Sync, IoPurpose::SbSync, _) => self.ckpt_sb_synced(now, out),
             _ => self.fail(&format!("{purpose:?} completed as {done:?}"), out),
         }
     }
@@ -303,11 +352,13 @@ impl Shard {
         });
     }
 
-    /// Ends a clean shutdown once every operation is over (section 13.3, steps
-    /// 1, 2 and 6). Every record not durable yet has its operation in `ops`, so
-    /// the last commit is over too.
+    /// Ends a clean shutdown once every operation and a running checkpoint are
+    /// over (section 13.3, steps 1, 2 and 6). Every record not durable yet has its
+    /// operation in `ops`, so the last commit is over too. Called at the end of
+    /// `tick` as well: a checkpoint can be cancelled there, with nothing in flight
+    /// that would bring another event.
     fn stop_if_drained(&mut self, out: &mut Vec<Action>) {
-        if self.phase == Phase::Draining && self.ops.is_empty() {
+        if self.phase == Phase::Draining && self.ops.is_empty() && self.ckpt.run.is_none() {
             self.phase = Phase::Stopped;
             out.push(Action::Stopped);
         }
@@ -319,6 +370,7 @@ impl Shard {
         if matches!(self.phase, Phase::Ready | Phase::Draining) {
             let now = self.store_time(now);
             self.run_background(now, out);
+            self.stop_if_drained(out);
             self.refresh_gauges();
         }
     }
@@ -358,7 +410,7 @@ impl Shard {
         self.install.uninstalled()
     }
 
-    /// Checkpoint LSN loaded from the superblock (0 until T-6.3).
+    /// `ckpt_lsn` of the checkpoint in effect; 0 while there is none.
     pub fn ckpt_lsn(&self) -> Lsn {
         self.ckpt_lsn
     }
@@ -465,6 +517,15 @@ pub(crate) mod testkit {
     pub const SSD_SEGS: u32 = 64;
     /// `BLOCK` as a file offset.
     const BLOCK_U64: u64 = BLOCK as u64;
+
+    /// What a block of the file belongs to.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Kind {
+        Superblock,
+        D0,
+        Cache,
+        Ckpt,
+    }
 
     /// A disk for unit tests: what completed writes left, and what is synced.
     #[derive(Default)]
@@ -575,8 +636,11 @@ pub(crate) mod testkit {
                                 buf.as_slice()[start as usize..(start + len) as usize].to_vec()
                             }
                         };
-                        for b in offset / BLOCK_U64..(offset + data.len() as u64) / BLOCK_U64 {
-                            assert!(self.submitted.insert(b), "block {b} submitted twice");
+                        for b in blocks_of(offset, data.len()) {
+                            // The superblocks may be written again (INV-10).
+                            let again = !self.submitted.insert(b);
+                            let twice = again && self.kind_of(b) != Kind::Superblock;
+                            assert!(!twice, "block {b} submitted twice");
                             self.disk.unsynced.insert(b);
                         }
                         self.io.push_back(Io::Write { io, offset, data });
@@ -587,16 +651,28 @@ pub(crate) mod testkit {
                         self.io.push_back(Io::Read { io, offset, len });
                     }
                     Action::Sync { io } => {
-                        // A sync covers completed writes only; the shard may
-                        // not issue one while a write of the commit is still
-                        // out. A cache write has no part in it: it may be in
-                        // flight, and it never counts as synced.
-                        let writing = self.io.iter().any(|i| {
-                            matches!(i, Io::Write { offset, .. } if !self.is_cache_block(offset / BLOCK_U64))
-                        });
-                        assert!(!writing, "Sync with a Write in flight");
-                        let unsynced = self.disk.unsynced.iter().copied();
-                        let covers = unsynced.filter(|&b| !self.is_cache_block(b)).collect();
+                        // A sync covers the writes that are complete, whoever
+                        // made them; the shard may not issue one while a write
+                        // it is meant for is still out. A cache write has no part
+                        // in it: it never counts as synced.
+                        let kind = match self.shard.io.purpose(io) {
+                            Some(IoPurpose::CommitSync) => Kind::D0,
+                            Some(IoPurpose::CkptSync) => Kind::Ckpt,
+                            Some(IoPurpose::SbSync) => Kind::Superblock,
+                            other => panic!("a Sync for {other:?}"),
+                        };
+                        let mut writing = BTreeSet::new();
+                        for i in &self.io {
+                            if let Io::Write { offset, data, .. } = i {
+                                writing.extend(blocks_of(*offset, data.len()));
+                            }
+                        }
+                        let early = writing.iter().any(|&b| self.kind_of(b) == kind);
+                        assert!(!early, "Sync with a Write in flight");
+                        let unsynced = self.disk.unsynced.difference(&writing).copied();
+                        let covers = unsynced
+                            .filter(|&b| self.kind_of(b) != Kind::Cache)
+                            .collect();
                         self.io.push_back(Io::Sync { io, covers });
                     }
                     Action::WakeAt { .. } => {}
@@ -632,14 +708,17 @@ pub(crate) mod testkit {
             self.disk.blocks.retain(|b, _| !range.contains(b));
         }
 
-        /// True when block `b` of the file is in a segment of a cache stream.
-        fn is_cache_block(&self, b: u64) -> bool {
+        /// What block `b` of the file belongs to now.
+        pub fn kind_of(&self, b: u64) -> Kind {
             let Some(at) = (b * BLOCK_U64).checked_sub(SEG_BASE) else {
-                return false;
+                return Kind::Superblock;
             };
             let seg = SegId((at / u64::from(SEG_SIZE)) as u32);
-            let meta = self.shard.segs.meta(seg);
-            meta.is_some_and(|m| matches!(m.stream, Stream::C(_)))
+            match self.shard.segs.meta(seg).map(|m| m.stream) {
+                Some(Stream::C(_)) => Kind::Cache,
+                Some(Stream::Ckpt) => Kind::Ckpt,
+                _ => Kind::D0,
+            }
         }
 
         /// Both structural checks, plus that every C segment in use sits in
@@ -648,6 +727,31 @@ pub(crate) mod testkit {
             assert_eq!(self.shard.check_invariants(&self.disk), Ok(()));
             assert_eq!(self.shard.check_quick(&self.disk), Ok(()));
             self.check_cstreams();
+            self.check_ckpt_segs();
+        }
+
+        /// Every CKPT segment in use is in exactly one place: the chain of the
+        /// checkpoint in effect, or that of the one being written.
+        fn check_ckpt_segs(&self) {
+            let (ckpt, segs) = (&self.shard.ckpt, &self.shard.segs);
+            let taken = ckpt.run.as_ref().map_or(&[][..], |run| &run.segs[..]);
+            let mut placed: Vec<SegId> = ckpt.live.iter().chain(taken).copied().collect();
+            placed.sort_unstable();
+            let is_ckpt = |s: &SegId| segs.meta(*s).is_some_and(|m| m.stream == Stream::Ckpt);
+            let in_use: Vec<SegId> = segs.ssd_ids_in_use().into_iter().filter(is_ckpt).collect();
+            assert_eq!(in_use, placed, "CKPT segments in use, and their places");
+            let held = segs.ssd_free_counted() - segs.ssd_free();
+            assert_eq!(held as usize, taken.len(), "segments held");
+        }
+
+        /// Takes free segments, as the chain of a checkpoint in effect, until
+        /// only `left` are free.
+        pub fn leave_free(&mut self, left: u32) {
+            while self.shard.segs.ssd_free() > left {
+                let seg = self.shard.segs.reserve_ssd(Stream::Ckpt).expect("free");
+                self.shard.ckpt.live.push(seg);
+            }
+            self.shard.refresh_gauges();
         }
 
         fn check_cstreams(&self) {
@@ -857,6 +961,11 @@ pub(crate) mod testkit {
                 self.check();
             }
         }
+    }
+
+    /// The blocks a `Write` of `len` bytes at `offset` covers.
+    fn blocks_of(offset: u64, len: usize) -> std::ops::Range<u64> {
+        offset / BLOCK_U64..(offset + len as u64) / BLOCK_U64
     }
 
     /// The operations of the durable group.

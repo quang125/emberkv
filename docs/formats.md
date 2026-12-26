@@ -355,7 +355,7 @@ Index slots are written by three rules, applying to kind 1 and kind 2 alike:
 
 The number of overflow slots in word 7 counts every slot of the chain that is present in the kind 2 sequence, including a slot written as 0 by the second rule.
 
-On load: the main buckets come from kind 1 (word 7 reset to 0), then the overflow slots are inserted again into newly allocated overflow buckets, linked into the correct chain according to the count in word 7. A slot written as 0 in the overflow sequence is skipped on load. After loading, the overflow area has no half-filled free bucket.
+On load: the main buckets come from kind 1 (word 7 reset to 0), then the overflow slots are inserted again into newly allocated overflow buckets, linked into the correct chain according to the count in word 7. A slot written as 0 in the overflow sequence is skipped on load. A slot whose `freq` is not 0 makes the segment invalid, like a wrong CRC: no writer makes one. After loading, the overflow area has no half-filled free bucket.
 
 ### 9.3 One entry of the segment table (32 bytes)
 
