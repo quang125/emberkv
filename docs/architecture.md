@@ -540,11 +540,13 @@ No I/O.
 
 A durable class slot is created only in step 4, that is, after the record has become durable (INV-18).
 
-A bad verification read (an invalid record or a `ReadDone` that carries an error) is read again exactly once (section 18). If the second read is still bad, that candidate is treated as the old version of the key: it will be replaced or removed, and the command still returns `OK`. The operation remembers only one old-version address (`found`), under three rules:
+A bad verification read (an invalid record or a `ReadDone` that carries an error) is read again exactly once (section 18). If the second read is still bad, that candidate is damaged: its key is not known. The command still returns `OK`. The operation remembers the candidate that matches the key (`found`) and the addresses of the damaged candidates (`damaged`), and decides only when its last verification read is back, under three rules (D-27):
 
 - A candidate that matches the key is always `found`.
-- A bad candidate is `found` when `found` is still empty.
-- A bad candidate that cannot become `found` (because `found` is already set), or that must yield `found` to a candidate matching the key, has its slot removed immediately. The operation holds the lock, so it is allowed to remove slots that belong to the lock (section 6.3).
+- If there is a match, no damaged candidate loses its slot: a key has one slot (INV-8), so each of them is a different key.
+- If there is no match, each damaged candidate may be the old version of the key, so none of them may survive: the one with the smallest address becomes the old version, which the install step replaces or removes, and the others have their slots removed. The operation holds the lock, so it is allowed to remove slots that belong to the lock (section 6.3).
+
+The result does not depend on the order in which the reads finish. `damaged` holds at most one address per candidate. A match in RAM ends the verification without any `Read`, and the damaged candidates keep their slots in that case too.
 
 ### 9.4 DELETE
 
@@ -563,13 +565,13 @@ enum Pending {
     WriteDur { conn, req_id, probe, key, is_delete, lsn, new_addr, verify: Verify, committed: bool, arrived: Time },
     Replay   { probe, key, is_delete, lsn, new_addr, verify: Verify },  // only during recovery
 }
-enum Verify { Pending { waiting: u32, found: Option<Addr> }, Done { old: Option<Addr> } }
+enum Verify { Pending { waiting: u32, found: Option<Addr>, damaged: Vec<Addr> }, Done { old: Option<Addr> } }
 ```
 
 - The table is a slab: a `Vec<Option<Pending>>` with a list of free indexes. `OpId` is a 32-bit index plus a 32-bit generation number.
 - `arrived` is the `Time` at which the request reached the shard. The expiry of a PUT is computed from it (section 6.3).
 - `GetCold`: `cur` is the address of the cold candidate being read. The next candidate is the first cold candidate after the slot with address `cur` in walk order. `reread` records that one reread has been done for the current candidate. `bad_seen` records that the operation has met a candidate that was still bad after the reread (section 9.1 steps 6, 7).
-- `Verify`: `waiting` is the number of verification `Read`s that have not returned; `found` is the old-version address found so far (section 9.3); `old` is the final result, used in the install step.
+- `Verify`: `waiting` is the number of verification `Read`s that have not returned; `found` is the address of the candidate that matched the key, if one has been seen; `damaged` are the addresses of the candidates that are still bad after the reread (section 9.3); `old` is the final result, used in the install step.
 - `Replay` goes through the same verification and install steps, with no commit step, and replies to nobody. An expired record is applied as a delete record (section 13.2).
 - The verification results and `cur` stay correct until the operation resumes, thanks to the rule in section 6.3 (INV-24).
 - The pending I/O table (`IoTable`, module `io`) is also a slab. Each entry records the purpose (`IoPurpose`): commit write, commit sync, read at startup, superblock write and sync, read for GET, verification read, segment write, read for a background task, checkpoint write and sync.
@@ -947,7 +949,7 @@ Read errors. General rule: every SSD read whose result is bad (an invalid record
 | Durable class GET | The slot stays; continue with the remaining candidates. If a candidate matches the key, return it; if no candidate matches, return `ERR_CORRUPT` (section 9.1) |
 | Cache class GET | Remove the slot; treat as absent |
 | A durable class candidate inside an image built from the SSD at store open (section 13.2 step 5) whose record is invalid | Like a cold candidate that is still bad after the reread: for GET, follow the first row of this table; for a verification read, follow the row below. Emit no extra `Read` |
-| Verification read for a durable PUT, DELETE, or when replaying D0 | Treat that candidate as the old version of the key (it will be replaced or removed, section 9.3). The command still returns `OK` |
+| Verification read for a durable PUT, DELETE, or when replaying D0 | If another candidate matches the key, the slot stays unchanged. If none does, treat the candidate as an old version of the key: it will be replaced or removed (section 9.3, D-27). The command still returns `OK` |
 | The cleaner reads a durable segment | Walk leniently, rescue records by reference, and only then quarantine (section 7.4) |
 | Expiry or eviction of a cache segment | Scan the whole index with `remove_where` (section 7.4) |
 | Superblock | Use the other copy; if both are bad, `Fatal` |

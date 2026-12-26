@@ -153,7 +153,7 @@ impl Shard {
   3. A durable PUT of a new key that has the same tag as another cold durable key: after the command, both keys can be fetched with GET.
   4. A durable DELETE of a cold key: its slot is removed; the key with the same tag is not affected.
   5. D0 replay on a store whose images have been dropped: the number of simultaneous verification `Read`s does not exceed `REPLAY_READS_MAX`; the result is the same as when everything is in RAM; `recover_verify_reads` equals the number of verification reads issued.
-  6. A verification read yields a corrupt record or a `ReadDone` carrying an error: re-read exactly once, `read_retries` increases by 1. If the re-read is sound, verification goes on as usual. If the re-read is still corrupt (hand-built fake disk): that candidate is treated as the old version of the key, so at install its slot is replaced (PUT) or removed (DELETE); `err_corrupt` increases by 1; the command still returns `OK`; after the command no slot points to that candidate, and the key has exactly one slot (PUT) or no slot (DELETE). The same rule applies to verification reads during D0 replay.
+  6. A verification read yields a corrupt record or a `ReadDone` carrying an error: re-read exactly once, `read_retries` increases by 1. If the re-read is sound, verification goes on as usual. If the re-read is still corrupt (hand-built fake disk): `err_corrupt` increases by 1 and the command still returns `OK`. If no candidate matches the key, that candidate is treated as the old version of the key: after the command no slot points to it. If another candidate matches, its slot stays unchanged (D-27). Either way the key has exactly one slot (PUT) or no slot (DELETE). The same rule applies to verification reads during D0 replay.
   7. Every read at start-up (superblock, D0 segment) follows the read-again-once rule. Test: the first read of a D0 segment in the middle of the chain returns a buffer with one bit flipped; after opening finishes, every acknowledged command is still present and `read_retries` equals 1. A `ReadDone` of a D0 segment that still carries an error after the re-read: `Fatal`. A record that is still invalid after the re-read is handled per `formats.md` section 7.6. A superblock that is still corrupt after the re-read: use the other one; if both are corrupt, `Fatal`.
 - **Invariants:** INV-1, INV-6, INV-8, INV-18, INV-24.
 - **Review:** required.
@@ -278,7 +278,7 @@ enum ReadFault { None, Flip { bit: u64 }, Err }
 | `trim_noop`, `crash` | 1/2, `NEVER` |
 
   - A measurement test in `stage4_runner.rs`, in the way `stage3_runner.rs` does it, runs 100 seeds and asserts that each of the following is present in most seeds: total bytes written into RAM images (D0 plus cache) at least three times `ram_segs` segments; `ssd_reads_get`, `ssd_reads_verify`, `recover_verify_reads`, `read_retries` greater than 0; a hot copy is created; a hot copy goes back to `home`; there are read faults during `Booting` and during `Ready`; the durable class does not touch `RESERVE_PUT`. The number of steps is increased until the RAM wrap-around condition is met.
-  - Time target: no more than 1 second for a seed in the release build, counting the doubled run. If exceeded, reduce the work in `check` first, and only then reduce the value size; do not reduce the number of RAM wrap-arounds.
+  - Time target: no more than 1 second for a seed in the release build, counting the doubled run. (Measured: about 1.6 seconds for one run, so the target is missed; three RAM wrap-arounds need 200,000 steps. It is below the 2 seconds of `sim.md` section 10, so the seed counts of the gate stay.) If exceeded, reduce the work in `check` first, and only then reduce the value size; do not reduce the number of RAM wrap-arounds.
   - `DEFAULT_SCENARIO` changes to `cold-read` in the same commit, together with the `SCENARIOS` list and the tests named under "Files touched".
   - **Planted bugs.** The first three lines of each file: `# scenario: cold-read`, `# seeds: 1000`, and the `# expect:` line below.
 
@@ -451,6 +451,8 @@ pub struct OpenedStore { pub file: File, pub cfg: ShardConfig, pub hello: Hello 
 - sim-full: 100000 cold-read
 - sim-full: 20000 durable-basic
 - sim-full: 20000 cache-ram
+- sim-full: 20000 burst
+- sim-full: 20000 burst-fast
 - `scripts/mutants.sh T-4.4` prints `MUTANTS OK 5/5`.
 - 200 rounds of `kill -9` (T-4.6 acceptance 3) lose no acknowledged key.
 - The result of `scripts/bench.sh cold` is in the stage close report, with the machine configuration.

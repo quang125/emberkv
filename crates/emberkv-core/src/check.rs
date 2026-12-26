@@ -118,6 +118,9 @@ pub fn check_quick(shard: &Shard, disk: &dyn DiskView) -> Result<(), String> {
 }
 
 fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String> {
+    if let Some(reason) = shard.urgent_evict_failed.as_deref() {
+        return Err(reason.to_string());
+    }
     check_pending_slots(shard)?;
     if shard.phase == Phase::Booting {
         // Replay has a partial segment table and index.
@@ -137,33 +140,24 @@ fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String>
 /// held by its operation. Replay uses the same locks during boot.
 fn check_pending_slots(shard: &Shard) -> Result<(), String> {
     for pending in shard.ops.iter() {
-        let (probe, addr) = match pending {
+        let (probe, addr, damaged) = match pending {
             Pending::Queued(_) => continue,
-            Pending::GetCold { probe, cur, .. } => (*probe, Some(*cur)),
+            Pending::GetCold { probe, cur, .. } => (*probe, Some(*cur), &[][..]),
             Pending::WriteDur(WriteDur { probe, verify, .. })
-            | Pending::Replay { probe, verify, .. } => {
-                let addr = match verify {
-                    Verify::Pending { found, .. } => *found,
-                    Verify::Done { old } => *old,
-                };
-                (*probe, addr)
-            }
-        };
-        let Some(addr) = addr else {
-            continue;
+            | Pending::Replay { probe, verify, .. } => match verify {
+                Verify::Pending { found, damaged, .. } => (*probe, *found, &damaged[..]),
+                Verify::Done { old } => (*probe, *old, &[][..]),
+            },
         };
         let bucket = KeyHash(u64::from(probe.hm) << u16::BITS).bucket(shard.cfg.nbuckets);
         let lock = lock_key(bucket, probe.tag, probe.class);
-        if !shard.locks.is_held(lock)
-            || !shard
-                .index
-                .candidates(probe)
-                .iter()
-                .any(|slot| slot.addr() == addr)
-        {
-            return Err(format!(
-                "INV-24: missing slot at {addr:?} for key lock {lock:#x}"
-            ));
+        let candidates = shard.index.candidates(probe);
+        for &addr in addr.iter().chain(damaged) {
+            if !shard.locks.is_held(lock) || !candidates.iter().any(|slot| slot.addr() == addr) {
+                return Err(format!(
+                    "INV-24: missing slot at {addr:?} for key lock {lock:#x}"
+                ));
+            }
         }
     }
     Ok(())
@@ -2132,5 +2126,19 @@ mod cold_tests {
         let meta = rig.shard.segs.meta_mut(SegId(0)).expect("in use");
         meta.durable = meta.fill - 1;
         assert_both(&rig, "INV-11");
+    }
+
+    #[test]
+    fn urgent_evict_failed_is_reported_by_both_checks() {
+        let mut rig = cold_rig();
+        assert_eq!(rig.shard.check_quick(&rig.disk), Ok(()));
+        assert_eq!(rig.shard.check_invariants(&rig.disk), Ok(()));
+        rig.shard.urgent_evict_failed = Some(
+            "INV-23: urgent eviction picked a victim, yet cache PUT was refused with ERR_FULL for lack of RAM".to_string(),
+        );
+        assert_both(&rig, "INV-23");
+        // Also reported while Booting.
+        rig.shard.phase = Phase::Booting;
+        assert_both(&rig, "INV-23");
     }
 }

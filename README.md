@@ -1,5 +1,7 @@
 # emberkv
 
+[![CI](https://github.com/quang125/emberkv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/quang125/emberkv/actions/workflows/ci.yml) [![Nightly](https://github.com/quang125/emberkv/actions/workflows/nightly.yml/badge.svg?branch=main)](https://github.com/quang125/emberkv/actions/workflows/nightly.yml) [Guide](https://quang125.github.io/emberkv/)
+
 A single-machine key-value store that uses RAM and SSD as one system, written in Rust.
 
 Every key belongs to one of two classes. A write to the **durable** class is acknowledged only after it is on the SSD, and it survives a crash. The **cache** class trades that guarantee for speed and may be evicted at any time. Both share the same index, the same RAM and the same network protocol.
@@ -9,6 +11,8 @@ Every key belongs to one of two classes. A write to the **durable** class is ack
 - **Planted bugs.** Known bugs are kept as patch files, and a gate checks that the simulator still catches every one of them.
 - **Thread per shard.** Each shard has one thread, one file and one `io_uring` loop, with direct I/O and group commit.
 - **Few dependencies.** At run time the only external crates are `io-uring` and `libc`.
+
+New here? The [guide](guide/src/introduction.md) explains the problem, the design and the testing in a few short pages, and how a team of AI agents builds the project.
 
 ## Status
 

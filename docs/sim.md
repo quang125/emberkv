@@ -33,7 +33,7 @@ The event queue is a tree ordered by (virtual time, creation sequence number). L
 1. Take the event with the smallest key. Set the clock to its time.
 2. If it is a client request: record it in the model as "sent", then call `handle`. If it is a connection close: tell `Checker`, then call `handle` with `ConnClosed`.
 3. If it is an I/O completion: update `SimDisk`, then call `handle` with `ReadDone`, `WriteDone`, or `SyncDone`.
-4. Call `tick`. The simulator calls `tick` after each event; `emberkv-uring` calls it after each batch of events (`architecture.md` section 4.3).
+4. Call `tick`. By default (`batch_max = 1`) the simulator calls `tick` after each event; when a scenario sets `batch_max > 1`, `Runner` draws a batch limit uniformly from `1..=batch_max` from a separate random stream (`batch_rng`, forked after `read_rng`) and feeds up to that many ready events through `handle` before one `tick`. Unlike the real driver (which passes one `now` to the whole batch and carries out actions after `tick`), the simulator carries out the actions after each `handle`, lets virtual time advance inside a batch, and may take events that are not yet ready, so an I/O submitted in a batch may complete in the same batch with no `tick` between and `wall_s` can jump inside a batch. `Checker::after_step`, crash checks, and clock jumps run after every event. A `Wake`, a phase change, leaving `Mode::Running`, reaching `steps`, or emptying the queue ends the batch and calls `tick` once; a crash mid-batch skips `tick` and the rest of the batch.
 5. Carry out each action in order, and feed each action into the run's `digest` (section 6.5):
    - `Reply`: give it to `Checker`.
    - `Read`, `Write`, `Sync`: submit to `SimDisk`, then put a completion event in the queue, after a delay taken from `Rng`. If `SimDisk` rejects the command, the run fails.
@@ -117,7 +117,7 @@ Writes are applied in submission order. The probability of each fate comes from 
 | Crash in the middle of a sweep | Crash at each step of `architecture.md` section 14.3, and right before a sweep pass | 7 |
 | Clean shutdown then reopen | Send `Shutdown`, wait for `Stopped`, open a new machine, then check per section 6.3 | 6 |
 
-Read faults are **transient**: the data on the fake disk does not change, only the result of one read is corrupted (a bit flip or an error). The simulator never corrupts two consecutive reads of the same region. Specifically: the simulator remembers which blocks have been read by a `Read` command of the machine, and a `Read` is corrupted only if none of its blocks has been read that way before. A block returns to the not-yet-read state when a write to it completes, when it is `Trim`med, and at a crash. The reads of `check_invariants` through `DiskView` are not corrupted and are not counted. The "block has been read" state lives in `Runner`, next to the random stream of the injected faults; `SimDisk::read` always returns correct data and `Runner` corrupts the result before feeding `ReadDone` to the machine. This lets `SimDisk::read` keep `&self`.
+Read faults are **transient**: the data on the fake disk does not change, only the result of one read is corrupted (a bit flip or an error). The simulator never corrupts two consecutive reads of the same region. Specifically: the simulator remembers which blocks have been read by a `Read` command of the machine, and a `Read` is corrupted only if none of its blocks has been read that way before. A block returns to the not-yet-read state when a write to it completes, when it is `Trim`med, and at a crash. The reads of `check_invariants` through `DiskView` are not corrupted and are not counted. The "block has been read" state lives in `Runner`, next to the random stream of the injected faults; `SimDisk::read` always returns correct data and `Runner` corrupts the result before feeding `ReadDone` to the machine. This lets `SimDisk::read` keep `&self`. The state is kept only in scenarios that inject read faults. The random stream of the read faults also decides whether a read is slow and for how long; the latency stream is still drawn for every completion. In the trace, the `ReadDone` line of a corrupted read ends with `fault: Flip { bit: N }` or `fault: Err(EIO)`.
 
 Because of this, a re-read (`architecture.md` section 18) is never corrupted: it returns exactly the data on the fake disk. This holds even when two operations read the same block, and even when the first read was bad because the data on disk is genuinely invalid (the tear of a non-durable write after a crash) and not because of an injected fault. Therefore `ERR_CORRUPT` is never valid in simulation (section 6.7), and an injected read fault is never a reason for the machine to emit `Fatal`. Read faults are injected even when the machine is `Booting`.
 
@@ -206,9 +206,9 @@ The machine has two levels of checking:
 | Function | What it checks | When it is called |
 |---|---|---|
 | `check_quick(disk)` | All structural invariants, but for each record reads only the header and the key: does not read the value, does not compute the CRC | After every `check_every` steps of the scenario |
-| `check_invariants(disk)` | Same as above, plus every validity condition in `formats.md` section 6, CRC included | After every `CHECK_FULL_EVERY` steps; before every crash; and after every reopen, as soon as the machine moves to `Ready`, before GET of every key |
+| `check_invariants(disk)` | Same as above, plus every validity condition in `formats.md` section 6, CRC included | After every `check_full_every` steps of the scenario; before every crash; and after every reopen, as soon as the machine moves to `Ready`, before GET of every key |
 
-`check_every` is 64 (`CHECK_EVERY`), and 256 for the scenarios from `cold-read` onward. A step that is due for both calls only `check_invariants`. When the machine is `Booting` or already `Stopped`, the checks by step count and before a crash are skipped.
+`check_every` is 64 (`CHECK_EVERY`) and `check_full_every` is 4096 (`CHECK_FULL_EVERY`), unless the scenario says otherwise. A scenario with long runs sets both higher: `cold-read` uses 2048 and 32,768, because the full check is the largest single cost of a step. A step that is due for both calls only `check_invariants`. When the machine is `Booting` or already `Stopped`, the checks by step count and before a crash are skipped.
 
 The two levels must be separate because the full version reads and computes the CRC of every live record, up to tens of MB each time. Calling it every 64 steps would make one seed cost tens of seconds, and the 100,000-seed gate could not run.
 
@@ -221,6 +221,7 @@ Each stage adds checks for the invariants that come into force in that stage:
 | T-2.6 | INV-7, INV-8, INV-15 |
 | T-3.3 | INV-11, INV-16, INV-17, INV-18 |
 | T-4.3 | INV-9, INV-24; INV-7 and INV-8 read cold records through `DiskView` |
+| T-4.4 | INV-23: a command refused for lack of RAM although a segment could be evicted |
 | T-5.4 | INV-16 extended to the C streams |
 | T-6.1 | The clause `ckpt_lsn <= install_mark <= durable_lsn < next_lsn` of INV-11 |
 | T-6.5 | INV-20 |
@@ -253,7 +254,7 @@ Error codes by the circumstances in which they are valid:
 |---|---|
 | `ERR_NOT_READY` | Before the shard moves to `Ready` |
 | `ERR_SHUTTING_DOWN` | After `Shutdown` |
-| `ERR_FULL` | For PUT, and for durable-class DELETE |
+| `ERR_FULL` | For PUT, and for durable-class DELETE. Refused for lack of RAM while a segment could have been evicted: the shard records it, and both structure checks report `INV-23` |
 | `ERR_BAD_REQUEST`, `ERR_TOO_LARGE`, `ERR_WRONG_SHARD` | The workload deliberately sent a bad command |
 | `ERR_CORRUPT` | Never |
 
@@ -293,6 +294,8 @@ The default scenario is the constant `DEFAULT_SCENARIO` in `crates/emberkv-sim/s
 | T-2.6 | `cache-ram` |
 | T-3.5 | `durable-basic` |
 | T-4.4 | `cold-read` |
+| `burst` | Batched write-heavy workload (`batch_max = 1536`, `close_conn = 1/2000`, `ram_segs = 32`, `ssd_segs = 256`, 65,000 steps, `io_lat` 100–400 us, up to 4,096 keys per class, mixed 256 B and 6–8 KiB values, hot reads on the durable class, 1–3 crashes, no read faults). Exercises emergency eviction (`Urgent::Cursor`, `Urgent::Parked` on D0, `Urgent::Queued` on `RAM_NEW`/`RAM_HOT`) inside `handle` and hot copies returning `home`; does not reach queued D0 segments | 4 (T-4.8) |
+| `burst-fast` | Companion to `burst` with `io_lat` 10–90 us, up to 8,192 keys per class, and `hot.keys_min = 6000`. Fewer uncommitted durable writes remain in flight during emergency eviction, reaching queued D0 segments, D0 cursors, and cursor rechecks after `walk_cursor` (queued `RAM_HOT` and hot copies sent home drop to 0/24) | 4 (T-4.8) |
 | T-5.5 | `cache-ssd` |
 | T-6.5 | `ckpt` |
 | T-7.5 | `all` |
@@ -327,7 +330,7 @@ Each scenario is a named set of parameters, declared in `crates/emberkv-sim/src/
 | `toy-<bug name>` | Toy store with one of the five planted bugs enabled; must fail | 1 |
 | `cache-ram` | Cache class only, no SSD, `ram_segs = 16`, clock jumps, forced tag collision mode | 2 |
 | `durable-basic` | Adds the durable class, crashes, torn writes, tears with holes. Large values so D0 segments turn over often. Has a mode that forces a batch to span two segments and then crashes at exactly that moment, and a double-crash mode: after that crash only a few durable commands run and then it crashes again | 3 |
-| `cold-read` | `ram_segs = 32`, RAM smaller than the data, cold reads, bit flips and read errors (also while `Booting`), slow reads, crashes, forced tag collision mode | 4 |
+| `cold-read` | `ram_segs = 32`, RAM smaller than the data, cold reads, bit flips and read errors (also while `Booting`), slow reads, crashes, forced tag collision mode. 200,000 steps, so that the RAM turns over at least three times. A tenth of the writes go to a few keys, so that hot copies of the others live long enough to be sent back to `home` | 4 |
 | `cache-ssd` | Cache streams on SSD, 64 SSD segments, `ram_segs = 32`, TTL from 1 second to 2 days, large clock jumps, bit flips, read errors, crashes, forced tag collision mode | 5 |
 | `ckpt` | `ram_segs = 32`. Frequent checkpoints, crashes in the middle of a checkpoint, clean shutdowns. Index of 16 pages or more (`nbuckets` of 1024 or more), `ckpt_pages_per_tick = 1`, RAM smaller than the data, slow reads, cache streams on SSD enabled with remaining lifetime from 600 seconds, a workload with DELETE and re-PUT on the cache class, bit flips and read errors (also while `Booting`) | 6 |
 | `cleaner` | 64 SSD segments, `ram_segs = 32`, SSD nearly full, RAM smaller than the data, slow reads, bit flips and read errors, continuous sweeping, crashes in the middle of a sweep, forced crash right before a sweep pass | 7 |

@@ -52,6 +52,8 @@ A gate is a command. The agent runs the command, pastes the tail of its output i
 | Planted bugs | `scripts/mutants.sh <T-N.x>` or `scripts/mutants.sh all` | Applies each planted-bug patch file to a temporary copy of the repo, then runs the simulation. The simulation must catch every bug | In the task that creates the planted bug; `all` when closing a stage. From stage 2 |
 | Measurement | `scripts/bench.sh <name>` | The measurement of hypothesis `Hn` | When closing a stage that has hypotheses |
 
+GitHub Actions runs the two quick gates on every push, and a longer simulation and all planted bugs on `main` every night (D-29). The full simulation of a stage may run there too, split over several machines (`sim-full.yml`).
+
 The contract of `scripts/sim.sh` is in `docs/sim.md` section 7. The contract of planted bugs and of `scripts/mutants.sh` is in `docs/sim.md` section 10.
 
 Rules of the gates:

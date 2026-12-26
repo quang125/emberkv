@@ -232,3 +232,30 @@ D-1 to D-19 were settled when the initial documentation package was written (202
 - **Checked:** Each translated file was compared with its original by script: headings, table rows, list items, code, IDs and numbers. The specifications were also compared for meaning by a second reader.
 - **Cost:** Commits made before this decision keep their old subjects, some with the Vietnamese labels. The translation may contain mistakes; the Vietnamese original of a sentence can be found in the history before this commit.
 - **Affects:** All of `docs/` and `process/`, `AGENTS.md` (rule R10), `README.md`, `scripts/sim.sh` (it reads the row "Open stage" of `docs/STATE.md`).
+
+## D-27: Keep the slot of an unreadable candidate when the key's own record is found
+
+- **Status:** APPROVED (by the coordinator, under the human's delegation)
+- **Date:** 2026-12-25
+- **Context:** Review of T-4.2 (finding 3). A verification read that fails twice leaves a candidate whose key is unknown. The rule was: a damaged candidate that cannot be `found`, or that must yield `found` to a match, loses its slot at once. But when another candidate matches the key, INV-8 (one slot per key) says that the damaged candidate is a different key. Removing its slot made an acknowledged key answer `NOT_FOUND` until the next reopen, although the read might have worked a moment later (INV-1). When the match was in RAM no read was issued and the slot stayed, so the outcome also depended on where the matching record was.
+- **Options:** (A) Keep as is: one remembered address, and an unrelated key is lost until the next reopen each time a read next to it fails twice. (B) Never remove the slot of a damaged candidate: without a match, one of them may be the key's own old record; its slot would survive the command, so the key could have two slots (INV-8) and a deleted or overwritten value could come back. (C) Keep the damaged candidates when a candidate matches, treat them as old versions of the key when none does, and decide once the last verification read is back. (D) Fail the command when a candidate is still damaged after the reread: the record is already in the log, so an error reply would be false.
+- **Choice:** C. The operation remembers the address of every damaged candidate until its last verification read is back. If a candidate matches the key, it is `found` and no damaged candidate loses its slot. If none matches, the damaged candidate with the smallest address becomes the old version and the others lose their slots, as before. The result does not depend on the order in which the reads finish. The rule is the same for PUT, DELETE and the replay, and for a match in RAM and a cold match.
+- **Cost:** `Verify::Pending` carries a list of addresses. It is empty, with no allocation, unless a candidate is damaged, and never holds more than one address per candidate of the probe. The key lock the operation already holds covers these slots until the end (INV-24). A record that is damaged for good keeps its slot, so every later durable command on a key with the same tag reads it twice again and increments `err_read` or `err_corrupt` again, unless its own record is in RAM.
+- **Limitation:** Without a match the damaged candidates still all go, including those of other keys: which one is the key's old record cannot be known. Such a key answers `NOT_FOUND` until the next reopen.
+- **Affects:** `architecture.md` sections 9.3, 9.5, 18; `invariants.md` INV-24 (its check covers the remembered candidates too); `stages/stage-4.md` T-4.2, acceptance 6. No change to the format or the protocol.
+
+## D-29: The gates also run on GitHub Actions
+
+- **Status:** APPROVED (asked for by the human)
+- **Date:** 2026-12-26
+- **Context:** The gates ran only on the development machine. A reader of the public repository could not see whether a commit passes them, and the guide was built and published by hand.
+- **Options:** (A) Keep as is. (B) Run the gates on GitHub Actions and drop the local run before a commit. (C) Run the same scripts in both places.
+- **Choice:** C. The workflows call the scripts of the repository and hold no test logic of their own, so a gate means the same in both places.
+  - `ci.yml`, on every push and pull request: `scripts/check.sh` and `scripts/sim.sh quick`.
+  - `nightly.yml`, on `main`: 2,000 seeds of each scenario with a storage shard, in a range that no earlier night has used, and `scripts/mutants.sh all`.
+  - `sim-full.yml`, started by hand when a stage closes: one `sim-full` line of the stage spec, the same seeds from 0, split over up to 20 machines. Its last job adds up the `PASS` lines and fails unless every seed passed. With `emberkv-sim --regressions` (part of `sim.sh quick`) on the same commit, it is worth the same as `scripts/sim.sh full`.
+  - `guide.yml`: builds the guide when it changes and publishes it from `main`.
+- **Limits:** `scripts/sim.sh full` in one piece takes longer than the six hours a job may take; hence the split. `scripts/bench.sh` is not run there: a shared virtual machine gives no usable numbers. Nothing that needs an account of the human runs there.
+- **Security:** Workflows get read access only; the job that publishes the guide also gets `pages: write` and `id-token: write`. Actions are pinned to a commit and the mdBook binaries to a SHA-256. No secret is stored.
+- **Cost:** Pinned versions must be raised by hand. A seed that fails at night must be copied into `regressions.txt` like any other.
+- **Affects:** `.github/workflows/`; `process/PROCESS.md` section 3; `README.md`.

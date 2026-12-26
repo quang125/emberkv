@@ -83,6 +83,10 @@ pub struct Shard {
     pub(crate) stats: Stats,
     /// Scratch buffer for copying a record between segments.
     pub(crate) copy_buf: Vec<u8>,
+    /// Set when a PUT (or durable write) is refused with `ERR_FULL` for lack of
+    /// RAM right after `urgent_victim` returned a victim (a bug in urgent
+    /// eviction). Not in `Stats`; `check_quick` and `check_invariants` report it.
+    pub(crate) urgent_evict_failed: Option<String>,
 }
 
 impl Shard {
@@ -145,6 +149,7 @@ impl Shard {
             ghost: Ghost::new(),
             stats: Stats::default(),
             copy_buf: Vec::new(),
+            urgent_evict_failed: None,
         };
         shard.advance_wall(now);
         if shard.phase == Phase::Booting {
@@ -511,7 +516,7 @@ pub(crate) mod testkit {
             }
         }
 
-        fn take_actions(&mut self, out: Vec<Action>) {
+        pub fn take_actions(&mut self, out: Vec<Action>) {
             for action in out {
                 match action {
                     Action::Reply { conn, req_id, resp } => self.replies.push((conn, req_id, resp)),
@@ -589,7 +594,7 @@ pub(crate) mod testkit {
         }
 
         /// The event that completes `io` the way the disk would.
-        fn complete(&mut self, io: Io) -> Event {
+        pub fn complete(&mut self, io: Io) -> Event {
             match io {
                 Io::Write { io, offset, data } => {
                     for (i, block) in data.chunks(BLOCK as usize).enumerate() {
