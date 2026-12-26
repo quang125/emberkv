@@ -86,6 +86,8 @@ stats_fields! {
     ram_to_hot,
     /// Cache records admitted to a C stream buffer.
     ram_to_ssd,
+    /// Cache segments given back because all their records had expired.
+    cseg_freed_expired,
     /// D0 commits submitted.
     commits,
     /// Records in those commits.
@@ -134,9 +136,9 @@ impl Stats {
 mod tests {
     use super::*;
 
-    /// Names of the table in `docs/architecture.md` section 19 up to T-5.2,
+    /// Names of the table in `docs/architecture.md` section 19 up to T-5.3,
     /// in table order, written out by hand.
-    const NAMES: [&str; 42] = [
+    const NAMES: [&str; 43] = [
         "get_cache",
         "get_durable",
         "put_cache",
@@ -165,6 +167,7 @@ mod tests {
         "ram_drop_no_space",
         "ram_to_hot",
         "ram_to_ssd",
+        "cseg_freed_expired",
         "commits",
         "commit_records",
         "commit_pad_bytes",
@@ -218,20 +221,21 @@ mod tests {
             ram_drop_no_space: 26,
             ram_to_hot: 27,
             ram_to_ssd: 28,
-            commits: 29,
-            commit_records: 30,
-            commit_pad_bytes: 31,
-            ssd_reads_get: 32,
-            ssd_reads_verify: 33,
-            ssd_reads_bg: 34,
-            read_retries: 35,
-            err_corrupt: 36,
-            err_read: 37,
-            index_used_slots: 38,
-            index_overflow_buckets: 39,
-            index_bytes: 40,
-            recover_replayed: 41,
-            recover_verify_reads: 42,
+            cseg_freed_expired: 29,
+            commits: 30,
+            commit_records: 31,
+            commit_pad_bytes: 32,
+            ssd_reads_get: 33,
+            ssd_reads_verify: 34,
+            ssd_reads_bg: 35,
+            read_retries: 36,
+            err_corrupt: 37,
+            err_read: 38,
+            index_used_slots: 39,
+            index_overflow_buckets: 40,
+            index_bytes: 41,
+            recover_replayed: 42,
+            recover_verify_reads: 43,
         };
         let text = s.render();
         assert!(text.ends_with('\n'));

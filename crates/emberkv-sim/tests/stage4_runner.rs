@@ -41,15 +41,18 @@ fn cold_read_is_the_default_scenario() {
 // Taken again with T-5.2, which adds the STATS lines `hit_ssd_cache` and `ssd_bytes_c`.
 // All six differ in nothing else: rendered without these two lines, STATS gives the
 // digests of T-5.1. These seeds never fill a cache buffer.
+//
+// Taken again with T-5.3, which adds the STATS line `cseg_freed_expired`. Without that
+// line STATS gives the digests of T-5.2 for all six: no cache segment expires in them.
 #[test]
 fn the_digests_of_the_older_scenarios_do_not_change() {
     let golden: [(&str, u64, u32, u64, u64); 6] = [
-        ("durable-basic", 0, 0xefe0_a1be, 7360, 7003),
-        ("durable-basic", 1, 0xee4a_e99e, 2191, 1833),
-        ("durable-basic", 42, 0x7459_95a0, 1919, 1762),
-        ("cache-ram", 0, 0xc906_f5c9, 0, 0),
-        ("cache-ram", 1, 0xf6ed_24eb, 0, 0),
-        ("cache-ram", 42, 0x558a_3b2c, 0, 0),
+        ("durable-basic", 0, 0xd4f6_85f9, 7360, 7003),
+        ("durable-basic", 1, 0x6049_53f0, 2191, 1833),
+        ("durable-basic", 42, 0xcc03_d7c4, 1919, 1762),
+        ("cache-ram", 0, 0xc2fa_63ec, 0, 0),
+        ("cache-ram", 1, 0xe1c0_bd40, 0, 0),
+        ("cache-ram", 42, 0x4739_5ae5, 0, 0),
     ];
     for (name, seed, digest, puts, after_reopen) in golden {
         let sc = scenario(name).expect("exists");

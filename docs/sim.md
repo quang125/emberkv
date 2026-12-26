@@ -74,10 +74,11 @@ pub fn trim(&mut self, offset: u64, len: u64);                                  
 pub fn crash(&mut self, rng: &mut Rng, profile: &CrashProfile);                            // see below
 ```
 
-**Checking the core's contract.** `SimDisk` also checks two things. A violation fails the run immediately.
+**Checking the core's contract.** `SimDisk` and `Runner` also check three things. A violation fails the run immediately.
 
 - `offset` and `len` of `Read`, `Write`, `Trim` are multiples of `BLOCK` and lie within the file.
 - INV-10: within one run (from open to stop or crash), a block with an offset from `SEG_BASE` that has had a write submitted must not have a write submitted again until the region containing it is `Trim`med. `SimDisk` marks every write with an offset from `SEG_BASE` by itself at submission. `Runner` does not need to know which stream a write belongs to. The superblock region (offsets below `SEG_BASE`) may be rewritten freely.
+- A `Trim`, with or without effect, or a `Write` must not share a byte with a `Read` that has been submitted and has not completed (`architecture.md` sections 6.3 and 7.3). `Runner` checks this, because it knows which reads are in flight. A violation has the label `IO`.
 
 The INV-10 mark is removed only by `trim` and `trim_noop` (for that region) and by `crash` (entirely).
 
@@ -283,7 +284,7 @@ emberkv-sim --regressions                                          runs every se
 - When every seed passes: before the last line, it prints `durable puts ok: <a>, after a reopen: <b>` (the total number of durable-class PUT commands that received `OK`, and separately the number of commands that received `OK` after the first reopen within the same seed; these two numbers are also compared in the determinism check and summed across `--jobs`); the last line is still `PASS <number of seeds>`, exit code 0. For `--seeds` running 100 seeds or more on a scenario that sends durable-class PUT and reopens the machine, if either of the two numbers is 0, the run fails with an error message and exit code 1 (the errors of each seed are still reported first). Runs with fewer seeds, `--regressions`, and scenarios that do not have both of the conditions above are not subject to this check.
 - When a seed fails: print the report of the smallest failing seed and exit with code 1. The report consists of one line `FAIL seed=<n> scenario=<name> step=<step> inv=<ID> <detail>`, followed by the last 50 events, one per line, each shorter than 300 characters.
 - `<ID>` is the ID of the violated invariant. A machine that emits `Fatal` during a reopen is reported as `inv=INV-19` (section 2).
-- Three kinds of failure not tied to any invariant use their own labels: `FATAL` (the machine emits `Fatal` outside a reopen), `IO` (an I/O command that is misaligned or outside the file), `PANIC` (the machine panics).
+- Three kinds of failure not tied to any invariant use their own labels: `FATAL` (the machine emits `Fatal` outside a reopen), `IO` (an I/O command that is misaligned, outside the file, or a `Trim` or `Write` over a `Read` in flight), `PANIC` (the machine panics).
 - Wrong arguments or a scenario name that does not exist: print the usage, exit code 2.
 
 The default scenario is the constant `DEFAULT_SCENARIO` in `crates/emberkv-sim/src/scenario.rs`. The task that creates a stage's scenario changes `DEFAULT_SCENARIO` in the same commit:

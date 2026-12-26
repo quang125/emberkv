@@ -524,6 +524,9 @@ pub struct Runner<M: Machine> {
     /// trimmed, or since the last crash (`docs/sim.md` section 4). Kept only while the
     /// scenario injects read faults.
     read_blocks: BTreeSet<u64>,
+    /// `Read`s submitted and not completed: id, offset, length. The bytes under one may
+    /// not change before it completes (`docs/sim.md` section 3).
+    reads_in_flight: Vec<(IoId, u64, u64)>,
     queue: EventQueue<Ev>,
     /// Deadlines of the `Wake` events in the queue.
     wakes: BTreeSet<u64>,
@@ -636,6 +639,7 @@ impl<M: Machine> Runner<M> {
             read_rng,
             batch_rng,
             read_blocks: BTreeSet::new(),
+            reads_in_flight: Vec::new(),
             queue: EventQueue::new(),
             wakes: BTreeSet::new(),
             now_ns: 0,
@@ -994,6 +998,7 @@ impl<M: Machine> Runner<M> {
         let fates = self.disk.crash(&mut self.fault_rng, &self.sc.crash_profile);
         self.stats.crash_torn += u32::from(fates.torn_prefix + fates.torn_holes > 0);
         self.read_blocks.clear();
+        self.reads_in_flight.clear();
         self.machine = None;
         self.queue.clear();
         self.wakes.clear();
@@ -1206,6 +1211,17 @@ impl<M: Machine> Runner<M> {
             _ => {}
         }
         fault
+    }
+
+    /// The oldest `Read` in flight that shares a byte with `offset..offset + len`, as the
+    /// end of a failure message.
+    fn read_under(&self, offset: u64, len: u64) -> Option<String> {
+        let end = offset.saturating_add(len);
+        let under = |r: &&(IoId, u64, u64)| r.1 < end && offset < r.1.saturating_add(r.2);
+        let (io, at, n) = self.reads_in_flight.iter().filter(under).min()?;
+        Some(format!(
+            "while the read {io:?} of {n} bytes at {at} is in flight"
+        ))
     }
 
     /// Completion time of a `Read` submitted now: the slow range with the chance `read_slow`,
@@ -1493,6 +1509,10 @@ impl<M: Machine> Runner<M> {
                 len,
                 fault,
             } => {
+                let ended = (io, offset, u64::from(len));
+                if let Some(i) = self.reads_in_flight.iter().position(|r| *r == ended) {
+                    self.reads_in_flight.swap_remove(i);
+                }
                 let result = match fault {
                     ReadFault::Err => Err(IoError::Os(EIO)),
                     ReadFault::None | ReadFault::Flip { .. } => {
@@ -1625,6 +1645,7 @@ impl<M: Machine> Runner<M> {
                     if let Err(e) = self.disk.check_range(offset, u64::from(len)) {
                         return Err(self.disk_failure(e));
                     }
+                    self.reads_in_flight.push((io, offset, u64::from(len)));
                     let fault = self.read_fate(offset, len);
                     let at = self.read_done_at();
                     self.queue.push(
@@ -1642,6 +1663,10 @@ impl<M: Machine> Runner<M> {
                         let detail = format!("IO: write {io:?}: shared window outside its buffer");
                         return Err(self.fail(IO, detail));
                     };
+                    if let Some(read) = self.read_under(offset, bytes.len() as u64) {
+                        let detail = format!("IO: write {io:?} at {offset} {read}");
+                        return Err(self.fail(IO, detail));
+                    }
                     if self.sb_armed {
                         if let Err(detail) =
                             superblock_write_problem(&self.disk, offset, bytes.len())
@@ -1689,6 +1714,10 @@ impl<M: Machine> Runner<M> {
                 Action::Trim { offset, len } => {
                     if let Err(e) = self.disk.check_range(offset, len) {
                         return Err(self.disk_failure(e));
+                    }
+                    if let Some(read) = self.read_under(offset, len) {
+                        let detail = format!("IO: trim of {len} bytes at {offset} {read}");
+                        return Err(self.fail(IO, detail));
                     }
                     // A `Trim` that does nothing, now and then (`docs/sim.md` section 4).
                     let noop =
@@ -2006,6 +2035,13 @@ mod tests {
         DoubleWake,
         /// Write, Trim, Write on block SEG_BASE at requests 1, 2, 3; replies `Stats`.
         WriteTrimWrite,
+        /// The opening reads two blocks from SEG_BASE and emits, at once or (`true`) when
+        /// the read is done, a `Trim` or a `Write` of one block, `block` blocks further.
+        UnderRead {
+            trim: bool,
+            block: u64,
+            wait: bool,
+        },
         /// Replies `Stats`; in the second run (`true`) the reply to request n differs.
         DifferAt(bool, u32),
         /// The opening emits `Fatal`, then a write with a window outside its buffer.
@@ -2084,6 +2120,20 @@ mod tests {
         }
     }
 
+    /// The `Trim` or `Write` of `Mode::UnderRead`.
+    fn over_read(trim: bool, block: u64) -> Action {
+        let offset = SEG_BASE + block * u64::from(BLOCK);
+        if trim {
+            let len = u64::from(BLOCK);
+            return Action::Trim { offset, len };
+        }
+        Action::Write {
+            io: IoId(2),
+            offset,
+            buf: IoBuf::Owned(pattern()),
+        }
+    }
+
     impl Fake {
         fn open(mode: Mode, shared: Rc<Shared>, now: Time, out: &mut Vec<Action>) -> Fake {
             let phase = match mode {
@@ -2113,6 +2163,17 @@ mod tests {
                 }
                 Mode::WriteSyncAtOpen => {
                     out.extend(write_then_sync());
+                    Phase::Ready
+                }
+                Mode::UnderRead { trim, block, wait } => {
+                    out.push(Action::Read {
+                        io: IoId(1),
+                        offset: SEG_BASE,
+                        len: 2 * BLOCK,
+                    });
+                    if !wait {
+                        out.push(over_read(trim, block));
+                    }
                     Phase::Ready
                 }
                 Mode::WakeAtOpen => {
@@ -2174,6 +2235,7 @@ mod tests {
                         | Mode::Booting(_)
                         | Mode::Broken
                         | Mode::WriteSyncAtOpen
+                        | Mode::UnderRead { .. }
                         | Mode::WakeAtOpen => out.push(stats(conn, req_id, String::new())),
                         Mode::Counter => out.push(stats(conn, req_id, self.instance.to_string())),
                         Mode::NeverReply | Mode::WakeForever => {}
@@ -2270,6 +2332,16 @@ mod tests {
                         out.push(Action::Fatal {
                             reason: "read back other bytes".to_string(),
                         });
+                    }
+                }
+                Event::ReadDone { .. } => {
+                    if let Mode::UnderRead {
+                        trim,
+                        block,
+                        wait: true,
+                    } = self.mode
+                    {
+                        out.push(over_read(trim, block));
                     }
                 }
                 _ => {}
@@ -3044,6 +3116,29 @@ mod tests {
     #[test]
     fn trim_allows_writing_a_block_again() {
         assert!(run(Mode::WriteTrimWrite).is_ok());
+    }
+
+    // Review of T-5.3: the bytes under a `Read` in flight may not change. Next to it, or
+    // once it is done, a `Trim` and a `Write` are fine.
+    #[test]
+    fn a_trim_or_write_under_a_read_in_flight_is_io() {
+        for trim in [true, false] {
+            for block in 0..3 {
+                for wait in [true, false] {
+                    let mode = Mode::UnderRead { trim, block, wait };
+                    if wait || block == 2 {
+                        assert!(run(mode).is_ok(), "{mode:?}");
+                        continue;
+                    }
+                    let f = fail(mode);
+                    assert_failure(&f, IO, 0);
+                    let what = if trim { "IO: trim" } else { "IO: write" };
+                    assert!(f.violation.detail.starts_with(what), "{f:?}");
+                    let read = "while the read IoId(1) of 8192 bytes";
+                    assert!(f.violation.detail.contains(read), "{f:?}");
+                }
+            }
+        }
     }
 
     // Review 1 and 2, finding 4/3: check_seed runs the seed twice through the

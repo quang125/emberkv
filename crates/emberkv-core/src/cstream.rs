@@ -4,20 +4,29 @@
 //! `C0..C7`. A full buffer is closed and becomes one `Write` of the whole
 //! segment, without a sync; when RAM runs out, the fullest buffer is closed
 //! early. The image stays in RAM until the `WriteDone`, and serves GETs until
-//! then: before it, the disk does not hold the records. Whole-segment expiry
-//! and eviction follow in T-5.3 and T-5.4.
+//! then: before it, the disk does not hold the records.
 //!
-//! A C segment in use is in exactly one place: `open`, `writing` or `closed`.
+//! A written segment whose records have all expired is reclaimed (section
+//! 11.2): read whole, walked record by record until no slot points into it,
+//! then freed and trimmed. Eviction for lack of space follows in T-5.4.
+//!
+//! A C segment in use is in exactly one place: `open`, `writing`, `closed` or
+//! `reclaim`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use crate::api::{Action, IoBuf};
+use emberkv_buf::AlignedBuf;
+
+use crate::api::{Action, IoBuf, IoError};
 use crate::consts::{BLOCK, KEY_MIN, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE};
 use crate::index::Probe;
 use crate::io::IoPurpose;
+use crate::ops::{key_hash_of, lock_key, probe_of};
 use crate::ram::OwnedRec;
-use crate::record::{encoded_len, RecordSpec};
+use crate::record::{
+    decode, encoded_len, walk_segment, RecordCrc, RecordRef, RecordSpec, WalkStop,
+};
 use crate::segtab::{ssd_offset, SegImage};
 use crate::shard::Shard;
 use crate::types::{span_of, ttl_class, Addr, Class, KeyHash, SegId, Stream, Time};
@@ -42,6 +51,69 @@ pub struct CacheStreams {
     /// The entries of `closed` in `C0..C6` with an expiry, by
     /// `(max_expire, seg_seq)`: the first expires first.
     pub(crate) expiry: BTreeSet<(u32, u64, SegId)>,
+    /// The segment being reclaimed. At most one at a time: its read buffer is
+    /// outside `ram_segs`.
+    pub(crate) reclaim: Option<CacheReclaim>,
+    /// Segments whose slots were removed by a sweep of the index instead of a walk.
+    #[cfg(test)]
+    pub(crate) sweeps: u64,
+}
+
+/// Why a cache segment is reclaimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReclaimKind {
+    /// Every record in it has expired.
+    Expired,
+    /// SSD segments run short. Built from T-5.4 on.
+    #[allow(dead_code)]
+    Evict,
+}
+
+/// How far the reclaim of a segment is.
+#[derive(Debug)]
+pub(crate) enum ReclaimPhase {
+    /// Waiting for the `ReadDone` of the whole segment.
+    Reading,
+    /// Walking the records. `next`: offset of the next one; `visited`: records
+    /// seen so far; `left`: offsets of the live records whose lock was held.
+    Walking {
+        buf: AlignedBuf,
+        next: u32,
+        visited: u32,
+        left: BTreeSet<u32>,
+    },
+    /// The walk is complete; only the records of `left` remain.
+    Draining {
+        buf: AlignedBuf,
+        left: BTreeSet<u32>,
+    },
+    /// The index was swept instead of the walk, and the lock of some slots was held.
+    Sweeping,
+}
+
+/// The reclaim of one closed cache segment.
+#[derive(Debug)]
+pub(crate) struct CacheReclaim {
+    pub seg: SegId,
+    pub seg_seq: u64,
+    pub kind: ReclaimKind,
+    /// The segment has been read a second time, or is about to be.
+    pub reread: bool,
+    /// Bytes reinserted from this segment, both walks together. Used from T-5.4 on.
+    #[allow(dead_code)]
+    pub reinserted: u32,
+    pub phase: ReclaimPhase,
+}
+
+/// What a step of a reclaim came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    /// Every record was handled.
+    Done,
+    /// A `ReadDone`, more budget or the release of a lock is needed.
+    Wait,
+    /// The walk did not see every record.
+    Incomplete,
 }
 
 impl CacheStreams {
@@ -227,6 +299,272 @@ impl Shard {
             self.cstreams.expiry.insert((max_expire, seg_seq, seg));
         }
     }
+
+    /// Step 3 of `tick` (`docs/architecture.md` section 15): goes on with the
+    /// current reclaim and starts the next ones, at most `budget` records in
+    /// all. Ends when a segment is being read, the budget is used up, the
+    /// records left wait for their locks, or there is nothing to reclaim; so
+    /// `reclaim` is `None` afterwards only when nothing is left to do.
+    pub(crate) fn cache_reclaim_tick(&mut self, mut budget: u32, now: Time, out: &mut Vec<Action>) {
+        loop {
+            let current = self.cstreams.reclaim.take();
+            let Some(mut current) = current.or_else(|| self.next_reclaim(now, out)) else {
+                return;
+            };
+            let goes_on = match self.reclaim_step(&mut current, &mut budget) {
+                // A slot still points into the segment although every record the
+                // walk found was handled: what was read is not what was written.
+                Progress::Done if self.live_records(current.seg) == 0 => {
+                    self.finish_reclaim(&current, out);
+                    true
+                }
+                Progress::Done | Progress::Incomplete => self.reclaim_failed(current, false, out),
+                Progress::Wait => {
+                    self.cstreams.reclaim = Some(current);
+                    false
+                }
+            };
+            if !goes_on {
+                return;
+            }
+        }
+    }
+
+    /// True when the next `tick` can go on with a reclaim: in `Walking`,
+    /// `Draining` and `Sweeping`. False in `Reading`, whose `ReadDone` wakes the
+    /// shard, and with no reclaim.
+    pub(crate) fn cache_reclaim_pending(&self) -> bool {
+        let current = self.cstreams.reclaim.as_ref();
+        current.is_some_and(|r| !matches!(r.phase, ReclaimPhase::Reading))
+    }
+
+    /// The `Read` of `seg` in its use `seg_seq` is over. Ignored unless it is the
+    /// one the current reclaim waits for. The walk itself runs in `tick`.
+    pub(crate) fn cache_read_done(
+        &mut self,
+        seg: SegId,
+        seg_seq: u64,
+        reread: bool,
+        result: Result<AlignedBuf, IoError>,
+        out: &mut Vec<Action>,
+    ) {
+        let waiting = self.cstreams.reclaim.take_if(|r| {
+            (r.seg, r.seg_seq, r.reread) == (seg, seg_seq, reread)
+                && matches!(r.phase, ReclaimPhase::Reading)
+        });
+        let Some(mut current) = waiting else {
+            return;
+        };
+        let failed = result.is_err();
+        let whole = result.ok().filter(|buf| buf.len() == SEG_SIZE as usize);
+        let Some(mut buf) = whole else {
+            self.reclaim_failed(current, failed, out);
+            return;
+        };
+        // What follows the records may be left of an earlier use (section 7.4).
+        let fill = self.segs.meta(seg).map_or(0, |m| m.fill);
+        if let Some(rest) = buf.as_mut_slice().get_mut(fill as usize..) {
+            rest.fill(0);
+        }
+        current.phase = ReclaimPhase::Walking {
+            buf,
+            next: SEG_HDR,
+            visited: 0,
+            left: BTreeSet::new(),
+        };
+        self.cstreams.reclaim = Some(current);
+    }
+
+    /// Takes the next segment to reclaim out of its place and emits its `Read`:
+    /// the closed segment that expires first, once it has expired.
+    fn next_reclaim(&mut self, now: Time, out: &mut Vec<Action>) -> Option<CacheReclaim> {
+        let &(max_expire, seg_seq, seg) = self.cstreams.expiry.first()?;
+        if max_expire > now.wall_s {
+            return None;
+        }
+        self.cstreams.expiry.pop_first();
+        self.cstreams.closed.remove(&seg_seq);
+        self.read_for_reclaim(seg, seg_seq, false, out);
+        Some(CacheReclaim {
+            seg,
+            seg_seq,
+            kind: ReclaimKind::Expired,
+            reread: false,
+            reinserted: 0,
+            phase: ReclaimPhase::Reading,
+        })
+    }
+
+    /// Emits the `Read` of the whole segment `seg`.
+    fn read_for_reclaim(&mut self, seg: SegId, seg_seq: u64, reread: bool, out: &mut Vec<Action>) {
+        self.stats.ssd_reads_bg += 1;
+        let io = self.io.alloc(IoPurpose::CacheRead {
+            seg,
+            seg_seq,
+            reread,
+        });
+        out.push(Action::Read {
+            io,
+            offset: ssd_offset(seg, 0),
+            len: SEG_SIZE,
+        });
+    }
+
+    /// Goes on with `current`. Each record looked at costs one unit of `budget`.
+    fn reclaim_step(&mut self, current: &mut CacheReclaim, budget: &mut u32) -> Progress {
+        let seg = current.seg;
+        // Four bytes: `self` is changed while a record is held.
+        let crc = self.segs.record_crc().clone();
+        match &mut current.phase {
+            ReclaimPhase::Reading => Progress::Wait,
+            ReclaimPhase::Walking {
+                buf,
+                next,
+                visited,
+                left,
+            } => loop {
+                let mut found = None;
+                let stop = walk_segment(buf.as_slice(), *next, &crc, |at, rec| {
+                    found = Some((at, rec));
+                    false
+                });
+                let (WalkStop::Stopped { offset }, Some((at, rec))) = (stop, found) else {
+                    // A `total_len` read as 0 ends the walk without an error, so
+                    // the count is needed as well.
+                    let rec_total = self.segs.meta(seg).map_or(0, |m| m.rec_total);
+                    if stop != WalkStop::End || *visited != rec_total {
+                        return Progress::Incomplete;
+                    }
+                    if left.is_empty() {
+                        return Progress::Done;
+                    }
+                    let walked = std::mem::replace(&mut current.phase, ReclaimPhase::Reading);
+                    if let ReclaimPhase::Walking { buf, left, .. } = walked {
+                        current.phase = ReclaimPhase::Draining { buf, left };
+                    }
+                    return Progress::Wait;
+                };
+                if *budget == 0 {
+                    return Progress::Wait;
+                }
+                *budget -= 1;
+                *visited = visited.saturating_add(1);
+                *next = offset;
+                if !self.reclaim_record(seg, at, &rec) {
+                    left.insert(at);
+                }
+            },
+            ReclaimPhase::Draining { buf, left } => {
+                left.retain(|&at| {
+                    if *budget == 0 {
+                        return true;
+                    }
+                    *budget -= 1;
+                    let rec = record_at(buf.as_slice(), at, &crc);
+                    rec.is_some_and(|rec| !self.reclaim_record(seg, at, &rec))
+                });
+                if left.is_empty() {
+                    Progress::Done
+                } else {
+                    Progress::Wait
+                }
+            }
+            ReclaimPhase::Sweeping => {
+                if self.sweep_segment(seg).is_empty() {
+                    Progress::Done
+                } else {
+                    Progress::Wait
+                }
+            }
+        }
+    }
+
+    /// Handles the record `rec` found at offset `at` of `seg`: one that no slot
+    /// points at is garbage, any other loses its slot. False, with nothing
+    /// changed, when the lock of its slot is held (INV-24).
+    fn reclaim_record(&mut self, seg: SegId, at: u32, rec: &RecordRef<'_>) -> bool {
+        let Some(addr) = Addr::new(seg, at) else {
+            return true; // Not reached: a record starts within the segment.
+        };
+        let h = key_hash_of(self.cfg.hash_seed, rec.class, rec.key);
+        let probe = probe_of(h, rec.class);
+        let slots = self.index.candidates(probe);
+        if !slots.iter().any(|s| s.addr() == addr) {
+            return true;
+        }
+        let lock = lock_key(h.bucket(self.cfg.nbuckets), h.tag(), rec.class);
+        if self.locks.is_held(lock) {
+            return false;
+        }
+        self.unlink(probe, addr);
+        true
+    }
+
+    /// A `Read` or the walk of what it brought did not give every record of
+    /// `current` (section 7.4); `io_error` when the `ReadDone` carried an error.
+    /// The first time the segment is read again. The second time its slots are
+    /// removed by a sweep of the index. True when the segment was freed.
+    fn reclaim_failed(
+        &mut self,
+        mut current: CacheReclaim,
+        io_error: bool,
+        out: &mut Vec<Action>,
+    ) -> bool {
+        let seg = current.seg;
+        if !current.reread {
+            self.stats.read_retries += 1;
+            self.read_for_reclaim(seg, current.seg_seq, true, out);
+            current.reread = true;
+            current.phase = ReclaimPhase::Reading;
+            self.cstreams.reclaim = Some(current);
+            return false;
+        }
+        if io_error {
+            self.stats.err_read += 1;
+        } else {
+            self.stats.err_corrupt += 1;
+        }
+        #[cfg(test)]
+        {
+            self.cstreams.sweeps += 1;
+        }
+        if self.sweep_segment(seg).is_empty() {
+            self.finish_reclaim(&current, out);
+            return true;
+        }
+        current.phase = ReclaimPhase::Sweeping;
+        self.cstreams.reclaim = Some(current);
+        false
+    }
+
+    /// No slot points into the segment any more: frees it and emits its `Trim`.
+    fn finish_reclaim(&mut self, done: &CacheReclaim, out: &mut Vec<Action>) {
+        let freed = self.segs.free_ssd(done.seg);
+        debug_assert!(freed, "a reclaimed C segment is Sealed without an image");
+        if !freed {
+            return; // Not reached.
+        }
+        self.stats.segs_freed += 1;
+        match done.kind {
+            ReclaimKind::Expired => self.stats.cseg_freed_expired += 1,
+            ReclaimKind::Evict => {} // T-5.4 counts it.
+        }
+        out.push(Action::Trim {
+            offset: ssd_offset(done.seg, 0),
+            len: u64::from(SEG_SIZE),
+        });
+    }
+
+    /// `rec_live` of `seg`: exact for a cache segment, which no hot copy names.
+    fn live_records(&self, seg: SegId) -> u32 {
+        self.segs.meta(seg).map_or(0, |m| m.rec_live)
+    }
+}
+
+/// The record at offset `at` of the segment `bytes`; `None` when it is not valid.
+fn record_at<'a>(bytes: &'a [u8], at: u32, crc: &RecordCrc) -> Option<RecordRef<'a>> {
+    let rest = bytes.get(at as usize..)?;
+    decode(rest, SEG_SIZE.saturating_sub(at), crc).ok()
 }
 
 #[cfg(test)]
@@ -786,12 +1124,12 @@ mod write_tests {
     use crate::types::Slot;
 
     /// A TTL of class C1.
-    const TTL_C1: u32 = 3_600;
+    pub(super) const TTL_C1: u32 = 3_600;
 
     /// A record of a test: key, value, TTL.
-    type Rec<'a> = (&'a [u8], &'a [u8], u32);
+    pub(super) type Rec<'a> = (&'a [u8], &'a [u8], u32);
 
-    fn cput(key: &[u8], value: &[u8], ttl_s: u32) -> Op {
+    pub(super) fn cput(key: &[u8], value: &[u8], ttl_s: u32) -> Op {
         Op::Put {
             class: Class::Cache,
             key: key.to_vec(),
@@ -800,21 +1138,21 @@ mod write_tests {
         }
     }
 
-    fn cget(key: &[u8]) -> Op {
+    pub(super) fn cget(key: &[u8]) -> Op {
         Op::Get {
             class: Class::Cache,
             key: key.to_vec(),
         }
     }
 
-    fn cdel(key: &[u8]) -> Op {
+    pub(super) fn cdel(key: &[u8]) -> Op {
         Op::Delete {
             class: Class::Cache,
             key: key.to_vec(),
         }
     }
 
-    fn value_of(v: &[u8]) -> Response {
+    pub(super) fn value_of(v: &[u8]) -> Response {
         Response::Value(v.to_vec())
     }
 
@@ -823,22 +1161,22 @@ mod write_tests {
     }
 
     /// The slots of the probe of `key`, in traversal order.
-    fn slots(rig: &D0Rig, key: &[u8]) -> Vec<Slot> {
+    pub(super) fn slots(rig: &D0Rig, key: &[u8]) -> Vec<Slot> {
         rig.shard.index.candidates(probe(key)).iter().collect()
     }
 
     /// The one slot of the probe of `key`.
-    fn slot(rig: &D0Rig, key: &[u8]) -> Slot {
+    pub(super) fn slot(rig: &D0Rig, key: &[u8]) -> Slot {
         let found = slots(rig, key);
         assert_eq!(found.len(), 1, "{found:?}");
         found[0]
     }
 
-    fn live(rig: &D0Rig, seg: SegId) -> u32 {
+    pub(super) fn live(rig: &D0Rig, seg: SegId) -> u32 {
         rig.shard.segs.meta(seg).expect("in use").rec_live
     }
 
-    fn stats(rig: &D0Rig) -> Stats {
+    pub(super) fn stats(rig: &D0Rig) -> Stats {
         rig.shard.stats().clone()
     }
 
@@ -856,7 +1194,7 @@ mod write_tests {
     }
 
     /// Sends `op`, which is answered at once, without a tick.
-    fn now(rig: &mut D0Rig, op: Op) -> Response {
+    pub(super) fn now(rig: &mut D0Rig, op: Op) -> Response {
         let id = rig.send(op);
         let mut replies = rig.take_replies();
         assert_eq!(replies.len(), 1, "{replies:?}");
@@ -866,7 +1204,7 @@ mod write_tests {
     }
 
     /// `n` cache keys with the same bucket and tag.
-    fn colliding(n: usize) -> Vec<Vec<u8>> {
+    pub(super) fn colliding(n: usize) -> Vec<Vec<u8>> {
         let nbuckets = cfg(RAM_SEGS_MIN_SSD).nbuckets;
         let mut seen: BTreeMap<(u32, u16), Vec<Vec<u8>>> = BTreeMap::new();
         for i in 0u32.. {
@@ -905,7 +1243,7 @@ mod write_tests {
     }
 
     /// Fills the buffer of `class` until exactly `leave` bytes are free.
-    fn fill_c(rig: &mut D0Rig, class: u8, leave: u32) -> SegId {
+    pub(super) fn fill_c(rig: &mut D0Rig, class: u8, leave: u32) -> SegId {
         let longest = encoded_len(1, VAL_MAX, false);
         let unchecked = std::mem::replace(&mut rig.unchecked, true);
         let mut seg = rig.shard.cstreams.open_seg(class);
@@ -937,7 +1275,7 @@ mod write_tests {
 
     /// Stores the records in RAM, reads each once, and evicts them to the C
     /// streams: with `freq` 0, in open buffers. Completes no I/O.
-    fn admit(rig: &mut D0Rig, recs: &[Rec]) {
+    pub(super) fn admit(rig: &mut D0Rig, recs: &[Rec]) {
         for &(key, value, ttl_s) in recs {
             assert_eq!(now(rig, cput(key, value, ttl_s)), Response::Ok);
             assert_eq!(now(rig, cget(key)), value_of(value));
@@ -946,14 +1284,14 @@ mod write_tests {
     }
 
     /// Closes every open C buffer early. The writes stay in flight.
-    fn flush_all(rig: &mut D0Rig) {
+    pub(super) fn flush_all(rig: &mut D0Rig) {
         let mut out = Vec::new();
         while rig.shard.flush_fullest_open_cache(&mut out) {}
         rig.take_actions(out);
     }
 
     /// A rig with the records on the SSD only.
-    fn cold_rig(recs: &[Rec]) -> D0Rig {
+    pub(super) fn cold_rig(recs: &[Rec]) -> D0Rig {
         let mut rig = D0Rig::new();
         admit(&mut rig, recs);
         flush_all(&mut rig);
@@ -1337,16 +1675,16 @@ mod write_tests {
     }
 
     // Section 9.1 step 8: a record that expires while the GET waits is a miss,
-    // and its slot goes.
+    // and its slot goes. A record that lives longer keeps the segment.
     #[test]
     fn a_cache_record_that_expires_during_the_read_is_a_miss() {
-        let mut rig = cold_rig(&[(b"k", b"v", 700)]);
+        let mut rig = cold_rig(&[(b"k", b"v", 700), (b"later", b"l", 900)]);
         let seg = slot(&rig, b"k").addr().seg();
         rig.send(cget(b"k"));
         rig.now = at(rig.now.wall_s + 700);
         rig.settle();
         assert_eq!(rig.take_replies()[0].1, Response::NotFound);
-        assert_eq!((slots(&rig, b"k").len(), live(&rig, seg)), (0, 0));
+        assert_eq!((slots(&rig, b"k").len(), live(&rig, seg)), (0, 1));
         let s = stats(&rig);
         assert_eq!((s.miss_cache, s.miss_durable, s.hit_ssd_cache), (1, 0, 0));
     }
@@ -1374,7 +1712,7 @@ mod write_tests {
     }
 
     /// Everything a refused PUT could change, but the images.
-    fn trace(rig: &D0Rig) -> String {
+    pub(super) fn trace(rig: &D0Rig) -> String {
         let s = &rig.shard;
         let mut all: Vec<(u32, Slot)> = Vec::new();
         s.index.for_each_slot(|b, slot| all.push((b, slot)));
@@ -1701,5 +2039,805 @@ mod write_tests {
             assert_eq!(rig.req(cget(key)), value_of(value));
         }
         assert_eq!(stats(&rig).hit_ssd_cache, 4);
+    }
+}
+
+#[cfg(test)]
+mod reclaim_tests {
+    use super::write_tests::*;
+    use super::*;
+    use crate::api::{Event, Machine, Phase, Response};
+    use crate::consts::{RAM_SEGS_MIN_SSD, TICK_BUDGET, TICK_WAKE_NS};
+    use crate::record::encode;
+    use crate::shard::testkit::*;
+    use crate::types::Slot;
+
+    /// A TTL of class C0.
+    const TTL_C0: u32 = 700;
+
+    /// One tick; returns whether it asked to be woken.
+    fn tick_wakes(rig: &mut D0Rig) -> bool {
+        let mut out = Vec::new();
+        Machine::tick(&mut rig.shard, rig.now, &mut out);
+        let mono_ns = rig.now.mono_ns + TICK_WAKE_NS;
+        let mut wakes = false;
+        for a in &out {
+            if let Action::WakeAt { mono_ns: asked } = a {
+                assert_eq!(*asked, mono_ns);
+                wakes = true;
+            }
+        }
+        rig.take_actions(out);
+        wakes
+    }
+
+    /// Ends the I/O at position `at` of the queue without a tick.
+    fn end_io(rig: &mut D0Rig, at: usize) {
+        let io = rig.io.remove(at).expect("an I/O");
+        let ev = rig.complete(io);
+        rig.event(ev);
+    }
+
+    /// Ends the read at position `at` of the queue with `result`, without a tick.
+    fn end_read(rig: &mut D0Rig, at: usize, result: Result<AlignedBuf, IoError>) {
+        let Some(Io::Read { io, .. }) = rig.io.remove(at) else {
+            panic!("no read at position {at}");
+        };
+        rig.event(Event::ReadDone { io, result });
+    }
+
+    /// What the disk holds of `seg`.
+    fn whole(rig: &D0Rig, seg: SegId) -> AlignedBuf {
+        rig.disk_buf(ssd_offset(seg, 0), SEG_SIZE)
+    }
+
+    /// The `Trim` of the whole segment `seg`, as `others` shows it.
+    fn trim_of(seg: SegId) -> String {
+        let offset = ssd_offset(seg, 0);
+        format!("Trim {{ offset: {offset}, len: {SEG_SIZE} }}")
+    }
+
+    /// What the shard emitted besides I/O with a completion, replies and wake-ups.
+    fn others(rig: &D0Rig) -> Vec<String> {
+        rig.others.iter().map(|a| format!("{a:?}")).collect()
+    }
+
+    /// The segment of the one slot of the probe of `key`.
+    fn seg_of(rig: &D0Rig, key: &[u8]) -> SegId {
+        slot(rig, key).addr().seg()
+    }
+
+    fn is_free(rig: &D0Rig, seg: SegId) -> bool {
+        rig.shard.segs.meta(seg).is_none()
+    }
+
+    /// Every slot that points into `seg`.
+    fn slots_into(rig: &D0Rig, seg: SegId) -> Vec<Slot> {
+        let mut found = Vec::new();
+        rig.shard.index.for_each_slot(|_, s| {
+            if s.addr().seg() == seg {
+                found.push(s);
+            }
+        });
+        found
+    }
+
+    fn small_keys(n: u32) -> Vec<Vec<u8>> {
+        (0..n).map(|i| i.to_le_bytes().to_vec()).collect()
+    }
+
+    /// `seg` was freed, the only one so far, by one `Trim`; nothing points into it.
+    fn assert_freed(rig: &D0Rig, seg: SegId) {
+        assert!(is_free(rig, seg));
+        assert_eq!(slots_into(rig, seg), []);
+        assert_eq!(others(rig), [trim_of(seg)]);
+        assert_eq!(phase_of(rig), "none");
+        let s = stats(rig);
+        assert_eq!((s.cseg_freed_expired, s.segs_freed), (1, 1));
+        rig.check();
+    }
+
+    fn phase_of(rig: &D0Rig) -> &'static str {
+        match rig.shard.cstreams.reclaim.as_ref().map(|r| &r.phase) {
+            None => "none",
+            Some(ReclaimPhase::Reading) => "reading",
+            Some(ReclaimPhase::Walking { .. }) => "walking",
+            Some(ReclaimPhase::Draining { .. }) => "draining",
+            Some(ReclaimPhase::Sweeping) => "sweeping",
+        }
+    }
+
+    // Acceptance 1. The latest expiry counts, and there is plenty of free space.
+    #[test]
+    fn an_expired_segment_costs_one_read_and_one_trim() {
+        let recs: [Rec; 3] = [(b"a", b"1", 650), (b"b", b"2", TTL_C0), (b"c", b"3", 610)];
+        let mut rig = cold_rig(&recs);
+        let seg = seg_of(&rig, b"a");
+        let start = rig.now.wall_s;
+        let free = rig.shard.segs.ssd_free();
+        let before = stats(&rig);
+        rig.now = at(start + TTL_C0 - 1);
+        assert!(!tick_wakes(&mut rig), "nobody waits for a future expiry");
+        assert!(rig.io.is_empty(), "one record is still alive");
+
+        rig.now = at(start + TTL_C0);
+        assert!(!tick_wakes(&mut rig), "the ReadDone wakes the shard");
+        let reads = rig.reads();
+        assert_eq!((reads.len(), rig.io.len()), (1, 1));
+        assert_eq!((reads[0].1, reads[0].2), (ssd_offset(seg, 0), SEG_SIZE));
+        assert_eq!(slots_into(&rig, seg).len(), 3);
+        assert!(!is_free(&rig, seg));
+
+        end_io(&mut rig, 0);
+        assert_eq!(slots_into(&rig, seg).len(), 3, "the walk runs in tick");
+        assert!(!tick_wakes(&mut rig));
+        assert_freed(&rig, seg);
+        assert!(rig.io.is_empty(), "no Write");
+        assert_eq!(rig.shard.segs.ssd_free(), free + 1);
+        let s = stats(&rig);
+        assert_eq!(s.ssd_reads_bg, 1);
+        assert_eq!(s.ssd_bytes_c, before.ssd_bytes_c);
+        assert_eq!((s.read_retries, s.err_read, s.err_corrupt), (0, 0, 0));
+        assert_eq!(rig.shard.cstreams.sweeps, 0);
+        for key in [b"a", b"b", b"c"] {
+            assert_eq!(now(&mut rig, cget(key)), Response::NotFound);
+        }
+
+        // A segment without a live record goes the same way, and not before.
+        let mut rig = cold_rig(&[(b"k", b"v", TTL_C0)]);
+        let seg = seg_of(&rig, b"k");
+        assert_eq!(now(&mut rig, cdel(b"k")), Response::Ok);
+        assert!(!tick_wakes(&mut rig));
+        assert!(rig.io.is_empty() && !is_free(&rig, seg));
+        rig.now = at(rig.now.wall_s + TTL_C0);
+        rig.settle();
+        assert_freed(&rig, seg);
+    }
+
+    // Acceptance 2, also with records that have an expiry.
+    #[test]
+    fn a_segment_of_c7_never_expires() {
+        for no_ttl_classes in [false, true] {
+            let mut c = cfg(RAM_SEGS_MIN_SSD);
+            c.no_ttl_classes = no_ttl_classes;
+            let mut rig = D0Rig::with(c, SSD_SEGS);
+            let ttl_s = if no_ttl_classes { TTL_C0 } else { 0 };
+            admit(&mut rig, &[(b"k", b"v", ttl_s)]);
+            flush_all(&mut rig);
+            rig.settle();
+            let seg = seg_of(&rig, b"k");
+            let meta = rig.shard.segs.meta(seg).expect("in use");
+            assert_eq!(meta.stream, Stream::C(C_NO_EXPIRY));
+            assert_eq!(meta.max_expire != 0, no_ttl_classes);
+            rig.now = at(u32::MAX - 1);
+            for _ in 0..3 {
+                assert!(!tick_wakes(&mut rig));
+            }
+            assert!(rig.io.is_empty() && rig.others.is_empty());
+            assert_eq!(slots_into(&rig, seg).len(), 1);
+            assert_eq!(rig.shard.cstreams.closed.len(), 1);
+        }
+    }
+
+    // Acceptance 3: not while it is open or its `Write` is out, and not freed
+    // while its own `Read` is.
+    #[test]
+    fn a_segment_with_io_in_flight_is_not_reclaimed() {
+        let mut rig = D0Rig::new();
+        admit(&mut rig, &[(b"k", b"v", TTL_C0)]);
+        let seg = seg_of(&rig, b"k");
+        rig.now = at(rig.now.wall_s + 10 * TTL_C0);
+        let idle = |rig: &mut D0Rig| {
+            for _ in 0..3 {
+                assert!(!tick_wakes(rig));
+            }
+            assert!(rig.reads().is_empty());
+            assert!(!is_free(rig, seg));
+        };
+        idle(&mut rig);
+        flush_all(&mut rig);
+        assert_eq!(rig.io.len(), 1);
+        idle(&mut rig);
+
+        end_io(&mut rig, 0);
+        for _ in 0..3 {
+            assert!(!tick_wakes(&mut rig));
+            let reads = rig.reads();
+            assert_eq!((reads.len(), rig.io.len()), (1, 1));
+            assert_eq!((reads[0].1, reads[0].2), (ssd_offset(seg, 0), SEG_SIZE));
+            assert!(!is_free(&rig, seg) && rig.others.is_empty());
+        }
+        rig.settle();
+        assert_freed(&rig, seg);
+    }
+
+    // Acceptance 4.
+    #[test]
+    fn a_long_segment_takes_several_ticks() {
+        for n in [TICK_BUDGET + 1, 2 * TICK_BUDGET, 2 * TICK_BUDGET + 88] {
+            let keys = small_keys(n);
+            let recs: Vec<Rec> = keys.iter().map(|k| (&k[..], &b""[..], TTL_C0)).collect();
+            let mut rig = cold_rig(&recs);
+            let seg = seg_of(&rig, &keys[0]);
+            rig.now = at(rig.now.wall_s + TTL_C0);
+            rig.tick();
+            end_io(&mut rig, 0);
+            let mut left = n;
+            while left > TICK_BUDGET {
+                assert!(tick_wakes(&mut rig), "{left} records left");
+                left -= TICK_BUDGET;
+                assert_eq!(slots_into(&rig, seg).len(), left as usize);
+                assert_eq!(phase_of(&rig), "walking");
+                assert!(!is_free(&rig, seg));
+            }
+            assert!(!tick_wakes(&mut rig));
+            assert_freed(&rig, seg);
+            assert_eq!(stats(&rig).ssd_reads_bg, 1);
+        }
+    }
+
+    // Acceptance 5: the same place, used again by a cache stream and then by D0.
+    // `D0Rig` refuses a block written twice without a `Trim` between.
+    #[test]
+    fn a_freed_segment_is_used_again() {
+        let mut rig = cold_rig(&[(b"old", b"1", TTL_C0), (b"both", b"2", TTL_C0)]);
+        let seg = seg_of(&rig, b"old");
+        let first_use = rig.shard.segs.meta(seg).expect("in use").seg_seq;
+        rig.now = at(rig.now.wall_s + TTL_C0);
+        rig.settle();
+        assert_freed(&rig, seg);
+
+        // The same offsets hold other records now.
+        admit(&mut rig, &[(b"new", b"3", TTL_C0), (b"both", b"4", TTL_C0)]);
+        flush_all(&mut rig);
+        rig.settle();
+        assert_eq!(seg_of(&rig, b"new"), seg);
+        let second_use = rig.shard.segs.meta(seg).expect("in use").seg_seq;
+        assert_ne!(second_use, first_use);
+        assert_eq!(slots_into(&rig, seg).len(), 2);
+        assert_eq!(rig.req(cget(b"old")), Response::NotFound);
+        assert_eq!(rig.req(cget(b"new")), value_of(b"3"));
+        assert_eq!(rig.req(cget(b"both")), value_of(b"4"));
+
+        rig.now = at(rig.now.wall_s + TTL_C0);
+        rig.settle();
+        assert_eq!(others(&rig), [trim_of(seg), trim_of(seg)]);
+        assert!(is_free(&rig, seg));
+        let mut fills = 0;
+        while rig.shard.segs.meta(seg).is_none_or(|m| m.fill == 0) {
+            fills += 1;
+            assert!(fills < 1_000, "D0 does not take the segment");
+            let key = [b"d", &u32::to_le_bytes(fills)[..]].concat();
+            assert_eq!(rig.req(dput(&key, &[9; 8_000], 0)), Response::Ok);
+        }
+        let meta = rig.shard.segs.meta(seg).expect("in use");
+        assert_eq!(meta.stream, Stream::D0);
+        assert_eq!(rig.others.len(), 2);
+    }
+
+    /// Makes the closed segment `seg` the one to reclaim, whatever its records say.
+    fn expire_now(rig: &mut D0Rig, seg: SegId) {
+        let seg_seq = rig.shard.segs.meta(seg).expect("in use").seg_seq;
+        rig.shard.cstreams.expiry.retain(|e| e.2 != seg);
+        rig.shard.cstreams.expiry.insert((1, seg_seq, seg));
+        rig.tick();
+        assert_eq!(phase_of(rig), "reading");
+    }
+
+    // Acceptance 6 (INV-24). The key of the GET and one that shares its lock stay;
+    // the others go. The GET gets its value although the walk met its record.
+    #[test]
+    fn a_record_behind_a_held_lock_waits_for_the_reply() {
+        let keys = colliding(2);
+        let recs: [Rec; 4] = [
+            (b"x", b"x", TTL_C0),
+            (&keys[0], b"0", TTL_C0),
+            (b"y", b"y", TTL_C0),
+            (&keys[1], b"1", TTL_C0),
+        ];
+        let mut rig = cold_rig(&recs);
+        let seg = seg_of(&rig, b"x");
+        let id = rig.send(cget(&keys[1]));
+        assert_eq!(rig.reads().len(), 1);
+        expire_now(&mut rig, seg);
+        assert_eq!(rig.reads().len(), 2);
+        let held = slots(&rig, &keys[0]);
+        assert_eq!(held.len(), 2);
+
+        end_io(&mut rig, 1);
+        for _ in 0..3 {
+            assert!(tick_wakes(&mut rig), "the lock is looked at again");
+            assert_eq!(phase_of(&rig), "draining");
+            assert_eq!(slots(&rig, &keys[0]), held);
+            assert_eq!(slots_into(&rig, seg).len(), 2);
+            assert_eq!(live(&rig, seg), 2);
+            assert!(!is_free(&rig, seg) && rig.others.is_empty());
+        }
+        // The value comes, maybe after a read of the other key.
+        while rig.replies.is_empty() {
+            assert_eq!(slots_into(&rig, seg).len(), 2);
+            end_io(&mut rig, 0);
+            assert_eq!(phase_of(&rig), "draining");
+        }
+        assert_eq!(rig.take_replies(), [(id, value_of(b"1"))]);
+        assert_eq!(slots_into(&rig, seg).len(), 2, "only a tick reclaims");
+        assert!(!tick_wakes(&mut rig));
+        assert_freed(&rig, seg);
+        assert_eq!(stats(&rig).ssd_reads_bg, 1);
+    }
+
+    // Acceptance 6: by the time the lock is free, the slot may be gone, or point
+    // at a record elsewhere, which stays.
+    #[test]
+    fn a_drained_record_may_have_gone_or_moved() {
+        // Expired while the GET waited: the GET drops the slot itself.
+        let mut rig = cold_rig(&[(b"k", b"v", TTL_C0)]);
+        let seg = seg_of(&rig, b"k");
+        rig.send(cget(b"k"));
+        rig.now = at(rig.now.wall_s + TTL_C0);
+        rig.tick();
+        end_io(&mut rig, 1);
+        assert!(tick_wakes(&mut rig));
+        assert_eq!(phase_of(&rig), "draining");
+        let put = rig.send(cput(b"k", b"new", 0));
+        assert!(rig.replies.is_empty(), "the PUT waits for the GET");
+        assert_eq!(slots_into(&rig, seg).len(), 1);
+        end_io(&mut rig, 0);
+        let replies = rig.take_replies();
+        assert_eq!(replies[0].1, Response::NotFound);
+        assert_eq!(replies[1], (put, Response::Ok));
+        assert!(!tick_wakes(&mut rig));
+        assert_freed(&rig, seg);
+        assert_eq!(rig.req(cget(b"k")), value_of(b"new"));
+
+        // Moved to the hot area by the GET.
+        let mut rig = cold_rig(&[(b"k", b"v", TTL_C0)]);
+        let seg = seg_of(&rig, b"k");
+        assert_eq!(rig.req(cget(b"k")), value_of(b"v"));
+        rig.send(cget(b"k"));
+        expire_now(&mut rig, seg);
+        end_io(&mut rig, 1);
+        assert!(tick_wakes(&mut rig));
+        end_io(&mut rig, 0);
+        assert_eq!(rig.take_replies()[0].1, value_of(b"v"));
+        assert_eq!(live(&rig, seg), 0);
+        assert!(!tick_wakes(&mut rig));
+        assert_freed(&rig, seg);
+        assert_eq!(rig.req(cget(b"k")), value_of(b"v"));
+    }
+
+    // Acceptance 4 and 6: draining costs budget too.
+    #[test]
+    fn draining_respects_the_budget() {
+        let keys = small_keys(20);
+        let recs: Vec<Rec> = keys.iter().map(|k| (&k[..], &b""[..], TTL_C0)).collect();
+        let mut rig = cold_rig(&recs);
+        let seg = seg_of(&rig, &keys[0]);
+        let gets = keys.iter().map(|k| rig.send(cget(k))).count();
+        assert_eq!(rig.reads().len(), gets, "no two share a lock");
+        expire_now(&mut rig, seg);
+        end_io(&mut rig, gets);
+        assert!(tick_wakes(&mut rig));
+        assert_eq!(phase_of(&rig), "draining");
+        while !rig.io.is_empty() {
+            end_io(&mut rig, 0);
+        }
+        assert_eq!(slots_into(&rig, seg).len(), 20);
+        for left in [13, 6, 0] {
+            let mut out = Vec::new();
+            rig.shard.cache_reclaim_tick(7, rig.now, &mut out);
+            assert_eq!(rig.shard.cache_reclaim_pending(), left > 0);
+            assert_eq!(slots_into(&rig, seg).len(), left);
+            rig.take_actions(out);
+        }
+        rig.tick();
+        assert_freed(&rig, seg);
+    }
+
+    // Acceptance 7, first part: a segment written early, over whole blocks of
+    // valid records of an earlier use that no `Trim` removed.
+    #[test]
+    fn records_of_an_earlier_use_behind_fill_are_not_walked() {
+        let mut rig = D0Rig::new();
+        let first = fill_c(&mut rig, 0, 0);
+        rig.settle();
+        let old = whole(&rig, first).as_slice().to_vec();
+        admit(
+            &mut rig,
+            &[(b"a", &[1; 3_000], TTL_C0), (b"b", b"2", TTL_C0)],
+        );
+        let seg = seg_of(&rig, b"a");
+        assert_ne!(seg, first);
+        flush_all(&mut rig);
+        rig.settle();
+        let meta = rig.shard.segs.meta(seg).expect("in use");
+        let (fill, flushed, max_expire) = (meta.fill, meta.flushed, meta.max_expire);
+        assert!(fill < flushed && flushed < SEG_SIZE);
+        // The first of the old records starts right behind what was written.
+        let from = SEG_HDR as usize;
+        let room = (SEG_SIZE - flushed) as usize;
+        rig.disk
+            .poke(ssd_offset(seg, flushed), &old[from..from + room]);
+        let mut seen = 0;
+        let crc = rig.shard.segs.record_crc();
+        walk_segment(whole(&rig, seg).as_slice(), SEG_HDR, crc, |_, _| {
+            seen += 1;
+            true
+        });
+        assert!(seen > 2, "the walk would find the old records");
+
+        rig.now = at(max_expire);
+        rig.settle();
+        assert_freed(&rig, seg);
+        let s = stats(&rig);
+        assert_eq!((s.ssd_reads_bg, s.read_retries), (1, 0));
+        assert_eq!((s.err_corrupt, rig.shard.cstreams.sweeps), (0, 0));
+    }
+
+    /// Records of `reading_rig`, each 2 048 bytes long.
+    const RECS: u32 = 12;
+    const REC_LEN: u32 = 2_048;
+    /// The value of each: zeros, where a walk that lost its way may land.
+    const REC_VALUE: [u8; (REC_LEN - REC_HDR) as usize - 4] = [0; _];
+
+    /// A rig whose one closed segment is being read to be reclaimed.
+    fn reading_rig() -> (D0Rig, SegId, Vec<Vec<u8>>) {
+        let keys = small_keys(RECS);
+        let recs: Vec<Rec> = keys
+            .iter()
+            .map(|k| (&k[..], &REC_VALUE[..], TTL_C0))
+            .collect();
+        let mut rig = cold_rig(&recs);
+        let seg = seg_of(&rig, &keys[0]);
+        rig.now = at(rig.now.wall_s + TTL_C0);
+        rig.tick();
+        assert_eq!(phase_of(&rig), "reading");
+        (rig, seg, keys)
+    }
+
+    /// What a read of the segment may bring that is no use.
+    #[derive(Clone, Copy, Debug)]
+    enum Bad {
+        Error,
+        /// A bit of the value of record 5.
+        Flipped,
+        /// The `total_len` of record 2 is 0.
+        Missing,
+        Short,
+        Long,
+        Noise,
+        Zeros,
+        /// As many valid records, of other keys.
+        Other,
+    }
+
+    const EVERY_BAD: [Bad; 8] = [
+        Bad::Error,
+        Bad::Flipped,
+        Bad::Missing,
+        Bad::Short,
+        Bad::Long,
+        Bad::Noise,
+        Bad::Zeros,
+        Bad::Other,
+    ];
+
+    fn bad_read(rig: &D0Rig, seg: SegId, bad: Bad) -> Result<AlignedBuf, IoError> {
+        let at = |rec: u32| (SEG_HDR + rec * REC_LEN) as usize;
+        let mut buf = whole(rig, seg);
+        let bytes = buf.as_mut_slice();
+        match bad {
+            Bad::Error => return Err(IoError::Os(5)),
+            Bad::Flipped => bytes[at(5) + 100] ^= 1,
+            Bad::Missing => bytes[at(2) + 4..at(2) + 8].fill(0),
+            Bad::Short => return Ok(rig.disk_buf(ssd_offset(seg, 0), SEG_SIZE - BLOCK)),
+            Bad::Long => return Ok(rig.disk_buf(ssd_offset(seg, 0), SEG_SIZE + BLOCK)),
+            Bad::Noise => {
+                let mut x = 0x9E37_79B9_7F4A_7C15u64;
+                for b in bytes {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    *b = x as u8;
+                }
+            }
+            Bad::Zeros => bytes.fill(0),
+            Bad::Other => {
+                for i in 0..RECS {
+                    let spec = RecordSpec {
+                        lsn: 0,
+                        epoch: EPOCH,
+                        expire_at: 1,
+                        class: Class::Cache,
+                        tombstone: false,
+                        home: None,
+                        key: &(1_000 + i).to_le_bytes(),
+                        value: &REC_VALUE,
+                    };
+                    let crc = rig.shard.segs.record_crc();
+                    encode(&spec, crc, &mut bytes[at(i)..at(i + 1)]);
+                }
+            }
+        }
+        Ok(buf)
+    }
+
+    // Acceptance 7, second part: a walk that ends without an error, but short.
+    #[test]
+    fn a_walk_that_misses_a_record_is_repeated_once() {
+        let (mut rig, seg, _) = reading_rig();
+        let bad = bad_read(&rig, seg, Bad::Missing).expect("a buffer");
+        let mut seen = 0;
+        let crc = rig.shard.segs.record_crc();
+        let stop = walk_segment(bad.as_slice(), SEG_HDR, crc, |_, _| {
+            seen += 1;
+            true
+        });
+        assert_eq!((stop, seen), (WalkStop::End, 2), "no error to see");
+        end_read(&mut rig, 0, Ok(bad));
+        assert!(!tick_wakes(&mut rig));
+        assert_eq!(phase_of(&rig), "reading");
+        assert_eq!(slots_into(&rig, seg).len(), 10, "two were handled");
+        assert_eq!(rig.reads().len(), 1);
+        assert_eq!(rig.reads()[0].1, ssd_offset(seg, 0));
+        rig.settle();
+        assert_freed(&rig, seg);
+        let s = stats(&rig);
+        assert_eq!((s.read_retries, s.ssd_reads_bg), (1, 2));
+        assert_eq!((s.err_read, s.err_corrupt), (0, 0));
+        assert_eq!(rig.shard.cstreams.sweeps, 0);
+    }
+
+    // Acceptance 7: the count decides even when no slot is left, that is, when all the
+    // records the walk missed were garbage.
+    #[test]
+    fn a_walk_that_misses_only_garbage_is_repeated_too() {
+        let (mut rig, seg, keys) = reading_rig();
+        for key in &keys[2..] {
+            assert_eq!(now(&mut rig, cdel(key)), Response::Ok);
+        }
+        let result = bad_read(&rig, seg, Bad::Missing);
+        end_read(&mut rig, 0, result);
+        rig.tick();
+        assert_eq!(
+            (slots_into(&rig, seg).len(), phase_of(&rig)),
+            (0, "reading")
+        );
+        assert!(!is_free(&rig, seg));
+        rig.settle();
+        assert_freed(&rig, seg);
+        let s = stats(&rig);
+        assert_eq!((s.read_retries, s.err_corrupt), (1, 0));
+    }
+
+    // Acceptance 7, one bad read of each kind: the second walk does the rest.
+    #[test]
+    fn one_bad_read_of_any_kind_needs_no_sweep() {
+        for bad in EVERY_BAD {
+            let (mut rig, seg, _) = reading_rig();
+            let result = bad_read(&rig, seg, bad);
+            end_read(&mut rig, 0, result);
+            rig.settle();
+            assert_freed(&rig, seg);
+            let s = stats(&rig);
+            assert_eq!((s.read_retries, s.ssd_reads_bg), (1, 2), "{bad:?}");
+            assert_eq!((s.err_read, s.err_corrupt), (0, 0), "{bad:?}");
+            assert_eq!(rig.shard.cstreams.sweeps, 0, "{bad:?}");
+        }
+    }
+
+    // Acceptance 7, third part, and 8: two bad reads, in every combination. The
+    // index is swept, one error is counted, and only then the segment is freed.
+    #[test]
+    fn a_segment_that_stays_bad_is_swept() {
+        for first in EVERY_BAD {
+            for second in EVERY_BAD {
+                let what = format!("{first:?} then {second:?}");
+                let (mut rig, seg, _) = reading_rig();
+                admit(&mut rig, &[(b"elsewhere", b"e", 0)]);
+                let result = bad_read(&rig, seg, first);
+                end_read(&mut rig, 0, result);
+                rig.tick();
+                assert_eq!(phase_of(&rig), "reading", "{what}");
+                assert!(!is_free(&rig, seg), "{what}");
+                assert_eq!(rig.shard.cstreams.sweeps, 0, "{what}");
+                let result = bad_read(&rig, seg, second);
+                end_read(&mut rig, 0, result);
+                rig.tick();
+                assert_freed(&rig, seg);
+                assert!(rig.io.is_empty(), "{what}");
+                let s = stats(&rig);
+                let err_read = u64::from(matches!(second, Bad::Error));
+                assert_eq!((s.read_retries, s.ssd_reads_bg), (1, 2), "{what}");
+                assert_eq!(
+                    (s.err_read, s.err_corrupt),
+                    (err_read, 1 - err_read),
+                    "{what}"
+                );
+                assert_eq!(rig.shard.cstreams.sweeps, 1, "{what}");
+                assert_eq!(now(&mut rig, cget(b"elsewhere")), value_of(b"e"));
+            }
+        }
+    }
+
+    // Acceptance 7 with 6: the sweep leaves a slot whose lock is held, and the
+    // segment with it. The error is counted once however often it runs.
+    #[test]
+    fn a_sweep_waits_for_a_held_lock() {
+        let mut rig = cold_rig(&[(b"k", b"v", TTL_C0), (b"other", b"o", TTL_C0)]);
+        let seg = seg_of(&rig, b"k");
+        rig.send(cget(b"k"));
+        let kept = slot(&rig, b"k");
+        expire_now(&mut rig, seg);
+        end_read(&mut rig, 1, Err(IoError::Os(5)));
+        rig.tick();
+        assert_eq!(slots_into(&rig, seg).len(), 2);
+        end_read(&mut rig, 1, Err(IoError::Os(5)));
+        for _ in 0..3 {
+            assert!(tick_wakes(&mut rig));
+            assert_eq!(phase_of(&rig), "sweeping");
+            assert_eq!(slots_into(&rig, seg), [kept]);
+            assert!(rig.others.is_empty());
+        }
+        end_io(&mut rig, 0);
+        assert_eq!(rig.take_replies()[0].1, value_of(b"v"));
+        assert!(!is_free(&rig, seg));
+        assert!(!tick_wakes(&mut rig));
+        assert_freed(&rig, seg);
+        let s = stats(&rig);
+        assert_eq!((s.err_read, s.err_corrupt), (1, 0));
+        assert_eq!(rig.shard.cstreams.sweeps, 1);
+    }
+
+    // Acceptance 7 with 6: a record left by a first walk that then fails is
+    // found again by the second.
+    #[test]
+    fn a_record_left_by_a_failed_walk_is_left_again() {
+        let (mut rig, seg, keys) = reading_rig();
+        let id = rig.send(cget(&keys[0]));
+        let kept = slot(&rig, &keys[0]);
+        let result = bad_read(&rig, seg, Bad::Flipped);
+        end_read(&mut rig, 0, result);
+        assert!(!tick_wakes(&mut rig));
+        assert_eq!(phase_of(&rig), "reading");
+        assert_eq!(slots_into(&rig, seg).len(), 12 - 4);
+        end_io(&mut rig, 1);
+        assert!(tick_wakes(&mut rig));
+        assert_eq!(phase_of(&rig), "draining");
+        assert_eq!(slots_into(&rig, seg), [kept]);
+        end_io(&mut rig, 0);
+        assert_eq!(rig.take_replies(), [(id, Response::NotFound)]);
+        rig.tick();
+        assert_freed(&rig, seg);
+    }
+
+    // Acceptance 8.
+    #[test]
+    fn a_read_done_nobody_waits_for_changes_nothing() {
+        let (mut rig, seg, _) = reading_rig();
+        let seq = rig.shard.segs.meta(seg).expect("in use").seg_seq;
+        let stale = |rig: &mut D0Rig, seg, seg_seq, reread| {
+            let before = trace(rig);
+            for result in [
+                Err(IoError::Os(5)),
+                Ok(rig.disk_buf(ssd_offset(seg, 0), SEG_SIZE)),
+                Ok(rig.disk_buf(ssd_offset(seg, 0), BLOCK)),
+            ] {
+                let io = rig.shard.io.alloc(IoPurpose::CacheRead {
+                    seg,
+                    seg_seq,
+                    reread,
+                });
+                rig.event(Event::ReadDone { io, result });
+                assert_eq!(trace(rig), before, "{seg:?} {seg_seq} {reread}");
+            }
+        };
+        // While the first read is out.
+        stale(&mut rig, seg, seq, true);
+        stale(&mut rig, seg, seq - 1, false);
+        stale(&mut rig, SegId(60), seq, false);
+        let first = rig.reads()[0].0;
+        end_read(&mut rig, 0, Err(IoError::Os(5)));
+        // While the second is: the first again, by its id and by its purpose.
+        let before = trace(&rig);
+        let result = Ok(whole(&rig, seg));
+        rig.event(Event::ReadDone { io: first, result });
+        assert_eq!(trace(&rig), before);
+        stale(&mut rig, seg, seq, false);
+        // While the segment is walked, once it is free, and in its next use.
+        end_io(&mut rig, 0);
+        assert_eq!(phase_of(&rig), "walking");
+        stale(&mut rig, seg, seq, true);
+        rig.tick();
+        assert_freed(&rig, seg);
+        stale(&mut rig, seg, seq, true);
+        admit(&mut rig, &[(b"k", b"v", TTL_C0)]);
+        flush_all(&mut rig);
+        rig.settle();
+        assert_eq!(seg_of(&rig, b"k"), seg);
+        stale(&mut rig, seg, seq, true);
+        stale(&mut rig, seg, seq, false);
+        assert_eq!(rig.req(cget(b"k")), value_of(b"v"));
+    }
+
+    // Acceptance 9: the one that expires first goes first, whatever its age.
+    #[test]
+    fn segments_that_expired_together_go_one_after_the_other() {
+        let mut rig = D0Rig::new();
+        let mut segs = Vec::new();
+        for (key, ttl_s) in [(b"1", 900), (b"2", 800), (b"3", 800), (b"4", 700)] {
+            admit(&mut rig, &[(key, b"v", ttl_s)]);
+            flush_all(&mut rig);
+            rig.settle();
+            segs.push(seg_of(&rig, key));
+        }
+        rig.now = at(rig.now.wall_s + 5_000);
+        rig.tick();
+        let order = [segs[3], segs[1], segs[2], segs[0]];
+        for (i, seg) in order.into_iter().enumerate() {
+            assert_eq!(rig.reads().len(), 1);
+            assert_eq!(rig.reads()[0].1, ssd_offset(seg, 0));
+            assert_eq!(rig.others.len(), i);
+            assert!(rig.step());
+            assert_eq!(others(&rig)[i], trim_of(seg));
+        }
+        assert!(rig.io.is_empty());
+        assert_eq!(stats(&rig).cseg_freed_expired, 4);
+    }
+
+    // A budget used up by the last record of a segment does not hide the next
+    // one: with no reclaim after a tick, nothing is left to do.
+    #[test]
+    fn the_next_segment_starts_even_with_no_budget_left() {
+        let keys = small_keys(TICK_BUDGET);
+        let recs: Vec<Rec> = keys.iter().map(|k| (&k[..], &b""[..], TTL_C0)).collect();
+        let mut rig = cold_rig(&recs);
+        let first = seg_of(&rig, &keys[0]);
+        admit(&mut rig, &[(b"next", b"v", TTL_C0 + 1)]);
+        flush_all(&mut rig);
+        rig.settle();
+        let next = seg_of(&rig, b"next");
+        rig.now = at(rig.now.wall_s + 2 * TTL_C0);
+        rig.tick();
+        assert!(rig.step());
+        assert!(is_free(&rig, first));
+        assert_eq!(rig.reads().len(), 1);
+        assert_eq!(rig.reads()[0].1, ssd_offset(next, 0));
+        rig.settle();
+        assert!(is_free(&rig, next));
+    }
+
+    // Section 13.3: a clean shutdown does not wait for a reclaim, and what its
+    // read brings afterwards is ignored.
+    #[test]
+    fn shutdown_does_not_wait_for_a_reclaim() {
+        let (mut rig, seg, keys) = reading_rig();
+        // `Draining` until the GET is answered: the reclaim goes on meanwhile.
+        rig.send(cget(&keys[3]));
+        rig.event(Event::Shutdown);
+        assert_eq!(rig.shard.phase(), Phase::Draining);
+        end_io(&mut rig, 0);
+        assert!(tick_wakes(&mut rig));
+        assert_eq!(slots_into(&rig, seg).len(), 1);
+        end_io(&mut rig, 0);
+        assert_eq!(rig.take_replies()[0].1, Response::NotFound);
+        assert_eq!(others(&rig), ["Stopped"]);
+
+        let (mut rig, seg, _) = reading_rig();
+        rig.event(Event::Shutdown);
+        assert_eq!(others(&rig), ["Stopped"]);
+        while rig.step() {}
+        assert!(!is_free(&rig, seg));
+        assert_eq!(rig.others.len(), 1);
+    }
+
+    // A completion of the wrong kind is a bug of the driver.
+    #[test]
+    fn a_write_done_for_the_read_is_fatal() {
+        let (mut rig, _, _) = reading_rig();
+        let io = rig.reads()[0].0;
+        rig.io.clear();
+        rig.event(Event::WriteDone { io, result: Ok(()) });
+        assert!(matches!(&rig.others[..], [Action::Fatal { .. }]));
     }
 }

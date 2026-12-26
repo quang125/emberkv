@@ -243,6 +243,11 @@ impl Shard {
                 span,
                 reread,
             } => self.verify_read_done(op, addr, span, reread, result, now, out),
+            IoPurpose::CacheRead {
+                seg,
+                seg_seq,
+                reread,
+            } => self.cache_read_done(seg, seg_seq, reread, result, out),
             _ => self.fail(&format!("{purpose:?} completed as a read"), out),
         }
     }
@@ -454,6 +459,14 @@ pub(crate) mod testkit {
             let block = self.blocks.get_mut(&(offset / BLOCK_U64));
             block.expect("written")[(offset % BLOCK_U64) as usize] ^= 0xFF;
         }
+
+        /// Puts whole blocks straight on the disk: what an earlier use left there.
+        pub fn poke(&mut self, offset: u64, data: &[u8]) {
+            assert!(offset.is_multiple_of(BLOCK_U64) && data.len().is_multiple_of(BLOCK as usize));
+            for (b, block) in (offset / BLOCK_U64..).zip(data.chunks(BLOCK as usize)) {
+                self.blocks.insert(b, block.to_vec());
+            }
+        }
     }
 
     impl DiskView for MemDisk {
@@ -566,12 +579,36 @@ pub(crate) mod testkit {
                         self.io.push_back(Io::Sync { io, covers });
                     }
                     Action::WakeAt { .. } => {}
+                    Action::Trim { offset, len } => {
+                        self.trimmed(offset, len);
+                        self.others.push(Action::Trim { offset, len });
+                    }
                     other => self.others.push(other),
                 }
             }
             if !self.unchecked {
                 self.check();
             }
+        }
+
+        /// A `Trim` is carried out at once: its range reads as 0 and may be
+        /// written again. The shard may not trim under an I/O of its own
+        /// (`docs/architecture.md` section 7.3).
+        fn trimmed(&mut self, offset: u64, len: u64) {
+            let end = offset + len;
+            assert!(offset.is_multiple_of(BLOCK_U64) && len.is_multiple_of(BLOCK_U64));
+            for io in &self.io {
+                let (at, n) = match io {
+                    Io::Write { offset, data, .. } => (*offset, data.len() as u64),
+                    Io::Read { offset, len, .. } => (*offset, u64::from(*len)),
+                    Io::Sync { .. } => continue,
+                };
+                assert!(at >= end || at + n <= offset, "Trim under {at}+{n} bytes");
+            }
+            let range = offset / BLOCK_U64..end / BLOCK_U64;
+            self.submitted.retain(|b| !range.contains(b));
+            self.disk.unsynced.retain(|b| !range.contains(b));
+            self.disk.blocks.retain(|b, _| !range.contains(b));
         }
 
         /// True when block `b` of the file is in a segment of a cache stream.
@@ -622,6 +659,11 @@ pub(crate) mod testkit {
                 }
             }
             assert_eq!(c.expiry, expiry);
+            if let Some(r) = &c.reclaim {
+                place(r.seg, SegState::Sealed, false);
+                let meta = segs.meta(r.seg).expect("reclaimed segment must be in use");
+                assert_eq!(meta.seg_seq, r.seg_seq);
+            }
 
             // `rec_live` is exact for a C segment: no slot reaches it but directly.
             let mut live: BTreeMap<SegId, u32> = BTreeMap::new();
