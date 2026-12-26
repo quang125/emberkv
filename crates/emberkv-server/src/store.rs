@@ -431,12 +431,7 @@ fn read_random<const N: usize>(source: &Path) -> Result<[u8; N], String> {
 /// Opens, locks and checks the store of `args.dir` (steps 1 to 4 of `run`).
 /// The lock stays with the returned `File`.
 pub fn open_store(args: &StoreArgs) -> Result<OpenedStore, String> {
-    emberkv_uring::store::open_store(
-        &args.dir,
-        args.ram_gb,
-        args.allow_buffered,
-        args.no_ttl_classes,
-    )
+    open_store_until(args, Instant::now() + RETRY_FOR)
 }
 
 /// `open_store` that gives up on a busy lock at `deadline`.
