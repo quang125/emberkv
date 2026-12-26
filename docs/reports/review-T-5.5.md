@@ -3,7 +3,7 @@
 Commit: `b4e5302` (`b4e5302973f760b216bfa8ce421efd36d2e4ac80`)
 
 - Reviewer: Gemini (the code was written by Sonnet)
-- Verdict: BLOCK. Fixed by the coordinator, see Follow-up; the fix itself was not reviewed again.
+- Verdict: BLOCK. Fixed by the coordinator, see Follow-up. The fix was then reviewed again, see Second review.
 
 | # | Level | File:line | Problem | How to reproduce |
 |---|---|---|---|---|
@@ -110,3 +110,13 @@ With `check_cache_rec_live` temporarily replaced by `Ok(())`, **all 8/8** mutant
 - Finding 4: no change. The bug needs both hunks: `rec_live == 0` hides it otherwise.
 - Finding 6: an id outside the file is an INV-7 failure now.
 - Finding 7: no change. The look every eighth call is close enough for a bound of half the SSD.
+
+## Second review
+
+By Claude Sonnet, of the fix `b7eece0`. No defect found in the code. The reviewer still wrote BLOCK, because its own run of `scripts/check.sh` was cut short when the disk of the machine filled up. The coordinator ran `scripts/check.sh` again on `b7eece0` after the disk was repaired: `CHECK OK`. That was the only open point.
+
+- Planted bugs in the cold `GET` path and in the reclaim path are caught by the measuring test, so `err_corrupt` is no longer hidden by the number of crashes.
+- Digests of 20 seeds in each of 4 older scenarios are the same as at `ce51e9e`.
+- 300 seeds of `cache-ssd` lose no planned crash to the new wait.
+- NOTE, not changed: in theory several waits of 8,000 steps can add up past step 81,000 (`runner.rs`, the planned-crash code). Not seen in the seeds above.
+- NOTE, not changed: the new INV-7 failure in `check.rs` for an id outside the file cannot be reached today, so it has no test.
