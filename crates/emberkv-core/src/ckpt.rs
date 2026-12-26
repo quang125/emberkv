@@ -266,7 +266,9 @@ impl Shard {
                     return;
                 }
                 pages += 1;
-                self.stage_page();
+                if let Err(reason) = self.stage_page() {
+                    return self.fail(&reason, out);
+                }
             } else if !run.tail_staged {
                 self.stage_tail();
             } else {
@@ -276,10 +278,11 @@ impl Shard {
     }
 
     /// Copies the next main page and all its overflow slots, in one go: the
-    /// chains of the page are whole and of one moment.
-    fn stage_page(&mut self) {
+    /// chains of the page are whole and of one moment. On `Err`, which carries a
+    /// reason, the page has a slot no checkpoint can hold, and nothing is staged.
+    fn stage_page(&mut self) -> Result<(), String> {
         let Some(run) = self.ckpt.run.as_mut() else {
-            return;
+            return Ok(());
         };
         let mut primary = [0u64; PAGE_WORDS];
         let mut overflow = Vec::new();
@@ -289,17 +292,18 @@ impl Shard {
             // The last word is the number of overflow slots of the chain. It stays,
             // so it also counts the ones written as 0 below.
             for word in &mut bucket[..SLOTS_PER_BUCKET] {
-                *word = ckpt_word(&self.segs, *word);
+                *word = ckpt_word(&self.segs, *word)?;
             }
         }
         for word in &mut overflow {
-            *word = ckpt_word(&self.segs, *word);
+            *word = ckpt_word(&self.segs, *word)?;
         }
         encode_main_page(run.next_page, &primary, &mut run.staged);
         encode_overflow(run.next_page, &overflow, &mut run.staged);
         // An index has far fewer than 2^32 overflow slots (`OVF_BUCKETS_MAX`).
         run.state.n_overflow_slots += overflow.len() as u32;
         run.next_page += 1;
+        Ok(())
     }
 
     /// Stages the segment table, the state and the end entry, all of one moment.
@@ -352,12 +356,15 @@ impl Shard {
         }
         self.segs.seal(seg);
         let (Some(run), Some(meta)) = (self.ckpt.run.as_mut(), self.segs.meta_mut(seg)) else {
-            return; // Not reached: the caller found both.
+            // Not reached: the caller found both. The checkpoint would wait
+            // without end for a `Write` nobody sent.
+            return self.fail("a checkpoint lost the segment it fills", out);
         };
         let buf = match meta.image.take() {
             Some(SegImage::Mutable(buf)) => Rc::new(buf),
             Some(SegImage::Frozen(buf)) => buf,
-            None => return, // Not reached: an open segment has an image.
+            // Not reached: an open segment has an image.
+            None => return self.fail("a CKPT segment to write has no image", out),
         };
         // 16 bytes of 0 after the last entry are written with it.
         let len = write_len(meta.fill);
@@ -521,24 +528,35 @@ impl Shard {
 /// A slot word as a checkpoint holds it (`docs/formats.md` section 9.2): one that
 /// points to the SSD as it is, one that points to a hot copy with the address and
 /// the span of the original, any other as 0; the read counter is always 0.
-fn ckpt_word(segs: &SegTab, word: u64) -> u64 {
+///
+/// `Err` with a reason for a durable slot into RAM with no original (INV-9): the
+/// record is below `ckpt_lsn`, so nothing would replay it, and a 0 would lose an
+/// acknowledged write without a trace.
+fn ckpt_word(segs: &SegTab, word: u64) -> Result<u64, String> {
     let slot = word_slot(word);
     if slot.is_empty() {
-        return 0;
+        return Ok(0);
     }
     let addr = slot.addr();
     if !addr.seg().is_ram_only() {
-        return slot_word(slot.with_freq(0));
+        return Ok(slot_word(slot.with_freq(0)));
     }
     let Some((home, len)) = segs.hot_header(addr) else {
-        debug_assert!(
-            slot.class() == Class::Cache,
-            "a durable record in RAM has an original (INV-9)"
-        );
-        return 0;
+        if slot.class() == Class::Durable {
+            return Err(format!(
+                "INV-9: a checkpoint finds a durable slot at {addr:?}, in RAM, with no original"
+            ));
+        }
+        return Ok(0);
     };
     let span = span_of(home.offset(), len.saturating_sub(HOME_LEN));
-    slot_word(Slot::new(home, slot.tag(), slot.class(), 0, span))
+    Ok(slot_word(Slot::new(
+        home,
+        slot.tag(),
+        slot.class(),
+        0,
+        span,
+    )))
 }
 
 #[cfg(test)]
@@ -1139,6 +1157,88 @@ mod tests {
         assert!(old.iter().all(|&s| rig.shard.segs.meta(s).is_none()));
         assert_eq!(trims(&mut rig), [trim_of(old[0], 3)]);
         assert_eq!(rig.shard.stats().segs_freed, 3);
+    }
+
+    // Planted bug B8 of the review: commits go on while the checkpoint is written,
+    // and the superblock still names the LSN its state entry holds. With the
+    // install mark of its own moment the replay would skip the records between.
+    #[test]
+    fn the_superblock_has_the_ckpt_lsn_of_the_state_entry_while_commits_go_on() {
+        let mut rig = rig_of(PAGES_PER_SEG + 1);
+        put_ok(&mut rig, b"k", b"v");
+        start(&mut rig);
+        let mut n = 0;
+        while rig.shard.ckpt.run.is_some() {
+            // One whole commit in every step of the checkpoint.
+            let id = rig.send(dput(format!("during{n}").as_bytes(), b"w", 0));
+            n += 1;
+            rig.tick();
+            while !rig.replies.iter().any(|r| r.1 == id) {
+                let commit = |io: &Io| !of_ckpt(purpose(&rig, io));
+                let at = rig.io.iter().position(commit).expect("the commit");
+                rig.step_at(at);
+            }
+            if let Some(at) = rig.io.iter().position(|io| of_ckpt(purpose(&rig, io))) {
+                rig.step_at(at);
+            }
+        }
+        assert_eq!(counts(&rig), (1, 0));
+        let sb = read_superblock(&rig, 4);
+        let first = sb.ckpt_first_seg.expect("a checkpoint");
+        let state = read_ckpt(&rig.disk, first).state;
+        assert_eq!(
+            (state.ckpt_lsn, sb.ckpt_lsn, rig.shard.ckpt_lsn()),
+            (1, 1, 1)
+        );
+        assert!(n >= 4 && rig.shard.install_mark() == n + 1, "{n} commits");
+    }
+
+    // A durable slot into RAM with no original (a broken INV-9): the checkpoint
+    // stops the shard and says why, and never writes the slot as 0.
+    #[test]
+    fn a_durable_slot_in_ram_without_an_original_is_fatal() {
+        for overflow in [false, true] {
+            let mut rig = rig_of_buckets(1);
+            put_ok(&mut rig, b"k", b"v");
+            for i in 0..if overflow { 9u8 } else { 1 } {
+                assert_eq!(rig.req(cput(&[i], b"only in RAM", 0)), Response::Ok);
+            }
+            let at = slot_of(&rig, Class::Cache, if overflow { &[8] } else { &[0] }).addr();
+            rig.unchecked = true;
+            let lost = probe_of(key_hash_of(SEED, Class::Durable, b"lost"), Class::Durable);
+            rig.shard.index.insert(lost, at, 0, 0).expect("room");
+            start(&mut rig);
+            assert!(rig.io.is_empty(), "{:?}", rig.io);
+            assert_eq!(rig.shard.phase(), Phase::Stopped);
+            let [Action::Fatal { reason }] = &rig.others[..] else {
+                panic!("{:?}", rig.others);
+            };
+            assert!(reason.starts_with("INV-9: "), "{reason}");
+        }
+    }
+
+    // A segment that is gone, or has no image, when it is to be written: the
+    // checkpoint ends the shard instead of waiting for ever.
+    #[test]
+    fn a_ckpt_segment_lost_before_its_write_is_fatal() {
+        for gone in [false, true] {
+            let mut rig = rig_of(2);
+            rig.shard.cfg.ckpt_pages_per_tick = 1;
+            put_ok(&mut rig, b"k", b"v");
+            start(&mut rig);
+            assert_eq!(step_of(&rig), Some(CkptStep::Fill));
+            rig.unchecked = true;
+            let seg = rig.shard.ckpt.run.as_ref().expect("running").segs[0];
+            if gone {
+                assert!(rig.shard.segs.release_ckpt(seg));
+            } else {
+                rig.shard.segs.meta_mut(seg).expect("in use").image = None;
+            }
+            let mut out = Vec::new();
+            rig.shard.close_ckpt_seg(seg, false, &mut out);
+            assert!(matches!(&out[..], [Action::Fatal { .. }]), "{out:?}");
+            assert_eq!(rig.shard.phase(), Phase::Stopped);
+        }
     }
 
     // Acceptance 6: one `Trim` for each run of ids, in order.
