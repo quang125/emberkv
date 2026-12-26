@@ -1,5 +1,6 @@
 # Longer runs on main, once a night (D-29). They do not replace the gates that close a
 # stage; for those see sim-full.yml.
+name: Nightly
 
 on:
   schedule:
