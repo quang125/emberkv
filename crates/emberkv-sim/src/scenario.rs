@@ -17,7 +17,7 @@ use crate::toy::ToyBug;
 use crate::workload::{COLLIDE_HASH_SEED, COLLIDE_NBUCKETS, COLLIDE_SETS, COLLIDE_SET_LEN};
 
 /// Scenario used when the command line names none (`docs/sim.md` section 7).
-pub const DEFAULT_SCENARIO: &str = "cold-read";
+pub const DEFAULT_SCENARIO: &str = "cache-ssd";
 
 /// The machine a scenario runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -790,36 +790,39 @@ const CACHE_SSD_SSD_SEGS: u32 = 64;
 /// Segments of the store of the small-SSD seeds of `cache-ssd`.
 const CACHE_SSD_SMALL_SSD_SEGS: u32 = 24;
 /// Fewest keys of a class in `cache-ssd`, collision table included.
-const CACHE_SSD_KEYS_MIN: u32 = 256;
+const CACHE_SSD_KEYS_MIN: u32 = 3072;
 /// Most keys of a class in `cache-ssd`, collision table included.
-const CACHE_SSD_KEYS_MAX: u32 = 2048;
+const CACHE_SSD_KEYS_MAX: u32 = 4096;
 /// Fewest keys of a class in `cache-ssd`'s reading mode, collision table included.
-const CACHE_SSD_HOT_KEYS_MIN: u32 = 1024;
+const CACHE_SSD_HOT_KEYS_MIN: u32 = 3000;
 
 /// Cache streams on the SSD (T-5.5): starting parameters from the contract table in
 /// `docs/stages/stage-5.md`. `ram_segs = 32`, `ssd_segs = 64` (24 in the small-SSD
 /// seeds), durable commands at 3% so D0 does not crowd out the C streams, banded TTLs
 /// from 1 s to 2 days, large clock jumps, read faults, and crashes.
 ///
-/// Part A adds the scenario definition only; `DEFAULT_SCENARIO` stays `cold-read`
-/// until part B.
+/// It is the `DEFAULT_SCENARIO` from part B of T-5.5. The values were tuned with the
+/// measuring test in `tests/stage5_runner.rs`; the measured rates are in the comment above
+/// `SEEDS` there.
 fn cache_ssd() -> Scenario {
     Scenario {
         name: "cache-ssd",
-        steps: 80_000,
-        check_every: 256,
+        steps: 90_000,
+        check_every: 512,
         check_full_every: 32_768,
+        io_lat_max_ns: 6_000_000,
+        value_min: 6000,
         keys_min: CACHE_SSD_KEYS_MIN - COLLIDE_KEYS_PER_CLASS,
         keys_per_class: CACHE_SSD_KEYS_MAX - COLLIDE_KEYS_PER_CLASS,
         durable_pct: 3,
-        get_pct: 45,
-        put_pct: 45,
-        delete_pct: 8,
-        ttl_pct: 80,
+        get_pct: 30,
+        put_pct: 66,
+        delete_pct: 4,
+        ttl_pct: 90,
         ttl_min_s: 1,
         ttl_max_s: 172_800,
         ttl_spread: true,
-        clock_jump: Chance { num: 1, den: 1_000 },
+        clock_jump: Chance { num: 1, den: 3_000 },
         clock_jump_max_s: 3_600,
         disk_bytes: SEG_BASE + u64::from(CACHE_SSD_SSD_SEGS) * u64::from(SEG_SIZE),
         machine: MachineKind::ShardFile {
@@ -830,12 +833,12 @@ fn cache_ssd() -> Scenario {
         hot: Some(HotMode {
             seed_pct: 50,
             keys_min: CACHE_SSD_HOT_KEYS_MIN,
-            recent: 400,
-            recent_pct: 70,
+            recent: 3000,
+            recent_pct: 90,
             head_pct: 0,
             head_keys: 0,
-            clock_jump: Chance { num: 1, den: 3_000 },
-            clock_jump_max_s: 600,
+            clock_jump: Chance { num: 1, den: 2_000 },
+            clock_jump_max_s: 1_800,
         }),
         durable: Some(DurableModes {
             crashes_min: 1,
@@ -901,7 +904,7 @@ mod tests {
     // Acceptance 8.
     #[test]
     fn lookup_by_name() {
-        assert_eq!(DEFAULT_SCENARIO, "cold-read");
+        assert_eq!(DEFAULT_SCENARIO, "cache-ssd");
         let toy = scenario("toy").expect("toy exists");
         assert_eq!(toy.name, "toy");
         assert_eq!(scenario("khong-co"), None);
@@ -1165,7 +1168,15 @@ mod tests {
         // turn `Trim` into a no-op.
         for name in scenario_names() {
             let other = scenario(name).expect("exists");
-            if !["durable-basic", "cold-read", "burst", "burst-fast", "cache-ssd"].contains(&name) {
+            if ![
+                "durable-basic",
+                "cold-read",
+                "burst",
+                "burst-fast",
+                "cache-ssd",
+            ]
+            .contains(&name)
+            {
                 assert_eq!(other.durable, None, "{name}");
                 assert_eq!(other.trim_noop, Chance::NEVER, "{name}");
             }
@@ -1178,7 +1189,7 @@ mod tests {
     #[test]
     fn cold_read_parameters() {
         let s = scenario("cold-read").expect("cold-read exists");
-        assert_eq!(DEFAULT_SCENARIO, s.name);
+        assert_eq!(s.name, "cold-read");
         assert_eq!(
             s.machine,
             MachineKind::ShardFile {
@@ -1279,13 +1290,13 @@ mod tests {
         assert!(s.checks_durable_puts());
     }
 
-    // cache-ssd (T-5.5 part A): parameters equal the contract table in
-    // `docs/stages/stage-5.md`. `DEFAULT_SCENARIO` stays `cold-read` until part B.
+    // cache-ssd (T-5.5): parameters equal the table in `docs/stages/stage-5.md`, as tuned by
+    // the measuring test in `tests/stage5_runner.rs`.
     #[test]
     fn cache_ssd_parameters() {
         let s = scenario("cache-ssd").expect("cache-ssd exists");
         assert_eq!(s.name, "cache-ssd");
-        assert_eq!(DEFAULT_SCENARIO, "cold-read");
+        assert_eq!(DEFAULT_SCENARIO, "cache-ssd");
         assert_eq!(
             s.machine,
             MachineKind::ShardFile {
@@ -1304,27 +1315,28 @@ mod tests {
         assert_eq!(s.format_config().expect("a file").ssd_segs, 64);
         assert_eq!(s.disk_bytes, SEG_BASE + 64 * u64::from(SEG_SIZE));
         assert!(s.collide_tags);
-        assert_eq!((s.steps, s.check_every), (80_000, 256));
+        assert_eq!((s.steps, s.check_every), (90_000, 512));
         assert_eq!(
             (s.durable_pct, s.get_pct, s.put_pct, s.delete_pct),
-            (3, 45, 45, 8)
+            (3, 30, 66, 4)
         );
-        assert_eq!((s.value_min, s.value_max), (2 * 1024, 8 * 1024));
+        assert_eq!((s.value_min, s.value_max), (6000, 8 * 1024));
+        assert_eq!((s.io_lat_min_ns, s.io_lat_max_ns), (10_000, 6_000_000));
         assert_eq!((s.value_small_pct, s.value_small_max), (10, 512));
-        assert_eq!(s.keys_min + COLLIDE_KEYS_PER_CLASS, 256);
-        assert_eq!(s.keys_per_class + COLLIDE_KEYS_PER_CLASS, 2048);
-        assert_eq!(s.ttl_pct, 80);
+        assert_eq!(s.keys_min + COLLIDE_KEYS_PER_CLASS, 3072);
+        assert_eq!(s.keys_per_class + COLLIDE_KEYS_PER_CLASS, 4096);
+        assert_eq!(s.ttl_pct, 90);
         assert_eq!((s.ttl_min_s, s.ttl_max_s), (1, 172_800));
         assert!(s.ttl_spread);
-        assert_eq!(s.clock_jump, Chance { num: 1, den: 1_000 });
+        assert_eq!(s.clock_jump, Chance { num: 1, den: 3_000 });
         assert_eq!(s.clock_jump_max_s, 3_600);
         let h = s.hot.expect("HotMode");
         assert_eq!(h.seed_pct, 50);
-        assert_eq!(h.keys_min, 1024);
-        assert_eq!((h.recent, h.recent_pct), (400, 70));
+        assert_eq!(h.keys_min, 3000);
+        assert_eq!((h.recent, h.recent_pct), (3000, 90));
         assert_eq!((h.head_pct, h.head_keys), (0, 0));
-        assert_eq!(h.clock_jump, Chance { num: 1, den: 3_000 });
-        assert_eq!(h.clock_jump_max_s, 600);
+        assert_eq!(h.clock_jump, Chance { num: 1, den: 2_000 });
+        assert_eq!(h.clock_jump_max_s, 1_800);
         assert_eq!(
             (s.read_flip, s.read_err, s.read_slow),
             (

@@ -1174,16 +1174,16 @@ impl<M: Machine> Runner<M> {
     }
 
     /// Decides the fate of a `Read` submitted now (`docs/sim.md` section 4) and records its
-    /// blocks as read. A `Read` none of whose blocks has been read since it was written,
-    /// trimmed or the last crash draws `read_err`, then `read_flip`; a chance of 0 draws
-    /// nothing. Nothing is kept or drawn in a scenario without read faults.
+    /// blocks as read. A `Read` with at least one block that has not been read since it
+    /// was written, trimmed or the last crash draws `read_err`, then `read_flip`; a chance
+    /// of 0 draws nothing. The same range read again has no such block (D-30). Nothing is kept or drawn in a scenario without read faults.
     fn read_fate(&mut self, offset: u64, len: u32) -> ReadFault {
         if !self.sc.injects_read_faults() {
             return ReadFault::None;
         }
         let block = u64::from(BLOCK);
         let blocks = offset / block..(offset + u64::from(len)).div_ceil(block);
-        let fresh = blocks.clone().all(|b| !self.read_blocks.contains(&b));
+        let fresh = blocks.clone().any(|b| !self.read_blocks.contains(&b));
         self.read_blocks.extend(blocks);
         let mut fault = ReadFault::None;
         if fresh {

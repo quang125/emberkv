@@ -821,6 +821,31 @@ mod tests {
         assert_eq!(rig.shard.cache_ttl_class(wall + 3_600, wall), Some(7));
     }
 
+    // INV-7 (T-5.5): `rec_live` of a cache segment is the number of slots that point into it,
+    // in the full check and in the quick one.
+    #[test]
+    fn a_wrong_rec_live_of_a_cache_segment_is_inv_7() {
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(cput(b"k1", b"val1", 3_600)), Response::Ok);
+        assert_eq!(rig.req(cget(b"k1")), Response::Value(b"val1".to_vec()));
+        let seg = seal_open_new(&mut rig);
+        evict_now(&mut rig, Area::New, seg);
+        let c1 = rig.shard.cstreams().open_seg(1).expect("C1 open");
+        rig.check();
+        for wrong in [0, 2] {
+            rig.shard.segs.meta_mut(c1).expect("C1").rec_live = wrong;
+            for result in [
+                rig.shard.check_invariants(&rig.disk),
+                rig.shard.check_quick(&rig.disk),
+            ] {
+                let e = result.expect_err("a wrong rec_live is found");
+                assert!(e.starts_with("INV-7: cache segment"), "{e}");
+            }
+        }
+        rig.shard.segs.meta_mut(c1).expect("C1").rec_live = 1;
+        rig.check();
+    }
+
     // Acceptance 1: freq=1 with 3600s left leaving RAM_NEW goes to C1, freq=0, ram_to_ssd += 1.
     #[test]
     fn ac1_new_area_freq1_ttl_3600_admitted_to_c1() {

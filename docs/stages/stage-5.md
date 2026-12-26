@@ -384,21 +384,22 @@ pub struct Scenario { /* as before, plus */
 ```
 
   - Why `ttl_spread`: an even draw over 1 to 172 800 seconds puts 0.35 % of the TTLs below 600 seconds and 0.7 % in C0. With `ttl_spread`, `Workload::put_op` draws one of the bands `1..=599`, `600..=1799`, `1800..=7199`, `7200..=28799`, `28800..=86399`, `86400..=ttl_max_s`, then a value in the band. The band limits come from the constants of the TTL classes. With `false` no extra random number is drawn, so the older scenarios keep their digests.
-  - Starting parameters of `cache-ssd`. Tune them with the measuring test and write the measured values in a comment, as `durable-basic` does:
+  - Parameters of `cache-ssd`, as tuned with the measuring test; "start" is the value this table had before. The measured rates are in the comment above `SEEDS` in `tests/stage5_runner.rs`.
 
-| Parameter | Value |
-|---|---|
-| `ram_segs`, `ssd_segs`, `nbuckets` | 32, 64, `COLLIDE_NBUCKETS` with `collide_tags = true` |
-| `steps`, `check_every` | 80 000, 256 |
-| durable, get, put, delete (percent) | 3, 45, 45, 8 |
-| values | 2 to 8 KiB, 10 % short (up to 512 bytes) |
-| keys per class | 256 to 2 048 |
-| TTL | `ttl_pct = 80`, `ttl_min_s = 1`, `ttl_max_s = 172_800`, `ttl_spread = true` |
-| clock jumps, normal mode | chance 1/1 000, up to 3 600 s |
-| `HotMode` | `seed_pct = 50`, `keys_min = 1 024`, `recent = 400`, `recent_pct = 70`, clock jump 1/3 000 up to 600 s |
-| read faults | flip 1/20, error 1/40, slow 1/20 (1 to 5 ms) |
-| `DurableModes` | crashes 1 to 3, `reopen_crash = 1/2`, `reopen_window = 40`, `straddle = 1/2`, `straddle_max = 2`, `double = 1/2`, `double_cmds = 1..=6`, `small_ssd_pct = 15`, `small_ssd_segs = 24`, `heavy_pct = 0`, `inflight_pct = 50`, `inflight_wait = 64` |
-| `trim_noop`, `crash` | 1/2, `Chance::NEVER` (crashes come from `DurableModes`) |
+| Parameter | Value | Why it changed |
+|---|---|---|
+| `ram_segs`, `ssd_segs`, `nbuckets` | 32, 64, `COLLIDE_NBUCKETS` with `collide_tags = true` | |
+| `steps`, `check_every` | 90 000 (start 80 000), 512 (start 256) | More steps to fill the SSD past `LOW_WATER`, so most seeds evict; the structural check costs a third of a seed at 256, and the checks are still 176 per seed |
+| durable, get, put, delete (percent) | 3, 30, 66, 4 (start 3, 45, 45, 8) | The live data fits in RAM with few writes: a record reaches the SSD only when it leaves RAM after a GET, and the SSD fills only by bytes written. More PUTs turn the RAM over eight times and fill it |
+| values | 6 000 to 8 192 bytes (start 2 to 8 KiB), 10 % short (up to 512 bytes) | Bytes per PUT: with 2 KiB as the lower end eviction came in 20 % of the seeds, with 6 000 in 89 % |
+| keys per class | 3 072 to 4 096 (start 256 to 2 048) | 2 048 keys of 5 KiB fit in RAM, so a segment leaves RAM with few live records; more keys make the RAM drop and admit |
+| TTL | `ttl_pct = 90` (start 80), `ttl_min_s = 1`, `ttl_max_s = 172_800`, `ttl_spread = true` | Fewer records without a TTL, which no C0 to C4 segment holds and only eviction frees |
+| clock jumps, normal mode | chance 1/3 000 (start 1/1 000), up to 3 600 s | Expiry came in all seeds only at the price of an SSD that never filled; expiry and eviction both come in more than 80 % of the seeds this way |
+| `io_lat_max_ns` | 6 ms (start the 90 µs of `durable-basic`) | A 1 MiB `Write` is in flight for a moment only; a crash with a cache write in flight came in 1 seed of 100 at 90 µs and in 6 at 6 ms |
+| `HotMode` | `seed_pct = 50`, `keys_min = 3 000` (start 1 024), `recent = 3 000` (start 400), `recent_pct = 90` (start 70), clock jump 1/2 000 up to 1 800 s (start 1/3 000, 600 s) | Records need a GET before they leave RAM to be admitted to the SSD; the larger jumps expire the C0 and C1 segments in the reading seeds as well |
+| read faults | flip 1/20, error 1/40, slow 1/20 (1 to 5 ms) | |
+| `DurableModes` | crashes 1 to 3, `reopen_crash = 1/2`, `reopen_window = 40`, `straddle = 1/2`, `straddle_max = 2`, `double = 1/2`, `double_cmds = 1..=6`, `small_ssd_pct = 15`, `small_ssd_segs = 24`, `heavy_pct = 0`, `inflight_pct = 50`, `inflight_wait = 64` | |
+| `trim_noop`, `crash` | 1/2, `Chance::NEVER` (crashes come from `DurableModes`) | |
 
   - `small_ssd_pct = 15` is decided. A store of 24 segments is always below `LOW_WATER` (26), so it evicts all the time and comes near `RESERVE_CACHE` (14): this covers `ram_drop_no_space` and planted bug (d). The other seeds have 64 segments, of which D0 uses a few.
   - **Measuring test** in `stage5_runner.rs`: 100 seeds. More than half of them have each of: RAM turned over at least three times, `ram_to_ssd`, `ram_drop_short_ttl`, `ram_drop_cold`, `hit_ssd_cache`, `read_retries`, `cseg_freed_expired`, `cseg_freed_evicted` and `cseg_reinsert_bytes` above 0, and a crash. At least one seed has `ram_drop_no_space > 0`, at least one a crash with a cache write in flight. No 64-segment seed ends with D0 holding more than half the SSD. Goal: under 2 seconds per seed in a release build.
@@ -417,7 +418,7 @@ pub struct Scenario { /* as before, plus */
 
   - A bug that is not caught in 1 000 seeds: tune the parameters of `cache-ssd`; never widen `# expect:`. Caught with another ID: `sim.md` section 10.
 - **Acceptance:**
-  1. The scenario `cache-ssd`: 64 SSD segments (24 in the small-SSD seeds), `ram_segs = 32`, values mostly 2 to 8 KiB, enough steps per seed for RAM to turn over at least three times, TTL from 1 second to 2 days, large clock jumps, bit flips on read, read errors, crashes, forced tag collisions; durable commands are only a few percent, so that D0 does not take over the 64 segments. The same commit makes `cache-ssd` the `DEFAULT_SCENARIO`.
+  1. The scenario `cache-ssd`: 64 SSD segments (24 in the small-SSD seeds), `ram_segs = 32`, values mostly 6 to 8 KiB, enough steps per seed for RAM to turn over at least three times, TTL from 1 second to 2 days, large clock jumps, bit flips on read, read errors, crashes, forced tag collisions; durable commands are only a few percent, so that D0 does not take over the 64 segments. The same commit makes `cache-ssd` the `DEFAULT_SCENARIO`.
   2. `emberkv-sim --seeds 0..5000 --scenario cache-ssd` prints `PASS 5000`.
   3. `scripts/mutants.sh T-5.5` prints `MUTANTS OK 8/8` (stricter than the approved 4/4, which are patches a to d).
   4. The measuring test passes, and the digests of the older scenarios are unchanged by part A.
