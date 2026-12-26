@@ -3624,5 +3624,99 @@ mod reclaim_tests {
                 assert_eq!(now(&mut rig, cget(key)), value_of(&value));
             }
         }
+
+        // RAM runs out during a copy (`ram_free() == 0`):
+        // - if the target stream has no open buffer, the record is unlinked (no
+        //   ghost entry, no `ram_drop_no_space`) and the segment is freed;
+        // - if the target stream has an open buffer with room for only the first
+        //   record, that record is copied, the next record flushes the buffer to
+        //   `writing` (still leaving `ram_free() == 0`), fails to allocate a new
+        //   buffer, and is unlinked; the evicted segment is still freed and the
+        //   copied record stays readable from the frozen image while its write is
+        //   in flight.
+        #[test]
+        fn ram_full_during_reinsert_unlinks_and_frees_segment() {
+            // Case A: no open buffer for target stream C1.
+            let mut rig = cold_rig(&[(b"a", b"va", TTL_C1), (b"b", b"vb", TTL_C1)]);
+            let seg = seg_of(&rig, b"a");
+            set_freq(&mut rig, b"a", 2);
+            set_freq(&mut rig, b"b", 2);
+            // Occupy all remaining RAM segments with sealed, un-evictable C writes.
+            while rig.shard.segs.ram_free() > 0 {
+                let s = fill_c(&mut rig, 0, 128);
+                let mut out = Vec::new();
+                rig.shard.flush_cache_seg(0, false, &mut out);
+                rig.take_actions(out);
+                assert!(rig.shard.cstreams.writing.contains(&s));
+            }
+            assert_eq!(rig.shard.segs.ram_free(), 0);
+            assert_eq!(rig.shard.cstreams.open_seg(1), None);
+            leave_free(&mut rig, LOW);
+            assert!(rig.shard.segs.ssd_free() > rig.shard.segs.reserve_cache());
+            rig.tick();
+            let read_idx = rig
+                .io
+                .iter()
+                .position(|io| matches!(io, Io::Read { .. }))
+                .expect("reclaim read");
+            end_io(&mut rig, read_idx);
+            rig.tick();
+            assert_eq!(rig.shard.segs.ram_free(), 0);
+            assert_eq!(slots_into(&rig, seg), []);
+            assert!(is_free(&rig, seg));
+            assert_eq!(freed(&rig), (1, 0, 0));
+            assert_eq!(stats(&rig).ram_drop_no_space, 0);
+            for k in [b"a", b"b"] {
+                let h = key_hash_of(SEED, Class::Cache, k);
+                assert!(!rig.shard.ghost.contains(h));
+                assert_eq!(slots(&rig, k), []);
+            }
+            rig.check();
+
+            // Case B: target stream C1 has room for exactly the first record.
+            let keys = small_keys(2);
+            let value = [9u8; 3_000];
+            let recs: Vec<Rec> = keys.iter().map(|k| (&k[..], &value[..], TTL_C1)).collect();
+            let mut rig = cold_rig(&recs);
+            let seg = seg_of(&rig, &keys[0]);
+            for key in &keys {
+                set_freq(&mut rig, key, 2);
+            }
+            let room = len_of(&keys[0], &value) + 100;
+            let partial = fill_c(&mut rig, 1, room.next_multiple_of(8));
+            while rig.shard.segs.ram_free() > 0 {
+                fill_c(&mut rig, 0, 128);
+                let mut out = Vec::new();
+                rig.shard.flush_cache_seg(0, false, &mut out);
+                rig.take_actions(out);
+            }
+            assert_eq!(rig.shard.segs.ram_free(), 0);
+            leave_free(&mut rig, LOW);
+            assert!(rig.shard.segs.ssd_free() > rig.shard.segs.reserve_cache());
+            rig.tick();
+            let read_idx = rig
+                .io
+                .iter()
+                .position(|io| matches!(io, Io::Read { .. }))
+                .expect("reclaim read");
+            end_io(&mut rig, read_idx);
+            rig.tick();
+            assert_eq!(rig.shard.segs.ram_free(), 0);
+            assert_eq!(slots_into(&rig, seg), []);
+            assert!(is_free(&rig, seg));
+            assert_eq!(rig.shard.cstreams.open_seg(1), None);
+            assert!(rig.shard.cstreams.writing.contains(&partial));
+            assert_eq!(freed(&rig), (1, 0, u64::from(len_of(&keys[0], &value))));
+            assert_eq!(stats(&rig).ram_drop_no_space, 0);
+            // First record was copied into `partial` with freq lowered by 1 and is
+            // still readable from its frozen image; second was unlinked without ghost.
+            assert_eq!(seg_of(&rig, &keys[0]), partial);
+            assert_eq!(slot(&rig, &keys[0]).freq(), 1);
+            assert_eq!(now(&mut rig, cget(&keys[0])), value_of(&value));
+            assert_eq!(slots(&rig, &keys[1]), []);
+            let h1 = key_hash_of(SEED, Class::Cache, &keys[1]);
+            assert!(!rig.shard.ghost.contains(h1));
+            rig.check();
+        }
     }
 }
