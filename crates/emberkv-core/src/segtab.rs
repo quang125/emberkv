@@ -115,7 +115,8 @@ pub struct SegMeta {
     pub image: Option<SegImage>,
     /// Bytes appended, header included.
     pub fill: u32,
-    /// Bytes submitted for writing (D streams and CKPT).
+    /// Bytes submitted for writing. A cache segment is submitted once, when it
+    /// is closed, and `durable` stays 0: nothing syncs it.
     pub flushed: u32,
     /// Bytes confirmed by a sync.
     pub durable: u32,
@@ -522,7 +523,9 @@ impl SegTab {
     /// Drops the image of the SSD segment `seg`: `ram_used` goes down by 1, the
     /// buffer goes to the spare ones, every other field stays. `false`, with
     /// nothing changed, when `seg` is not an SSD segment, has no image, or is
-    /// not `Sealed` with all its bytes durable.
+    /// not `Sealed` with all its bytes durable. For a cache segment, which no
+    /// sync covers, they must be submitted, and the caller answers for the
+    /// `WriteDone`: before it, the disk does not hold them.
     pub(crate) fn drop_image(&mut self, seg: SegId) -> bool {
         if seg.is_ram_only() {
             return false;
@@ -530,7 +533,11 @@ impl SegTab {
         let Some(meta) = self.meta_mut(seg) else {
             return false;
         };
-        if meta.state != SegState::Sealed || meta.durable < meta.fill || meta.image.is_none() {
+        let on_disk = match meta.stream {
+            Stream::C(_) => meta.flushed,
+            _ => meta.durable,
+        };
+        if meta.state != SegState::Sealed || on_disk < meta.fill || meta.image.is_none() {
             return false;
         }
         // The images of CKPT segments are outside the RAM budget (section 8.1).
@@ -1990,6 +1997,26 @@ mod tests {
             "it can be dropped when it is sealed and durable"
         );
         assert!(!t.drop_image(open));
+    }
+
+    // T-5.2: no sync covers a cache segment, so what counts is what was submitted.
+    #[test]
+    fn drop_image_of_a_cache_segment_asks_for_flushed_not_durable() {
+        let mut t = SegTab::new(4, 40, 9);
+        let seg = t.alloc_ssd(Stream::C(2), at(1)).expect("room");
+        t.append(seg, &spec_of_len(&[3u8; 100])).expect("room");
+        let fill = t.meta(seg).expect("in use").fill;
+        t.meta_mut(seg).expect("in use").flushed = fill;
+        assert!(!t.drop_image(seg), "open");
+        t.seal(seg);
+        for flushed in [0, fill - 1] {
+            t.meta_mut(seg).expect("in use").flushed = flushed;
+            assert!(!t.drop_image(seg), "flushed {flushed} of {fill}");
+        }
+        t.meta_mut(seg).expect("in use").flushed = fill;
+        assert_eq!(t.meta(seg).expect("in use").durable, 0);
+        assert!(t.drop_image(seg));
+        assert_eq!(t.ram_used(), 0);
     }
 
     // T-4.1: a buffer that a write in flight still shares is not kept; the

@@ -13,9 +13,10 @@
 //! - INV-11: along the D0 chain, LSNs go up by 1 and epochs never go down, up to
 //!   the last LSN given out; `durable_lsn < next_lsn`; the segment after the
 //!   open one is `Reserved`, and no segment of the chain is free;
-//! - INV-15: the RAM segments in use and the images of D0 segments, counted from
-//!   the segment table, are each in exactly one place (open, closing, queued,
-//!   walked or parked), match the counter, and do not exceed `ram_segs`;
+//! - INV-15: the RAM segments in use and the images of D0 and C segments, counted
+//!   from the segment table, are each in exactly one place (open, closing, being
+//!   written, queued, walked or parked), match the counter, and do not exceed
+//!   `ram_segs`;
 //! - INV-16: every SSD segment in use was allocated above the reserve of its
 //!   stream;
 //! - INV-17: every record up to `durable_lsn`, and no less than what `durable`
@@ -471,8 +472,9 @@ fn check_records(
 /// INV-15, counted as `docs/architecture.md` section 8.1 says: the RAM
 /// segments really in use are the RAM entries of the segment table and the
 /// images of SSD segments (CKPT excepted), and each one is in exactly one place
-/// (the open `RAM_NEW`, `RAM_HOT` or D0 segment, the D0 segments closing, a queue
-/// of sealed segments, the segment eviction is walking, or a parked one). Their
+/// (the open `RAM_NEW`, `RAM_HOT`, D0 or C segments, the D0 segments closing, the
+/// C segments being written, a queue of sealed segments, the segment eviction is
+/// walking, or a parked one). Their
 /// number is the counter `ram_used` and is at most `ram_segs`. An id in a
 /// queue whose segment is free (freed twice), a segment in two places, and a
 /// segment in use that is nowhere (leaked) are errors.
@@ -539,8 +541,9 @@ fn check_ram_budget(shard: &Shard) -> Result<(), String> {
 type Want = (SegState, &'static [Stream]);
 
 /// Every place that holds the id of a segment with an image in RAM: the open
-/// segments, the D0 segments closing, the queues of sealed segments, the segment
-/// eviction is walking and the parked ones. The open segments are `Open`,
+/// segments, the D0 segments closing, the C segments being written, the queues of
+/// sealed segments, the segment eviction is walking and the parked ones. A
+/// closed C segment has no image. The open segments are `Open`,
 /// everything else `Sealed`; the new area holds `RAM_NEW` segments and D0 ones,
 /// the hot area `RAM_HOT` ones.
 fn ram_places(shard: &Shard) -> Vec<(SegId, &'static str, Want)> {
@@ -603,6 +606,22 @@ fn ram_places(shard: &Shard) -> Vec<(SegId, &'static str, Want)> {
         if let Some(seg) = *seg {
             v.push((seg, "an open C segment", C_OPEN[class]));
         }
+    }
+    const C_WRITING: Want = (
+        SegState::Sealed,
+        &[
+            Stream::C(0),
+            Stream::C(1),
+            Stream::C(2),
+            Stream::C(3),
+            Stream::C(4),
+            Stream::C(5),
+            Stream::C(6),
+            Stream::C(7),
+        ],
+    );
+    for &seg in &shard.cstreams.writing {
+        v.push((seg, "the C segments being written", C_WRITING));
     }
     v
 }

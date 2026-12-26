@@ -331,7 +331,7 @@ pub struct SegMeta {
     pub stream: Stream,
     pub image: Option<SegImage>,  // image in RAM
     pub fill: u32,                // bytes appended so far
-    pub flushed: u32,             // bytes submitted for writing (D and CKPT streams)
+    pub flushed: u32,             // bytes submitted for writing (D, C and CKPT streams)
     pub durable: u32,             // bytes confirmed by fsync
     pub rec_total: u32,           // number of records appended
     pub rec_live: u32,            // estimate

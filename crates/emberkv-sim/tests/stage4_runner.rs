@@ -37,15 +37,19 @@ fn cold_read_is_the_default_scenario() {
 //
 // Taken again with T-5.1, which adds three lines to STATS and admits cache records to
 // the SSD: `durable-basic` seed 0 behaves differently, the others differ only in STATS.
+//
+// Taken again with T-5.2, which adds the STATS lines `hit_ssd_cache` and `ssd_bytes_c`.
+// All six differ in nothing else: rendered without these two lines, STATS gives the
+// digests of T-5.1. These seeds never fill a cache buffer.
 #[test]
 fn the_digests_of_the_older_scenarios_do_not_change() {
     let golden: [(&str, u64, u32, u64, u64); 6] = [
-        ("durable-basic", 0, 0x127f_a362, 7360, 7003),
-        ("durable-basic", 1, 0x1b4f_ffe5, 2191, 1833),
-        ("durable-basic", 42, 0xdd18_9541, 1919, 1762),
-        ("cache-ram", 0, 0x111c_06d0, 0, 0),
-        ("cache-ram", 1, 0x7302_6805, 0, 0),
-        ("cache-ram", 42, 0x15b0_a218, 0, 0),
+        ("durable-basic", 0, 0xefe0_a1be, 7360, 7003),
+        ("durable-basic", 1, 0xee4a_e99e, 2191, 1833),
+        ("durable-basic", 42, 0x7459_95a0, 1919, 1762),
+        ("cache-ram", 0, 0xc906_f5c9, 0, 0),
+        ("cache-ram", 1, 0xf6ed_24eb, 0, 0),
+        ("cache-ram", 42, 0x558a_3b2c, 0, 0),
     ];
     for (name, seed, digest, puts, after_reopen) in golden {
         let sc = scenario(name).expect("exists");
