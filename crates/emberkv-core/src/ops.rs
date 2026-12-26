@@ -4109,7 +4109,7 @@ mod cold_tests {
         // Finish the walk while the lock is still held so SegId(0) is parked,
         // without starting any queued segment.
         let saved_new = std::mem::replace(&mut rig.shard.new_area, crate::segtab::Fifo::new());
-        assert_eq!(rig.shard.evict_tick(10_000, rig.now), 0);
+        assert_eq!(rig.shard.evict_tick(10_000, rig.now, &mut Vec::new()), 0);
         rig.shard.new_area = saved_new;
         assert!(rig.shard.evict.cursor.is_none());
         assert_eq!(rig.shard.evict.parked.len(), 1);
