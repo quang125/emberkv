@@ -1213,4 +1213,87 @@ mod tests {
         assert!(stale_locked.exists(), "locked temp file must be left alone");
         assert!(shard_path(dir, 0).exists());
     }
+
+    fn small_args(dir: &Path, shards: u16, force: bool) -> FormatArgs {
+        FormatArgs {
+            dir: dir.to_path_buf(),
+            shards,
+            shard_gb: 0.015625,
+            max_keys: 100,
+            force,
+        }
+    }
+
+    fn rand_source(dir: &Path) -> PathBuf {
+        let source = dir.join("rand");
+        fs::write(&source, [5u8; 16]).expect("write rand");
+        source
+    }
+
+    // Contract step 4: a failure in shard k removes the shard files made
+    // before it. A locked temporary name of shard 2 (left by a live process
+    // with the same pid, so `remove_stale_temps` must keep it) makes
+    // `create_new` fail after shards 0 and 1 are linked.
+    #[test]
+    fn a_failure_in_a_later_shard_removes_the_shards_made_before_it() {
+        let tmp = TempDir::new("later-failure");
+        let source = rand_source(&tmp.0);
+        let dir = tmp.0.join("store");
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = temp_shard_path(&dir, 2);
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&blocker)
+            .unwrap();
+        held.try_lock().unwrap();
+        let err = format_store_with(&small_args(&dir, 3, false), &source, NOW);
+        assert!(err.is_err(), "shard 2 cannot be created");
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [blocker.file_name().unwrap()],
+            "left over: {names:?}"
+        );
+    }
+
+    // Contract step 2: the directory lock keeps a second formatter out.
+    #[test]
+    fn a_locked_directory_stops_format_before_it_changes_anything() {
+        let tmp = TempDir::new("dir-lock");
+        let source = rand_source(&tmp.0);
+        let dir = tmp.0.join("store");
+        fs::create_dir_all(&dir).unwrap();
+        let holder = File::open(&dir).unwrap();
+        holder.try_lock().unwrap();
+        let started = Instant::now();
+        let err = format_store_with(&small_args(&dir, 2, false), &source, NOW)
+            .expect_err("directory is locked");
+        assert!(err.contains("in use"), "{err}");
+        assert!(started.elapsed() >= RETRY_FOR - Duration::from_millis(500));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    // A non-UTF-8 `shard-*.dat` name is a shard file for `format` too.
+    #[test]
+    fn a_non_utf8_shard_name_counts_as_an_old_store() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let tmp = TempDir::new("non-utf8");
+        let source = rand_source(&tmp.0);
+        let dir = tmp.0.join("store");
+        fs::create_dir_all(&dir).unwrap();
+        let odd = dir.join(OsString::from_vec(b"shard-\xff.dat".to_vec()));
+        fs::write(&odd, b"old").unwrap();
+        let err = format_store_with(&small_args(&dir, 1, false), &source, NOW);
+        assert!(err.is_err_and(|e| e.contains("--force")));
+        assert_eq!(fs::read(&odd).unwrap(), b"old");
+        format_store_with(&small_args(&dir, 1, true), &source, NOW).unwrap();
+        assert!(!odd.exists());
+    }
 }
