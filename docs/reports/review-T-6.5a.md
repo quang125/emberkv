@@ -44,3 +44,16 @@ Digests: seeds 0 to 19 of the 12 older scenarios were run on `73041af` and on th
 
 - Mutations 1 to 13 were not run again on the fix.
 - Part B (checkpoint writer, stage 6 planted-bug gate, INV-20).
+
+## Second review
+
+| Finding | Fix | Regression test |
+|---|---|---|
+| A busy machine could leave observation GETs unanswered indefinitely. | One post-workload loop uses a budget computed once. Unanswered observations fail with INV-22. Opening and shutdown retain their existing failure labels. | `a_busy_observer_without_replies_times_out` |
+| Two crashes could strike on the same step and replace a queued reopen. | The runner delivers crashes through the step path, with a machine present. A pending ordinary crash can strike when the runner returns to Running after observation. | `coincident_planned_crashes_each_get_a_reopen` |
+| A warm deadline after the workload was ignored. | The loop still honors the selected warm deadline. A warm crash replaces the next planned crash when one remains. | `a_warm_crash_due_after_the_workload_still_strikes` |
+| Plans drained after the first one skipped their aim draws and miss counts. | Every consumed plan resolves its aim exactly once, including plans used by warm, straddling and double crashes. Forced strikes compare the target with the current checkpoint point. | `every_plan_in_the_drain_draws_and_accounts_for_its_aim` |
+
+All four regressions failed before the fix. `short_workloads_finish_crashes_and_observations_across_300_seeds` varies the workload from 20 to 60 steps and checks crash totals, a distinct reopen step for each crash, and observation replies after every reopen. A warm crash in the one-step window can interrupt observation after its first GET. The other observations must complete.
+
+The simulator unit tests and stage 4 and stage 6 runner suites passed with the existing golden digests. `the_real_shard_stops_and_reopens` passed with a temporary release run over seeds 0 through 99. The test keeps its original four-seed range in the commit.

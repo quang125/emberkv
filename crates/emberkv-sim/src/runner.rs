@@ -129,7 +129,7 @@ pub struct RunStats {
     pub straddle_crashes: u32,
     /// Crashes the double crash mode caused (the second crash).
     pub double_crashes: u32,
-    /// Times the machine was opened again after a crash.
+    /// Times the machine was opened again after a crash or a clean shutdown.
     pub reopens: u32,
     /// `Read`s submitted while the machine was `Booting`.
     pub reads_booting: u32,
@@ -163,8 +163,8 @@ pub struct RunStats {
     pub cache_found_after_clean: u32,
     /// Crashes (planned or interrupting a shutdown) that were aimed at a `CkptPoint`.
     pub aimed_crashes: u32,
-    /// Of those, the ones that struck without being at their point: the wait ran out, or
-    /// the workload ended first. Part B requires this to stay low.
+    /// Of those, the ones that struck away from their point, including plans
+    /// that struck at the end of the run or were replaced by another crash.
     pub aims_missed: u32,
 }
 
@@ -1045,7 +1045,7 @@ impl<M: Machine> Runner<M> {
         self.mark(true)?;
         // `settle` bounds the opening by OPEN_STEPS.
         while matches!(self.mode, Mode::Opening { .. }) && !self.stopped {
-            if !self.step_once()? {
+            if !self.step_once(false)? {
                 let detail = "the machine is not Ready and no event is pending".to_string();
                 return Err(self.fail(INV_19, detail));
             }
@@ -1056,28 +1056,40 @@ impl<M: Machine> Runner<M> {
             self.schedule_work(self.now_ns);
         }
         while !self.stopped && self.step < steps {
-            if !self.step_once()? {
+            if !self.step_once(false)? {
                 break;
             }
         }
 
-        // No more requests and no more crashes; finish a reopening and its
-        // GETs, then process what is left until every request has its reply,
-        // the queue is empty, or as many steps again have passed. The
-        // runner's own steps (opening, sending a GET) do not count against
-        // that budget: an opening has its own bound, OPEN_STEPS.
+        // Finish pending crashes, reopens, and replies under one extra-step
+        // budget. Opening and sending GETs do not charge it: each open is
+        // bounded by OPEN_STEPS, and each observation sends one GET per key.
         self.feeding = false;
-        self.strike_open_crashes()?;
-        let mut waited = 0u64;
+        let mut extra = steps;
+        if let Some(c) = self.sc.ckpt {
+            // One step per pending plan, plus time for a warm crash from a
+            // shutdown already under way. No new shutdown starts here.
+            extra = extra.max(1) + self.crash_plan.len() as u64;
+            if c.warm_crash_pct > 0
+                && (self.warm_at.is_some()
+                    || self.clean_next
+                    || self.warm_pending
+                    || matches!(self.mode, Mode::Stopping))
+            {
+                extra += u64::from(c.warm_crash_window.max(1));
+            }
+        }
         while !self.stopped
-            && (!matches!(self.mode, Mode::Running) || !self.checker.unanswered().is_empty())
-            && waited < steps
+            && extra > 0
+            && (self.draining_crashes()
+                || !matches!(self.mode, Mode::Running)
+                || !self.checker.unanswered().is_empty())
         {
-            if !self.step_once()? {
+            if !self.step_once(self.sc.ckpt.is_some())? {
                 break;
             }
             if !self.own_step {
-                waited += 1;
+                extra -= 1;
             }
         }
         if !self.stopped {
@@ -1100,6 +1112,14 @@ impl<M: Machine> Runner<M> {
             }
         }
         self.check_all_answered("the end of the run")?;
+        if self.draining_crashes() {
+            let detail = format!(
+                "missing reopens at the end of the run: {} planned crash(es) and {} warm crash(es) pending",
+                self.crash_plan.len(),
+                u8::from(self.warm_at.is_some())
+            );
+            return Err(self.fail(INV_19, detail));
+        }
         // The structure at the end of every seed, whatever the step count.
         if let Some(m) = self.machine.as_ref() {
             if let Err(v) = self.checker.check_now(m, &self.disk) {
@@ -1138,30 +1158,9 @@ impl<M: Machine> Runner<M> {
         }
     }
 
-    /// The workload is over. A planned crash of a `ckpt` scenario that is still waiting
-    /// (for its aim, for I/O) strikes now as an ordinary crash, and the reopening is
-    /// finished: a planned crash is never lost. Other scenarios keep their digests.
-    fn strike_open_crashes(&mut self) -> Result<(), Failure> {
-        if self.sc.ckpt.is_none() {
-            return Ok(());
-        }
-        while !self.stopped && !self.crash_plan.is_empty() {
-            self.crash_plan.pop_front();
-            self.plan_wait = None;
-            self.plan_cache_wait = None;
-            if let Some(Aim::At { .. }) = self.plan_aim.take() {
-                self.stats.aimed_crashes += 1;
-                self.stats.aims_missed += 1;
-            }
-            self.crash(CrashKind::Planned)?;
-            self.mark(true)?;
-            while !self.stopped && !matches!(self.mode, Mode::Running) {
-                if !self.step_once()? {
-                    break;
-                }
-            }
-        }
-        Ok(())
+    /// `ckpt` scenarios still deliver planned and warm crashes after feeding ends.
+    fn draining_crashes(&self) -> bool {
+        self.sc.ckpt.is_some() && (!self.crash_plan.is_empty() || self.warm_at.is_some())
     }
 
     /// Opens a machine with the opening function and carries out what it
@@ -1350,6 +1349,16 @@ impl<M: Machine> Runner<M> {
         if let Err(detail) = superblock_problem(&self.disk, self.sb_armed) {
             return Err(self.fail(INV_19, detail));
         }
+        if matches!(kind, CrashKind::Straddle | CrashKind::Double)
+            && self.crash_plan.pop_back().is_some()
+        {
+            let aim = if self.crash_plan.is_empty() {
+                self.plan_aim.take().or_else(|| self.draw_aim())
+            } else {
+                self.draw_aim()
+            };
+            self.count_aim(aim);
+        }
         self.stats.crashes += 1;
         self.stats.crash_write_in_flight += u32::from(self.writes_in_flight > 0);
         self.stats.crash_cache_write_in_flight += u32::from(self.cache_writes_in_flight > 0);
@@ -1387,12 +1396,6 @@ impl<M: Machine> Runner<M> {
         self.syncs_in_flight = 0;
         self.forget_checkpoint();
         self.pending_durable_puts.clear();
-        if matches!(kind, CrashKind::Straddle | CrashKind::Double) {
-            self.crash_plan.pop_back();
-            if self.crash_plan.is_empty() {
-                self.plan_aim = None;
-            }
-        }
         let Some(d) = self.sc.durable else {
             return Ok(());
         };
@@ -1431,6 +1434,16 @@ impl<M: Machine> Runner<M> {
     /// The kind of crash that is due after this step, if any: a straddling batch
     /// whose countdown is over, the end of the double crash mode, a planned crash.
     fn due_crash(&mut self) -> Option<CrashKind> {
+        if !self.feeding {
+            return match self.warm_at {
+                Some(at) if at <= self.step => Some(self.warm_crash()),
+                None if matches!(self.mode, Mode::Running) && !self.crash_plan.is_empty() => {
+                    self.force_planned_crash();
+                    Some(CrashKind::Planned)
+                }
+                _ => None,
+            };
+        }
         if self.crash_plan.is_empty() {
             self.armed = None;
             self.double = None;
@@ -1448,15 +1461,7 @@ impl<M: Machine> Runner<M> {
             }
         }
         if self.warm_at.is_some_and(|at| at <= self.step) {
-            // The crash after a clean reopen: it takes the place of the next planned
-            // one, and waits for nothing, so that it strikes inside its window.
-            self.warm_at = None;
-            if self.crash_plan.pop_front().is_some() {
-                self.plan_wait = None;
-                self.plan_cache_wait = None;
-                self.plan_aim = None;
-            }
-            return Some(CrashKind::Planned);
+            return Some(self.warm_crash());
         }
         if matches!(self.mode, Mode::Stopping)
             && self.stop_crash_at.is_some_and(|at| at <= self.step)
@@ -1475,10 +1480,7 @@ impl<M: Machine> Runner<M> {
                 return None;
             }
             if gate == Some(true) {
-                self.plan_wait = None;
-                self.plan_cache_wait = None;
-                self.plan_aim = None;
-                self.crash_plan.pop_front();
+                self.pop_planned_crash();
                 return Some(CrashKind::Planned);
             }
             if self.cache_writes_in_flight == 0 && self.wait_for_cache_write() {
@@ -1490,13 +1492,54 @@ impl<M: Machine> Runner<M> {
             if !busy && self.wait_for_io() {
                 return None;
             }
-            self.plan_wait = None;
-            self.plan_cache_wait = None;
-            self.plan_aim = None;
-            self.crash_plan.pop_front();
+            self.pop_planned_crash();
             return Some(CrashKind::Planned);
         }
         None
+    }
+
+    /// A selected warm crash takes the next plan's place at its deadline.
+    fn warm_crash(&mut self) -> CrashKind {
+        self.warm_at = None;
+        if !self.crash_plan.is_empty() {
+            self.force_planned_crash();
+        }
+        CrashKind::Planned
+    }
+
+    /// Consume the next plan immediately, with the same aim draw as at its
+    /// ordinary due step. An aim only hits if this step reaches its point.
+    fn force_planned_crash(&mut self) {
+        let aim = self.plan_aim.or_else(|| self.draw_aim());
+        self.count_aim(aim);
+        self.pop_planned_crash();
+    }
+
+    fn pop_planned_crash(&mut self) {
+        self.crash_plan.pop_front();
+        self.plan_aim = None;
+        self.plan_wait = None;
+        self.plan_cache_wait = None;
+    }
+
+    fn draw_aim(&mut self) -> Option<Aim> {
+        let c = self.sc.ckpt.filter(|c| c.aim_pct > 0)?;
+        if self.fault_rng.chance(u32::from(c.aim_pct), PCT) {
+            let i = self.fault_rng.below(CKPT_POINTS as u64);
+            Some(Aim::At {
+                target: CkptPoint::ALL[usize::try_from(i).unwrap_or(0)],
+                left: c.aim_wait,
+            })
+        } else {
+            Some(Aim::Free)
+        }
+    }
+
+    fn count_aim(&mut self, aim: Option<Aim>) {
+        if let Some(Aim::At { target, .. }) = aim {
+            self.stats.aimed_crashes += 1;
+            self.stats.aims_missed += u32::from(self.ck.point() != Some(target));
+        }
     }
 
     /// Whether a due crash is aimed at a `CkptPoint`: `None` when it is not (and nothing
@@ -1504,30 +1547,14 @@ impl<M: Machine> Runner<M> {
     /// waits for its point, `Some(true)` when it strikes: the point is reached, or it has
     /// waited `aim_wait` steps. The draw is made once per crash, from the stream of the faults.
     fn aim_gate(&mut self, stop: bool) -> Option<bool> {
-        let c = self.sc.ckpt.filter(|c| c.aim_pct > 0)?;
         let cur = if stop { self.stop_aim } else { self.plan_aim };
-        let aim = match cur {
-            Some(aim) => aim,
-            None => {
-                if self.fault_rng.chance(u32::from(c.aim_pct), PCT) {
-                    let i = self.fault_rng.below(CKPT_POINTS as u64);
-                    Aim::At {
-                        target: CkptPoint::ALL[usize::try_from(i).unwrap_or(0)],
-                        left: c.aim_wait,
-                    }
-                } else {
-                    Aim::Free
-                }
-            }
-        };
+        let aim = cur.or_else(|| self.draw_aim())?;
         let Aim::At { target, left } = aim else {
             self.set_aim(stop, aim);
             return None;
         };
-        let hit = self.ck.point() == Some(target);
-        if hit || left == 0 {
-            self.stats.aimed_crashes += 1;
-            self.stats.aims_missed += u32::from(!hit);
+        if left == 0 || self.ck.point() == Some(target) {
+            self.count_aim(Some(aim));
             return Some(true);
         }
         self.set_aim(
@@ -1903,8 +1930,8 @@ impl<M: Machine> Runner<M> {
     }
 
     /// One step (or one batch of up to `batch_max` events while `Running` and
-    /// feeding). `Ok(false)` when the queue holds no event to process.
-    fn step_once(&mut self) -> Result<bool, Failure> {
+    /// feeding). `Ok(false)` when there is no event or crash deadline to process.
+    fn step_once(&mut self, draining: bool) -> Result<bool, Failure> {
         if self.sc.batch_max > 1
             && matches!(self.mode, Mode::Running)
             && self.feeding
@@ -1912,8 +1939,13 @@ impl<M: Machine> Runner<M> {
         {
             return self.step_batch();
         }
-        let Some((at, ev)) = self.pop_runnable() else {
-            return Ok(false);
+        let (at, ev) = match self.pop_runnable() {
+            Some((at, ev)) => (at, Some(ev)),
+            // A quiet machine can still reach a crash deadline without an event.
+            None if draining && self.draining_crashes() && matches!(self.mode, Mode::Running) => {
+                (self.now_ns, None)
+            }
+            None => return Ok(false),
         };
         self.now_ns = self.now_ns.max(at);
         self.step += 1;
@@ -1925,8 +1957,10 @@ impl<M: Machine> Runner<M> {
         if matches!(self.mode, Mode::Stopping) {
             self.stop_steps += 1;
         }
-        self.own_step = opening || matches!(ev, Ev::Observe { .. });
-        self.note(ev.seen());
+        self.own_step = opening || matches!(ev, Some(Ev::Observe { .. }));
+        if let Some(ev) = &ev {
+            self.note(ev.seen());
+        }
         let now = self.time();
         // The crashes of a seed are those it planned: a forced crash takes the place
         // of the last of them, and none comes when they are used up.
@@ -1934,7 +1968,7 @@ impl<M: Machine> Runner<M> {
             self.armed = None;
         }
         if self.armed.is_some() && self.feeding && !self.stopped {
-            if let Ev::SyncDone { .. } = ev {
+            if let Some(Ev::SyncDone { .. }) = ev {
                 // The straddling batch is not durable yet: the crash comes first.
                 self.crash(CrashKind::Straddle)?;
                 self.mark(true)?;
@@ -1943,8 +1977,8 @@ impl<M: Machine> Runner<M> {
         }
 
         match ev {
-            Ev::Reopen => self.open_machine(true)?,
-            Ev::Observe { .. } => {
+            Some(Ev::Reopen) => self.open_machine(true)?,
+            Some(Ev::Observe { .. }) => {
                 let Some((req_id, class, key)) = self.next_observation() else {
                     return Ok(false);
                 };
@@ -1957,12 +1991,13 @@ impl<M: Machine> Runner<M> {
                 self.queue_observation();
                 self.settle()?;
             }
-            ev => {
+            Some(ev) => {
                 self.process(now, ev)?;
                 // Before the periodic check: after a reopen, check_invariants
                 // runs as soon as the machine is Ready.
                 self.settle()?;
             }
+            None => {}
         }
 
         if let Some(m) = self.machine.as_ref() {
@@ -1970,7 +2005,7 @@ impl<M: Machine> Runner<M> {
                 return Err(self.failure(v));
             }
         }
-        self.after_step_faults()?;
+        self.after_step_faults(draining)?;
         self.finish_shutdown()?;
         self.mark(true)?;
         Ok(true)
@@ -2034,7 +2069,7 @@ impl<M: Machine> Runner<M> {
                     return Err(self.failure(v));
                 }
             }
-            let crashed = self.after_step_faults()?;
+            let crashed = self.after_step_faults(false)?;
             self.finish_shutdown()?;
             self.mark(true)?;
             if crashed || end_of_batch {
@@ -2046,19 +2081,27 @@ impl<M: Machine> Runner<M> {
 
     /// Post-step crash or `wall_s` jump from `fault_rng`. Returns `true` when a
     /// crash happened.
-    fn after_step_faults(&mut self) -> Result<bool, Failure> {
+    fn after_step_faults(&mut self, draining: bool) -> Result<bool, Failure> {
         let (jump_chance, jump_max_s) = self
             .workload
             .clock_jump()
             .unwrap_or((self.sc.clock_jump, self.sc.clock_jump_max_s));
         // The shutdown that is under way may be interrupted by a crash.
         // A shutdown whose `Stopped` is out is completed: no crash takes its place.
-        let can_crash = self.feeding && !self.stopped && !self.stop_done;
-        let due = if can_crash { self.due_crash() } else { None };
+        let can_crash = self.machine.is_some() && !self.stopped && !self.stop_done;
+        let due = if can_crash && (self.feeding || draining) {
+            self.due_crash()
+        } else {
+            None
+        };
         if let Some(kind) = due {
             self.crash(kind)?;
             return Ok(true);
-        } else if can_crash && self.sc.crash.num > 0 && self.sc.crash.hit(&mut self.fault_rng) {
+        } else if can_crash
+            && self.feeding
+            && self.sc.crash.num > 0
+            && self.sc.crash.hit(&mut self.fault_rng)
+        {
             self.crash(CrashKind::Planned)?;
             return Ok(true);
         } else if self.shutdown_due() {
@@ -4693,7 +4736,7 @@ mod ckpt_tests {
         r.stop_crash_at = Some(1);
         r.queue.push(r.now_ns, Ev::Wake { at: r.now_ns });
 
-        assert!(r.step_once().unwrap());
+        assert!(r.step_once(false).unwrap());
         assert_eq!(r.stats.shutdowns, 1);
         assert_eq!(r.stats.crash_in_stopping, 0);
     }
