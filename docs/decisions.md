@@ -280,3 +280,53 @@ D-1 to D-19 were settled when the initial documentation package was written (202
 - **Choice:** B. A `Read` marks all its blocks when it is submitted, so the same range read again has no unread block and succeeds. The core repeats a read with the same offset and length (`issue_get_read`, the verification read, `boot_read`, `read_for_reclaim`), so every repetition is clean. A block turns unread again only by a completed `Write`, a `Trim` or a crash, and neither `Write` nor `Trim` may start under a `Read` in flight (`IO`). Two operations may each see a fault on a shared block; each has its own clean second read.
 - **Cost:** The digests of the scenarios with read faults change (`cold-read`, `burst`, `burst-fast`). The scenarios without read faults and the golden digests keep theirs. More reads fail, so the core's repeat paths run more often.
 - **Affects:** `sim.md` section 4; `runner.rs` `read_fate`; the test `a_block_that_has_been_read_never_fails_again`.
+
+## D-31: A clean shutdown whose checkpoint finds no segment still stops
+
+- **Status:** APPROVED (by the coordinator, under the human's delegation)
+- **Date:** 2026-12-26
+- **Context:** `architecture.md` section 13.3 did not say what happens when the checkpoint of a clean shutdown cannot get a CKPT segment. At that point nothing frees a segment any more.
+- **Options:** (A) Wait for a segment. (B) Stop without the checkpoint. (C) `Fatal`.
+- **Choice:** B. `ckpt_aborted` increases and the shard emits `Stopped`. The superblock is unchanged (`clean = 0`), so the next open recovers as after a crash: durable data is complete, the cache class is empty. A would hang the process; C reports a fault where no data is at risk.
+- **Cost:** A full store loses its cache at a restart, and its next open replays more of D0.
+- **Affects:** `architecture.md` sections 12.3, 13.3; `stages/stage-6.md` T-6.4.
+
+## D-32: When a start may be warm
+
+- **Status:** APPROVED (by the coordinator, under the human's delegation)
+- **Date:** 2026-12-26
+- **Context:** The warm path looked for a newer record only at the replay point. When the latest superblock copy is damaged, the store falls back to an older copy with `clean = 1`. If the first record of the later run did not fit into the rest of the replay segment, it lies at offset 64 of `next_seg`; the warm path would miss it, reuse that segment and lose acknowledged data. A later run with cache commands only leaves no D0 record at all, yet it has reused C segments.
+- **Options:** (A) Keep the check at the replay point. (B) The whole chain rule. (C) B, and both superblock copies must be valid.
+- **Choice:** C. A start is warm only when both copies are valid, the chosen one has `clean = 1`, its state entry has `has_cache = 1`, and the replay under `formats.md` section 7.6, `next_seg` included, accepts no record. Otherwise it is a crash recovery.
+- **Cost:** One more 1 MiB read at a warm start. A store with one damaged copy loses its cache, never its durable data.
+- **Affects:** `architecture.md` section 13.4; `stages/stage-6.md` T-6.4.
+
+## D-33: A replay segment without a valid header
+
+- **Status:** APPROVED (by the coordinator, under the human's delegation)
+- **Date:** 2026-12-26
+- **Context:** `formats.md` section 7.6 ends the chain at an invalid header, and `architecture.md` section 13.2 step 5 then opened the segment anew. That is right when the replay point is at offset 64: the commit with the header may have been lost. At a larger offset the segment held durable records when the checkpoint was made. Opening it anew destroys them and hides everything after them.
+- **Options:** (A) Always open anew. (B) `Fatal` when the offset is greater than 64.
+- **Choice:** B. If the header is still invalid after the second read and `replay_off > 64`, the open ends with `Fatal`, as in D-25: nothing has been written yet, so the disk is intact.
+- **Cost:** One damaged block can keep a store from opening. There is no repair tool.
+- **Affects:** `architecture.md` section 13.2; `stages/stage-6.md` T-6.3.
+
+## D-34: Two flags that set when a checkpoint runs
+
+- **Status:** APPROVED (by the coordinator, under the human's delegation)
+- **Date:** 2026-12-26
+- **Context:** With the defaults, the 200 rounds of `kill -9` of T-6.6 never write enough for one checkpoint, so they would pass without testing any.
+- **Options:** (A) Larger loads in the test. (B) Flags of the server. (C) An environment variable.
+- **Choice:** B. `emberkv-server run --dir` takes `--ckpt-d0-mb <n>` and `--ckpt-interval-s <n>`, which set `ckpt_d0_bytes` and `ckpt_max_interval_s`. They are for tests and measurements; the defaults do not change.
+- **Cost:** Two more flags to document.
+- **Affects:** `architecture.md` section 17; `stages/stage-6.md` T-6.6.
+
+## D-35: Three counters for the parts of the opening time
+
+- **Status:** APPROVED (by the coordinator, under the human's delegation)
+- **Date:** 2026-12-26
+- **Context:** T-6.6 asks for the opening time split into loading the checkpoint, replaying D0 and the rest. Only the core knows these moments.
+- **Options:** (A) Log lines of the server. (B) Counters.
+- **Choice:** B. `recover_ckpt_us`, `recover_replay_us` and `recover_total_us`, after `recover_verify_reads`, in microseconds of `mono_ns`. The core gets the time from events, so it stays deterministic.
+- **Cost:** Three more counters.
+- **Affects:** `architecture.md` section 19; `stages/stage-6.md` T-6.3, T-6.6.

@@ -337,6 +337,7 @@ pub struct SegMeta {
     pub rec_live: u32,            // estimate
     pub max_expire: u32,          // farthest expiry; 0 if any record has no expiry
     pub seg_seq: u64,
+    pub chain_seq: u64,           // chain_seq in the header; 0 without a chain
     pub first_lsn: u64, pub last_lsn: u64,
     pub bad: bool,                // segment is quarantined (section 7.4)
     pub free_at_alloc: u32,       // number of free segments at allocation (INV-16)
@@ -352,7 +353,7 @@ pub enum SegImage { Mutable(AlignedBuf), Frozen(Rc<AlignedBuf>) }
 - The image of a segment is zeroed on every allocation, including when the buffer is reused.
 - `seg_seq` is the shard-wide counter for all streams, including RAM segments, starting from 1. Each segment gets the next number when it is opened.
 - `rec_live` counts live records in the sense of section 14.3 step 4: a slot points directly at it, or a slot points at its hot copy. It decreases when such a slot is removed or replaced by another record. Copying a durable record into a hot copy, and pointing the slot back to `home` when the copy is evicted, do not change the `rec_live` of the segment holding the original. It is used to decide when to sweep and which segment to choose. For a D0, D1 or D2 segment it is an estimate and never a reason to release the segment. For a cache segment it is exact: it equals the number of slots that point into the segment, because no hot copy names a cache record. There `rec_live = 0` is a condition for release (section 7.4), never a sufficient one.
-- `free_at_alloc` and `reserve_at_alloc` are recorded when an SSD segment is taken from the free list. `free_at_alloc` is the number of free segments just before the take, counted the same way as in the allocation decision (section 7.2). `reserve_at_alloc` depends on the stream: CKPT is 0; D1, D2 are `RESERVE_CKPT`; D0 is `RESERVE_CLEAN`; the C streams are `RESERVE_CACHE`. The structure checker requires `free_at_alloc > reserve_at_alloc` for every SSD segment in use (INV-16).
+- `free_at_alloc` and `reserve_at_alloc` are recorded when an SSD segment is taken from the free list. `free_at_alloc` is the number of free segments just before the take, counted the same way as in the allocation decision (section 7.2). `reserve_at_alloc` depends on the stream: CKPT is 0; D1, D2 are `RESERVE_CKPT`; D0 is `RESERVE_CLEAN`; the C streams are `RESERVE_CACHE`. The structure checker requires `free_at_alloc > reserve_at_alloc` for every SSD segment in use (INV-16). From stage 6, `N` changes during a run, so the checker compares a cache segment with the lowest `RESERVE_CACHE` this store can have.
 - RAM segments, and every segment rebuilt when the store is opened (section 13.5), have `bad = false`, `free_at_alloc = NONE_U32`, `reserve_at_alloc = 0`.
 
 ### 7.2 Allocating SSD segments
@@ -660,7 +661,7 @@ Implemented in: stage 6. Step 1 of section 12.3, the returned set, and the fourt
 A checkpoint is triggered when one of the following four conditions holds:
 
 1. D0 has written another `ckpt_d0_bytes` since the previous checkpoint.
-2. More than `ckpt_max_interval_s` has passed since the previous checkpoint and D0 has changed.
+2. More than `ckpt_max_interval_s` has passed since the previous checkpoint and D0 has changed. The condition is looked at in `tick`; an idle shard is not woken for it.
 3. Clean shutdown.
 4. From stage 7, space is short. Let `r` be the number of free segments (counted as in section 7.2), `p` the number of `PendingFree` segments, `d` the margin (section 7.2). This condition holds when one of the four rows below holds:
 
@@ -714,7 +715,7 @@ pub fn import_page(&mut self, page: u32, primary: &[u64; 512], overflow: &[u64])
 - Step 5, state entry: `next_lsn` and `next_seg_seq` are taken when this entry is written; `epoch` is the epoch of the run; `wall_floor` is the current value.
 - Step 6: CKPT segments are linked through `next_seg`, with `chain_seq` 1, 2, 3… within one checkpoint. The next segment is reserved (`Reserved`) before the current segment is written, so that `next_seg` in its header is already correct when written. There is only one buffer that builds a CKPT segment (section 8.1): when it is full it is written, and page copying pauses until the `WriteDone` of that write returns. The `+ 16` part of the write range guarantees that the 16 bytes of 0 right after the last entry of the segment lie inside the written range (the read rule in `formats.md` section 9.1).
 - Step 7: the new superblock carries `sb_seq` increased by 1, `ckpt_first_seg`, `ckpt_lsn`, the current `epoch` and `wall_floor`.
-- Cancel: if a CKPT segment cannot be given, the checkpoint is cancelled. `ckpt_aborted` increases, the CKPT segments already taken for it go back to `Free` (with `Trim`, per section 7.3), the store keeps running with the old checkpoint and the superblock is unchanged. The next attempt starts on a later `tick`, when a condition in section 12.1 still holds.
+- Cancel: if a CKPT segment cannot be given, the checkpoint is cancelled. `ckpt_aborted` increases, the CKPT segments already taken for it go back to `Free` (with `Trim`, per section 7.3), the store keeps running with the old checkpoint and the superblock is unchanged. The next attempt starts on a later `tick`, when a condition in section 12.1 still holds. After a cancel, a periodic checkpoint starts again only when more segments are free than the cancelled one left, or at least `N`; without this, a full store would cancel in every `tick`. For the checkpoint of a clean shutdown see section 13.3 (D-31).
 
 This checkpoint is "fuzzy": the pages are copied at different moments while write commands keep running. It is still correct for two reasons. One, every bucket chain is copied after step 2 and each chain is copied whole in one step, so every chain is consistent and already contains the effect of every LSN not greater than `ckpt_lsn`; each key belongs to exactly one chain. Two, recovery replays **every** record with an LSN greater than `ckpt_lsn` in order, and reapplying a sequence of writes in order always brings each key to its correct final state, whether or not the chain already contained part of those commands.
 
@@ -748,7 +749,7 @@ Implemented in: stage 3 (no checkpoint), stage 4 (verification reads during repl
 5. When the chain ends, determine the D0 tail:
    - At least one record was accepted: the tail is the next multiple of `BLOCK` after the last accepted record (if the record ends exactly at a multiple of `BLOCK`, that very position), in the segment `S` that holds that record. `S` becomes `Open` with `fill = flushed = durable = tail`. The reserved segment is the `next_seg` in the header of `S`; the content currently on disk in that segment is ignored and will be overwritten.
    - The computed tail equals exactly `SEG_SIZE`: `S` becomes `Sealed`, and the tail is offset 64 of the reserved segment, which is `Reserved`, with `chain_seq` equal to that of `S` plus 1. D0 opens it at the first append (section 10.1).
-   - No record was accepted: the tail is the replay point. If the header of that segment is valid (the expected `chain_seq`), keep the header and its `next_seg` unchanged: the segment becomes `Open` with `fill` equal to the tail, and `flushed` and `durable` equal to the largest multiple of `BLOCK` not exceeding the tail. If it is not valid, the segment is opened fresh with the expected `chain_seq`, and its header will go to disk with the first commit: it is in state `Reserved` until the first append (section 10.1).
+   - No record was accepted: the tail is the replay point. If the header of that segment is valid (the expected `chain_seq`), keep the header and its `next_seg` unchanged: the segment becomes `Open` with `fill` equal to the tail, and `flushed` and `durable` equal to the largest multiple of `BLOCK` not exceeding the tail. If it is not valid and the replay point is at an offset greater than 64, the open ends with `Fatal`: that segment held durable records when the checkpoint was made (D-33). If it is not valid and the replay point is at offset 64, the segment is opened fresh with the expected `chain_seq`, and its header will go to disk with the first commit: it is in state `Reserved` until the first append (section 10.1).
    - The image of the segment holding the tail comes from the read done during replay, and every byte of the image from the end of the last accepted record (or from the tail, when no record was accepted) to the end of the segment is set to 0. Without this, the padding of later commits would carry old bytes left on the disk.
    - When the segment holding the tail is also the replay segment, the part before the replay point does not go through the replay rule, while GET reads straight from the image. So that part is walked from offset 64 to the replay point in the lenient way of section 7.4 before the buffer is kept as the image. On meeting an invalid region, read the segment again (still within the limit of one reread per segment) and use the new buffer. A region that is still invalid after the reread is usually the leftover tear of an earlier crash: leave it as it is, no `Fatal`, no increase of `err_corrupt`. If a slot points right into it, apply the row "image built from the SSD" in section 18.
    - After a crash, the blocks from the D0 tail onward may be written again. INV-10 is checked within each run.
@@ -774,7 +775,7 @@ Images during replay: the read buffer of the replay does not count toward `ram_s
 2. Do a last commit. If a periodic checkpoint is running, wait for it to finish.
 3. Write every open buffer of the C streams to the SSD, including segments that are not full: one `Write` per buffer covering `[0, round_up(fill, BLOCK))`. Wait for every `WriteDone` of the C streams before going to step 5. From this step on, evicting from RAM admits no more records to the C streams, and expiry and eviction of cache segments no longer run.
 4. A cache record that is only in RAM is dropped. The slot writing rule of the checkpoint takes care of this.
-5. Run the checkpoint with `has_cache = 1` and `clean = 1`.
+5. Run the checkpoint with `has_cache = 1` and `clean = 1`. If it is cancelled for lack of a segment, `ckpt_aborted` increases and the shard goes on to step 6: the superblock is unchanged (`clean = 0`), so the next open is a crash recovery with complete durable data and an empty cache class (D-31).
 6. Emit `Stopped`.
 
 - `Shutdown` arriving while the shard is `Booting`: it is remembered, and the shard moves to `Draining` as soon as it reaches `Ready`.
@@ -784,8 +785,10 @@ Images during replay: the read buffer of the replay does not count toward `ram_s
 
 ### 13.4 Warm startup
 
+A start is warm only when both superblock copies are valid, the chosen one has `clean = 1`, its state entry has `has_cache = 1`, and the replay under `formats.md` section 7.6, `next_seg` included, accepts no record. Otherwise it is a crash recovery (D-32).
+
 1. Use the index in the checkpoint as it is. Do not remove cache class slots. The segment table is rebuilt per section 13.5.
-2. Read the D0 segment that holds the replay point to build the image of the open segment. Replay nothing: after a clean shutdown, the replay point coincides with the D0 tail, and the tail is set as in the case "no record was accepted" in section 13.2 step 5, including setting to 0 the part of the image from the tail onward and checking the part of the image before the replay point. If at the replay point there is a record accepted under `formats.md` section 7.6, then this superblock is not the latest: the shard abandons the warm path and takes the crash recovery path (section 13.2).
+2. Read the D0 segment that holds the replay point to build the image of the open segment. Replay nothing: after a clean shutdown, the replay point coincides with the D0 tail, and the tail is set as in the case "no record was accepted" in section 13.2 step 5, including setting to 0 the part of the image from the tail onward and checking the part of the image before the replay point. If a record is accepted under `formats.md` section 7.6, at the replay point or at offset 64 of `next_seg`, then this superblock is not the latest: the shard abandons the warm path and takes the crash recovery path (section 13.2).
 3. Write a superblock with `clean = 0` and the new `epoch` (section 13.1), then fsync it **before** moving to `Ready` (INV-20). This way a later crash is not mistaken for a clean shutdown.
 
 ### 13.5 Rebuilding the segment table
@@ -800,12 +803,12 @@ When the store is opened, the state of each SSD segment is rebuilt in the follow
 
 Details:
 
-- On warm startup, `rec_live` of every C segment is counted again from the slots of the loaded index; the value in the table is not used.
+- `rec_live` of every SSD segment is counted again from the slots of the index at the end of the replay; the value in the table is not used.
 - Item 2, when the segment holding the tail has no valid header yet: it is `Reserved` for D0, has no image and has no reserved segment yet (section 13.2 step 5).
 - Item 3, "located before the replay segment": a D0 segment in the table with a `seg_seq` smaller than the `seg_seq` of the replay segment. The `seg_seq` of the replay segment is taken from its header on the disk when that header passes the checks in `formats.md` section 7.6; otherwise from its entry in the table when that entry is not `Reserved`. Having neither means the replay segment has never been opened: every D0 segment opened in the table lies before it. Another D0 entry in the table that the chain does not reach falls under item 5.
 - A segment that goes to `Free` under item 4 also gets `Trim`, merged together with item 5.
 - Values loaded from the table: `flushed = durable = fill`. A D0 segment located before the replay segment, and every D1, D2 segment, has `last_lsn = ckpt_lsn` and `first_lsn = 0`.
-- A D0 segment from the replay segment onward takes `first_lsn`, `last_lsn`, `fill` from the walk during replay: the chain found during replay wins over the segment table. Their `rec_total` is the number of valid records from offset 64 to `fill` (for the replay segment, the part before the replay point is also counted, but not applied again). `rec_live` is only an estimate (section 7.1): the replay segment takes the value in the checkpoint's table as the base and then updates it during replay; the segments after it are recomputed during replay.
+- A D0 segment from the replay segment onward takes `first_lsn`, `last_lsn`, `fill` from the walk during replay: the chain found during replay wins over the segment table. Their `rec_total` is the number of valid records from offset 64 to `fill` (for the replay segment, the part before the replay point is also counted, but not applied again).
 - Every segment rebuilt when the store is opened has `bad = false`, `reserve_at_alloc = 0`, `free_at_alloc = NONE_U32`. This way the INV-16 check (`free_at_alloc > reserve_at_alloc`) does not report falsely after a reopen.
 - Warm startup goes through the same list. The D0 chain in item 2 then consists only of the segment holding the tail and its reserved segment.
 
@@ -927,6 +930,11 @@ Two measurement-only flags of `emberkv-server run` (stage 5), used only on a sto
 - `--wall-scale <k>`: the `wall_s` fed into the core advances `k` times as fast from the moment of startup.
 - `--no-ttl-classes`: every cache record is admitted to C7. Stage 5 adds a field `no_ttl_classes: bool` to `ShardConfig` for this flag; the default is `false`.
 
+Two more flags of `emberkv-server run --dir`, from stage 6 (D-34), for tests and measurements; the defaults do not change:
+
+- `--ckpt-d0-mb <n>` sets `ckpt_d0_bytes`.
+- `--ckpt-interval-s <n>` sets `ckpt_max_interval_s`.
+
 Load generator: `emberkv-bench trace --file <path> [--speed <k>]` replays a trace, `k` times as fast according to the timestamp column. H2 and H3 are measured with the same `k` at the server and at the generator, and `k` is recorded in the report.
 
 Client: a synchronous library. `Client::connect(host, port_base)` calls `HELLO` on the base port to get `nshards` and `hash_seed`, then opens one connection to each shard. Each command computes the hash and is sent to the correct shard. The client supports sending many requests in a burst before reading the replies.
@@ -994,5 +1002,6 @@ Read errors. General rule: every SSD read whose result is bad (an invalid record
 | `index_used_slots`, `index_overflow_buckets`, `index_bytes` | Index: slots in use, overflow buckets in use, total bytes of the main table and overflow area | 2 |
 | `ckpt_count`, `ckpt_aborted` | Checkpoints completed; cancelled | 6 |
 | `recover_replayed`, `recover_verify_reads` | Latest recovery: D0 records replayed, verification reads | 3, 4 |
+| `recover_ckpt_us`, `recover_replay_us`, `recover_total_us` | Latest opening: time to load the checkpoint, time to replay D0, time from `open` to `Ready`, in microseconds of `mono_ns` (D-35) | 6 |
 
 Formulas of the hypotheses: H1 = `index_bytes / index_used_slots`; H2 = `ssd_bytes_c / client_bytes_cache`; H3 = `cseg_freed_expired / (cseg_freed_expired + cseg_freed_evicted)`; H4 = `(ssd_bytes_d0 + ssd_bytes_d1 + ssd_bytes_d2 + ssd_bytes_ckpt) / client_bytes_durable`, computed on the counter differences over the measurement period.
