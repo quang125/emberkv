@@ -46,6 +46,10 @@ stats_fields! {
     hit_ram_cache,
     /// Durable GETs answered with a value from RAM.
     hit_ram_durable,
+    /// Cache GETs answered with a value after a read of the SSD.
+    hit_ssd_cache,
+    /// Durable GETs answered with a value after a read of the SSD.
+    hit_ssd_durable,
     /// Cache GETs answered with `NOT_FOUND`.
     miss_cache,
     /// Durable GETs answered with `NOT_FOUND`.
@@ -56,6 +60,8 @@ stats_fields! {
     client_bytes_durable,
     /// Bytes submitted for writing to D0, headers and padding included.
     ssd_bytes_d0,
+    /// Bytes submitted for writing to the cache streams, padding included.
+    ssd_bytes_c,
     /// Bytes submitted for writing for checkpoints and superblocks.
     ssd_bytes_ckpt,
     /// SSD segments opened.
@@ -72,14 +78,38 @@ stats_fields! {
     ram_drop_cold,
     /// Cache records that left RAM because they had expired.
     ram_drop_expired,
+    /// Cache records that left RAM because remaining TTL was below `MIN_SSD_TTL`.
+    ram_drop_short_ttl,
+    /// Cache records that left RAM because no C stream segment could be allocated.
+    ram_drop_no_space,
     /// Records copied from the new area to the hot area.
     ram_to_hot,
+    /// Cache records admitted to a C stream buffer.
+    ram_to_ssd,
+    /// Cache segments given back because all their records had expired.
+    cseg_freed_expired,
+    /// Cache segments given back for lack of space.
+    cseg_freed_evicted,
+    /// Bytes of records copied to another cache segment when theirs was evicted.
+    cseg_reinsert_bytes,
     /// D0 commits submitted.
     commits,
     /// Records in those commits.
     commit_records,
     /// Zero bytes that fill the last block of each write of those commits.
     commit_pad_bytes,
+    /// `Read` actions issued for GET, re-reads included.
+    ssd_reads_get,
+    /// `Read` actions issued to verify durable writes, re-reads included.
+    ssd_reads_verify,
+    /// `Read` actions issued by background work (from stage 5).
+    ssd_reads_bg,
+    /// Re-reads after a read that failed or returned a record that is not valid.
+    read_retries,
+    /// Records still not valid after the re-read.
+    err_corrupt,
+    /// Reads that still returned an error after the re-read.
+    err_read,
     /// Current value: index slots in use.
     index_used_slots,
     /// Current value: overflow buckets in a chain.
@@ -88,6 +118,9 @@ stats_fields! {
     index_bytes,
     /// D0 records replayed when the store was opened.
     recover_replayed,
+    /// `Read` actions issued to verify replayed records when the store was
+    /// opened, re-reads included.
+    recover_verify_reads,
 }
 
 impl Stats {
@@ -107,9 +140,9 @@ impl Stats {
 mod tests {
     use super::*;
 
-    /// Names of the table in `docs/architecture.md` section 19 up to stage 3,
+    /// Names of the table in `docs/architecture.md` section 19 up to T-5.4,
     /// in table order, written out by hand.
-    const NAMES: [&str; 29] = [
+    const NAMES: [&str; 45] = [
         "get_cache",
         "get_durable",
         "put_cache",
@@ -118,11 +151,14 @@ mod tests {
         "delete_durable",
         "hit_ram_cache",
         "hit_ram_durable",
+        "hit_ssd_cache",
+        "hit_ssd_durable",
         "miss_cache",
         "miss_durable",
         "client_bytes_cache",
         "client_bytes_durable",
         "ssd_bytes_d0",
+        "ssd_bytes_c",
         "ssd_bytes_ckpt",
         "segs_opened",
         "segs_freed",
@@ -131,14 +167,27 @@ mod tests {
         "full_ssd",
         "ram_drop_cold",
         "ram_drop_expired",
+        "ram_drop_short_ttl",
+        "ram_drop_no_space",
         "ram_to_hot",
+        "ram_to_ssd",
+        "cseg_freed_expired",
+        "cseg_freed_evicted",
+        "cseg_reinsert_bytes",
         "commits",
         "commit_records",
         "commit_pad_bytes",
+        "ssd_reads_get",
+        "ssd_reads_verify",
+        "ssd_reads_bg",
+        "read_retries",
+        "err_corrupt",
+        "err_read",
         "index_used_slots",
         "index_overflow_buckets",
         "index_bytes",
         "recover_replayed",
+        "recover_verify_reads",
     ];
 
     #[test]
@@ -158,27 +207,43 @@ mod tests {
             delete_durable: 6,
             hit_ram_cache: 7,
             hit_ram_durable: 8,
-            miss_cache: 9,
-            miss_durable: 10,
-            client_bytes_cache: 11,
-            client_bytes_durable: 12,
-            ssd_bytes_d0: 13,
-            ssd_bytes_ckpt: 14,
-            segs_opened: 15,
-            segs_freed: 16,
-            segs_free: 17,
-            ram_segs_used: 18,
-            full_ssd: 19,
-            ram_drop_cold: 20,
-            ram_drop_expired: 21,
-            ram_to_hot: 22,
-            commits: 23,
-            commit_records: 24,
-            commit_pad_bytes: 25,
-            index_used_slots: 26,
-            index_overflow_buckets: 27,
-            index_bytes: 28,
-            recover_replayed: 29,
+            hit_ssd_cache: 9,
+            hit_ssd_durable: 10,
+            miss_cache: 11,
+            miss_durable: 12,
+            client_bytes_cache: 13,
+            client_bytes_durable: 14,
+            ssd_bytes_d0: 15,
+            ssd_bytes_c: 16,
+            ssd_bytes_ckpt: 17,
+            segs_opened: 18,
+            segs_freed: 19,
+            segs_free: 20,
+            ram_segs_used: 21,
+            full_ssd: 22,
+            ram_drop_cold: 23,
+            ram_drop_expired: 24,
+            ram_drop_short_ttl: 25,
+            ram_drop_no_space: 26,
+            ram_to_hot: 27,
+            ram_to_ssd: 28,
+            cseg_freed_expired: 29,
+            cseg_freed_evicted: 30,
+            cseg_reinsert_bytes: 31,
+            commits: 32,
+            commit_records: 33,
+            commit_pad_bytes: 34,
+            ssd_reads_get: 35,
+            ssd_reads_verify: 36,
+            ssd_reads_bg: 37,
+            read_retries: 38,
+            err_corrupt: 39,
+            err_read: 40,
+            index_used_slots: 41,
+            index_overflow_buckets: 42,
+            index_bytes: 43,
+            recover_replayed: 44,
+            recover_verify_reads: 45,
         };
         let text = s.render();
         assert!(text.ends_with('\n'));

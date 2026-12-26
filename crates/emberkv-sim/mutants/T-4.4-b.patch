@@ -1,0 +1,92 @@
+# scenario: cold-read
+# seeds: 1000
+# expect: INV-2, INV-3, INV-5
+diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
+index 22fe226..02a3074 100644
+--- a/crates/emberkv-core/src/ops.rs
++++ b/crates/emberkv-core/src/ops.rs
+@@ -21,7 +21,7 @@ use crate::index::{IndexFull, Probe};
+ use crate::io::IoPurpose;
+ use crate::ram::{OwnedRec, HOT_ENTRY_FREQ, HOT_ENTRY_NEW_FREQ};
+ use crate::record::{encoded_len, RecordRef, RecordSpec};
+-use crate::segtab::{cold_range, decode_cold, SegState, SegTab};
++use crate::segtab::{cold_range, decode_cold, decode_cold_with, SegState, SegTab};
+ use crate::shard::Shard;
+ use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Slot, Stream, Time};
+ 
+@@ -684,7 +684,7 @@ impl Shard {
+         if buf.len() != cold_range(addr, span).1 as usize {
+             return ColdRead::Invalid;
+         }
+-        match decode_cold(buf.as_slice(), addr, self.segs.record_crc()) {
++        match decode_cold_with(buf.as_slice(), addr, self.segs.record_crc(), false) {
+             Err(_) => ColdRead::Invalid,
+             Ok(rec) if rec.class == class && rec.key == key => ColdRead::Match(rec),
+             Ok(_) => ColdRead::Other,
+diff --git a/crates/emberkv-core/src/record.rs b/crates/emberkv-core/src/record.rs
+index b288a57..f9cc77d 100644
+--- a/crates/emberkv-core/src/record.rs
++++ b/crates/emberkv-core/src/record.rs
+@@ -253,6 +253,16 @@ pub fn decode<'a>(
+     buf: &'a [u8],
+     max_len: u32,
+     crc: &RecordCrc,
++) -> Result<RecordRef<'a>, RecordError> {
++    decode_with(buf, max_len, crc, true)
++}
++
++/// `decode`, with the CRC check optional.
++pub fn decode_with<'a>(
++    buf: &'a [u8],
++    max_len: u32,
++    crc: &RecordCrc,
++    check_crc: bool,
+ ) -> Result<RecordRef<'a>, RecordError> {
+     let Some(hdr) = buf.first_chunk::<REC_MIN_USIZE>() else {
+         return Err(RecordError::TooShort);
+@@ -281,7 +291,7 @@ pub fn decode<'a>(
+     {
+         return Err(RecordError::BadLimits);
+     }
+-    if u32_at(hdr, REC_CRC) != crc.of(&rec[REC_CRC_FROM..]) {
++    if check_crc && u32_at(hdr, REC_CRC) != crc.of(&rec[REC_CRC_FROM..]) {
+         return Err(RecordError::BadCrc);
+     }
+     let home = if hot {
+diff --git a/crates/emberkv-core/src/segtab.rs b/crates/emberkv-core/src/segtab.rs
+index ee79669..73245ac 100644
+--- a/crates/emberkv-core/src/segtab.rs
++++ b/crates/emberkv-core/src/segtab.rs
+@@ -13,7 +13,7 @@ use crate::consts::{
+     SEG_HDR, SEG_ID_BITS, SEG_SIZE,
+ };
+ use crate::record::{
+-    decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordError,
++    decode, decode_with, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordError,
+     RecordRef, RecordSpec, SegHeader,
+ };
+ use crate::types::{Addr, Lsn, SegId, Stream, Time};
+@@ -58,12 +58,22 @@ pub(crate) fn decode_cold<'a>(
+     buf: &'a [u8],
+     addr: Addr,
+     crc: &RecordCrc,
++) -> Result<RecordRef<'a>, RecordError> {
++    decode_cold_with(buf, addr, crc, true)
++}
++
++/// `decode_cold`, with the CRC check optional.
++pub(crate) fn decode_cold_with<'a>(
++    buf: &'a [u8],
++    addr: Addr,
++    crc: &RecordCrc,
++    check_crc: bool,
+ ) -> Result<RecordRef<'a>, RecordError> {
+     let start = (addr.offset() % BLOCK) as usize;
+     let rest = buf.get(start..).ok_or(RecordError::TooShort)?;
+     let in_buf = u32::try_from(rest.len()).unwrap_or(u32::MAX);
+     let max_len = SEG_SIZE.saturating_sub(addr.offset()).min(in_buf);
+-    decode(rest, max_len, crc)
++    decode_with(rest, max_len, crc, check_crc)
+ }
+ 
+ /// State of a segment. The codes are the ones of the checkpoint segment table

@@ -1,223 +1,272 @@
-# Nhật ký quyết định
+# Decision log
 
-Mỗi mục ghi một lần chọn: bối cảnh, phương án, cái được chọn và cái giá. Mục mới thêm ở cuối, theo mẫu trong `process/TEMPLATES.md`. Số kế tiếp nằm trong `docs/STATE.md`.
+Each entry records one choice: context, options, what was chosen and its cost. New entries are added at the end, using the template in `process/TEMPLATES.md`. The next number is in `docs/STATE.md`.
 
-D-1 đến D-19 được chốt lúc viết gói tài liệu ban đầu (2026-12-24).
+D-1 to D-19 were settled when the initial documentation package was written (2026-12-24).
 
-## D-1: Ngôn ngữ là Rust
+## D-1: The language is Rust
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** Cần kiểm soát bố cục bộ nhớ, mô hình mỗi lõi một luồng, bộ đệm căn 4096 byte. Code do agent viết, người không đọc từng dòng.
-- **Phương án:** Rust; Go; C++; Zig.
-- **Chọn:** Rust. Không có bộ gom rác, và trình biên dịch bắt lỗi bộ nhớ mà agent có thể mắc.
-- **Cái giá:** Code dài hơn Go. Một số chỗ phải vòng qua luật mượn.
-- **Ảnh hưởng:** toàn bộ.
+- **Status:** APPROVED
+- **Context:** We need control over memory layout, a one-thread-per-core model, and buffers aligned to 4096 bytes. The code is written by agents, and the human does not read every line.
+- **Options:** Rust; Go; C++; Zig.
+- **Choice:** Rust. It has no garbage collector, and the compiler catches the memory errors an agent could make.
+- **Cost:** The code is longer than in Go. Some places have to work around the borrow rules.
+- **Affects:** everything.
 
-## D-2: Lõi là máy trạng thái thuần
+## D-2: The core is a pure state machine
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** Cổng chính là mô phỏng tất định. Muốn vậy lõi không được tự làm I/O.
-- **Phương án:** Máy trạng thái "sự kiện vào, hành động ra"; async/await với executor tự viết; Tokio.
-- **Chọn:** Máy trạng thái thuần. Trạng thái của mọi thao tác đang chờ nằm lộ ra trong một bảng, soi được khi mô phỏng.
-- **Cái giá:** Thao tác nhiều bước phải viết thành enum trạng thái, dài hơn code tuần tự.
-- **Ảnh hưởng:** `architecture.md` mục 4; INV-13, INV-14.
+- **Status:** APPROVED
+- **Context:** The main gate is deterministic simulation. For that, the core must not do I/O itself.
+- **Options:** A state machine of the form "events in, actions out"; async/await with a hand-written executor; Tokio.
+- **Choice:** A pure state machine. The state of every pending operation is exposed in one table, which can be inspected during simulation.
+- **Cost:** A multi-step operation has to be written as a state enum, which is longer than sequential code.
+- **Affects:** `architecture.md` section 4; INV-13, INV-14.
 
-## D-3: Vòng lặp io_uring tự viết, mỗi shard một luồng
+## D-3: A hand-written io_uring loop, one thread per shard
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Phương án:** io_uring tự viết; epoll; runtime có sẵn.
-- **Chọn:** io_uring qua crate `io-uring`. Một ring cho cả socket lẫn file.
-- **Cái giá:** Chỉ chạy trên Linux. Phải tự viết phần mạng.
-- **Ảnh hưởng:** `architecture.md` mục 16.
+- **Status:** APPROVED
+- **Options:** A hand-written io_uring loop; epoll; an existing runtime.
+- **Choice:** io_uring through the `io-uring` crate. One ring for both sockets and files.
+- **Cost:** Runs only on Linux. The networking part must be written by hand.
+- **Affects:** `architecture.md` section 16.
 
-## D-4: Thư viện ngoài tối thiểu
+## D-4: Minimal external libraries
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Chọn:** Chỉ `io-uring` và `libc` khi chạy; `libc` chỉ dùng ở `emberkv-uring`. `xxhash-rust` và `crc32c` chỉ để đối chiếu trong test, nằm trong `[dev-dependencies]` của `emberkv-hash`. Băm và checksum tự viết. Phiên bản: `io-uring = "0.7"`; `libc = "0.2"`; `xxhash-rust = { version = "0.8", features = ["xxh64"] }`; `crc32c = "0.6"`.
-- **Cái giá:** Tự viết XXH64, CRC32C, bộ sinh số, bộ đo phân vị.
-- **Ảnh hưởng:** `architecture.md` mục 2; luật R5.
+- **Status:** APPROVED
+- **Choice:** At run time only `io-uring` and `libc`; `libc` is used only in `emberkv-uring`. `xxhash-rust` and `crc32c` are only for cross-checking in tests, and sit in `[dev-dependencies]` of `emberkv-hash`. Hashing and checksums are hand-written. Versions: `io-uring = "0.7"`; `libc = "0.2"`; `xxhash-rust = { version = "0.8", features = ["xxh64"] }`; `crc32c = "0.6"`.
+- **Cost:** XXH64, CRC32C, the random number generator and the percentile meter must be written by hand.
+- **Affects:** `architecture.md` section 2; rule R5.
 
-## D-5: Môi trường là Linux, kernel từ 6.1
+## D-5: The environment is Linux, kernel 6.1 or later
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Chọn:** Phát triển và mô phỏng trên WSL2 hoặc Linux. Các phép đo từ chặng 4 đến 8 nên chạy trên Linux trực tiếp trên máy; ở chặng 9 là bắt buộc.
-- **Cái giá:** WSL2 đi qua đĩa ảo, nên số đo I/O ở đó không dùng được.
+- **Status:** APPROVED
+- **Choice:** Development and simulation on WSL2 or Linux. The measurements from stage 4 to stage 8 should run on Linux directly on the machine; in stage 9 this is mandatory.
+- **Cost:** WSL2 goes through a virtual disk, so I/O numbers measured there are not usable.
 
-## D-6: Tên dự án là `emberkv`
+## D-6: The project name is `emberkv`
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** Gói ban đầu dùng tên tạm `kholai`. Người đổi tên trước T-0.2, ngày 2026-12-25.
-- **Chọn:** Dùng `emberkv` cho tên repo, tiền tố crate (`emberkv-*`, trong code là `emberkv_*`), tên chương trình và đường dẫn. Magic của superblock đổi từ `KHOLAISB` thành `EMBRKVSB`, vẫn đúng 8 byte.
-- **Cái giá:** Không có; chưa có code hay dữ liệu nào dùng tên cũ. Đổi tên lần nữa vẫn là một lần tìm và thay, nên làm trước T-0.2.
-- **Ảnh hưởng:** Mọi tài liệu trong gói; `formats.md` mục 8.1.
+- **Status:** APPROVED
+- **Context:** The initial package used the temporary name `kholai`. The human renamed it before T-0.2, on 2026-12-25.
+- **Choice:** Use `emberkv` for the repo name, the crate prefix (`emberkv-*`, `emberkv_*` in code), the program name and paths. The superblock magic changes from `KHOLAISB` to `EMBRKVSB`, still exactly 8 bytes.
+- **Cost:** None; no code or data uses the old name yet. Renaming again would still be one find and replace, so it should be done before T-0.2.
+- **Affects:** Every document in the package; `formats.md` section 8.1.
 
-## D-7: Quy trình gọn, viết mới
+## D-7: A lean process, written from scratch
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** Một người, một agent, không có yêu cầu nghiệp vụ.
-- **Chọn:** Quy trình ở `process/PROCESS.md`. Nó mượn sáu ý của các framework AI-SDLC nặng và không chép file nào từ bất kỳ framework nào.
-- **Cái giá:** Không có truy vết theo yêu cầu nghiệp vụ, không có cổng duyệt tay cho từng việc.
+- **Status:** APPROVED
+- **Context:** One human, one agent, no business requirements.
+- **Choice:** The process is in `process/PROCESS.md`. It borrows six ideas from the heavy AI-SDLC frameworks and copies no file from any framework.
+- **Cost:** No tracing by business requirement, no manual approval gate for each task.
 
-## D-8: Nhóm là một phần của key
+## D-8: The class is part of the key
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Chọn:** Client ghi nhóm trong từng lệnh. Byte nhóm được đưa vào băm, và ô chỉ mục giữ một bit nhóm. Cùng một chuỗi key ở hai nhóm là hai key khác nhau.
-- **Cái giá:** Không chuyển được một key từ nhóm này sang nhóm kia mà không ghi lại.
-- **Ảnh hưởng:** `formats.md` mục 2, 4; `protocol.md` mục 2.
+- **Status:** APPROVED
+- **Choice:** The client writes the class in each command. The class byte goes into the hash, and the index slot keeps one class bit. The same key string in two classes is two different keys.
+- **Cost:** A key cannot be moved from one class to the other without rewriting it.
+- **Affects:** `formats.md` sections 2, 4; `protocol.md` section 2.
 
-## D-9: Chỉ mục cỡ cố định, có bucket tràn
+## D-9: A fixed-size index with overflow buckets
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** Bản thiết kế gốc cho chỉ mục lớn dần bằng cách tách trang. Tách trang cần băm đầy đủ của từng ô, mà ô chỉ giữ 16 bit tag. Lấy lại băm nghĩa là đọc bản ghi, tức một lần đọc SSD cho mỗi ô nguội.
-- **Phương án:** Tách trang kèm đọc SSD; giữ thêm bit băm trong ô; bảng cỡ cố định.
-- **Chọn:** Bảng chính cỡ cố định, một bucket cho mỗi 7 key của `max_keys`, cộng vùng tràn lớn dần. Bộ nhớ của bảng chính chỉ thật sự bị chiếm khi trang được chạm tới.
-- **Cái giá:** Đặt `max_keys` quá thấp thì chuỗi tràn dài và chậm. Đổi cỡ bảng cần dựng lại kho. Với băm ngẫu nhiên, khi kho đầy có khoảng 40% bucket chính phải có bucket tràn, nên chỉ mục tốn khoảng 12,9 byte mỗi key chứ không phải 12 như ước lượng ban đầu; ngưỡng của H1 vì thế là 13.
-- **Ảnh hưởng:** `formats.md` mục 5; `design.md` mục 7.
+- **Status:** APPROVED
+- **Context:** The original design grew the index by splitting pages. Splitting a page needs the full hash of each slot, but a slot keeps only a 16-bit tag. Recovering the hash means reading the record, which is one SSD read per cold slot.
+- **Options:** Page splitting with SSD reads; keeping extra hash bits in the slot; a fixed-size table.
+- **Choice:** A fixed-size main table, one bucket for every 7 keys of `max_keys`, plus a growing overflow area. The memory of the main table is actually occupied only when a page is touched.
+- **Cost:** If `max_keys` is set too low, chains become long and slow. Changing the table size requires rebuilding the store. With random hashing, when the store is full about 40% of the main buckets must have an overflow bucket, so the index costs about 12.9 bytes per key and not 12 as first estimated; the H1 threshold is therefore 13.
+- **Affects:** `formats.md` section 5; `design.md` section 7.
 
-## D-10: RAM không chia lớp TTL ở bản đầu
+## D-10: No TTL classes in RAM in the first version
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Chọn:** Vùng mới có một segment đang mở cho mọi TTL. Bản ghi hết hạn trong RAM được gỡ khi bị đọc hoặc khi segment bị đẩy. Dòng cache trên SSD vẫn chia tám lớp.
-- **Cái giá:** Bản ghi hết hạn chiếm RAM lâu hơn một chút.
-- **Ảnh hưởng:** `architecture.md` mục 8.
+- **Status:** APPROVED
+- **Choice:** The new region has one open segment for all TTLs. An expired record in RAM is removed when it is read or when its segment is evicted. The cache stream on the SSD is still divided into eight classes.
+- **Cost:** Expired records occupy RAM a little longer.
+- **Affects:** `architecture.md` section 8.
 
-## D-11: Checkpoint trước, bộ dọn sau
+## D-11: Checkpoint first, cleaner second
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** Khi chưa có checkpoint, khôi phục chạy lại toàn bộ chuỗi D0. Bộ dọn lại chuyển bản ghi ra khỏi D0 và trả segment D0, làm đứt chuỗi đó.
-- **Chọn:** Checkpoint là chặng 6, bộ dọn là chặng 7.
-- **Cái giá:** Ở chặng 6, dung lượng nhóm bền chỉ tăng, không thu hồi được.
-- **Ảnh hưởng:** `roadmap.md`.
+- **Status:** APPROVED
+- **Context:** Without a checkpoint, recovery replays the whole D0 chain. The cleaner moves records out of D0 and returns D0 segments, which breaks that chain.
+- **Choice:** The checkpoint is stage 6, the cleaner is stage 7.
+- **Cost:** In stage 6, the durable class only grows in size and nothing can be reclaimed.
+- **Affects:** `roadmap.md`.
 
-## D-12: Checkpoint toàn phần ở bản đầu
+## D-12: A full checkpoint in the first version
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Phương án:** Chỉ ghi trang đã đổi; ghi toàn bộ chỉ mục mỗi lần.
-- **Chọn:** Ghi toàn bộ. Không cần bảng ánh xạ trang, và khôi phục chỉ đọc một chuỗi segment.
-- **Cái giá:** Mỗi checkpoint ghi lại cả chỉ mục. Một shard 15 triệu key có chỉ mục khoảng 195 MB trong RAM; checkpoint của nó khoảng 160 MB, vì ô tràn được ghi dồn thành dãy thay vì ghi cả bucket tràn (D-19). Với ngưỡng 2 GiB của D0, lượng ghi thêm vào khoảng 7 đến 8 phần trăm lượng ghi của nhóm bền. Shard càng nhiều key thì tỷ lệ này càng cao; núm chỉnh là ngưỡng D0 giữa hai checkpoint. Khi SSD gần đầy dữ liệu bền, checkpoint chạy vì thiếu chỗ chứ không chờ đủ 2 GiB, và tỷ lệ này lên tới 50 đến 70 phần trăm; vì vậy checkpoint loại đó đòi một số segment `PendingFree` tối thiểu (`architecture.md` mục 12.1). Lượng ghi này được tính vào H4.
-- **Ảnh hưởng:** `architecture.md` mục 12; `formats.md` mục 9.
+- **Status:** APPROVED
+- **Options:** Write only the changed pages; write the whole index each time.
+- **Choice:** Write the whole index. No page mapping table is needed, and recovery reads only one chain of segments.
+- **Cost:** Each checkpoint rewrites the entire index. A shard with 15 million keys has an index of about 195 MB in RAM; its checkpoint is about 160 MB, because overflow slots are written packed into a run instead of writing whole overflow buckets (D-19). With the D0 threshold of 2 GiB, the extra writing is about 7 to 8 percent of the durable class's writes. The more keys a shard has, the higher this ratio; the knob is the D0 threshold between two checkpoints. When the SSD is nearly full of durable data, a checkpoint runs for lack of space and does not wait for 2 GiB, and this ratio rises to 50 to 70 percent; for that reason such a checkpoint requires a minimum number of `PendingFree` segments (`architecture.md` section 12.1). This write volume is counted in H4.
+- **Affects:** `architecture.md` section 12; `formats.md` section 9.
 
-## D-13: Ghi cache gỡ mọi ô cache nguội cùng tag
+## D-13: A cache write removes every cold cache slot with the same tag
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** Ghi đè một key cache nguội mà không đọc SSD thì không biết ô nào là của key đó. Nếu chỉ gỡ một ô, có thể để sót bản cũ của chính key ấy, và GET sau này trả bản cũ.
-- **Chọn:** PUT và DELETE nhóm cache gỡ mọi ô cache nguội cùng tag trong chuỗi bucket.
-- **Cái giá:** Thỉnh thoảng một key cache khác bị bỏ oan. Xác suất vào cỡ một phần vạn mỗi lệnh ghi.
-- **Ảnh hưởng:** `architecture.md` mục 6.2; INV-3.
+- **Status:** APPROVED
+- **Context:** When a cold cache key is overwritten without reading the SSD, we do not know which slot belongs to that key. If only one slot is removed, an old version of the same key may be left behind, and a later GET returns the old version.
+- **Choice:** Cache-class PUT and DELETE remove every cold cache slot with the same tag in the bucket chain.
+- **Cost:** Now and then another cache key is dropped wrongly. The probability is on the order of one in ten thousand per write command.
+- **Affects:** `architecture.md` section 6.2; INV-3.
 
-## D-14: Giới hạn cỡ và phần đầu bản ghi
+## D-14: Size limits and the record header
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Chọn:** Key tối đa 255 byte, value tối đa 8192 byte, phần đầu bản ghi 32 byte. Với các giới hạn này, một bản ghi chạm tối đa bốn khối, vừa hai bit `span` của ô.
-- **Cái giá:** Không lưu được value lớn hơn 8 KiB. Bản ghi rất nhỏ chịu 32 byte phụ phí.
-- **Ảnh hưởng:** `formats.md` mục 1, 4, 6.
+- **Status:** APPROVED
+- **Choice:** Key at most 255 bytes, value at most 8192 bytes, record header 32 bytes. With these limits, a record touches at most four blocks, which fits the two `span` bits of the slot.
+- **Cost:** Values larger than 8 KiB cannot be stored. Very small records pay 32 bytes of overhead.
+- **Affects:** `formats.md` sections 1, 4, 6.
 
-## D-15: Lỗi ghi và lỗi fsync là lỗi chết
+## D-15: Write errors and fsync errors are fatal
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** Sau một lần fsync lỗi, trạng thái của các trang đã ghi là không xác định; thử lại có thể báo thành công giả.
-- **Chọn:** `Write` hoặc `Sync` lỗi thì shard phát `Fatal` và dừng.
-- **Cái giá:** Một lỗi đĩa thoáng qua cũng làm dừng shard.
-- **Ảnh hưởng:** `architecture.md` mục 1, 18.
+- **Status:** APPROVED
+- **Context:** After a failed fsync, the state of the pages that were written is undefined; a retry may report a false success.
+- **Choice:** If a `Write` or `Sync` fails, the shard emits `Fatal` and stops.
+- **Cost:** Even a transient disk error stops the shard.
+- **Affects:** `architecture.md` sections 1, 18.
 
-## D-16: Số epoch trong từng bản ghi
+## D-16: An epoch number in every record
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** Sau crash, phía sau đuôi D0 mà khôi phục xác lập có thể còn bản ghi hợp lệ về CRC của một lô chưa được xác nhận. Nếu lần chạy sau ghi đúng số bản ghi lấp vào khoảng trống rồi crash lần nữa, chuỗi LSN liền mạch tới bản ghi còn sót đó. Nó được chạy lại và đè lên dữ liệu đã xác nhận.
-- **Phương án:** Chỉ dựa vào CRC và LSN nối tiếp; xoá trắng phần sau đuôi D0 lúc khôi phục; ghi số epoch của lần chạy vào từng bản ghi.
-- **Chọn:** Số epoch. Superblock giữ `epoch`. Mỗi lần mở kho thành công, epoch mới được lấy lớn hơn epoch trong superblock và lớn hơn mọi epoch gặp khi chạy lại. Mỗi bản ghi mang `epoch` của lần chạy đã ghi nó. Khi chạy lại D0, một bản ghi chỉ được nhận nếu `epoch` của nó không nhỏ hơn của bản ghi được nhận ngay trước. Cách này không phải ghi gì thêm lúc khôi phục, và chặn được cả trường hợp ổ áp các phần của một lần ghi không theo thứ tự.
-- **Cái giá:** 4 byte trong phần đầu của mỗi bản ghi. Mỗi lần mở kho phải ghi và fsync một superblock mang epoch mới trước khi nhận request.
-- **Ảnh hưởng:** `formats.md` mục 6, 7.1, 7.6, 8.1, 9.4; `architecture.md` mục 13; INV-11.
+- **Status:** APPROVED
+- **Context:** After a crash, beyond the D0 tail that recovery establishes there may still be CRC-valid records of a batch that was never acknowledged. If the next run writes exactly enough records to fill the gap and then crashes again, the LSN chain runs continuously up to that leftover record. It is replayed and overwrites acknowledged data.
+- **Options:** Rely only on CRC and consecutive LSNs; zero out the area after the D0 tail during recovery; write the run's epoch number into every record.
+- **Choice:** The epoch number. The superblock keeps `epoch`. Each time the store is opened successfully, a new epoch is taken that is greater than the epoch in the superblock and greater than every epoch met during replay. Each record carries the `epoch` of the run that wrote it. When replaying D0, a record is accepted only if its `epoch` is not smaller than that of the record accepted just before it. This writes nothing extra during recovery, and it also guards against a drive applying the parts of one write out of order.
+- **Cost:** 4 bytes in the header of every record. Each time the store is opened, a superblock carrying the new epoch must be written and fsynced before requests are accepted.
+- **Affects:** `formats.md` sections 6, 7.1, 7.6, 8.1, 9.4; `architecture.md` section 13; INV-11.
 
-## D-17: Bốn mức dự trữ, DELETE bền có phần riêng
+## D-17: Four reserve levels, durable DELETE has its own share
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** Khi kho đầy, PUT bền, bản ghi xoá của DELETE bền và bản chép của bộ dọn cùng cần segment rỗi. Nếu cả ba lấy chung một phần dự trữ thì PUT dùng hết phần đó: DELETE không còn chỗ ghi bản ghi xoá, bộ dọn không còn segment đích, và kho kẹt ở trạng thái không ghi, không xoá, không dọn được.
-- **Phương án:** Một mức dự trữ chung cho mọi dòng bền; bốn mức xếp chồng, mỗi loại việc một mức.
-- **Chọn:** Bốn mức xếp chồng, từ dưới lên: `RESERVE_CKPT` (chỉ checkpoint), `RESERVE_CLEAN` (thêm D1, D2 của bộ dọn), `RESERVE_DELETE` (thêm D0; từ mức này trở xuống DELETE bền nhận `ERR_FULL`), `RESERVE_PUT` (từ mức này trở xuống PUT bền nhận `ERR_FULL` và dòng cache không được cấp segment). PUT bị từ chối sớm nhất, nên khi kho đầy vẫn xoá được, dọn được và ghi được checkpoint. Việc nhận hay từ chối một lệnh bền được quyết khi lệnh bắt đầu chạy, trước khi cấp LSN. Trên bốn mức đó là phần đệm tới `LOW_WATER`, 6 phần trăm SSD: bộ dọn và checkpoint phải trả được chỗ trong lúc lệnh bền dùng dần phần đệm này. Hai quy tắc giữ cho PUT bền không bị từ chối khi kho còn rác: bộ dọn tính cả segment `PendingFree` khi quyết có dọn tiếp không, và checkpoint vì thiếu chỗ chạy từ trước khi số rỗi xuống tới `RESERVE_PUT`.
-- **Cái giá:** Mỗi shard giữ thêm `RESERVE_CLEAN_SEGS + RESERVE_DELETE_SEGS + RESERVE_PUT_SEGS` segment (8 segment) mà PUT bền không dùng được. DELETE bền có thể nhận `ERR_FULL` khi cả phần của nó cũng cạn.
-- **Ảnh hưởng:** `architecture.md` mục 7.2, 9.3, 9.4, 12.1, 14; `formats.md` mục 1; `protocol.md` mục 3; INV-16.
+- **Status:** APPROVED
+- **Context:** When the store is full, durable PUT, the delete record of durable DELETE, and the cleaner's copies all need free segments. If all three draw on one shared reserve, PUT uses it up: DELETE has no room to write its delete record, the cleaner has no destination segment, and the store gets stuck unable to write, delete or sweep.
+- **Options:** One shared reserve level for all durable streams; four stacked levels, one per kind of work.
+- **Choice:** Four stacked levels, from the bottom up: `RESERVE_CKPT` (checkpoint only), `RESERVE_CLEAN` (adds D1, D2 of the cleaner), `RESERVE_DELETE` (adds D0; from this level down durable DELETE gets `ERR_FULL`), `RESERVE_PUT` (from this level down durable PUT gets `ERR_FULL` and the cache stream is not given segments). PUT is rejected earliest, so when the store is full it can still delete, sweep and write a checkpoint. Whether a durable command is accepted or rejected is decided when the command starts to run, before an LSN is issued. Above these four levels is a buffer up to `LOW_WATER`, 6 percent of the SSD: the cleaner and the checkpoint must return space while durable commands gradually use this buffer. Two rules keep durable PUT from being rejected while the store still has garbage: the cleaner counts `PendingFree` segments when deciding whether to keep sweeping, and a checkpoint for lack of space runs before the free count falls to `RESERVE_PUT`.
+- **Cost:** Each shard keeps an extra `RESERVE_CLEAN_SEGS + RESERVE_DELETE_SEGS + RESERVE_PUT_SEGS` segments (8 segments) that durable PUT cannot use. Durable DELETE can get `ERR_FULL` when its own share is also exhausted.
+- **Affects:** `architecture.md` sections 7.2, 9.3, 9.4, 12.1, 14; `formats.md` section 1; `protocol.md` section 3; INV-16.
 
-## D-18: Việc nền bỏ qua bản ghi có khoá đang bị giữ
+## D-18: Background work skips records whose lock is held
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** Một lệnh bền ghi nhớ địa chỉ bản cũ của key lúc xác minh, rồi chờ commit xong mới cài đặt. Một GET nguội ghi nhớ địa chỉ ứng viên trong lúc chờ `Read`. Nếu trong lúc chờ, việc nền (đẩy khỏi RAM, hết hạn hoặc đẩy segment cache, bộ dọn) dời hay gỡ chính ô đó, thì bước cài đặt chèn thêm ô thứ hai hoặc không gỡ được gì, và GET về sau trả bản cũ.
-- **Phương án:** Bước cài đặt tìm lại ô của key tại thời điểm cài đặt; việc nền sửa luôn địa chỉ đã ghi nhớ trong thao tác đang chờ; việc nền bỏ qua bản ghi có khoá theo key đang bị giữ.
-- **Chọn:** Việc nền bỏ qua. Trong lúc một khoá bị giữ, chỉ thao tác đang giữ khoá được đổi, gỡ hay chuyển các ô thuộc khoá đó. Việc nền quay lại bản ghi ấy sau, và segment chứa nó chưa được giải phóng cho tới lúc đó. Một quy tắc phủ mọi việc nền, và mọi địa chỉ mà thao tác đang chờ ghi nhớ luôn còn đúng khi nó chạy tiếp.
-- **Cái giá:** Một segment có thể bị giữ thêm vài `tick`. Đẩy khẩn trong `handle` có thể không giải phóng được segment nào, khi đó lệnh nhận `ERR_FULL`. Mọi đường sửa ô của việc nền phải tra bảng khoá.
-- **Ảnh hưởng:** `architecture.md` mục 6.3, 8.3, 8.4, 9.1, 11.2, 11.3, 14.3; INV-24.
+- **Status:** APPROVED
+- **Context:** A durable command remembers the address of the key's old version at verification time, then waits for the commit to finish before installing. A cold GET remembers the candidate address while waiting for a `Read`. If, during the wait, background work (eviction from RAM, expiry or eviction of a cache segment, the cleaner) moves or removes that very slot, the install step inserts a second slot or removes nothing, and a later GET returns the old version.
+- **Options:** The install step looks up the key's slot again at install time; background work also fixes the address remembered in the pending operation; background work skips records whose per-key lock is held.
+- **Choice:** Background work skips them. While a lock is held, only the operation holding the lock may change, remove or move the slots belonging to that lock. Background work returns to that record later, and the segment containing it is not released until then. One rule covers all background work, and every address that a pending operation remembers is still correct when it resumes.
+- **Cost:** A segment may be held for a few more `tick`s. An urgent eviction inside `handle` may fail to release any segment, in which case the command gets `ERR_FULL`. Every slot-fixing path of background work must consult the lock table.
+- **Affects:** `architecture.md` sections 6.3, 8.3, 8.4, 9.1, 11.2, 11.3, 14.3; INV-24.
 
-## D-19: Checkpoint chụp chỉ mục theo chuỗi bucket
+## D-19: The checkpoint snapshots the index by bucket chain
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** Checkpoint chép chỉ mục rải qua nhiều `tick` trong khi lệnh vẫn chạy. Nếu vùng tràn được chép theo trang, ở thời điểm khác với trang chính trỏ vào nó, thì một bucket tràn bị gỡ rồi cấp cho chuỗi khác giữa hai lần chép làm chuỗi trong checkpoint đứt. Các ô phía sau chỗ đứt không còn tới được, và key bền cũ biến mất sau khôi phục.
-- **Phương án:** Chép vùng tràn theo trang, cấm gỡ bucket tràn trong lúc checkpoint chạy, và kiểm lại mọi liên kết khi nạp; chép mỗi trang chính cùng toàn bộ ô tràn của nó trong một bước, không ghi liên kết.
-- **Chọn:** Chép theo chuỗi. Mục của một trang chính ghi số ô tràn của từng chuỗi vào word 7, theo sau là dãy ô tràn của trang đó. Khi nạp, vùng tràn được dựng lại. Mỗi chuỗi nhất quán tại thời điểm chép, nên lập luận theo từng key ở `architecture.md` mục 12.3 đứng vững, và checkpoint không chứa liên kết nào phải kiểm.
-- **Cái giá:** Trang trong checkpoint khác bố cục trong RAM ở word 7. Nạp checkpoint phải chèn lại từng ô tràn thay vì chép nguyên vùng tràn. Một bước chép không cắt được giữa một trang và các ô tràn của nó.
-- **Ảnh hưởng:** `formats.md` mục 9; `architecture.md` mục 12.3, 13.1; D-12.
+- **Status:** APPROVED
+- **Context:** The checkpoint copies the index across many `tick`s while commands keep running. If the overflow area is copied page by page, at a different time from the main page that points into it, then an overflow bucket that is removed and then given to another chain between two copies breaks the chain in the checkpoint. The slots after the break can no longer be reached, and an old durable key disappears after recovery.
+- **Options:** Copy the overflow area by page, forbid removing overflow buckets while a checkpoint runs, and recheck every link on load; copy each main page together with all its overflow slots in one step, and write no links.
+- **Choice:** Copy by chain. The entry of a main page writes the number of overflow slots of each chain into word 7, followed by the run of overflow slots of that page. On load, the overflow area is rebuilt. Each chain is consistent at the time it is copied, so the per-key argument in `architecture.md` section 12.3 holds, and the checkpoint contains no links that need checking.
+- **Cost:** A page in the checkpoint differs from its layout in RAM at word 7. Loading a checkpoint must insert each overflow slot again instead of copying the overflow area as it is. A copy step cannot be cut between a page and its overflow slots.
+- **Affects:** `formats.md` section 9; `architecture.md` sections 12.3, 13.1; D-12.
 
-## D-20: Nhánh theo chặng và theo việc, không commit thẳng vào `main`
+## D-20: Branches per stage and per task, no commits straight to `main`
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Ngày:** 2026-12-25
-- **Bối cảnh:** `process/PROCESS.md` mục 8 cho mỗi việc commit thẳng vào `main`. Người yêu cầu chia nhánh theo chuẩn git và không đẩy mọi thứ thẳng lên `main`.
-- **Phương án:** (A) giữ nguyên, một nhánh `main`; (B) nhánh theo việc, merge thẳng vào `main`; (C) `main` chỉ nhận chặng đã đóng, mỗi chặng một nhánh tích hợp `stage/N`, mỗi việc một nhánh `task/T-N.x` tách từ `stage/N`.
-- **Chọn:** C. Mỗi việc làm trên `task/T-N.x`: commit code của việc (vẫn đúng một commit mang tiền tố của việc, luật R7), commit review và commit sửa sau review đều nằm trên nhánh này. Nhánh việc được rebase lên đầu `stage/N` rồi merge `--no-ff` vào `stage/N` khi cổng qua và, nếu việc cần review, khi review `ĐẠT`; giống một pull request. Bug dùng `bug/BUG-n`, quyết định không nằm trong việc nào dùng `decision/D-n`, theo cùng cách. Commit quy trình của chặng (`stage-N: open`, `stage-N: close`, `docs: …`) nằm trên `stage/N`. Đóng chặng: commit `stage-N: close` trên `stage/N`, merge `--no-ff` `stage/N` vào `main`, đặt thẻ `stage-N` trên commit merge. Message của commit merge là `merge <tên nhánh>`, không bắt đầu bằng tiền tố của việc, nên `git log --grep='^T-N.x:'` vẫn chỉ ra commit của việc.
-- **Cái giá:** Lịch sử có thêm commit merge. Việc phụ thuộc phải đợi nhánh của việc trước được merge vào `stage/N`, hoặc tách từ nhánh của việc trước rồi rebase lại sau khi việc trước đã merge. Năm commit đầu của repo (từ `docs: import handoff package` tới `T-0.3: fix review …`) đã nằm thẳng trên `main` trước quyết định này; chúng được giữ nguyên vì không sửa lịch sử.
-- **Ảnh hưởng:** `process/PROCESS.md` mục 5 ("đóng chặng N", bước 6) và mục 8.
+- **Status:** APPROVED
+- **Date:** 2026-12-25
+- **Context:** `process/PROCESS.md` section 8 has each task commit straight to `main`. The human asked for branching in the standard git way and for not pushing everything straight to `main`.
+- **Options:** (A) keep as is, one `main` branch; (B) a branch per task, merged straight into `main`; (C) `main` receives only closed stages, each stage has an integration branch `stage/N`, and each task has a branch `task/T-N.x` split from `stage/N`.
+- **Choice:** C. Each task is worked on `task/T-N.x`: the task's code commit (still exactly one commit carrying the task's prefix, rule R7), the review commit and the post-review fix commit are all on this branch. The task branch is rebased onto the head of `stage/N` and then merged `--no-ff` into `stage/N` when the gate passes and, if the task needs review, when the review is `PASS`; like a pull request. Bugs use `bug/BUG-n`, and decisions that belong to no task use `decision/D-n`, in the same way. The stage's process commits (`stage-N: open`, `stage-N: close`, `docs: …`) are on `stage/N`. Closing a stage: the commit `stage-N: close` on `stage/N`, a `--no-ff` merge of `stage/N` into `main`, and the tag `stage-N` placed on the merge commit. The message of a merge commit is `merge <branch name>`, which does not start with a task prefix, so `git log --grep='^T-N.x:'` still points to the task's commit.
+- **Cost:** The history has extra merge commits. A dependent task must wait for the previous task's branch to be merged into `stage/N`, or split from the previous task's branch and rebase after the previous task has merged. The first five commits of the repo (from `docs: import handoff package` to `T-0.3: fix review …`) were on `main` directly before this decision; they are kept as they are because history is not rewritten.
+- **Affects:** `process/PROCESS.md` section 5 ("close stage N", step 6) and section 8.
 
-## D-21: Lint lõi là lớp chặn văn bản; phần còn lại do review gánh
+## D-21: The core lint is the textual blocking layer; review carries the rest
 
-- **Trạng thái:** ĐÃ DUYỆT (agent quyết theo uỷ quyền chạy xuyên đêm; có trong danh sách cho người xem lại)
-- **Ngày:** 2026-12-25
-- **Bối cảnh:** Review T-0.3 lần 4 vẫn `CHẶN` sau ba lần sửa (PROCESS: dừng hỏi người). Lỗ còn lại không bịt được bằng phân tích văn bản: một giá trị kiểu std được phép có thể dẫn tới I/O qua suy luận kiểu (ví dụ `Path::read_dir`, rồi `metadata().modified()`), và macro có thể ghép đường dẫn từ các đối số. Chỉ trình biên dịch mới thấy được những đường đó.
-- **Phương án:** (A) dừng chờ người; (B) viết lint trên HIR/MIR (cần thư viện mới hoặc nightly, trái D-4 và R5); (C) giữ lint văn bản chặt nhất có thể và để review gánh phần còn lại.
-- **Chọn:** C. `scripts/lint-core.sh` chặn theo **danh sách cho phép**: mọi đường dẫn `std::X` ở mọi vị trí phải có `X` thuộc danh sách module thuần (`STD_ALLOWED` trong script: `collections`, `fmt`, `rc`, `cmp`, `mem`, `ops`, `iter`...; `time` chỉ với `std::time::Duration`); `core::` và `alloc::` không bị giới hạn. Thêm module vào danh sách cần một `D-n`. Script còn chặn import hoặc tái xuất chính `std`, `extern crate`, `path =` trong attribute, định danh `include` ở bất kỳ đâu (hàm thuần tên `include` là dương tính giả được chấp nhận; `include_str!`/`include_bytes!` vẫn được phép vì chỉ nhúng dữ liệu), chữ `unsafe`, các chuỗi của Hợp đồng T-0.3 cộng `RandomState`, và dependency ngoài `emberkv-buf`/`emberkv-hash`. Đường dẫn std ghép trong macro bị chặn nếu tên module không nằm trong danh sách. Sau review lần 9 và 10, script còn chặn các macro in của prelude (`print!`, `println!`, `eprint!`, `eprintln!`, `dbg!` khi theo sau là dấu mở ngoặc), định danh `HashMap`/`HashSet`/`RandomState` ở lượt token, `core::arch` (lệnh đọc đồng hồ và sinh số ngẫu nhiên phần cứng), gốc thư viện nằm ngoài `src/` và build script. Còn để review bằng mắt: `thread_local!`, `env!`/`option_env!`, con trỏ đổi thành số, `core::{arch..}` trong nhóm `use` (gọi được cần `unsafe`, đã bị chặn). Đầu script liệt kê rõ phần không bắt được. Mỗi review của việc chạm `emberkv-core` kiểm thêm R4 bằng mắt: lõi không gọi phương thức nào làm I/O, đọc đồng hồ hay sinh số ngẫu nhiên, kể cả qua kiểu suy luận hay macro. Các lần sửa sau review lần 4 trở đi chỉ tính `CHẶN` cho cách viết bình thường không thuộc hai nhóm trên. Từ review lần 7, lint chuyển từ danh sách cấm sang danh sách cho phép để chấm dứt vòng đuổi theo từng cách viết.
-- **Cái giá:** Lint không còn là bằng chứng đủ cho INV-14; review phải gánh phần còn lại. Quy tắc dừng sau ba lần sửa bị vượt một lần cho T-0.3.
-- **Ảnh hưởng:** `scripts/lint-core.sh` (chú thích đầu file), `process/PROCESS.md` mục 6 không đổi chữ nhưng các prompt review của việc chạm lõi thêm câu kiểm R4.
+- **Status:** APPROVED (decided by the agent under the overnight delegation; it is on the list for the human to review)
+- **Date:** 2026-12-25
+- **Context:** Review 4 of T-0.3 was still `BLOCK` after three fixes (PROCESS: stop and ask the human). The remaining hole cannot be closed by text analysis: an allowed std-typed value can lead to I/O through type inference (for example `Path::read_dir`, then `metadata().modified()`), and a macro can assemble paths from its arguments. Only the compiler can see those paths.
+- **Options:** (A) stop and wait for the human; (B) write a lint on HIR/MIR (needs a new library or nightly, against D-4 and R5); (C) keep the textual lint as strict as possible and let review carry the rest.
+- **Choice:** C. `scripts/lint-core.sh` blocks by **allowlist**: every `std::X` path in any position must have `X` in the list of pure modules (`STD_ALLOWED` in the script: `collections`, `fmt`, `rc`, `cmp`, `mem`, `ops`, `iter`, ...; `time` only with `std::time::Duration`); `core::` and `alloc::` are not restricted. Adding a module to the list needs a `D-n`. The script also blocks importing or re-exporting `std` itself, `extern crate`, `path =` in an attribute, the identifier `include` anywhere (a pure function named `include` is an accepted false positive; `include_str!` and `include_bytes!` are still allowed because they only embed data), the word `unsafe`, the strings of the T-0.3 Contract plus `RandomState`, and dependencies other than `emberkv-buf` and `emberkv-hash`. A std path assembled inside a macro is blocked if the module name is not in the list. After reviews 9 and 10, the script also blocks the prelude print macros (`print!`, `println!`, `eprint!`, `eprintln!`, `dbg!` when followed by an opening bracket), the identifiers `HashMap`, `HashSet` and `RandomState` at the token pass, `core::arch` (the instructions that read the clock and generate hardware random numbers), a library root located outside `src/`, and build scripts. What is left to review by eye: `thread_local!`, `env!` and `option_env!`, pointers converted to numbers, and `core::{arch..}` inside a `use` group (calling it needs `unsafe`, which is already blocked). The head of the script lists plainly what it does not catch. Each review of a task that touches `emberkv-core` also checks R4 by eye: the core calls no method that does I/O, reads the clock or generates random numbers, even through inferred types or macros. From the fixes after review 4 on, only a normal way of writing that falls in neither of the two groups above counts as `BLOCKER`. From review 7, the lint moved from a denylist to an allowlist, to end the chase after each way of writing.
+- **Cost:** The lint is no longer sufficient evidence for INV-14; review must carry the rest. The rule to stop after three fixes was exceeded once, for T-0.3.
+- **Affects:** `scripts/lint-core.sh` (comment at the head of the file); `process/PROCESS.md` section 6 is unchanged in wording, but the review prompts for tasks that touch the core gain the R4 check sentence.
 
-## D-22: `Index::insert` báo đầy thay vì panic
+## D-22: `Index::insert` reports full instead of panicking
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** Review lần 2 của T-2.2 thấy `insert` panic khi chuỗi cần thêm bucket tràn mà vùng tràn đã chạm giới hạn và danh sách rỗi trống. PROCESS.md mục 6 cấm panic tới được, mà đường PUT và chạy lại D0 đều tới được nhánh này. Chữ ký `()` ở mục 6.1 không cho báo từ chối.
-- **Phương án:** Giữ panic và chứng minh nhánh bất khả đạt từ `max_keys`; cấp trước vùng tràn đủ lớn; cho `insert` trả lỗi.
-- **Chọn:** `insert` trả `Result<(), IndexFull>`. Khi trả `Err`, chỉ mục còn nguyên. Bên gọi coi `IndexFull` như hết chỗ: PUT trả `ERR_FULL` mà không để lại tác dụng nào, bằng cách chèn ô với địa chỉ giữ chỗ trước khi ghi segment (`architecture.md` mục 9.2); chạy lại D0 coi đó là lỗi khôi phục (`Fatal`). PUT bền xét chỗ trong chỉ mục trước khi nối; nếu lúc cài đặt mới gặp `IndexFull` (bản ghi đã nằm trong log) thì cũng là `Fatal`, không trả lời.
-- **Cái giá:** Một mã lỗi nữa phải xử lý ở mọi chỗ gọi `insert`. PUT phải chèn ô trước khi ghi bản ghi, để chỉ mục đầy thì chưa có gì cần hoàn tác.
-- **Ảnh hưởng:** `architecture.md` mục 6.1, 9.2, 13.2; T-2.2, T-2.4.
+- **Status:** APPROVED
+- **Context:** Review 2 of T-2.2 found that `insert` panics when a chain needs another overflow bucket but the overflow area has reached its limit and the free list is empty. PROCESS.md section 6 forbids reachable panics, and both the PUT path and D0 replay can reach this branch. The signature `()` in section 6.1 does not allow reporting a rejection.
+- **Options:** Keep the panic and prove the branch unreachable from `max_keys`; allocate an overflow area large enough in advance; let `insert` return an error.
+- **Choice:** `insert` returns `Result<(), IndexFull>`. When it returns `Err`, the index is left intact. The caller treats `IndexFull` as out of space: PUT returns `ERR_FULL` without leaving any effect, by inserting the slot with a placeholder address before writing the segment (`architecture.md` section 9.2); D0 replay treats it as a recovery error (`Fatal`). Durable PUT checks for room in the index before appending; if `IndexFull` is met only at install time (the record is already in the log), that is also `Fatal`, with no reply.
+- **Cost:** One more error code to handle at every call site of `insert`. PUT must insert the slot before writing the record, so that when the index is full there is nothing to undo.
+- **Affects:** `architecture.md` sections 6.1, 9.2, 13.2; T-2.2, T-2.4.
 
-## D-23: Khung driver tự trả lời cũng tính vào giới hạn gửi dồn
+## D-23: Frames the driver answers itself also count toward the send backlog limit
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Bối cảnh:** `architecture.md` mục 16 và `protocol.md` mục 5 quy tắc 4 chỉ tính request "đã đưa vào máy". `HELLO` và khung bị từ chối ở lớp khung do driver tự trả lời, không vào máy. Nếu không tính chúng, một client gửi dồn `HELLO` hay khung hỏng mà không đọc làm bộ đệm gửi của server phình không giới hạn.
-- **Phương án:** Chỉ tính request vào máy (đúng chữ tài liệu); tính mọi khung có response, cho tới khi byte cuối của response được ghi.
-- **Chọn:** Tính mọi khung có response. Giới hạn chặt hơn: client có tối đa `CONN_PENDING_MAX` khung chờ trả lời không bao giờ bị ngừng đọc, và cận "máy nhận ≤ đã ghi + `CONN_PENDING_MAX`" vẫn giữ.
-- **Cái giá:** Client gửi nhiều `HELLO` liền nhau có thể bị ngừng đọc sớm hơn một chút so với chữ cũ.
-- **Ảnh hưởng:** `architecture.md` mục 16; `protocol.md` mục 5; T-2.9.
+- **Status:** APPROVED
+- **Context:** `architecture.md` section 16 and `protocol.md` section 5 rule 4 count only requests "put into the machine". `HELLO` and frames rejected at the framing layer are answered by the driver itself and never enter the machine. If they are not counted, a client that piles up `HELLO` or malformed frames without reading makes the server's send buffer grow without bound.
+- **Options:** Count only requests that enter the machine (the letter of the documents); count every frame that has a response, until the last byte of the response is written.
+- **Choice:** Count every frame that has a response. The limit is tighter: a client with at most `CONN_PENDING_MAX` frames awaiting a reply is never stopped from reading, and the bound "machine received <= written + `CONN_PENDING_MAX`" still holds.
+- **Cost:** A client that sends many `HELLO`s in a row may be stopped from reading slightly earlier than under the old wording.
+- **Affects:** `architecture.md` section 16; `protocol.md` section 5; T-2.9.
 
-## D-24: `crc` của bản ghi phủ cả `store_id`
+## D-24: The record `crc` also covers `store_id`
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Ngày:** 2026-12-25
-- **Bối cảnh:** `crc` cũ chỉ phủ byte của bản ghi, nên ai biết định dạng cũng tạo được một bản ghi hợp lệ và gửi nó trong một value. Khi mở kho, lõi đọc bản ghi ở đầu các khối, và đầu khối có thể nằm giữa value. BUG-1 cho thấy hai hậu quả: kho không mở lại được, và một lệnh chưa ai gửi được chạy lại, đè lên dữ liệu đã xác nhận.
-- **Phương án:** (A) Giữ nguyên và coi client là tin cậy. (B) Tìm cách nhận ra byte nằm giữa value lúc duyệt: không làm được khi phần đầu của bản ghi bao ngoài đã mất theo vết rách. (C) Cho `crc` phủ thêm một giá trị mà client không biết. (D) Như C, và phủ thêm địa chỉ của bản ghi.
-- **Chọn:** C, với 8 byte thấp của `store_id`, đúng số mà phần đầu segment đã mang. `store_id` lấy từ nguồn ngẫu nhiên của hệ điều hành lúc tạo kho, độc lập với `hash_seed`: không được sinh từ cùng bộ sinh, và không được suy ra từ `hash_seed`, vì `HELLO` gửi `hash_seed` cho client và client suy ra được `store_id` thì BUG-1 quay lại. D làm bộ dọn phải tính lại `crc` cho mỗi bản chép mà chỉ thêm được phần nêu ở mục giới hạn. Trạng thái CRC sau `store_id` được tính một lần cho mỗi kho (`RecordCrc`) và truyền tường minh vào `encode`, `decode`, `set_home`, `walk_segment`, nên mỗi bản ghi không tốn thêm byte CRC nào. `ver` của bản ghi và của superblock giữ nguyên 1, vì chưa có kho nào ngoài test.
-- **Điều phải giữ:** `store_id`, và mọi giá trị suy ra từ nó, kể cả `crc` của bản ghi, không được gửi cho client: không có trong `HELLO`, trong `STATS`, trong payload của trả lời lỗi. Đã kiểm lúc quyết định: không chỗ nào gửi, và không lý do `Fatal` nào in nó.
-- **Giới hạn:** Phép kiểm này chống trùng hợp và chống client, không chống người đọc được file của kho. Byte chép từ chính file của kho (ví dụ sao lưu file dữ liệu vào chính kho đó) vẫn qua được `crc`. `crc` dài 32 bit, nên mỗi lần đoán mò trúng với xác suất 2^-32.
-- **Cái giá:** Đổi định dạng bản ghi: file tạo trước thay đổi này không đọc được. Mọi nơi đọc bản ghi phải có `RecordCrc` của kho trong tay.
-- **Ảnh hưởng:** `formats.md` mục 6, 7.6; Hợp đồng T-2.1 ở `stages/stage-2.md`; BUG-1.
+- **Status:** APPROVED
+- **Date:** 2026-12-25
+- **Context:** The old `crc` covered only the record's bytes, so anyone who knows the format can make a valid record and send it inside a value. When the store is opened, the core reads records at the start of blocks, and a block start may fall in the middle of a value. BUG-1 showed two consequences: the store could not be reopened, and a command that nobody sent was replayed and overwrote acknowledged data.
+- **Options:** (A) Keep as is and treat the client as trusted. (B) Find a way to recognize bytes in the middle of a value during the walk: not possible when the header of the enclosing record was lost to a tear. (C) Make `crc` cover an additional value that the client does not know. (D) Like C, and also cover the record's address.
+- **Choice:** C, with the low 8 bytes of `store_id`, exactly the number that the segment header already carries. `store_id` comes from the operating system's random source when the store is created, independent of `hash_seed`: it must not be generated from the same generator, and must not be derived from `hash_seed`, because `HELLO` sends `hash_seed` to the client and if the client could derive `store_id` then BUG-1 would return. D would make the cleaner recompute the `crc` of every copy while adding only the protection stated in the limitation entry. The CRC state after `store_id` is computed once per store (`RecordCrc`) and passed explicitly into `encode`, `decode`, `set_home` and `walk_segment`, so no record costs any extra CRC byte. The `ver` of the record and of the superblock stays 1, because no store exists outside tests yet.
+- **Must hold:** `store_id`, and every value derived from it, including the record's `crc`, must not be sent to the client: not in `HELLO`, not in `STATS`, not in the payload of an error reply. Checked at the time of the decision: nowhere sends it, and no `Fatal` reason prints it.
+- **Limitation:** This check guards against coincidence and against clients, not against someone who can read the store's files. Bytes copied from the store's own file (for example backing up a data file into the same store) still pass the `crc`. The `crc` is 32 bits long, so each blind guess succeeds with probability 2^-32.
+- **Cost:** The record format changes: files created before this change cannot be read. Every place that reads records must have the store's `RecordCrc` at hand.
+- **Affects:** `formats.md` sections 6, 7.6; Contract T-2.1 in `stages/stage-2.md`; BUG-1.
 
-## D-25: Log D0 hỏng giữa chừng là `Fatal`, không phải cuối log
+## D-25: A D0 log corrupted in the middle is `Fatal`, not the end of the log
 
-- **Trạng thái:** ĐÃ DUYỆT
-- **Ngày:** 2026-12-25
-- **Bối cảnh:** Review T-3.3 (phát hiện 1) thấy một bit hỏng giữa log làm chuỗi D0 kết thúc ở đó. Shard vẫn sang `Ready`, mọi lệnh đã xác nhận nằm sau mất mà không có báo hiệu nào, rồi `Trim` và các commit mới xoá nốt phần còn đọc được.
-- **Phương án:** (A) Giữ nguyên. (B) `Fatal` khi thấy bất kỳ bản ghi nào có `lsn` không nhỏ hơn `want` ở phía sau: báo oan, vì lô rách lỗ chỗ để lại đúng những bản ghi như vậy. (C) `Fatal` khi thấy ranh giới giữa hai lô ở phía sau, tức hai bản ghi `L >= want` và `L + 1` cùng `epoch`, cách nhau bằng phần đệm cuối khối. (D) Ghi vào định dạng mốc bền lúc mở kho và lúc mở segment.
-- **Chọn:** C. Lô sau chỉ được nộp sau khi lô trước đã sync (INV-17), nên ranh giới đó chứng minh mọi LSN tới `L` đã bền. Không đổi định dạng, và không thêm I/O ngoài một lần đọc lại khi có dấu hiệu. Segment được đọc lại một lần (nếu chưa) trước khi `Fatal`, nên cũng bắt được lần đọc đầu trả nhầm byte 0. Phép kiểm chạy khi duyệt hết mỗi segment và khi chuỗi kết thúc; `Fatal` ra trước mọi `Write` và `Trim`.
-- **Vì sao không báo oan:** Hai bản ghi cùng `epoch` thuộc cùng một lần chạy, vì `epoch` mới luôn lớn hơn `epoch` đã bền trong superblock. Lô rách, lô vắt qua hai segment, crash lúc đang mở, crash đôi và `Trim` không tác dụng chỉ để lại từng lô đơn lẻ chưa bền. Mọi cặp thật khác, kể cả trong byte cũ của một segment dùng lại, có `L < want`. Byte của client không qua được `crc` (D-24); D-25 dựa vào điều này.
-- **Giới hạn:** Hai trường hợp vẫn bị coi là cuối log mà không có báo hiệu, và muốn phủ chúng thì phải đổi định dạng (phương án D):
-  - Phía sau chỗ hỏng không còn ranh giới lô nào đọc được trong cùng segment và trong segment kế, ví dụ khi chỗ hỏng nằm ở lô cuối hoặc lô áp chót.
-  - Mọi lô phía sau kết thúc đúng ở cuối khối, nên không có phần đệm làm dấu.
+- **Status:** APPROVED
+- **Date:** 2026-12-25
+- **Context:** Review of T-3.3 (finding 1) found that one corrupt bit in the middle of the log made the D0 chain end there. The shard still went to `Ready`, every acknowledged command after it was lost with no signal, and then `Trim` and new commits erased even the part that could still be read.
+- **Options:** (A) Keep as is. (B) `Fatal` when any record with `lsn` not less than `want` is seen further on: a false alarm, because a ragged torn batch leaves exactly such records. (C) `Fatal` when a boundary between two batches is seen further on, that is, two records `L >= want` and `L + 1` with the same `epoch`, separated by the padding at the end of a block. (D) Write a durable mark into the format when the store is opened and when a segment is opened.
+- **Choice:** C. The later batch is submitted only after the earlier batch has synced (INV-17), so that boundary proves every LSN up to `L` is durable. The format does not change, and no I/O is added beyond one re-read when there is a sign. The segment is read again once (if it has not been already) before `Fatal`, so this also catches a first read that wrongly returned 0 bytes. The check runs when the walk of each segment finishes and when the chain ends; `Fatal` comes out before any `Write` and `Trim`.
+- **Why there are no false alarms:** Two records with the same `epoch` belong to the same run, because a new `epoch` is always greater than the `epoch` that is durable in the superblock. A torn batch, a batch spanning two segments, a crash while opening, a double crash and a `Trim` that had no effect leave behind only single batches that are not yet durable. Every other real pair, including in the old bytes of a reused segment, has `L < want`. A client's bytes cannot pass the `crc` (D-24); D-25 relies on this.
+- **Limitation:** Two cases are still treated as the end of the log with no signal, and covering them would require changing the format (option D):
+  - Beyond the corrupt spot there is no readable batch boundary left in the same segment or in the next segment, for example when the corrupt spot is in the last batch or the second-to-last batch.
+  - Every later batch ends exactly at the end of a block, so there is no padding to serve as a marker.
 
-  Chiều ngược lại, `Fatal` oan chỉ còn có thể xảy ra với byte chép từ chính file của kho (giới hạn của D-24), hoặc khi superblock mới nhất hỏng làm một `epoch` bị dùng lại.
-- **Cái giá:** Kho hỏng giữa log không tự mở được nữa; người vận hành phải sửa đĩa hoặc khôi phục từ bản sao. Bản đầu chưa có công cụ cắt log có chủ ý.
-- **Ảnh hưởng:** `formats.md` mục 7.6; `architecture.md` mục 13.2, 18.
+  In the other direction, a false `Fatal` can now happen only with bytes copied from the store's own file (the limitation of D-24), or when the latest superblock is corrupt and an `epoch` gets reused.
+- **Cost:** A store corrupted in the middle of the log can no longer open by itself; the operator must repair the disk or recover from a copy. The first version has no tool to cut the log deliberately.
+- **Affects:** `formats.md` section 7.6; `architecture.md` sections 13.2, 18.
+
+## D-26: The repository language is English
+
+- **Status:** APPROVED (ordered by the human)
+- **Date:** 2026-12-25
+- **Context:** Documents, reports and review labels were written in Vietnamese, with code and commit subjects in English. The repository is now public, and the mix makes it hard to read for anyone outside the project.
+- **Options:** (A) Keep as is. (B) English for new text only. (C) Translate everything and write only English from now on.
+- **Choice:** C. Documentation, reports, comments, commit messages and branch names are in English. The review labels are `PASS` and `BLOCK`, the finding levels `BLOCKER`, `SHOULD FIX` and `NOTE`. The human may still give commands in Vietnamese; those phrases stay in the table of `AGENTS.md` and in the headings of `process/PROCESS.md` section 5.
+- **Checked:** Each translated file was compared with its original by script: headings, table rows, list items, code, IDs and numbers. The specifications were also compared for meaning by a second reader.
+- **Cost:** Commits made before this decision keep their old subjects, some with the Vietnamese labels. The translation may contain mistakes; the Vietnamese original of a sentence can be found in the history before this commit.
+- **Affects:** All of `docs/` and `process/`, `AGENTS.md` (rule R10), `README.md`, `scripts/sim.sh` (it reads the row "Open stage" of `docs/STATE.md`).
+
+## D-27: Keep the slot of an unreadable candidate when the key's own record is found
+
+- **Status:** APPROVED (by the coordinator, under the human's delegation)
+- **Date:** 2026-12-25
+- **Context:** Review of T-4.2 (finding 3). A verification read that fails twice leaves a candidate whose key is unknown. The rule was: a damaged candidate that cannot be `found`, or that must yield `found` to a match, loses its slot at once. But when another candidate matches the key, INV-8 (one slot per key) says that the damaged candidate is a different key. Removing its slot made an acknowledged key answer `NOT_FOUND` until the next reopen, although the read might have worked a moment later (INV-1). When the match was in RAM no read was issued and the slot stayed, so the outcome also depended on where the matching record was.
+- **Options:** (A) Keep as is: one remembered address, and an unrelated key is lost until the next reopen each time a read next to it fails twice. (B) Never remove the slot of a damaged candidate: without a match, one of them may be the key's own old record; its slot would survive the command, so the key could have two slots (INV-8) and a deleted or overwritten value could come back. (C) Keep the damaged candidates when a candidate matches, treat them as old versions of the key when none does, and decide once the last verification read is back. (D) Fail the command when a candidate is still damaged after the reread: the record is already in the log, so an error reply would be false.
+- **Choice:** C. The operation remembers the address of every damaged candidate until its last verification read is back. If a candidate matches the key, it is `found` and no damaged candidate loses its slot. If none matches, the damaged candidate with the smallest address becomes the old version and the others lose their slots, as before. The result does not depend on the order in which the reads finish. The rule is the same for PUT, DELETE and the replay, and for a match in RAM and a cold match.
+- **Cost:** `Verify::Pending` carries a list of addresses. It is empty, with no allocation, unless a candidate is damaged, and never holds more than one address per candidate of the probe. The key lock the operation already holds covers these slots until the end (INV-24). A record that is damaged for good keeps its slot, so every later durable command on a key with the same tag reads it twice again and increments `err_read` or `err_corrupt` again, unless its own record is in RAM.
+- **Limitation:** Without a match the damaged candidates still all go, including those of other keys: which one is the key's old record cannot be known. Such a key answers `NOT_FOUND` until the next reopen.
+- **Affects:** `architecture.md` sections 9.3, 9.5, 18; `invariants.md` INV-24 (its check covers the remembered candidates too); `stages/stage-4.md` T-4.2, acceptance 6. No change to the format or the protocol.
+
+## D-29: The gates also run on GitHub Actions
+
+- **Status:** APPROVED (asked for by the human)
+- **Date:** 2026-12-26
+- **Context:** The gates ran only on the development machine. A reader of the public repository could not see whether a commit passes them, and the guide was built and published by hand.
+- **Options:** (A) Keep as is. (B) Run the gates on GitHub Actions and drop the local run before a commit. (C) Run the same scripts in both places.
+- **Choice:** C. The workflows call the scripts of the repository and hold no test logic of their own, so a gate means the same in both places.
+  - `ci.yml`, on every push and pull request: `scripts/check.sh` and `scripts/sim.sh quick`.
+  - `nightly.yml`, on `main`: 2,000 seeds of each scenario with a storage shard, in a range that no earlier night has used, and `scripts/mutants.sh all`.
+  - `sim-full.yml`, started by hand when a stage closes: one `sim-full` line of the stage spec, the same seeds from 0, split over up to 20 machines. Its last job adds up the `PASS` lines and fails unless every seed passed. With `emberkv-sim --regressions` (part of `sim.sh quick`) on the same commit, it is worth the same as `scripts/sim.sh full`.
+  - `guide.yml`: builds the guide when it changes and publishes it from `main`.
+- **Limits:** `scripts/sim.sh full` in one piece takes longer than the six hours a job may take; hence the split. `scripts/bench.sh` is not run there: a shared virtual machine gives no usable numbers. Nothing that needs an account of the human runs there.
+- **Security:** Workflows get read access only; the job that publishes the guide also gets `pages: write` and `id-token: write`. Actions are pinned to a commit and the mdBook binaries to a SHA-256. No secret is stored.
+- **Cost:** Pinned versions must be raised by hand. A seed that fails at night must be copied into `regressions.txt` like any other.
+- **Affects:** `.github/workflows/`; `process/PROCESS.md` section 3; `README.md`.
+
+## D-28: The cache streams stop at a level of their own, above the durable PUT level
+
+- **Status:** APPROVED (by the coordinator, under the human's delegation)
+- **Date:** 2026-12-26
+- **Context:** The C streams were given segments while more than `RESERVE_PUT` (10) were free, and at 10 a durable PUT is refused. So the cache class alone could take the last segment above the level and make durable PUTs get `ERR_FULL` until the next cache segment was reclaimed. Eviction starts at `LOW_WATER`, so this needs a burst or a small SSD. No acknowledged data is at risk, but the durable class is meant to have its reserve always.
+- **Options:** (A) Keep one level. (B) A separate level for the C streams, `RESERVE_CACHE = RESERVE_PUT + 4`. (C) Let a durable PUT wait for the reclaim instead of failing: a new kind of waiting in the write path.
+- **Choice:** B. Durable PUTs then have 4 MiB of new log per shard before they can be refused, while eviction catches up. Four is a quarter of the smallest margin (`LOW_WATER_MIN_SEGS` = 16), so cache streams still work in the other three quarters.
+- **Cost:** Up to 4 segments per shard hold no cache data when the SSD is full. A store of 24 segments drops more cache records for lack of space.
+- **Limitation:** When durable commands write faster than eviction frees space, `ERR_FULL` still comes, only later. D0 itself is not reclaimed before stage 7.
+- **Affects:** `formats.md` section 1 (a constant; no change to the bytes on disk); `architecture.md` sections 7.1, 7.2; `invariants.md` INV-16; `stages/stage-5.md` T-5.1, T-5.4, T-5.5; `stages/stage-7.md` T-7.4, acceptance 8.

@@ -1,10 +1,12 @@
-//! Server program: parses the command line and runs one RAM-only shard on one
-//! io_uring (`docs/architecture.md` section 17).
+//! Server program: parses the command line, creates stores (`format`) and
+//! runs one shard on one io_uring, on RAM only or on a file
+//! (`docs/architecture.md` section 17).
 
 #![forbid(unsafe_code)]
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 
 use emberkv_core::api::{Action, Machine, ShardConfig};
 use emberkv_core::consts::{
@@ -19,6 +21,8 @@ use emberkv_uring::{sys, Driver};
 // the edge is fixed by docs/architecture.md section 3.
 use emberkv_buf as _;
 
+pub mod store;
+
 /// Exit code of a clean stop.
 pub const EXIT_OK: i32 = 0;
 /// Exit code of a failure while running (`Fatal`, a busy port, no io_uring).
@@ -27,11 +31,13 @@ pub const EXIT_FAILURE: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 
 /// Bytes in one GiB.
-const GIB: f64 = 1_073_741_824.0;
+pub(crate) const GIB: f64 = 1_073_741_824.0;
 
 /// How to run the program, printed on a bad command line.
 pub const USAGE: &str = "usage: emberkv-server run --ram-only --port <base port> --ram-gb <gib> \
---max-keys <keys> [--hash-seed <seed>]";
+--max-keys <keys> [--hash-seed <seed>]
+       emberkv-server run --dir <dir> --port <base port> --ram-gb <gib> [--allow-buffered]
+       emberkv-server format --dir <dir> --shards <n> --shard-gb <gib> --max-keys <keys per shard> [--force]";
 
 /// Arguments of `emberkv-server run --ram-only`.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,6 +50,42 @@ pub struct RunArgs {
     pub max_keys: u64,
     /// Key hash seed (`--hash-seed`), 0 when absent.
     pub hash_seed: u64,
+}
+
+/// Arguments of `emberkv-server run --dir`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoreArgs {
+    /// Directory of the shard files (`--dir`).
+    pub dir: PathBuf,
+    /// Port of shard 0 (`--port`).
+    pub port: u16,
+    /// RAM for record images in GiB (`--ram-gb`); may be fractional.
+    pub ram_gb: f64,
+    /// Open the file without `O_DIRECT` when the file system refuses the flag.
+    pub allow_buffered: bool,
+}
+
+/// Arguments of `emberkv-server format`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormatArgs {
+    /// Directory of the shard files (`--dir`); made when missing.
+    pub dir: PathBuf,
+    /// Number of shards (`--shards`); only 1 is supported before stage 8.
+    pub shards: u16,
+    /// Size of the file of each shard in GiB (`--shard-gb`).
+    pub shard_gb: f64,
+    /// Keys each shard's index is sized for (`--max-keys`).
+    pub max_keys: u64,
+    /// Replace a store that is already there (`--force`).
+    pub force: bool,
+}
+
+/// What the command line asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    RunRam(RunArgs),
+    RunStore(StoreArgs),
+    Format(FormatArgs),
 }
 
 /// A bad command line; the text says what is wrong.
@@ -60,74 +102,159 @@ fn usage_err<T>(msg: impl Into<String>) -> Result<T, UsageError> {
     Err(UsageError(msg.into()))
 }
 
-/// Parses the arguments after the program name. Only the RAM-only form of
-/// `run` exists before stage 4; anything else is a usage error.
-pub fn parse_args(args: &[String]) -> Result<RunArgs, UsageError> {
-    let mut it = args.iter();
-    match it.next().map(String::as_str) {
-        Some("run") => {}
-        Some(other) => return usage_err(format!("unknown command `{other}`")),
-        None => return usage_err("missing command"),
-    }
-    let mut ram_only = false;
-    let mut port = None;
-    let mut ram_gb = None;
-    let mut max_keys = None;
-    let mut hash_seed = None;
-    while let Some(flag) = it.next() {
-        if flag == "--ram-only" {
-            if ram_only {
-                return usage_err("--ram-only given twice");
+/// Flags that take a value, and flags that stand alone, of one command.
+struct Grammar {
+    with_value: &'static [&'static str],
+    alone: &'static [&'static str],
+}
+
+const RUN_GRAMMAR: Grammar = Grammar {
+    with_value: &["--dir", "--port", "--ram-gb", "--max-keys", "--hash-seed"],
+    alone: &["--ram-only", "--allow-buffered", "--pin"],
+};
+
+const FORMAT_GRAMMAR: Grammar = Grammar {
+    with_value: &["--dir", "--shards", "--shard-gb", "--max-keys"],
+    alone: &["--force"],
+};
+
+/// The flags of a command line, each at most once.
+#[derive(Default)]
+struct Flags {
+    values: Vec<(&'static str, String)>,
+    alone: Vec<&'static str>,
+}
+
+impl Flags {
+    fn scan(grammar: &Grammar, args: &[String]) -> Result<Flags, UsageError> {
+        let mut flags = Flags::default();
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            if let Some(&flag) = grammar.alone.iter().find(|f| **f == arg.as_str()) {
+                if flags.alone.contains(&flag) {
+                    return usage_err(format!("{flag} given twice"));
+                }
+                flags.alone.push(flag);
+            } else if let Some(&flag) = grammar.with_value.iter().find(|f| **f == arg.as_str()) {
+                let Some(text) = it.next() else {
+                    return usage_err(format!("{flag} needs a value"));
+                };
+                if flags.values.iter().any(|(f, _)| *f == flag) {
+                    return usage_err(format!("{flag} given twice"));
+                }
+                flags.values.push((flag, text.clone()));
+            } else {
+                return usage_err(format!("unknown argument `{arg}`"));
             }
-            ram_only = true;
-            continue;
         }
-        let slot = match flag.as_str() {
-            "--port" | "--ram-gb" | "--max-keys" | "--hash-seed" => flag.as_str(),
-            other => return usage_err(format!("unknown argument `{other}`")),
-        };
-        let Some(text) = it.next() else {
-            return usage_err(format!("{slot} needs a value"));
-        };
-        let seen = match slot {
-            "--port" => put_once(&mut port, parse_num::<u16>(slot, text)?),
-            "--ram-gb" => put_once(&mut ram_gb, parse_gib(text)?),
-            "--max-keys" => put_once(&mut max_keys, parse_num::<u64>(slot, text)?),
-            _ => put_once(&mut hash_seed, parse_num::<u64>(slot, text)?),
-        };
-        if seen {
-            return usage_err(format!("{slot} given twice"));
+        Ok(flags)
+    }
+
+    fn has(&self, flag: &str) -> bool {
+        self.alone.contains(&flag)
+    }
+
+    fn value(&self, flag: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .find(|(f, _)| *f == flag)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn required(&self, flag: &str) -> Result<&str, UsageError> {
+        match self.value(flag) {
+            Some(v) => Ok(v),
+            None => usage_err(format!("missing {flag}")),
         }
     }
-    if !ram_only {
-        return usage_err("only --ram-only is supported");
+
+    fn number<T: std::str::FromStr>(&self, flag: &str) -> Result<T, UsageError> {
+        parse_num(flag, self.required(flag)?)
     }
-    let Some(port) = port else {
-        return usage_err("missing --port");
-    };
+}
+
+/// Parses the arguments after the program name.
+pub fn parse_args(args: &[String]) -> Result<Command, UsageError> {
+    match args.first().map(String::as_str) {
+        Some("run") => parse_run(&args[1..]),
+        Some("format") => parse_format(&args[1..]),
+        Some(other) => usage_err(format!("unknown command `{other}`")),
+        None => usage_err("missing command"),
+    }
+}
+
+fn parse_run(args: &[String]) -> Result<Command, UsageError> {
+    let flags = Flags::scan(&RUN_GRAMMAR, args)?;
+    if flags.has("--pin") {
+        return usage_err("--pin is not supported yet (core pinning comes with stage 8)");
+    }
+    let port: u16 = flags.number("--port")?;
     if port == 0 {
         return usage_err("--port must not be 0");
     }
-    let Some(ram_gb) = ram_gb else {
-        return usage_err("missing --ram-gb");
+    let ram_gb = parse_gib("--ram-gb", flags.required("--ram-gb")?)?;
+    if flags.has("--ram-only") {
+        if flags.value("--dir").is_some() {
+            return usage_err("--dir does not go with --ram-only");
+        }
+        if flags.has("--allow-buffered") {
+            return usage_err("--allow-buffered does not go with --ram-only");
+        }
+        let max_keys: u64 = flags.number("--max-keys")?;
+        if max_keys == 0 {
+            return usage_err("--max-keys must be at least 1");
+        }
+        let hash_seed = match flags.value("--hash-seed") {
+            Some(text) => parse_num("--hash-seed", text)?,
+            None => 0,
+        };
+        return Ok(Command::RunRam(RunArgs {
+            port,
+            ram_gb,
+            max_keys,
+            hash_seed,
+        }));
+    }
+    let Some(dir) = flags.value("--dir") else {
+        return usage_err("missing --dir (or --ram-only)");
     };
-    let Some(max_keys) = max_keys else {
-        return usage_err("missing --max-keys");
-    };
+    for flag in ["--max-keys", "--hash-seed"] {
+        if flags.value(flag).is_some() {
+            return usage_err(format!(
+                "{flag} is not accepted with --dir: the store keeps it in its superblock"
+            ));
+        }
+    }
+    Ok(Command::RunStore(StoreArgs {
+        dir: PathBuf::from(dir),
+        port,
+        ram_gb,
+        allow_buffered: flags.has("--allow-buffered"),
+    }))
+}
+
+fn parse_format(args: &[String]) -> Result<Command, UsageError> {
+    let flags = Flags::scan(&FORMAT_GRAMMAR, args)?;
+    let dir = flags.required("--dir")?;
+    let shards: u16 = flags.number("--shards")?;
+    if shards == 0 {
+        return usage_err("--shards must be at least 1");
+    }
+    if shards != 1 {
+        return usage_err("--shards above 1 is not supported yet (more shards come with stage 8)");
+    }
+    let shard_gb = parse_gib("--shard-gb", flags.required("--shard-gb")?)?;
+    let max_keys: u64 = flags.number("--max-keys")?;
     if max_keys == 0 {
         return usage_err("--max-keys must be at least 1");
     }
-    Ok(RunArgs {
-        port,
-        ram_gb,
+    Ok(Command::Format(FormatArgs {
+        dir: PathBuf::from(dir),
+        shards,
+        shard_gb,
         max_keys,
-        hash_seed: hash_seed.unwrap_or(0),
-    })
-}
-
-/// Stores `value` in `slot`; true when the slot was already filled.
-fn put_once<T>(slot: &mut Option<T>, value: T) -> bool {
-    slot.replace(value).is_some()
+        force: flags.has("--force"),
+    }))
 }
 
 fn parse_num<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, UsageError> {
@@ -137,10 +264,37 @@ fn parse_num<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, UsageErr
     }
 }
 
-fn parse_gib(text: &str) -> Result<f64, UsageError> {
+fn parse_gib(flag: &str, text: &str) -> Result<f64, UsageError> {
     match text.parse::<f64>() {
         Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
-        _ => usage_err(format!("--ram-gb: `{text}` is not a positive number")),
+        _ => usage_err(format!("{flag}: `{text}` is not a positive number")),
+    }
+}
+
+/// Runs a command to its end and returns the process exit code. Failures are
+/// written to stderr.
+pub fn execute(cmd: &Command) -> i32 {
+    match cmd {
+        Command::RunRam(args) => run(args),
+        Command::RunStore(args) => finish(store::run_store(args)),
+        Command::Format(args) => match store::format_store(args) {
+            Ok(()) => {
+                // No `store_id`, ever (D-24).
+                println!("emberkv-server: format done: {}", args.dir.display());
+                EXIT_OK
+            }
+            Err(reason) => finish(Err(reason)),
+        },
+    }
+}
+
+fn finish(result: Result<(), String>) -> i32 {
+    match result {
+        Ok(()) => EXIT_OK,
+        Err(reason) => {
+            eprintln!("emberkv-server: {reason}");
+            EXIT_FAILURE
+        }
     }
 }
 
@@ -162,6 +316,7 @@ pub fn shard_config(args: &RunArgs) -> ShardConfig {
         ckpt_d0_bytes: CKPT_D0_BYTES,
         ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
         ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+        no_ttl_classes: false,
     }
 }
 
@@ -177,16 +332,10 @@ pub fn hello(args: &RunArgs) -> Hello {
     }
 }
 
-/// Runs the server until a stop signal; returns the process exit code.
-/// Failures are written to stderr.
+/// Runs the RAM-only server until a stop signal; returns the process exit
+/// code. Failures are written to stderr.
 pub fn run(args: &RunArgs) -> i32 {
-    match run_inner(args) {
-        Ok(()) => EXIT_OK,
-        Err(reason) => {
-            eprintln!("emberkv-server: {reason}");
-            EXIT_FAILURE
-        }
-    }
+    finish(run_inner(args))
 }
 
 fn run_inner(args: &RunArgs) -> Result<(), String> {
@@ -221,6 +370,13 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    fn usage_of(list: &[&str]) -> String {
+        match parse_args(&args(list)) {
+            Err(e) => e.0,
+            Ok(cmd) => panic!("accepted {list:?} as {cmd:?}"),
+        }
+    }
+
     const FULL: [&str; 8] = [
         "run",
         "--ram-only",
@@ -235,7 +391,10 @@ mod tests {
     fn ok(extra: &[&str]) -> RunArgs {
         let mut v: Vec<&str> = FULL.to_vec();
         v.extend_from_slice(extra);
-        parse_args(&args(&v)).expect("valid")
+        match parse_args(&args(&v)).expect("valid") {
+            Command::RunRam(a) => a,
+            other => panic!("not a RAM-only run: {other:?}"),
+        }
     }
 
     #[test]
@@ -267,7 +426,7 @@ mod tests {
             "7000",
             "--ram-only",
         ]));
-        assert_eq!(a, Ok(ok(&[])));
+        assert_eq!(a, Ok(Command::RunRam(ok(&[]))));
     }
 
     #[test]
@@ -424,5 +583,184 @@ mod tests {
                 val_max: 8192
             }
         );
+    }
+
+    // --- stage 4: the store on files ----------------------------------------
+
+    #[test]
+    fn parses_run_on_a_directory() {
+        let cmd = parse_args(&args(&[
+            "run", "--dir", "/d", "--port", "7001", "--ram-gb", "0.5",
+        ]));
+        assert_eq!(
+            cmd,
+            Ok(Command::RunStore(StoreArgs {
+                dir: PathBuf::from("/d"),
+                port: 7001,
+                ram_gb: 0.5,
+                allow_buffered: false,
+            }))
+        );
+        let cmd = parse_args(&args(&[
+            "run",
+            "--allow-buffered",
+            "--ram-gb",
+            "1",
+            "--port",
+            "7002",
+            "--dir",
+            "x",
+        ]));
+        let Ok(Command::RunStore(a)) = cmd else {
+            panic!("not a store run: {cmd:?}");
+        };
+        assert!(a.allow_buffered);
+        assert_eq!((a.port, a.dir), (7002, PathBuf::from("x")));
+    }
+
+    #[test]
+    fn run_on_a_directory_refuses_what_the_superblock_decides() {
+        let base = ["run", "--dir", "d", "--port", "7001", "--ram-gb", "1"];
+        for extra in [["--max-keys", "5"], ["--hash-seed", "5"]] {
+            let mut v = base.to_vec();
+            v.extend_from_slice(&extra);
+            let msg = usage_of(&v);
+            assert!(
+                msg.contains(extra[0]) && msg.contains("superblock"),
+                "{msg}"
+            );
+        }
+        for missing in 1..=3 {
+            // Leaves out one flag with its value (positions 1, 3 and 5).
+            let mut v = base.to_vec();
+            v.drain(missing * 2 - 1..missing * 2 + 1);
+            assert!(parse_args(&args(&v)).is_err(), "accepted {v:?}");
+        }
+        // `--dir` excludes `--ram-only`, and `--allow-buffered` needs a file.
+        let msg = usage_of(&[
+            "run",
+            "--ram-only",
+            "--dir",
+            "d",
+            "--port",
+            "1",
+            "--ram-gb",
+            "1",
+            "--max-keys",
+            "1",
+        ]);
+        assert!(msg.contains("--dir"), "{msg}");
+        let msg = usage_of(&[
+            "run",
+            "--ram-only",
+            "--allow-buffered",
+            "--port",
+            "1",
+            "--ram-gb",
+            "1",
+            "--max-keys",
+            "1",
+        ]);
+        assert!(msg.contains("--allow-buffered"), "{msg}");
+    }
+
+    #[test]
+    fn pin_is_not_supported_yet_on_either_form_of_run() {
+        for form in [
+            &["run", "--dir", "d", "--port", "1", "--ram-gb", "1"][..],
+            &FULL[..],
+        ] {
+            let mut v = form.to_vec();
+            v.push("--pin");
+            let msg = usage_of(&v);
+            assert!(
+                msg.contains("--pin") && msg.contains("not supported yet"),
+                "{msg}"
+            );
+        }
+    }
+
+    const FORMAT: [&str; 9] = [
+        "format",
+        "--dir",
+        "/s",
+        "--shards",
+        "1",
+        "--shard-gb",
+        "0.5",
+        "--max-keys",
+        "100",
+    ];
+
+    #[test]
+    fn parses_format_with_and_without_force() {
+        let want = FormatArgs {
+            dir: PathBuf::from("/s"),
+            shards: 1,
+            shard_gb: 0.5,
+            max_keys: 100,
+            force: false,
+        };
+        assert_eq!(
+            parse_args(&args(&FORMAT)),
+            Ok(Command::Format(want.clone()))
+        );
+        let mut v = FORMAT.to_vec();
+        v.push("--force");
+        assert_eq!(
+            parse_args(&args(&v)),
+            Ok(Command::Format(FormatArgs {
+                force: true,
+                ..want
+            }))
+        );
+    }
+
+    #[test]
+    fn format_refuses_more_than_one_shard_saying_so() {
+        let mut v = FORMAT.to_vec();
+        v[4] = "2";
+        let msg = usage_of(&v);
+        assert!(
+            msg.contains("--shards") && msg.contains("not supported yet"),
+            "{msg}"
+        );
+        v[4] = "0";
+        assert!(parse_args(&args(&v)).is_err());
+    }
+
+    #[test]
+    fn every_missing_or_bad_format_argument_is_a_usage_error() {
+        for skip in 0..4 {
+            // Leaves out one flag with its value.
+            let mut v = FORMAT.to_vec();
+            v.drain(1 + skip * 2..3 + skip * 2);
+            assert!(parse_args(&args(&v)).is_err(), "accepted {v:?}");
+        }
+        for (at, bad) in [
+            (6, "0"),
+            (6, "-1"),
+            (6, "x"),
+            (6, "inf"),
+            (8, "0"),
+            (8, "x"),
+        ] {
+            let mut v = FORMAT.to_vec();
+            v[at] = bad;
+            assert!(parse_args(&args(&v)).is_err(), "accepted {v:?}");
+        }
+        for extra in [["--port", "1"], ["--ram-gb", "1"], ["--dir", "again"]] {
+            let mut v = FORMAT.to_vec();
+            v.extend_from_slice(&extra);
+            assert!(parse_args(&args(&v)).is_err(), "accepted {v:?}");
+        }
+        for flag in ["--ram-only", "--allow-buffered", "--pin", "--hash-seed"] {
+            let mut v = FORMAT.to_vec();
+            v.push(flag);
+            assert!(parse_args(&args(&v)).is_err(), "accepted {flag}");
+        }
+        let mut v = FORMAT.to_vec();
+        v.extend_from_slice(&["--force", "--force"]);
+        assert!(parse_args(&args(&v)).is_err());
     }
 }

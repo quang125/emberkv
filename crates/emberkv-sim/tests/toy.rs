@@ -177,7 +177,7 @@ fn digests_are_deterministic() {
     let b = run_seed(&sc, 1).expect("seed 1 passes");
     assert_ne!(a, b);
     for seed in 0..3 {
-        assert_eq!(check_seed(&sc, seed), Ok(()), "seed {seed}");
+        assert!(check_seed(&sc, seed).is_ok(), "seed {seed}");
     }
 }
 

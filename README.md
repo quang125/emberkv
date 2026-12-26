@@ -1,102 +1,98 @@
 # emberkv
 
-Một kho key-value chạy trên một máy, dùng RAM và SSD như một hệ thống nhất, viết bằng Rust. `emberkv` là tên dự án (D-6).
+[![CI](https://github.com/quang125/emberkv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/quang125/emberkv/actions/workflows/ci.yml) [![Nightly](https://github.com/quang125/emberkv/actions/workflows/nightly.yml/badge.svg?branch=main)](https://github.com/quang125/emberkv/actions/workflows/nightly.yml) [Guide](https://quang125.github.io/emberkv/)
 
-Thư mục này là **gói bàn giao**: nó chứa tài liệu, quy trình và danh sách việc, chưa có dòng code nào. Một agent viết code đọc gói này và xây dự án qua mười chặng. Người chỉ đọc, quyết, và duyệt.
+A single-machine key-value store that uses RAM and SSD as one system, written in Rust.
 
-## Bắt đầu trên máy cá nhân
+Every key belongs to one of two classes. A write to the **durable** class is acknowledged only after it is on the SSD, and it survives a crash. The **cache** class trades that guarantee for speed and may be evicted at any time. Both share the same index, the same RAM and the same network protocol.
 
-1. Cần Linux có kernel từ 6.1. Trên Windows, cài WSL2 với Ubuntu 22.04 trở lên (Ubuntu 22.04 cài trực tiếp trên máy cần kernel HWE từ 6.1). **Người** tự chạy các lệnh cài, vì chúng cần `sudo` và có hỏi đáp:
+- **A pure core.** All storage logic is a deterministic state machine (`emberkv-core`) with no I/O, clock, threads, randomness or `unsafe`. The driver around it does the real work.
+- **Deterministic simulation.** The core runs against a fake disk that tears writes, drops unsynced data and crashes at any step. A failing run is reproduced from its seed.
+- **Planted bugs.** Known bugs are kept as patch files, and a gate checks that the simulator still catches every one of them.
+- **Thread per shard.** Each shard has one thread, one file and one `io_uring` loop, with direct I/O and group commit.
+- **Few dependencies.** At run time the only external crates are `io-uring` and `libc`.
 
-   ```
-   sudo apt update && sudo apt install -y build-essential git curl zstd
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-   . "$HOME/.cargo/env"
-   git config --global user.name "<tên>" && git config --global user.email "<email>"
-   ```
+New here? The [guide](guide/src/introduction.md) explains the problem, the design and the testing in a few short pages, and how a team of AI agents builds the project.
 
-2. Giải nén gói vào một thư mục trống **bên trong hệ file của Linux**, ví dụ `~/code/emberkv`. Trên WSL2, đừng đặt dưới `/mnt/c/`.
-3. Mở agent viết code trong thư mục đó.
-4. Dán prompt **P0** trong `process/PROMPTS.md`. Agent đọc luật, tóm tắt lại, nêu chỗ nó thấy thiếu, và kiểm môi trường. Nó chưa tạo file nào.
-5. Trả lời các câu hỏi của agent, rồi dán prompt **P2** với `T-0.1`. Từ đây đi theo `docs/stages/stage-0.md`.
+## Status
 
-Một chặng điển hình: P1 để mở chặng, P9 để duyệt spec, lặp P2 cho từng việc (thêm P3 ở phiên mới cho việc cần review), P4 để đóng chặng.
+Work in progress, not ready for real data. The project is built in ten stages; `docs/STATE.md` says which one is open.
 
-Tên `emberkv` đã chốt ở D-6. Muốn đổi nữa thì đổi trước việc T-0.2.
-
-## Chạy cổng
-
-Ba lệnh máy dùng để quyết một việc đã xong hay chưa, chạy từ bất kỳ thư mục nào trong repo:
-
-- `scripts/check.sh`: định dạng, clippy không cảnh báo, toàn bộ test và lint lõi; dòng cuối `CHECK OK`.
-- `scripts/sim.sh quick`: chạy bộ mô phỏng trên các seed hồi quy và bộ seed nhanh; dòng cuối `SIM OK <n>`.
-- `scripts/sim.sh full`: như `quick` nhưng với bộ seed đầy đủ của cổng chặng, ghi thêm vào `target/sim-full.log`; dòng cuối `SIM OK <n>`.
-
-## Trong gói có gì
-
-| File | Nội dung | Ai đọc |
+| Stage | Result | State |
 |---|---|---|
-| `AGENTS.md` | Luật luôn có hiệu lực: 12 luật cứng, tiền tố commit, đọc gì cho việc gì, lệnh của người, file luôn thuộc phạm vi | Agent, mọi phiên |
-| `CLAUDE.md` | Trỏ sang `AGENTS.md` | Công cụ nào tìm file tên này |
-| `process/PROCESS.md` | Quy trình: vai trò, cổng, vòng lặp chặng và việc, vòng review, thủ tục đổi thiết kế | Agent; người đọc một lần |
-| `process/PROMPTS.md` | Mười một prompt dán sẵn, P0 đến P10 | Người |
-| `process/TEMPLATES.md` | Mẫu việc, spec chặng, quyết định, bug, báo cáo | Agent |
-| `docs/STATE.md` | Đang ở chặng nào, việc nào xong | Cả hai, mọi phiên |
-| `docs/design.md` | Thiết kế tổng thể và tám giả thuyết phải đo | Người; agent khi cần biết lý do |
-| `docs/architecture.md` | Thiết kế chi tiết: crate, kiểu, thuật toán, từng đường xử lý | Agent |
-| `docs/formats.md` | Từng byte trong RAM và trên SSD | Agent |
-| `docs/protocol.md` | Giao thức mạng | Agent |
-| `docs/sim.md` | Bộ mô phỏng tất định, các quy tắc kiểm, lỗi cấy | Agent |
-| `docs/invariants.md` | 24 bất biến, mỗi cái có ID và cách kiểm bằng máy | Agent |
-| `docs/decisions.md` | Các quyết định đã chốt, D-1 đến D-19 | Cả hai |
-| `docs/roadmap.md` | Mười chặng, cổng của từng chặng, máy cần có | Người |
-| `docs/stages/stage-0.md` … `stage-9.md` | Việc của từng chặng kèm tiêu chí nghiệm thu | Agent |
+| 0 | Workspace and gate scripts | closed |
+| 1 | Buffers, hashing, base types, the simulator | closed |
+| 2 | A pure-RAM cache server over the network | closed |
+| 3 | A durable class that survives crashes, in simulation | closed |
+| 4 | Data larger than RAM, running on real files | closed |
+| 5 | Cache spilling to SSD | planned |
+| 6 | Checkpoints, fast recovery, clean shutdown | planned |
+| 7 | The durable-class cleaner (space reclamation) | planned |
+| 8 | Multiple shards | planned |
+| 9 | The measurement campaign and final report | planned |
 
-## Mười chặng
+The on-disk format may still change between stages without a migration path. The design makes eight measurable claims (H1 to H8 in `docs/design.md`); each gets a published result of `MET`, `MISSED` or `INCONCLUSIVE`.
 
-| Chặng | Kết quả | Spec |
+## Build and run
+
+You need Linux with kernel 6.1 or later (WSL2 works for development), a C toolchain and `rustup`. The Rust version is pinned in `rust-toolchain.toml`. On WSL2, keep the repo inside the Linux file system, not under `/mnt/c/`.
+
+```
+cargo build --release
+
+# RAM only
+target/release/emberkv-server run --ram-only --port 7000 --ram-gb 1 --max-keys 1000000
+
+# On an SSD directory
+target/release/emberkv-server format --dir /data/ember --shards 1 --shard-gb 16 --max-keys 10000000
+target/release/emberkv-server run --dir /data/ember --port 7000 --ram-gb 2
+
+# Load it
+target/release/emberkv-bench mix --port 7000 --keys 100000 --get-pct 90 --seconds 10 --conns 8 --zipf 0.99
+```
+
+The server has no authentication and no encryption. Do not expose it to a network you do not trust.
+
+## Gates
+
+| Command | What it does | Last line when it passes |
 |---|---|---|
-| 0 | Môi trường, workspace rỗng, script cổng | Đầy đủ |
-| 1 | Bộ đệm, băm, kiểu cơ sở, bộ mô phỏng | Đầy đủ |
-| 2 | Server cache thuần RAM qua mạng | Đầy đủ |
-| 3 | Nhóm bền sống qua crash, trong mô phỏng | Đầy đủ |
-| 4 | Dữ liệu lớn hơn RAM, chạy trên file thật | Mục tiêu và nghiệm thu |
-| 5 | Cache tràn xuống SSD | Mục tiêu và nghiệm thu |
-| 6 | Checkpoint, khôi phục nhanh, tắt êm | Mục tiêu và nghiệm thu |
-| 7 | Bộ dọn nhóm bền | Mục tiêu và nghiệm thu |
-| 8 | Nhiều shard | Mục tiêu và nghiệm thu |
-| 9 | Chiến dịch đo, báo cáo cuối | Mục tiêu và nghiệm thu |
+| `scripts/check.sh` | Formatting, clippy with no warnings, all tests, the core lint | `CHECK OK` |
+| `scripts/sim.sh quick` | The simulator on the regression seeds and the quick seed set | `SIM OK <n>` |
+| `scripts/sim.sh full` | The full seed set of the open stage, also written to `target/sim-full.log` | `SIM OK <n>` |
+| `scripts/mutants.sh all` | Applies each planted bug to a copy and expects the simulator to catch it | `MUTANTS OK <n>/<n>` |
 
-Spec của chặng 4 đến 9 cố ý dừng ở mức "làm gì và thế nào là xong". Phần "chạm file nào, chữ ký hàm ra sao" được agent viết vào spec lúc mở chặng (P1), dựa trên code thật khi đó, và người duyệt (P9) trước khi bắt đầu.
+## Layout
 
-## Quy trình, trong một trang
+| Crate | Content |
+|---|---|
+| `emberkv-core` | The storage state machine: index, RAM segments, durable log, replay |
+| `emberkv-sim` | Fake disk, reference model, scenarios, planted bugs |
+| `emberkv-uring` | The `io_uring` driver |
+| `emberkv-server`, `emberkv-client`, `emberkv-bench` | The programs and the client library |
+| `emberkv-proto`, `emberkv-buf`, `emberkv-hash` | Protocol frames, aligned buffers, hashing |
 
-- **Tài liệu là sự thật.** Code lệch tài liệu thì dừng: sửa code, hoặc đề xuất một quyết định `D-n` để sửa tài liệu.
-- **Mọi thay đổi có nguồn gốc.** Nó thuộc một việc `T-N.x`, một bug `BUG-n`, một quyết định `D-n`, hoặc một bước quy trình do người ra lệnh.
-- **Máy quyết xong hay chưa.** `scripts/check.sh` và `scripts/sim.sh` phải xanh. Lỗi cấy vào code phải bị `scripts/mutants.sh` bắt. Agent không tự tuyên bố xong.
-- **Mắt mới soát việc khó.** Việc có ghi "Review: bắt buộc" được một phiên agent khác soát lại. Phiên đó chỉ viết báo cáo và đổi trạng thái của việc, không sửa code.
-- **Người mở và đóng chặng.** Agent không tự chuyển chặng.
-- **Bug thành test.** Mỗi lỗi có một seed mô phỏng hoặc unit test tái hiện trước khi được sửa.
-- **Giả thuyết trượt không bị giấu.** Mỗi phép đo nhận `ĐẠT`, `TRƯỢT` hoặc `CHƯA KẾT LUẬN`. Trượt không chặn việc đóng chặng; người quyết chấp nhận hay mở `D-n`. Không đổi ngưỡng sau khi đã thấy số.
+| Document | Content |
+|---|---|
+| `docs/design.md` | The overall design, the reasons for it and the eight hypotheses |
+| `docs/architecture.md` | Crates, types, algorithms, every processing path |
+| `docs/formats.md`, `docs/protocol.md` | Every byte in RAM, on the SSD and on the network |
+| `docs/invariants.md` | 24 invariants, each with an ID and a machine check |
+| `docs/sim.md` | The simulator, its checking rules, planted bugs |
+| `docs/decisions.md` | Every decision with its context, options and cost |
+| `docs/roadmap.md`, `docs/stages/` | The stages, their tasks and acceptance criteria |
+| `docs/reports/`, `docs/bugs/` | Reviews, stage closing reports with measurements, bugs with root causes |
 
-## Việc của người
+## How it is built
 
-- Mỗi lần mở chặng: đọc spec chặng, trả lời câu hỏi, duyệt.
-- Trong chặng: trả lời khi agent dừng lại hỏi, duyệt các `D-n`, chạy P3 ở phiên mới cho việc cần review.
-- Mỗi lần đóng chặng: đọc báo cáo, đọc vài file lõi, dùng prompt P8 để agent giảng lại một đường xử lý.
+The code is written by coding agents under a written process (`AGENTS.md`, `process/`), directed by one person. The rules that matter most:
 
-Chặng 3 (ghi bền và khôi phục), chặng 6 (checkpoint) và chặng 7 (bộ dọn) là ba nơi đáng đọc code kỹ nhất.
+- **The documents are the truth.** Code that deviates from them is fixed, or a decision `D-n` changes the document first.
+- **Every change has a source:** a task `T-N.x`, a bug `BUG-n`, a decision `D-n` or a process step.
+- **Machines decide what is done.** An agent never declares its own work finished; the gates do.
+- **Fresh eyes review the hard tasks.** Another agent reviews them in a separate session, tries to break them, and its report is kept.
+- **Bugs become tests** before they are fixed.
+- **Missed hypotheses are not hidden,** and thresholds are not changed after the numbers have been seen.
+- **Only generated data or public traces** are used, never code, accounts or data of any company.
 
-## Giả định của gói này
-
-Các điểm sau đã được chốt trong `docs/decisions.md`. Muốn đổi thì đổi trước khi bắt đầu chặng 0, bằng cách sửa quyết định tương ứng và các tài liệu trỏ tới nó.
-
-- Ngôn ngữ là Rust (D-1). Lõi là một máy trạng thái thuần, không tự làm I/O (D-2).
-- Vòng lặp io_uring tự viết, mỗi shard một luồng (D-3). Thư viện ngoài lúc chạy chỉ có `io-uring` và `libc`; hai thư viện nữa chỉ dùng trong test (D-4).
-- Phát triển trên WSL2 hoặc Linux. Các phép đo từ chặng 4 đến 8 nên chạy trên Linux trực tiếp trên máy; chặng 9 bắt buộc (D-5).
-- Quy trình là bản tự viết ở `process/`, không cài khung nào (D-7).
-
-## Hai điều cần biết trước
-
-- **Chỉ dùng dữ liệu tự sinh hoặc trace công khai.** Không đưa code, tài khoản hay dữ liệu của bất kỳ công ty nào vào repo này (luật R11).
-- **Tài liệu này chưa từng được chạy.** Nó đã được soát chéo, nhưng chưa có dòng code nào kiểm nó. Agent sẽ tìm thấy chỗ thiếu; luật R8 bảo nó dừng lại hỏi thay vì đoán. Những lần dừng đó là quy trình đang chạy đúng.
+To work on the repo with an agent, start from `AGENTS.md` and `process/PROMPTS.md`.

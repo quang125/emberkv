@@ -13,6 +13,7 @@ use crate::api::{Action, DiskView, Event, IoError, IoId, Machine, Phase, Respons
 use crate::check;
 use crate::commit::D0Log;
 use crate::consts::{RAM_SEGS_MIN, RAM_SEGS_MIN_SSD, RAM_SEG_BASE, SEG_ID_BITS};
+use crate::cstream::CacheStreams;
 use crate::index::Index;
 use crate::io::{IoPurpose, IoTable};
 use crate::ops::{Ghost, KeyLocks, OpId, OpTable};
@@ -80,9 +81,14 @@ pub struct Shard {
     /// D0 records not submitted yet.
     pub(crate) d0_unsubmitted: u64,
     pub(crate) ghost: Ghost,
+    pub(crate) cstreams: CacheStreams,
     pub(crate) stats: Stats,
     /// Scratch buffer for copying a record between segments.
     pub(crate) copy_buf: Vec<u8>,
+    /// Set when a PUT (or durable write) is refused with `ERR_FULL` for lack of
+    /// RAM right after `urgent_victim` returned a victim (a bug in urgent
+    /// eviction). Not in `Stats`; `check_quick` and `check_invariants` report it.
+    pub(crate) urgent_evict_failed: Option<String>,
 }
 
 impl Shard {
@@ -143,8 +149,10 @@ impl Shard {
             d0_closing: VecDeque::new(),
             d0_unsubmitted: 0,
             ghost: Ghost::new(),
+            cstreams: CacheStreams::default(),
             stats: Stats::default(),
             copy_buf: Vec::new(),
+            urgent_evict_failed: None,
         };
         shard.advance_wall(now);
         if shard.phase == Phase::Booting {
@@ -228,6 +236,18 @@ impl Shard {
             IoPurpose::BootRead { item, reread } => {
                 self.boot_read_done(item, reread, result, now, out);
             }
+            IoPurpose::GetRead { op } => self.get_read_done(op, result, now, out),
+            IoPurpose::VerifyRead {
+                op,
+                addr,
+                span,
+                reread,
+            } => self.verify_read_done(op, addr, span, reread, result, now, out),
+            IoPurpose::CacheRead {
+                seg,
+                seg_seq,
+                reread,
+            } => self.cache_read_done(seg, seg_seq, reread, result, out),
             _ => self.fail(&format!("{purpose:?} completed as a read"), out),
         }
     }
@@ -259,6 +279,9 @@ impl Shard {
                     // The next commit starts at once (section 10.2 step 5).
                     self.pump_commit(out);
                 }
+            }
+            (Done::Write, IoPurpose::CacheWrite { seg, seg_seq }, _) => {
+                self.cache_write_done(seg, seg_seq);
             }
             (Done::Write, IoPurpose::SbWrite, _) => self.superblock_written(out),
             (Done::Sync, IoPurpose::SbSync, _) => self.superblock_synced(out),
@@ -319,6 +342,11 @@ impl Shard {
         &self.segs
     }
 
+    /// Open cache streams, for tests and tools that look at the store.
+    pub fn cstreams(&self) -> &CacheStreams {
+        &self.cstreams
+    }
+
     /// Store time at `now`: `max(now.wall_s, wall_floor)`, which also becomes
     /// the new `wall_floor` (`docs/architecture.md` section 4.1).
     pub(crate) fn advance_wall(&mut self, now: Time) -> u32 {
@@ -374,10 +402,12 @@ pub(crate) mod testkit {
     use super::*;
     use crate::api::{IoBuf, Op};
     use crate::consts::{
-        BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, RAM_SEGS_MIN_SSD,
+        BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, RAM_SEGS_MIN_SSD, SEG_BASE,
+        SEG_SIZE, VAL_MAX,
     };
     use crate::ops::{key_hash_of, lock_key};
-    use crate::types::Class;
+    use crate::segtab::SegState;
+    use crate::types::{Class, Stream};
 
     /// Hash seed of the test configurations.
     pub const SEED: u64 = 0x5EED;
@@ -396,6 +426,7 @@ pub(crate) mod testkit {
             ckpt_d0_bytes: CKPT_D0_BYTES,
             ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
             ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+            no_ttl_classes: false,
         }
     }
 
@@ -428,6 +459,14 @@ pub(crate) mod testkit {
             let block = self.blocks.get_mut(&(offset / BLOCK_U64));
             block.expect("written")[(offset % BLOCK_U64) as usize] ^= 0xFF;
         }
+
+        /// Puts whole blocks straight on the disk: what an earlier use left there.
+        pub fn poke(&mut self, offset: u64, data: &[u8]) {
+            assert!(offset.is_multiple_of(BLOCK_U64) && data.len().is_multiple_of(BLOCK as usize));
+            for (b, block) in (offset / BLOCK_U64..).zip(data.chunks(BLOCK as usize)) {
+                self.blocks.insert(b, block.to_vec());
+            }
+        }
     }
 
     impl DiskView for MemDisk {
@@ -458,6 +497,11 @@ pub(crate) mod testkit {
         Sync {
             io: IoId,
             covers: BTreeSet<u64>,
+        },
+        Read {
+            io: IoId,
+            offset: u64,
+            len: u32,
         },
     }
 
@@ -499,30 +543,46 @@ pub(crate) mod testkit {
             }
         }
 
-        fn take_actions(&mut self, out: Vec<Action>) {
+        pub fn take_actions(&mut self, out: Vec<Action>) {
             for action in out {
                 match action {
                     Action::Reply { conn, req_id, resp } => self.replies.push((conn, req_id, resp)),
-                    Action::Write {
-                        io,
-                        offset,
-                        buf: IoBuf::Owned(buf),
-                    } => {
-                        for b in offset / BLOCK_U64..(offset + buf.len() as u64) / BLOCK_U64 {
+                    Action::Write { io, offset, buf } => {
+                        let data = match buf {
+                            IoBuf::Owned(buf) => buf.as_slice().to_vec(),
+                            IoBuf::Shared { buf, start, len } => {
+                                buf.as_slice()[start as usize..(start + len) as usize].to_vec()
+                            }
+                        };
+                        for b in offset / BLOCK_U64..(offset + data.len() as u64) / BLOCK_U64 {
                             assert!(self.submitted.insert(b), "block {b} submitted twice");
                             self.disk.unsynced.insert(b);
                         }
-                        let data = buf.as_slice().to_vec();
                         self.io.push_back(Io::Write { io, offset, data });
+                    }
+                    Action::Read { io, offset, len } => {
+                        let aligned = offset % BLOCK_U64 == 0 && len % BLOCK == 0;
+                        assert!(aligned, "Read of {len} bytes at {offset} is not aligned");
+                        self.io.push_back(Io::Read { io, offset, len });
                     }
                     Action::Sync { io } => {
                         // A sync covers completed writes only; the shard may
-                        // not issue one while a write is still out.
-                        assert!(self.io.is_empty(), "Sync with I/O in flight");
-                        let covers = self.disk.unsynced.clone();
+                        // not issue one while a write of the commit is still
+                        // out. A cache write has no part in it: it may be in
+                        // flight, and it never counts as synced.
+                        let writing = self.io.iter().any(|i| {
+                            matches!(i, Io::Write { offset, .. } if !self.is_cache_block(offset / BLOCK_U64))
+                        });
+                        assert!(!writing, "Sync with a Write in flight");
+                        let unsynced = self.disk.unsynced.iter().copied();
+                        let covers = unsynced.filter(|&b| !self.is_cache_block(b)).collect();
                         self.io.push_back(Io::Sync { io, covers });
                     }
                     Action::WakeAt { .. } => {}
+                    Action::Trim { offset, len } => {
+                        self.trimmed(offset, len);
+                        self.others.push(Action::Trim { offset, len });
+                    }
                     other => self.others.push(other),
                 }
             }
@@ -531,10 +591,95 @@ pub(crate) mod testkit {
             }
         }
 
-        /// Both structural checks.
+        /// A `Trim` is carried out at once: its range reads as 0 and may be
+        /// written again. The shard may not trim under an I/O of its own
+        /// (`docs/architecture.md` section 7.3).
+        fn trimmed(&mut self, offset: u64, len: u64) {
+            let end = offset + len;
+            assert!(offset.is_multiple_of(BLOCK_U64) && len.is_multiple_of(BLOCK_U64));
+            for io in &self.io {
+                let (at, n) = match io {
+                    Io::Write { offset, data, .. } => (*offset, data.len() as u64),
+                    Io::Read { offset, len, .. } => (*offset, u64::from(*len)),
+                    Io::Sync { .. } => continue,
+                };
+                assert!(at >= end || at + n <= offset, "Trim under {at}+{n} bytes");
+            }
+            let range = offset / BLOCK_U64..end / BLOCK_U64;
+            self.submitted.retain(|b| !range.contains(b));
+            self.disk.unsynced.retain(|b| !range.contains(b));
+            self.disk.blocks.retain(|b, _| !range.contains(b));
+        }
+
+        /// True when block `b` of the file is in a segment of a cache stream.
+        fn is_cache_block(&self, b: u64) -> bool {
+            let Some(at) = (b * BLOCK_U64).checked_sub(SEG_BASE) else {
+                return false;
+            };
+            let seg = SegId((at / u64::from(SEG_SIZE)) as u32);
+            let meta = self.shard.segs.meta(seg);
+            meta.is_some_and(|m| matches!(m.stream, Stream::C(_)))
+        }
+
+        /// Both structural checks, plus that every C segment in use sits in
+        /// exactly one place (`docs/stages/stage-5.md`, "Life of a C segment").
         pub fn check(&self) {
             assert_eq!(self.shard.check_invariants(&self.disk), Ok(()));
             assert_eq!(self.shard.check_quick(&self.disk), Ok(()));
+            self.check_cstreams();
+        }
+
+        fn check_cstreams(&self) {
+            let c = &self.shard.cstreams;
+            let segs = &self.shard.segs;
+            // The state of a segment in each place, and whether it has an image.
+            let mut placed: BTreeMap<SegId, (SegState, bool)> = BTreeMap::new();
+            let mut place = |seg: SegId, state, image| {
+                let twice = placed.insert(seg, (state, image)).is_some();
+                assert!(!twice, "C segment {} is in two places", seg.0);
+            };
+            for (class, seg) in c.open.iter().enumerate() {
+                if let Some(seg) = *seg {
+                    place(seg, SegState::Open, true);
+                    let meta = segs.meta(seg).expect("open C segment must be in use");
+                    assert_eq!(meta.stream, Stream::C(class as u8));
+                    assert!(meta.rec_total > 0, "an open buffer without a record");
+                }
+            }
+            for &seg in &c.writing {
+                place(seg, SegState::Sealed, true);
+            }
+            let mut expiry = BTreeSet::new();
+            for (&seq, &seg) in &c.closed {
+                place(seg, SegState::Sealed, false);
+                let meta = segs.meta(seg).expect("closed C segment must be in use");
+                assert_eq!(meta.seg_seq, seq);
+                if meta.stream != Stream::C(7) && meta.max_expire != 0 {
+                    expiry.insert((meta.max_expire, seq, seg));
+                }
+            }
+            assert_eq!(c.expiry, expiry);
+            if let Some(r) = &c.reclaim {
+                place(r.seg, SegState::Sealed, false);
+                let meta = segs.meta(r.seg).expect("reclaimed segment must be in use");
+                assert_eq!(meta.seg_seq, r.seg_seq);
+            }
+
+            // `rec_live` is exact for a C segment: no slot reaches it but directly.
+            let mut live: BTreeMap<SegId, u32> = BTreeMap::new();
+            self.shard
+                .index
+                .for_each_slot(|_, s| *live.entry(s.addr().seg()).or_default() += 1);
+            let mut in_use = BTreeMap::new();
+            for seg in segs.ssd_ids_in_use() {
+                let meta = segs.meta(seg).expect("in use");
+                if matches!(meta.stream, Stream::C(_)) {
+                    in_use.insert(seg, (meta.state, meta.image.is_some()));
+                    let live = live.get(&seg).copied().unwrap_or(0);
+                    assert_eq!(meta.rec_live, live, "rec_live of C segment {}", seg.0);
+                }
+            }
+            assert_eq!(in_use, placed, "C segments in use, and their places");
         }
 
         /// `handle` alone.
@@ -562,12 +707,17 @@ pub(crate) mod testkit {
             self.send_on(CONN, op)
         }
 
-        /// Completes the oldest I/O, then ticks. False when there is none.
-        pub fn step(&mut self) -> bool {
-            let Some(io) = self.io.pop_front() else {
-                return false;
-            };
-            let ev = match io {
+        /// What the disk holds at `offset`, as a read buffer of `len` bytes.
+        pub fn disk_buf(&self, offset: u64, len: u32) -> AlignedBuf {
+            let mut buf = AlignedBuf::zeroed(len as usize).expect("a buffer");
+            buf.as_mut_slice()
+                .copy_from_slice(&self.disk.read_at(offset, len as usize));
+            buf
+        }
+
+        /// The event that completes `io` the way the disk would.
+        pub fn complete(&mut self, io: Io) -> Event {
+            match io {
                 Io::Write { io, offset, data } => {
                     for (i, block) in data.chunks(BLOCK as usize).enumerate() {
                         let b = offset / BLOCK_U64 + i as u64;
@@ -579,10 +729,47 @@ pub(crate) mod testkit {
                     self.disk.unsynced.retain(|b| !covers.contains(b));
                     Event::SyncDone { io, result: Ok(()) }
                 }
+                Io::Read { io, offset, len } => Event::ReadDone {
+                    io,
+                    result: Ok(self.disk_buf(offset, len)),
+                },
+            }
+        }
+
+        /// Completes the oldest I/O, then ticks. False when there is none.
+        pub fn step(&mut self) -> bool {
+            self.step_at(0)
+        }
+
+        /// Completes the I/O at position `at` of the queue, then ticks. False
+        /// when there is none there.
+        pub fn step_at(&mut self, at: usize) -> bool {
+            let Some(io) = self.io.remove(at) else {
+                return false;
             };
+            let ev = self.complete(io);
             self.event(ev);
             self.tick();
             true
+        }
+
+        /// The reads in flight, in submission order: id, offset, length.
+        pub fn reads(&self) -> Vec<(IoId, u64, u32)> {
+            let reads = self.io.iter().filter_map(|io| match io {
+                Io::Read { io, offset, len } => Some((*io, *offset, *len)),
+                _ => None,
+            });
+            reads.collect()
+        }
+
+        /// Ends the read in flight at position `at` of the queue with `result`,
+        /// which the test made up, then ticks.
+        pub fn read_done_at(&mut self, at: usize, result: Result<AlignedBuf, IoError>) {
+            let Some(Io::Read { io, .. }) = self.io.remove(at) else {
+                panic!("no read at position {at} of the queue");
+            };
+            self.event(Event::ReadDone { io, result });
+            self.tick();
         }
 
         /// Ticks, then completes I/O until none is left.
@@ -613,6 +800,41 @@ pub(crate) mod testkit {
 
         pub fn next_lsn(&self) -> Lsn {
             self.shard.d0.as_ref().expect("D0 log").next_lsn()
+        }
+
+        /// Writes durable PUTs of full-size values, under the keys `fill0000`,
+        /// `fill0001`, ..., until the first D0 segment is sealed and durable,
+        /// which puts it in the new area.
+        pub fn fill_first_segment(&mut self) {
+            let unchecked = std::mem::replace(&mut self.unchecked, true);
+            let value = vec![9u8; VAL_MAX];
+            let mut i = 0;
+            while self.shard.new_area.is_empty() {
+                let key = format!("fill{i:04}");
+                assert_eq!(self.req(dput(key.as_bytes(), &value, 0)), Response::Ok);
+                i += 1;
+            }
+            self.unchecked = unchecked;
+            if !unchecked {
+                self.check();
+            }
+        }
+
+        /// Makes the records of the durable segment `seg` cold: drops its image
+        /// and takes it out of the new area, as eviction will.
+        pub fn go_cold(&mut self, seg: SegId) {
+            assert!(
+                self.shard.segs.drop_image(seg),
+                "segment {seg:?} keeps its image"
+            );
+            let ids = self.shard.new_area.ids();
+            self.shard.new_area = Fifo::new();
+            for other in ids.into_iter().filter(|&s| s != seg) {
+                self.shard.new_area.push_back(other);
+            }
+            if !self.unchecked {
+                self.check();
+            }
         }
     }
 

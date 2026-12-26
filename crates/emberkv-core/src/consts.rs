@@ -80,6 +80,9 @@ pub const RESERVE_CLEAN_SEGS: u32 = 4;
 pub const RESERVE_DELETE_SEGS: u32 = 2;
 /// Gap between the threshold accepting durable DELETE and the one accepting durable PUT.
 pub const RESERVE_PUT_SEGS: u32 = 2;
+/// Segments kept for durable PUTs above the level at which they are refused; the
+/// cache streams stop there (D-28).
+pub const RESERVE_CACHE_SEGS: u32 = 4;
 /// Fixed part of `LOW_WATER`.
 pub const LOW_WATER_MIN_SEGS: u32 = 16;
 /// Proportional part of `LOW_WATER` (percent of the SSD segments, rounded down).
@@ -159,6 +162,7 @@ mod tests {
         assert_eq!(RESERVE_CLEAN_SEGS, 4);
         assert_eq!(RESERVE_DELETE_SEGS, 2);
         assert_eq!(RESERVE_PUT_SEGS, 2);
+        assert_eq!(RESERVE_CACHE_SEGS, 4);
         assert_eq!(LOW_WATER_MIN_SEGS, 16);
         assert_eq!(LOW_WATER_PCT, 6);
         assert_eq!(LOW_WATER_SLACK, 8);

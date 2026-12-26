@@ -1,0 +1,11 @@
+# BUG-2: `format --force` deletes a new file that is locked when the old file is replaced while waiting for the lock (TOCTOU)
+
+- **Status:** FIXED
+- **Level:** BLOCKER (the reviewer proposed it because it violates `docs/architecture.md` section 17 and deletes a file held locked by another process; awaiting confirmation from the human)
+- **Found by:** the independent reviewer in `docs/reports/review-T-4.6.md` (finding 1)
+- **Symptom:** When running `emberkv-server format --force`, if while the process waits in `try_lock` on inode 1, the path `shard-000.dat` is replaced by inode 2, which another process holds with an exclusive lock, then as soon as the lock on inode 1 is released, `format --force` still deletes inode 2 and creates a new store over it, exiting with code 0.
+- **Reproduction:** `cargo test -p emberkv-server --test store force_refuses_when_the_file_is_replaced_and_locked_while_it_waits`. Before the fix, the test fails: `format --force` exits with code 0 and deletes inode 2, although inode 2 is locked.
+- **Invariant violated:** Violates the exclusive-lock requirement in `docs/architecture.md` section 17 ("`format --force` must also get the lock on the old file before it deletes it") and T-4.6 contract step 3 ("If it cannot, report that the store is in use, exit code 1, and delete nothing. Delete only once all locks are acquired."). It can delete the file of a new store that is running.
+- **Root cause:** `lock_and_remove` opens each old file, waits on `try_lock` on that file descriptor, then calls `fs::remove_file(&path)` directly, without re-checking whether the `(dev, ino)` of the locked file still matches the path `path` (unlike `lock_and_read`, which checks with `same_file`).
+- **Fix:** After `try_lock` succeeds in `lock_and_remove`, compare the `(dev, ino)` of the open file with the path `path`; if they differ, try to open and lock again from the beginning within the same `RETRY_FOR` limit. When the limit expires, report that the store is in use (`"in use"`), exit with code 1, and delete nothing. Every old file is locked and checked to match before the first file is deleted.
+- **Regression test:** `force_refuses_when_the_file_is_replaced_and_locked_while_it_waits` in `crates/emberkv-server/tests/store.rs`.

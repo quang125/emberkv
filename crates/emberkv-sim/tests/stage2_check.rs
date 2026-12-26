@@ -35,6 +35,7 @@ fn cfg(ram_segs: u32) -> ShardConfig {
         ckpt_d0_bytes: CKPT_D0_BYTES,
         ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
         ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+        no_ttl_classes: false,
     }
 }
 
@@ -368,12 +369,12 @@ fn cache_ram() -> Scenario {
     scenario("cache-ram").expect("cache-ram exists")
 }
 
-// `DEFAULT_SCENARIO` was `cache-ram` for T-2.6 and is `durable-basic` from T-3.5 (the
-// task changes it in its own commit); `cache-ram` stays a scenario, and its gate is
-// `sim-full`.
+// `DEFAULT_SCENARIO` was `cache-ram` for T-2.6, `durable-basic` from T-3.5 to T-4.3 and
+// is `cold-read` from T-4.4 (the task changes it in its own commit); `cache-ram` stays a
+// scenario, and its gate is `sim-full`.
 #[test]
 fn cache_ram_is_not_the_default_scenario_any_more() {
-    assert_eq!(DEFAULT_SCENARIO, "durable-basic");
+    assert_eq!(DEFAULT_SCENARIO, "cold-read");
     assert_eq!(cache_ram().name, "cache-ram");
 }
 
@@ -434,11 +435,11 @@ fn run_seed_runs_the_scenarios_shard() {
     };
     let cfg = sc.shard_config().expect("a shard scenario");
     for seed in 0..3 {
-        let direct = Runner::new(&sc, seed, {
+        let mut runner = Runner::new(&sc, seed, {
             let cfg = cfg.clone();
             move |now, out| Shard::open(cfg.clone(), now, out)
-        })
-        .run();
+        });
+        let direct = runner.run().map(|d| (d, runner.counts()));
         assert!(direct.is_ok(), "{direct:?}");
         assert_eq!(run_seed(&sc, seed), direct, "seed {seed}");
     }
@@ -454,8 +455,8 @@ fn cache_ram_seeds_are_deterministic() {
     let mut digests = Vec::new();
     for seed in 0..4 {
         check_seed(&sc, seed).unwrap_or_else(|f| panic!("{f:?}"));
-        let d = run_seed(&sc, seed).unwrap_or_else(|f| panic!("{f:?}"));
-        assert_eq!(run_seed(&sc, seed), Ok(d));
+        let (d, counts) = run_seed(&sc, seed).unwrap_or_else(|f| panic!("{f:?}"));
+        assert_eq!(run_seed(&sc, seed), Ok((d, counts)));
         digests.push(d);
     }
     digests.sort_unstable();

@@ -1,65 +1,65 @@
-# Chặng 1: Nền tất định
+# Stage 1: Deterministic foundation
 
-Trạng thái spec: ĐÃ DUYỆT
+Spec status: APPROVED
 
-## Mục tiêu
+## Goal
 
-Có các viên gạch dùng chung (bộ đệm căn lề, băm, checksum, kiểu cơ sở, giao diện của lõi) và một bộ mô phỏng hoàn chỉnh. Bộ mô phỏng phải chứng minh được giá trị của mình trước khi có kho thật: nó chạy một kho đồ chơi, và bắt được năm lỗi cấy vào kho đó.
+The shared building blocks (aligned buffer, hash, checksum, base types, the core's interface) and a complete simulator. The simulator must prove its worth before the real store exists: it runs a toy store, and catches the five bugs planted in that store.
 
-## Phạm vi
+## Scope
 
-- Làm: `emberkv-buf`; `emberkv-hash` (băm, checksum, `Class`, `KeyHash`, giới hạn key và value); các module `consts`, `types`, `api` của `emberkv-core`; toàn bộ khung `emberkv-sim`; bản đầy đủ của `scripts/sim.sh`.
-- Không làm: chỉ mục, segment, bất kỳ logic lưu trữ nào trong `emberkv-core`.
+- In: `emberkv-buf`; `emberkv-hash` (hash, checksum, `Class`, `KeyHash`, key and value limits); the modules `consts`, `types`, `api` of `emberkv-core`; the whole skeleton of `emberkv-sim`; the full version of `scripts/sim.sh`.
+- Out: the index, segments, any storage logic in `emberkv-core`.
 
-## Việc
+## Tasks
 
-Mười việc, làm theo số thứ tự. Hai quy ước chung cho các khối "Hợp đồng" của chặng này:
+Ten tasks, done in numeric order. Two conventions common to the "Contract" blocks of this stage:
 
-- Các kiểu giá trị nhỏ (kiểu bọc một số, enum không mang dữ liệu, `Time`, `Stream`) có `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`. `IoId`, `SegId`, `Addr` có thêm `PartialOrd`, `Ord`. `Op`, `Response`, `IoError`, `Violation` có `Debug`, `Clone`, `PartialEq`.
-- Unit test nằm trong chính file nguồn của việc. Test tích hợp nằm ở file dưới `tests/` mà việc liệt kê trong "Chạm file".
+- Small value types (a type that wraps a number, an enum that carries no data, `Time`, `Stream`) have `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`. `IoId`, `SegId`, `Addr` also have `PartialOrd`, `Ord`. `Op`, `Response`, `IoError`, `Violation` have `Debug`, `Clone`, `PartialEq`.
+- Unit tests live in the task's own source file. Integration tests live in the file under `tests/` that the task lists in "Files touched".
 
-### T-1.1 Bộ đệm căn 4096 byte
+### T-1.1 A 4096-byte aligned buffer
 
-- **Mục tiêu:** Một kiểu bộ đệm dùng được cho `O_DIRECT`, gói kín mọi `unsafe`.
-- **Đọc trước:** `architecture.md` mục 3, 4.1; `formats.md` mục 1.
-- **Chạm file:** `crates/emberkv-buf/src/lib.rs`.
-- **Hợp đồng:**
+- **Goal:** A buffer type usable with `O_DIRECT`, with all `unsafe` sealed inside it.
+- **Read first:** `architecture.md` sections 3, 4.1; `formats.md` section 1.
+- **Files touched:** `crates/emberkv-buf/src/lib.rs`.
+- **Contract:**
 
 ```rust
 pub const ALIGN: usize = 4096;
-pub struct AlignedBuf { /* riêng tư */ }
+pub struct AlignedBuf { /* private */ }
 impl AlignedBuf {
-    /// len phải lớn hơn 0 và là bội của ALIGN, ngược lại trả None.
+    /// len must be greater than 0 and a multiple of ALIGN, otherwise returns None.
     pub fn zeroed(len: usize) -> Option<AlignedBuf>;
     pub fn len(&self) -> usize;
-    pub fn is_empty(&self) -> bool;        // luôn false; đi kèm len
+    pub fn is_empty(&self) -> bool;        // always false; accompanies len
     pub fn as_slice(&self) -> &[u8];
     pub fn as_mut_slice(&mut self) -> &mut [u8];
     pub fn as_ptr(&self) -> *const u8;
     pub fn as_mut_ptr(&mut self) -> *mut u8;
 }
-impl Clone for AlignedBuf;                 // chép nội dung sang vùng nhớ mới
-impl std::fmt::Debug for AlignedBuf;       // in độ dài và 16 byte đầu
+impl Clone for AlignedBuf;                 // copies the content into a new memory region
+impl std::fmt::Debug for AlignedBuf;       // prints the length and the first 16 bytes
 ```
 
-  `ALIGN` chỉ được khai báo ở đây. Lõi định nghĩa `BLOCK` từ nó (T-1.3). Cấp phát bằng `std::alloc::alloc_zeroed` với `Layout` căn `ALIGN`. Giải phóng trong `Drop`. Mỗi khối `unsafe` có chú thích `// SAFETY:` nêu lý do.
-- **Nghiệm thu:**
-  1. Con trỏ trả về chia hết cho 4096, với các độ dài 4096, 8192, 1 048 576.
-  2. Nội dung ban đầu toàn byte 0.
-  3. `zeroed(0)` và `zeroed(100)` trả `None`.
-  4. `clone` cho nội dung bằng nhau ở địa chỉ khác nhau.
-  5. Ghi rồi đọc lại toàn bộ bộ đệm 1 MiB cho đúng dữ liệu.
-  6. Chuỗi `Debug` của một bộ đệm 1 MiB có độ dài và 16 byte đầu, và ngắn hơn 200 ký tự.
-- **Bất biến liên quan:** không có.
-- **Review:** bắt buộc (có `unsafe`).
-- **Phụ thuộc:** chặng 0.
+  `ALIGN` is declared only here. The core defines `BLOCK` from it (T-1.3). Allocation uses `std::alloc::alloc_zeroed` with a `Layout` aligned to `ALIGN`. It is freed in `Drop`. Every `unsafe` block has a `// SAFETY:` comment that states the reason.
+- **Acceptance:**
+  1. The returned pointer is divisible by 4096, for lengths 4096, 8192, 1,048,576.
+  2. The initial content is all 0 bytes.
+  3. `zeroed(0)` and `zeroed(100)` return `None`.
+  4. `clone` gives equal content at different addresses.
+  5. Writing then reading back a whole 1 MiB buffer gives the right data.
+  6. The `Debug` string of a 1 MiB buffer has the length and the first 16 bytes, and is shorter than 200 characters.
+- **Invariants:** none.
+- **Review:** required (has `unsafe`).
+- **Depends on:** stage 0.
 
-### T-1.2 Băm, checksum, `Class`, `KeyHash`, giới hạn key và value
+### T-1.2 Hash, checksum, `Class`, `KeyHash`, key and value limits
 
-- **Mục tiêu:** XXH64 và CRC32C tự viết, đối chiếu với thư viện chuẩn trong test; cùng các kiểu và hằng mà lõi, giao thức và client đều cần.
-- **Đọc trước:** `formats.md` mục 1, 2; `architecture.md` mục 2, 3.
-- **Chạm file:** `crates/emberkv-hash/src/lib.rs`, `crates/emberkv-hash/Cargo.toml`.
-- **Hợp đồng:**
+- **Goal:** XXH64 and CRC32C written in the project, checked against the standard libraries in tests; plus the types and constants that the core, the protocol and the client all need.
+- **Read first:** `formats.md` sections 1, 2; `architecture.md` sections 2, 3.
+- **Files touched:** `crates/emberkv-hash/src/lib.rs`, `crates/emberkv-hash/Cargo.toml`.
+- **Contract:**
 
 ```rust
 pub const KEY_MIN: usize = 1;
@@ -67,17 +67,17 @@ pub const KEY_MAX: usize = 255;
 pub const VAL_MAX: usize = 8192;
 
 pub fn xxh64(seed: u64, data: &[u8]) -> u64;
-/// Băm của [class_byte] ++ key mà không phải cấp phát.
+/// The hash of [class_byte] ++ key without allocating.
 pub fn key_hash(seed: u64, class_byte: u8, key: &[u8]) -> u64;
 pub fn crc32c(data: &[u8]) -> u32;
-pub struct Crc32c { /* riêng tư */ }
+pub struct Crc32c { /* private */ }
 impl Crc32c { pub fn new() -> Self; pub fn update(&mut self, data: &[u8]); pub fn finish(&self) -> u32; }
 impl Default for Crc32c;
 
 pub enum Class { Cache = 0, Durable = 1 }
 impl Class {
-    pub fn code(self) -> u8;                       // 0 hoặc 1: class_byte của băm, bit nhóm của ô và của bản ghi, trường class của giao thức
-    pub fn from_code(code: u8) -> Option<Class>;   // None với mã khác 0 và 1
+    pub fn code(self) -> u8;                       // 0 or 1: the class_byte of the hash, the class bit of the slot and of the record, the class field of the protocol
+    pub fn from_code(code: u8) -> Option<Class>;   // None for any code other than 0 and 1
 }
 
 pub struct KeyHash(pub u64);
@@ -90,31 +90,31 @@ impl KeyHash {
 }
 ```
 
-  - CRC32C dùng đa thức Castagnoli, hiện thực bằng bảng tra dạng slicing-by-8 (tám bảng 256 mục, mỗi vòng xử lý 8 byte), không dùng `unsafe`. Bộ mô phỏng tính CRC rất nhiều; bản tra từng byte chậm hơn khoảng ba lần. Cách chia bit của `KeyHash` theo `formats.md` mục 2.
-  - Mọi tên trên xuất ở gốc crate.
-  - `KEY_MIN`, `KEY_MAX`, `VAL_MAX` chỉ được khai báo ở đây. `emberkv-core` xuất lại ở `consts`; `emberkv-proto` và `emberkv-client` lấy thẳng từ crate này. `Class` và `KeyHash` cũng vậy, lõi xuất lại ở `types`.
-  - Hai thư viện đối chiếu chỉ nằm trong `[dev-dependencies]` của `emberkv-hash`: `xxhash-rust = { version = "0.8", features = ["xxh64"] }` và `crc32c = "0.6"`.
-- **Nghiệm thu:**
+  - CRC32C uses the Castagnoli polynomial, implemented with a slicing-by-16 lookup table (16 tables of 256 entries, 16 bytes processed per round; by 8 until T-4.4), without `unsafe`. The simulator computes a great deal of CRC; a byte-at-a-time lookup is about three times slower. The way `KeyHash` splits the bits follows `formats.md` section 2.
+  - Every name above is exported at the crate root.
+  - `KEY_MIN`, `KEY_MAX`, `VAL_MAX` are declared only here. `emberkv-core` re-exports them in `consts`; `emberkv-proto` and `emberkv-client` take them directly from this crate. The same holds for `Class` and `KeyHash`, which the core re-exports in `types`.
+  - The two reference libraries are only in the `[dev-dependencies]` of `emberkv-hash`: `xxhash-rust = { version = "0.8", features = ["xxh64"] }` and `crc32c = "0.6"`.
+- **Acceptance:**
   1. `crc32c(b"123456789") == 0xE3069283`.
-  2. Với 10 000 đầu vào sinh từ một bộ sinh số cố định, độ dài 0 đến 4096: `xxh64` bằng kết quả của `xxhash-rust`, và `crc32c` bằng kết quả của crate `crc32c`.
-  3. `key_hash(seed, c, key) == xxh64(seed, [c] ++ key)` với mọi độ dài key từ 1 đến 255.
-  4. `Crc32c` chia đầu vào thành các khúc tuỳ ý vẫn cho cùng kết quả với `crc32c`.
-  5. Giá trị cố định của XXH64, để băm không phụ thuộc vào thư viện đối chiếu: `xxh64(0, b"") == 0xEF46DB3751D8E999`; `xxh64(0, b"abc") == 0x44BC2CF5AD770999`; `xxh64(1, &[0, 1, …, 99]) == 0x3D19A3A2098A7023` (đầu vào là 100 byte có giá trị 0 đến 99).
-  6. `key_hash(0x1234, 0, b"k1") == 0x40638800237B57CA` và `key_hash(0x1234, 1, b"k1") == 0x60CD9CF8282E3A30`.
-  7. `KeyHash::shard` luôn nhỏ hơn `nshards`, `bucket` luôn nhỏ hơn `nbuckets`, thử với `nshards` từ 1 đến 64 và `nbuckets` không phải luỹ thừa của 2.
-  8. Với `KeyHash(0x40638800237B57CA)`: `hs() == 0x4063`, `hm() == 0x8800237B`, `tag() == 0x57CA`, `shard(8) == 2`, `shard(1) == 0`, `bucket(1000) == 531`.
-  9. `Class::from_code` của 0 và 1 cho lại đúng `code`; `from_code(2)` trả `None`.
-- **Bất biến liên quan:** không có.
-- **Review:** không cần.
-- **Phụ thuộc:** chặng 0.
+  2. With 10,000 inputs produced by a fixed number generator, lengths 0 to 4096: `xxh64` equals the result of `xxhash-rust`, and `crc32c` equals the result of the crate `crc32c`.
+  3. `key_hash(seed, c, key) == xxh64(seed, [c] ++ key)` for every key length from 1 to 255.
+  4. `Crc32c` with the input split into arbitrary chunks still gives the same result as `crc32c`.
+  5. Fixed values of XXH64, so that the hash does not depend on the reference library: `xxh64(0, b"") == 0xEF46DB3751D8E999`; `xxh64(0, b"abc") == 0x44BC2CF5AD770999`; `xxh64(1, &[0, 1, …, 99]) == 0x3D19A3A2098A7023` (the input is 100 bytes with values 0 to 99).
+  6. `key_hash(0x1234, 0, b"k1") == 0x40638800237B57CA` and `key_hash(0x1234, 1, b"k1") == 0x60CD9CF8282E3A30`.
+  7. `KeyHash::shard` is always less than `nshards`, `bucket` is always less than `nbuckets`, tested with `nshards` from 1 to 64 and an `nbuckets` that is not a power of 2.
+  8. With `KeyHash(0x40638800237B57CA)`: `hs() == 0x4063`, `hm() == 0x8800237B`, `tag() == 0x57CA`, `shard(8) == 2`, `shard(1) == 0`, `bucket(1000) == 531`.
+  9. `Class::from_code` of 0 and 1 gives back the right `code`; `from_code(2)` returns `None`.
+- **Invariants:** none.
+- **Review:** not needed.
+- **Depends on:** stage 0.
 
-### T-1.3 Hằng số và kiểu cơ sở
+### T-1.3 Constants and base types
 
-- **Mục tiêu:** Một chỗ duy nhất trong lõi cho hằng số và cho việc gói, mở địa chỉ và ô chỉ mục.
-- **Đọc trước:** `formats.md` mục 1 đến 4, 7.2, 7.3.
-- **Chạm file:** `crates/emberkv-core/src/consts.rs`, `crates/emberkv-core/src/types.rs`.
-- **Hợp đồng:**
-  - `consts.rs` khai báo mọi hằng số trong bảng ở `formats.md` mục 1, trừ bốn cái nằm ở crate đáy: `ALIGN` (ở `emberkv-buf`), và `KEY_MIN`, `KEY_MAX`, `VAL_MAX` (ở `emberkv-hash`). `BLOCK` được định nghĩa từ `ALIGN`. Ba giới hạn được xuất lại. Kiểu của các hằng còn lại do việc này chọn theo nơi dùng: độ dài và offset trong segment là `u32`, offset trong file là `u64`.
+- **Goal:** A single place in the core for constants and for packing and unpacking addresses and index slots.
+- **Read first:** `formats.md` sections 1 to 4, 7.2, 7.3.
+- **Files touched:** `crates/emberkv-core/src/consts.rs`, `crates/emberkv-core/src/types.rs`.
+- **Contract:**
+  - `consts.rs` declares every constant in the table in `formats.md` section 1, except four that live in the bottom crates: `ALIGN` (in `emberkv-buf`), and `KEY_MIN`, `KEY_MAX`, `VAL_MAX` (in `emberkv-hash`). `BLOCK` is defined from `ALIGN`. The three limits are re-exported. The types of the remaining constants are chosen by this task according to where they are used: lengths and offsets inside a segment are `u32`, offsets inside a file are `u64`.
 
 ```rust
 // consts.rs
@@ -122,7 +122,7 @@ pub const BLOCK: u32 = emberkv_buf::ALIGN as u32;
 pub use emberkv_hash::{KEY_MAX, KEY_MIN, VAL_MAX};
 ```
 
-  - `types.rs` xuất lại `Class` và `KeyHash`, và khai báo các kiểu sau:
+  - `types.rs` re-exports `Class` and `KeyHash`, and declares the following types:
 
 ```rust
 // types.rs
@@ -131,10 +131,10 @@ pub use emberkv_hash::{Class, KeyHash};
 pub struct SegId(pub u32);
 impl SegId { pub fn is_ram_only(self) -> bool; }
 
-pub struct Addr(u64);                      // 40 bit; 0 = không có
+pub struct Addr(u64);                      // 40 bits; 0 = none
 impl Addr {
     pub const NONE: Addr;
-    pub fn new(seg: SegId, offset: u32) -> Option<Addr>;   // offset bội của 8, từ 64 đến SEG_SIZE - 8
+    pub fn new(seg: SegId, offset: u32) -> Option<Addr>;   // offset a multiple of 8, from 64 to SEG_SIZE - 8
     pub fn seg(self) -> SegId;
     pub fn offset(self) -> u32;
     pub fn is_none(self) -> bool;
@@ -142,65 +142,65 @@ impl Addr {
     pub fn from_raw(raw: u64) -> Option<Addr>;
 }
 
-pub struct Slot(u64);                      // 0 = rỗng
+pub struct Slot(u64);                      // 0 = empty
 impl Slot {
     pub const EMPTY: Slot;
-    pub fn new(addr: Addr, tag: u16, class: Class, freq: u8, span: u8) -> Slot;   // freq và span trong 0..=3
+    pub fn new(addr: Addr, tag: u16, class: Class, freq: u8, span: u8) -> Slot;   // freq and span in 0..=3
     pub fn addr(self) -> Addr; pub fn tag(self) -> u16; pub fn class(self) -> Class;
     pub fn freq(self) -> u8;   pub fn span(self) -> u8; pub fn is_empty(self) -> bool;
     pub fn with_addr(self, addr: Addr, span: u8) -> Slot;
     pub fn with_freq(self, freq: u8) -> Slot;
 }
 
-pub enum Stream { D0, D1, D2, C(u8), Ckpt, RamNew, RamHot }   // mã theo formats.md mục 7.2
+pub enum Stream { D0, D1, D2, C(u8), Ckpt, RamNew, RamHot }   // codes as in formats.md section 7.2
 impl Stream {
     pub fn code(self) -> u8;
     pub fn from_code(code: u8) -> Option<Stream>;
 }
-pub fn ttl_class(remaining_s: Option<u32>) -> Option<u8>;      // None nếu dưới MIN_SSD_TTL
+pub fn ttl_class(remaining_s: Option<u32>) -> Option<u8>;      // None if below MIN_SSD_TTL
 pub fn span_of(offset: u32, total_len: u32) -> u8;
 pub type Lsn = u64;
 pub struct Time { pub mono_ns: u64, pub wall_s: u32 }
 ```
 
-  - `Stream::C(n)` chỉ hợp lệ với `n` từ 0 đến 7. `Slot::new` nhận `freq` và `span` trong 0..=3. Giá trị lớn hơn ở cả hai chỗ là lỗi lập trình (`debug_assert!`).
-  - `ttl_class` nhận hạn còn lại tính bằng giây; đối số `None` nghĩa là không có hạn.
-- **Nghiệm thu:**
-  1. Gói rồi mở `Addr` cho lại đúng (segment, offset) ở các biên: segment 0, `RAM_SEG_BASE - 1`, `RAM_SEG_BASE`, lớn nhất; offset 64 và `SEG_SIZE - 8`.
-  2. `Addr::new` trả `None` với offset lẻ, offset nhỏ hơn 64, offset từ `SEG_SIZE` trở lên.
-  3. Gói rồi mở `Slot` cho lại đúng năm trường ở mọi giá trị biên; ba bit dự trữ luôn bằng 0.
-  4. `ttl_class`: 599 cho `None`; 600 cho 0; 1799 cho 0; 1800 cho 1; 1 382 400 cho 6; không hạn cho 7.
+  - `Stream::C(n)` is valid only for `n` from 0 to 7. `Slot::new` accepts `freq` and `span` in 0..=3. A larger value in either place is a programming error (`debug_assert!`).
+  - `ttl_class` takes the remaining lifetime in seconds; the argument `None` means no expiry.
+- **Acceptance:**
+  1. Packing then unpacking an `Addr` gives back the right (segment, offset) at the boundaries: segment 0, `RAM_SEG_BASE - 1`, `RAM_SEG_BASE`, the largest; offset 64 and `SEG_SIZE - 8`.
+  2. `Addr::new` returns `None` for an odd offset, an offset less than 64, an offset of `SEG_SIZE` or more.
+  3. Packing then unpacking a `Slot` gives back exactly the five fields at every boundary value; the three reserved bits are always 0.
+  4. `ttl_class`: 599 gives `None`; 600 gives 0; 1799 gives 0; 1800 gives 1; 1,382,400 gives 6; no expiry gives 7.
   5. `span_of(4088, 8488) == 3`; `span_of(64, 40) == 0`; `span_of(4088, 16) == 1`; `span_of(4088, 8) == 0`.
-  6. `Stream::code` và `Stream::from_code` khớp `formats.md` mục 7.2 cho mọi dòng ghi; `from_code` trả `None` với mã lạ (3, 7, 17, 31, 34, 255).
-  7. Mọi hằng số của bảng ở `formats.md` mục 1 dùng được qua `consts` với đúng giá trị (một test liệt kê từng cái). `BLOCK == emberkv_buf::ALIGN as u32`.
-- **Bất biến liên quan:** INV-14.
-- **Review:** không cần.
-- **Phụ thuộc:** T-1.1, T-1.2.
+  6. `Stream::code` and `Stream::from_code` match `formats.md` section 7.2 for every stream; `from_code` returns `None` for unknown codes (3, 7, 17, 31, 34, 255).
+  7. Every constant in the table in `formats.md` section 1 is usable through `consts` with the right value (a test lists each one). `BLOCK == emberkv_buf::ALIGN as u32`.
+- **Invariants:** INV-14.
+- **Review:** not needed.
+- **Depends on:** T-1.1, T-1.2.
 
-### T-1.4 Kiểu giao tiếp của lõi
+### T-1.4 The core's interface types
 
-- **Mục tiêu:** Chốt các kiểu mà lớp điều khiển và lõi trao đổi, trước khi viết bên nào.
-- **Đọc trước:** `architecture.md` mục 4; `protocol.md` mục 3.
-- **Chạm file:** `crates/emberkv-core/src/api.rs`.
-- **Hợp đồng:** `Op`, `Event`, `Action`, `IoBuf` đúng như khối code ở `architecture.md` mục 4.1. `Time` và `Class` trong khối đó là kiểu của T-1.3 và T-1.2: `api.rs` dùng lại, không khai báo lần hai. `Shard` thuộc chặng 2. Các kiểu còn lại:
+- **Goal:** Fix the types that the control layer and the core exchange, before writing either side.
+- **Read first:** `architecture.md` section 4; `protocol.md` section 3.
+- **Files touched:** `crates/emberkv-core/src/api.rs`.
+- **Contract:** `Op`, `Event`, `Action`, `IoBuf` exactly as in the code block in `architecture.md` section 4.1. `Time` and `Class` in that block are the types of T-1.3 and T-1.2: `api.rs` reuses them and does not declare them a second time. `Shard` belongs to stage 2. The remaining types:
 
 ```rust
 pub struct IoId(pub u64);
-pub enum IoError { Os(i32), ShortRead }          // errno của hệ điều hành; đọc thiếu byte
+pub enum IoError { Os(i32), ShortRead }          // errno of the operating system; a read that returned too few bytes
 pub enum Phase { Booting, Ready, Draining, Stopped }
 
 pub struct ShardConfig {
     pub shard_id: u16,
     pub ram_segs: u32,
     pub ram_only: bool,
-    // Chỉ dùng khi ram_only = true. Kho có file lấy ba giá trị này từ superblock:
+    // Used only when ram_only = true. A store with a file takes these three values from the superblock:
     pub nshards: u16,
     pub hash_seed: u64,
     pub nbuckets: u32,
-    // Núm chỉnh của checkpoint (chặng 6). Mặc định: CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S:
+    // Checkpoint tuning knobs (stage 6). Defaults: CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S:
     pub ckpt_d0_bytes: u64,
     pub ckpt_max_interval_s: u32,
-    pub ckpt_pages_per_tick: u32,   // mặc định CKPT_PAGES_PER_TICK
+    pub ckpt_pages_per_tick: u32,   // default CKPT_PAGES_PER_TICK
 }
 
 pub trait DiskView {
@@ -208,12 +208,12 @@ pub trait DiskView {
     fn is_stable(&self, offset: u64, len: usize) -> bool;
 }
 
-/// Thứ mà lớp điều khiển chạy. Shard thật và kho đồ chơi đều hiện thực trait này.
+/// What the control layer runs. The real shard and the toy store both implement this trait.
 pub trait Machine {
     fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>);
     fn tick(&mut self, now: Time, out: &mut Vec<Action>);
     fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String>;
-    /// Bản nhẹ của check_invariants: không đọc value, không tính CRC của bản ghi (sim.md mục 6.4).
+    /// A light version of check_invariants: does not read values, does not compute the CRC of records (sim.md section 6.4).
     fn check_quick(&self, disk: &dyn DiskView) -> Result<(), String> { self.check_invariants(disk) }
     fn phase(&self) -> Phase;
 }
@@ -224,42 +224,42 @@ pub enum Response {
 }
 ```
 
-  - `Response` ứng với bảng trạng thái ở `protocol.md` mục 3, riêng `OK` tách thành `Ok`, `Value(Vec<u8>)`, `Stats(String)`.
-  - `DiskView`: `read_at` trả phần đã bền phủ bởi các lần ghi đã hoàn tất; `is_stable` cho biết cả vùng đã được fsync. `check_invariants` dùng `is_stable` cho INV-17 và INV-18.
-  - Chuỗi lỗi của `check_invariants` bắt đầu bằng ID bất biến, ví dụ `INV-7: …`.
-  - `check_quick` có bản mặc định gọi `check_invariants`. Chỉ `Shard` viết bản riêng (T-2.6).
-  - `phase` trả giai đoạn hiện tại trong vòng đời ở `architecture.md` mục 4.2. Bộ mô phỏng dùng nó để biết máy đã `Ready`.
-  - `ShardConfig` ở việc này chỉ là khai báo kiểu.
-  - `Event` và `Action` hiện thực `Debug`. `Debug` của `Op` và `Response` được viết tay: key và value in độ dài và tối đa 16 byte đầu dạng hex, văn bản của `Stats` chỉ in độ dài, để chuỗi của một `Event` hay `Action` luôn ngắn hơn 300 ký tự. Bản derive in từng byte dưới dạng số: 50 sự kiện cuối của một seed trượt sẽ dài hơn 1 MB và không ai đọc được. Có hàm `Action::digest(&self, h: &mut Crc32c)` đưa mọi trường của hành động, kể cả nội dung bộ đệm, vào một checksum. Bộ mô phỏng dùng nó để kiểm tính tất định.
-- **Nghiệm thu:**
-  1. Hai hành động giống hệt cho cùng `digest`; khác một byte trong bộ đệm cho `digest` khác.
-  2. `IoBuf::Shared` chỉ đưa đúng đoạn `[start, start + len)` vào `digest`.
-  3. Mọi kiểu công khai có chú thích tài liệu một dòng.
-  4. Một kiểu giả hiện thực `Machine` và một kiểu giả hiện thực `DiskView` dùng được qua `&dyn Machine` và `&dyn DiskView`.
-  5. Chuỗi `Debug` của một `Event::Request` mang PUT với key 255 byte và value 8 192 byte ngắn hơn 300 ký tự, và có 8 byte đầu của value. `Action::Reply` mang `Value` 8 192 byte cũng vậy.
-- **Bất biến liên quan:** INV-13, INV-14.
-- **Review:** không cần.
-- **Phụ thuộc:** T-1.1, T-1.3.
+  - `Response` corresponds to the status table in `protocol.md` section 3, except that `OK` is split into `Ok`, `Value(Vec<u8>)`, `Stats(String)`.
+  - `DiskView`: `read_at` returns the durable part covered by completed writes; `is_stable` says whether the whole area has been fsynced. `check_invariants` uses `is_stable` for INV-17 and INV-18.
+  - The error string of `check_invariants` starts with the invariant ID, for example `INV-7: …`.
+  - `check_quick` has a default version that calls `check_invariants`. Only `Shard` writes its own version (T-2.6).
+  - `phase` returns the current phase in the life cycle in `architecture.md` section 4.2. The simulator uses it to know the machine is `Ready`.
+  - `ShardConfig` in this task is only a type declaration.
+  - `Event` and `Action` implement `Debug`. The `Debug` of `Op` and `Response` is written by hand: a key and a value print the length and at most the first 16 bytes in hex, the text of `Stats` prints only the length, so that the string of any `Event` or `Action` is always shorter than 300 characters. A derived version prints each byte as a number: the last 50 events of a failed seed would be longer than 1 MB and nobody could read them. There is a function `Action::digest(&self, h: &mut Crc32c)` that feeds every field of the action, including the buffer content, into a checksum. The simulator uses it to check determinism.
+- **Acceptance:**
+  1. Two identical actions give the same `digest`; a difference of one byte in the buffer gives a different `digest`.
+  2. `IoBuf::Shared` feeds only the range `[start, start + len)` into `digest`.
+  3. Every public type has a one-line doc comment.
+  4. A fake type that implements `Machine` and a fake type that implements `DiskView` can be used through `&dyn Machine` and `&dyn DiskView`.
+  5. The `Debug` string of an `Event::Request` that carries a PUT with a 255-byte key and an 8,192-byte value is shorter than 300 characters, and has the first 8 bytes of the value. So does an `Action::Reply` that carries an 8,192-byte `Value`.
+- **Invariants:** INV-13, INV-14.
+- **Review:** not needed.
+- **Depends on:** T-1.1, T-1.3.
 
 ### T-1.5 `Rng`, `Clock`, `EventQueue`
 
-- **Mục tiêu:** Ba thành phần cơ sở của bộ mô phỏng.
-- **Đọc trước:** `sim.md` mục 1, 2.
-- **Chạm file:** `crates/emberkv-sim/src/rng.rs`, `crates/emberkv-sim/src/clock.rs`, `crates/emberkv-sim/src/queue.rs`.
-- **Hợp đồng:**
+- **Goal:** Three basic components of the simulator.
+- **Read first:** `sim.md` sections 1, 2.
+- **Files touched:** `crates/emberkv-sim/src/rng.rs`, `crates/emberkv-sim/src/clock.rs`, `crates/emberkv-sim/src/queue.rs`.
+- **Contract:**
 
 ```rust
-pub struct Rng { /* riêng tư */ }      // xoshiro256**, khởi tạo bằng splitmix64 từ seed
+pub struct Rng { /* private */ }      // xoshiro256**, initialized with splitmix64 from the seed
 impl Rng {
     pub fn new(seed: u64) -> Rng;
     pub fn next_u64(&mut self) -> u64;
-    pub fn below(&mut self, n: u64) -> u64;                 // đều trên [0, n), n > 0
-    pub fn chance(&mut self, num: u32, den: u32) -> bool;   // đúng với xác suất num/den
+    pub fn below(&mut self, n: u64) -> u64;                 // uniform on [0, n), n > 0
+    pub fn chance(&mut self, num: u32, den: u32) -> bool;   // true with probability num/den
     pub fn fill(&mut self, buf: &mut [u8]);
-    pub fn fork(&mut self) -> Rng;                          // dòng con độc lập
+    pub fn fork(&mut self) -> Rng;                          // an independent child stream
 }
 pub struct Clock { pub mono_ns: u64, pub wall_s: u32 }
-pub struct EventQueue<T> { /* riêng tư */ }   // BTreeMap<(u64 thời điểm, u64 số thứ tự), T>
+pub struct EventQueue<T> { /* private */ }   // BTreeMap<(u64 time, u64 sequence number), T>
 impl<T> EventQueue<T> {
     pub fn new() -> Self;
     pub fn push(&mut self, at_ns: u64, item: T);
@@ -271,95 +271,95 @@ impl<T> EventQueue<T> {
 impl<T> Default for EventQueue<T>;
 ```
 
-  - `Rng::new(seed)`: bốn từ trạng thái là bốn số splitmix64 liên tiếp tính từ `seed`.
-  - `Rng::below(0)` là lỗi lập trình (panic).
-  - `Rng::fork(&mut self) -> Rng`: lấy `next_u64()` làm seed cho một `Rng` mới.
-- **Nghiệm thu:**
-  1. Cùng seed cho cùng dãy số; hai seed khác nhau cho dãy khác nhau ngay trong 4 số đầu.
-  2. Trạng thái ban đầu của `Rng::new(0)` là bốn số splitmix64 liên tiếp `0xE220A8397B1DCDAF`, `0x6E789E6AA1B965F4`, `0x06C45D188009454F`, `0xF88BB8A8724C81EC`; bốn số đầu ra đầu tiên là `0x99EC5F36CB75F2B4`, `0xBF6E1F784956452A`, `0x1A5F849D4933E6E0`, `0x6AA594F1262D2D2C`. Với `Rng::new(42)` số đầu ra đầu tiên là `0x15780B2E0C2EC716`.
-  3. `below(n)` không bao giờ trả giá trị từ `n` trở lên, thử với `n` bằng 1, 2, 3, 1000 và 2^63.
-  4. Hai `Rng` cùng seed, mỗi cái `fork` một lần: hai dòng con cho cùng dãy, và dãy đó khác dãy của dòng mẹ.
-  5. Hai sự kiện cùng thời điểm ra khỏi hàng theo đúng thứ tự đưa vào.
-  6. Sự kiện ra khỏi hàng theo thời điểm không giảm, thử với 10 000 sự kiện ngẫu nhiên.
-- **Bất biến liên quan:** INV-13.
-- **Review:** không cần.
-- **Phụ thuộc:** chặng 0.
+  - `Rng::new(seed)`: the four state words are four consecutive splitmix64 numbers computed from `seed`.
+  - `Rng::below(0)` is a programming error (panic).
+  - `Rng::fork(&mut self) -> Rng`: takes `next_u64()` as the seed for a new `Rng`.
+- **Acceptance:**
+  1. The same seed gives the same sequence of numbers; two different seeds give different sequences within the first 4 numbers.
+  2. The initial state of `Rng::new(0)` is the four consecutive splitmix64 numbers `0xE220A8397B1DCDAF`, `0x6E789E6AA1B965F4`, `0x06C45D188009454F`, `0xF88BB8A8724C81EC`; the first four output numbers are `0x99EC5F36CB75F2B4`, `0xBF6E1F784956452A`, `0x1A5F849D4933E6E0`, `0x6AA594F1262D2D2C`. With `Rng::new(42)` the first output number is `0x15780B2E0C2EC716`.
+  3. `below(n)` never returns a value of `n` or more, tested with `n` equal to 1, 2, 3, 1000 and 2^63.
+  4. Two `Rng`s with the same seed, each `fork`ed once: the two child streams give the same sequence, and that sequence differs from the parent's sequence.
+  5. Two events at the same time leave the queue in the order they were pushed.
+  6. Events leave the queue at non-decreasing times, tested with 10,000 random events.
+- **Invariants:** INV-13.
+- **Review:** not needed.
+- **Depends on:** stage 0.
 
 ### T-1.6 `SimDisk`
 
-- **Mục tiêu:** Đĩa giả đúng mô tả ở `sim.md` mục 3, gồm cả bốn số phận của lần ghi chưa bền khi crash.
-- **Đọc trước:** `sim.md` mục 3, 4; `invariants.md` INV-10; `formats.md` mục 1, 8.
-- **Chạm file:** `crates/emberkv-sim/src/disk.rs`.
-- **Hợp đồng:**
+- **Goal:** A fake disk exactly as described in `sim.md` section 3, including the four fates of a write that is not yet durable when a crash happens.
+- **Read first:** `sim.md` sections 3, 4; `invariants.md` INV-10; `formats.md` sections 1, 8.
+- **Files touched:** `crates/emberkv-sim/src/disk.rs`.
+- **Contract:**
 
 ```rust
-pub struct WriteToken(u64);       // kiểu mờ
-pub struct SyncToken(u64);        // kiểu mờ
-pub struct CrashProfile { pub lose_pct: u8, pub torn_pct: u8, pub holes_pct: u8 }   // tổng không quá 100; phần còn lại: áp trọn
+pub struct WriteToken(u64);       // opaque type
+pub struct SyncToken(u64);        // opaque type
+pub struct CrashProfile { pub lose_pct: u8, pub torn_pct: u8, pub holes_pct: u8 }   // the sum is at most 100; the remainder: applied in full
 
-pub struct SimDisk { /* riêng tư */ }
+pub struct SimDisk { /* private */ }
 impl SimDisk {
-    pub fn new(size: u64) -> SimDisk;                                                          // size là bội của BLOCK; đĩa toàn byte 0
+    pub fn new(size: u64) -> SimDisk;                                                          // size is a multiple of BLOCK; the disk is all 0 bytes
     pub fn size(&self) -> u64;
-    pub fn check_range(&self, offset: u64, len: u64) -> Result<(), String>;                    // căn lề BLOCK và giới hạn file; dùng cho Read và Trim
-    pub fn submit_write(&mut self, offset: u64, data: &[u8]) -> Result<WriteToken, String>;   // kiểm căn lề, giới hạn file, và INV-10; đánh dấu vùng ngay
-    pub fn complete_write(&mut self, token: WriteToken);                                       // từ đây Read thấy dữ liệu
+    pub fn check_range(&self, offset: u64, len: u64) -> Result<(), String>;                    // BLOCK alignment and file bounds; used for Read and Trim
+    pub fn submit_write(&mut self, offset: u64, data: &[u8]) -> Result<WriteToken, String>;   // checks alignment, file bounds, and INV-10; marks the area at once
+    pub fn complete_write(&mut self, token: WriteToken);                                       // from here Read sees the data
     pub fn submit_sync(&mut self) -> SyncToken;
-    pub fn complete_sync(&mut self, token: SyncToken);                                         // làm bền mọi lần ghi đã hoàn tất trước lúc submit_sync
-    pub fn read(&self, offset: u64, len: u32) -> Vec<u8>;                                      // stable phủ bởi các lần ghi đã hoàn tất
-    pub fn trim(&mut self, offset: u64, len: u64);                                             // vùng đọc ra byte 0 và bền ngay; gỡ dấu INV-10 của vùng; không làm bền thứ gì khác
-    pub fn crash(&mut self, rng: &mut Rng, profile: &CrashProfile);                            // xem dưới
-    pub fn poke(&mut self, offset: u64, data: &[u8]);                                          // ghi thẳng vào stable, không kiểm gì; chỉ để test dựng đĩa hỏng
+    pub fn complete_sync(&mut self, token: SyncToken);                                         // makes durable every write that completed before submit_sync
+    pub fn read(&self, offset: u64, len: u32) -> Vec<u8>;                                      // stable covered by completed writes
+    pub fn trim(&mut self, offset: u64, len: u64);                                             // the area reads as 0 bytes and is durable at once; clears the INV-10 mark of the area; makes nothing else durable
+    pub fn crash(&mut self, rng: &mut Rng, profile: &CrashProfile);                            // see below
+    pub fn poke(&mut self, offset: u64, data: &[u8]);                                          // writes straight into stable, checks nothing; only for tests to build a corrupt disk
 }
 impl DiskView for SimDisk;
 ```
 
-  - `SyncToken` và `WriteToken` là kiểu mờ do việc này đặt.
-  - `submit_write`: `offset` và `data.len()` là bội của `BLOCK`, `data` khác rỗng, vùng nằm trong file. Sai một trong các điều đó: trả lỗi có chuỗi bắt đầu bằng `IO:`. Vùng chạm một khối đang mang dấu INV-10: trả lỗi có chuỗi bắt đầu bằng `INV-10:`. Khi trả lỗi, đĩa không đổi. Khi nhận, mọi khối của vùng có offset từ `SEG_BASE` được đánh dấu ngay; vùng dưới `SEG_BASE` không bao giờ bị đánh dấu.
-  - `check_range` trả lỗi có chuỗi bắt đầu bằng `IO:` khi `offset` hoặc `len` không là bội của `BLOCK`, `len` bằng 0, hoặc vùng vượt cỡ file. Bên gọi kiểm mỗi `Read` và mỗi `Trim` bằng hàm này trước khi gọi `read` hoặc `trim`.
-  - `read` và `DiskView::read_at` trả `stable` phủ bởi các lần ghi đã hoàn tất, theo thứ tự nộp. `read_at` nhận vùng bất kỳ trong file, không đòi căn lề. Cả hai hoảng loạn khi vùng vượt cỡ file.
-  - `DiskView::is_stable` trả `true` khi không lần ghi chưa bền nào (đã nộp hay đã hoàn tất) chạm vào vùng.
-  - `trim`: phần nằm trong vùng của mọi lần ghi chưa bền bị bỏ. Vùng sai căn lề hoặc ngoài file là lỗi lập trình (panic).
-  - `complete_write` và `complete_sync` với token lạ, token đã dùng, hoặc token cấp trước lần `crash` gần nhất là lỗi lập trình (panic).
-  - `crash`: duyệt các lần ghi chưa bền theo thứ tự nộp. Mỗi lần ghi nhận độc lập một số phận theo `rng` và `profile`: mất hẳn (`lose_pct`), rách phần đầu (`torn_pct`), rách lỗ chỗ (`holes_pct`), còn lại là áp trọn. Rách phần đầu áp một tiền tố có độ dài bội của 512 byte, dài từ 512 byte và ngắn hơn lần ghi. Rách lỗ chỗ xét từng khúc 512 byte, mỗi khúc được áp với xác suất một nửa. Sau đó danh sách lần ghi chưa bền rỗng, mọi `Sync` đang chờ bị bỏ, và mọi dấu INV-10 bị xoá.
-  - `poke` ghi thẳng vào `stable`: không kiểm căn lề, không kiểm và không đặt dấu INV-10, không qua danh sách lần ghi chưa bền. Chỉ test dùng nó, để dựng một đĩa có byte hỏng. Vùng vượt cỡ file là lỗi lập trình (panic).
-  - Đĩa lưu thưa theo khối bằng `BTreeMap`: vùng chưa ghi đọc ra byte 0 và không tốn bộ nhớ. Được gộp các lần ghi đã hoàn tất thành một lớp phủ theo khối như `sim.md` mục 3 cho phép.
-- **Nghiệm thu:**
-  1. Lần ghi đã nộp mà chưa hoàn tất: `read` thấy dữ liệu cũ. Sau `complete_write`: thấy dữ liệu mới.
-  2. Ghi đã hoàn tất mà chưa sync, rồi `crash` với `lose_pct = 100`: thấy dữ liệu cũ.
-  3. Ghi, `submit_sync`, ghi lần hai, `complete_sync`, rồi `crash` với `lose_pct = 100`: lần ghi đầu còn, lần ghi hai mất.
-  4. `crash` với `torn_pct = 100`: phần được áp là một tiền tố có độ dài bội của 512, dài từ 512 byte, ngắn hơn lần ghi.
-  5. `crash` với `holes_pct = 100`: mỗi khúc 512 byte hoặc mang trọn dữ liệu mới, hoặc giữ trọn dữ liệu cũ. Qua 100 seed có ít nhất một kết quả không phải là tiền tố.
-  6. Lần ghi đã nộp mà chưa hoàn tất cũng nhận số phận: `crash` với cả ba số bằng 0 thì sau đó `read` thấy dữ liệu mới.
-  7. `submit_write` sai căn lề hoặc vượt cỡ file trả lỗi bắt đầu bằng `IO:`. `check_range` cũng vậy.
-  8. INV-10: nộp ghi lần hai vào một khối đã nộp, ở offset từ `SEG_BASE`, trả lỗi bắt đầu bằng `INV-10:`. Cùng việc đó ở offset dưới `SEG_BASE` thì được nhận. Sau `trim` vùng đó thì ghi lại được. Sau `crash` thì ghi lại được.
-  9. `trim`: vùng đọc ra byte 0 ngay; sau `crash` với `lose_pct = 100` vẫn là byte 0. Một lần ghi khác đã hoàn tất mà chưa sync, nằm ngoài vùng, vẫn mất ở lần `crash` đó.
-  10. `is_stable` trả `false` cho vùng có lần ghi chưa bền chạm tới, `true` sau `complete_sync` phủ lần ghi đó, và `true` cho vùng vừa `trim`.
-  11. Cùng seed, cùng chuỗi thao tác cho cùng nội dung đĩa sau crash.
-  12. `poke` lên một khối đã bền, ở offset từ `SEG_BASE`: `read` thấy byte mới ngay, `is_stable` vẫn `true`, và lần `crash` sau đó không đổi chúng.
-- **Bất biến liên quan:** INV-10, INV-13.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-1.1, T-1.4, T-1.5.
+  - `SyncToken` and `WriteToken` are opaque types defined by this task.
+  - `submit_write`: `offset` and `data.len()` are multiples of `BLOCK`, `data` is non-empty, the area is inside the file. If any of these is wrong: it returns an error whose string starts with `IO:`. If the area touches a block that carries an INV-10 mark: it returns an error whose string starts with `INV-10:`. When it returns an error, the disk does not change. When it accepts, every block of the area with an offset from `SEG_BASE` on is marked at once; an area below `SEG_BASE` is never marked.
+  - `check_range` returns an error whose string starts with `IO:` when `offset` or `len` is not a multiple of `BLOCK`, `len` is 0, or the area exceeds the file size. The caller checks every `Read` and every `Trim` with this function before calling `read` or `trim`.
+  - `read` and `DiskView::read_at` return `stable` covered by completed writes, in submission order. `read_at` accepts any area in the file and does not require alignment. Both panic when the area exceeds the file size.
+  - `DiskView::is_stable` returns `true` when no write that is not yet durable (submitted or completed) touches the area.
+  - `trim`: the part of every not-yet-durable write that lies inside the area is dropped. An area that is misaligned or outside the file is a programming error (panic).
+  - `complete_write` and `complete_sync` with an unknown token, a token already used, or a token issued before the most recent `crash` are programming errors (panic).
+  - `crash`: walks the not-yet-durable writes in submission order. Each write independently receives one fate according to `rng` and `profile`: lost entirely (`lose_pct`), torn at the head (`torn_pct`), torn in patches (`holes_pct`), and otherwise applied in full. A head tear applies a prefix whose length is a multiple of 512 bytes, at least 512 bytes long and shorter than the write. A patch tear considers each 512-byte chunk, and each chunk is applied with probability one half. After that the list of not-yet-durable writes is empty, every pending `Sync` is dropped, and every INV-10 mark is cleared.
+  - `poke` writes straight into `stable`: no alignment check, no check and no setting of an INV-10 mark, and it does not go through the list of not-yet-durable writes. Only tests use it, to build a disk that has corrupt bytes. An area exceeding the file size is a programming error (panic).
+  - The disk is stored sparsely by block with a `BTreeMap`: an area never written reads as 0 bytes and costs no memory. Completed writes may be merged into one overlay per block, as `sim.md` section 3 allows.
+- **Acceptance:**
+  1. A write that is submitted but not completed: `read` sees the old data. After `complete_write`: it sees the new data.
+  2. A write that is completed but not synced, then `crash` with `lose_pct = 100`: it sees the old data.
+  3. Write, `submit_sync`, a second write, `complete_sync`, then `crash` with `lose_pct = 100`: the first write remains, the second is lost.
+  4. `crash` with `torn_pct = 100`: the part applied is a prefix whose length is a multiple of 512, at least 512 bytes, shorter than the write.
+  5. `crash` with `holes_pct = 100`: each 512-byte chunk either carries all the new data or keeps all the old data. Over 100 seeds there is at least one result that is not a prefix.
+  6. A write that is submitted but not completed also receives a fate: `crash` with all three numbers equal to 0, after which `read` sees the new data.
+  7. `submit_write` that is misaligned or exceeds the file size returns an error that starts with `IO:`. So does `check_range`.
+  8. INV-10: submitting a second write into a block that was already submitted, at an offset from `SEG_BASE` on, returns an error that starts with `INV-10:`. The same action at an offset below `SEG_BASE` is accepted. After `trim` of that area it can be written again. After `crash` it can be written again.
+  9. `trim`: the area reads as 0 bytes at once; after `crash` with `lose_pct = 100` it is still 0 bytes. Another write that is completed but not synced, outside the area, is still lost at that `crash`.
+  10. `is_stable` returns `false` for an area that a not-yet-durable write touches, `true` after a `complete_sync` that covers that write, and `true` for an area just `trim`med.
+  11. The same seed and the same sequence of operations give the same disk content after a crash.
+  12. `poke` on a block that is already durable, at an offset from `SEG_BASE` on: `read` sees the new bytes at once, `is_stable` is still `true`, and a `crash` after that does not change them.
+- **Invariants:** INV-10, INV-13.
+- **Review:** required.
+- **Depends on:** T-1.1, T-1.4, T-1.5.
 
-### T-1.7 `Model` và `Checker`
+### T-1.7 `Model` and `Checker`
 
-- **Mục tiêu:** Mô hình tham chiếu và các quy tắc kiểm ở `sim.md` mục 6.
-- **Đọc trước:** `sim.md` mục 5, 6; `invariants.md` nhóm A.
-- **Chạm file:** `crates/emberkv-sim/src/model.rs`, `crates/emberkv-sim/src/checker.rs`.
-- **Hợp đồng:**
+- **Goal:** The reference model and the checking rules in `sim.md` section 6.
+- **Read first:** `sim.md` sections 5, 6; `invariants.md` group A.
+- **Files touched:** `crates/emberkv-sim/src/model.rs`, `crates/emberkv-sim/src/checker.rs`.
+- **Contract:**
 
 ```rust
 // model.rs
 pub struct ModelConfig { pub read_faults: bool }
-pub struct Violation { pub inv: &'static str, pub detail: String }       // inv ví dụ "INV-3"
+pub struct Violation { pub inv: &'static str, pub detail: String }       // inv for example "INV-3"
 
-pub struct Model { /* riêng tư */ }
+pub struct Model { /* private */ }
 impl Model {
     pub fn new(cfg: ModelConfig) -> Model;
-    pub fn on_send(&mut self, req_no: u64, op: &Op, now: Time, phase: Phase, bad: bool);   // theo thứ tự tới máy
+    pub fn on_send(&mut self, req_no: u64, op: &Op, now: Time, phase: Phase, bad: bool);   // in order of arrival at the machine
     pub fn on_reply(&mut self, req_no: u64, resp: &Response, now: Time) -> Result<(), Violation>;
-    pub fn on_no_reply(&mut self, req_no: u64);                          // kết nối của request đã đóng: sẽ không có trả lời
-    pub fn on_crash(&mut self);                                          // nhóm cache về rỗng; lệnh ghi đang ở "đã gửi" thành "không rõ"; thôi chờ mọi trả lời
+    pub fn on_no_reply(&mut self, req_no: u64);                          // the request's connection has closed: there will be no reply
+    pub fn on_crash(&mut self);                                          // the cache class goes back to empty; a write in state "sent" becomes "unknown"; stop waiting for any reply
     pub fn on_clean_restart(&mut self);
     pub fn observe_after_restart(&mut self, class: Class, key: &[u8], resp: &Response, now: Time) -> Result<(), Violation>;
     pub fn unanswered(&self) -> Vec<u64>;
@@ -368,7 +368,7 @@ impl Model {
 // checker.rs
 pub const CHECK_EVERY: u32 = 64;
 pub const CHECK_FULL_EVERY: u32 = 4096;
-pub struct Checker { /* riêng tư */ }
+pub struct Checker { /* private */ }
 impl Checker {
     pub fn new(model: Model, check_every: u32) -> Checker;
     pub fn on_request(&mut self, conn: u64, req_id: u32, op: &Op, now: Time, phase: Phase, bad: bool);
@@ -383,216 +383,216 @@ impl Checker {
 }
 ```
 
-  - `Model` hiện thực đúng `sim.md` mục 6, 6.1, 6.2, 6.3, 6.6 và 6.7: ba trạng thái của lệnh ghi, tập ứng viên, bảng xét value theo thứ tự, cách chốt theo quan sát, bảng mã lỗi.
-  - Value do workload sinh ra mang số thứ tự của lệnh PUT trong 8 byte đầu. `Model` dùng số đó để biết một trả lời ứng với lệnh ghi nào, rồi so trọn value. `Model` giữ độ dài và CRC32C của value, không giữ cả value: một seed dài ghi hàng trăm MB, và nhiều tiến trình chạy cùng lúc.
-  - `on_send`: `req_no` tăng dần theo thứ tự tới máy. `now` là lúc request tới, dùng để tính hạn. `phase` là `Machine::phase()` đọc ngay trước khi đưa request vào máy. `bad` đúng khi workload cố ý gửi lệnh sai.
-  - `on_reply`: `now` là lúc `Reply` được phát, dùng để xét hết hạn.
-  - `ModelConfig::read_faults` ghi nhận kịch bản có tiêm lỗi đọc hay không. Nó không đổi quy tắc nào: `ERR_CORRUPT` luôn là vi phạm.
-  - `observe_after_restart` kiểm theo `sim.md` mục 6.2 nếu lần gọi gần nhất là `on_crash`, theo mục 6.3 nếu là `on_clean_restart`.
-  - `Checker` giữ `Model` và ánh xạ (`conn`, `req_id`) sang `req_no`. `on_conn_closed` gọi `Model::on_no_reply` cho mọi request chưa có trả lời của kết nối đó. `on_reply` cho một cặp (`conn`, `req_id`) không đang chờ trên một kết nối còn mở trả `INV-22`; cho request của kết nối đã đóng thì bỏ qua. `on_crash` và `on_clean_restart` coi mọi kết nối là đã đóng rồi gọi hàm cùng tên của `Model`.
-  - `after_step` đếm bước. Ở bước là bội của `CHECK_FULL_EVERY` nó gọi `m.check_invariants(disk)`; nếu không, ở bước là bội của `check_every` nó gọi `m.check_quick(disk)` (`sim.md` mục 6.4). `check_now` gọi ngay `m.check_invariants(disk)`. Cả hai bỏ qua khi `m.phase()` là `Booting` hoặc `Stopped`. Chuỗi lỗi `INV-n: …` thành `Violation` có `inv` là ID đó (tra trong bảng 24 ID); chuỗi không bắt đầu bằng một ID đã biết thành `inv = "INV-?"`.
-- **Nghiệm thu:** mỗi dòng là một unit test đưa vào `Model` hoặc `Checker` một chuỗi sự kiện viết tay.
-  1. GET sau PUT trả đúng value: không vi phạm.
-  2. GET trả value của lệnh PUT cũ hơn: `INV-3`.
-  3. GET trả value có chữ ký của key khác: `INV-2`. Value có chữ ký đúng mà phần còn lại sai một byte: `INV-2`.
-  4. PUT với `ttl_s = 10` gửi lúc `wall_s = 1000`. GET được trả value lúc 1009: không vi phạm. Lúc 1010: `INV-5`.
-  5. Nhóm cache trả `NOT_FOUND` cho key vừa PUT: không vi phạm. Nhóm bền làm vậy: `INV-3`.
-  6. Sau crash, key bền về bản cũ hơn bản đã xác nhận: `INV-1`. Về bản đã gửi nhưng chưa xác nhận: không vi phạm, và mô hình nhận bản đó làm hiện tại.
-  7. Sau crash, key cache trả value: `INV-4`. Sau khi quan sát xong, một GET trả value của lệnh PUT nhóm cache tới trước lần crash đó: `INV-4`.
-  8. Sau tắt êm, key bền khác mô hình: `INV-1`. Key cache trả bản cũ: `INV-3`.
-  9. Một request có hai trả lời: `INV-22`. `unanswered` liệt kê đúng request chưa có trả lời.
-  10. `ERR_CORRUPT` cho bất kỳ lệnh nào: `INV-23`, cả khi `read_faults = true`.
-  11. PUT nhận `ERR_FULL`, rồi GET trả value của lệnh PUT đứng trước nó: không vi phạm. GET trả value của chính lệnh bị từ chối: `INV-6`.
-  12. GET trả value của một lệnh PUT tới sau nó: `INV-6`.
-  13. Sau crash, key bền mang value của một lệnh đã nhận mã lỗi: `INV-6`.
-  14. Lệnh ghi không có trả lời vì kết nối đóng: GET kế tiếp được trả value của nó hoặc của lệnh đứng trước. Đã thấy value của lệnh đứng trước rồi lại thấy value của nó: `INV-6`. Đã thấy value của nó rồi lại thấy value của lệnh đứng trước: `INV-3`.
-  15. `ERR_NOT_READY` cho request gửi khi `phase` là `Booting`: không vi phạm; khi là `Ready`: `INV-23`. `ERR_SHUTTING_DOWN` cho request gửi khi `Draining`: không vi phạm; khi `Ready`: `INV-23`.
-  16. `ERR_FULL` cho PUT và cho DELETE nhóm bền: không vi phạm. Cho GET hoặc cho DELETE nhóm cache: `INV-23`.
-  17. `ERR_BAD_REQUEST`, `ERR_TOO_LARGE`, `ERR_WRONG_SHARD` cho lệnh có `bad = true`: không vi phạm. Cho lệnh có `bad = false`: `INV-23`.
-  18. `NOT_FOUND` cho một lệnh PUT: `INV-23`.
-  19. `Checker::after_step` với một máy giả đếm số lần bị gọi: với bản mặc định của `check_quick`, `check_invariants` được gọi đúng một lần sau mỗi `check_every` bước, và không được gọi khi máy giả ở `Booting`. Một máy giả có `check_quick` riêng, chạy 8 192 bước với `check_every = 64`: `check_quick` được gọi 126 lần, `check_invariants` 2 lần. Máy giả trả `Err("INV-7: x")` thành `Violation` có `inv == "INV-7"`.
-  20. `Checker::on_reply` cho một (`conn`, `req_id`) chưa từng gửi: `INV-22`. Sau `on_conn_closed`, request chưa có trả lời của kết nối đó không còn trong `unanswered`.
-- **Bất biến liên quan:** INV-1 đến INV-6, INV-22, INV-23.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-1.4.
+  - `Model` implements exactly `sim.md` sections 6, 6.1, 6.2, 6.3, 6.6 and 6.7: the three states of a write, the set of candidates, the table of values considered in order, the way of settling by observation, the table of error codes.
+  - A value produced by the workload carries the sequence number of the PUT command in its first 8 bytes. `Model` uses that number to know which write a reply corresponds to, and then compares the whole value. `Model` keeps the length and the CRC32C of the value, not the whole value: one long seed writes hundreds of MB, and many processes run at the same time.
+  - `on_send`: `req_no` increases in the order of arrival at the machine. `now` is the time the request arrived, used to compute expiry. `phase` is `Machine::phase()` read just before the request is fed into the machine. `bad` is true when the workload deliberately sent a wrong command.
+  - `on_reply`: `now` is the time the `Reply` was emitted, used to judge expiry.
+  - `ModelConfig::read_faults` records whether the scenario injects read faults. It changes no rule: `ERR_CORRUPT` is always a violation.
+  - `observe_after_restart` checks by `sim.md` section 6.2 if the most recent call was `on_crash`, and by section 6.3 if it was `on_clean_restart`.
+  - `Checker` holds the `Model` and the mapping from (`conn`, `req_id`) to `req_no`. `on_conn_closed` calls `Model::on_no_reply` for every request of that connection that has no reply yet. `on_reply` for a (`conn`, `req_id`) pair that is not pending on a connection that is still open returns `INV-22`; for a request of a connection that has closed it is ignored. `on_crash` and `on_clean_restart` treat every connection as closed and then call the function of the same name in `Model`.
+  - `after_step` counts steps. At a step that is a multiple of `CHECK_FULL_EVERY` it calls `m.check_invariants(disk)`; otherwise, at a step that is a multiple of `check_every` it calls `m.check_quick(disk)` (`sim.md` section 6.4). `check_now` calls `m.check_invariants(disk)` at once. Both skip when `m.phase()` is `Booting` or `Stopped`. An error string `INV-n: …` becomes a `Violation` whose `inv` is that ID (looked up in the table of 24 IDs); a string that does not start with a known ID becomes `inv = "INV-?"`.
+- **Acceptance:** each line is a unit test that feeds `Model` or `Checker` a hand-written sequence of events.
+  1. GET after PUT returns the right value: no violation.
+  2. GET returns the value of an older PUT command: `INV-3`.
+  3. GET returns a value that has the signature of another key: `INV-2`. A value with the right signature but the rest wrong by one byte: `INV-2`.
+  4. A PUT with `ttl_s = 10` sent at `wall_s = 1000`. A GET that returns the value at 1009: no violation. At 1010: `INV-5`.
+  5. The cache class returns `NOT_FOUND` for a key just PUT: no violation. The durable class does so: `INV-3`.
+  6. After a crash, a durable key goes back to a version older than the acknowledged one: `INV-1`. Goes back to a version that was sent but not acknowledged: no violation, and the model accepts that version as current.
+  7. After a crash, a cache key returns a value: `INV-4`. After the observation is finished, a GET returns the value of a cache-class PUT command that arrived before that crash: `INV-4`.
+  8. After a graceful shutdown, a durable key that differs from the model: `INV-1`. A cache key that returns an old version: `INV-3`.
+  9. A request with two replies: `INV-22`. `unanswered` lists exactly the requests that have no reply.
+  10. `ERR_CORRUPT` for any command: `INV-23`, even when `read_faults = true`.
+  11. A PUT gets `ERR_FULL`, then a GET returns the value of the PUT command before it: no violation. A GET that returns the value of the rejected command itself: `INV-6`.
+  12. A GET returns the value of a PUT command that arrived after it: `INV-6`.
+  13. After a crash, a durable key carries the value of a command that received an error code: `INV-6`.
+  14. A write has no reply because its connection closed: the next GET may return its value or that of the command before it. Having seen the value of the earlier command and then seeing its value: `INV-6`. Having seen its value and then seeing the value of the earlier command: `INV-3`.
+  15. `ERR_NOT_READY` for a request sent when `phase` is `Booting`: no violation; when it is `Ready`: `INV-23`. `ERR_SHUTTING_DOWN` for a request sent when `Draining`: no violation; when `Ready`: `INV-23`.
+  16. `ERR_FULL` for PUT and for durable-class DELETE: no violation. For GET or for cache-class DELETE: `INV-23`.
+  17. `ERR_BAD_REQUEST`, `ERR_TOO_LARGE`, `ERR_WRONG_SHARD` for a command with `bad = true`: no violation. For a command with `bad = false`: `INV-23`.
+  18. `NOT_FOUND` for a PUT command: `INV-23`.
+  19. `Checker::after_step` with a fake machine that counts how many times it is called: with the default version of `check_quick`, `check_invariants` is called exactly once after every `check_every` steps, and is not called when the fake machine is `Booting`. A fake machine that has its own `check_quick`, running 8,192 steps with `check_every = 64`: `check_quick` is called 126 times, `check_invariants` 2 times. A fake machine that returns `Err("INV-7: x")` becomes a `Violation` with `inv == "INV-7"`.
+  20. `Checker::on_reply` for a (`conn`, `req_id`) that was never sent: `INV-22`. After `on_conn_closed`, the requests of that connection that have no reply are no longer in `unanswered`.
+- **Invariants:** INV-1 to INV-6, INV-22, INV-23.
+- **Review:** required.
+- **Depends on:** T-1.4.
 
-### T-1.8 `Workload`, kịch bản, `Runner` chưa có crash, `Harness`, kiểm tất định
+### T-1.8 `Workload`, scenarios, `Runner` without crashes, `Harness`, determinism check
 
-- **Mục tiêu:** Vòng lặp của bộ mô phỏng chạy được với một máy không lỗi, và cho cùng kết quả ở hai lần chạy cùng seed.
-- **Đọc trước:** `sim.md` mục 1, 2, 5, 6 (đoạn mở đầu), 6.4 đến 6.6, 8.
-- **Chạm file:** `crates/emberkv-sim/src/workload.rs`, `crates/emberkv-sim/src/scenario.rs`, `crates/emberkv-sim/src/runner.rs`, `crates/emberkv-sim/src/harness.rs`, `crates/emberkv-sim/src/toy.rs`, `crates/emberkv-sim/tests/toy.rs`.
-- **Hợp đồng:**
+- **Goal:** The simulator loop runs with a machine that has no faults, and gives the same result on two runs with the same seed.
+- **Read first:** `sim.md` sections 1, 2, 5, 6 (the opening paragraph), 6.4 to 6.6, 8.
+- **Files touched:** `crates/emberkv-sim/src/workload.rs`, `crates/emberkv-sim/src/scenario.rs`, `crates/emberkv-sim/src/runner.rs`, `crates/emberkv-sim/src/harness.rs`, `crates/emberkv-sim/src/toy.rs`, `crates/emberkv-sim/tests/toy.rs`.
+- **Contract:**
 
 ```rust
 // scenario.rs
 pub const DEFAULT_SCENARIO: &str = "toy";
 pub struct Scenario {
     pub name: &'static str,
-    pub steps: u32,              // số bước của một seed
-    /* tham số của workload, của đĩa và của lỗi được tiêm: do việc này đặt, các việc sau thêm dần */
+    pub steps: u32,              // number of steps of one seed
+    /* parameters of the workload, of the disk and of the injected faults: set by this task, later tasks add to them */
 }
 pub fn scenario(name: &str) -> Option<Scenario>;
 pub fn scenario_names() -> Vec<&'static str>;
 
 // workload.rs
 pub enum WorkItem {
-    Request { conn: u64, req_id: u32, op: Op, bad: bool },   // bad: lệnh cố ý sai (sim.md mục 6.7)
+    Request { conn: u64, req_id: u32, op: Op, bad: bool },   // bad: a deliberately wrong command (sim.md section 6.7)
     CloseConn { conn: u64 },
 }
-pub struct Workload { /* riêng tư */ }
+pub struct Workload { /* private */ }
 impl Workload {
     pub fn new(sc: &Scenario, rng: Rng) -> Workload;
-    pub fn next_item(&mut self) -> (u64, WorkItem);       // quãng chờ (nano giây ảo) kể từ việc trước, và việc kế tiếp
-    pub fn keys(&self, class: Class) -> Vec<Vec<u8>>;     // mọi key của một nhóm
-    pub fn reset_conns(&mut self);                        // sau crash hoặc tắt êm: mọi kết nối cũ coi như đã đóng
+    pub fn next_item(&mut self) -> (u64, WorkItem);       // the wait (virtual nanoseconds) since the previous item, and the next item
+    pub fn keys(&self, class: Class) -> Vec<Vec<u8>>;     // every key of one class
+    pub fn reset_conns(&mut self);                        // after a crash or graceful shutdown: every old connection counts as closed
 }
 
 // runner.rs
 pub struct Failure { pub seed: u64, pub scenario: String, pub step: u64, pub violation: Violation, pub trace: Vec<String> }
-pub struct Runner<M: Machine> { /* riêng tư */ }
+pub struct Runner<M: Machine> { /* private */ }
 impl<M: Machine> Runner<M> {
     pub fn new(sc: &Scenario, seed: u64, open: impl FnMut(Time, &mut Vec<Action>) -> M + 'static) -> Self;
-    pub fn run(&mut self) -> Result<u32, Failure>;        // chạy hết số bước của kịch bản; trả digest
+    pub fn run(&mut self) -> Result<u32, Failure>;        // runs all the steps of the scenario; returns the digest
 }
-pub fn run_seed(sc: &Scenario, seed: u64) -> Result<u32, Failure>;     // dựng máy theo kịch bản rồi chạy một lần
-pub fn check_seed(sc: &Scenario, seed: u64) -> Result<(), Failure>;    // chạy hai lần; digest khác nhau là Failure với INV-13
+pub fn run_seed(sc: &Scenario, seed: u64) -> Result<u32, Failure>;     // builds the machine according to the scenario, then runs once
+pub fn check_seed(sc: &Scenario, seed: u64) -> Result<(), Failure>;    // runs twice; different digests are a Failure with INV-13
 
 // toy.rs
 pub enum ToyBug { None, StaleRead, WrongKey, AckBeforeSync, IgnoreTtl, NonDeterministic }
 pub struct ToyConfig { pub bug: ToyBug, pub seed: u64, pub disk_bytes: u64 }
-pub struct ToyStore { /* riêng tư */ }
+pub struct ToyStore { /* private */ }
 impl ToyStore { pub fn open(cfg: ToyConfig, now: Time, out: &mut Vec<Action>) -> ToyStore; }
 impl Machine for ToyStore;
 ```
 
-  `Harness` (ở `crates/emberkv-sim/src/harness.rs`):
+  `Harness` (in `crates/emberkv-sim/src/harness.rs`):
 
 ```rust
-/// Chạy một máy với đĩa giả, không có workload. Dùng cho test ở crates/emberkv-sim/tests/.
-pub struct Harness<M: Machine> { pub machine: M, pub disk: SimDisk, pub clock: Clock /* và phần riêng tư */ }
+/// Runs a machine with a fake disk, with no workload. Used for tests in crates/emberkv-sim/tests/.
+pub struct Harness<M: Machine> { pub machine: M, pub disk: SimDisk, pub clock: Clock /* and a private part */ }
 impl<M: Machine> Harness<M> {
     pub fn new(disk: SimDisk, clock: Clock, open: impl FnOnce(Time, &mut Vec<Action>) -> M) -> Self;
-    pub fn request(&mut self, conn: u64, req_id: u32, op: Op);       // đưa vào máy rồi thực hiện các hành động phát ra
-    pub fn step(&mut self) -> bool;                                  // hoàn tất I/O đang chờ lâu nhất rồi gọi tick; false nếu không còn I/O
-    pub fn run_until_idle(&mut self);                                // lặp step tới khi không còn I/O và không còn WakeAt
+    pub fn request(&mut self, conn: u64, req_id: u32, op: Op);       // feeds it into the machine, then performs the actions it emits
+    pub fn step(&mut self) -> bool;                                  // completes the longest-pending I/O, then calls tick; false if no I/O is left
+    pub fn run_until_idle(&mut self);                                // repeats step until no I/O and no WakeAt is left
     pub fn take_replies(&mut self) -> Vec<(u64, u32, Response)>;
-    pub fn action_log(&self) -> &[String];                           // Debug của mọi hành động, theo thứ tự phát
-    pub fn crash(self, rng: &mut Rng, profile: &CrashProfile) -> SimDisk;   // bỏ máy, trả đĩa sau crash
+    pub fn action_log(&self) -> &[String];                           // the Debug of every action, in the order emitted
+    pub fn crash(self, rng: &mut Rng, profile: &CrashProfile) -> SimDisk;   // drops the machine, returns the disk after the crash
 }
 ```
 
-  - **Kịch bản.** `scenario` tra theo tên. Việc này tạo kịch bản `toy` và đặt `DEFAULT_SCENARIO` là `toy`. Ở việc này `toy` có cả hai nhóm key, có đóng và mở kết nối, chưa có crash.
-  - **`Workload`** theo `sim.md` mục 5: tập key nhỏ, nhiều kết nối ảo, value mang chữ ký, `req_id` tăng dần trên từng kết nối, đóng và mở kết nối theo xác suất của kịch bản. Nó cũng mang bảng key của chế độ ép trùng tag: `hash_seed` cố định, `nbuckets = 64`, cho cả hai nhóm key, sinh bằng một test có `#[ignore]` rồi chép vào `workload.rs` dưới dạng hằng. Kịch bản dùng `nbuckets` khác thì việc tạo kịch bản đó sinh thêm bảng theo cùng cách.
-  - **`Runner`** hiện thực vòng lặp ở `sim.md` mục 2, trừ phần gây crash ở bước 6 (T-1.9). Nó tự tạo `SimDisk` theo cỡ đĩa của kịch bản, một `Checker` với `check_every` của kịch bản (mặc định `CHECK_EVERY`), và một `Workload`. Từ `Rng::new(seed)` nó `fork` các dòng con theo một thứ tự cố định (workload, độ trễ đĩa, lỗi được tiêm). Máy được mở bằng hàm `open`; request chỉ được đưa vào sau khi `phase()` trả `Phase::Ready`.
-  - Đồng hồ của `Runner`: `mono_ns` bắt đầu từ 0 và bằng thời điểm của sự kiện đang xử lý. `wall_s` bằng một mốc đầu cố định (do việc này chọn) cộng số giây tròn của `mono_ns` cộng tổng các quãng nhảy.
-  - `SimDisk` từ chối một lệnh thì lần chạy trượt: chuỗi lỗi bắt đầu bằng `INV-10:` cho `inv` là `INV-10`; chuỗi bắt đầu bằng `IO:` cho nhãn `IO`.
-  - Mỗi hành động được đưa vào một `Crc32c` bằng `Action::digest`, theo thứ tự phát ra. Giá trị cuối là `digest` của lần chạy.
-  - Cuối lần chạy, `Runner` kiểm đủ trả lời theo `sim.md` mục 6.6.
-  - `Failure::violation.inv` là ID bất biến, hoặc một trong ba nhãn ở `sim.md` mục 7: `FATAL` (máy phát `Fatal` ngoài lúc mở lại), `IO`, `PANIC`. `trace` là `Debug` của 50 sự kiện cuối. `Runner` chỉ đổi sự kiện ra chuỗi khi lần chạy trượt; trong lúc chạy nó giữ 50 sự kiện cuối ở dạng gọn (loại, kết nối, số request, nhóm, key, độ dài và 16 byte đầu của value).
-  - `run_seed` dựng máy theo tên kịch bản: mọi kịch bản `toy` và `toy-*` dùng `ToyStore`, với `ToyConfig::seed` bằng seed của lần chạy và `disk_bytes` bằng cỡ đĩa của kịch bản.
-  - **`Harness`.** `request` và `step` mỗi lần là một vòng `handle`, `tick`, thực hiện hành động, như bước 2 đến 5 ở `sim.md` mục 2. I/O hoàn tất theo đúng thứ tự nộp, không có độ trễ ngẫu nhiên và không có lỗi được tiêm. `run_until_idle` khi hết I/O mà còn `WakeAt` thì đưa `clock` tới mốc sớm nhất rồi gọi `tick`. `Harness` hoảng loạn với thông báo của `SimDisk` khi một lệnh I/O bị từ chối. `Fatal` và `Stopped` chỉ được ghi vào `action_log`.
-  - **`ToyStore`** là máy để chạy vòng lặp trước khi có shard thật:
-    - Hai `BTreeMap` trong bộ nhớ, mỗi nhóm key một cái.
-    - Request được xử lý tuần tự theo thứ tự tới. Trong lúc một lệnh bền chờ đĩa, mọi request tới sau xếp hàng. Nhờ vậy lúc nào cũng có nhiều nhất một `Write` chưa bền.
-    - GET và lệnh nhóm cache được trả lời ngay khi tới lượt.
-    - PUT và DELETE nhóm bền: mã hoá một bản ghi log theo định dạng riêng của kho đồ chơi (có CRC32C), đệm byte 0 tới bội của `BLOCK`, phát một `Write` tại đuôi log. Khi `WriteDone` về thì phát `Sync`. Khi `SyncDone` về mới sửa `BTreeMap`, trả `OK`, và dời đuôi log.
-    - Log bắt đầu ở offset `SEG_BASE`. Đuôi log luôn là bội của `BLOCK`, nên không khối nào bị nộp ghi hai lần trong một lần chạy (INV-10). Không còn chỗ trong `disk_bytes` thì lệnh bền nhận `ERR_FULL`.
-    - Hạn của một PUT là `wall_s` lúc request tới cộng `ttl_s` (cộng bão hoà); `ttl_s` bằng 0 là không có hạn. GET coi bản ghi là hết hạn khi hạn của nó không lớn hơn `wall_s` lúc trả lời (`sim.md` mục 6).
-    - `ConnClosed`: request đang xếp hàng của kết nối đó vẫn được xử lý; chỉ `Reply` của chúng bị bỏ.
-    - `phase()` theo `architecture.md` mục 4.2. `Shutdown`: từ chối request mới bằng `ERR_SHUTTING_DOWN`, làm xong hàng đang chờ, rồi phát `Stopped`.
-    - `check_invariants` luôn trả `Ok(())`.
-    - Ở việc này `open` coi đĩa là trống và sang `Ready` ngay, và mọi giá trị của `ToyBug` chạy như `None`. T-1.9 thêm phần đọc lại log và năm lỗi.
-- **Nghiệm thu:**
-  1. `Workload`: cùng kịch bản và cùng seed cho cùng dãy việc. Value của mỗi PUT dài từ 8 byte và mang một số thứ tự riêng ở 8 byte đầu. `req_id` không lặp lại trên một kết nối. Không request nào dùng kết nối đã đóng.
-  2. Bảng key ép trùng tag: có ít nhất 8 bộ cho mỗi nhóm key; mỗi bộ gồm 3 key khác nhau, cùng `bucket` và cùng `tag` khi tính bằng `key_hash` với `hash_seed` cố định và `nbuckets = 64`.
-  3. Test tích hợp gọi `run_seed` của `toy` với seed 0 đến 19: đều trả `Ok`.
-  4. Hai lần `run_seed` cùng seed cho cùng `digest`. Seed 0 và seed 1 cho `digest` khác nhau. `check_seed` trả `Ok`.
-  5. Ba máy giả viết trong test: máy không bao giờ trả lời làm `run` trượt với `INV-22`; máy phát `Fatal` làm trượt với `FATAL`; máy phát một `Write` có `offset` lẻ làm trượt với `IO`. `Failure` mang đúng seed, tên kịch bản và bước trượt; `trace` có không quá 50 dòng.
-  6. `Harness` với `ToyStore`: sau `request` một PUT bền thì chưa có trả lời. Sau `run_until_idle`, `take_replies` trả đúng một `Ok`, và `action_log` có một `Write` rồi một `Sync`.
-  7. `Harness::crash` với `lose_pct = 100` sau một PUT bền chưa `SyncDone`: đĩa trả về đọc ra byte 0 ở vùng của lần ghi đó.
-  8. `scenario("toy")` trả kịch bản có tên `toy`. `scenario("khong-co")` trả `None`. `DEFAULT_SCENARIO == "toy"`.
-  9. `ToyStore` nhận `Shutdown` khi một PUT bền đang chờ đĩa: `phase()` trả `Draining`, và một GET tới lúc đó nhận `ERR_SHUTTING_DOWN`. Khi I/O hoàn tất: PUT nhận `OK`, rồi máy phát `Stopped` và `phase()` trả `Stopped`.
-- **Bất biến liên quan:** INV-10, INV-13, INV-22.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-1.5, T-1.6, T-1.7.
+  - **Scenarios.** `scenario` looks up by name. This task creates the scenario `toy` and sets `DEFAULT_SCENARIO` to `toy`. In this task `toy` has both key classes, closes and opens connections, and has no crash yet.
+  - **`Workload`** follows `sim.md` section 5: a small set of keys, many virtual connections, values that carry a signature, `req_id` increasing on each connection, connections closed and opened with the scenario's probability. It also carries the table of keys for the forced tag-collision mode: a fixed `hash_seed`, `nbuckets = 64`, for both key classes, generated by a test marked `#[ignore]` and then copied into `workload.rs` as a constant. If a scenario uses a different `nbuckets`, the task that creates that scenario generates an extra table in the same way.
+  - **`Runner`** implements the loop in `sim.md` section 2, except the part that causes a crash at step 6 (T-1.9). It creates the `SimDisk` itself according to the scenario's disk size, a `Checker` with the scenario's `check_every` (default `CHECK_EVERY`), and a `Workload`. From `Rng::new(seed)` it `fork`s child streams in a fixed order (workload, disk latency, injected faults). The machine is opened with the function `open`; requests are fed in only after `phase()` returns `Phase::Ready`.
+  - The clock of `Runner`: `mono_ns` starts at 0 and equals the time of the event being processed. `wall_s` equals a fixed starting mark (chosen by this task) plus the whole seconds of `mono_ns` plus the sum of the jumps.
+  - If `SimDisk` rejects a command, the run fails: an error string that starts with `INV-10:` gives `inv` equal to `INV-10`; a string that starts with `IO:` gives the label `IO`.
+  - Each action is fed into a `Crc32c` with `Action::digest`, in the order emitted. The final value is the `digest` of the run.
+  - At the end of the run, `Runner` checks that all replies arrived, by `sim.md` section 6.6.
+  - `Failure::violation.inv` is an invariant ID, or one of the three labels in `sim.md` section 7: `FATAL` (the machine emitted `Fatal` outside a reopen), `IO`, `PANIC`. `trace` is the `Debug` of the last 50 events. `Runner` converts events to strings only when the run fails; while running it keeps the last 50 events in compact form (kind, connection, request number, class, key, length and the first 16 bytes of the value).
+  - `run_seed` builds the machine according to the scenario name: every scenario `toy` and `toy-*` uses `ToyStore`, with `ToyConfig::seed` equal to the seed of the run and `disk_bytes` equal to the scenario's disk size.
+  - **`Harness`.** `request` and `step` are each one round of `handle`, `tick`, perform actions, like steps 2 to 5 in `sim.md` section 2. I/O completes in exactly the order submitted, with no random latency and no injected faults. When `run_until_idle` runs out of I/O but a `WakeAt` remains, it moves `clock` to the earliest mark and then calls `tick`. `Harness` panics with the message of `SimDisk` when an I/O command is rejected. `Fatal` and `Stopped` are only written to `action_log`.
+  - **`ToyStore`** is the machine used to run the loop before the real shard exists:
+    - Two in-memory `BTreeMap`s, one for each key class.
+    - Requests are processed one at a time in order of arrival. While one durable command waits for the disk, every request that arrives later is queued. As a result there is at most one `Write` that is not yet durable at any moment.
+    - GET and cache-class commands are answered as soon as their turn comes.
+    - Durable PUT and DELETE: encode one log record in the toy store's own format (with CRC32C), pad with 0 bytes up to a multiple of `BLOCK`, and emit one `Write` at the log tail. When `WriteDone` arrives, emit `Sync`. Only when `SyncDone` arrives does it change the `BTreeMap`, reply `OK`, and move the log tail.
+    - The log starts at offset `SEG_BASE`. The log tail is always a multiple of `BLOCK`, so no block is submitted for writing twice in one run (INV-10). When there is no room left in `disk_bytes`, a durable command gets `ERR_FULL`.
+    - The expiry of a PUT is the `wall_s` when the request arrived plus `ttl_s` (saturating addition); `ttl_s` equal to 0 means no expiry. GET treats a record as expired when its expiry is not greater than `wall_s` at the time of the reply (`sim.md` section 6).
+    - `ConnClosed`: the queued requests of that connection are still processed; only their `Reply`s are dropped.
+    - `phase()` follows `architecture.md` section 4.2. `Shutdown`: reject new requests with `ERR_SHUTTING_DOWN`, finish the queue that is waiting, then emit `Stopped`.
+    - `check_invariants` always returns `Ok(())`.
+    - In this task `open` treats the disk as empty and goes to `Ready` at once, and every value of `ToyBug` runs like `None`. T-1.9 adds the log re-read and the five bugs.
+- **Acceptance:**
+  1. `Workload`: the same scenario and the same seed give the same sequence of items. The value of each PUT is at least 8 bytes long and carries its own sequence number in the first 8 bytes. `req_id` does not repeat on a connection. No request uses a connection that has closed.
+  2. The table of keys that force a tag collision: there are at least 8 groups for each key class; each group has 3 different keys, with the same `bucket` and the same `tag` when computed with `key_hash` with the fixed `hash_seed` and `nbuckets = 64`.
+  3. An integration test calls `run_seed` of `toy` with seeds 0 to 19: all return `Ok`.
+  4. Two `run_seed` runs with the same seed give the same `digest`. Seed 0 and seed 1 give different `digest`s. `check_seed` returns `Ok`.
+  5. Three fake machines written in the test: a machine that never replies makes `run` fail with `INV-22`; a machine that emits `Fatal` makes it fail with `FATAL`; a machine that emits a `Write` with an odd `offset` makes it fail with `IO`. `Failure` carries the right seed, scenario name and failing step; `trace` has no more than 50 lines.
+  6. `Harness` with `ToyStore`: after `request` of a durable PUT there is no reply yet. After `run_until_idle`, `take_replies` returns exactly one `Ok`, and `action_log` has one `Write` and then one `Sync`.
+  7. `Harness::crash` with `lose_pct = 100` after a durable PUT that has not reached `SyncDone`: the returned disk reads 0 bytes in the area of that write.
+  8. `scenario("toy")` returns the scenario named `toy`. `scenario("no-such-scenario")` returns `None`. `DEFAULT_SCENARIO == "toy"`.
+  9. `ToyStore` receives `Shutdown` while a durable PUT waits for the disk: `phase()` returns `Draining`, and a GET that arrives then gets `ERR_SHUTTING_DOWN`. When the I/O completes: the PUT gets `OK`, then the machine emits `Stopped` and `phase()` returns `Stopped`.
+- **Invariants:** INV-10, INV-13, INV-22.
+- **Review:** required.
+- **Depends on:** T-1.5, T-1.6, T-1.7.
 
-### T-1.9 Crash và mở lại; kho đồ chơi với năm lỗi cấy
+### T-1.9 Crash and reopen; the toy store with five planted bugs
 
-- **Mục tiêu:** Bộ mô phỏng gây crash, mở lại máy, và chứng minh nó bắt được năm lỗi cấy vào kho đồ chơi.
-- **Đọc trước:** `sim.md` mục 3, 4, 6.1, 6.2, 8, 10.
-- **Chạm file:** `crates/emberkv-sim/src/runner.rs`, `crates/emberkv-sim/src/toy.rs`, `crates/emberkv-sim/src/scenario.rs`, `crates/emberkv-sim/tests/toy.rs`.
-- **Hợp đồng:**
-  - **Crash trong `Runner`** (`sim.md` mục 2 bước 6, mục 4, mục 6.2). Theo xác suất của kịch bản, sau một bước bất kỳ:
-    1. Gọi `Checker::check_now`.
-    2. Gọi `SimDisk::crash` với `CrashProfile` của kịch bản. Bỏ máy và mọi sự kiện trong hàng.
-    3. Gọi `Checker::on_crash` và `Workload::reset_conns`.
-    4. Mở máy mới bằng hàm mở máy. Xử lý sự kiện I/O và `WakeAt` cho tới khi `phase()` trả `Phase::Ready`. Trong lúc này workload không sinh request. Máy phát `Fatal` ở bước này, hoặc hàng sự kiện rỗng mà máy chưa `Ready`: lần chạy trượt với ID `INV-19` (kho không mở lại được).
-    5. Gọi `Checker::check_now` ngay khi máy sang `Ready`.
-    6. GET mọi key của cả hai nhóm (`Workload::keys`) trên một kết nối dành riêng. Chờ đủ trả lời. Đưa từng trả lời cho `Checker::observe_after_restart`. Hàng sự kiện rỗng mà chưa đủ trả lời: vi phạm INV-22.
-    7. Cho workload chạy tiếp.
+- **Goal:** The simulator causes crashes, reopens the machine, and proves it catches the five bugs planted in the toy store.
+- **Read first:** `sim.md` sections 3, 4, 6.1, 6.2, 8, 10.
+- **Files touched:** `crates/emberkv-sim/src/runner.rs`, `crates/emberkv-sim/src/toy.rs`, `crates/emberkv-sim/src/scenario.rs`, `crates/emberkv-sim/tests/toy.rs`.
+- **Contract:**
+  - **Crash in `Runner`** (`sim.md` section 2 step 6, section 4, section 6.2). With the scenario's probability, after any step:
+    1. Call `Checker::check_now`.
+    2. Call `SimDisk::crash` with the scenario's `CrashProfile`. Drop the machine and every event in the queue.
+    3. Call `Checker::on_crash` and `Workload::reset_conns`.
+    4. Open a new machine with the function that opens the machine. Process I/O events and `WakeAt` until `phase()` returns `Phase::Ready`. During this time the workload generates no request. If the machine emits `Fatal` at this step, or the event queue is empty while the machine is not yet `Ready`: the run fails with ID `INV-19` (the store cannot reopen).
+    5. Call `Checker::check_now` as soon as the machine goes to `Ready`.
+    6. GET every key of both classes (`Workload::keys`) on a dedicated connection. Wait for all the replies. Hand each reply to `Checker::observe_after_restart`. If the event queue is empty but not all replies have arrived: an INV-22 violation.
+    7. Let the workload continue.
 
-    Crash cũng có thể rơi vào bước 4, 5 hoặc 6; khi đó làm lại từ bước 1.
-  - **`ToyStore` đọc lại log.** `open` đặt `phase()` là `Booting` và phát `Read` lần lượt từ `SEG_BASE`. Bản ghi hợp lệ được áp vào `BTreeMap` nhóm bền, rồi đọc tiếp. Gặp khối không chứa bản ghi hợp lệ, hoặc hết đĩa: đuôi log là offset của khối đó. Vẫn ở `Booting`, kho ghi byte 0 lên `RECORD_MAX` byte (độ dài lớn nhất của một bản ghi) tính từ đuôi, ít hơn nếu gần hết đĩa, `Sync`, rồi `Trim` vùng đó để được ghi lại (INV-10); chỉ khi đó máy mới sang `Ready`. Lý do: sau đuôi có thể còn phần sót của lần ghi cuối bị rách; một bản ghi ngắn hơn ghi sau đó chỉ phủ phần đầu, và sau crash kế tiếp phần còn lại có thể được đọc như một bản ghi hợp lệ, làm mất dữ liệu đã xác nhận. Crash giữa lúc xoá để lại cùng đuôi, nên lần mở sau xoá lại. Nhóm cache bắt đầu rỗng. Request tới khi `Booting` nhận `ERR_NOT_READY`.
-  - **Năm lỗi.** `ToyConfig::bug` chọn lỗi. Chữ "đôi khi" dùng một `Rng` riêng của kho, khởi tạo từ `ToyConfig::seed`, với xác suất do việc này chọn sao cho nghiệm thu 4 đạt.
+    A crash may also fall in step 4, 5 or 6; in that case start again from step 1.
+  - **`ToyStore` re-reads the log.** `open` sets `phase()` to `Booting` and emits `Read`s one after another from `SEG_BASE`. A valid record is applied to the durable-class `BTreeMap`, and then it reads on. On meeting a block that holds no valid record, or at the end of the disk: the log tail is the offset of that block. Still in `Booting`, the store writes 0 bytes over up to `RECORD_MAX` bytes (the largest length of a record) counted from the tail, fewer if near the end of the disk, `Sync`s, then `Trim`s that area so it can be written again (INV-10); only then does the machine go to `Ready`. The reason: after the tail there may be leftovers of a last write that was torn; a shorter record written later covers only the beginning, and after the next crash the rest may be read as a valid record, losing data that was acknowledged. A crash in the middle of the erase leaves the same tail, so the next open erases again. The cache class starts empty. A request that arrives while `Booting` gets `ERR_NOT_READY`.
+  - **Five bugs.** `ToyConfig::bug` selects the bug. The word "sometimes" uses a separate `Rng` of the store, initialized from `ToyConfig::seed`, with a probability chosen by this task so that acceptance item 4 is met.
 
-| `ToyBug` | Hành vi | Bất biến phải bị báo |
+| `ToyBug` | Behavior | Invariant that must be reported |
 |---|---|---|
-| `StaleRead` | Đôi khi GET trả value trước đó của key, nếu key đã bị ghi đè kể từ lần mở kho gần nhất. Value trước đó không được dựng lại từ log lúc mở kho | INV-3 |
-| `WrongKey` | Đôi khi GET trả value còn hạn của một key khác cùng nhóm | INV-2 |
-| `AckBeforeSync` | Lệnh bền sửa `BTreeMap` và trả `OK` ngay khi phát `Write`, không chờ `SyncDone`. Mọi thứ khác giữ nguyên | INV-1 |
-| `IgnoreTtl` | GET không xét hạn | INV-5 |
-| `NonDeterministic` | Các `Reply` phát trong cùng một lần `handle` đi qua một `HashMap` chuẩn và ra theo thứ tự duyệt của nó. Đây là chỗ duy nhất trong bộ mô phỏng được dùng `HashMap` chuẩn | INV-13 |
+| `StaleRead` | Sometimes GET returns the previous value of the key, if the key has been overwritten since the most recent store open. The previous value is not rebuilt from the log at store open | INV-3 |
+| `WrongKey` | Sometimes GET returns the unexpired value of a different key of the same class | INV-2 |
+| `AckBeforeSync` | A durable command changes the `BTreeMap` and replies `OK` as soon as it emits `Write`, without waiting for `SyncDone`. Everything else stays the same | INV-1 |
+| `IgnoreTtl` | GET does not consider expiry | INV-5 |
+| `NonDeterministic` | The `Reply`s emitted in the same `handle` call go through a standard `HashMap` and come out in its iteration order. This is the only place in the simulator where the standard `HashMap` may be used | INV-13 |
 
-  - **Kịch bản.** `toy` bật crash với cả bốn số phận, 20% lệnh PUT có TTL từ 1 đến 60 giây, và đồng hồ nhảy. Thêm năm kịch bản `toy-StaleRead`, `toy-WrongKey`, `toy-AckBeforeSync`, `toy-IgnoreTtl`, `toy-NonDeterministic`: cùng tham số với `toy`, trừ hai điều. Một: `ToyBug`. Hai: không đóng kết nối giữa chừng, để vi phạm đầu tiên của mỗi lỗi luôn mang đúng bất biến ở bảng trên. Hai điều kiện trong bảng (kể từ lần mở kho gần nhất, và còn hạn) cũng vì lý do đó: thiếu chúng thì một số ít seed của `toy-StaleRead` báo INV-1, và của `toy-WrongKey` báo INV-3. Kịch bản `toy` và `toy-*` không gửi lệnh cố ý sai.
-  - Lỗi của kho đồ chơi là cờ trong code, không phải file vá. Seed của các kịch bản `toy-*` không được đưa vào `crates/emberkv-sim/regressions.txt`.
-- **Nghiệm thu:** các test nằm ở `crates/emberkv-sim/tests/toy.rs`.
-  1. `ToyStore` qua `Harness`: PUT bền, `run_until_idle`, `crash` với `lose_pct = 100`, mở lại: GET trả đúng value. PUT bền chưa `SyncDone`, `crash` với `lose_pct = 100`, mở lại: GET trả trạng thái trước lệnh đó.
-  2. Lần ghi cuối bị rách phần đầu, rồi bị rách lỗ chỗ (hai test): mở lại không hoảng loạn; ghi tiếp, crash, mở lại lần nữa: dữ liệu đã xác nhận của cả hai lần chạy còn đủ.
-  3. Test gọi `check_seed` của `toy` với seed 0 đến 49: đều trả `Ok`.
-  4. Với từng kịch bản `toy-StaleRead`, `toy-WrongKey`, `toy-AckBeforeSync`, `toy-IgnoreTtl`, `toy-NonDeterministic`: duyệt `check_seed` từ seed 0, seed trượt đầu tiên nhỏ hơn 200, và `violation.inv` lần lượt là `INV-3`, `INV-2`, `INV-1`, `INV-5`, `INV-13`.
-  5. Chạy lại một seed trượt cho đúng cùng bước trượt và cùng thông báo, trừ `toy-NonDeterministic`.
-  6. Một máy giả phát `Fatal` ở lần mở lại sau crash: lần chạy trượt với `INV-19`. Một máy giả đếm số lần bị gọi: `check_invariants` được gọi một lần ngay khi nó sang `Ready` sau mỗi lần mở lại, trước request GET đầu tiên.
-- **Bất biến liên quan:** INV-1, 2, 3, 4, 5, 13, 19.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-1.8.
+  - **Scenarios.** `toy` enables crashes with all four fates, 20% of PUT commands have a TTL of 1 to 60 seconds, and the clock jumps. Add five scenarios `toy-StaleRead`, `toy-WrongKey`, `toy-AckBeforeSync`, `toy-IgnoreTtl`, `toy-NonDeterministic`: the same parameters as `toy`, except two things. One: `ToyBug`. Two: no closing of connections midway, so that the first violation of each bug always carries exactly the invariant in the table above. The two conditions in the table (since the most recent store open, and unexpired) are there for the same reason: without them, a few seeds of `toy-StaleRead` report INV-1, and of `toy-WrongKey` report INV-3. The scenarios `toy` and `toy-*` send no deliberately wrong commands.
+  - The bugs of the toy store are flags in the code, not patch files. Seeds of the `toy-*` scenarios must not be put into `crates/emberkv-sim/regressions.txt`.
+- **Acceptance:** the tests are in `crates/emberkv-sim/tests/toy.rs`.
+  1. `ToyStore` through `Harness`: durable PUT, `run_until_idle`, `crash` with `lose_pct = 100`, reopen: GET returns the right value. A durable PUT that has not reached `SyncDone`, `crash` with `lose_pct = 100`, reopen: GET returns the state before that command.
+  2. The last write torn at the head, then torn in patches (two tests): reopening does not panic; write more, crash, reopen again: the acknowledged data of both runs is all still there.
+  3. A test calls `check_seed` of `toy` with seeds 0 to 49: all return `Ok`.
+  4. For each of the scenarios `toy-StaleRead`, `toy-WrongKey`, `toy-AckBeforeSync`, `toy-IgnoreTtl`, `toy-NonDeterministic`: running `check_seed` from seed 0, the first failing seed is less than 200, and `violation.inv` is `INV-3`, `INV-2`, `INV-1`, `INV-5`, `INV-13` respectively.
+  5. Rerunning a failing seed gives exactly the same failing step and the same message, except `toy-NonDeterministic`.
+  6. A fake machine that emits `Fatal` at the reopen after a crash: the run fails with `INV-19`. A fake machine that counts how many times it is called: `check_invariants` is called once as soon as it goes to `Ready` after each reopen, before the first GET request.
+- **Invariants:** INV-1, 2, 3, 4, 5, 13, 19.
+- **Review:** required.
+- **Depends on:** T-1.8.
 
-### T-1.10 Dòng lệnh, `--jobs`, `scripts/sim.sh`
+### T-1.10 Command line, `--jobs`, `scripts/sim.sh`
 
-- **Mục tiêu:** Chạy bộ mô phỏng từ dòng lệnh và từ script cổng.
-- **Đọc trước:** `sim.md` mục 7; `process/PROCESS.md` mục 3.
-- **Chạm file:** `crates/emberkv-sim/src/cli.rs`, `crates/emberkv-sim/src/main.rs`, `crates/emberkv-sim/src/lib.rs`, `crates/emberkv-sim/tests/cli.rs`, `scripts/sim.sh`.
-- **Hợp đồng:**
-  - Dòng lệnh, đầu ra và mã thoát đúng `sim.md` mục 7.
-  - `cli.rs` có `pub fn run(args: &[String]) -> i32`: phân tích tham số, chạy, trả mã thoát. `main.rs` chỉ gom tham số của tiến trình, gọi `emberkv_sim::cli::run`, rồi thoát với mã đó. Phần phân tích tham số có từ chặng 0 trong `main.rs` và phần đọc `regressions.txt` có từ chặng 0 trong `lib.rs` đều được chuyển vào `cli.rs`, để test gọi được chúng mà không cần chạy chương trình.
-  - `--seed` và `--regressions` gọi `check_seed` cho từng seed. `--seeds` gọi `check_seed` cho 1 000 seed đầu của dải và `run_seed` cho các seed còn lại.
-  - `--jobs <n>`, mặc định 1: tiến trình cha chia dải seed, sinh `n` tiến trình con của chính chương trình (`std::env::current_exe()`), mỗi tiến trình con chạy một phần của dải; cha gom kết quả. Seed trượt được báo luôn là seed trượt nhỏ nhất của cả dải, nên kết quả không phụ thuộc `--jobs`. Cách cha và con trao đổi do việc này chọn.
-  - Máy hoảng loạn trong một lần chạy được bắt bằng `std::panic::catch_unwind` và báo như một seed trượt với nhãn `PANIC`.
-  - `scripts/sim.sh` đúng `sim.md` mục 7, thay bản của chặng 0. Nó vẫn bắt đầu bằng `set -euo pipefail`, chạy được từ bất kỳ thư mục nào trong repo, và gọi `cargo run --release -p emberkv-sim -- ...`.
-- **Nghiệm thu:** các tiêu chí sau chạy bằng lệnh; dòng cuối của lệnh được dán vào báo cáo việc.
-  1. `emberkv-sim --seeds 0..2000 --scenario toy` in dòng cuối `PASS 2000`, mã thoát 0.
-  2. Với từng lỗi trong năm lỗi: `emberkv-sim --seeds 0..200 --scenario toy-<tên lỗi>` thoát với mã 1, và `inv=` của dòng `FAIL` lần lượt là INV-3, INV-2, INV-1, INV-5, INV-13.
-  3. Khi trượt, chương trình in dòng `FAIL` có seed, kịch bản, bước, bất biến, rồi 50 sự kiện cuối. `emberkv-sim --seed <seed đó> --scenario <kịch bản đó>` in lại đúng dòng `FAIL` đó (trừ `toy-NonDeterministic`).
-  4. `--seeds 0..2000 --jobs 4` cho cùng dòng cuối và cùng mã thoát với `--jobs 1`. Với `toy-StaleRead`, hai cách cho cùng dòng `FAIL`.
-  5. Tham số sai và tên kịch bản không có: in cách dùng, mã thoát 2.
-  6. `emberkv-sim --regressions` in `PASS` kèm đúng số dòng seed của `regressions.txt`.
-  7. `scripts/sim.sh quick` in dòng cuối `SIM OK` kèm 200 cộng số seed trong `regressions.txt`.
-  8. Khi `docs/STATE.md` ghi chặng đang mở là 1: `scripts/sim.sh full` chạy đúng dòng `sim-full` ở mục "Cổng chặng" của file này, ghi `target/sim-full.log`, và in dòng cuối `SIM OK` kèm 2 000 cộng số seed trong `regressions.txt`.
-  9. `SIM_FULL_SEEDS=50 SIM_SCENARIO=toy scripts/sim.sh full` in `SIM OK` kèm 50 cộng số seed trong `regressions.txt`. Chỉ đặt một trong hai biến: thoát với mã 2.
-  10. `SIM_FULL_SEEDS=200 SIM_SCENARIO=toy-StaleRead scripts/sim.sh full` thoát khác 0 và không in `SIM OK`.
-- **Bất biến liên quan:** INV-13.
-- **Review:** không cần.
-- **Phụ thuộc:** T-1.9.
+- **Goal:** Run the simulator from the command line and from the gate script.
+- **Read first:** `sim.md` section 7; `process/PROCESS.md` section 3.
+- **Files touched:** `crates/emberkv-sim/src/cli.rs`, `crates/emberkv-sim/src/main.rs`, `crates/emberkv-sim/src/lib.rs`, `crates/emberkv-sim/tests/cli.rs`, `scripts/sim.sh`.
+- **Contract:**
+  - The command line, the output and the exit codes are exactly as in `sim.md` section 7.
+  - `cli.rs` has `pub fn run(args: &[String]) -> i32`: parse the arguments, run, return the exit code. `main.rs` only collects the process's arguments, calls `emberkv_sim::cli::run`, then exits with that code. The argument parsing that has been in `main.rs` since stage 0 and the reading of `regressions.txt` that has been in `lib.rs` since stage 0 are both moved into `cli.rs`, so that tests can call them without running the program.
+  - `--seed` and `--regressions` call `check_seed` for each seed. `--seeds` calls `check_seed` for the first 1,000 seeds of the range and `run_seed` for the remaining seeds.
+  - `--jobs <n>`, default 1: the parent process splits the range of seeds, spawns `n` child processes of the program itself (`std::env::current_exe()`), each child runs one part of the range; the parent gathers the results. The failing seed reported is always the smallest failing seed of the whole range, so the result does not depend on `--jobs`. How the parent and the children communicate is chosen by this task.
+  - A machine that panics during a run is caught with `std::panic::catch_unwind` and reported as a failing seed with the label `PANIC`.
+  - `scripts/sim.sh` is exactly as in `sim.md` section 7, replacing the version from stage 0. It still starts with `set -euo pipefail`, runs from any directory in the repo, and calls `cargo run --release -p emberkv-sim -- ...`.
+- **Acceptance:** the following criteria are run as commands; the last line of the command is pasted into the task report.
+  1. `emberkv-sim --seeds 0..2000 --scenario toy` prints the last line `PASS 2000`, exit code 0.
+  2. For each of the five bugs: `emberkv-sim --seeds 0..200 --scenario toy-<bug name>` exits with code 1, and the `inv=` of the `FAIL` line is INV-3, INV-2, INV-1, INV-5, INV-13 respectively.
+  3. When it fails, the program prints a `FAIL` line that has the seed, scenario, step, invariant, and then the last 50 events. `emberkv-sim --seed <that seed> --scenario <that scenario>` prints exactly that `FAIL` line again (except `toy-NonDeterministic`).
+  4. `--seeds 0..2000 --jobs 4` gives the same last line and the same exit code as `--jobs 1`. With `toy-StaleRead`, the two ways give the same `FAIL` line.
+  5. A wrong argument and a scenario name that does not exist: print the usage, exit code 2.
+  6. `emberkv-sim --regressions` prints `PASS` with exactly the number of seed lines in `regressions.txt`.
+  7. `scripts/sim.sh quick` prints the last line `SIM OK` with 200 plus the number of seeds in `regressions.txt`.
+  8. When `docs/STATE.md` records the open stage as 1: `scripts/sim.sh full` runs exactly the `sim-full` line in the section "Stage gates" of this file, writes `target/sim-full.log`, and prints the last line `SIM OK` with 2,000 plus the number of seeds in `regressions.txt`.
+  9. `SIM_FULL_SEEDS=50 SIM_SCENARIO=toy scripts/sim.sh full` prints `SIM OK` with 50 plus the number of seeds in `regressions.txt`. Setting only one of the two variables: exit with code 2.
+  10. `SIM_FULL_SEEDS=200 SIM_SCENARIO=toy-StaleRead scripts/sim.sh full` exits non-zero and does not print `SIM OK`.
+- **Invariants:** INV-13.
+- **Review:** not needed.
+- **Depends on:** T-1.9.
 
-## Cổng chặng
+## Stage gates
 
-- `scripts/check.sh` in `CHECK OK`.
-- `scripts/sim.sh full` chạy mọi dòng `sim-full` dưới đây và in `SIM OK` kèm tổng số seed.
+- `scripts/check.sh` prints `CHECK OK`.
+- `scripts/sim.sh full` runs every `sim-full` line below and prints `SIM OK` with the total number of seeds.
 - sim-full: 2000 toy
-- Với từng lỗi trong năm lỗi của kho đồ chơi, `emberkv-sim --seeds 0..200 --scenario toy-<tên lỗi>` thoát với mã 1 và dòng `FAIL` nêu đúng bất biến ở bảng của T-1.9.
-- Review T-1.1, T-1.6, T-1.7, T-1.8, T-1.9 đạt.
+- For each of the five bugs of the toy store, `emberkv-sim --seeds 0..200 --scenario toy-<bug name>` exits with code 1 and the `FAIL` line names exactly the invariant in the table of T-1.9.
+- Reviews of T-1.1, T-1.6, T-1.7, T-1.8, T-1.9 are PASS.
 
-## Rủi ro và điều cần người quyết
+## Risks and decisions for the human
 
-- **Mô hình sai thì mọi thứ sau đó vô nghĩa.** Đây là lý do T-1.7, T-1.8 và T-1.9 phải review, và lý do có năm lỗi cấy. Khi đóng chặng, người nên đọc `model.rs` và `checker.rs`.
-- **`AckBeforeSync` khó bắt.** Nó chỉ lộ ra khi crash rơi đúng giữa lúc trả lời và lúc sync. Nếu 200 seed không bắt được thì tăng xác suất crash trong kịch bản, không tăng số seed.
-- **`NonDeterministic` cần hai trả lời trong một lần `handle`.** Điều đó xảy ra khi có request xếp hàng sau một lệnh bền đang chờ đĩa. Nếu 200 seed không bắt được thì cho request tới dày hơn so với độ trễ đĩa trong kịch bản, không tăng số seed.
+- **If the model is wrong, everything after it is meaningless.** This is why T-1.7, T-1.8 and T-1.9 need review, and why there are five planted bugs. When closing the stage, the human should read `model.rs` and `checker.rs`.
+- **`AckBeforeSync` is hard to catch.** It shows up only when a crash falls exactly between the reply and the sync. If 200 seeds do not catch it, raise the crash probability in the scenario; do not raise the number of seeds.
+- **`NonDeterministic` needs two replies in one `handle` call.** That happens when a request is queued behind a durable command that is waiting for the disk. If 200 seeds do not catch it, make requests arrive more densely relative to the disk latency in the scenario; do not raise the number of seeds.

@@ -1,131 +1,106 @@
-# Chặng 9: Chiến dịch đo
+# Stage 9: Measurement campaign
 
-Trạng thái spec: NHÁP. Khi mở chặng, agent viết thêm "Chạm file" và "Hợp đồng" cho từng việc, và kiểm lại cách cài, phiên bản và tham số của từng hệ so sánh với tài liệu chính thức của hệ đó tại thời điểm ấy.
+Spec status: DRAFT. When the stage opens, the agent adds "Files touched" and "Contract" for each task, and rechecks the installation method, version and parameters of each comparison system against that system's official documentation at that time.
 
-## Mục tiêu
+## Goal
 
-Một báo cáo trả lời bằng số: kho này hơn và thua các hệ có sẵn ở đâu. Hai giả thuyết còn lại (H5, H6) được đo, và sáu giả thuyết trước được đo lại trong cùng điều kiện.
+One report that answers with numbers: where this store beats the existing systems and where it loses. The two remaining hypotheses (H5, H6) are measured, and the six earlier hypotheses are measured again under the same conditions.
 
-## Phạm vi
+## Scope
 
-- Làm: bộ tải chuẩn, kỷ luật đo, sổ tay chạy từng hệ so sánh, chạy đo, viết báo cáo.
-- Không làm: tối ưu hiệu năng để "đẹp số". Mọi thay đổi code trong chặng này phải là sửa bug hoặc thêm công cụ đo. Muốn tối ưu thì mở một chặng mới bằng `D-n`.
+- In: a standard workload suite, measurement discipline, a runbook for each comparison system, running the measurements, writing the report.
+- Out: optimizing performance to make the numbers "look good". Every code change in this stage must be a bug fix or an addition to the measurement tools. To optimize, open a new stage through a `D-n`.
 
-Máy: bắt buộc Linux chạy trực tiếp trên máy, có một ổ hoặc một phân vùng SSD dành riêng (`roadmap.md` mục 4).
+Machine: Linux running directly on the hardware is required, with one SSD drive or partition set aside for it (`roadmap.md` section 4).
 
-Thứ mới của chặng này trong bố cục repo (`architecture.md` mục 3): `emberkv-bench` phụ thuộc thêm `emberkv-uring`, `emberkv-core`, `emberkv-buf`, cho chế độ nhúng và cho `fsync-floor`; script `scripts/bench-env.sh`; thư mục `docs/bench/`.
+What is new in this stage in the repo layout (`architecture.md` section 3): `emberkv-bench` gains dependencies on `emberkv-uring`, `emberkv-core`, `emberkv-buf`, for the embedded mode and for `fsync-floor`; the script `scripts/bench-env.sh`; the directory `docs/bench/`.
 
-## Việc
+## Tasks
 
-### T-9.1 Bộ tải chuẩn
+### T-9.1 Standard workload suite
 
-- **Mục tiêu:** `emberkv-bench` phát được các tải mà những hệ khác cũng phát được.
-- **Đọc trước:** `design.md` mục 1, 6; `architecture.md` mục 3 (phụ thuộc của `emberkv-bench`).
-- **Chạm file:** `crates/emberkv-bench/Cargo.toml`, `crates/emberkv-bench/src/lib.rs`, và các module mới `crates/emberkv-bench/src/workload.rs`, `crates/emberkv-bench/src/embedded.rs`, `crates/emberkv-bench/src/report.rs`. Không sửa `hist.rs`, `main.rs` và `scripts/bench.sh`.
-- **Hợp đồng:**
-  - `Cargo.toml` thêm ba phụ thuộc workspace theo `architecture.md` mục 3: `emberkv-uring`, `emberkv-core`, `emberkv-buf` (không thêm thư viện ngoài, luật R5). `emberkv-bench` dùng `#![forbid(unsafe_code)]`; `emberkv-buf` được giữ bằng `use emberkv_buf as _;` cho tới T-9.4 (`fsync-floor`).
-  - Giao diện công khai của `lib.rs` giữ nguyên: `EXIT_USAGE`, `EXIT_FAILURE`, `USAGE`, `BenchError`, `run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError>`. Các lệnh con hiện có (`fill`, `stats`, `mix`) và các dòng xuất ra `stdout` của chúng giữ nguyên định dạng (`scripts/bench.sh` đọc chúng): `fill` in `filled=<n>`, `stats` in nguyên văn `STATS` của shard 0, `mix` (và `ycsb`) in bốn dòng `ops_per_s=`, `p50_us=`, `p99_us=`, `p999_us=`.
-  - **Cấu trúc để mở rộng về sau:** tách module `workload` (YCSB, `TtlDist`, `Rng`, `Zipf`, `key_for`, `value_for`), `embedded` (chạy `Shard` trong tiến trình), `report` (chụp `STATS` mọi shard và ghi file văn bản kết quả), và `lib` (phân tích dòng lệnh, `Backend`, vòng chạy công nhân). Việc này không cài `trace` / `--speed` (T-5.6) và không cài `--threads` / thông lượng theo từng shard (T-8.5), nhưng giữ chỗ cho chúng trong `run` và `WorkerResult`.
-  - **Module `workload`:**
-    - `Workload`: `A` (50% GET, 50% PUT ghi đè trên `0..keys`, Zipf), `B` (95% GET, 5% PUT ghi đè trên `0..keys`, Zipf), `C` (100% GET trên `0..keys`, Zipf), `D` (95% GET phân bố mới nhất `total - 1 - zipf.sample()`, 5% PUT chèn key mới với bộ đếm `next_key` bắt đầu từ `keys`), `F` (50% GET, 50% đọc-rồi-ghi: một GET rồi một PUT trên cùng key từ phía client, Zipf). Không phân biệt hoa thường. `E`/`e` bị từ chối với `BenchError::Usage` nêu rõ kho không hỗ trợ quét dải.
-    - `TtlDist`: `None` (`0` hoặc `none`), `Fixed(u32)` (`<s>`, `0` thành `None`), `Uniform { min, max }` (`<min>..<max>`, yêu cầu `min <= max`), `Weighted { entries, total_weight }` (`<t1>:<w1>,<t2>:<w2>,...`, không rỗng, mỗi trọng số `> 0`, tổng không tràn `u64`). Cài `Display` để ghi lại đúng chuỗi cấu hình vào file kết quả.
-    - `Zipf::new(n, theta)` và `Zipf::sample(&mut Rng) -> u64`: `theta == 0.0` chọn đều; `theta > 0.0` dùng xác suất tỷ lệ `1 / (rank + 1)^theta`, tính tổng trọng số ngược từ `n - 1` về `0` rồi chuẩn hoá tích luỹ để giữ độ chính xác dấu phẩy động. Rank 0 nóng nhất. Với `n = 1 000 000` và `theta = 0,99`, 10% rank đầu nhận khoảng 83% (nằm trong 80% đến 90%).
-    - `key_for` và `value_for` giữ nguyên như code hiện có của `lib.rs` để `fill` và `mix`/`ycsb` dùng chung tên key và giá trị. Với tải D, khi chèn key mới vượt số chữ số của `--key-size` thì trả `BenchError::Failed` thay vì cắt chữ số gây trùng key.
-  - **Lệnh con `mix` (tương thích ngược) và `ycsb` (mới):**
-    - `mix` giữ nguyên mọi cờ bắt buộc và mặc định cũ (`--class` mặc định `cache`, `--key-size` và `--value-size` mặc định 16), thêm các cờ tuỳ chọn: `--durable-pct <0..100>`, `--ttl <spec>`, `--mode closed|open`, `--rate <ops/s>`, `--seed <u64>`, `--out <path>`, và nhóm cờ nhúng `--embedded`, `--ram-gb <gib>`, `--shards <n>`, `--max-keys <n>`, `--hash-seed <u64>`, `--ram-only`, `--dir <path>`, `--no-prefill`.
-    - `ycsb` nhận `--workload <a|b|c|d|f>`, `--keys <n>`, `--seconds <s>`, `--conns <c>`, tuỳ chọn `--zipf <theta, mặc định 0.99>` và cùng các cờ còn lại như `mix` (không có `--get-pct`).
-    - Cờ `--durable-pct` và `--class` không được truyền cùng lúc (lỗi `Usage`). Khi không truyền cả hai, `durable_pct = 0` (chỉ nhóm cache); `--class durable` tương đương `durable_pct = 100`. Khi `durable_pct` nằm trong `1..=99`, mỗi thao tác chọn `Class::Durable` nếu `rng.below(100) < durable_pct`, ngược lại `Class::Cache`. Mọi PUT gửi `ttl_s = ttl.sample(&mut rng)`.
-    - **Chế độ điều khiển (`Mode`):** mặc định `closed` (mỗi kết nối gửi lệnh liên tiếp, đo `done - send`). Khi có `--mode open` hoặc có `--rate`: yêu cầu `--rate > 0` hữu hạn; `--mode closed` kèm `--rate` là lỗi `Usage`. Với vòng mở, công nhân `n` (trong `0..conns`) có mốc gửi lệnh thứ `k` là `scheduled = begin + (n + k * conns) / rate`; chờ tới `scheduled` nếu còn sớm (nếu trễ thì gửi ngay để bắt kịp), dừng khi `scheduled >= begin + duration` (trừ trường hợp chưa có lệnh nào ở công nhân 0), và ghi độ trễ `done.saturating_duration_since(scheduled)` (tính từ thời điểm định gửi, không bỏ qua độ trễ xếp hàng).
-  - **Chế độ nhúng (`embedded`):**
-    - Khi truyền `--embedded`: không nhận `--host` và `--port` (lỗi `Usage`). Không tạo socket TCP.
-    - Mỗi shard (`0..shards`, mặc định `shards = 1`) là một `emberkv_core::shard::Shard` thật chạy trên luồng riêng của nó, dùng đồng hồ `emberkv_uring::sys::now()`, không có khoá dùng chung trên `Shard` và không có đường tắt trong lõi. Khoá của mỗi lệnh được định tuyến bằng `emberkv_hash::KeyHash::shard(nshards)`. Khi có `Action::WakeAt`, luồng shard dùng `recv_timeout` để gọi `Shard::tick`. Khi dừng, gửi `Event::Shutdown` và chờ `Action::Stopped`.
-    - Bản `--ram-only` (mặc định khi không có `--dir`): kiểm `ram_segs_per_shard = floor(ram_gb * GiB / shards / SEG_SIZE) >= RAM_SEGS_MIN` (`ram_gb` mặc định `0.0625 * shards`), `max_keys` mặc định bằng `keys`; từ chối `--class durable` hoặc `--durable-pct > 0` với `BenchError::Usage` vì lõi `--ram-only` chỉ hỗ trợ nhóm cache. Trừ khi có `--no-prefill`, nạp sẵn `0..keys` trước khi chụp `STATS` đầu và bắt đầu đo.
-    - Nhánh `--embedded --dir <path>` hiện trả `BenchError::Failed` nêu rõ cần phần I/O file của `emberkv-uring` (T-4.5) và đọc nguội của lõi (T-4.1 đến T-4.4) trước khi dùng được kho có file. Không giả lập `O_DIRECT` bằng `std::fs`.
-  - **File kết quả (`report`, cờ `--out <path>`):**
-    - Trước khi chạy đo, chụp toàn bộ `STATS` của mọi shard đang có (qua `Client::stats(0), Client::stats(1), ...` tới khi gặp `InvalidInput` ở TCP, hoặc `Shard::stats().render()` ở chế độ nhúng); sau khi chạy đo xong, chụp lại lần nữa.
-    - Ghi ra file văn bản gồm bốn nhóm mục theo thứ tự: `[params]` (mọi tham số của lần chạy), `[result]` (`ops`, `requests`, `elapsed_s`, `ops_per_s`, `p50_us`, `p99_us`, `p999_us`), `[stats_before:shard=<i>]` và `[stats_after:shard=<i>]` cho từng shard.
-    - Đối với YCSB F, một phép đọc-rồi-ghi được tính là 1 thao tác logic (`ops`) và 2 yêu cầu (`requests`), độ trễ đo từ lúc bắt đầu/định gửi GET tới khi xong PUT.
-    - Khi có `--out`, vẫn in đủ bốn dòng kết quả ra `stdout`. Lỗi tạo hoặc ghi file kết quả trả `BenchError::Failed`.
-- **Nghiệm thu:**
-  1. Năm tải theo định nghĩa của YCSB: A (50% đọc, 50% ghi đè), B (95% đọc), C (chỉ đọc), D (đọc bản mới nhất), F (đọc rồi ghi lại). Tải F làm bằng một GET rồi một PUT từ client. Không có tải E vì kho không quét dải.
-  2. Tải trộn hai nhóm: tỷ lệ key bền và key cache, tỷ lệ đọc ghi, phân bố TTL đều là tham số.
-  3. Hai chế độ điều khiển: vòng kín (số kết nối cố định) và vòng mở (tốc độ đến cố định, độ trễ tính từ thời điểm định gửi).
-  4. Một chế độ nhúng: chạy các shard ngay trong tiến trình máy phát, không qua TCP, để so với các thư viện nhúng. Chế độ này dùng nguyên `emberkv-uring` và `emberkv-core`, không có đường tắt nào trong lõi. Từ việc này `emberkv-bench` phụ thuộc thêm `emberkv-uring`, `emberkv-core`, `emberkv-buf`.
-  5. Kết quả mỗi lần chạy ghi ra một file văn bản gồm: tham số, thông lượng, p50, p99, p99,9, và toàn bộ `STATS` trước và sau.
-  6. Phân bố Zipf được kiểm: với 1 triệu key và θ = 0,99, 10% key đứng đầu nhận khoảng 80% đến 90% số lượt truy cập.
-- **Bất biến liên quan:** không có.
-- **Review:** không cần.
+- **Goal:** `emberkv-bench` can generate the workloads that other systems can also generate.
+- **Read first:** `design.md` sections 1, 6; `architecture.md` section 3 (dependencies of `emberkv-bench`).
+- **Acceptance:**
+  1. Five workloads as defined by YCSB: A (50% reads, 50% overwrites), B (95% reads), C (read only), D (read the latest), F (read then write back). Workload F is made of a GET followed by a PUT from the client. There is no workload E because the store does not scan ranges.
+  2. A mixed workload over two classes: the ratio of durable keys to cache keys, the read/write ratio and the TTL distribution are all parameters.
+  3. Two driving modes: closed loop (fixed number of connections) and open loop (fixed arrival rate, latency counted from the time the request was meant to be sent).
+  4. An embedded mode: run the shards inside the generator process, without TCP, to compare with embedded libraries. This mode uses `emberkv-uring` and `emberkv-core` unchanged, with no shortcut in the core. From this task on, `emberkv-bench` depends additionally on `emberkv-uring`, `emberkv-core`, `emberkv-buf`.
+  5. The result of each run is written to a text file containing: the parameters, throughput, p50, p99, p99.9, and the full `STATS` before and after.
+  6. The Zipf distribution is checked: with 1 million keys and θ = 0.99, the top 10% of keys receive about 80% to 90% of the accesses.
+- **Invariants:** none.
+- **Review:** not needed.
 
-### T-9.2 Kỷ luật đo
+### T-9.2 Measurement discipline
 
-- **Mục tiêu:** Mọi con số trong báo cáo tái lập được và so sánh được.
-- **Đọc trước:** `process/PROCESS.md` mục 3.
-- **Nghiệm thu:**
-  1. `scripts/bench-env.sh` ghi lại: CPU, số lõi, RAM, kernel, model và firmware của SSD, hệ file, bộ điều tốc CPU, phiên bản của mọi hệ được đo, mã commit.
-  2. Giới hạn RAM cho mọi hệ bằng cùng một cách (cgroup v2), cùng một con số. Bộ đệm trang của kernel được tính vào giới hạn đó.
-  3. Trước mỗi lần đo: xoá sạch ổ (`blkdiscard` hoặc tạo lại hệ file), nạp dữ liệu, rồi chạy làm nóng cho tới khi thông lượng ổn định trong 3 cửa sổ liên tiếp. Chỉ đo sau đó.
-  4. Byte ghi xuống ổ lấy từ bộ đếm của thiết bị (`/sys/block/<ổ>/stat`), không lấy từ bộ đếm của chính hệ đang đo.
-  5. Mỗi cấu hình chạy ít nhất 3 lần; báo cáo trung vị và khoảng.
-  6. Mọi tham số không mặc định của mọi hệ được ghi trong sổ tay, kèm lý do.
-- **Bất biến liên quan:** không có.
-- **Review:** bắt buộc (người khác đọc phải chạy lại được).
+- **Goal:** Every number in the report is reproducible and comparable.
+- **Read first:** `process/PROCESS.md` section 3.
+- **Acceptance:**
+  1. `scripts/bench-env.sh` records: CPU, core count, RAM, kernel, SSD model and firmware, file system, CPU frequency governor, the version of every system measured, the commit hash.
+  2. RAM is limited for every system in the same way (cgroup v2), with the same number. The kernel page cache counts toward that limit.
+  3. Before each measurement: wipe the drive clean (`blkdiscard` or recreate the file system), load the data, then run a warm-up until throughput is stable over 3 consecutive windows. Measure only after that.
+  4. Bytes written to the drive are taken from the device counter (`/sys/block/<drive>/stat`), not from the counter of the system being measured.
+  5. Each configuration runs at least 3 times; the report gives the median and the range.
+  6. Every non-default parameter of every system is recorded in the runbook, with the reason.
+- **Invariants:** none.
+- **Review:** required (someone else reading it must be able to rerun it).
 
-### T-9.3 Sổ tay chạy các hệ so sánh
+### T-9.3 Runbook for the comparison systems
 
-- **Mục tiêu:** Mỗi hệ so sánh có một file hướng dẫn cài, cấu hình và chạy tải tương đương.
-- **Đọc trước:** `design.md` mục 8.
-- **Nghiệm thu:**
-  1. `docs/bench/<hệ>.md` cho từng hệ: RocksDB (bắt buộc, cho H5), một kho log lai của Microsoft (FASTER hoặc Garnet), CacheLib với Navy (cho phần cache), và Valkey hoặc Redis làm mốc thuần RAM. Dragonfly có SSD tiering và Aerospike là tuỳ chọn.
-  2. Mỗi file nêu: phiên bản, cách cài, cấu hình, công cụ phát tải được dùng, và những điểm tải không tương đương với tải của kho này.
-  3. Các hệ nhúng được so với chế độ nhúng của `emberkv-bench`. Các hệ có server được so qua mạng trên cùng máy.
-  4. Cấu hình độ bền được làm ngang nhau khi so nhóm bền: mỗi lệnh ghi chỉ được xác nhận sau fsync, có gộp lô. Hệ nào không làm được điều đó thì ghi rõ và chỉ so ở phần cache.
-  5. Các hệ so sánh được cài bên ngoài repo. Không thêm thư viện nào của chúng vào workspace (luật R5).
-- **Bất biến liên quan:** không có.
-- **Review:** không cần.
-- **Phụ thuộc:** T-9.2.
+- **Goal:** Each comparison system has a file that explains how to install, configure and run an equivalent workload.
+- **Read first:** `design.md` section 8.
+- **Acceptance:**
+  1. `docs/bench/<system>.md` for each system: RocksDB (required, for H5), a hybrid log store from Microsoft (FASTER or Garnet), CacheLib with Navy (for the cache part), and Valkey or Redis as a pure-RAM reference point. Dragonfly with SSD tiering and Aerospike are optional.
+  2. Each file states: the version, how to install, the configuration, the load tool used, and the points where the workload is not equivalent to this store's workload.
+  3. Embedded systems are compared with the embedded mode of `emberkv-bench`. Systems with a server are compared over the network on the same machine.
+  4. The durability configuration is made equal when comparing the durable class: each write command is acknowledged only after fsync, with batching. A system that cannot do this is stated explicitly and is compared only in the cache part.
+  5. The comparison systems are installed outside the repo. None of their libraries is added to the workspace (rule R5).
+- **Invariants:** none.
+- **Review:** not needed.
+- **Depends on:** T-9.2.
 
-### T-9.4 Đo H6
+### T-9.4 Measure H6
 
-- **Mục tiêu:** So độ trễ ghi bền với giới hạn vật lý của ổ.
-- **Đọc trước:** `architecture.md` mục 3 (ranh giới `unsafe`, module `emberkv_uring::sys`), 10.
-- **Nghiệm thu:**
-  1. `emberkv-bench fsync-floor`: ghi 4 KiB bằng `O_DIRECT` rồi `fdatasync`, lặp 100 000 lần trên cùng ổ, in p50, p99, p99,9. Chạy hai lần: trên vùng đã được ghi trước đó, và trên vùng vừa cấp chỗ bằng `fallocate` mà chưa ghi. D0 ghi vào vùng loại thứ hai, nên H6 so với số của lần thứ hai; báo cáo nêu cả hai. Lệnh con này dùng bộ đệm căn lề của `emberkv-buf` và các hàm an toàn của `emberkv_uring::sys`; `emberkv-bench` không gọi `libc` và không có `unsafe`.
-  2. Đo p99 của PUT bền ở ba mức tải: 1 kết nối, 64 kết nối, và mức tải bằng nửa thông lượng tối đa (vòng mở).
-  3. H6 lấy ở mức tải thứ ba: p99 của PUT bền chia p99 của phép đo ở nghiệm thu 1.
-  4. Báo cáo ghi ổ có bảo vệ mất điện hay không, vì điều đó đổi con số fsync hàng chục lần.
-- **Bất biến liên quan:** không có.
-- **Review:** không cần.
-- **Phụ thuộc:** T-9.2.
+- **Goal:** Compare the latency of durable writes with the physical limit of the drive.
+- **Read first:** `architecture.md` section 3 (the `unsafe` boundary, module `emberkv_uring::sys`), 10.
+- **Acceptance:**
+  1. `emberkv-bench fsync-floor`: write 4 KiB with `O_DIRECT` then `fdatasync`, repeated 100,000 times on the same drive, and print p50, p99, p99.9. Run it twice: on an area that has been written before, and on an area just allocated with `fallocate` but not yet written. D0 writes into the second kind of area, so H6 is compared with the number from the second run; the report gives both. This subcommand uses the aligned buffer of `emberkv-buf` and the safe functions of `emberkv_uring::sys`; `emberkv-bench` does not call `libc` and has no `unsafe`.
+  2. Measure the p99 of a durable PUT at three load levels: 1 connection, 64 connections, and a load equal to half of the maximum throughput (open loop).
+  3. H6 is taken at the third load level: the p99 of a durable PUT divided by the p99 of the measurement in acceptance item 1.
+  4. The report states whether the drive has power loss protection, because that changes the fsync number by tens of times.
+- **Invariants:** none.
+- **Review:** not needed.
+- **Depends on:** T-9.2.
 
-### T-9.5 Chạy và viết báo cáo
+### T-9.5 Run and write the report
 
-- **Mục tiêu:** Báo cáo cuối của dự án.
-- **Đọc trước:** `design.md` toàn bộ; mọi `docs/reports/stage-*-close.md`.
-- **Nghiệm thu:**
-  1. H5: dữ liệu bền gấp 10 lần RAM, tải YCSB A, B, C với Zipf 0,99, so thông lượng và p99 với RocksDB ở cùng giới hạn RAM và cùng mức bền. H5 đạt khi trung bình nhân của tỷ số thông lượng (kho này chia RocksDB) trên ba tải A, B, C không nhỏ hơn 3; từng tải được báo cáo riêng.
-  2. Phần cache: phát lại trace của chặng 5 trên kho này và trên CacheLib; so tỷ lệ trúng, byte ghi xuống ổ, RAM dùng.
-  3. Phần trộn: cùng một tải trộn hai nhóm chạy trên kho này, và trên cặp "Valkey làm cache cộng RocksDB làm kho bền" với tổng RAM bằng nhau.
-  4. Đo lại H1, H2, H3, H4, H7, H8 trên máy này và ghi cạnh số của các chặng trước.
-  5. `docs/reports/final.md` có năm phần: bảng tám giả thuyết với ngưỡng, số đo được và kết quả (`ĐẠT`, `TRƯỢT` hoặc `CHƯA KẾT LUẬN`); với mỗi giả thuyết không `ĐẠT`, một đoạn giải thích nguyên nhân dựa trên bộ đếm; một mục "Kho này thua ở đâu" viết thẳng; cấu hình máy; cách chạy lại.
-  6. Mọi con số trong báo cáo truy được về một file kết quả trong `docs/reports/raw/`.
-  7. Một agent ở phiên mới soát báo cáo bằng prompt P10 (`process/PROMPTS.md`): mỗi câu kết luận phải có số đứng sau, số đó truy được về một file trong `docs/reports/raw/`, và không có câu nào mạnh hơn số của nó. Câu nào phiên soát nêu là không đạt thì được sửa, rồi báo cáo được soát lại cho tới khi không còn nhận xét.
-- **Bất biến liên quan:** không có.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-9.1, T-9.3, T-9.4.
+- **Goal:** The final report of the project.
+- **Read first:** all of `design.md`; every `docs/reports/stage-*-close.md`.
+- **Acceptance:**
+  1. H5: durable data 10 times the RAM, YCSB workloads A, B, C with Zipf 0.99, compare throughput and p99 with RocksDB under the same RAM limit and the same durability level. H5 is met when the geometric mean of the throughput ratio (this store divided by RocksDB) over the three workloads A, B, C is not less than 3; each workload is also reported separately.
+  2. Cache part: replay the trace from stage 5 on this store and on CacheLib; compare hit ratio, bytes written to the drive, and RAM used.
+  3. Mixed part: the same two-class mixed workload runs on this store, and on the pair "Valkey as the cache plus RocksDB as the durable store" with the same total RAM.
+  4. Measure H1, H2, H3, H4, H7, H8 again on this machine and record them next to the numbers from the earlier stages.
+  5. `docs/reports/final.md` has five parts: a table of the eight hypotheses with threshold, measured number and result (`MET`, `MISSED` or `INCONCLUSIVE`); for each hypothesis that is not `MET`, a paragraph explaining the cause based on the counters; a section "Where this store loses" written plainly; the machine configuration; how to rerun.
+  6. Every number in the report can be traced to a result file in `docs/reports/raw/`.
+  7. An agent in a fresh session reviews the report with prompt P10 (`process/PROMPTS.md`): every conclusion must have a number behind it, that number must be traceable to a file in `docs/reports/raw/`, and no sentence may be stronger than its number. Any sentence the review session flags as failing is fixed, and then the report is reviewed again until no comments remain.
+- **Invariants:** none.
+- **Review:** required.
+- **Depends on:** T-9.1, T-9.3, T-9.4.
 
-## Cổng chặng
+## Stage gates
 
-- `scripts/check.sh` in `CHECK OK`.
-- `scripts/sim.sh full` qua với các dòng dưới.
+- `scripts/check.sh` prints `CHECK OK`.
+- `scripts/sim.sh full` passes with the lines below.
 - sim-full: 200000 all
-- Phép đo H5 đã chạy và có trong báo cáo đóng chặng (ngưỡng: trung bình nhân của tỷ số thông lượng trên ba tải A, B, C không nhỏ hơn 3).
-- Phép đo H6 đã chạy và có trong báo cáo đóng chặng (ngưỡng: không quá 2 lần).
-- `docs/reports/final.md` có đủ năm phần ở nghiệm thu 5 của T-9.5 và đã qua bước soát ở nghiệm thu 7.
-- Review T-9.2, T-9.5 đạt.
+- The H5 measurement has been run and is in the stage close report (threshold: the geometric mean of the throughput ratio over the three workloads A, B, C is not less than 3).
+- The H6 measurement has been run and is in the stage close report (threshold: not more than 2 times).
+- `docs/reports/final.md` has all five parts of acceptance item 5 of T-9.5 and has passed the review step of acceptance item 7.
+- Reviews of T-9.2, T-9.5 are PASS.
 
-## Rủi ro và điều cần người quyết
+## Risks and decisions for the human
 
-- **So sánh không công bằng.** Mỗi hệ có công cụ đo và mặc định riêng. Chỗ nào không làm ngang được thì nói ra trong báo cáo thay vì chọn cấu hình có lợi cho mình.
-- **Giả thuyết `TRƯỢT` là kết quả hợp lệ.** Dự án không thất bại khi H5 hay H6 `TRƯỢT`; nó thất bại khi báo cáo che điều đó. `TRƯỢT` và `CHƯA KẾT LUẬN` không chặn việc đóng chặng. Không đổi ngưỡng sau khi đã thấy số.
-- **Ổ phổ thông.** Ổ không có bảo vệ mất điện có fsync chậm; H6 đo tỷ số nên vẫn có nghĩa, nhưng thông lượng ghi bền tuyệt đối sẽ thấp. Báo cáo phải nói rõ loại ổ.
-- **Tên và phiên bản các hệ so sánh thay đổi theo thời gian.** Danh sách ở T-9.3 là đề xuất lúc viết gói; người chốt lại lúc mở chặng.
+- **Unfair comparison.** Each system has its own measurement tools and defaults. Where things cannot be made equal, say so in the report instead of choosing a configuration that favors this store.
+- **A `MISSED` hypothesis is a valid result.** The project does not fail when H5 or H6 is `MISSED`; it fails when the report hides that. `MISSED` and `INCONCLUSIVE` do not block closing the stage. Do not change a threshold after seeing the numbers.
+- **Consumer drives.** A drive without power loss protection has slow fsync; H6 measures a ratio so it still means something, but the absolute durable write throughput will be low. The report must state the drive type clearly.
+- **Names and versions of the comparison systems change over time.** The list in T-9.3 is a proposal made when the package was written; the human finalizes it when the stage opens.

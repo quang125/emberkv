@@ -1,182 +1,182 @@
-# Prompt dán sẵn
+# Ready-to-paste prompts
 
-Mỗi prompt dưới đây dán nguyên văn cho agent viết code. Chỗ trong `<...>` là chỗ cần điền. Agent nào đọc được `AGENTS.md` hoặc `CLAUDE.md` đều dùng được.
+Paste each prompt below verbatim to the coding agent. The parts in `<...>` are to be filled in. Any agent that can read `AGENTS.md` or `CLAUDE.md` can use them.
 
-Thứ tự dùng trong một chặng: P1, P9, rồi lặp P2 (và P3 nếu việc cần review), cuối cùng P4.
+The order of use within a stage: P1, P9, then repeat P2 (and P3 if the task needs review), and finally P4.
 
-## P0. Lần đầu trên máy mới
+## P0. First time on a new machine
 
-Dùng một lần, ngay sau khi giải nén gói này vào một thư mục trống.
-
-```
-Thư mục hiện tại chứa một gói tài liệu cho dự án emberkv, chưa có code.
-
-Việc cần làm:
-1. Đọc AGENTS.md, process/PROCESS.md, docs/STATE.md, docs/roadmap.md, docs/stages/stage-0.md.
-2. In dòng "Đã nạp: ..." liệt kê các file đã đọc.
-3. Tóm tắt trong tối đa 10 dòng: dự án xây cái gì, quy trình làm việc ra sao, chặng 0 gồm những việc nào.
-4. Liệt kê mọi điều trong các file trên mà bạn thấy thiếu hoặc mâu thuẫn. Chưa sửa gì. Sau khi tôi trả lời, ghi các câu hỏi còn mở vào docs/STATE.md mục "Câu hỏi mở" trong T-0.1.
-5. Kiểm môi trường theo mục "Kiểm môi trường" của stage-0.md và báo kết quả từng lệnh. Thiếu gì thì báo tôi, không tự cài.
-
-Chưa tạo file nào, chưa chạy git init. Chờ tôi trả lời rồi mới làm T-0.1.
-```
-
-## P1. Mở chặng
+Use once, right after unpacking this package into an empty directory.
 
 ```
-Mở chặng <N>.
+The current directory contains a documentation package for the emberkv project. There is no code yet.
 
-Làm đúng mục 5 "mở chặng N" trong process/PROCESS.md:
-- So docs/stages/stage-<N>.md với code đang có.
-- Viết phần bổ sung vào docs/stages/stage-<N>.md dưới dạng đề xuất: chỗ spec không còn khớp code, chỗ spec thiếu. Nếu N >= 4: thêm "Chạm file" và "Hợp đồng" cho từng việc. Trạng thái spec vẫn là NHÁP.
-- Liệt kê câu hỏi cần tôi quyết.
+What to do:
+1. Read AGENTS.md, process/PROCESS.md, docs/STATE.md, docs/roadmap.md, docs/stages/stage-0.md.
+2. Print a line "Loaded: ..." listing the files you read.
+3. Summarize in at most 10 lines: what the project builds, how the work process goes, which tasks stage 0 consists of.
+4. List everything in the files above that you find missing or contradictory. Fix nothing yet. After I answer, record the questions that are still open in docs/STATE.md under "Open questions" in T-0.1.
+5. Check the environment following the section "Environment check" of stage-0.md and report the result of each command. If anything is missing, tell me; do not install it yourself.
 
-Không viết code. Chưa commit gì.
+Do not create any file yet, do not run git init. Wait for my answers before doing T-0.1.
 ```
 
-## P2. Làm một việc
+## P1. Open a stage
 
 ```
-Làm <T-N.x>.
+Open stage <N>.
 
-Theo vòng lặp 4.2 trong process/PROCESS.md. Nhắc lại ba điều:
-- Viết test trước, cho từng tiêu chí nghiệm thu của việc.
-- Chỉ chạm các file mà việc liệt kê và các file trong danh sách "Luôn thuộc phạm vi của mọi việc" của AGENTS.md. Cần chạm file khác thì dừng và hỏi.
-- Kết thúc bằng: kết quả scripts/check.sh, kết quả scripts/sim.sh quick, hash commit, và danh sách điều lệch spec (hoặc ghi "không có"). Lệch spec được báo ở đây chỉ gồm hai loại nêu ở cuối mục 6 của process/PROCESS.md. Mọi lệch khác phải dừng trước khi commit.
+Follow exactly section 5 "open stage N" in process/PROCESS.md:
+- Compare docs/stages/stage-<N>.md with the existing code.
+- Write additions into docs/stages/stage-<N>.md as a proposal: places where the spec no longer matches the code, places where the spec is missing something. If N >= 4: add "Files touched" and "Contract" for each task. The spec status stays DRAFT.
+- List the questions I need to decide.
 
-Việc thuộc chặng 0 thì theo thêm mục "Ngoại lệ của chặng 0" trong docs/stages/stage-0.md.
-Nếu việc quá lớn cho một phiên, dừng lại và đề xuất cách tách. Không tự tách.
+Write no code. Commit nothing yet.
 ```
 
-## P3. Review bằng mắt mới
-
-Chạy trong một phiên mới. Không dùng lại phiên đã viết việc đó.
+## P2. Do one task
 
 ```
-Review <T-N.x>. Bạn là người soát, không phải người viết. Không sửa code.
+Do <T-N.x>.
 
-Làm đúng mục 5 "review T-N.x" trong process/PROCESS.md:
-1. Đọc AGENTS.md, spec của việc trong docs/stages/stage-<N>.md, và các bất biến INV mà việc ghi là có liên quan.
-2. Tìm commit của việc: git log --oneline --grep='^<T-N.x>:'. Xem diff của từng commit bằng git show. Nếu đây là lần review lại, chỉ xem các commit có sau lần review trước.
-3. Chạy lại scripts/check.sh và scripts/sim.sh quick.
-4. Viết docs/reports/review-<T-N.x>.md theo mẫu trong process/TEMPLATES.md.
-5. Cập nhật dòng của việc trong docs/STATE.md: kết luận ĐẠT thì chuyển sang DONE, có CHẶN thì chuyển về DOING. Commit hai file đó với message "review <T-N.x>: ĐẠT" hoặc "review <T-N.x>: CHẶN".
+Follow loop 4.2 in process/PROCESS.md. Three reminders:
+- Write tests first, one for each acceptance criterion of the task.
+- Touch only the files the task lists and the files in the "Always in scope for every task" list of AGENTS.md. If you need to touch another file, stop and ask.
+- Finish with: the result of scripts/check.sh, the result of scripts/sim.sh quick, the commit hash, and the list of deviations from the spec (or write "none"). The deviations from the spec that may be reported here consist only of the two kinds named at the end of section 6 of process/PROCESS.md. Any other deviation must stop work before the commit.
 
-Bạn chỉ được sửa đúng hai file: báo cáo review và dòng của việc trong docs/STATE.md.
-
-Tìm theo thứ tự ưu tiên:
-a. Code làm sai một bất biến, hoặc có đường chạy mà bất biến không được kiểm.
-b. Tiêu chí nghiệm thu chưa có test, hoặc test không thật sự kiểm điều nó nói.
-c. Code lệch docs/architecture.md hoặc docs/formats.md mà không có D-n.
-d. Dữ liệu từ đĩa hoặc từ mạng được tin mà không kiểm (độ dài, checksum, tràn số).
-e. Chỗ phá tính tất định của lõi.
-
-Mỗi phát hiện ghi: mức (CHẶN, NÊN SỬA, GHI CHÚ), file và dòng, vì sao sai, cách tái hiện.
-Nếu không tìm thấy gì ở mức CHẶN, nói rõ bạn đã kiểm những gì.
+If the task belongs to stage 0, also follow the section "Exceptions for stage 0" in docs/stages/stage-0.md.
+If the task is too large for one session, stop and propose how to split it. Do not split it yourself.
 ```
 
-## P4. Đóng chặng
+## P3. Review with fresh eyes
+
+Run in a new session. Do not reuse the session that wrote the task.
 
 ```
-Đóng chặng <N>.
+Review <T-N.x>. You are the reviewer, not the writer. Do not edit code.
 
-Làm đúng mục 5 "đóng chặng N" trong process/PROCESS.md:
-- Chạy scripts/check.sh, scripts/sim.sh full, scripts/mutants.sh all (từ chặng 2), và các phép đo ghi trong spec chặng. Lệnh chạy lâu thì chạy nền và đọc log.
-- So code với docs/architecture.md, docs/formats.md, docs/protocol.md. Liệt kê chỗ lệch chưa có D-n.
-- Ghi cho mỗi giả thuyết của chặng một kết quả: ĐẠT, TRƯỢT, hoặc CHƯA KẾT LUẬN kèm lý do. Không đổi ngưỡng.
-- Viết docs/reports/stage-<N>-close.md theo mẫu.
+Follow exactly section 5 "review T-N.x" in process/PROCESS.md:
+1. Read AGENTS.md, the task's spec in docs/stages/stage-<N>.md, and the INV invariants that the task lists as related.
+2. Find the task's commit: git log --oneline --grep='^<T-N.x>:'. View the diff of each commit with git show. If this is a re-review, look only at the commits made after the previous review.
+3. Rerun scripts/check.sh and scripts/sim.sh quick.
+4. Write docs/reports/review-<T-N.x>.md using the template in process/TEMPLATES.md.
+5. Update the task's line in docs/STATE.md: verdict PASS moves it to DONE, a BLOCKER moves it back to DOING. Commit those two files with the message "review <T-N.x>: PASS" or "review <T-N.x>: BLOCK".
 
-Trong báo cáo, mục "File lõi nên đọc lại" phải liệt kê tối đa 5 file, kèm một câu về điều cần hiểu ở mỗi file.
-Chưa cập nhật STATE.md và roadmap.md, chưa commit, chưa đặt thẻ khi tôi chưa xác nhận.
+You may edit exactly two files: the review report and the task's line in docs/STATE.md.
+
+Look in this order of priority:
+a. Code that breaks an invariant, or a path where an invariant is not checked.
+b. An acceptance criterion with no test, or a test that does not really check what it claims.
+c. Code that deviates from docs/architecture.md or docs/formats.md without a D-n.
+d. Data from disk or from the network that is trusted without checking (length, checksum, overflow).
+e. Anything that breaks the determinism of the core.
+
+For each finding record: level (BLOCKER, SHOULD FIX, NOTE), file and line, why it is wrong, how to reproduce it.
+If you find nothing at BLOCKER level, say clearly what you checked.
 ```
 
-## P5. Báo bug
+## P4. Close a stage
 
 ```
-Báo bug: <mô tả hiện tượng, seed hoặc lệnh tái hiện nếu có>. Mức: <CHẶN | THƯỜNG>.
+Close stage <N>.
 
-Làm đúng mục 5 "báo bug" trong process/PROCESS.md.
-Viết test tái hiện trước và cho tôi thấy nó trượt. Sau đó mới tìm nguyên nhân và sửa.
-Ghi rõ bất biến INV nào bị vi phạm. Nếu không bất biến nào phủ lỗi này, đề xuất một bất biến mới bằng D-n.
+Follow exactly section 5 "close stage N" in process/PROCESS.md:
+- Run scripts/check.sh, scripts/sim.sh full, scripts/mutants.sh all (from stage 2), and the measurements listed in the stage spec. For long-running commands, run them in the background and read the log.
+- Compare the code with docs/architecture.md, docs/formats.md, docs/protocol.md. List the deviations that have no D-n yet.
+- Give each hypothesis of the stage a result: MET, MISSED, or INCONCLUSIVE with the reason. Do not change thresholds.
+- Write docs/reports/stage-<N>-close.md using the template.
+
+In the report, the section "Core files to reread" must list at most 5 files, with one sentence on what to understand in each file.
+Do not update STATE.md and roadmap.md, do not commit, do not place the tag until I have confirmed.
 ```
 
-## P6. Đề xuất đổi thiết kế
+## P5. Report a bug
 
 ```
-Đề xuất đổi: <điều muốn đổi và lý do>.
+Report bug: <description of the symptom, seed or reproduction command if any>. Level: <BLOCKER | NORMAL>.
 
-Viết một mục D-n trong docs/decisions.md ở trạng thái ĐỀ XUẤT theo mẫu. Phải có:
-- ít nhất hai phương án, kể cả phương án "giữ nguyên";
-- cái giá của phương án được đề nghị;
-- tài liệu, bất biến và việc nào bị ảnh hưởng.
-
-Chưa sửa code hay tài liệu nào khác khi tôi chưa duyệt.
+Follow exactly section 5 "report bug" in process/PROCESS.md.
+Write the reproducing test first and show me that it fails. Only then find the cause and fix it.
+State clearly which INV invariant was violated. If no invariant covers this bug, propose a new invariant through a D-n.
 ```
 
-## P7. Tiếp tục sau khi mất ngữ cảnh
-
-Dùng khi mở phiên mới giữa chừng, hoặc khi agent có vẻ quên luật.
+## P6. Propose a design change
 
 ```
-Tiếp tục.
+Propose a change: <what to change and why>.
 
-Trước hết nạp lại theo mục "Trước khi sửa bất cứ file nào" của AGENTS.md và in dòng "Đã nạp: ...".
-Sau đó chạy git status và git log -5 --oneline, đối chiếu với docs/STATE.md, và báo:
-- việc nào đang DOING,
-- trong thư mục làm việc có thay đổi nào chưa commit không,
-- bước kế tiếp là gì.
+Write a D-n entry in docs/decisions.md with status PROPOSED, using the template. It must have:
+- at least two options, including the option "keep as is";
+- the cost of the recommended option;
+- which documents, invariants and tasks are affected.
 
-Nếu STATE.md và git không khớp nhau, dừng lại và hỏi tôi.
-Khớp nghĩa là: việc DOING (nếu có) là việc duy nhất có thay đổi chưa commit; mọi việc REVIEW hoặc DONE đều có commit mang tiền tố của nó (kiểm bằng git log --oneline --grep='^<T-N.x>:'). Riêng T-0.1 không có commit riêng.
+Change no code or other document until I approve.
 ```
 
-## P8. Giảng lại phần lõi
+## P7. Continue after losing context
 
-Dùng khi đóng chặng, để người hiểu code chứ không chỉ thấy cổng xanh.
-
-```
-Giảng cho tôi <đường ghi nhóm bền | đường đọc nguội | khôi phục sau crash | bộ dọn | ...> theo đúng code hiện tại.
-
-Yêu cầu:
-- Đi theo một request cụ thể từ lúc vào tới lúc trả lời, từng bước một.
-- Mỗi bước ghi file và tên hàm, và trạng thái nào bị đổi.
-- Chỉ ra chỗ nào bảo vệ bất biến nào (ghi ID).
-- Chỉ ra chỗ code khác docs/architecture.md, nếu có.
-- Không sửa gì.
-```
-
-## P9. Duyệt spec chặng
-
-Dùng sau P1, khi đã đọc phần đề xuất và có câu trả lời cho các câu hỏi của agent.
+Use when opening a new session midway, or when the agent seems to have forgotten the rules.
 
 ```
-Duyệt spec chặng <N>.
+Continue.
 
-Câu trả lời của tôi: <trả lời từng câu hỏi; ghi rõ đề xuất nào không được nhận>.
+First reload following the section "Before editing any file" of AGENTS.md and print the line "Loaded: ...".
+Then run git status and git log -5 --oneline, compare with docs/STATE.md, and report:
+- which task is DOING,
+- whether the working directory has any uncommitted changes,
+- what the next step is.
 
-Làm đúng mục 5 "duyệt spec chặng N" trong process/PROCESS.md:
-- Áp các câu trả lời của tôi vào docs/stages/stage-<N>.md.
-- Đặt dòng trạng thái của spec thành "Trạng thái spec: ĐÃ DUYỆT".
-- Trong docs/STATE.md: đặt chặng đang mở là <N>, ghi danh sách việc của chặng, tất cả ở TODO.
-- Commit với message "stage-<N>: open".
-
-Chưa làm việc nào của chặng.
+If STATE.md and git do not match, stop and ask me.
+Matching means: the DOING task (if any) is the only task with uncommitted changes; every REVIEW or DONE task has a commit carrying its prefix (check with git log --oneline --grep='^<T-N.x>:'). T-0.1 alone has no commit of its own.
 ```
 
-## P10. Soát báo cáo đo
+## P8. Walk through the core
 
-Chạy trong một phiên mới. Không dùng lại phiên đã viết báo cáo.
+Use when closing a stage, so that the human understands the code and does not just see green gates.
 
 ```
-Soát báo cáo đo <đường dẫn báo cáo, ví dụ docs/reports/final.md>. Bạn là người soát, không phải người viết.
+Walk me through <the durable-class write path | the cold read path | crash recovery | the cleaner | ...> according to the current code.
 
-1. Đọc báo cáo và các file kết quả trong docs/reports/raw/ mà nó dựa vào.
-2. Với mỗi câu kết luận, kiểm ba điều:
-   a. Câu đó có số đứng sau.
-   b. Số đó truy được về một file trong docs/reports/raw/.
-   c. Câu đó không mạnh hơn số của nó.
-3. Viết nhận xét cho từng câu không đạt: trích câu, nêu điều nào trong ba điều trên không đạt, và vì sao.
+Requirements:
+- Follow one concrete request from the moment it comes in to the moment it is answered, step by step.
+- For each step give the file and function name, and which state is changed.
+- Point out where each invariant is protected (give the ID).
+- Point out where the code differs from docs/architecture.md, if anywhere.
+- Change nothing.
+```
 
-Không sửa báo cáo, không sửa file nào. Chỉ viết nhận xét trong câu trả lời.
-Nếu mọi câu đều đạt, nói rõ bạn đã kiểm những câu nào.
+## P9. Approve a stage spec
+
+Use after P1, once you have read the proposal and have answers to the agent's questions.
+
+```
+Approve the spec of stage <N>.
+
+My answers: <answer each question; state clearly which proposals are not accepted>.
+
+Follow exactly section 5 "approve the spec of stage N" in process/PROCESS.md:
+- Apply my answers to docs/stages/stage-<N>.md.
+- Set the status line of the spec to "Spec status: APPROVED".
+- In docs/STATE.md: set the open stage to <N>, record the stage's task list, all at TODO.
+- Commit with the message "stage-<N>: open".
+
+Do not do any task of the stage yet.
+```
+
+## P10. Review a measurement report
+
+Run in a new session. Do not reuse the session that wrote the report.
+
+```
+Review the measurement report <path of the report, for example docs/reports/final.md>. You are the reviewer, not the writer.
+
+1. Read the report and the result files in docs/reports/raw/ that it rests on.
+2. For each concluding sentence, check three things:
+   a. The sentence has a number behind it.
+   b. The number can be traced to a file in docs/reports/raw/.
+   c. The sentence is not stronger than its number.
+3. Write a comment for each sentence that fails: quote the sentence, say which of the three checks it fails, and why.
+
+Do not edit the report, do not edit any file. Write the comments only in your answer.
+If every sentence passes, say clearly which sentences you checked.
 ```

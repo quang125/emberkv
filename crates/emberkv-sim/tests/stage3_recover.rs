@@ -60,6 +60,7 @@ fn cfg() -> ShardConfig {
         ckpt_d0_bytes: CKPT_D0_BYTES,
         ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
         ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+        no_ttl_classes: false,
     }
 }
 
@@ -580,6 +581,8 @@ fn a_bad_superblock_is_read_twice_and_then_the_other_one_is_used() {
             .count()
     };
     assert_eq!((reads(0), reads(SB_SIZE)), (2, 1));
+    let s = h.machine.stats();
+    assert_eq!((s.read_retries, s.err_read, s.err_corrupt), (1, 0, 1));
     // B was number 2; the new one takes the place of A.
     assert_eq!(superblock(&h.disk, 3).epoch, 1);
     put_ok(&mut h, b"k", b"v");
@@ -658,7 +661,8 @@ fn the_segment_table_is_rebuilt_around_the_chain() {
             (m.bad, m.reserve_at_alloc, m.free_at_alloc),
             (false, 0, NONE_U32)
         );
-        assert_eq!(m.image.is_some(), seg < 3);
+        // Only the segment with the tail keeps its image.
+        assert_eq!(m.image.is_some(), seg == 2);
     }
     let trims: Vec<_> = h
         .action_log()
@@ -672,7 +676,7 @@ fn the_segment_table_is_rebuilt_around_the_chain() {
     );
     assert_eq!(trims, [&want]);
     assert_eq!(stat(&mut h, "segs_free"), u64::from(SSD_SEGS) - 4);
-    assert_eq!(stat(&mut h, "ram_segs_used"), 3);
+    assert_eq!(stat(&mut h, "ram_segs_used"), 1);
     // Acceptance 20, for a RAM segment.
     let max = (0..3).map(|s| header(&h.disk, s).seg_seq).max();
     let cache = Op::Put {
@@ -977,6 +981,9 @@ fn a_bad_first_read_changes_nothing() {
             assert_eq!(shard.phase(), Phase::Ready, "{what}: {:?}", log.last());
             assert_eq!(shard.stats().recover_replayed, 150, "{what}");
             assert_eq!(shard.stats().index_used_slots, 150, "{what}");
+            // Acceptance 7 of T-4.2.
+            let s = shard.stats();
+            assert_eq!((s.read_retries, s.err_read, s.err_corrupt), (1, 0, 0));
             assert_eq!(shard.check_invariants(&disk), Ok(()), "{what}");
             let want = format!("offset: {at}, len: {SEG_SIZE}");
             let reads = log.iter().filter(|a| a.contains(&want)).count();
@@ -999,6 +1006,10 @@ fn a_d0_segment_that_cannot_be_read_is_fatal() {
             assert_eq!(shard.phase(), Phase::Stopped);
             let last = log.last().expect("actions");
             assert!(last.starts_with("Fatal"), "{last}");
+            // The segments of the log never count as damaged records.
+            let s = shard.stats();
+            let errors = (s.read_retries, s.err_read, s.err_corrupt);
+            assert_eq!(errors, (1, u64::from(!short), 0));
             // Nothing was written: the store can be tried again.
             assert!(!log.iter().any(|a| a.starts_with("Write")));
             assert!(!log.iter().any(|a| a.starts_with("Trim")));
@@ -1018,6 +1029,8 @@ fn an_unreadable_superblock_leaves_the_other() {
         }
     });
     assert_eq!(shard.phase(), Phase::Ready);
+    let s = shard.stats();
+    assert_eq!((s.read_retries, s.err_read, s.err_corrupt), (1, 1, 0));
     let (shard, log) = boot_with(&mut disk, cfg(), |_, _, _| Err(IoError::Os(5)));
     assert_eq!(shard.phase(), Phase::Stopped);
     assert_eq!(log.len(), 5, "two reads of each copy, then Fatal: {log:?}");
@@ -1076,9 +1089,10 @@ fn a_chain_that_leads_nowhere_is_fatal() {
     }
 }
 
-// Every D0 image has its place in RAM (INV-15): a store that needs more says so.
+// Only the last segment of the chain needs a place in RAM (INV-15), so a store
+// with more D0 segments than `ram_segs` opens, and every key is there.
 #[test]
-fn a_chain_longer_than_ram_is_fatal() {
+fn a_chain_longer_than_ram_opens_with_every_key() {
     let more = ShardConfig {
         ram_segs: RAM_SEGS_MIN_SSD + 4,
         ..cfg()
@@ -1092,24 +1106,46 @@ fn a_chain_longer_than_ram_is_fatal() {
         Shard::open(more.clone(), now, out)
     });
     while h.step() {}
-    let value = vec![1u8; 8000];
-    let mut i = 0;
-    while h.machine.segtab().ram_used() <= RAM_SEGS_MIN_SSD {
-        // Many at once: this is about the segments, not about the commits.
-        for _ in 0..100 {
-            h.request(1, 7, put(&key8(i), &value));
-            i += 1;
+    const VALUE_BYTES: u32 = 8000;
+    const BATCH_SIZE: u32 = 100;
+    let value = |i: u32| {
+        let mut value = vec![1u8; VALUE_BYTES as usize];
+        value[..4].copy_from_slice(&i.to_le_bytes());
+        value
+    };
+    // Write enough payload to cross the reopen budget even as background
+    // eviction keeps the number of resident D0 images below that budget.
+    let i = RAM_SEGS_MIN_SSD * SEG_SIZE / VALUE_BYTES + 1;
+    for start in (0..i).step_by(BATCH_SIZE as usize) {
+        let end = (start + BATCH_SIZE).min(i);
+        for k in start..end {
+            h.request(1, k, put(&key8(k), &value(k)));
         }
         while h.step() {}
+        let replies = h.take_replies();
+        assert_eq!(replies.len(), (end - start) as usize);
+        assert!(replies.iter().all(|r| r.2 == Response::Ok));
     }
-    assert!(h.take_replies().iter().all(|r| r.2 == Response::Ok));
-    let mut disk = lose(h);
-    let (shard, log) = boot_with(&mut disk, cfg(), |_, _, buf| Ok(buf));
-    assert_eq!(shard.phase(), Phase::Stopped);
-    assert!(log.last().is_some_and(|a| a.contains("ram_segs")));
-    let (shard, _) = boot_with(&mut disk, more, |_, _, buf| Ok(buf));
-    assert_eq!(shard.phase(), Phase::Ready);
-    assert_eq!(shard.stats().recover_replayed, u64::from(i));
+    assert!(h.machine.stats().segs_opened > u64::from(RAM_SEGS_MIN_SSD));
+    let mut h = start(lose(h));
+    while h.machine.phase() == Phase::Booting {
+        assert!(h.machine.segtab().ram_used() <= 1, "one image at a time");
+        assert!(h.step());
+    }
+    assert_eq!(h.machine.phase(), Phase::Ready);
+    assert_eq!(h.machine.stats().recover_replayed, u64::from(i));
+    assert_eq!(h.machine.stats().index_used_slots, u64::from(i));
+    let chain = h.machine.segtab().ssd_ids_in_use();
+    assert!(chain.len() as u32 > RAM_SEGS_MIN_SSD, "{}", chain.len());
+    assert_eq!(h.machine.segtab().ram_used(), 1);
+    assert_eq!(h.machine.check_invariants(&h.disk), Ok(()));
+    for k in 0..i {
+        h.request(1, k, get(&key8(k)));
+        while h.step() {}
+        let replies = h.take_replies();
+        assert_eq!(replies, [(1, k, Response::Value(value(k)))]);
+    }
+    assert!(h.machine.stats().hit_ssd_durable > u64::from(i) * 9 / 10);
 }
 
 #[test]

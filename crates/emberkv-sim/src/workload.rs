@@ -341,6 +341,7 @@ impl Workload {
             Class::Cache
         };
         let keys = &self.keys[class_index(class)];
+        let keys_len = keys.len();
         // A scenario has at least one key per class; a key count fits in u64.
         let mut ki = self.rng.below(keys.len() as u64) as usize;
         let r = self.rng.below(u64::from(PCT)) as u32;
@@ -355,12 +356,26 @@ impl Workload {
             let key = self.keys[class_index(class)][ki].clone();
             Op::Get { class, key }
         } else if r < p.get_pct + p.put_pct {
+            let ki = self.skew(ki, keys_len);
             self.put_op(class, ki)
         } else if r < p.get_pct + p.put_pct + p.delete_pct {
+            let ki = self.skew(ki, keys_len);
             let key = self.keys[class_index(class)][ki].clone();
             Op::Delete { class, key }
         } else {
             Op::Stats
+        }
+    }
+
+    /// The key index of a write: with the write skew of the reading mode, most
+    /// writes go to the first keys.
+    fn skew(&mut self, ki: usize, keys_len: usize) -> usize {
+        match self.hot {
+            Some(h) if h.head_pct > 0 && self.rng.chance(u32::from(h.head_pct), PCT) => self
+                .rng
+                .below(u64::from(h.head_keys).min(keys_len as u64).max(1))
+                as usize,
+            _ => ki,
         }
     }
 

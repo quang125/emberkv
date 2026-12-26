@@ -8,8 +8,9 @@ use std::rc::Rc;
 use emberkv_buf::AlignedBuf;
 
 use crate::consts::{
-    BLOCK, MAX_SSD_SEGS, NONE_U32, RAM_SEG_BASE, RESERVE_CLEAN_SEGS, RESERVE_DELETE_SEGS,
-    RESERVE_PUT_SEGS, SEG_BASE, SEG_HDR, SEG_ID_BITS, SEG_SIZE,
+    BLOCK, LOW_WATER_MIN_SEGS, LOW_WATER_PCT, MAX_SSD_SEGS, NONE_U32, RAM_SEG_BASE,
+    RESERVE_CACHE_SEGS, RESERVE_CLEAN_SEGS, RESERVE_DELETE_SEGS, RESERVE_PUT_SEGS, SEG_BASE,
+    SEG_HDR, SEG_ID_BITS, SEG_SIZE,
 };
 use crate::record::{
     decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordError,
@@ -36,6 +37,33 @@ const RESERVE_CKPT_EXTRA: u32 = 2;
 pub fn ssd_offset(seg: SegId, offset: u32) -> u64 {
     // Both factors are below 2^32 and SEG_SIZE is 2^20, so this fits in u64.
     SEG_BASE + u64::from(seg.0) * u64::from(SEG_SIZE) + u64::from(offset)
+}
+
+/// The part of the file a read of the record at `addr` must cover, as
+/// `(offset, length)`: from the block that holds the start of the record, for
+/// `span + 1` blocks (`docs/architecture.md` section 9.1, step 4).
+pub(crate) fn cold_range(addr: Addr, span: u8) -> (u64, u32) {
+    let first_block = addr.offset() / BLOCK * BLOCK;
+    // `span + 1` is at most 256 blocks, so the product fits in u32.
+    (
+        ssd_offset(addr.seg(), first_block),
+        (u32::from(span) + 1) * BLOCK,
+    )
+}
+
+/// Decodes the record at `addr` from `buf`, which holds the bytes `cold_range`
+/// names. Any length and any content of `buf` is valid input; the record must
+/// end within `buf` and within its segment.
+pub(crate) fn decode_cold<'a>(
+    buf: &'a [u8],
+    addr: Addr,
+    crc: &RecordCrc,
+) -> Result<RecordRef<'a>, RecordError> {
+    let start = (addr.offset() % BLOCK) as usize;
+    let rest = buf.get(start..).ok_or(RecordError::TooShort)?;
+    let in_buf = u32::try_from(rest.len()).unwrap_or(u32::MAX);
+    let max_len = SEG_SIZE.saturating_sub(addr.offset()).min(in_buf);
+    decode(rest, max_len, crc)
 }
 
 /// State of a segment. The codes are the ones of the checkpoint segment table
@@ -88,7 +116,8 @@ pub struct SegMeta {
     pub image: Option<SegImage>,
     /// Bytes appended, header included.
     pub fill: u32,
-    /// Bytes submitted for writing (D streams and CKPT).
+    /// Bytes submitted for writing. A cache segment is submitted once, when it
+    /// is closed, and `durable` stays 0: nothing syncs it.
     pub flushed: u32,
     /// Bytes confirmed by a sync.
     pub durable: u32,
@@ -362,6 +391,12 @@ impl SegTab {
         runs
     }
 
+    /// SSD segments of the store, free or not.
+    pub fn ssd_segs(&self) -> u32 {
+        // Built from a u32 in `new`.
+        self.ssd.len() as u32
+    }
+
     /// SSD segments in state `Free`.
     pub fn ssd_free(&self) -> u32 {
         // At most ssd_segs ids, which is a u32.
@@ -396,9 +431,23 @@ impl SegTab {
     }
 
     /// `RESERVE_PUT`: with no more free SSD segments than this, durable PUT is
-    /// refused and the cache streams get none.
+    /// refused.
     pub fn reserve_put(&self) -> u32 {
         self.reserve_delete() + RESERVE_PUT_SEGS
+    }
+
+    /// `RESERVE_CACHE` (D-28): with no more free SSD segments than this, the
+    /// cache streams get none.
+    pub fn reserve_cache(&self) -> u32 {
+        self.reserve_put() + RESERVE_CACHE_SEGS
+    }
+
+    /// `LOW_WATER`: with no more free SSD segments than this, segments are
+    /// reclaimed for lack of space.
+    pub fn low_water(&self) -> u32 {
+        let part = u64::from(self.ssd_segs()) * u64::from(LOW_WATER_PCT) / 100;
+        // At most ssd_segs, which is a u32.
+        self.reserve_put() + LOW_WATER_MIN_SEGS.max(part as u32)
     }
 
     /// The segment `stream` would get now and the reserve applied to it; `None`
@@ -408,7 +457,7 @@ impl SegTab {
             Stream::Ckpt => 0,
             Stream::D1 | Stream::D2 => self.reserve_ckpt(),
             Stream::D0 => self.reserve_clean(),
-            Stream::C(_) => self.reserve_put(),
+            Stream::C(_) => self.reserve_cache(),
             Stream::RamNew | Stream::RamHot => panic!("{stream:?} is not an SSD stream"),
         };
         if self.ssd_free() <= reserve {
@@ -490,6 +539,62 @@ impl SegTab {
                 self.spare.push(buf);
             }
         }
+    }
+
+    /// Drops the image of the SSD segment `seg`: `ram_used` goes down by 1, the
+    /// buffer goes to the spare ones, every other field stays. `false`, with
+    /// nothing changed, when `seg` is not an SSD segment, has no image, or is
+    /// not `Sealed` with all its bytes durable. For a cache segment, which no
+    /// sync covers, they must be submitted, and the caller answers for the
+    /// `WriteDone`: before it, the disk does not hold them.
+    pub(crate) fn drop_image(&mut self, seg: SegId) -> bool {
+        if seg.is_ram_only() {
+            return false;
+        }
+        let Some(meta) = self.meta_mut(seg) else {
+            return false;
+        };
+        let on_disk = match meta.stream {
+            Stream::C(_) => meta.flushed,
+            _ => meta.durable,
+        };
+        if meta.state != SegState::Sealed || on_disk < meta.fill || meta.image.is_none() {
+            return false;
+        }
+        // The images of CKPT segments are outside the RAM budget (section 8.1).
+        let counted = meta.stream != Stream::Ckpt;
+        let buf = match meta.image.take() {
+            Some(SegImage::Mutable(buf)) => Some(buf),
+            // A buffer still shared (a write in flight) is left to its other owners.
+            Some(SegImage::Frozen(buf)) => Rc::try_unwrap(buf).ok(),
+            None => None,
+        };
+        if counted {
+            self.ram_used -= 1;
+        }
+        if let Some(buf) = buf {
+            if buf.len() == SEG_BYTES && self.spare.len() < self.ram_free() as usize {
+                self.spare.push(buf);
+            }
+        }
+        true
+    }
+
+    /// Makes the SSD segment `seg` `Free`. `false`, with nothing changed, for a
+    /// RAM segment, a free segment, one that still has an image, or one that is
+    /// not `Sealed`. The caller answers for the rest: no slot points into the
+    /// segment, no `Write` of it and no `Read` by a background task is in
+    /// flight, and a `Trim` follows (`docs/architecture.md` section 7.3).
+    pub(crate) fn free_ssd(&mut self, seg: SegId) -> bool {
+        let reclaimable = !seg.is_ram_only()
+            && self
+                .meta(seg)
+                .is_some_and(|m| m.state == SegState::Sealed && m.image.is_none());
+        if reclaimable {
+            self.ssd[seg.0 as usize] = None;
+            self.ssd_free.insert(seg);
+        }
+        reclaimable
     }
 
     /// The CRC of the records of this store, to read the images with.
@@ -1424,13 +1529,14 @@ mod tests {
         Stream::C(7),
     ];
 
-    /// The reserve of each stream with `N = 0`, as the stage 3 spec gives it.
+    /// The reserve of each stream with `N = 0`, as the stage 3 spec gives it, and
+    /// D-28 for the cache streams.
     fn reserve_in_spec(stream: Stream) -> u32 {
         match stream {
             Stream::Ckpt => 0,
             Stream::D1 | Stream::D2 => 2,
             Stream::D0 => 6,
-            _ => 10,
+            _ => 14,
         }
     }
 
@@ -1453,6 +1559,28 @@ mod tests {
         assert_eq!(t.reserve_clean(), 6);
         assert_eq!(t.reserve_delete(), 8);
         assert_eq!(t.reserve_put(), 10);
+        assert_eq!(t.reserve_cache(), 14);
+    }
+
+    // T-5.4: `LOW_WATER` is RESERVE_PUT + max(16, 6 % rounded down).
+    #[test]
+    fn low_water_is_a_part_of_the_ssd_but_at_least_a_number_of_segments() {
+        let cases = [
+            (0, 26),
+            (24, 26),
+            (64, 26),
+            (283, 26),
+            (284, 27),
+            (1_000, 70),
+            (MAX_SSD_SEGS, 10 + 251_658),
+        ];
+        for (ssd_segs, low_water) in cases {
+            let mut t = SegTab::new(RAM, 0, 0);
+            t.ssd = (0..ssd_segs).map(|_| None).collect();
+            assert_eq!(t.ssd_segs(), ssd_segs);
+            assert_eq!(t.low_water(), low_water, "{ssd_segs} segments");
+            assert!(t.low_water() > t.reserve_cache());
+        }
     }
 
     #[test]
@@ -1501,16 +1629,16 @@ mod tests {
 
     #[test]
     fn a_fresh_table_hands_out_ssd_ids_from_zero() {
-        let mut t = SegTab::new(RAM, 14, 0);
-        assert_eq!(t.ssd_free(), 14);
+        let mut t = SegTab::new(RAM, 18, 0);
+        assert_eq!(t.ssd_free(), 18);
         assert!(t.ssd_ids_in_use().is_empty());
         assert_eq!(t.alloc_ssd(Stream::C(1), at(1)), Some(SegId(0)));
         assert_eq!(t.reserve_ssd(Stream::D0), Some(SegId(1)));
         assert_eq!(t.alloc_ssd(Stream::D1, at(1)), Some(SegId(2)));
         assert_eq!(t.ssd_ids_in_use(), [SegId(0), SegId(1), SegId(2)]);
-        assert_eq!(t.ssd_free(), 11);
+        assert_eq!(t.ssd_free(), 15);
         assert!(t.meta(SegId(3)).is_none());
-        assert!(t.meta(SegId(14)).is_none());
+        assert!(t.meta(SegId(18)).is_none());
         // RAM ids are a separate space.
         assert_eq!(t.alloc_ram(Stream::RamNew, at(1)), Some(ram(0)));
         assert_eq!(t.ram_ids_in_use(), [ram(0)]);
@@ -1722,5 +1850,298 @@ mod tests {
     #[should_panic(expected = "ssd_segs")]
     fn ssd_ids_past_the_limit_are_a_programmer_error() {
         let _ = SegTab::new(1, MAX_SSD_SEGS + 1, 0);
+    }
+
+    // T-4.1: the range a cold read covers.
+    #[test]
+    fn cold_range_starts_at_the_block_of_the_record() {
+        let addr = |seg: u32, off: u32| Addr::new(SegId(seg), off).expect("address");
+        let base = SEG_BASE;
+        assert_eq!(cold_range(addr(0, 64), 0), (base, BLOCK));
+        assert_eq!(cold_range(addr(0, 4088), 1), (base, 2 * BLOCK));
+        assert_eq!(cold_range(addr(0, 4096), 0), (base + 4096, BLOCK));
+        let seg3 = base + 3 * u64::from(SEG_SIZE);
+        assert_eq!(cold_range(addr(3, 4104), 2), (seg3 + 4096, 3 * BLOCK));
+        assert_eq!(
+            cold_range(addr(3, 3 * BLOCK + 8), 3),
+            (seg3 + 12288, 4 * BLOCK)
+        );
+        let last = SEG_SIZE - 8;
+        let seg5 = base + 5 * u64::from(SEG_SIZE);
+        assert_eq!(
+            cold_range(addr(5, last), 0),
+            (seg5 + u64::from(SEG_SIZE - BLOCK), BLOCK)
+        );
+        // The length follows the span for any span that fits in a byte.
+        assert_eq!(cold_range(addr(0, 64), u8::MAX).1, 256 * BLOCK);
+        assert_eq!(cold_range(addr(7, 64), 0).0, ssd_offset(SegId(7), 0));
+    }
+
+    /// A buffer of the blocks that `cold_range` names for a record of `total`
+    /// bytes at `off`, with the record `spec` in place.
+    fn cold_buf(spec: &RecordSpec, crc: &RecordCrc, off: u32) -> (Vec<u8>, usize) {
+        let total = encoded_len(spec.key.len(), spec.value.len(), spec.home.is_some()) as usize;
+        let start = (off % BLOCK) as usize;
+        let mut buf = vec![0u8; (start + total).div_ceil(BLOCK as usize) * BLOCK as usize];
+        assert_eq!(encode(spec, crc, &mut buf[start..]) as usize, total);
+        (buf, total)
+    }
+
+    // T-4.1: any buffer is a valid input of `decode_cold`.
+    #[test]
+    fn decode_cold_finds_the_record_at_its_place_in_the_blocks_read() {
+        let crc = RecordCrc::new(7);
+        let value = [0xABu8; 6000];
+        let spec = RecordSpec {
+            lsn: 5,
+            epoch: 2,
+            expire_at: 0,
+            class: Class::Durable,
+            tombstone: false,
+            home: None,
+            key: b"cold-key",
+            value: &value,
+        };
+        for off in [64u32, 4000, 4096, 4096 + 72, 2 * BLOCK - 8, 5 * BLOCK + 8] {
+            let addr = Addr::new(SegId(2), off).expect("address");
+            let (buf, total) = cold_buf(&spec, &crc, off);
+            let start = (off % BLOCK) as usize;
+            let rec = decode_cold(&buf, addr, &crc).expect("a valid record");
+            assert_eq!(
+                (rec.lsn, rec.epoch, rec.key),
+                (5, 2, &b"cold-key"[..]),
+                "{off}"
+            );
+            assert_eq!(
+                (rec.value, rec.total_len as usize),
+                (&value[..], total),
+                "{off}"
+            );
+            // Blocks after the record change nothing.
+            let mut longer = buf.clone();
+            longer.extend([0u8; BLOCK as usize]);
+            assert!(decode_cold(&longer, addr, &crc).is_ok(), "{off}");
+            // Any buffer that cuts the record is an error and no panic.
+            for len in (0..start + total).step_by(8) {
+                assert!(
+                    decode_cold(&buf[..len], addr, &crc).is_err(),
+                    "{off}, {len}"
+                );
+            }
+            // The record is not where the address says.
+            let other = Addr::new(SegId(2), off + 8).expect("address");
+            assert!(decode_cold(&buf, other, &crc).is_err(), "{off}");
+            // A flipped byte of the value is a bad CRC.
+            let mut bad = buf.clone();
+            bad[start + total - 1] ^= 1;
+            assert_eq!(
+                decode_cold(&bad, addr, &crc).map(|r| r.lsn),
+                Err(RecordError::BadCrc)
+            );
+        }
+        // Nothing to find in zeros, in no bytes, and past the end of the buffer.
+        let addr = Addr::new(SegId(2), 64).expect("address");
+        assert!(decode_cold(&[0u8; BLOCK as usize], addr, &crc).is_err());
+        assert!(decode_cold(&[], addr, &crc).is_err());
+        assert_eq!(
+            decode_cold(&[0u8; 8], addr, &crc).map(|r| r.lsn),
+            Err(RecordError::TooShort)
+        );
+    }
+
+    // T-4.1: the record may not run past the end of its segment.
+    #[test]
+    fn decode_cold_stops_at_the_end_of_the_segment() {
+        let crc = RecordCrc::new(7);
+        let spec = RecordSpec {
+            lsn: 1,
+            epoch: 1,
+            expire_at: 0,
+            class: Class::Durable,
+            tombstone: false,
+            home: None,
+            key: b"k",
+            value: b"",
+        };
+        let total = encoded_len(1, 0, false);
+        let fits = Addr::new(SegId(0), SEG_SIZE - total).expect("address");
+        let (buf, _) = cold_buf(&spec, &crc, SEG_SIZE - total);
+        assert_eq!(buf.len(), BLOCK as usize, "it ends with the segment");
+        assert!(decode_cold(&buf, fits, &crc).is_ok());
+        // Eight bytes later it would end past the segment, though the buffer
+        // (one block more) holds all of it.
+        let over = Addr::new(SegId(0), SEG_SIZE - total + 8).expect("address");
+        let (mut buf, _) = cold_buf(&spec, &crc, SEG_SIZE - total + 8);
+        buf.extend([0u8; BLOCK as usize]);
+        assert_eq!(
+            decode_cold(&buf, over, &crc).map(|r| r.lsn),
+            Err(RecordError::BadLength)
+        );
+    }
+
+    /// An SSD segment of `stream` with one record, sealed, all of it durable.
+    fn durable_sealed(t: &mut SegTab, stream: Stream) -> SegId {
+        let seg = t.alloc_ssd(stream, at(1)).expect("room");
+        t.append(seg, &spec_of_len(&[3u8; 100])).expect("room");
+        t.seal(seg);
+        let meta = t.meta_mut(seg).expect("in use");
+        (meta.flushed, meta.durable) = (meta.fill, meta.fill);
+        seg
+    }
+
+    // T-4.1
+    #[test]
+    fn drop_image_gives_the_buffer_back_and_keeps_the_rest() {
+        let mut t = SegTab::new(4, 40, 9);
+        let seg = durable_sealed(&mut t, Stream::D1);
+        let before = t.meta(seg).cloned().expect("in use");
+        assert_eq!((t.ram_used(), t.spare.len()), (1, 0));
+        assert!(t.drop_image(seg));
+        let after = t.meta(seg).cloned().expect("still in use");
+        assert_eq!(after.image, None);
+        assert_eq!(
+            after,
+            SegMeta {
+                image: None,
+                ..before
+            }
+        );
+        assert_eq!((t.ram_used(), t.ram_free(), t.spare.len()), (0, 4, 1));
+        assert_eq!(t.read(Addr::new(seg, SEG_HDR).expect("address")), None);
+        // Nothing left to drop.
+        assert!(!t.drop_image(seg));
+        assert_eq!((t.ram_used(), t.spare.len()), (0, 1));
+        // The buffer comes back wiped for the next segment.
+        let next = t.alloc_ram(Stream::RamNew, at(2)).expect("room");
+        let image = t.meta(next).and_then(|m| m.image.as_ref()).expect("image");
+        assert!(image.bytes()[SEG_HDR as usize..].iter().all(|&b| b == 0));
+        assert_eq!((t.ram_used(), t.spare.len()), (1, 0));
+    }
+
+    // T-4.1
+    #[test]
+    fn drop_image_refuses_what_it_may_not_drop() {
+        let mut t = SegTab::new(6, 40, 9);
+        // Open: the image is still written.
+        let open = t.alloc_ssd(Stream::D1, at(1)).expect("room");
+        t.append(open, &spec_of_len(&[3u8; 100])).expect("room");
+        assert!(!t.drop_image(open));
+        // Sealed, with bytes that are not durable yet.
+        t.seal(open);
+        let fill = t.meta(open).expect("in use").fill;
+        for durable in [0, fill - 1] {
+            t.meta_mut(open).expect("in use").durable = durable;
+            assert!(!t.drop_image(open), "durable {durable} of {fill}");
+        }
+        // Not Sealed for any other state either.
+        t.meta_mut(open).expect("in use").durable = fill;
+        for state in [SegState::PendingFree, SegState::Open] {
+            t.meta_mut(open).expect("in use").state = state;
+            assert!(!t.drop_image(open), "{state:?}");
+        }
+        t.meta_mut(open).expect("in use").state = SegState::Sealed;
+        // A RAM segment, sealed, with `durable` as large as its fill.
+        let ram = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        t.append(ram, &spec_of_len(&[3u8; 100])).expect("room");
+        t.seal(ram);
+        let fill = t.meta(ram).expect("in use").fill;
+        t.meta_mut(ram).expect("in use").durable = fill;
+        let (before, used) = (t.meta(ram).cloned(), t.ram_used());
+        assert!(!t.drop_image(ram));
+        // A free segment, a reserved one, and one with no image.
+        assert!(!t.drop_image(SegId(30)));
+        let reserved = t.reserve_ssd(Stream::D0).expect("room");
+        assert!(!t.drop_image(reserved));
+        assert_eq!((t.meta(ram).cloned(), t.ram_used()), (before, used));
+        assert!(
+            t.drop_image(open),
+            "it can be dropped when it is sealed and durable"
+        );
+        assert!(!t.drop_image(open));
+    }
+
+    #[test]
+    fn free_ssd_takes_only_a_sealed_ssd_segment_without_an_image() {
+        let mut t = SegTab::new(4, 40, 7);
+        let ram = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        t.seal(ram);
+        let seg = t.alloc_ssd(Stream::C(2), at(1)).expect("room");
+        let reserved = t.reserve_ssd(Stream::D0).expect("room");
+        t.append(seg, &cache_spec(b"k", b"v", 9)).expect("fits");
+        let refused = |t: &mut SegTab, id| {
+            let before = (t.meta(id).cloned(), t.ssd_free(), t.ram_used());
+            assert!(!t.free_ssd(id), "{id:?}");
+            assert_eq!((t.meta(id).cloned(), t.ssd_free(), t.ram_used()), before);
+        };
+        for id in [ram, seg, reserved, SegId(30), SegId(40), SegId(u32::MAX)] {
+            refused(&mut t, id);
+        }
+        t.seal(seg);
+        refused(&mut t, seg); // Its image is still there.
+        t.meta_mut(seg).expect("in use").flushed = BLOCK;
+        assert!(t.drop_image(seg));
+        t.meta_mut(seg).expect("in use").state = SegState::Open;
+        refused(&mut t, seg);
+        t.meta_mut(seg).expect("in use").state = SegState::Sealed;
+
+        let free = t.ssd_free();
+        assert!(t.free_ssd(seg));
+        assert_eq!((t.meta(seg), t.ssd_free()), (None, free + 1));
+        refused(&mut t, seg);
+        // The smallest free id: the same segment, in another use.
+        assert_eq!(t.alloc_ssd(Stream::C(0), at(2)), Some(seg));
+        let again = t.meta(seg).map(|m| (m.rec_total, m.fill));
+        assert_eq!(again, Some((0, SEG_HDR)));
+    }
+
+    // T-5.2: no sync covers a cache segment, so what counts is what was submitted.
+    #[test]
+    fn drop_image_of_a_cache_segment_asks_for_flushed_not_durable() {
+        let mut t = SegTab::new(4, 40, 9);
+        let seg = t.alloc_ssd(Stream::C(2), at(1)).expect("room");
+        t.append(seg, &spec_of_len(&[3u8; 100])).expect("room");
+        let fill = t.meta(seg).expect("in use").fill;
+        t.meta_mut(seg).expect("in use").flushed = fill;
+        assert!(!t.drop_image(seg), "open");
+        t.seal(seg);
+        for flushed in [0, fill - 1] {
+            t.meta_mut(seg).expect("in use").flushed = flushed;
+            assert!(!t.drop_image(seg), "flushed {flushed} of {fill}");
+        }
+        t.meta_mut(seg).expect("in use").flushed = fill;
+        assert_eq!(t.meta(seg).expect("in use").durable, 0);
+        assert!(t.drop_image(seg));
+        assert_eq!(t.ram_used(), 0);
+    }
+
+    // T-4.1: a buffer that a write in flight still shares is not kept; the
+    // build buffer of a CKPT segment was never counted.
+    #[test]
+    fn drop_image_of_a_shared_buffer_and_of_a_ckpt_segment() {
+        let mut t = SegTab::new(4, 40, 9);
+        let seg = durable_sealed(&mut t, Stream::D1);
+        let meta = t.meta_mut(seg).expect("in use");
+        let Some(SegImage::Mutable(buf)) = meta.image.take() else {
+            panic!("a mutable image");
+        };
+        let shared = Rc::new(buf);
+        meta.image = Some(SegImage::Frozen(Rc::clone(&shared)));
+        assert!(t.drop_image(seg));
+        assert_eq!(
+            (t.ram_used(), t.spare.len()),
+            (0, 0),
+            "the other owner keeps it"
+        );
+        drop(shared);
+
+        let ckpt = t.reserve_ssd(Stream::Ckpt).expect("room");
+        assert!(t.open_reserved(ckpt, 0, None, 1, at(1)));
+        t.append(ckpt, &spec_of_len(&[3u8; 100])).expect("room");
+        t.seal(ckpt);
+        let meta = t.meta_mut(ckpt).expect("in use");
+        meta.durable = meta.fill;
+        assert_eq!(t.ram_used(), 0);
+        assert!(t.drop_image(ckpt));
+        assert_eq!(t.ram_used(), 0, "a CKPT image is outside the budget");
     }
 }

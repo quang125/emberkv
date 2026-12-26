@@ -1,46 +1,46 @@
 # Review T-2.7
 
 - **Commit:** `1a1b73f1f2a5811a322da6c70f3581a6a20e6c9a`
-- **Cổng chạy lại:** `cargo fmt --all -- --check` qua. `cargo clippy --workspace --all-targets -- -D warnings` qua. `cargo test --workspace` qua, 33 test gồm 19 test của `emberkv-proto`. `scripts/lint-core.sh` qua (`LINT OK`).
-- **Kết luận:** CHẶN
+- **Gates rerun:** `cargo fmt --all -- --check` passes. `cargo clippy --workspace --all-targets -- -D warnings` passes. `cargo test --workspace` passes, 33 tests including 19 tests of `emberkv-proto`. `scripts/lint-core.sh` passes (`LINT OK`).
+- **Verdict:** BLOCK
 
-## Phát hiện
+## Findings
 
-| # | Mức (CHẶN, NÊN SỬA, GHI CHÚ) | File:dòng | Vấn đề | Cách tái hiện |
+| # | Level (BLOCKER, SHOULD FIX, NOTE) | File:line | Problem | How to reproduce |
 |---|---|---|---|---|
-| 1 | CHẶN | [lib.rs:193](crates/emberkv-proto/src/lib.rs:193), [lib.rs:375](crates/emberkv-proto/src/lib.rs:375) | Hợp đồng yêu cầu byte `class` bằng `0` cho `HELLO` và `STATS`. Bộ giải mã chấp nhận `1` và trả `Ok` với `Class::Durable`. Bộ mã hoá cũng ghi `1` nếu nhận `Class::Durable` cho hai lệnh này. | Gọi `parse_request` với khung `HELLO` hoặc `STATS` đủ 16 byte, `class = 1`, key và value rỗng. Kết quả là `Frame { frame: Ok(...), consumed: 16 }`. Mã hoá struct tương ứng cho byte ở offset 5 bằng `1`. |
-| 2 | CHẶN | [lib.rs:886](crates/emberkv-proto/src/lib.rs:886) | Test nghiệm thu 5 chỉ so `req_id & 0xF000` trong bảng 12 ca lỗi. Sai các bit còn lại vẫn qua test, dù client cần đủ 32 bit để ghép response với request theo INV-22. Bộ giải mã của commit trả đúng ID trong các ca kiểm độc lập. | Trên bản sao trong `/tmp`, xoá 4 bit thấp của `req_id` riêng ở nhánh `opcode` lạ. Cả 19 test hiện có vẫn qua. Test độc lập so đủ 32 bit bắt được sai lệch. |
-| 3 | NÊN SỬA | [lib.rs:813](crates/emberkv-proto/src/lib.rs:813) | Test biên trên của response lấy giới hạn từ cùng hằng mà bộ cắt dùng. Đổi sai hằng sẽ dịch cả đầu vào kiểm thử, nên test chưa khoá giới hạn thân khung `65 544` byte theo giao thức. | Trên bản sao trong `/tmp`, đổi `FRAME_RESP_PAYLOAD_MAX` từ `65_536` thành `65_537`. Cả 19 test hiện có vẫn qua. Test độc lập với `frame_len = 65_545` nhận `NeedMore` thay vì `Fatal`. |
-| 4 | GHI CHÚ | [lib.rs:224](crates/emberkv-proto/src/lib.rs:224), [lib.rs:297](crates/emberkv-proto/src/lib.rs:297) | Hai bộ giải mã bỏ qua byte dự trữ. `protocol.md` mục 3 và 4 ghi giá trị trên dây bằng `0`. Hợp đồng T-2.7 chưa quy định phải trả gì khi đọc giá trị khác `0`. | Đổi byte dự trữ đầu tiên của một response hợp lệ hoặc của payload `HELLO` hợp lệ thành `1`. `parse_response` vẫn trả `Frame` và `Hello::decode` vẫn trả `Some`. |
+| 1 | BLOCKER | [lib.rs:193](crates/emberkv-proto/src/lib.rs:193), [lib.rs:375](crates/emberkv-proto/src/lib.rs:375) | The Contract requires the `class` byte to be `0` for `HELLO` and `STATS`. The decoder accepts `1` and returns `Ok` with `Class::Durable`. The encoder also writes `1` if it receives `Class::Durable` for these two commands. | Call `parse_request` with a `HELLO` or `STATS` frame of 16 bytes, `class = 1`, empty key and value. The result is `Frame { frame: Ok(...), consumed: 16 }`. Encode the matching struct: the byte at offset 5 is `1`. |
+| 2 | BLOCKER | [lib.rs:886](crates/emberkv-proto/src/lib.rs:886) | Acceptance test 5 checks only `req_id & 0xF000` in a table of 12 error cases. Wrong bits outside that mask still pass the test, although the client needs all 32 bits to match a response to a request under INV-22. The decoder of the commit returns the right ID in the independently checked cases. | In a copy in `/tmp`, clear the 4 low bits of `req_id` in the unknown-`opcode` branch. All 19 existing tests still pass. An independent test that compares all 32 bits catches the error. |
+| 3 | SHOULD FIX | [lib.rs:813](crates/emberkv-proto/src/lib.rs:813) | The upper-bound test of the response takes its limit from the same constant that the cutter uses. Changing the wrong constant shifts the test input too, so the test does not lock the body limit of the frame at `65 544` bytes under the protocol. | In a copy in `/tmp`, change `FRAME_RESP_PAYLOAD_MAX` from `65_536` to `65_537`. All 19 existing tests still pass. An independent test with `frame_len = 65_545` gets `NeedMore` instead of `Fatal`. |
+| 4 | NOTE | [lib.rs:224](crates/emberkv-proto/src/lib.rs:224), [lib.rs:297](crates/emberkv-proto/src/lib.rs:297) | Both decoders ignore the reserved byte. `protocol.md` sections 3 and 4 give the value on the wire as `0`. The Contract of T-2.7 does not say what to return when the value is not `0`. | Change the first reserved byte of a valid response, or of a valid `HELLO` payload, to `1`. `parse_response` still returns `Frame`, and `Hello::decode` still returns `Some`. |
 
-## Đã kiểm những gì
+## What was checked
 
-- Soát cả chín tiêu chí nghiệm thu, chữ ký và kiểu công khai, mã `Opcode` và `Status`, bố cục little-endian, payload `HELLO` 24 byte và nguồn của các hằng giới hạn trong `emberkv-hash`.
-- Soát phần cắt khung của INV-22. Bộ cắt kiểm giới hạn và đủ thân khung trước khi sao chép dữ liệu. Kiểm riêng `NeedMore`, `Fatal`, thứ tự `ERR_BAD_REQUEST` trước `ERR_TOO_LARGE`, `req_id` đầy đủ và `consumed` khi khung kế tiếp nằm liền sau khung lỗi.
-- Chạy test có sẵn với 100.000 bộ đệm ngẫu nhiên và test tạm trên 106.288 tổ hợp request. Kiểm thêm cả 256 giá trị byte `status` và các mốc độ dài lấy trực tiếp từ đặc tả. Mọi thử nghiệm và hai bản sao dùng để kiểm độ nhạy của test đều nằm trong `/tmp`.
+- Checked all nine acceptance criteria, the signatures and public types, the `Opcode` and `Status` codes, the little-endian layout, the 24-byte `HELLO` payload, and the source of the limit constants in `emberkv-hash`.
+- Checked the frame cutting of INV-22. The cutter checks the limit and the full frame body before copying data. Checked separately `NeedMore`, `Fatal`, the order `ERR_BAD_REQUEST` before `ERR_TOO_LARGE`, the full `req_id`, and `consumed` when the next frame lies right after the bad frame.
+- Ran the existing test with 100,000 random buffers and a temporary test on 106,288 request combinations. Also checked all 256 values of the `status` byte and the length boundaries taken directly from the spec. All tests and the two copies used to check test sensitivity are in `/tmp`.
 
-## Chưa kiểm được
+## Not checked
 
-- `scripts/check.sh` và `scripts/sim.sh` chưa có trên nhánh này.
-- INV-22 qua TCP từ đầu đến cuối, gồm việc gửi đúng một response và giữ hoặc đóng kết nối, cần lớp điều khiển của T-2.8. Phiên này kiểm đến kết quả trả về của bộ cắt khung.
-## Review lại lần 2
+- `scripts/check.sh` and `scripts/sim.sh` are not on this branch.
+- INV-22 over TCP from start to end, including sending exactly one response and keeping or closing the connection, needs the control layer of T-2.8. This session checked up to the result returned by the frame cutter.
+## Re-review 2
 
 - **Commit:** `a197b8e571a21fbce9535bc7d9bda193e63737f4` (`T-2.7: fix review class byte 0 for HELLO/STATS, full req_id checks, literal response limit test`)
-- **Cổng chạy lại:** `cargo fmt --all -- --check` qua. `cargo clippy --workspace --all-targets -- -D warnings` qua. `cargo test --workspace` qua 36 test, gồm 22 test của `emberkv-proto`. `scripts/lint-core.sh` qua (`LINT OK`).
-- **Kết luận:** ĐẠT
+- **Gates rerun:** `cargo fmt --all -- --check` passes. `cargo clippy --workspace --all-targets -- -D warnings` passes. `cargo test --workspace` passes 36 tests, including 22 tests of `emberkv-proto`. `scripts/lint-core.sh` passes (`LINT OK`).
+- **Verdict:** PASS
 
-### Phát hiện
+### Findings
 
-Không có.
+None.
 
-### Đã kiểm những gì
+### What was checked
 
-- **CHẶN #1:** Thử lại với khung `HELLO` và `STATS` đủ 16 byte. Bộ mã hoá ghi `0` ở offset 5 cho cả `Class::Cache` và `Class::Durable`. Bộ giải mã nhận byte nhóm `0` hoặc `1` và trả `Class::Cache`. Mọi byte nhóm từ `2` đến `255` trả `ERR_BAD_REQUEST` với đúng `req_id` và `consumed = 16`. GET, PUT và DELETE giữ nguyên nhóm hợp lệ.
-- **CHẶN #2:** Xoá 4 bit thấp của `req_id` riêng ở nhánh opcode lạ trên bản sao. Cả `bad_request_carries_req_id` và `bad_request_checked_before_too_large` đều bắt được sai lệch. Trên commit review, bảng 16 ca kiểm đủ 32 bit của `req_id`, mã lỗi và `consumed`.
-- **NÊN SỬA #3:** Đổi `FRAME_RESP_PAYLOAD_MAX` từ `65_536` thành `65_537` trên bản sao. Test mới bắt được sai lệch vì tiền tố `65_545` trả `NeedMore` thay vì `Fatal`. Trên commit review, thân response đủ `65_544` byte được cắt với `consumed = 65_548`.
-- Soát toàn bộ crate theo chín tiêu chí nghiệm thu. Bốn test độc lập qua ở cả debug và release, bao phủ 65.536 cặp byte opcode và class, 1.568 ca biên độ dài request và đủ 256 mã status. Đã kiểm thứ tự `ERR_BAD_REQUEST` trước `ERR_TOO_LARGE`, vị trí `Fatal`, tràn số, khung kế tiếp sau lỗi và bố cục little-endian của payload `HELLO`. Test sẵn có với 100.000 bộ đệm ngẫu nhiên cũng qua. Mọi thử nghiệm chạy trong `/tmp`. Worktree vẫn sạch.
+- **BLOCKER #1:** Retried with `HELLO` and `STATS` frames of 16 bytes. The encoder writes `0` at offset 5 for both `Class::Cache` and `Class::Durable`. The decoder accepts class byte `0` or `1` and returns `Class::Cache`. Every class byte from `2` to `255` returns `ERR_BAD_REQUEST` with the correct `req_id` and `consumed = 16`. GET, PUT and DELETE keep their valid classes.
+- **BLOCKER #2:** Cleared the 4 low bits of `req_id` in the unknown-opcode branch on a copy. Both `bad_request_carries_req_id` and `bad_request_checked_before_too_large` catch the error. On the review commit, the table of 16 cases checks all 32 bits of `req_id`, the error code and `consumed`.
+- **SHOULD FIX #3:** Changed `FRAME_RESP_PAYLOAD_MAX` from `65_536` to `65_537` on a copy. The new test catches the error, because the prefix `65_545` returns `NeedMore` instead of `Fatal`. On the review commit, a response body of exactly `65_544` bytes is cut with `consumed = 65_548`.
+- Checked the whole crate against the nine acceptance criteria. Four independent tests pass in both debug and release, covering all 65,536 pairs of opcode and class bytes, 1,568 boundary cases of request length, and all 256 status codes. Checked the order `ERR_BAD_REQUEST` before `ERR_TOO_LARGE`, the position of `Fatal`, integer overflow, the next frame after an error, and the little-endian layout of the `HELLO` payload. The existing test with 100,000 random buffers also passes. All tests ran in `/tmp`. The worktree is clean.
 
-### Chưa kiểm được
+### Not checked
 
-- Hành vi qua TCP của INV-22 và INV-23, gồm trả đúng một response và giữ hoặc đóng kết nối, cần lớp điều khiển của T-2.8. Phiên này kiểm đến kết quả của bộ cắt khung.
-- Nhánh hiện tại chưa có `scripts/check.sh` và `scripts/sim.sh`.
+- The behavior over TCP of INV-22 and INV-23, including sending exactly one response and keeping or closing the connection, needs the control layer of T-2.8. This session checked up to the result of the frame cutter.
+- The branch does not yet have `scripts/check.sh` and `scripts/sim.sh`.

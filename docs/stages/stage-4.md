@@ -1,119 +1,119 @@
-# Chặng 4: Đường đọc SSD và đĩa thật
+# Stage 4: The SSD read path and a real disk
 
-Trạng thái spec: ĐÃ DUYỆT
+Spec status: APPROVED
 
-## Mục tiêu
+## Goal
 
-Dữ liệu nhóm bền được phép lớn hơn RAM, và kho chạy trên file thật. Ảnh của segment D0 bị đẩy khỏi RAM; GET một key nguội tốn đúng một lần đọc SSD khi lần đọc không hỏng; bản ghi bền được đọc lại nhiều thì có bản sao nóng trong RAM.
+Durable-class data is allowed to be larger than RAM, and the store runs on a real file. The image of a D0 segment is evicted from RAM; a GET of a cold key costs exactly one SSD read when the read is not corrupt; a durable record that is read often gets a hot copy in RAM.
 
-## Phạm vi
+## Scope
 
-- Làm: GET nguội, đọc xác minh cho lệnh bền và cho chạy lại D0, quy tắc đọc lại một lần khi một lần đọc hỏng, đẩy ảnh D0, bản sao nóng (chỉ cho nhóm bền), quy tắc việc nền tránh ô đang bị khoá, I/O file trong `emberkv-uring`, `emberkv-server format` và `run` trên file, tiêm lỗi đọc trong mô phỏng.
-- Không làm: dòng cache trên SSD (bản ghi cache vẫn bị bỏ khi rời RAM), checkpoint, bộ dọn, nhiều shard.
+- In: cold GET, verification reads for durable commands and for D0 replay, the read-again-once rule when a read is corrupt, eviction of D0 images, the hot copy (durable class only), the rule that background work avoids locked slots, file I/O in `emberkv-uring`, `emberkv-server format` and `run` on a file, read fault injection in the simulation.
+- Out: the cache stream on the SSD (cache records are still dropped when they leave RAM), checkpoint, the cleaner, multiple shards.
 
-Các bộ đếm ghi "Từ chặng 4" trong bảng ở `architecture.md` mục 19 được thêm ở chặng này, trong việc đầu tiên dùng tới chúng.
+The counters marked "From stage 4" in the table in `architecture.md` section 19 are added in this stage, in the first task that uses them.
 
-Hai giới hạn tạm của chặng 3 được gỡ ở chặng này.
+Two temporary limits of stage 3 are lifted in this stage.
 
-Test cần đĩa giả đặt ở `crates/emberkv-sim/tests/` và dùng `Harness`. Trong các nghiệm thu dưới đây, "đĩa giả dựng tay" nghĩa là test ghi thẳng byte vào đĩa giả bằng `SimDisk::poke` (`sim.md` mục 3), hoặc tự đưa một `ReadDone` mang lỗi vào máy. Phải làm vậy vì lỗi đọc do bộ mô phỏng tiêm là thoáng qua, không tạo được hai lần đọc hỏng liên tiếp.
+Tests that need a fake disk live in `crates/emberkv-sim/tests/` and use `Harness`. In the acceptance items below, "hand-built fake disk" means the test writes bytes straight into the fake disk with `SimDisk::poke` (`sim.md` section 3), or feeds a `ReadDone` carrying an error into the machine itself. This is necessary because read errors injected by the simulator are transient and cannot produce two corrupt reads in a row.
 
-Test lặp nhiều vòng trên file thật hoặc tiến trình thật (T-4.5 nghiệm thu 6 và 8, T-4.6 nghiệm thu 3) có hai bản. Bản ngắn, tối đa 5 vòng, chạy trong `cargo test`. Bản đủ số vòng là một test có `#[ignore]`, chạy bằng `cargo test --release -p <crate> -- --ignored <tên test>`; dòng kết quả được dán vào báo cáo việc. `scripts/check.sh` chạy trước mỗi commit, nên không được mất hàng phút vì các vòng lặp này. Các chặng sau theo cùng cách.
+Tests that loop many rounds on a real file or a real process (T-4.5 acceptance 6 and 8, T-4.6 acceptance 3) come in two versions. The short version, at most 5 rounds, runs in `cargo test`. The full-round version is a test marked `#[ignore]`, run with `cargo test --release -p <crate> -- --ignored <test name>`; its result line is pasted into the task report. `scripts/check.sh` runs before every commit, so it must not lose minutes to these loops. Later stages follow the same way.
 
-## Việc
+## Tasks
 
-Bảy việc. T-4.1, T-4.2, T-4.3, T-4.4 làm lần lượt; T-4.5, T-4.6, T-4.7 làm lần lượt và chạy song song được với nhóm đầu. Quy ước chung của chặng này:
+Seven tasks. T-4.1, T-4.2, T-4.3, T-4.4 are done in order; T-4.5, T-4.6, T-4.7 are done in order and can run in parallel with the first group. Conventions common to this stage:
 
-- Quy ước về `pub`, về derive và về tiêu chí chạy bằng lệnh giống chặng 2 (`docs/stages/stage-2.md`, đầu mục "Việc"). Hàm chỉ dùng trong lõi thì là `pub(crate)`; hợp đồng ghi rõ chỗ đó.
-- Unit test của lõi dùng `D0Rig` (`shard.rs`, module `testkit`) và nằm trong file nguồn. Test cần đĩa giả đặt ở `crates/emberkv-sim/tests/stage4_*.rs` và dùng `Harness`.
-- Việc nào thêm bộ đếm thì sửa cả ba chỗ trong `stats.rs`: danh sách `stats_fields!`, mảng `NAMES` của test, test in ra văn bản; và test liệt kê tên ở `ops.rs`. Thứ tự là thứ tự bảng ở `architecture.md` mục 19. Bộ đếm tăng ở đúng một nơi: chỗ phát `Read` hoặc chỗ kết luận về một lần đọc.
-- Bộ đếm `ssd_reads_get`, `ssd_reads_verify` và `recover_verify_reads` đếm mọi `Read` đã phát, kể cả lần đọc lại. `read_retries` đếm riêng các lần đọc lại. `ssd_reads_bg` được thêm ở T-4.2 và bằng 0 tới chặng 5.
-- Lõi không giới hạn số `Read` đang bay: `OpTable` và `IoTable` là slab lớn dần. Giới hạn thật là `CONN_PENDING_MAX` cho mỗi kết nối, `REPLAY_READS_MAX` khi chạy lại, và hàng đợi của `Driver` (T-4.5). Không có mã lỗi nào cho "bảng đầy".
-- Hai quy tắc của `ReadDone` áp cho mọi loại đọc: `IoId` lạ thì bỏ qua (như hiện nay); bộ đệm có độ dài khác độ dài đã yêu cầu được coi là bản ghi hỏng, không đọc quá cuối bộ đệm và không hoảng loạn.
-- Sau `Fatal` (`Phase::Stopped`) mọi sự kiện bị bỏ qua, kể cả `ReadDone` còn đang bay. Lúc `Draining`, thao tác đang chờ `Read` vẫn nằm trong `ops`, nên `Stopped` chỉ phát sau khi chúng xong.
-- Hai giới hạn tạm của chặng 3 được gỡ, nên các test khẳng định giới hạn đó phải viết lại trong chính việc gỡ nó. Tên của chúng ghi ở từng việc. Không xoá test nào khác.
-- File vá của `T-2.6-*` và `T-3.5-*` không còn áp được sau khi mã đổi thì được làm mới, giữ nguyên ý của lỗi cấy (`sim.md` mục 10).
+- The conventions on `pub`, on derive and on command-run criteria are the same as stage 2 (`docs/stages/stage-2.md`, the head of the section "Tasks"). A function used only inside the core is `pub(crate)`; the contract says where.
+- Unit tests of the core use `D0Rig` (`shard.rs`, module `testkit`) and live in the source file. Tests that need a fake disk live in `crates/emberkv-sim/tests/stage4_*.rs` and use `Harness`.
+- A task that adds a counter edits all three places in `stats.rs`: the `stats_fields!` list, the `NAMES` array of the test, the test that prints text; and the test that lists names in `ops.rs`. The order is the table order in `architecture.md` section 19. A counter is incremented in exactly one place: where `Read` is issued or where a conclusion is reached about a read.
+- The counters `ssd_reads_get`, `ssd_reads_verify` and `recover_verify_reads` count every `Read` issued, including re-reads. `read_retries` counts re-reads separately. `ssd_reads_bg` is added in T-4.2 and equals 0 until stage 5.
+- The core does not limit the number of `Read`s in flight: `OpTable` and `IoTable` are growing slabs. The real limits are `CONN_PENDING_MAX` per connection, `REPLAY_READS_MAX` during replay, and the queue of `Driver` (T-4.5). There is no error code for "table full".
+- Two rules of `ReadDone` apply to every kind of read: an unknown `IoId` is ignored (as now); a buffer whose length differs from the requested length is treated as a corrupt record, with no read past the end of the buffer and no panic.
+- After `Fatal` (`Phase::Stopped`) every event is ignored, including `ReadDone`s still in flight. During `Draining`, an operation waiting for a `Read` is still in `ops`, so `Stopped` is emitted only after they finish.
+- Two temporary limits of stage 3 are lifted, so tests asserting those limits must be rewritten in the very task that lifts them. Their names are given in each task. No other test is deleted.
+- Patch files of `T-2.6-*` and `T-3.5-*` that can no longer be applied after the code changes are refreshed, keeping the intent of the planted bug (`sim.md` section 10).
 
-### T-4.1 GET nguội
+### T-4.1 Cold GET
 
-- **Mục tiêu:** GET một key có bản ghi chỉ nằm trên SSD.
-- **Đọc trước:** `architecture.md` mục 6.3, 9.1 (bước 4 đến 9), 9.5, 18.
-- **Chạm file:** `crates/emberkv-core/src/ops.rs`, `shard.rs` (gồm `testkit`), `io.rs`, `segtab.rs`, `check.rs`, `stats.rs`, và `ram.rs` nếu tách hàm gỡ ô (đều trong `crates/emberkv-core/src/`); `crates/emberkv-sim/tests/stage4_get.rs`.
-- **Hợp đồng:**
+- **Goal:** GET a key whose record exists only on the SSD.
+- **Read first:** `architecture.md` sections 6.3, 9.1 (steps 4 to 9), 9.5, 18.
+- **Files touched:** `crates/emberkv-core/src/ops.rs`, `shard.rs` (including `testkit`), `io.rs`, `segtab.rs`, `check.rs`, `stats.rs`, and `ram.rs` if the function that removes a slot is split out (all in `crates/emberkv-core/src/`); `crates/emberkv-sim/tests/stage4_get.rs`.
+- **Contract:**
 
 ```rust
 // io.rs
-pub enum IoPurpose { /* như cũ */ GetRead { op: OpId } }              // ứng viên và "đã đọc lại" nằm ở Pending::GetCold
+pub enum IoPurpose { /* as before */ GetRead { op: OpId } }              // the candidate and "already re-read" live in Pending::GetCold
 
 // segtab.rs
-/// Vùng file phải đọc cho một bản ghi: (offset, độ dài) = (ssd_offset(seg, off / BLOCK * BLOCK), (span + 1) * BLOCK).
+/// The file region to read for one record: (offset, length) = (ssd_offset(seg, off / BLOCK * BLOCK), (span + 1) * BLOCK).
 pub(crate) fn cold_range(addr: Addr, span: u8) -> (u64, u32);
-/// Bản ghi ở `addr` trong bộ đệm đọc bằng `cold_range`. Mọi độ dài và nội dung của `buf` đều hợp lệ làm đầu vào.
+/// The record at `addr` in a read buffer taken with `cold_range`. Any length and any content of `buf` is valid input.
 pub(crate) fn decode_cold<'a>(buf: &'a [u8], addr: Addr, crc: &RecordCrc) -> Result<RecordRef<'a>, RecordError>;
 impl SegTab {
-    /// Bỏ ảnh của một segment SSD: `ram_used` giảm 1, bộ đệm về kho dự phòng, mọi trường khác giữ nguyên.
-    /// `false`, không đổi gì, khi segment không phải SSD, không có ảnh, hoặc không phải `Sealed` với `durable >= fill`.
+    /// Drop the image of an SSD segment: `ram_used` decreases by 1, the buffer goes back to the spare pool, every other field is kept.
+    /// `false`, with no change, when the segment is not on the SSD, has no image, or is not `Sealed` with `durable >= fill`.
     pub(crate) fn drop_image(&mut self, seg: SegId) -> bool;
 }
 
 // ops.rs
 enum Candidate { Same { expire_at: u32 }, Other, Cold, Damaged }
 impl Shard {
-    fn get(&mut self, h: KeyHash, req: Request, now: Time, out: &mut Vec<Action>);  // trả lời ngay, hoặc để lại GetCold
+    fn get(&mut self, h: KeyHash, req: Request, now: Time, out: &mut Vec<Action>);  // reply at once, or leave GetCold behind
     pub(crate) fn get_read_done(&mut self, op: OpId, result: Result<AlignedBuf, IoError>, now: Time, out: &mut Vec<Action>);
 }
 ```
 
-  - `decode_cold` gọi `record::decode` từ byte `off % BLOCK` của bộ đệm, với `max_len = min(SEG_SIZE - off, buf.len() - off % BLOCK)`. Bộ đệm ngắn hơn `off % BLOCK` là `TooShort`.
-  - `Candidate::Cold`: shard có file và segment không có ảnh. `Candidate::Damaged`: bản ghi **nhóm bền trong ảnh của một segment SSD** không giải mã được. Theo `architecture.md` mục 18 (dòng "ảnh dựng từ SSD"), nó như một ứng viên nguội vẫn hỏng sau khi đã đọc lại, và không phát `Read`. Ảnh `RAM_NEW` và `RAM_HOT` không giải mã được vẫn là `Other`.
-  - Chạy lần đầu (trong `submit_request` hoặc khi tới lượt trong hàng của khoá): tăng `get_durable` hoặc `get_cache` đúng một lần, ở đây. Duyệt mọi ứng viên trong RAM trước (`architecture.md` mục 9.1 bước 2). Khớp thì trả lời ngay như chặng 3, không giữ khoá. Gặp `Damaged` thì tăng `err_corrupt` và nhớ `bad_seen`. Không khớp và không có ứng viên nguội: `bad_seen` thì `ERR_CORRUPT`, ngược lại `NOT_FOUND`.
-  - Còn ứng viên nguội: giữ khoá, thêm `Pending::GetCold { cur, reread: false, bad_seen, … }`, cấp `IoId` với `GetRead { op }`, phát `Read` cho ứng viên nguội **đầu tiên** theo thứ tự duyệt, tăng `ssd_reads_get`. Mỗi GET có tối đa một `Read` đang bay. Độ dài lấy từ `span` của ô.
-  - `get_read_done`, theo thứ tự:
-    1. Lỗi hoặc bản ghi không hợp lệ, `reread = false`: đặt `reread = true`, phát lại đúng `Read` đó, tăng `read_retries` và `ssd_reads_get`. Hết.
-    2. Vẫn hỏng khi `reread = true`: tăng `err_read` (kết quả là lỗi) hoặc `err_corrupt` (dữ liệu không hợp lệ), không bao giờ cả hai. Giữ nguyên ô, đặt `bad_seen`. Sang bước 4.
-    3. Hợp lệ và khớp cả nhóm lẫn key: xét hạn theo đồng hồ kho **lúc này**. Hết hạn thì gỡ ô, hạ `rec_live`, trả `NOT_FOUND` (`miss_durable`). Còn hạn thì `bump_freq`, tăng `hit_ssd_durable`, trả value. Kết thúc. Hợp lệ mà không khớp thì sang bước 4.
-    4. Ứng viên kế tiếp: ứng viên nguội đầu tiên đứng sau ô có địa chỉ `cur`. Có thì đặt `cur`, `reread = false`, phát `Read`. Hết thì kết thúc với `ERR_CORRUPT` nếu `bad_seen` (không tăng `miss_durable`, không tăng bộ đếm trúng), ngược lại `NOT_FOUND` (`miss_durable`).
-  - Kết thúc: gỡ thao tác khỏi `ops`, phát `Reply`, **rồi** `release_lock`, là hàm chạy hàng đợi. Lỗi của thao tác không bao giờ thành `Fatal`.
-  - Khoá do GET giữ từ `Read` đầu tiên tới sau `Reply`. Nhờ đó ô có địa chỉ `cur` còn nguyên (INV-24): việc nền gặp bản ghi sống có khoá đang bị giữ thì để lại (`ram.rs` đã làm vậy).
-  - Kết nối đóng: `forget_conn` đã đặt `conn = None`; thao tác chạy tới cùng, vẫn tăng `freq` và bộ đếm, chỉ bỏ `Reply`. `Shutdown`: chạy tới cùng và trả lời.
-  - Bản sao nóng (`architecture.md` mục 9.1 bước 8) thuộc T-4.3. Ở việc này GET nguội chỉ tăng `freq`.
-  - GET nhóm cache không bao giờ có ứng viên nguội ở chặng này. Mã viết theo `class` để chặng 5 chỉ thêm nhánh gỡ ô; nếu gặp thì xử lý như `Other`.
-  - **`check.rs`** phải đọc được segment không có ảnh ngay từ việc này, vì `D0Rig` và `Harness` kiểm sau mỗi sự kiện:
-    - `Found` sở hữu key (hoặc `Cow`), vì key có thể đến từ `DiskView::read_at`.
-    - `check_slot`: ô của shard có file, segment `Sealed` không có ảnh, thì đọc `cold_range` qua `DiskView`. Bản nhanh kiểm phần đầu bản ghi, `home` và key; bản đầy đủ gọi `decode_cold`. Kho `ram_only`, hoặc segment `Open`, mà không có ảnh thì vẫn là lỗi INV-7. `span` của ô phải bằng `span_of(offset, total_len)`, sai là INV-7.
-    - `check_chain`: segment không có ảnh thì đọc 64 byte đầu qua `DiskView` để kiểm `seg_id`, `chain_seq`, `next_seg`; tính liên tục của LSN lấy từ `SegMeta` (`first_lsn` nối tiếp segment trước, `rec_total = last_lsn - first_lsn + 1`). Không duyệt lại cả segment nguội: nội dung của nó không đổi nữa, và mọi bản ghi sống của nó đã được kiểm qua ô. Duyệt lại sẽ làm mỗi seed của `cold-read` chậm đi nhiều lần.
-  - **`D0Rig`** thêm `Io::Read { io, offset, len }`, hoàn tất bằng dữ liệu của `MemDisk`; thêm cách hoàn tất một I/O chọn trước, và cách đưa một `ReadDone` tự dựng. Điều kiện của `Sync` đổi từ "không có I/O nào đang bay" thành "không có `Write` nào đang bay".
-  - Test dựng ô nguội: ghi bền vài bản ghi tới khi segment được đóng và bền, rồi gọi `drop_image` và gỡ segment khỏi hàng vùng mới. Nghiệm thu 6: thêm bằng tay một bản sao nóng nhóm bền, key khác nhưng cùng (bucket, tag), vào một segment `RAM_HOT` đang ở đầu hàng, vì khoá gồm cả nhóm nên một bản ghi cache không dùng được.
-  - Bộ đếm thêm ở việc này: `hit_ssd_durable`, `ssd_reads_get`, `read_retries`, `err_corrupt`, `err_read`.
-- **Nghiệm thu:**
-  1. GET một key nguội phát đúng một `Read`, độ dài `(span + 1) × BLOCK`, bắt đầu ở khối chứa bản ghi. `ssd_reads_get` và `hit_ssd_durable` tăng 1.
-  2. Bản ghi vắt qua hai, ba, bốn khối vẫn chỉ tốn một `Read`.
-  3. GET key không tồn tại nhưng trùng tag với một ô nguội: một `Read`, rồi `NOT_FOUND`.
-  4. Hai key khác nhau trùng (bucket, tag), cả hai nguội: GET mỗi key trả đúng value của nó.
-  5. Lệnh trên cùng khoá tới trong lúc `Read` đang chờ thì xếp hàng và chạy đúng thứ tự.
-  6. Dựng tình huống việc nền (đẩy khỏi RAM) chạy trong lúc `Read` của một GET nguội đang chờ, trên một bản ghi cùng khoá: ô không đổi cho tới khi GET trả lời; segment bị giữ lại rồi được giải phóng ở tick sau. Test đặt ô nguội và bản ghi cùng khoá bằng tay, vì ở việc này ảnh D0 chưa bị đẩy.
-  7. Bản ghi đọc lên bị hỏng: `Read` được phát lại đúng một lần và `read_retries` tăng 1. Lần đọc lại lành thì GET trả đúng value và `err_corrupt` không tăng. Lần đọc lại vẫn hỏng (đĩa giả dựng tay): `err_corrupt` tăng 1, ô của ứng viên đó giữ nguyên, và GET xét tiếp các ứng viên còn lại; có ứng viên khớp key thì trả value của nó; không ứng viên nào khớp thì trả `ERR_CORRUPT`. Shard chạy tiếp.
-  8. `ReadDone` mang lỗi: đọc lại đúng một lần như ở nghiệm thu 7. Lần đọc lại vẫn lỗi (đĩa giả dựng tay): `err_read` tăng 1, và GET đi tiếp như với một bản ghi hỏng (xét các ứng viên còn lại; không ứng viên nào khớp thì `ERR_CORRUPT`).
-- **Bất biến liên quan:** INV-2, INV-3, INV-5, INV-22, INV-23, INV-24.
-- **Review:** bắt buộc.
+  - `decode_cold` calls `record::decode` from byte `off % BLOCK` of the buffer, with `max_len = min(SEG_SIZE - off, buf.len() - off % BLOCK)`. A buffer shorter than `off % BLOCK` is `TooShort`.
+  - `Candidate::Cold`: the shard has a file and the segment has no image. `Candidate::Damaged`: a **durable-class** record in the image of an SSD segment cannot be decoded. Per `architecture.md` section 18 (the row "image built from the SSD"), it is like a cold candidate that is still corrupt after being re-read, and no `Read` is issued. A `RAM_NEW` or `RAM_HOT` image that cannot be decoded is still `Other`.
+  - First run (in `submit_request` or when its turn comes in the lock's queue): increment `get_durable` or `get_cache` exactly once, here. Walk all candidates in RAM first (`architecture.md` section 9.1 step 2). On a match, reply at once as in stage 3, without holding the lock. On meeting `Damaged`, increment `err_corrupt` and remember `bad_seen`. No match and no cold candidate: `ERR_CORRUPT` if `bad_seen`, otherwise `NOT_FOUND`.
+  - If a cold candidate remains: hold the lock, add `Pending::GetCold { cur, reread: false, bad_seen, … }`, allocate an `IoId` with `GetRead { op }`, issue a `Read` for the **first** cold candidate in walk order, and increment `ssd_reads_get`. Each GET has at most one `Read` in flight. The length comes from the `span` of the slot.
+  - `get_read_done`, in order:
+    1. Error or invalid record, `reread = false`: set `reread = true`, issue the very same `Read` again, increment `read_retries` and `ssd_reads_get`. Done.
+    2. Still corrupt when `reread = true`: increment `err_read` (the result is an error) or `err_corrupt` (the data is invalid), never both. Leave the slot as it is, set `bad_seen`. Go to step 4.
+    3. Valid and matching both class and key: check expiry against the store clock **at this moment**. If expired, remove the slot, decrease `rec_live`, return `NOT_FOUND` (`miss_durable`). If not expired, `bump_freq`, increment `hit_ssd_durable`, return the value. End. Valid but not matching: go to step 4.
+    4. Next candidate: the first cold candidate after the slot with address `cur`. If there is one, set `cur`, `reread = false`, issue a `Read`. If not, end with `ERR_CORRUPT` if `bad_seen` (no `miss_durable` increment, no hit counter increment), otherwise `NOT_FOUND` (`miss_durable`).
+  - Ending: remove the operation from `ops`, emit `Reply`, **then** `release_lock`, which is the function that runs the queue. A failure of the operation never becomes `Fatal`.
+  - The lock is held by the GET from the first `Read` until after `Reply`. This keeps the slot with address `cur` intact (INV-24): background work that meets a live record whose lock is held leaves it alone (`ram.rs` already does so).
+  - Connection closed: `forget_conn` has set `conn = None`; the operation runs to the end, still increments `freq` and the counters, and only drops `Reply`. `Shutdown`: runs to the end and replies.
+  - The hot copy (`architecture.md` section 9.1 step 8) belongs to T-4.3. In this task a cold GET only increments `freq`.
+  - A cache-class GET never has a cold candidate in this stage. The code is written by `class` so that stage 5 only adds the slot-removal branch; if one is met, treat it as `Other`.
+  - **`check.rs`** must be able to read segments with no image from this task on, because `D0Rig` and `Harness` check after every event:
+    - `Found` owns its key (or a `Cow`), because the key may come from `DiskView::read_at`.
+    - `check_slot`: for a slot of a shard that has a file, with a `Sealed` segment with no image, read `cold_range` through `DiskView`. The fast version checks the record header, `home` and the key; the full version calls `decode_cold`. A `ram_only` store, or an `Open` segment, with no image is still an INV-7 error. The `span` of the slot must equal `span_of(offset, total_len)`; a mismatch is INV-7.
+    - `check_chain`: for a segment with no image, read the first 64 bytes through `DiskView` to check `seg_id`, `chain_seq`, `next_seg`; LSN continuity is taken from `SegMeta` (`first_lsn` follows the previous segment, `rec_total = last_lsn - first_lsn + 1`). A cold segment is not walked again: its content no longer changes, and all its live records have been checked through their slots. Walking again would make every seed of `cold-read` many times slower.
+  - **`D0Rig`** adds `Io::Read { io, offset, len }`, completed with data from `MemDisk`; adds a way to complete a chosen I/O, and a way to feed a hand-built `ReadDone`. The condition of `Sync` changes from "no I/O in flight" to "no `Write` in flight".
+  - Tests that build a cold slot: write a few durable records until the segment is closed and durable, then call `drop_image` and remove the segment from the new region queue. Acceptance 6: add by hand a durable-class hot copy, with a different key but the same (bucket, tag), to a `RAM_HOT` segment at the head of the queue, because the lock includes the class, so a cache record cannot be used.
+  - Counters added in this task: `hit_ssd_durable`, `ssd_reads_get`, `read_retries`, `err_corrupt`, `err_read`.
+- **Acceptance:**
+  1. GET of a cold key issues exactly one `Read`, of length `(span + 1) × BLOCK`, starting at the block containing the record. `ssd_reads_get` and `hit_ssd_durable` increase by 1.
+  2. A record spanning two, three or four blocks still costs one `Read`.
+  3. GET of a key that does not exist but has the same tag as a cold slot: one `Read`, then `NOT_FOUND`.
+  4. Two different keys with the same (bucket, tag), both cold: GET of each key returns its own value.
+  5. A command on the same lock that arrives while the `Read` is pending is queued and runs in the correct order.
+  6. Build the situation where background work (eviction from RAM) runs while the `Read` of a cold GET is pending, on a record with the same lock: the slot does not change until the GET replies; the segment is held back and then released at the next tick. The test places the cold slot and the record with the same lock by hand, because in this task D0 images are not yet evicted.
+  7. The record read back is corrupt: the `Read` is issued again exactly once and `read_retries` increases by 1. If the re-read is sound, GET returns the correct value and `err_corrupt` does not increase. If the re-read is still corrupt (hand-built fake disk): `err_corrupt` increases by 1, the slot of that candidate is left as it is, and GET goes on to the remaining candidates; if a candidate matches the key, its value is returned; if no candidate matches, `ERR_CORRUPT` is returned. The shard keeps running.
+  8. `ReadDone` carrying an error: re-read exactly once as in acceptance 7. If the re-read still fails (hand-built fake disk): `err_read` increases by 1, and GET goes on as with a corrupt record (try the remaining candidates; if none matches, `ERR_CORRUPT`).
+- **Invariants:** INV-2, INV-3, INV-5, INV-22, INV-23, INV-24.
+- **Review:** required.
 
-### T-4.2 Đọc xác minh cho lệnh bền và cho chạy lại
+### T-4.2 Verification reads for durable commands and for replay
 
-- **Mục tiêu:** PUT và DELETE bền trên key nguội tìm đúng bản cũ mà không làm chậm lời xác nhận.
-- **Đọc trước:** `architecture.md` mục 6.2, 9.3, 9.4, 13.2 (bước 3, 4), 18; `formats.md` mục 7.6.
-- **Chạm file:** `crates/emberkv-core/src/ops.rs`, `recover.rs`, `shard.rs`, `io.rs`, `segtab.rs`, `check.rs`, `stats.rs`; `crates/emberkv-sim/tests/stage4_verify.rs`, `crates/emberkv-sim/tests/stage3_recover.rs`.
-- **Hợp đồng:**
+- **Goal:** Durable PUT and DELETE on a cold key find the correct old version without slowing down the acknowledgement.
+- **Read first:** `architecture.md` sections 6.2, 9.3, 9.4, 13.2 (steps 3, 4), 18; `formats.md` section 7.6.
+- **Files touched:** `crates/emberkv-core/src/ops.rs`, `recover.rs`, `shard.rs`, `io.rs`, `segtab.rs`, `check.rs`, `stats.rs`; `crates/emberkv-sim/tests/stage4_verify.rs`, `crates/emberkv-sim/tests/stage3_recover.rs`.
+- **Contract:**
 
 ```rust
 // io.rs
-pub enum IoPurpose { /* … */ VerifyRead { op: OpId, addr: Addr, span: u8, reread: bool } }   // architecture.md mục 9.5
+pub enum IoPurpose { /* … */ VerifyRead { op: OpId, addr: Addr, span: u8, reread: bool } }   // architecture.md section 9.5
 
 // ops.rs
 pub enum Pending { /* … */
-    Replay { probe: Probe, key: Vec<u8>, is_delete: bool, lsn: Lsn, new_addr: Addr, span: u8, verify: Verify },  // thêm span
+    Replay { probe: Probe, key: Vec<u8>, is_delete: bool, lsn: Lsn, new_addr: Addr, span: u8, verify: Verify },  // adds span
 }
 impl Shard {
-    /// Xét ứng viên của `probe` ngay bây giờ. Trả trạng thái xác minh và các ứng viên nguội phải đọc, theo thứ tự duyệt.
-    /// Gỡ ngay các ô hỏng không được làm `found`. Không phát hành động nào.
+    /// Examine the candidates of `probe` right now. Return the verification state and the cold candidates that must be read, in walk order.
+    /// Immediately remove corrupt slots that must not become `found`. Emits no action.
     fn begin_verify(&mut self, probe: Probe, key: &[u8]) -> (Verify, Vec<(Addr, u8)>);
     fn submit_verify(&mut self, op: OpId, reads: &[(Addr, u8)], out: &mut Vec<Action>);
     pub(crate) fn verify_read_done(&mut self, op: OpId, addr: Addr, span: u8, reread: bool,
@@ -121,250 +121,250 @@ impl Shard {
 }
 ```
 
-  - **Thứ tự mới của `start_durable`** (`architecture.md` mục 9.3): (1) ngưỡng SSD; (2) PUT mà không ứng viên nào trong RAM khớp thì kiểm `index_has_room`; (3) đẩy khẩn nếu cần segment RAM; (4) giữ khoá; (5) nối vào D0, không được thì nhả khoá và `ERR_FULL`; (6) `begin_verify`; (7) thêm `WriteDur`, thêm vào `committing`; (8) `submit_verify`. Bước 6 phải đứng sau bước 3: từ T-4.3 đẩy khẩn làm đổi địa chỉ của ô, và một `old` tìm trước đó sẽ cũ. Bước 2 là phép kiểm thận trọng: chỉ mục đầy và bản cũ nằm nguội thì lệnh vẫn nhận `ERR_FULL`, vì chưa biết bản cũ có thật hay không.
-  - `Read` xác minh được phát trong cùng lần `handle` với việc nối, tức là trước hoặc cùng lúc với `Write` của commit (nghiệm thu 1).
-  - `begin_verify`: một ứng viên trong RAM khớp key thì `Verify::Done { old }` và **không phát `Read` nào** (INV-8: mỗi key có tối đa một ô, nên ứng viên nguội không thể là key này). Không khớp: `found` là ứng viên `Damaged` đầu tiên (nếu có), mỗi `Damaged` tăng `err_corrupt`; `waiting` là số ứng viên nguội, bằng 0 thì `Done { old: found }`.
+  - **The new order of `start_durable`** (`architecture.md` section 9.3): (1) the SSD threshold; (2) for PUT where no candidate in RAM matches, check `index_has_room`; (3) urgent eviction if a RAM segment is needed; (4) take the lock; (5) append to D0, and if that fails release the lock and return `ERR_FULL`; (6) `begin_verify`; (7) add `WriteDur`, add to `committing`; (8) `submit_verify`. Step 6 must come after step 3: from T-4.3, urgent eviction changes the addresses of slots, and an `old` found earlier would be stale. Step 2 is a cautious check: if the index is full and the old version is cold, the command still gets `ERR_FULL`, because we do not yet know whether the old version really exists.
+  - The verification `Read` is issued in the same `handle` call as the append, that is, before or at the same time as the `Write` of the commit (acceptance 1).
+  - `begin_verify`: if a candidate in RAM matches the key, then `Verify::Done { old }` and **no `Read` is issued** (INV-8: each key has at most one slot, so a cold candidate cannot be this key). If none matches: `found` is the first `Damaged` candidate (if any), and each `Damaged` increments `err_corrupt`; `waiting` is the number of cold candidates, and if it is 0 then `Done { old: found }`.
   - `verify_read_done`:
-    1. Hỏng và `reread = false`: phát lại `Read` với `reread = true`, tăng `read_retries` và bộ đếm đọc. `waiting` không đổi. Hết.
-    2. Hợp lệ, khớp key: `found` đang trống thì `found = addr`. `found` đã có thì nó chắc chắn là một ứng viên hỏng (theo INV-8): gỡ ô của nó ngay, rồi `found = addr`.
-    3. Vẫn hỏng sau khi đọc lại: tăng `err_read` hoặc `err_corrupt`. `found` trống thì `found = addr`; ngược lại gỡ ô `addr` ngay (`architecture.md` mục 9.3, ba quy tắc cuối).
-    4. Hợp lệ, không khớp: không làm gì.
-    5. Giảm `waiting`. Bằng 0 thì `verify = Done { old: found }`, rồi gọi `finish_durable` (lệnh) hoặc phần kết thúc của `Replay`.
-  - Gỡ ô ở đây được phép vì thao tác đang giữ khoá (`architecture.md` mục 6.3). Mỗi lần gỡ đều hạ `rec_live`.
-  - `finish_durable` giữ nguyên hai điều kiện `committed` và `Done`; nơi nào tới sau thì gọi nó. Một lệnh chờ `Read` không chặn các lệnh sau nó trong `committing`: `complete_durable` lấy nó ra, đặt `committed` rồi đi tiếp. Lệnh khác key vì vậy có thể được trả lời trước một lệnh có LSN nhỏ hơn; điều đó hợp lệ.
-  - Khoá được giữ từ bước 4 tới sau `Reply`. Kết nối đóng và `Shutdown`: như T-4.1. Lỗi đọc không bao giờ làm lệnh thất bại: lệnh vẫn trả `OK`. `Write` hoặc `Sync` lỗi là `Fatal` như cũ, kể cả khi còn `Read` đang bay.
-  - **Chạy lại D0** (`recover.rs`, `architecture.md` mục 13.2 bước 3, 4):
-    - Mỗi bản ghi được nhận: cập nhật bộ đếm, `replayed`, `want` như hiện nay, rồi tính khoá. Khoá đang bị giữ thì việc duyệt **dừng trước bản ghi đó**, và làm tiếp khi khoá được nhả. Không xếp bản ghi vào hàng của khoá.
-    - Khoá rỗi: `begin_verify`. `Done` thì cài đặt ngay, không giữ khoá. Còn phải đọc thì giữ khoá, thêm `Pending::Replay`, phát các `Read`.
-    - Trước khi phát: số `Read` xác minh đang bay cộng số cần thêm lớn hơn `REPLAY_READS_MAX` thì cũng dừng trước bản ghi đó. Số cần thêm là số ứng viên nguội, hoặc 0 khi một ứng viên trong RAM khớp key. Phải xét điều này **trước** khi cập nhật bộ đếm và trước khi gọi `begin_verify`, vì hàm đó có thể gỡ ô. Khi không có `Read` nào đang bay thì luôn được phát, để một chuỗi bucket rất dài không làm treo việc khôi phục.
-    - Dừng nghĩa là cất `Replay` lại vào `self.boot` với cờ `paused`; `at` chỉ vào bản ghi chưa áp dụng. Mỗi `verify_read_done` trên một `Pending::Replay`: cập nhật, cài đặt nếu xong, nhả khoá, rồi nếu `paused` thì gọi tiếp vòng duyệt. `Read` của segment kế và `Read` xác minh được phép cùng bay; `ReadDone` của cái nào tới trước cũng đúng.
-    - `Replay::reread` chỉ nói về segment đang duyệt, không về các lần đọc xác minh.
-    - Bản ghi xoá hoặc đã hết hạn: `new` là không có, chỉ gỡ bản cũ. `old` bằng đúng địa chỉ mới thì không đổi gì.
-    - `IndexFull` khi cài đặt là `Fatal` như hiện nay (D-22).
-    - Chuỗi kết thúc: **chờ mọi `Pending::Replay` xong rồi mới** chạy `end_replay` (bước 8: "khi mọi bản ghi được nhận đã cài đặt"). Dấu hiệu mất dữ liệu (D-25) thì `Fatal` ngay, không chờ: chưa có gì được ghi.
-  - **Ảnh khi chạy lại:** segment được nhận cuối cùng giữ ảnh và tính vào `ram_segs`. Khi segment kế được nhận vào chuỗi: gọi `drop_image` cho segment trước **rồi mới** `restore_d0` segment mới; một trong hai trả `false` là lỗi lập trình và gọi `fail`. Bộ đệm đang đọc (`held`) nằm ngoài ngân sách; không bao giờ có hơn một ảnh cộng một bộ đệm. Sau khi mở chỉ segment chứa đuôi còn ảnh. Segment nguội của chuỗi không vào `d0_closing` và không vào hàng vùng mới; `d0_closing` lúc này chỉ gồm segment cuối, và chỉ khi nó đã `Sealed` (đuôi rơi đúng `SEG_SIZE`).
-  - `Fatal` "ram_segs … is too small" không còn. Viết lại `too_little_ram_is_fatal` của `stage3_recover.rs`: kho có chuỗi D0 dài hơn `ram_segs` vẫn mở được và GET đủ mọi key. Các test khác của file đó cho rằng mọi segment có ảnh thì sửa ở phần kiểm ảnh, giữ phần kiểm dữ liệu.
-  - Bộ đếm lúc khởi động (`architecture.md` mục 13.2, 18): mỗi lần đọc lại superblock hoặc segment D0 tăng `read_retries`. Superblock vẫn hỏng sau khi đọc lại tăng `err_read` hoặc `err_corrupt`. Segment D0 không bao giờ tăng `err_corrupt`. `Read` xác minh khi chạy lại chỉ tăng `recover_verify_reads`, không tăng `ssd_reads_verify`.
-  - `check_waiting_writes` nhận `Verify::Pending`. Bộ đếm thêm: `ssd_reads_verify`, `ssd_reads_bg`, `recover_verify_reads`.
-  - Test bắt buộc ngoài nghiệm thu: ba `ReadDone` của một PUT về theo mọi thứ tự, trong đó một ứng viên hỏng và một khớp; hai bản ghi liên tiếp cùng key khi chạy lại mà `Read` của bản đầu về rất muộn; crash trong lúc còn `Read` xác minh của việc chạy lại, rồi mở lại.
-- **Nghiệm thu:**
-  1. PUT bền đè một key nguội: `Read` xác minh được phát trước khi commit xong; `Reply` tới sau cả `SyncDone` lẫn `ReadDone`. `ssd_reads_verify` tăng 1.
-  2. Sau lệnh đó chỉ còn một ô cho key, trỏ tới bản mới.
-  3. PUT bền một key mới trùng tag với một key bền nguội khác: sau lệnh, cả hai key đều GET được.
-  4. DELETE bền một key nguội: ô bị gỡ; key trùng tag không bị ảnh hưởng.
-  5. Chạy lại D0 trên một kho có ảnh bị bỏ: số `Read` xác minh đồng thời không vượt `REPLAY_READS_MAX`; kết quả đúng như khi mọi thứ nằm trong RAM; `recover_verify_reads` bằng số lần đọc xác minh đã phát.
-  6. Lần đọc xác minh cho ra bản ghi hỏng hoặc `ReadDone` mang lỗi: đọc lại đúng một lần, `read_retries` tăng 1. Lần đọc lại lành thì xác minh đi tiếp như thường. Lần đọc lại vẫn hỏng (đĩa giả dựng tay): ứng viên đó được coi là bản cũ của key, nên ở bước cài đặt ô của nó bị thay (PUT) hoặc gỡ (DELETE); `err_corrupt` tăng 1; lệnh vẫn trả `OK`; sau lệnh không ô nào còn trỏ tới ứng viên đó, và key có đúng một ô (PUT) hoặc không còn ô nào (DELETE). Cùng quy tắc cho đọc xác minh khi chạy lại D0.
-  7. Mọi lần đọc lúc khởi động (superblock, segment D0) theo quy tắc đọc lại một lần. Test: lần đọc đầu tiên của một segment D0 ở giữa chuỗi trả về bộ đệm bị lật một bit; sau khi mở xong, mọi lệnh đã xác nhận còn đủ và `read_retries` bằng 1. `ReadDone` của một segment D0 vẫn mang lỗi sau khi đã đọc lại: `Fatal`. Bản ghi vẫn không hợp lệ sau khi đã đọc lại được xử lý theo `formats.md` mục 7.6. Superblock vẫn hỏng sau khi đã đọc lại: dùng bản còn lại; cả hai hỏng thì `Fatal`.
-- **Bất biến liên quan:** INV-1, INV-6, INV-8, INV-18, INV-24.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-4.1.
+    1. Corrupt and `reread = false`: issue `Read` again with `reread = true`, increment `read_retries` and the read counter. `waiting` does not change. Done.
+    2. Valid, matches the key: if `found` is empty then `found = addr`. If `found` is already set, it is certainly a corrupt candidate (by INV-8): remove its slot at once, then `found = addr`.
+    3. Still corrupt after the re-read: increment `err_read` or `err_corrupt`. If `found` is empty then `found = addr`; otherwise remove the slot `addr` at once (`architecture.md` section 9.3, the last three rules).
+    4. Valid, no match: do nothing.
+    5. Decrease `waiting`. At 0, `verify = Done { old: found }`, then call `finish_durable` (command) or the finishing part of `Replay`.
+  - Removing slots here is allowed because the operation holds the lock (`architecture.md` section 6.3). Every removal decreases `rec_live`.
+  - `finish_durable` keeps the two conditions `committed` and `Done`; whichever arrives later calls it. A command waiting for a `Read` does not block the commands after it in `committing`: `complete_durable` takes it out, sets `committed` and moves on. A command on a different key can therefore be answered before a command with a smaller LSN; that is valid.
+  - The lock is held from step 4 until after `Reply`. Connection closed and `Shutdown`: as in T-4.1. A read error never makes a command fail: the command still returns `OK`. A failed `Write` or `Sync` is `Fatal` as before, even when a `Read` is still in flight.
+  - **D0 replay** (`recover.rs`, `architecture.md` section 13.2 steps 3, 4):
+    - For each accepted record: update the counters, `replayed`, `want` as now, then compute the lock. If the lock is held, the walk **stops before that record**, and continues when the lock is released. The record is not put in the lock's queue.
+    - Lock free: `begin_verify`. If `Done`, install at once, without holding the lock. If something must still be read, hold the lock, add `Pending::Replay`, issue the `Read`s.
+    - Before issuing: if the number of verification `Read`s in flight plus the number needed is greater than `REPLAY_READS_MAX`, also stop before that record. The number needed is the number of cold candidates, or 0 when a candidate in RAM matches the key. This must be examined **before** updating the counters and before calling `begin_verify`, because that function may remove slots. When no `Read` is in flight, it is always issued, so that a very long bucket chain does not hang recovery.
+    - Stopping means putting `Replay` back into `self.boot` with the flag `paused`; `at` points to the record not yet applied. Each `verify_read_done` on a `Pending::Replay`: update, install if done, release the lock, then if `paused` call the walk loop again. The `Read` of the next segment and the verification `Read` may be in flight together; whichever `ReadDone` arrives first is fine.
+    - `Replay::reread` is only about the segment being walked, not about verification reads.
+    - A delete record or an expired record: `new` is absent, only the old version is removed. If `old` equals the new address exactly, nothing changes.
+    - `IndexFull` at install is `Fatal` as now (D-22).
+    - End of chain: **wait for every `Pending::Replay` to finish and only then** run `end_replay` (step 8: "when every accepted record has been installed"). A sign of data loss (D-25) is `Fatal` at once, without waiting: nothing has been written yet.
+  - **Images during replay:** the segment accepted last keeps its image and counts toward `ram_segs`. When the next segment is accepted into the chain: call `drop_image` for the previous segment **and then** `restore_d0` for the new segment; if either returns `false` it is a programming error and calls `fail`. The buffer being read (`held`) is outside the budget; there is never more than one image plus one buffer. After opening, only the segment containing the tail still has an image. A cold segment of the chain does not enter `d0_closing` and does not enter the new region queue; `d0_closing` at this point holds only the last segment, and only when it is already `Sealed` (the tail falls exactly at `SEG_SIZE`).
+  - The `Fatal` "ram_segs … is too small" is gone. Rewrite `too_little_ram_is_fatal` of `stage3_recover.rs`: a store whose D0 chain is longer than `ram_segs` still opens and GET returns every key. Other tests in that file that assume every segment has an image are fixed in the image-checking part, keeping the data-checking part.
+  - Counters at start-up (`architecture.md` sections 13.2, 18): each re-read of the superblock or of a D0 segment increments `read_retries`. A superblock that is still corrupt after the re-read increments `err_read` or `err_corrupt`. A D0 segment never increments `err_corrupt`. A verification `Read` during replay increments only `recover_verify_reads`, not `ssd_reads_verify`.
+  - `check_waiting_writes` accepts `Verify::Pending`. Counters added: `ssd_reads_verify`, `ssd_reads_bg`, `recover_verify_reads`.
+  - Tests required beyond the acceptance: the three `ReadDone`s of one PUT arrive in every order, with one corrupt candidate and one matching; two consecutive records of the same key during replay where the `Read` of the first arrives very late; a crash while the verification `Read` of a replay is still pending, then reopen.
+- **Acceptance:**
+  1. A durable PUT overwriting a cold key: the verification `Read` is issued before the commit finishes; `Reply` arrives after both `SyncDone` and `ReadDone`. `ssd_reads_verify` increases by 1.
+  2. After that command only one slot remains for the key, pointing to the new record.
+  3. A durable PUT of a new key that has the same tag as another cold durable key: after the command, both keys can be fetched with GET.
+  4. A durable DELETE of a cold key: its slot is removed; the key with the same tag is not affected.
+  5. D0 replay on a store whose images have been dropped: the number of simultaneous verification `Read`s does not exceed `REPLAY_READS_MAX`; the result is the same as when everything is in RAM; `recover_verify_reads` equals the number of verification reads issued.
+  6. A verification read yields a corrupt record or a `ReadDone` carrying an error: re-read exactly once, `read_retries` increases by 1. If the re-read is sound, verification goes on as usual. If the re-read is still corrupt (hand-built fake disk): `err_corrupt` increases by 1 and the command still returns `OK`. If no candidate matches the key, that candidate is treated as the old version of the key: after the command no slot points to it. If another candidate matches, its slot stays unchanged (D-27). Either way the key has exactly one slot (PUT) or no slot (DELETE). The same rule applies to verification reads during D0 replay.
+  7. Every read at start-up (superblock, D0 segment) follows the read-again-once rule. Test: the first read of a D0 segment in the middle of the chain returns a buffer with one bit flipped; after opening finishes, every acknowledged command is still present and `read_retries` equals 1. A `ReadDone` of a D0 segment that still carries an error after the re-read: `Fatal`. A record that is still invalid after the re-read is handled per `formats.md` section 7.6. A superblock that is still corrupt after the re-read: use the other one; if both are corrupt, `Fatal`.
+- **Invariants:** INV-1, INV-6, INV-8, INV-18, INV-24.
+- **Review:** required.
+- **Depends on:** T-4.1.
 
-### T-4.3 Đẩy ảnh D0 và bản sao nóng
+### T-4.3 Evicting D0 images and the hot copy
 
-- **Mục tiêu:** RAM chỉ giữ ảnh D0 gần đây và các bản ghi đang được đọc.
-- **Đọc trước:** `architecture.md` mục 6.3, 8.1, 8.3 (bảng ảnh D0), 8.4, 9.1 (bước 8), 9.3 (bước 4), 10.3; `formats.md` mục 6 (`home`); `sim.md` mục 6.4; `invariants.md` INV-7, INV-8, INV-9, INV-24.
-- **Chạm file:** `crates/emberkv-core/src/ram.rs`, `ops.rs`, `segtab.rs`, `check.rs`, `record.rs` (nếu thêm hàm duyệt khoan dung ở đó), `recover.rs` (chỉ khi `install` đổi chữ ký), `shard.rs`; `crates/emberkv-sim/tests/stage4_evict.rs`.
-- **Hợp đồng:**
+- **Goal:** RAM keeps only recent D0 images and the records that are being read.
+- **Read first:** `architecture.md` sections 6.3, 8.1, 8.3 (D0 image table), 8.4, 9.1 (step 8), 9.3 (step 4), 10.3; `formats.md` section 6 (`home`); `sim.md` section 6.4; `invariants.md` INV-7, INV-8, INV-9, INV-24.
+- **Files touched:** `crates/emberkv-core/src/ram.rs`, `ops.rs`, `segtab.rs`, `check.rs`, `record.rs` (if the tolerant walk function is added there), `recover.rs` (only if `install` changes its signature), `shard.rs`; `crates/emberkv-sim/tests/stage4_evict.rs`.
+- **Contract:**
 
 ```rust
-// ops.rs: nơi duy nhất gỡ hoặc đổi địa chỉ một ô mà bản ghi cũ mất đi
+// ops.rs: the only place that removes or changes the address of a slot whose old record goes away
 impl Shard {
-    /// Địa chỉ `home` khi bản ghi ở `addr` là bản sao nóng trong RAM.
+    /// The `home` address when the record at `addr` is a hot copy in RAM.
     pub(crate) fn home_of(&self, addr: Addr) -> Option<Addr>;
-    /// Gỡ ô của `probe` ở `addr`; hạ rec_live của segment chứa `addr`, và của segment chứa `home` nếu là bản sao nóng.
+    /// Remove the slot of `probe` at `addr`; decrease rec_live of the segment containing `addr`, and of the segment containing `home` if it is a hot copy.
     pub(crate) fn unlink(&mut self, probe: Probe, addr: Addr);
 }
 
 // ram.rs
-/// Các trường của một bản ghi, chép ra khỏi ảnh hoặc bộ đệm đọc trước khi sửa `segs`. `data` là key rồi value.
+/// The fields of a record, copied out of an image or a read buffer before `segs` is modified. `data` is the key and then the value.
 pub(crate) struct OwnedRec { pub lsn: Lsn, pub epoch: u32, pub expire_at: u32, pub class: Class, pub home: Option<Addr>,
-                             pub key_len: usize, pub data: Vec<u8> }   // `data` lấy từ và trả về `copy_buf`
+                             pub key_len: usize, pub data: Vec<u8> }   // `data` is taken from and returned to `copy_buf`
 impl Shard {
-    /// Chép `rec`, đang có ô của `probe` ở `addr`, vào vùng nóng. `home` của bản đích do nơi gọi đặt sẵn trong `rec`.
-    /// `false`, không đổi ô nào, khi không có segment `RAM_HOT`.
+    /// Copy `rec`, which has the slot of `probe` at `addr`, into the hot region. The `home` of the destination record is set in `rec` by the caller.
+    /// `false`, with no slot changed, when there is no `RAM_HOT` segment.
     pub(crate) fn copy_to_hot(&mut self, probe: Probe, addr: Addr, rec: &OwnedRec, freq: u8, now: Time) -> bool;
-    /// Bỏ ảnh của segment đã duyệt xong: `free_ram` cho segment RAM, `drop_image` cho segment D0.
+    /// Drop the image of a segment whose walk is finished: `free_ram` for a RAM segment, `drop_image` for a D0 segment.
     fn release_image(&mut self, seg: SegId);
 }
 ```
 
-  - **`rec_live` của segment D0** (`architecture.md` mục 7.1) đếm bản ghi có ô trỏ thẳng tới, hoặc có ô trỏ tới bản sao nóng của nó. Hệ quả:
+  - **`rec_live` of a D0 segment** (`architecture.md` section 7.1) counts records that a slot points to directly, or whose hot copy a slot points to. Consequences:
 
-| Bước | Segment nguồn | Segment đích |
+| Step | Source segment | Destination segment |
 |---|---|---|
-| D0 hoặc đọc nguội sang bản sao nóng | D0: không đổi | `RAM_HOT`: tăng 1 |
-| Bản sao nóng sang `RAM_HOT` khác | `RAM_HOT` cũ: giảm 1 | `RAM_HOT` mới: tăng 1; D0 không đổi |
-| Bản sao nóng về `home` | `RAM_HOT`: giảm 1 | D0: không đổi |
-| Gỡ ô, hoặc bị PUT bền đè, khi ô trỏ bản sao nóng | `RAM_HOT`: giảm 1 | D0 chứa `home`: giảm 1 |
+| D0 or cold read to a hot copy | D0: unchanged | `RAM_HOT`: increases by 1 |
+| Hot copy to another `RAM_HOT` | old `RAM_HOT`: decreases by 1 | new `RAM_HOT`: increases by 1; D0 unchanged |
+| Hot copy back to `home` | `RAM_HOT`: decreases by 1 | D0: unchanged |
+| Slot removed, or overwritten by a durable PUT, when the slot points to a hot copy | `RAM_HOT`: decreases by 1 | D0 containing `home`: decreases by 1 |
 
-  - Mọi chỗ gỡ ô đang gọi `index.remove` cộng `lower_live` (GET hết hạn, `drop_slot`, `install`, T-4.2) chuyển sang `unlink`; nhánh thay ô của `install` cũng hạ segment của `home`. `home` phải được đọc trước khi ô hoặc ảnh thay đổi.
-  - **Hàng vùng mới:** `evictable` không lọc D0 nữa, `next_area` dùng độ dài thật của hai hàng. Hạn mức và `pick_area` không đổi.
-  - **Đẩy ảnh D0** (`architecture.md` mục 8.3, bảng thứ hai):
-    - Duyệt khoan dung: từ offset 64 tới `fill`; bản ghi không hợp lệ, vùng đệm, vùng rách thì nhảy tới bội kế tiếp của `BLOCK`. Mỗi bước nhảy cũng tốn một đơn vị ngân sách.
-    - Không bao giờ gọi `sweep_segment` hay `clear_addr` cho segment D0, dù số bản ghi đã thăm khác `rec_total`. Ô trỏ vào bản ghi không đọc được được giữ nguyên: sau khi bỏ ảnh nó là một ô nguội, và GET xử lý nó theo `architecture.md` mục 18.
-    - Sống, khoá đang bị giữ: để lại, segment vào `parked`. Sống và `freq >= HOT_ENTRY_FREQ`: chép thành bản sao nóng, `ram_to_hot` tăng 1. Còn lại: không làm gì, kể cả khi đã hết hạn; `ram_drop_expired` và `ram_drop_cold` không tăng.
-    - Hết bản ghi để lại: `drop_image`. Không gọi `free_ram`, không phát `Write`, segment vẫn `Sealed`. Mọi nơi đang gọi `free_ram` ở cuối lượt duyệt (`settle`, `recheck_one`) đi qua `release_image`.
-    - Chỉ segment đã `Sealed` và bền hết mới vào hàng (`queue_durable_d0` đã bảo đảm), nên bỏ ảnh không làm mất dữ liệu (INV-18).
-  - **`copy_to_hot`** nhận nguồn từ ảnh hoặc từ bộ đệm đọc. Bản đích có `lsn`, `epoch`, `expire_at` như nguồn. `home` của đích: nguồn đã là bản sao nóng thì giữ `home` của nó; nguồn ở segment SSD thì là địa chỉ nguồn; bản ghi cache thì không có. `span` của ô tính từ `total_len` mới (dài hơn 8 byte khi có `home`). Không có segment `RAM_HOT`: trả `false`, không đổi gì.
-  - **Đẩy vùng nóng** (`architecture.md` mục 8.4), với bản sao nóng còn sống, khoá rỗi, theo thứ tự: hết hạn thì `unlink` và `ram_drop_expired`; `freq >= HOT_KEEP_FREQ` và chép được thì `freq` giảm 1; còn lại thì về `home`: `index.replace(probe, addr, home, span_of(home.offset(), total_len - 8))`, `set_freq` 0, hạ `rec_live` của `RAM_HOT`. Về `home` không ghi vào bộ lọc và không tăng bộ đếm nào.
-  - Bản ghi cache có `freq = 1` hoặc rời vùng nóng vẫn bị bỏ như chặng 2, dù kho có SSD: dòng C thuộc chặng 5.
-  - **GET nguội bước 8:** sau `bump_freq`, `freq >= HOT_ENTRY_FREQ` thì chép từ bộ đệm đọc với `home = cur`, `freq` bằng 1. Value trả lời lấy từ bộ đệm đọc, dù chép được hay không. Không tăng `ram_to_hot` (bộ đếm đó chỉ cho bản ghi rời vùng mới). Không đẩy khẩn để lấy chỗ. Làm trước `release_lock`.
-  - **Đẩy khẩn** (`urgent_victim`, `evict_urgent`) nay chọn cả ảnh D0. Segment có bản ghi bị khoá thì bỏ qua, thử segment kế; `walk_blocked` dùng cùng cách duyệt khoan dung cho D0 và không coi "thiếu bản ghi" là phải quét. Không có segment nào: `ERR_FULL`, không để lại dấu vết.
-  - Đụng độ với việc nền trên cùng ô, xét theo khoá: GET nguội và lệnh bền giữ khoá thì việc nền để lại bản ghi; hàng đợi của khoá chỉ chạy sau khi ô đã đổi xong trong cùng `handle`. Việc nền không bao giờ giữ khoá qua hai lần gọi, vì ở chặng này nó không phát `Read`.
-  - `tick` không chạy việc nền khi `Booting` (đã đúng). Khi còn segment `parked`, `WakeAt` vẫn được phát như chặng 2.
-  - **`check.rs`** thêm:
-    - INV-9: ô trỏ bản sao nóng thì `home` nằm trong một segment SSD đang dùng, khác `Free`, `Reserved`, `PendingFree`; bản ghi ở đó hợp lệ, cùng nhóm, key và LSN, và không có cờ bản sao.
-    - INV-18 của một ô trỏ bản sao nóng được kiểm ở `home`, với độ dài `total_len - 8`.
-    - INV-24: với mỗi thao tác đang giữ khoá, `cur` của `GetCold`, `found` và `old` của `Verify` (cả `WriteDur` lẫn `Replay`) phải còn một ô trỏ đúng tới, thuộc đúng khoá đó.
-    - Không kiểm `rec_live` bằng `check`: `invariants.md` cho phép nó là ước lượng. Bảng ở trên được phủ bằng unit test.
-    - Danh sách dòng được phép nằm ở con trỏ duyệt, `parked` và hàng vùng mới (`EVICTED`, `ram_places`) có thêm `D0`.
-  - Viết lại ba test của chặng 3 khẳng định giới hạn cũ: `durable_d0_images_wait_in_the_new_area_and_are_never_evicted`, `a_new_area_of_d0_images_only_is_empty_for_eviction`, `ram_full_of_d0_images_refuses_only_writes_that_need_a_segment` (nay `ERR_FULL` do RAM chỉ xảy ra khi mọi segment đều có bản ghi bị khoá hoặc chưa bền).
-  - Nghiệm thu 6 chạy bằng `Harness` với kho đủ lớn để không chạm `RESERVE_PUT`; test có cả bản không gọi `tick` giữa các lệnh để ép đẩy khẩn.
-- **Nghiệm thu:**
-  1. Segment D0 đã bền hết vào hàng vùng mới; khi bị đẩy, ảnh bị bỏ và không có `Write` nào.
-  2. Bản ghi còn sống trong ảnh bị đẩy có `freq >= 2` được chép thành bản sao nóng với `home` đúng; ô trỏ sang bản sao, `freq` bằng 1.
-  3. Key bền nguội có `freq = 0` được GET hai lần: lần hai tạo bản sao nóng; lần ba không phát `Read`.
-  4. Bản sao nóng không được đọc nữa bị đẩy: ô trỏ về `home`; GET sau đó phát một `Read` và trả đúng value.
-  5. PUT bền đè một key đang có bản sao nóng: ô trỏ sang bản mới; `rec_live` của segment gốc giảm.
-  6. Ghi dữ liệu bền gấp 10 lần RAM: không `ERR_FULL` do RAM; `check_invariants` qua suốt quá trình.
-  7. Khi ô được trỏ về `home`, `span` của ô được tính lại cho bản gốc: `span_of(offset của home, total_len của bản sao − 8)`. Hai test. Bản gốc ở offset 8 096 dài 96 byte có bản sao nóng dài 104 byte: sau khi bản sao bị đẩy, ô có `span` 0 và GET phát một `Read` dài 4 096 byte. Bản gốc ở offset 4 000 dài 200 byte có bản sao nóng ở offset 64: sau khi bản sao bị đẩy, ô có `span` 1.
-  8. Việc đẩy khỏi RAM gặp một bản ghi còn sống mà khoá của nó đang bị giữ thì để bản ghi lại; segment chưa được giải phóng và được xét lại ở tick sau. Test: DELETE bền đang chờ commit trên một key có bản sao nóng với `freq = 0` nằm ở đầu hàng vùng nóng; `tick` không trỏ ô về `home`; sau `SyncDone` ô bị gỡ và GET trả `NOT_FOUND`; segment được giải phóng ở tick sau đó. Đẩy khẩn trong `handle` bỏ qua segment còn bản ghi bị khoá và thử segment kế trong hàng; không giải phóng được segment nào thì lệnh nhận `ERR_FULL`.
-  9. Không cấp được segment RAM cho vùng nóng thì bản ghi được xử lý như có `freq = 0`: ảnh D0 bị đẩy không tạo bản sao nóng; bản sao nóng đang bị đẩy thì ô về `home`; GET nguội không tạo bản sao nóng và vẫn trả đúng value.
-  10. `check_invariants` thêm INV-9 và INV-24; INV-7 và INV-8 đọc bản ghi nguội qua `DiskView`.
-- **Bất biến liên quan:** INV-7, INV-8, INV-9, INV-15, INV-18, INV-24.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-4.2.
+  - Every place that removes a slot by calling `index.remove` plus `lower_live` (expired GET, `drop_slot`, `install`, T-4.2) moves to `unlink`; the branch of `install` that replaces a slot also decreases the segment of `home`. `home` must be read before the slot or the image changes.
+  - **New region queue:** `evictable` no longer filters out D0, and `next_area` uses the real lengths of the two queues. The quota and `pick_area` do not change.
+  - **Evicting a D0 image** (`architecture.md` section 8.3, the second table):
+    - Tolerant walk: from offset 64 to `fill`; on an invalid record, padding or a torn region, jump to the next multiple of `BLOCK`. Each jump also costs one unit of budget.
+    - Never call `sweep_segment` or `clear_addr` for a D0 segment, even if the number of records visited differs from `rec_total`. A slot that points to an unreadable record is kept as it is: after the image is dropped it is a cold slot, and GET handles it per `architecture.md` section 18.
+    - Live, lock held: leave it, the segment goes into `parked`. Live and `freq >= HOT_ENTRY_FREQ`: copy it as a hot copy, `ram_to_hot` increases by 1. Otherwise: do nothing, even if it has expired; `ram_drop_expired` and `ram_drop_cold` do not increase.
+    - When no record is left behind: `drop_image`. Do not call `free_ram`, do not issue a `Write`, the segment stays `Sealed`. Every place that currently calls `free_ram` at the end of a walk (`settle`, `recheck_one`) goes through `release_image`.
+    - Only a segment that is `Sealed` and fully durable enters the queue (`queue_durable_d0` guarantees this), so dropping the image loses no data (INV-18).
+  - **`copy_to_hot`** takes its source from an image or a read buffer. The destination record has the same `lsn`, `epoch`, `expire_at` as the source. The `home` of the destination: if the source is already a hot copy, keep its `home`; if the source is in an SSD segment, it is the source address; a cache record has none. The `span` of the slot is computed from the new `total_len` (8 bytes longer when there is a `home`). No `RAM_HOT` segment: return `false`, change nothing.
+  - **Evicting the hot region** (`architecture.md` section 8.4), for a hot copy that is still live with a free lock, in order: if expired, `unlink` and `ram_drop_expired`; if `freq >= HOT_KEEP_FREQ` and it can be copied, `freq` decreases by 1; otherwise go back to `home`: `index.replace(probe, addr, home, span_of(home.offset(), total_len - 8))`, `set_freq` 0, decrease `rec_live` of `RAM_HOT`. Going back to `home` writes nothing into the filter and increments no counter.
+  - A cache record with `freq = 1`, or leaving the hot region, is still dropped as in stage 2, even if the store has an SSD: stream C belongs to stage 5.
+  - **Cold GET step 8:** after `bump_freq`, if `freq >= HOT_ENTRY_FREQ`, copy from the read buffer with `home = cur`, `freq` equal to 1. The value in the reply is taken from the read buffer, whether or not the copy succeeded. Do not increment `ram_to_hot` (that counter is only for records leaving the new region). Do not evict urgently to make room. Do this before `release_lock`.
+  - **Urgent eviction** (`urgent_victim`, `evict_urgent`) now also chooses D0 images. A segment with a locked record is skipped, and the next segment is tried; `walk_blocked` uses the same tolerant walk for D0 and does not treat "missing records" as a reason to scan. No segment available: `ERR_FULL`, leaving no trace.
+  - Collisions with background work on the same slot, considered by lock: a cold GET and a durable command hold the lock, so background work leaves the record alone; the lock's queue runs only after the slot has been changed within the same `handle`. Background work never holds a lock across two calls, because in this stage it issues no `Read`.
+  - `tick` does not run background work during `Booting` (already correct). While a `parked` segment remains, `WakeAt` is still emitted as in stage 2.
+  - **`check.rs`** adds:
+    - INV-9: a slot that points to a hot copy has its `home` in an SSD segment that is in use, not `Free`, `Reserved` or `PendingFree`; the record there is valid, with the same class, key and LSN, and has no copy flag.
+    - INV-18 for a slot that points to a hot copy is checked at `home`, with length `total_len - 8`.
+    - INV-24: for each operation holding a lock, `cur` of `GetCold`, and `found` and `old` of `Verify` (both `WriteDur` and `Replay`) must still have a slot pointing exactly at them, belonging to that very lock.
+    - `rec_live` is not checked by `check`: `invariants.md` allows it to be an estimate. The table above is covered by unit tests.
+    - The list of allowed streams for the walk pointer, `parked` and the new region queue (`EVICTED`, `ram_places`) gains `D0`.
+  - Rewrite the three stage 3 tests that assert the old limit: `durable_d0_images_wait_in_the_new_area_and_are_never_evicted`, `a_new_area_of_d0_images_only_is_empty_for_eviction`, `ram_full_of_d0_images_refuses_only_writes_that_need_a_segment` (now an `ERR_FULL` due to RAM happens only when every segment has a locked record or is not yet durable).
+  - Acceptance 6 runs with `Harness` on a store large enough not to touch `RESERVE_PUT`; the test also has a version that does not call `tick` between commands, to force urgent eviction.
+- **Acceptance:**
+  1. A fully durable D0 segment enters the new region queue; when evicted, its image is dropped and no `Write` is issued.
+  2. A live record in an evicted image with `freq >= 2` is copied as a hot copy with the correct `home`; the slot points to the copy, `freq` equals 1.
+  3. A cold durable key with `freq = 0` is fetched with GET twice: the second time creates a hot copy; the third time issues no `Read`.
+  4. A hot copy that is no longer read is evicted: the slot points back to `home`; the next GET issues one `Read` and returns the correct value.
+  5. A durable PUT overwriting a key that has a hot copy: the slot points to the new record; `rec_live` of the original segment decreases.
+  6. Write durable data 10 times the size of RAM: no `ERR_FULL` due to RAM; `check_invariants` passes throughout.
+  7. When a slot is pointed back to `home`, the `span` of the slot is recomputed for the original: `span_of(offset of home, total_len of the hot copy − 8)`. Two tests. An original at offset 8,096 of length 96 bytes has a hot copy of length 104 bytes: after the copy is evicted, the slot has `span` 0 and GET issues a `Read` of 4,096 bytes. An original at offset 4,000 of length 200 bytes has a hot copy at offset 64: after the copy is evicted, the slot has `span` 1.
+  8. When eviction from RAM meets a live record whose lock is held, it leaves the record behind; the segment is not released and is examined again at the next tick. Test: a durable DELETE waiting for its commit on a key that has a hot copy with `freq = 0` at the head of the hot region queue; `tick` does not point the slot back to `home`; after `SyncDone` the slot is removed and GET returns `NOT_FOUND`; the segment is released at the tick after that. Urgent eviction inside `handle` skips a segment that still has a locked record and tries the next segment in the queue; if no segment can be released, the command gets `ERR_FULL`.
+  9. When no RAM segment can be allocated for the hot region, the record is handled as if it had `freq = 0`: an evicted D0 image creates no hot copy; a hot copy being evicted sends its slot back to `home`; a cold GET creates no hot copy and still returns the correct value.
+  10. `check_invariants` adds INV-9 and INV-24; INV-7 and INV-8 read cold records through `DiskView`.
+- **Invariants:** INV-7, INV-8, INV-9, INV-15, INV-18, INV-24.
+- **Review:** required.
+- **Depends on:** T-4.2.
 
-### T-4.4 Lỗi đọc trong bộ mô phỏng
+### T-4.4 Read faults in the simulator
 
-- **Mục tiêu:** Mô phỏng phủ đường đọc nguội và các lỗi của nó.
-- **Đọc trước:** `sim.md` mục 3, 4, 6.7, 8, 10.
-- **Chạm file:** `crates/emberkv-sim/src/scenario.rs`, `runner.rs`, `cli.rs` (test dùng kịch bản mặc định), `workload.rs` (chỉ khi cần thêm cách chọn key); `crates/emberkv-sim/tests/stage4_runner.rs`; các test đang khẳng định `DEFAULT_SCENARIO` là `durable-basic`: `tests/stage2_check.rs`, `tests/stage3_runner.rs`, unit test của `scenario.rs`; `crates/emberkv-sim/mutants/T-4.4-a.patch` đến `T-4.4-e.patch`.
-- **Hợp đồng:**
+- **Goal:** The simulation covers the cold read path and its faults.
+- **Read first:** `sim.md` sections 3, 4, 6.7, 8, 10.
+- **Files touched:** `crates/emberkv-sim/src/scenario.rs`, `runner.rs`, `cli.rs` (tests that use the default scenario), `workload.rs` (only if a new way to pick keys is needed); `crates/emberkv-sim/tests/stage4_runner.rs`; the tests that assert `DEFAULT_SCENARIO` is `durable-basic`: `tests/stage2_check.rs`, `tests/stage3_runner.rs`, the unit tests of `scenario.rs`; `crates/emberkv-sim/mutants/T-4.4-a.patch` to `T-4.4-e.patch`.
+- **Contract:**
 
 ```rust
 // scenario.rs
 pub struct Scenario { /* … */
-    pub read_flip: Chance,             // lật một bit của bộ đệm trả về
-    pub read_err: Chance,              // ReadDone mang IoError::Os(EIO)
-    pub read_slow: Chance,             // độ trễ lấy từ khoảng dưới đây thay cho khoảng thường
+    pub read_flip: Chance,             // flip one bit of the returned buffer
+    pub read_err: Chance,              // ReadDone carries IoError::Os(EIO)
+    pub read_slow: Chance,             // latency is drawn from the range below instead of the normal range
     pub slow_lat_min_ns: u64,
     pub slow_lat_max_ns: u64,
 }
 
-// runner.rs (riêng tư)
+// runner.rs (private)
 enum ReadFault { None, Flip { bit: u64 }, Err }
 // Ev::ReadDone { io, offset, len, fault: ReadFault }
 // Runner: read_rng: Rng, read_blocks: BTreeSet<u64>
 ```
 
-  - Mọi kịch bản có sẵn đặt ba xác suất bằng `Chance::NEVER`. `read_rng` là một nhánh mới của dòng ngẫu nhiên gốc, lấy **sau** `fault_rng`, và chỉ được rút khi xác suất tương ứng khác 0. Nhờ đó digest của các seed của kịch bản cũ không đổi vì việc này.
-  - Số phận của một `Read` được chọn **lúc nộp** (`sim.md` mục 4): nếu không khối nào của vùng đọc có trong `read_blocks` thì rút lỗi (thử `read_err` trước, rồi `read_flip`), sau đó thêm mọi khối của vùng vào `read_blocks`, dù có lỗi hay không. Đọc chậm được rút độc lập và áp cho mọi `Read`. Dữ liệu lấy từ đĩa giả lúc hoàn tất, rồi mới lật bit.
-  - Một khối rời `read_blocks` khi: một `Write` phủ nó hoàn tất; `Trim` phủ nó, kể cả `trim_noop`; crash (xoá cả tập). Đọc qua `DiskView` không đụng tới tập này.
-  - Lỗi được tiêm ở mọi `Read` của máy, kể cả khi `Booting` và lúc quan sát sau khi mở lại. Vết trace ghi `offset`, `len` và lỗi của `Read` bị làm hỏng.
-  - Việc chạy lại đọc trọn các segment D0, nên sau một crash các khối đó đã "được đọc"; lỗi trên GET và trên đọc xác minh chỉ rơi vào segment ghi từ lần mở gần nhất. Vì vậy xác suất phải khá cao.
-  - **Tham số khởi đầu của `cold-read`** (chỉnh theo số đo, ghi số đo vào chú thích như `durable-basic`):
+  - Every existing scenario sets the three probabilities to `Chance::NEVER`. `read_rng` is a new branch of the root random stream, taken **after** `fault_rng`, and is drawn from only when the corresponding probability is not 0. This way the digests of the seeds of old scenarios do not change because of this task.
+  - The fate of a `Read` is chosen **at submission** (`sim.md` section 4): if no block of the read region is in `read_blocks`, draw a fault (try `read_err` first, then `read_flip`), then add every block of the region to `read_blocks`, whether or not there was a fault. A slow read is drawn independently and applies to every `Read`. Data is taken from the fake disk at completion, and only then is the bit flipped.
+  - A block leaves `read_blocks` when: a `Write` covering it completes; a `Trim` covering it, including `trim_noop`; a crash (the whole set is cleared). A read through `DiskView` does not touch this set.
+  - Faults are injected on every `Read` of the machine, including during `Booting` and during observation after a reopen. The trace records the `offset`, `len` and fault of the `Read` that was corrupted.
+  - Replay reads whole D0 segments, so after a crash those blocks have already been "read"; faults on GET and on verification reads fall only on segments written since the most recent open. The probability must therefore be fairly high.
+  - **Starting parameters of `cold-read`** (adjust according to measurements, record the measurements in a comment as for `durable-basic`):
 
-| Tham số | Giá trị khởi đầu |
+| Parameter | Starting value |
 |---|---|
 | `ram_segs`, `ssd_segs`, `nbuckets` | 32, 256, `COLLIDE_NBUCKETS` |
-| `steps`, `check_every` | 60 000, 256 |
+| `steps`, `check_every` | 60,000, 256 |
 | `durable_pct`, `get_pct`, `put_pct`, `delete_pct` | 60, 45, 45, 8 |
-| value | 2 đến 8 KiB, 10% ngắn |
-| key mỗi nhóm | nhiều nhất 2 048; `collide_tags = true` |
-| `hot` | `Some`, khoảng 50% số seed, `recent` nhỏ hơn số key |
-| `read_flip`, `read_err`, `read_slow` | 1/20, 1/40, 1/20; chậm từ 1 đến 5 ms |
-| `durable` | crash 1 đến 3 lần; `small_ssd_pct = 0`, `heavy_pct = 0`; các trường khác như `durable-basic` |
+| value | 2 to 8 KiB, 10% short |
+| keys per class | at most 2,048; `collide_tags = true` |
+| `hot` | `Some`, about 50% of seeds, `recent` smaller than the number of keys |
+| `read_flip`, `read_err`, `read_slow` | 1/20, 1/40, 1/20; slow from 1 to 5 ms |
+| `durable` | 1 to 3 crashes; `small_ssd_pct = 0`, `heavy_pct = 0`; other fields as in `durable-basic` |
 | `trim_noop`, `crash` | 1/2, `NEVER` |
 
-  - Một test đo trong `stage4_runner.rs`, theo cách `stage3_runner.rs` đã làm, chạy 100 seed và khẳng định mỗi yếu tố sau có mặt ở phần lớn số seed: tổng byte ghi vào ảnh RAM (D0 cộng cache) ít nhất ba lần `ram_segs` segment; `ssd_reads_get`, `ssd_reads_verify`, `recover_verify_reads`, `read_retries` lớn hơn 0; có bản sao nóng được tạo; có bản sao nóng về `home`; có lỗi đọc lúc `Booting` và lúc `Ready`; nhóm bền không chạm `RESERVE_PUT`. Số bước được tăng cho tới khi điều kiện quay vòng RAM đạt.
-  - Mục tiêu thời gian: không quá 1 giây cho một seed ở bản release, tính cả lần chạy đôi. Vượt thì giảm việc trong `check` trước, rồi mới giảm cỡ value; không giảm số vòng quay RAM.
-  - `DEFAULT_SCENARIO` đổi thành `cold-read` trong cùng commit, cùng danh sách `SCENARIOS` và các test nêu ở "Chạm file".
-  - **Lỗi cấy.** Ba dòng đầu của mỗi file: `# scenario: cold-read`, `# seeds: 1000`, và dòng `# expect:` dưới đây.
+  - A measurement test in `stage4_runner.rs`, in the way `stage3_runner.rs` does it, runs 100 seeds and asserts that each of the following is present in most seeds: total bytes written into RAM images (D0 plus cache) at least three times `ram_segs` segments; `ssd_reads_get`, `ssd_reads_verify`, `recover_verify_reads`, `read_retries` greater than 0; a hot copy is created; a hot copy goes back to `home`; there are read faults during `Booting` and during `Ready`; the durable class does not touch `RESERVE_PUT`. The number of steps is increased until the RAM wrap-around condition is met.
+  - Time target: no more than 1 second for a seed in the release build, counting the doubled run. (Measured: about 1.6 seconds for one run, so the target is missed; three RAM wrap-arounds need 200,000 steps. It is below the 2 seconds of `sim.md` section 10, so the seed counts of the gate stay.) If exceeded, reduce the work in `check` first, and only then reduce the value size; do not reduce the number of RAM wrap-arounds.
+  - `DEFAULT_SCENARIO` changes to `cold-read` in the same commit, together with the `SCENARIOS` list and the tests named under "Files touched".
+  - **Planted bugs.** The first three lines of each file: `# scenario: cold-read`, `# seeds: 1000`, and the `# expect:` line below.
 
-| File | Sửa gì | `# expect:` |
+| File | What it changes | `# expect:` |
 |---|---|---|
-| `T-4.4-a` | `get_read_done` coi mọi bản ghi hợp lệ là khớp key | `INV-2` |
-| `T-4.4-b` | `get_read_done` giải mã mà không kiểm CRC, và không đọc lại vì CRC sai | `INV-2, INV-3, INV-5` |
-| `T-4.4-c` | đẩy bản sao nóng `freq = 0` thì bỏ segment mà không đổi ô | `INV-7, INV-3, INV-6` |
-| `T-4.4-d` | `inspect` không trả `Held`: bản ghi có khoá bị giữ được xử lý như thường | `INV-24, INV-7, INV-8, INV-3, INV-6` |
-| `T-4.4-e` | mọi loại đọc: lần đầu hỏng được coi như đã đọc lại | `INV-23, INV-3, INV-1, INV-6, INV-19` |
+| `T-4.4-a` | `get_read_done` treats every valid record as matching the key | `INV-2` |
+| `T-4.4-b` | `get_read_done` decodes without checking the CRC, and does not re-read because of a wrong CRC | `INV-2, INV-3, INV-5` |
+| `T-4.4-c` | evicting a hot copy with `freq = 0` drops the segment without changing the slot | `INV-7, INV-3, INV-6` |
+| `T-4.4-d` | `inspect` does not return `Held`: a record whose lock is held is handled as usual | `INV-24, INV-7, INV-8, INV-3, INV-6` |
+| `T-4.4-e` | every kind of read: a first corrupt read is treated as already re-read | `INV-23, INV-3, INV-1, INV-6, INV-19` |
 
-  - Lỗi cấy không bị bắt trong 1 000 seed: chỉnh tham số kịch bản, không nới dòng `# expect:`. Bị bắt bằng một ID khác hoặc bằng `PANIC`: dừng và báo.
-- **Nghiệm thu:**
-  1. Kịch bản `cold-read`: `ram_segs = 32`, dữ liệu bền lớn hơn RAM (value phần lớn từ 2 đến 8 KiB, số bước mỗi seed đủ để RAM quay vòng ít nhất ba lần), lật bit khi đọc, đọc lỗi, đọc chậm, crash, có chế độ ép trùng tag. Lỗi đọc là thoáng qua (`sim.md` mục 4) và được tiêm ở mọi lần đọc, kể cả khi shard đang `Booting`. Việc này đổi `DEFAULT_SCENARIO` thành `cold-read` trong cùng commit (`sim.md` mục 7).
-  2. `emberkv-sim --seeds 0..5000 --scenario cold-read` in `PASS 5000`.
-  3. Lỗi cấy (`sim.md` mục 10): mỗi lỗi dưới đây là một file vá `crates/emberkv-sim/mutants/T-4.4-<chữ>.patch` với `# scenario: cold-read` và `# seeds: 1000`; các bất biến trong ngoặc là dòng `# expect:` của nó. `scripts/mutants.sh T-4.4` in `MUTANTS OK 5/5`. (a) GET nguội không so key (INV-2); (b) bỏ kiểm CRC của bản ghi trong lần đọc của GET nguội (INV-2, INV-3 hoặc INV-5); (c) đẩy bản sao nóng mà không trỏ ô về `home` (INV-7, INV-3 hoặc INV-6); (d) việc đẩy khỏi RAM không bỏ qua bản ghi có khoá đang bị giữ (INV-24, INV-7, INV-8, INV-3 hoặc INV-6); (e) không đọc lại sau lần đọc hỏng (INV-23, INV-3, INV-1, INV-6 hoặc INV-19).
-  4. Shard không bao giờ trả `ERR_CORRUPT` trong mô phỏng, kể cả ở seed có lật bit và đọc lỗi: lần đọc lại luôn thành công, và mô hình báo INV-23 nếu gặp mã này (`sim.md` mục 6.7). Nhánh "vẫn hỏng sau khi đọc lại" được phủ bằng các test với đĩa giả dựng tay ở T-4.1 và T-4.2.
-- **Bất biến liên quan:** INV-1, 2, 3, 7, 8, 9, 13, 23, 24.
-- **Review:** bắt buộc.
-- **Phụ thuộc:** T-4.3.
+  - A planted bug not caught in 1,000 seeds: adjust the scenario parameters, do not loosen the `# expect:` line. Caught with a different ID or with `PANIC`: stop and report.
+- **Acceptance:**
+  1. Scenario `cold-read`: `ram_segs = 32`, durable data larger than RAM (values mostly 2 to 8 KiB, enough steps per seed for RAM to wrap around at least three times), bit flips on read, read errors, slow reads, crashes, with a mode that forces tag collisions. Read faults are transient (`sim.md` section 4) and are injected on every read, including while the shard is `Booting`. This changes `DEFAULT_SCENARIO` to `cold-read` in the same commit (`sim.md` section 7).
+  2. `emberkv-sim --seeds 0..5000 --scenario cold-read` prints `PASS 5000`.
+  3. Planted bugs (`sim.md` section 10): each bug below is a patch file `crates/emberkv-sim/mutants/T-4.4-<letter>.patch` with `# scenario: cold-read` and `# seeds: 1000`; the invariants in parentheses are its `# expect:` line. `scripts/mutants.sh T-4.4` prints `MUTANTS OK 5/5`. (a) cold GET does not compare the key (INV-2); (b) drop the CRC check of the record in the read of a cold GET (INV-2, INV-3 or INV-5); (c) evict a hot copy without pointing the slot back to `home` (INV-7, INV-3 or INV-6); (d) eviction from RAM does not skip a record whose lock is held (INV-24, INV-7, INV-8, INV-3 or INV-6); (e) no re-read after a corrupt read (INV-23, INV-3, INV-1, INV-6 or INV-19).
+  4. The shard never returns `ERR_CORRUPT` in the simulation, even in seeds with bit flips and read errors: the re-read always succeeds, and the model reports INV-23 if it meets this code (`sim.md` section 6.7). The branch "still corrupt after the re-read" is covered by the tests with a hand-built fake disk in T-4.1 and T-4.2.
+- **Invariants:** INV-1, 2, 3, 7, 8, 9, 13, 23, 24.
+- **Review:** required.
+- **Depends on:** T-4.3.
 
-### T-4.5 I/O file trong lớp io_uring
+### T-4.5 File I/O in the io_uring layer
 
-- **Mục tiêu:** `Read`, `Write`, `Sync`, `Trim` chạy trên file thật với `O_DIRECT`.
-- **Đọc trước:** `architecture.md` mục 3 (ranh giới `unsafe`, module `emberkv_uring::sys`), 4.1 (quy ước của `Read`, `Write`, `Sync`), 16.
-- **Chạm file:** `crates/emberkv-uring/src/driver.rs`, `sys.rs`, `lib.rs`, file mới `src/file.rs`; `crates/emberkv-uring/tests/file.rs`; `conn.rs` và `tests/flow.rs` cho test đóng kết nối. Không đổi `tests/net.rs` và `tests/signal.rs`.
-- **Hợp đồng:**
+- **Goal:** `Read`, `Write`, `Sync`, `Trim` run on a real file with `O_DIRECT`.
+- **Read first:** `architecture.md` sections 3 (the `unsafe` boundary, module `emberkv_uring::sys`), 4.1 (the conventions of `Read`, `Write`, `Sync`), 16.
+- **Files touched:** `crates/emberkv-uring/src/driver.rs`, `sys.rs`, `lib.rs`, new file `src/file.rs`; `crates/emberkv-uring/tests/file.rs`; `conn.rs` and `tests/flow.rs` for the connection-close test. Do not change `tests/net.rs` and `tests/signal.rs`.
+- **Contract:**
 
 ```rust
 // driver.rs
 impl<M: Machine> Driver<M> {
-    pub fn new(machine: M, listen: SocketAddr, hello: Hello) -> io::Result<Self>;       // như cũ: không có file
-    /// `open` được gọi đúng một lần, trên luồng này, sau khi ring và file đã sẵn sàng; các hành động nó phát
-    /// được thực hiện ngay. `Fatal` trong đó thành `Err`.
+    pub fn new(machine: M, listen: SocketAddr, hello: Hello) -> io::Result<Self>;       // as before: no file
+    /// `open` is called exactly once, on this thread, after the ring and the file are ready; the actions it emits
+    /// are performed at once. A `Fatal` inside it becomes `Err`.
     pub fn with_file(listener: TcpListener, hello: Hello, file: File,
                      open: impl FnOnce(Time, &mut Vec<Action>) -> M) -> io::Result<Self>;
 }
 
-// file.rs: hàm thuần và sổ sách, không nộp lệnh
-pub(crate) fn read_result(res: i32, want: u32) -> Result<(), IoError>;    // < 0: Os(-res); khác want: ShortRead
-pub(crate) fn write_result(res: i32, want: u32) -> Result<(), IoError>;   // < 0: Os(-res); khác want, kể cả 0: Os(EIO)
+// file.rs: pure functions and bookkeeping, submits no commands
+pub(crate) fn read_result(res: i32, want: u32) -> Result<(), IoError>;    // < 0: Os(-res); not want: ShortRead
+pub(crate) fn write_result(res: i32, want: u32) -> Result<(), IoError>;   // < 0: Os(-res); not want, including 0: Os(EIO)
 pub(crate) fn sync_result(res: i32) -> Result<(), IoError>;               // < 0: Os(-res)
 pub(crate) enum FileOp { Read { io: IoId, offset: u64, buf: AlignedBuf }, Write { io: IoId, offset: u64, buf: IoBuf },
                          Sync { io: IoId }, Trim { offset: u64, len: u64 } }
-pub(crate) const FILE_OPS_MAX: usize = 512;             // Read, Write, Sync đang ở kernel
-pub(crate) const TRIM_OPS_MAX: usize = 4;               // khúc Trim đang ở kernel
+pub(crate) const FILE_OPS_MAX: usize = 512;             // Read, Write, Sync in the kernel
+pub(crate) const TRIM_OPS_MAX: usize = 4;               // Trim chunks in the kernel
 pub(crate) const TRIM_CHUNK: u64 = 64 << 20;
 
 // sys.rs
-/// O_RDWR | O_DIRECT | O_CLOEXEC. EINVAL: mở lại không có O_DIRECT nếu `allow_buffered`, ngược lại lỗi có nêu "O_DIRECT".
+/// O_RDWR | O_DIRECT | O_CLOEXEC. EINVAL: reopen without O_DIRECT if `allow_buffered`, otherwise an error that mentions "O_DIRECT".
 pub fn open_shard_file(path: &Path, allow_buffered: bool) -> io::Result<File>;
-fn open_direct_or<F>(allow_buffered: bool, open: impl FnMut(i32) -> io::Result<F>) -> io::Result<F>;  // đối số: cờ thêm
-pub fn allocate(file: &File, len: u64) -> io::Result<()>;                 // fallocate mode 0; EINTR thì gọi lại
+fn open_direct_or<F>(allow_buffered: bool, open: impl FnMut(i32) -> io::Result<F>) -> io::Result<F>;  // argument: extra flags
+pub fn allocate(file: &File, len: u64) -> io::Result<()>;                 // fallocate mode 0; on EINTR call again
 ```
 
-  - **`user_data`:** `IoId` dùng đủ 64 bit nên không vừa 56 bit còn lại. `Driver` cấp số thứ tự riêng cho mỗi lệnh file (tăng dần, dưới 2^56), gói cùng `Kind` mới (`Read = 5`, `Write = 6`, `Sync = 7`, `Trim = 8`), và giữ bảng `số thứ tự → FileOp`. `IoId` nằm trong bảng.
-  - **Tuổi thọ của bộ đệm** (`architecture.md` mục 16): `FileOp` sở hữu bộ đệm (`AlignedBuf`, hoặc `IoBuf` với `Rc` của nó) từ trước khi nộp tới khi hoàn tất của nó được lấy khỏi ring. Mục chỉ rời bảng ở `complete`. `AlignedBuf` nằm trên heap nên dời mục trong bảng không dời bộ đệm. Không mượn, đọc hay sửa bộ đệm trong lúc lệnh ở kernel. Mỗi chỗ nộp có `// SAFETY:` nêu đủ các ý này, theo mẫu của `arm_recv`.
-  - **Căn hàng:** trước khi nộp, `offset`, độ dài và (với `Write`) địa chỉ đầu cửa sổ phải chia hết cho `BLOCK`, độ dài lớn hơn 0, cửa sổ `Shared` nằm trong bộ đệm. Sai là lỗi của lõi: `run` trả `Err`. Bộ đệm đọc cấp bằng `AlignedBuf::zeroed`; không cấp được thì `Err`.
-  - **Nộp:** `Read`, `Write`, `Sync` vào một hàng FIFO theo thứ tự hành động, nộp theo thứ tự đó khi số lệnh ở kernel dưới `FILE_OPS_MAX`. Hàng không có giới hạn độ dài: 10 000 `Read` thì phần dư chờ trong hàng. Khi hàng đợi nộp của ring đầy mà `submit` trả lỗi thoáng qua (`EBUSY`, `EAGAIN`, `EINTR`), để phần còn lại cho vòng sau; không trả `Err`, không quay vòng tại chỗ. Vòng lặp chính gọi việc nộp sau `perform_actions` và sau mỗi lần `reap`.
-  - **`Trim`:** cắt thành khúc tối đa `TRIM_CHUNK` vào một hàng riêng, tối đa `TRIM_OPS_MAX` khúc ở kernel, để một `Trim` lớn lúc mở kho không chiếm chỗ của `Read`. Lệnh là `Fallocate` với `FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE`. Kết quả bị bỏ qua, không sinh sự kiện.
-  - **`Write` chạm `Trim`:** một `Write` có vùng giao với một khúc `Trim` phát **trước** nó mà chưa hoàn tất (ở kernel hoặc còn trong hàng) được để riêng ra, và nộp khi khúc cuối cùng nó giao đã xong, dù thành công hay lỗi. Khúc mà nó chờ được đưa lên đầu hàng `Trim`. Các lệnh sau vượt qua nó được: lõi chỉ phát `Sync` khi đã có mọi `WriteDone`, nên không lệnh nào phụ thuộc vào thứ tự đó. `Read` không phải chờ `Trim`.
-  - **Kết quả:** qua ba hàm thuần ở trên. `Driver` không thử lại lệnh file nào: đọc lại là việc của lõi; `Write` hoặc `Sync` lỗi thì lõi phát `Fatal` và `run` trả `Err` (D-15). `Sync` là `Fsync` với cờ `DATASYNC`. Một `Sync` hoàn tất khi máy đã `Stopped` thì không có sự kiện.
-  - **Không có file** (`Driver::new`): bốn hành động vẫn cho `Err` "không hỗ trợ", nêu tên hành động.
-  - **Dừng và huỷ:** sau `Stopped`, `run` không chờ các khúc `Trim` còn lại. `Drop`: bỏ mọi lệnh chưa nộp vào ring, huỷ lệnh đang chạy, chờ như hiện nay; hết `DROP_DRAIN_WAIT` mà còn lệnh thì cố ý không giải phóng cả `conns` lẫn bảng lệnh file. Lệnh đã đẩy vào hàng đợi nộp được tính là đang chạy. `Ledger` và `DropRecord` của test ghi cả lệnh file.
-  - **Client đóng hẳn trong khi lệnh của nó chờ SSD** (`docs/reports/stage-2-close.md`, "Điều mang sang chặng sau"): khi `recv` trả 0, `Driver` không phân biệt được đóng hẳn với đóng một nửa, mà client đóng một nửa vẫn phải nhận đủ trả lời. Vì vậy giữ cách hiện nay, không thêm cơ chế dò: kết nối ở lại tới khi mọi lệnh của nó được trả lời; khi đó nó đóng vì đã gửi hết (`close_if_drained`), hoặc sớm hơn vì một lần gửi trả `EPIPE` hay `ECONNRESET`. Cả hai đường đưa đúng một `ConnClosed` vào máy. Phần tài nguyên bị giữ có giới hạn: tối đa `CONN_PENDING_MAX` lệnh, trong thời gian của các lần đọc đang bay. `recv` lỗi (`ECONNRESET`) thì đóng ngay như cũ. Test: client gửi 100 GET mà máy giả giữ chưa trả lời, rồi đóng hẳn; sau khi máy trả lời thì kết nối biến mất, máy nhận đúng một `ConnClosed`, kết nối khác không bị ảnh hưởng.
-  - Socket nghe mở trước khi `open` chạy, nên client nối được trong lúc `Booting` và nhận `ERR_NOT_READY`. `HELLO` vẫn được trả lời.
-  - `libc` và `unsafe` của `fallocate` nằm ở `sys.rs`; việc nộp lệnh nằm ở `driver.rs`. `file.rs` không có `unsafe`.
-  - Test trên file thật dùng thư mục `CARGO_TARGET_TMPDIR` (ext4 trong WSL), không dùng `/tmp`. Test trên tmpfs dùng `/dev/shm`, bỏ qua có thông báo khi không ghi được. Nghiệm thu 6 và 8 có bản ngắn tối đa 5 vòng và bản đủ có `#[ignore]`.
-- **Nghiệm thu:**
-  1. Ghi rồi đọc lại một vùng 1 MiB cho đúng dữ liệu.
-  2. Lớp điều khiển không sắp lại thứ tự: nó nộp các lệnh theo đúng thứ tự hành động. `Sync` được nộp sau khi lõi đã nhận mọi `WriteDone` cần thiết; việc đó do lõi lo. Test: máy giả phát ba `Write`, chờ đủ ba `WriteDone` rồi phát `Sync`; khi `SyncDone` về, đọc lại file bằng `std::fs` thấy đủ dữ liệu của cả ba lần ghi.
-  3. Đọc thiếu byte được trả về thành `ReadDone` mang `IoError::ShortRead`; lỗi của hệ điều hành thành `IoError::Os`. Không hoảng loạn. Ghi thiếu byte thành `WriteDone` mang lỗi, không bao giờ thành công: phần đổi kết quả của kernel thành sự kiện là một hàm riêng, và unit test của nó đưa vào các kết quả `len`, `len - 4096`, `0` và một số âm.
-  4. Hệ file không hỗ trợ `O_DIRECT`: mở file trả lỗi có nêu `O_DIRECT`; có `--allow-buffered` thì mở được. Không dùng tmpfs để thử điều này, vì từ kernel 6.6 tmpfs nhận `O_DIRECT`. Phần quyết định mở lại là một hàm nhận hàm mở file làm đối số; unit test đưa vào một hàm mở giả trả `EINVAL` khi có cờ `O_DIRECT`. Nghiệm thu 1 vẫn qua với file mở không có `O_DIRECT`.
-  5. 10 000 `Read` đồng thời hoàn tất đủ, đúng `io`.
-  6. `Trim` dùng `ZERO_RANGE | KEEP_SIZE` (`architecture.md` mục 16). Trên hệ file hỗ trợ nó: sau `Trim` một vùng đã ghi, đọc lại thấy toàn byte 0, và số khối cấp cho file (`std::os::unix::fs::MetadataExt::blocks`) không giảm. Lỗi của `Trim` bị bỏ qua: không sự kiện nào về máy, vòng lặp chạy tiếp (thử trên tmpfs, nơi `ZERO_RANGE` không được hỗ trợ ở các kernel hiện nay; máy thử cho kết quả khác thì thử bằng một hàm `fallocate` giả trả lỗi). Sau một `Trim` lỗi, `Write` vào chính vùng đó vẫn được nộp và hoàn tất. Một `Write` chạm vùng của một `Trim` chưa hoàn tất chỉ được nộp sau khi `Trim` đó hoàn tất. Test: máy giả phát `Trim` cả một vùng 64 MiB rồi phát ngay một `Write` vào giữa vùng đó, lặp 1 000 lần ở các vị trí khác nhau; sau mỗi `WriteDone`, đọc lại luôn thấy dữ liệu vừa ghi.
-  7. `emberkv_uring::sys` thêm một hàm an toàn cấp chỗ cho file (bọc `fallocate`), để `emberkv-server format` dùng. Test: tạo file 8 MiB bằng hàm này, `std::fs::metadata` trả đúng cỡ. `unsafe` và mọi lời gọi `libc` của việc này chỉ nằm trong `emberkv-uring`; `emberkv-server` vẫn có `#![forbid(unsafe_code)]`.
-  8. `run` trả `Err` (máy giả phát `Fatal`) hoặc `Driver` bị huỷ trong lúc còn 64 `Read` và `Write` 1 MiB đang chạy: không bộ đệm nào được giải phóng trước khi lệnh của nó hoàn tất (`architecture.md` mục 16). Lặp 100 lần, không treo.
-- **Bất biến liên quan:** không có.
-- **Review:** bắt buộc (có `unsafe`).
+  - **`user_data`:** `IoId` uses all 64 bits, so it does not fit in the 56 bits that remain. `Driver` issues its own sequence number for each file command (increasing, below 2^56), packs it with a new `Kind` (`Read = 5`, `Write = 6`, `Sync = 7`, `Trim = 8`), and keeps a table `sequence number → FileOp`. `IoId` lives in the table.
+  - **Buffer lifetime** (`architecture.md` section 16): `FileOp` owns the buffer (`AlignedBuf`, or `IoBuf` with its `Rc`) from before submission until its completion has been taken off the ring. An entry leaves the table only in `complete`. `AlignedBuf` lives on the heap, so moving an entry in the table does not move the buffer. Do not borrow, read or modify the buffer while the command is in the kernel. Each submission site has a `// SAFETY:` comment stating all these points, following the pattern of `arm_recv`.
+  - **Alignment:** before submission, `offset`, the length and (for `Write`) the start address of the window must be divisible by `BLOCK`, the length must be greater than 0, and a `Shared` window must lie inside the buffer. A violation is a core error: `run` returns `Err`. A read buffer is allocated with `AlignedBuf::zeroed`; if it cannot be allocated, `Err`.
+  - **Submission:** `Read`, `Write`, `Sync` go into one FIFO queue in action order, and are submitted in that order while the number of commands in the kernel is below `FILE_OPS_MAX`. The queue has no length limit: with 10,000 `Read`s the excess waits in the queue. When the ring's submission queue is full and `submit` returns a transient error (`EBUSY`, `EAGAIN`, `EINTR`), leave the rest for the next round; do not return `Err`, do not spin in place. The main loop calls submission after `perform_actions` and after each `reap`.
+  - **`Trim`:** cut into chunks of at most `TRIM_CHUNK` in a separate queue, with at most `TRIM_OPS_MAX` chunks in the kernel, so that one large `Trim` at store open does not take the place of `Read`s. The command is `Fallocate` with `FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE`. The result is ignored and produces no event.
+  - **A `Write` that touches a `Trim`:** a `Write` whose region intersects a `Trim` chunk issued **before** it that has not completed (in the kernel or still in the queue) is set aside, and is submitted when the last chunk it intersects is done, whether it succeeded or failed. The chunk it waits for is moved ahead of every chunk that has no `Write` waiting, but behind chunks that already had a `Write` waiting earlier: the chunk waited for longest is submitted first, so new `Write`s do not keep overtaking an old `Write`. Later commands may overtake it: the core issues `Sync` only after it has every `WriteDone`, so no command depends on that order. A `Read` does not have to wait for a `Trim`. This layer does not hold a `Trim` back: the machine must not issue a `Trim` on a region that still has its own incomplete I/O.
+  - **Results:** through the three pure functions above. `Driver` does not retry any file command: re-reading is the core's job; if a `Write` or `Sync` fails, the core emits `Fatal` and `run` returns `Err` (D-15). `Sync` is `Fsync` with the flag `DATASYNC`. A `Sync` that completes after the machine is `Stopped` produces no event.
+  - **No file** (`Driver::new`): the four actions still give `Err` "not supported", naming the action.
+  - **Stopping and cancelling:** after `Stopped`, `run` does not wait for the remaining `Trim` chunks. `Drop`: discard every command not yet submitted to the ring, cancel running commands, wait as now; when `DROP_DRAIN_WAIT` expires and commands remain, deliberately release neither `conns` nor the file command table. A command already pushed into the submission queue counts as running. The test's `Ledger` and `DropRecord` also record file commands.
+  - **A client closes fully while its command waits for the SSD** (`docs/reports/stage-2-close.md`, "Carried to the next stage"): when `recv` returns 0, `Driver` cannot tell a full close from a half-close, and a client that half-closes must still receive all its replies. So keep the current behavior and add no probing mechanism: the connection stays until every command of it has been answered; then it closes because it has sent everything (`close_if_drained`), or earlier because a send returned `EPIPE` or `ECONNRESET`. Both paths put exactly one `ConnClosed` into the machine. The resources held are bounded: at most `CONN_PENDING_MAX` commands, for the duration of the reads in flight. If `recv` fails (`ECONNRESET`) the connection closes at once as before. Test: a client sends 100 GETs that the fake machine holds without replying, then closes fully; after the machine replies, the connection disappears, the machine receives exactly one `ConnClosed`, and other connections are not affected.
+  - The listening socket is opened before `open` runs, so a client can connect during `Booting` and get `ERR_NOT_READY`. `HELLO` is still answered.
+  - `libc` and the `unsafe` of `fallocate` live in `sys.rs`; submitting commands lives in `driver.rs`. `file.rs` has no `unsafe`.
+  - Tests on a real file use the directory `CARGO_TARGET_TMPDIR` (ext4 in WSL), not `/tmp`. Tests on tmpfs use `/dev/shm`, and are skipped with a message when it is not writable. Acceptance 6 and 8 have a short version of at most 5 rounds and a full version marked `#[ignore]`.
+- **Acceptance:**
+  1. Write then read back a 1 MiB region and get the right data.
+  2. The control layer does not reorder: it submits commands in exactly the action order. `Sync` is submitted after the core has received every `WriteDone` it needs; the core takes care of that. Test: the fake machine issues three `Write`s, waits for all three `WriteDone`s, then issues `Sync`; when `SyncDone` arrives, reading the file back with `std::fs` shows all the data of the three writes.
+  3. A short read is returned as a `ReadDone` carrying `IoError::ShortRead`; an operating system error becomes `IoError::Os`. No panic. A short write becomes a `WriteDone` carrying an error, and never a success: the part that turns the kernel result into an event is a separate function, and its unit test feeds in the results `len`, `len - 4096`, `0` and a negative number.
+  4. A file system that does not support `O_DIRECT`: opening the file returns an error that mentions `O_DIRECT`; with `--allow-buffered` it opens. Do not use tmpfs to try this, because from kernel 6.6 tmpfs accepts `O_DIRECT`. The part that decides to reopen is a function that takes the open function as an argument; the unit test feeds in a fake open function that returns `EINVAL` when the flag `O_DIRECT` is present. Acceptance 1 still passes with a file opened without `O_DIRECT`.
+  5. 10,000 simultaneous `Read`s all complete, with the right `io`.
+  6. `Trim` uses `ZERO_RANGE | KEEP_SIZE` (`architecture.md` section 16). On a file system that supports it: after a `Trim` of a region that was written, reading it back shows all 0 bytes, and the number of blocks allocated to the file (`std::os::unix::fs::MetadataExt::blocks`) does not decrease. A `Trim` failure is ignored: no event goes to the machine, and the loop keeps running (test on tmpfs, where `ZERO_RANGE` is not supported in current kernels; if the test machine gives a different result, test with a fake `fallocate` function that returns an error). After a failed `Trim`, a `Write` to that very region is still submitted and completes. A `Write` that touches the region of an incomplete `Trim` is submitted only after that `Trim` completes. Test: the fake machine issues a `Trim` of a whole 64 MiB region and then at once a `Write` into the middle of that region, repeated 1,000 times at different positions; after each `WriteDone`, reading back always shows the data just written.
+  7. `emberkv_uring::sys` adds a safe function that allocates space for a file (wrapping `fallocate`), for `emberkv-server format` to use. Test: create an 8 MiB file with this function, and `std::fs::metadata` returns the right size. The `unsafe` and every `libc` call of this task live only in `emberkv-uring`; `emberkv-server` still has `#![forbid(unsafe_code)]`.
+  8. `run` returns `Err` (the fake machine emits `Fatal`) or `Driver` is dropped while 64 `Read`s and 1 MiB `Write`s are still running: no buffer is released before its command completes (`architecture.md` section 16). Repeat 100 times, no hang.
+- **Invariants:** none.
+- **Review:** required (it has `unsafe`).
 
-### T-4.6 Server trên file và thử giết tiến trình
+### T-4.6 Server on a file and the process-kill test
 
-- **Mục tiêu:** `format` rồi `run` trên file thật; dữ liệu bền sống qua `kill -9`.
-- **Đọc trước:** `architecture.md` mục 4.1 (`wall_floor`), 16, 17; `formats.md` mục 8.
-- **Chạm file:** `crates/emberkv-server/src/lib.rs`, `src/main.rs`, file mới `src/store.rs`; `crates/emberkv-server/Cargo.toml` (chỉ dependency trong workspace); `crates/emberkv-server/tests/store.rs`, `tests/ram_only.rs` (khi `parse_args` đổi kiểu trả về); `crates/emberkv-sim/tests/stage4_wall.rs`.
-- **Hợp đồng:**
+- **Goal:** `format` and then `run` on a real file; durable data survives `kill -9`.
+- **Read first:** `architecture.md` sections 4.1 (`wall_floor`), 16, 17; `formats.md` section 8.
+- **Files touched:** `crates/emberkv-server/src/lib.rs`, `src/main.rs`, new file `src/store.rs`; `crates/emberkv-server/Cargo.toml` (only dependencies within the workspace); `crates/emberkv-server/tests/store.rs`, `tests/ram_only.rs` (when `parse_args` changes its return type); `crates/emberkv-sim/tests/stage4_wall.rs`.
+- **Contract:**
 
 ```rust
 // lib.rs
@@ -372,93 +372,95 @@ pub enum Command { RunRam(RunArgs), RunStore(StoreArgs), Format(FormatArgs) }
 pub struct StoreArgs { pub dir: PathBuf, pub port: u16, pub ram_gb: f64, pub allow_buffered: bool }
 pub struct FormatArgs { pub dir: PathBuf, pub shards: u16, pub shard_gb: f64, pub max_keys: u64, pub force: bool }
 pub fn parse_args(args: &[String]) -> Result<Command, UsageError>;
-pub fn execute(cmd: &Command) -> i32;                                   // mã thoát 0, 1; main.rs chỉ gọi hai hàm này
+pub fn execute(cmd: &Command) -> i32;                                   // exit code 0, 1; main.rs only calls these two functions
 
 // store.rs
 pub const RETRY_FOR: Duration = Duration::from_secs(5);
 pub fn shard_path(dir: &Path, shard_id: u16) -> PathBuf;                // shard-000.dat
 pub fn format_store(args: &FormatArgs) -> Result<(), String>;
-pub fn open_store(args: &StoreArgs) -> Result<OpenedStore, String>;     // đã khoá, đã kiểm
+pub fn open_store(args: &StoreArgs) -> Result<OpenedStore, String>;     // already locked, already checked
 pub struct OpenedStore { pub file: File, pub cfg: ShardConfig, pub hello: Hello }
 ```
 
-  - **Dòng lệnh** theo `architecture.md` mục 17. `run` có `--ram-only` thì không nhận `--dir` và `--allow-buffered`; `run --dir` không nhận `--max-keys` và `--hash-seed` (lấy từ superblock). `--shards` khác 1 và `--pin` là lỗi cách dùng, mã 2, có nói rõ "chưa hỗ trợ" (chặng 8).
-  - **`format`, theo thứ tự:**
-    1. Tính `ssd_segs = floor(shard_gb × GiB / SEG_SIZE)` và `nbuckets = ceil(max_keys / SLOTS_PER_BUCKET)`. `ssd_segs` bằng 0 hoặc lớn hơn `MAX_SSD_SEGS`, `nbuckets` bằng 0 hoặc quá `u32`: báo lỗi. Bước này xong trước khi đụng tới file nào.
-    2. Tạo thư mục nếu chưa có. Có bất kỳ `shard-*.dat` nào mà thiếu `--force`: mã 1, không đổi gì.
-    3. `--force`: mở và `try_lock` từng file cũ, thử lại tới `RETRY_FOR`; không được thì báo kho đang được dùng, mã 1, không xoá gì. Khoá được hết thì mới xoá.
-    4. Tạo file bằng `create_new`, `try_lock` nó, `sys::allocate` đúng `SEG_BASE + ssd_segs × SEG_SIZE` byte. File mở theo cách thường, không cần `O_DIRECT`.
-    5. Gọi `superblock::format`, thực hiện từng hành động bằng `write_all_at` và `sync_all`, theo thứ tự.
-    6. `sync_all` file, rồi `sync_all` thư mục. Chỉ sau đó mới in "xong" và trả mã 0.
-    - Lỗi từ bước 4 trở đi: xoá file mình vừa tạo, mã 1.
-  - **`store_id` và `hash_seed`** (D-24): 16 byte và 8 byte, đọc bằng **hai lần đọc riêng** từ `/dev/urandom` qua `std::fs::File` (không thêm dependency, R5). Không cái nào được suy ra từ cái kia, từ đồng hồ hay từ một bộ sinh của tiến trình: `hash_seed` được gửi cho client trong `HELLO`. Đọc thiếu hoặc lỗi thì `format` thất bại, không có đường lùi. `store_id` không bao giờ được in, ghi log, đưa vào thông báo lỗi, `HELLO` hay `STATS`. Test: hai lần `format` cho hai `store_id` và hai `hash_seed` khác nhau; đầu ra của `format`, `run` và `STATS` không chứa `store_id` ở dạng hex.
-  - **`run --dir`, theo thứ tự** (một hạn `RETRY_FOR` chung cho bước 2 và 5):
-    1. Liệt kê `shard-*.dat`. Không có file nào: báo chưa `format`.
-    2. `sys::open_shard_file`, rồi `try_lock` trên chính `File` sẽ đưa cho `Driver`; đang bị khoá thì thử lại mỗi 50 ms. Có khoá rồi thì so `(dev, ino)` của file đang mở với của đường dẫn: khác nhau nghĩa là `format --force` vừa thay file, mở lại từ đầu trong cùng hạn.
-    3. Đọc 8 192 byte đầu bằng một `File` chỉ đọc khác, mở bằng `std::fs`: đọc qua file có `O_DIRECT` cần bộ đệm căn hàng, mà crate này cấm `unsafe`. Khoá nằm ở file thứ nhất, nên đóng file thứ hai không nhả khoá.
-    4. Kiểm: `pick_superblock` ra một bản (không có thì nêu lỗi của từng bản; `BadLimits` nghĩa là `seg_size` hoặc `block` khác); `shard_id` khớp tên file; `nshards` bằng số file; độ dài file đúng `SEG_BASE + ssd_segs × SEG_SIZE`; `ram_segs = floor(ram_gb × GiB / SEG_SIZE)` không dưới `RAM_SEGS_MIN_SSD`. `nshards` khác 1 thì báo chưa hỗ trợ.
-    5. `TcpListener::bind`; `AddrInUse` thì thử lại trong hạn. `RunRam` giữ nguyên cách cũ.
-    6. `Driver::with_file(listener, hello, file, |now, out| Shard::open(cfg, now, out))`, rồi `run(stop)`, trên cùng luồng. `Hello` và `ShardConfig` lấy `nshards`, `hash_seed`, `nbuckets` từ superblock.
-  - Khoá do `File` trong `Driver` giữ, nên còn tới khi tiến trình thoát. Lệnh io_uring đang bay của tiến trình bị giết cũng giữ file, nên một `Trim` hay `Write` muộn của tiến trình cũ không thể chạm kho sau khi tiến trình mới có khoá.
-  - `SIGTERM` lúc đang có tải ghi: mã thoát 0. Có test, vì `Driver` không thử lại một `Write` bị tín hiệu làm ngắt; nếu test này cho thấy kernel trả `EINTR` hoặc `ECANCELED` cho `Write` thì dừng và báo, đừng tự thêm việc thử lại (D-15).
-  - **Thử giết tiến trình:** test chỉ được giết server bằng `Child::kill()` của chính `Child` mà nó sinh ra, rồi `wait()`. Không dùng `pkill`, `killall`, không tìm tiến trình theo tên hay theo cổng. Helper `Server` giữ `Child` và giết nó trong `Drop`, để test hoảng loạn không để sót tiến trình.
-    - Mỗi vòng: một luồng PUT và DELETE dồn theo lô, value tối đa 1 KiB mang số phiên bản; giết sau một khoảng ngẫu nhiên 5 đến 200 ms (seed in ra khi trượt); mở lại; chờ sẵn sàng; đọc mọi key.
-    - Với mỗi key, kết quả hợp lệ là phiên bản đã xác nhận cuối cùng, hoặc bất kỳ phiên bản nào **gửi sau** nó mà chưa có trả lời. Phiên bản đọc được trở thành phiên bản đã xác nhận cho vòng sau.
-    - Chờ sẵn sàng: lặp GET cho tới khi hết `ERR_NOT_READY` và hết lỗi kết nối, tối đa 10 giây.
-    - D0 không trả chỗ ở chặng này: kho 1 GiB, ghi tối đa khoảng 2 MiB mỗi vòng, `--ram-gb 0.0625`, và `format --force` lại sau mỗi 50 vòng.
-  - Thư mục của test nằm trong `CARGO_TARGET_TMPDIR`, mỗi test một thư mục riêng, xoá khi xong. Test có tiến trình thật dùng chung khoá `SPAWN` như `ram_only.rs`.
-  - Nghiệm thu 6 chủ yếu kiểm mã đã có; tìm thấy lỗi thì sửa ở `shard.rs` hoặc `recover.rs` và nêu trong báo cáo.
-- **Nghiệm thu:**
-  1. `emberkv-server format --dir <thư mục> --shards 1 --shard-gb <g> --max-keys <k>` luôn tạo file `shard-000.dat` mới hoàn toàn và cấp đủ chỗ bằng hàm của `emberkv_uring::sys`, nên vùng segment toàn byte 0. File dài đúng `SEG_BASE + ssd_segs × SEG_SIZE`. Hai superblock hợp lệ: bản A có `sb_seq = 1`, bản B có `sb_seq = 2`; hai bản giống nhau ở mọi trường khác (`epoch = 0`, `clean = 0`, `ckpt_first_seg = NONE_U32`, `d0_first_seg = 0`, `ckpt_lsn = 0`). `format` không ghi gì vào vùng segment, gọi `sync_all` cho file rồi cho thư mục chứa nó trước khi báo xong, và từ chối `ssd_segs` lớn hơn `MAX_SSD_SEGS`. Ở chặng này chỉ có một shard.
-  2. `format` trên thư mục đã có kho thì từ chối: thoát với mã khác 0, file cũ không đổi. Có `--force`: xoá file cũ, tạo lại và cấp chỗ lại; đọc một khối bất kỳ trong vùng segment thấy toàn byte 0.
-  3. Test tích hợp: ghi key bền qua client, `kill -9` server ở thời điểm ngẫu nhiên, khởi động lại, kiểm mọi key đã được xác nhận. Lặp 200 vòng, không mất key nào.
-  4. `run` khoá độc quyền file của shard bằng `std::fs::File::try_lock` và giữ khoá tới khi thoát. Test: chạy `run` thứ hai, ở cổng khác, trên cùng thư mục, rồi `format --force` trên thư mục đó: cả hai báo kho đang được dùng và thoát với mã khác 0 sau khoảng thử lại 5 giây (`architecture.md` mục 17), server thứ nhất không bị ảnh hưởng. Test thứ hai: `kill -9` server giữa lúc đang có tải ghi rồi chạy `run` ngay: server mới mở được kho mà nơi gọi không phải thử lại.
-  5. `run` đọc superblock của file bằng `std::fs` trước khi sinh luồng shard, để kiểm kho và dựng `Hello`. Nó từ chối khởi động (in lý do ra stderr, thoát với mã khác 0) khi: không có superblock hợp lệ; `seg_size` khác `SEG_SIZE`; `block` khác `BLOCK`; `shard_id` không khớp tên file; `nshards` khác số file `shard-*.dat` trong thư mục; hoặc `--ram-gb` cho ít hơn `RAM_SEGS_MIN_SSD` segment RAM. `HELLO` gửi tới server đang chạy trả đúng `nshards` và `hash_seed` ghi trong superblock.
-  6. `wall_floor`: lớp điều khiển đưa đồng hồ thô vào `Time`, lõi tự kẹp. Test với `Harness`: mở kho lúc `wall_s = 5 000` rồi dừng; mở lại với đồng hồ lùi về 4 000. Superblock ghi lúc mở có `wall_floor = 5 000`; PUT bền với `ttl_s = 50` nhận `expire_at = 5 050`; GET lúc đồng hồ chỉ 4 900 trả value; GET lúc đồng hồ chỉ 5 051 trả `NOT_FOUND`.
-- **Bất biến liên quan:** INV-1, INV-5.
-- **Review:** không cần.
-- **Phụ thuộc:** T-4.5.
+  - **Command line** per `architecture.md` section 17. `run` with `--ram-only` does not accept `--dir` and `--allow-buffered`; `run --dir` does not accept `--max-keys` and `--hash-seed` (taken from the superblock). `--shards` other than 1 and `--pin` are usage errors, code 2, saying plainly "not yet supported" (stage 8).
+  - **`format`, in order:**
+    1. Compute `ssd_segs = floor(shard_gb × GiB / SEG_SIZE)` and `nbuckets = ceil(max_keys / SLOTS_PER_BUCKET)`. If `ssd_segs` is 0 or greater than `MAX_SSD_SEGS`, or `nbuckets` is 0 or exceeds `u32`: report an error. This step finishes before any file is touched.
+    2. Create the directory if it does not exist. If any `shard-*.dat` exists and `--force` is missing: code 1, nothing changed.
+    3. `--force`: open and `try_lock` each old file, retrying up to `RETRY_FOR`; once the lock is held, compare `(dev, ino)` of the open file with that of the path, and if they differ, open and lock again within the same deadline. When the deadline passes, report that the store is in use, code 1, delete nothing. Only when every file has been locked and checked, delete all the old files, then close them to give back the disk blocks before creating the new store.
+    4. Delete a leftover temporary file from a `format` that was killed, if it can be locked (skip it if it cannot be locked). Create the temporary file in the same directory with a name that does not match `shard-*.dat`, using `create_new` (permissions `0600`), `try_lock` it, and `sys::allocate` exactly `SEG_BASE + ssd_segs × SEG_SIZE` bytes. The file is opened the ordinary way, without `O_DIRECT`.
+    5. Call `superblock::format`, perform each action with `write_all_at` and `sync_all`, in order.
+    6. `sync_all` the temporary file, attach the real name with `std::fs::hard_link` (it fails if the name already exists and never replaces; the lock is tied to the inode so it is still held), remove the temporary name, then `sync_all` the directory. Only after that print "done" and return code 0.
+    - An error from step 4 on: delete the temporary file before releasing the lock, code 1. `run` ignores a leftover temporary file; a later `format` will delete it if it can be locked.
+  - **`store_id` and `hash_seed`** (D-24): 16 bytes and 8 bytes, read with **two separate reads** from `/dev/urandom` through `std::fs::File` (no new dependency, R5). Neither is derived from the other, from the clock or from a generator of the process: `hash_seed` is sent to the client in `HELLO`. A short or failed read makes `format` fail, with no fallback. `store_id` is never printed, logged, put into an error message, `HELLO` or `STATS`. Test: two runs of `format` give two different `store_id`s and two different `hash_seed`s; the output of `format`, `run` and `STATS` does not contain `store_id` in hex form.
+  - **`run --dir`, in order** (one shared `RETRY_FOR` deadline for steps 2 and 5):
+    1. List `shard-*.dat`. No file: report that `format` has not been run.
+    2. `sys::open_shard_file`, then `try_lock` on the very `File` that will be given to `Driver`; if it is locked, retry every 50 ms. Once the lock is held, compare `(dev, ino)` of the open file with that of the path: if they differ, `format --force` has just replaced the file, so reopen from the start within the same deadline.
+    3. Read the first 8,192 bytes with another read-only `File` opened with `std::fs`: reading through a file with `O_DIRECT` needs an aligned buffer, and this crate forbids `unsafe`. The lock is on the first file, so closing the second file does not release the lock.
+    4. Check: `pick_superblock` yields one copy (if none, give the error of each copy; `BadLimits` means `seg_size` or `block` differs); `shard_id` matches the file name; `nshards` equals the number of files; the file length is exactly `SEG_BASE + ssd_segs × SEG_SIZE`; `ram_segs = floor(ram_gb × GiB / SEG_SIZE)` is not below `RAM_SEGS_MIN_SSD`. `nshards` other than 1: report not yet supported.
+    5. `TcpListener::bind`; on `AddrInUse`, retry within the deadline. `RunRam` keeps the old behavior.
+    6. `Driver::with_file(listener, hello, file, |now, out| Shard::open(cfg, now, out))`, then `run(stop)`, on the same thread. `Hello` and `ShardConfig` take `nshards`, `hash_seed`, `nbuckets` from the superblock.
+  - The lock is held by the `File` inside `Driver`, so it lasts until the process exits. The io_uring commands in flight of a killed process also hold the file, so a late `Trim` or `Write` of the old process cannot touch the store after the new process has the lock.
+  - `SIGTERM` while there is a write load: exit code 0. There is a test, because `Driver` does not retry a `Write` interrupted by a signal; if this test shows the kernel returning `EINTR` or `ECANCELED` for a `Write`, stop and report, and do not add a retry yourself (D-15).
+  - **The process-kill test:** the test may kill the server only with `Child::kill()` of the very `Child` it spawned, then `wait()`. No `pkill`, no `killall`, no finding a process by name or by port. The `Server` helper holds the `Child` and kills it in `Drop`, so a test that panics leaves no process behind.
+    - Each round: one thread sends PUT and DELETE piled up in batches, values at most 1 KiB carrying a version number; kill after a random interval of 5 to 200 ms (the seed is printed on failure); reopen; wait until ready; read every key.
+    - For each key, the valid result is the last acknowledged version, or any version **sent after** it that has no reply yet. The version read becomes the acknowledged version for the next round.
+    - Waiting until ready: loop GET until `ERR_NOT_READY` and connection errors stop, at most 10 seconds.
+    - D0 does not return space in this stage: a 1 GiB store, at most about 2 MiB written per round, `--ram-gb 0.0625`, and `format --force` again after every 50 rounds.
+  - The test's directory is in `CARGO_TARGET_TMPDIR`, one separate directory per test, deleted when done. Tests that have a real process share the `SPAWN` lock like `ram_only.rs`.
+  - Acceptance 6 mainly checks existing code; if a bug is found, fix it in `shard.rs` or `recover.rs` and state it in the report.
+- **Acceptance:**
+  1. `emberkv-server format --dir <directory> --shards 1 --shard-gb <g> --max-keys <k>` always creates a completely new file `shard-000.dat` and allocates enough space with the function of `emberkv_uring::sys`, so the segment area is all 0 bytes. The file is exactly `SEG_BASE + ssd_segs × SEG_SIZE` long. Two valid superblocks: copy A has `sb_seq = 1`, copy B has `sb_seq = 2`; the two copies are identical in every other field (`epoch = 0`, `clean = 0`, `ckpt_first_seg = NONE_U32`, `d0_first_seg = 0`, `ckpt_lsn = 0`). `format` writes nothing into the segment area, calls `sync_all` for the file and then for the directory containing it before reporting done, and refuses an `ssd_segs` greater than `MAX_SSD_SEGS`. In this stage there is only one shard.
+  2. `format` on a directory that already has a store refuses: exits with a nonzero code, the old file unchanged. With `--force`: deletes the old file, creates it again and allocates space again; reading any block in the segment area shows all 0 bytes.
+  3. Integration test: write durable keys through a client, `kill -9` the server at a random moment, restart, check every acknowledged key. Repeat 200 rounds, no key lost.
+  4. `run` locks the shard's file exclusively with `std::fs::File::try_lock` and holds the lock until exit. Test: run a second `run`, on another port, on the same directory, and then `format --force` on that directory: both report that the store is in use and exit with a nonzero code after about 5 seconds of retrying (`architecture.md` section 17), and the first server is not affected. A second test: `kill -9` the server in the middle of a write load and then run `run` at once: the new server opens the store without the caller having to retry.
+  5. `run` reads the file's superblock with `std::fs` before spawning the shard thread, to check the store and build `Hello`. It refuses to start (prints the reason to stderr, exits with a nonzero code) when: there is no valid superblock; `seg_size` differs from `SEG_SIZE`; `block` differs from `BLOCK`; `shard_id` does not match the file name; `nshards` differs from the number of `shard-*.dat` files in the directory; or `--ram-gb` gives fewer than `RAM_SEGS_MIN_SSD` RAM segments. A `HELLO` sent to a running server returns exactly the `nshards` and `hash_seed` recorded in the superblock.
+  6. `wall_floor`: the control layer feeds the raw clock into `Time`, and the core clamps it itself. Test with `Harness`: open the store at `wall_s = 5,000` and stop; reopen with the clock moved back to 4,000. The superblock written at open has `wall_floor = 5,000`; a durable PUT with `ttl_s = 50` gets `expire_at = 5,050`; a GET when the clock shows 4,900 returns the value; a GET when the clock shows 5,051 returns `NOT_FOUND`.
+- **Invariants:** INV-1, INV-5.
+- **Review:** not needed.
+- **Depends on:** T-4.5.
 
-### T-4.7 Đo đường đọc nguội
+### T-4.7 Measuring the cold read path
 
-- **Mục tiêu:** Xác nhận bằng số: một GET nguội là một lần đọc SSD.
-- **Đọc trước:** `architecture.md` mục 19.
-- **Chạm file:** `scripts/bench.sh`, `crates/emberkv-bench/src/lib.rs` (chỉ thêm `--class` cho `mix`).
-- **Hợp đồng:**
-  - `emberkv-bench mix` nhận `--class cache|durable`, mặc định `cache`, dùng `class_of` như `fill`; GET và PUT của `mix` theo nhóm đó. Dòng cách dùng được cập nhật.
-  - `scripts/bench.sh cold`, theo mẫu của `bench_h1`:
-    1. Build release. Tạo thư mục tạm riêng bằng `mktemp -d` dưới `target/` của repo (ext4, không phải tmpfs).
-    2. `emberkv-server format --shards 1 --shard-gb 2 --max-keys <số key>`, rồi `run --ram-gb 0.0625` (64 segment).
-    3. Chờ sẵn sàng bằng `emberkv-bench stats` thành công. Cổng mở được chưa đủ: shard còn có thể đang `Booting`.
-    4. `fill --class durable` với value 4 096 byte, key 16 byte; số key sao cho tổng key cộng value bằng 10 lần RAM (mặc định 160 000; đổi được bằng `COLD_KEYS`, `COLD_SECONDS`).
-    5. Chạy `mix --class durable --get-pct 100 --zipf 0.99` một lượt ngắn để hâm vùng nóng, lấy `STATS`, chạy lượt đo (mặc định 30 giây), lấy `STATS` lần nữa.
-    6. In một dòng: `cold: ram_hit=<Δhit_ram_durable/Δget_durable> reads_per_cold_get=<Δssd_reads_get/Δhit_ssd_durable> gets=<…> cold_gets=<…> read_retries=<…>`.
-  - Kết thúc với mã khác 0 khi: một lệnh con thất bại, `Δhit_ssd_durable` bằng 0, hoặc `Δmiss_durable`, `Δerr_corrupt`, `Δerr_read` khác 0. Script chỉ in số; so với ngưỡng là việc của báo cáo.
-  - `cleanup` dừng server bằng `TERM` tới đúng PID script đã sinh, chờ nó thoát, rồi chỉ xoá thư mục tạm do chính script tạo.
-  - Tỷ số vượt 1,00 là do ứng viên trùng tag và lần đọc lại. Vượt 1,01 là lỗi cần tìm nguyên nhân, không phải tham số cần chỉnh.
-- **Nghiệm thu:**
-  1. `scripts/bench.sh cold`: nạp dữ liệu bền gấp 10 lần RAM, chạy GET theo Zipf 0,99, rồi in hai tỷ số tính trên hiệu số bộ đếm của giai đoạn GET: tỷ lệ trúng RAM `hit_ram_durable / get_durable`, và số lần đọc cho mỗi GET nguội `ssd_reads_get / hit_ssd_durable`.
-  2. Tỷ số thứ hai nằm trong khoảng 1,00 đến 1,01.
-  3. Dòng kết quả của lệnh được dán vào báo cáo việc, kèm cấu hình máy và ghi rõ chạy trên WSL2 hay Linux trực tiếp trên máy.
-- **Bất biến liên quan:** không có.
-- **Review:** không cần.
-- **Phụ thuộc:** T-4.6.
+- **Goal:** Confirm with numbers: one cold GET is one SSD read.
+- **Read first:** `architecture.md` section 19.
+- **Files touched:** `scripts/bench.sh`, `crates/emberkv-bench/src/lib.rs` (only adding `--class` to `mix`).
+- **Contract:**
+  - `emberkv-bench mix` accepts `--class cache|durable`, default `cache`, using `class_of` like `fill`; GET and PUT of `mix` follow that class. The usage line is updated.
+  - `scripts/bench.sh cold`, following the pattern of `bench_h1`:
+    1. Build release. Create a separate temporary directory with `mktemp -d` under the repo's `target/` (ext4, not tmpfs).
+    2. `emberkv-server format --shards 1 --shard-gb 2 --max-keys <number of keys>`, then `run --ram-gb 0.0625` (64 segments).
+    3. Wait until ready with a successful `emberkv-bench stats`. An open port is not enough: the shard may still be `Booting`.
+    4. `fill --class durable` with 4,096-byte values and 16-byte keys; the number of keys is such that keys plus values total 10 times RAM (default 160,000; can be changed with `COLD_KEYS`, `COLD_SECONDS`).
+    5. Run `mix --class durable --get-pct 100 --zipf 0.99` for a short pass to warm up the hot region, take `STATS`, run the measurement pass (default 30 seconds), take `STATS` again.
+    6. Print one line: `cold: ram_hit=<Δhit_ram_durable/Δget_durable> reads_per_cold_get=<Δssd_reads_get/Δhit_ssd_durable> gets=<…> cold_gets=<…> read_retries=<…>`.
+  - Exit with a nonzero code when: a subcommand fails, `Δhit_ssd_durable` equals 0, or `Δmiss_durable`, `Δerr_corrupt`, `Δerr_read` are nonzero. The script only prints numbers; comparing against the threshold is the report's job.
+  - `cleanup` stops the server with `TERM` sent to exactly the PID the script spawned, waits for it to exit, and then deletes only the temporary directory the script itself created.
+  - A ratio above 1.00 is due to candidates with the same tag and re-reads. Above 1.01 is a bug whose cause must be found, not a parameter to adjust.
+- **Acceptance:**
+  1. `scripts/bench.sh cold`: load durable data 10 times the size of RAM, run GETs with Zipf 0.99, then print two ratios computed on the difference of counters over the GET phase: the RAM hit rate `hit_ram_durable / get_durable`, and the number of reads per cold GET `ssd_reads_get / hit_ssd_durable`.
+  2. The second ratio is in the range 1.00 to 1.01.
+  3. The command's result line is pasted into the task report, with the machine configuration and a clear note of whether it ran on WSL2 or on Linux directly on the machine.
+- **Invariants:** none.
+- **Review:** not needed.
+- **Depends on:** T-4.6.
 
-## Cổng chặng
+## Stage gates
 
-- `scripts/check.sh` in `CHECK OK`.
-- `scripts/sim.sh full` qua với các dòng dưới.
+- `scripts/check.sh` prints `CHECK OK`.
+- `scripts/sim.sh full` passes with the lines below.
 - sim-full: 100000 cold-read
 - sim-full: 20000 durable-basic
 - sim-full: 20000 cache-ram
-- `scripts/mutants.sh T-4.4` in `MUTANTS OK 5/5`.
-- 200 vòng `kill -9` (T-4.6 nghiệm thu 3) không mất key đã xác nhận.
-- Kết quả `scripts/bench.sh cold` có trong báo cáo đóng chặng, kèm cấu hình máy.
-- Review T-4.1 đến T-4.5 đạt.
+- sim-full: 20000 burst
+- sim-full: 20000 burst-fast
+- `scripts/mutants.sh T-4.4` prints `MUTANTS OK 5/5`.
+- 200 rounds of `kill -9` (T-4.6 acceptance 3) lose no acknowledged key.
+- The result of `scripts/bench.sh cold` is in the stage close report, with the machine configuration.
+- Review of T-4.1 to T-4.5 passes.
 
-## Rủi ro và điều cần người quyết
+## Risks and decisions for the human
 
-- **`kill -9` không thử được mất điện.** Nó chỉ thử crash của tiến trình; dữ liệu trong bộ đệm của kernel và của ổ vẫn còn. Mất điện thật chỉ được phủ bởi mô phỏng, cho tới khi có máy để thử.
-- **WSL2.** `O_DIRECT` và `fdatasync` chạy được, nhưng đi qua đĩa ảo. Mọi con số độ trễ ở đây chỉ để tham khảo.
-- **Vùng đã cấp mà chưa ghi.** Sau `fallocate` hoặc `ZERO_RANGE`, lần ghi đầu tiên vào một vùng làm hệ file phải cập nhật metadata, nên `fdatasync` của commit D0 có thể chậm hơn so với ghi đè vùng đã ghi. Ở bản đầu chấp nhận điều này; T-9.4 đo cả hai trường hợp.
-- **Đọc nguội trùng key xếp hàng.** Nhiều GET cùng lúc trên một key nguội sẽ đọc SSD lần lượt. Đã ghi ở mục "Việc để sau" của `roadmap.md`; không sửa ở chặng này.
+- **`kill -9` cannot test power loss.** It only tests a process crash; data in the kernel's buffers and the drive's buffers is still there. Real power loss is covered only by the simulation, until a machine is available to test it.
+- **WSL2.** `O_DIRECT` and `fdatasync` work, but go through a virtual disk. Every latency figure here is for reference only.
+- **Space allocated but not yet written.** After `fallocate` or `ZERO_RANGE`, the first write into a region makes the file system update metadata, so the `fdatasync` of a D0 commit may be slower than overwriting a region that was already written. The first version accepts this; T-9.4 measures both cases.
+- **Cold reads of the same key queue up.** Many simultaneous GETs on one cold key will read the SSD one after another. This is recorded in the section "Deferred work" of `roadmap.md`; not fixed in this stage.
