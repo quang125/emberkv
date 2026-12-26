@@ -16,6 +16,9 @@ use crate::rng::Rng;
 use crate::toy::ToyBug;
 use crate::workload::{COLLIDE_HASH_SEED, COLLIDE_NBUCKETS, COLLIDE_SETS, COLLIDE_SET_LEN};
 
+/// Mixed into the seed for the stream that decides whether a seed is wide (`CkptModes`).
+const WIDE_MIX: u64 = 0x5749_4445_4E42_4B54;
+
 /// Scenario used when the command line names none (`docs/sim.md` section 7).
 pub const DEFAULT_SCENARIO: &str = "cache-ssd";
 
@@ -154,6 +157,36 @@ pub struct DurableModes {
     pub inflight_cache_wait: u32,
 }
 
+/// Checkpoint and shutdown modes of a scenario (`docs/stages/stage-6.md`, T-6.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CkptModes {
+    /// `ckpt_d0_bytes` of the shard.
+    pub d0_bytes: u64,
+    /// `ckpt_max_interval_s` of the shard.
+    pub max_interval_s: u32,
+    /// `ckpt_pages_per_tick` of the shard.
+    pub pages_per_tick: u32,
+    /// Percent of the seeds that run with `wide_nbuckets`, so that a checkpoint has
+    /// several segments.
+    pub wide_pct: u8,
+    /// `nbuckets` of such a seed.
+    pub wide_nbuckets: u32,
+    /// Percent of the planned crashes that wait, up to `aim_wait` steps, for a `CkptPoint`.
+    pub aim_pct: u8,
+    /// Most steps such a crash waits.
+    pub aim_wait: u32,
+    /// Fewest graceful shutdowns of a seed.
+    pub shutdowns_min: u32,
+    /// Most graceful shutdowns of a seed.
+    pub shutdowns_max: u32,
+    /// Percent of the shutdowns that a crash interrupts.
+    pub shutdown_crash_pct: u8,
+    /// Percent of the graceful reopens followed by a crash within `warm_crash_window` steps.
+    pub warm_crash_pct: u8,
+    /// Steps within which such a crash comes.
+    pub warm_crash_window: u32,
+}
+
 /// A named set of parameters for the workload, the simulated disk and the
 /// injected faults.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +300,10 @@ pub struct Scenario {
     /// `batch_rng`; values above 1 draw each batch limit uniformly from
     /// `1..=batch_max`.
     pub batch_max: u32,
+    /// Checkpoint and shutdown modes (stage 6). `None` in every scenario before
+    /// `ckpt`: default checkpoint parameters, no graceful shutdown, and the runner
+    /// draws no random number for them.
+    pub ckpt: Option<CkptModes>,
 }
 
 impl Scenario {
@@ -294,11 +331,32 @@ impl Scenario {
             nshards: 1,
             hash_seed: COLLIDE_HASH_SEED,
             nbuckets,
-            ckpt_d0_bytes: CKPT_D0_BYTES,
-            ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
-            ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+            ckpt_d0_bytes: self.ckpt.map_or(CKPT_D0_BYTES, |c| c.d0_bytes),
+            ckpt_max_interval_s: self.ckpt.map_or(CKPT_MAX_INTERVAL_S, |c| c.max_interval_s),
+            ckpt_pages_per_tick: self.ckpt.map_or(CKPT_PAGES_PER_TICK, |c| c.pages_per_tick),
             no_ttl_classes: false,
         })
+    }
+
+    /// The scenario as one seed runs it. With `ckpt` set, `wide_pct` percent of the
+    /// seeds (drawn from a stream of their own, so that no other stream depends on it)
+    /// have `wide_nbuckets` buckets instead of the scenario's; any other scenario is
+    /// returned as it is.
+    pub fn for_seed(&self, seed: u64) -> Scenario {
+        let mut sc = self.clone();
+        let Some(c) = self.ckpt else {
+            return sc;
+        };
+        if !Rng::new(seed ^ WIDE_MIX).chance(u32::from(c.wide_pct), 100) {
+            return sc;
+        }
+        match &mut sc.machine {
+            MachineKind::Toy => {}
+            MachineKind::Shard { nbuckets, .. } | MachineKind::ShardFile { nbuckets, .. } => {
+                *nbuckets = c.wide_nbuckets;
+            }
+        }
+        sc
     }
 
     /// What `format` needs to create the store of a scenario with a file; `None`
@@ -399,6 +457,7 @@ fn toy() -> Scenario {
         slow_lat_min_ns: 0,
         slow_lat_max_ns: 0,
         batch_max: 1,
+        ckpt: None,
     }
 }
 
@@ -531,6 +590,7 @@ fn cache_ram() -> Scenario {
         slow_lat_min_ns: 0,
         slow_lat_max_ns: 0,
         batch_max: 1,
+        ckpt: None,
     }
 }
 
@@ -709,6 +769,7 @@ fn burst() -> Scenario {
         check_every: 4096,
         check_full_every: 32_768,
         batch_max: BURST_BATCH_MAX,
+        ckpt: None,
         gap_min_ns: 0,
         gap_max_ns: 500,
         io_lat_min_ns: 100_000,
@@ -1432,5 +1493,99 @@ mod tests {
             ..cache
         }
         .checks_durable_puts());
+    }
+
+    fn modes(wide_pct: u8) -> CkptModes {
+        CkptModes {
+            d0_bytes: 48 * 1024,
+            max_interval_s: 1,
+            pages_per_tick: 1,
+            wide_pct,
+            wide_nbuckets: 16_384,
+            aim_pct: 50,
+            aim_wait: 100,
+            shutdowns_min: 1,
+            shutdowns_max: 2,
+            shutdown_crash_pct: 25,
+            warm_crash_pct: 25,
+            warm_crash_window: 40,
+        }
+    }
+
+    fn nbuckets(sc: &Scenario) -> u32 {
+        match sc.machine {
+            MachineKind::Shard { nbuckets, .. } | MachineKind::ShardFile { nbuckets, .. } => {
+                nbuckets
+            }
+            MachineKind::Toy => 0,
+        }
+    }
+
+    // T-6.5 part A: without `ckpt` the shard keeps the default checkpoint parameters and a
+    // seed is the scenario; with it the parameters reach the shard.
+    #[test]
+    fn ckpt_modes_reach_the_shard_config() {
+        let plain = cache_ssd();
+        assert_eq!(plain.ckpt, None);
+        let cfg = plain.shard_config().expect("a shard");
+        assert_eq!(cfg.ckpt_d0_bytes, CKPT_D0_BYTES);
+        assert_eq!(cfg.ckpt_max_interval_s, CKPT_MAX_INTERVAL_S);
+        assert_eq!(cfg.ckpt_pages_per_tick, CKPT_PAGES_PER_TICK);
+        let sc = Scenario {
+            ckpt: Some(modes(0)),
+            ..plain
+        };
+        let cfg = sc.shard_config().expect("a shard");
+        assert_eq!(cfg.ckpt_d0_bytes, 48 * 1024);
+        assert_eq!(cfg.ckpt_max_interval_s, 1);
+        assert_eq!(cfg.ckpt_pages_per_tick, 1);
+        assert_eq!(toy().ckpt, None);
+        assert_eq!(toy().shard_config(), None);
+    }
+
+    // `wide_pct` of the seeds have `wide_nbuckets`, the same in every run of a seed; the format
+    // of the store follows.
+    #[test]
+    fn wide_seeds() {
+        let narrow = nbuckets(&cache_ssd());
+        for (pct, lo, hi) in [
+            (0u8, 0, 0),
+            (10, 60, 140),
+            (50, 440, 560),
+            (100, 1000, 1000),
+        ] {
+            let sc = Scenario {
+                ckpt: Some(modes(pct)),
+                ..cache_ssd()
+            };
+            let mut wide = 0;
+            for seed in 0..1000 {
+                let one = sc.for_seed(seed);
+                assert_eq!(one, sc.for_seed(seed), "seed {seed}");
+                let n = nbuckets(&one);
+                assert!(n == narrow || n == 16_384, "seed {seed}: {n}");
+                if n == 16_384 {
+                    wide += 1;
+                    assert_eq!(one.format_config().map(|f| f.nbuckets), Some(16_384));
+                    assert_eq!(one.shard_config().map(|c| c.nbuckets), Some(16_384));
+                    // Nothing else changes.
+                    let back = Scenario {
+                        machine: sc.machine,
+                        ..one
+                    };
+                    assert_eq!(back, sc);
+                }
+            }
+            assert!(
+                (lo..=hi).contains(&wide),
+                "{pct}%: {wide} wide seeds of 1000"
+            );
+        }
+        // The toy store has no buckets.
+        let toy_sc = Scenario {
+            ckpt: Some(modes(100)),
+            ..toy()
+        };
+        assert_eq!(toy_sc.for_seed(3), toy_sc);
     }
 }

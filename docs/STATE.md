@@ -23,7 +23,7 @@ The table records no hashes. Look up the commit of a task with `git log --onelin
 | T-6.2 | DONE | PASS at review 1 of part B; test added; findings 4 and 5 go with T-6.3; merged together with T-6.3, part B |
 | T-6.3 | DOING | part A merged: BLOCK at review 1, fixed; part B after T-6.2 |
 | T-6.4 | TODO | |
-| T-6.5 | DOING | part A reviewed, BLOCK; findings to fix |
+| T-6.5 | DOING | part A merged: BLOCK at review 1, fixed; part B after T-6.4. `aims_missed` must stay low there |
 | T-6.6 | DOING | part A merged |
 
 ## Open bugs
