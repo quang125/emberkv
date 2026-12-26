@@ -2200,6 +2200,64 @@ fn an_unopened_post_cut_segment_stays_free_after_a_new_replay_header() {
     assert!(after.is_none_or(|m| m.state == SegState::Reserved));
 }
 
+// Acceptance 17. The crash tears a pending batch before a later checkpoint cut.
+#[test]
+fn a_real_torn_batch_before_the_cut_survives_interrupted_recovery() {
+    let prefix_tear = CrashProfile {
+        lose_pct: 0,
+        torn_pct: 100,
+        holes_pct: 0,
+    };
+    let c = cfg(64);
+    let mut h = new_store(40, c.clone());
+    put_ok(&mut h, b"earlier", b"acknowledged");
+    h.request(1, 1, dput(b"gate", b"acknowledged"));
+    h.request(1, 2, dput(b"prefix", b"survives"));
+    h.request(1, 3, dput(b"tear", &[6; 8_000]));
+    assert!(complete(&mut h, |a| matches!(a, Act::Write { .. })));
+    assert!(complete(&mut h, |a| *a == Act::Sync));
+    assert_eq!(h.take_replies(), [(1, 1, Response::Ok)]);
+    assert_eq!(h.pending_len(), 1);
+
+    let mut h = open(crash(h, &prefix_tear), c.clone());
+    assert_eq!(stats(&h).recover_replayed, 3);
+    assert_eq!(stats(&h).read_retries, 1);
+    assert_value(&mut h, b"prefix", b"survives");
+    assert_eq!(
+        run(&mut h, get(Class::Durable, b"tear")),
+        Response::NotFound
+    );
+    put_ok(&mut h, b"after tear", b"acknowledged");
+
+    h.request(1, 4, dput(b"at cut", &[7; 8_000]));
+    let (seg, _) = tail(&h);
+    let held = |a: &Act| matches!(a, Act::Write { offset, .. } if place_of(*offset) == Some(seg));
+    assert!(h.machine.queue.iter().any(|(_, act)| held(act)));
+    start_ckpt(&mut h);
+    finish_ckpt(&mut h, held);
+    let disk = crash(h, &LOSE_ALL);
+    let cut = state(&disk);
+    assert_eq!(cut.seg, seg);
+    assert!(cut.off.is_multiple_of(BLOCK));
+    let mut interrupted = start_open(disk, c.clone(), clock0(), Faults::default());
+    while complete(&mut interrupted, |a| matches!(a, Act::Read { .. })) {}
+    assert_eq!(interrupted.machine.phase(), Phase::Booting);
+    assert!(complete(&mut interrupted, |a| matches!(
+        a,
+        Act::Write { .. }
+    )));
+    let mut h = open(crash(interrupted, &LOSE_ALL), c);
+    assert_eq!(stats(&h).recover_replayed, 0);
+    assert_eq!((stats(&h).read_retries, stats(&h).err_corrupt), (1, 0));
+    for key in [&b"earlier"[..], b"gate", b"after tear"] {
+        assert_value(&mut h, key, b"acknowledged");
+    }
+    assert_value(&mut h, b"prefix", b"survives");
+    for key in [&b"tear"[..], b"at cut"] {
+        assert_eq!(run(&mut h, get(Class::Durable, key)), Response::NotFound);
+    }
+}
+
 #[test]
 fn a_blank_first_read_at_offset_64_is_retried() {
     let c = cfg(64);
