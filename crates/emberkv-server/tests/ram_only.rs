@@ -179,6 +179,56 @@ fn put_get_delete_ttl_then_sigterm_exits_zero_within_two_seconds() {
     assert!(took < STOP_WITHIN, "SIGTERM took {took:?}");
 }
 
+/// Acceptance 6: at `--wall-scale 60` a cache record with `ttl_s = 120` expires
+/// after 2 real seconds. It is read after 1 real second and is `NOT_FOUND` by 3
+/// real seconds. Nothing here depends on an exact sleep: the early read is
+/// repeated with a fresh key when a loaded machine made it late, and the
+/// disappearance is polled for under a deadline.
+fn check_ttl_at_wall_scale_60(c: &mut Client) {
+    let mut seen_at_one_second = false;
+    for attempt in 0..5 {
+        let key = format!("ttl120-{attempt}").into_bytes();
+        let t0 = Instant::now();
+        assert_eq!(c.put(Class::Cache, &key, b"t", 120).expect("io"), Ok(()));
+        let until_one_second = Duration::from_secs(1).saturating_sub(t0.elapsed());
+        thread::sleep(until_one_second);
+        let got = c.get(Class::Cache, &key).expect("io");
+        let late = t0.elapsed();
+        if late < Duration::from_millis(1800) {
+            // The record is two real seconds old at most 1.8 s ago: still there.
+            assert_eq!(got, Ok(Some(b"t".to_vec())), "read after {late:?}");
+            seen_at_one_second = true;
+            // Gone by the deadline; never before about two real seconds.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let gone_at = loop {
+                if c.get(Class::Cache, &key).expect("io") == Ok(None) {
+                    break t0.elapsed();
+                }
+                assert!(Instant::now() < deadline, "record never expired");
+                thread::sleep(Duration::from_millis(20));
+            };
+            assert!(
+                gone_at >= Duration::from_millis(1900),
+                "expired after only {gone_at:?}"
+            );
+            // 3 s of real time is 180 s of store time: still NOT_FOUND.
+            assert_eq!(c.get(Class::Cache, &key).expect("io"), Ok(None));
+            break;
+        }
+    }
+    assert!(
+        seen_at_one_second,
+        "the machine was too slow for five tries"
+    );
+}
+
+#[test]
+fn wall_scale_60_expires_a_ttl_120_record_after_two_real_seconds() {
+    let server = Server::start(&["--wall-scale", "60"]);
+    let mut c = server.client();
+    check_ttl_at_wall_scale_60(&mut c);
+}
+
 /// `SIGINT` stops it the same way, with the clients still connected.
 #[test]
 fn sigint_exits_zero_with_a_client_still_connected() {
@@ -379,6 +429,65 @@ fn bad_command_lines_print_usage_and_exit_two() {
             "--bogus",
         ],
         &["format", "--dir", "d"],
+        // Measurement flags (T-5.6): zero, not a number, and --no-ttl-classes
+        // on a RAM-only run.
+        &[
+            "run",
+            "--ram-only",
+            "--port",
+            "9",
+            "--ram-gb",
+            "1",
+            "--max-keys",
+            "1",
+            "--wall-scale",
+            "0",
+        ],
+        &[
+            "run",
+            "--ram-only",
+            "--port",
+            "9",
+            "--ram-gb",
+            "1",
+            "--max-keys",
+            "1",
+            "--wall-scale",
+            "x",
+        ],
+        &[
+            "run",
+            "--ram-only",
+            "--port",
+            "9",
+            "--ram-gb",
+            "1",
+            "--max-keys",
+            "1",
+            "--no-ttl-classes",
+        ],
+        &[
+            "run",
+            "--dir",
+            "d",
+            "--port",
+            "9",
+            "--ram-gb",
+            "1",
+            "--wall-scale",
+            "0",
+        ],
+        &[
+            "run",
+            "--dir",
+            "d",
+            "--port",
+            "9",
+            "--ram-gb",
+            "1",
+            "--wall-scale",
+            "x",
+        ],
     ] {
         let (code, err) = run_bad(args);
         assert_eq!(code, Some(2), "{args:?}: {err}");

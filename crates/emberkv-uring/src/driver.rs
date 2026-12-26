@@ -244,6 +244,23 @@ fn fatal(reason: &str) -> io::Error {
     io::Error::other(format!("the machine stopped on a fatal error: {reason}"))
 }
 
+/// `scale <= 1`: `now` unchanged. Otherwise `mono_ns` is unchanged and
+/// `wall_s = start_wall_s + (now.mono_ns - start_mono_ns) * scale / 1e9`,
+/// computed in `u128` and saturating at `u32::MAX`. A `now` before the start
+/// counts as the start.
+pub(crate) fn scale_wall(now: Time, start_mono_ns: u64, start_wall_s: u32, scale: u32) -> Time {
+    if scale <= 1 {
+        return now;
+    }
+    let elapsed = u128::from(now.mono_ns.saturating_sub(start_mono_ns));
+    let added = elapsed * u128::from(scale) / 1_000_000_000;
+    let wall = (u128::from(start_wall_s) + added).min(u128::from(u32::MAX));
+    Time {
+        mono_ns: now.mono_ns,
+        wall_s: wall as u32,
+    }
+}
+
 /// How long the loop may wait for completions: `IDLE_WAIT`, or less to wake
 /// by the deadline `wake_ns` (on the clock of `sys::now`), if one is pending.
 fn wait_time(now_ns: u64, wake_ns: Option<u64>) -> Duration {
@@ -361,6 +378,9 @@ pub struct Driver<M: Machine> {
     /// they are not in `in_flight`. Never more than an accept and, for each
     /// connection, a receive, a send and their cancels.
     backlog: VecDeque<squeue::Entry>,
+    /// Store time scale for measurement runs: `(scale, mono_ns, wall_s)` of the
+    /// moment [`Driver::with_wall_scale`] was called. `None` means real time.
+    wall_scale: Option<(u32, u64, u32)>,
     /// Pending `WakeAt` deadlines (`mono_ns` of `sys::now`); the loop wakes by
     /// the first, and drops each once the clock has passed it.
     wakes: BTreeSet<u64>,
@@ -545,6 +565,7 @@ impl<M: Machine> Driver<M> {
             files: FileOps::default(),
             in_flight: 0,
             backlog: VecDeque::new(),
+            wall_scale: None,
             wakes: BTreeSet::new(),
             shutdown_sent: false,
             stopped: false,
@@ -567,6 +588,20 @@ impl<M: Machine> Driver<M> {
         driver.perform_actions()?;
         driver.submit_files()?;
         Ok(driver)
+    }
+
+    /// Store time runs `scale` times as fast as real time from this call on.
+    /// 0 counts as 1; 1 changes nothing. For measurement only: the `wall_s`
+    /// given to the machine moves ahead of the real clock. `WakeAt` deadlines
+    /// stay on the real `mono_ns`.
+    pub fn with_wall_scale(mut self, scale: u32) -> Self {
+        self.wall_scale = if scale <= 1 {
+            None
+        } else {
+            let now = sys::now();
+            Some((scale, now.mono_ns, now.wall_s))
+        };
+        self
     }
 
     /// The address the driver listens on; tells the port chosen for port 0.
@@ -616,9 +651,13 @@ impl<M: Machine> Driver<M> {
             self.reap()?;
             self.submit_files()?;
             self.resume_accept()?;
-            let now = sys::now();
+            let real = sys::now();
             // Every deadline up to now is served by this turn's tick.
-            self.wakes = self.wakes.split_off(&now.mono_ns.saturating_add(1));
+            self.wakes = self.wakes.split_off(&real.mono_ns.saturating_add(1));
+            let now = match self.wall_scale {
+                Some((scale, mono, wall)) => scale_wall(real, mono, wall, scale),
+                None => real,
+            };
             if !self.shutdown_sent && stop.load(Ordering::Acquire) {
                 self.shutdown_sent = true;
                 self.events.push(Event::Shutdown);
@@ -1536,6 +1575,58 @@ mod tests {
         let driver = Driver::new(Idle, addr, hello()).expect("driver");
         assert!(driver.ring.params().is_setup_single_issuer());
         assert_ne!(driver.local_addr().port(), 0);
+    }
+
+    #[test]
+    fn scale_wall_zero_and_one_change_nothing() {
+        let now = Time {
+            mono_ns: 5_000_000_000,
+            wall_s: 1_000,
+        };
+        for scale in [0, 1] {
+            assert_eq!(scale_wall(now, 1, 7, scale), now);
+        }
+    }
+
+    #[test]
+    fn scale_wall_60_after_one_and_a_half_seconds_adds_90() {
+        let start = 2_000_000_000;
+        let now = Time {
+            mono_ns: start + 1_500_000_000,
+            wall_s: 1,
+        };
+        let t = scale_wall(now, start, 1_000, 60);
+        assert_eq!(t.wall_s, 1_090);
+        assert_eq!(t.mono_ns, now.mono_ns);
+        // No steps of `scale` seconds: 0.5 s adds 30, 0.51 s adds 30 (floor).
+        let half = Time {
+            mono_ns: start + 510_000_000,
+            wall_s: 0,
+        };
+        assert_eq!(scale_wall(half, start, 1_000, 60).wall_s, 1_030);
+    }
+
+    #[test]
+    fn scale_wall_does_not_overflow_at_the_limits() {
+        let now = Time {
+            mono_ns: u64::MAX,
+            wall_s: 0,
+        };
+        let t = scale_wall(now, 0, u32::MAX, u32::MAX);
+        assert_eq!(t.wall_s, u32::MAX);
+        assert_eq!(t.mono_ns, u64::MAX);
+        assert_eq!(scale_wall(now, 0, 0, u32::MAX).wall_s, u32::MAX);
+        // A clock before the start does not underflow.
+        let early = Time {
+            mono_ns: 1,
+            wall_s: 5,
+        };
+        assert_eq!(scale_wall(early, 10, 77, 60).wall_s, 77);
+        let max_scale_small = Time {
+            mono_ns: 1_000_000_000,
+            wall_s: 0,
+        };
+        assert_eq!(scale_wall(max_scale_small, 0, 0, u32::MAX).wall_s, u32::MAX);
     }
 
     // The wait ends by the earliest pending WakeAt, never later than the idle
