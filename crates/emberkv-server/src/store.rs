@@ -24,7 +24,7 @@ use emberkv_core::types::Time;
 use emberkv_proto::{Hello, PROTO_VER};
 use emberkv_uring::{sys, Driver};
 
-use crate::{FormatArgs, StoreArgs, GIB};
+use crate::{FormatArgs, StoreArgs, GIB, MIB};
 
 /// How long `run` and `format --force` keep trying for a lock or a port that
 /// is busy: after `kill -9` the kernel can hold the file a little longer for
@@ -652,7 +652,7 @@ fn check_store(
             sb.nshards
         ));
     }
-    Ok(opened(file, &sb, ram_segs, args.no_ttl_classes))
+    Ok(opened(file, &sb, ram_segs, args))
 }
 
 /// Why `copy` is not a superblock, without any of its content.
@@ -666,7 +666,7 @@ fn why_invalid(copy: &[u8]) -> String {
     }
 }
 
-fn opened(file: File, sb: &Superblock, ram_segs: u32, no_ttl_classes: bool) -> OpenedStore {
+fn opened(file: File, sb: &Superblock, ram_segs: u32, args: &StoreArgs) -> OpenedStore {
     OpenedStore {
         file,
         cfg: ShardConfig {
@@ -676,10 +676,13 @@ fn opened(file: File, sb: &Superblock, ram_segs: u32, no_ttl_classes: bool) -> O
             nshards: sb.nshards,
             hash_seed: sb.hash_seed,
             nbuckets: sb.nbuckets,
-            ckpt_d0_bytes: CKPT_D0_BYTES,
-            ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
+            // The parser has checked that the product fits; D-34.
+            ckpt_d0_bytes: args
+                .ckpt_d0_mb
+                .map_or(CKPT_D0_BYTES, |mb| mb.saturating_mul(MIB)),
+            ckpt_max_interval_s: args.ckpt_interval_s.unwrap_or(CKPT_MAX_INTERVAL_S),
             ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
-            no_ttl_classes,
+            no_ttl_classes: args.no_ttl_classes,
         },
         hello: Hello {
             proto_ver: PROTO_VER,
