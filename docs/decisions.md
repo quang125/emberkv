@@ -243,3 +243,18 @@ D-1 to D-19 were settled when the initial documentation package was written (202
 - **Cost:** `Verify::Pending` carries a list of addresses. It is empty, with no allocation, unless a candidate is damaged, and never holds more than one address per candidate of the probe. The key lock the operation already holds covers these slots until the end (INV-24). A record that is damaged for good keeps its slot, so every later durable command on a key with the same tag reads it twice again and increments `err_read` or `err_corrupt` again, unless its own record is in RAM.
 - **Limitation:** Without a match the damaged candidates still all go, including those of other keys: which one is the key's old record cannot be known. Such a key answers `NOT_FOUND` until the next reopen.
 - **Affects:** `architecture.md` sections 9.3, 9.5, 18; `invariants.md` INV-24 (its check covers the remembered candidates too); `stages/stage-4.md` T-4.2, acceptance 6. No change to the format or the protocol.
+
+## D-29: The gates also run on GitHub Actions
+
+- **Status:** APPROVED (asked for by the human)
+- **Date:** 2026-12-26
+- **Context:** The gates ran only on the development machine. A reader of the public repository could not see whether a commit passes them, and the guide was built and published by hand.
+- **Options:** (A) Keep as is. (B) Run the gates on GitHub Actions and drop the local run before a commit. (C) Run the same scripts in both places.
+- **Choice:** C. The workflows call the scripts of the repository and hold no test logic of their own, so a gate means the same in both places.
+  - `ci.yml`, on every push and pull request: `scripts/check.sh` and `scripts/sim.sh quick`.
+  - `nightly.yml`, on `main`: 2,000 seeds of each scenario with a storage shard, in a range that no earlier night has used, and `scripts/mutants.sh all`.
+  - `guide.yml`: builds the guide when it changes and publishes it from `main`.
+- **Limits:** `scripts/sim.sh full` takes longer than the six hours a job may take, so it still runs on the development machine when a stage closes. `scripts/bench.sh` is not run there: a shared virtual machine gives no usable numbers. Nothing that needs an account of the human runs there.
+- **Security:** Workflows get read access only; the job that publishes the guide also gets `pages: write` and `id-token: write`. Actions are pinned to a commit and the mdBook binaries to a SHA-256. No secret is stored.
+- **Cost:** Pinned versions must be raised by hand. A seed that fails at night must be copied into `regressions.txt` like any other.
+- **Affects:** `.github/workflows/`; `process/PROCESS.md` section 3; `README.md`.
