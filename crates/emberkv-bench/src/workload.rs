@@ -315,19 +315,56 @@ pub fn choose_class(durable_pct: u8, rng: &mut Rng) -> Class {
     match durable_pct {
         0 => Class::Cache,
         100 => Class::Durable,
-        p => {
-            if rng.below(100) < u64::from(p) {
-                Class::Durable
-            } else {
-                Class::Cache
-            }
-        }
+        p => class_for_draw(p, rng.below(100)),
+    }
+}
+
+/// The class for a draw in `0..100`: exactly the draws below `durable_pct`
+/// are durable, so `durable_pct` out of 100 draws.
+pub(crate) fn class_for_draw(durable_pct: u8, draw: u64) -> Class {
+    if draw < u64::from(durable_pct) {
+        Class::Durable
+    } else {
+        Class::Cache
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 2 finding 6: exact counts, no loose range. Of the 100 possible
+    /// draws exactly `p` are durable, and they are the draws `0..p`.
+    #[test]
+    fn class_for_draw_gives_exactly_durable_pct_of_100_draws() {
+        for p in 0..=100u8 {
+            let durable: Vec<u64> = (0..100)
+                .filter(|d| class_for_draw(p, *d) == Class::Durable)
+                .collect();
+            assert_eq!(durable, (0..u64::from(p)).collect::<Vec<_>>(), "pct {p}");
+        }
+        assert_eq!(class_for_draw(30, 29), Class::Durable);
+        assert_eq!(class_for_draw(30, 30), Class::Cache);
+        assert_eq!(class_for_draw(1, 0), Class::Durable);
+        assert_eq!(class_for_draw(1, 1), Class::Cache);
+        assert_eq!(class_for_draw(99, 98), Class::Durable);
+        assert_eq!(class_for_draw(99, 99), Class::Cache);
+    }
+
+    /// `choose_class` uses one draw of `below(100)` and the edge values need
+    /// no draw at all.
+    #[test]
+    fn choose_class_uses_one_draw_and_handles_the_edges() {
+        let (mut a, mut b) = (Rng(77), Rng(77));
+        for _ in 0..1000 {
+            let want = class_for_draw(30, b.below(100));
+            assert_eq!(choose_class(30, &mut a), want);
+        }
+        let mut r = Rng(5);
+        assert_eq!(choose_class(0, &mut r), Class::Cache);
+        assert_eq!(choose_class(100, &mut r), Class::Durable);
+        assert_eq!(r.0, 5, "the edges must not draw");
+    }
 
     /// T-9.1 criterion 6: with 1 000 000 keys and theta = 0.99, the top 10 %
     /// of keys receive roughly 80 % to 90 % of all accesses.

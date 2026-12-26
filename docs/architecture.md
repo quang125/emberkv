@@ -45,8 +45,8 @@ crates/
   emberkv-core/             shard state machine; no I/O; unsafe forbidden
   emberkv-proto/            protocol encoding and decoding; pure
   emberkv-sim/              deterministic simulator, reference model, checkers
-  emberkv-uring/            io_uring loop: socket, file, timer; module sys wraps every libc call
-  emberkv-server/           the executable: creates the store, opens the store, spawns shard threads
+  emberkv-uring/            io_uring loop: socket, file, timer; module sys wraps every libc call; module store opens, locks and checks a shard directory
+  emberkv-server/           the executable: creates the store, spawns shard threads (reuses emberkv_uring::store to open)
   emberkv-client/           synchronous client library, with routing by shard
   emberkv-bench/            load generator and trace replayer
 ```

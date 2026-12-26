@@ -1,0 +1,364 @@
+//! Shared read/lock/check helpers for opening an existing shard directory
+//! (`docs/architecture.md` sections 16 and 17, `docs/formats.md` section 8).
+//!
+//! Kept in `emberkv-uring` so both `emberkv-server` and `emberkv-bench` reuse
+//! the exact same validation and locking logic without adding a dependency from
+//! `emberkv-bench` to `emberkv-server` (`docs/architecture.md` section 3).
+
+#![forbid(unsafe_code)]
+
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use emberkv_core::api::ShardConfig;
+use emberkv_core::consts::{
+    CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, KEY_MAX, RAM_SEGS_MIN_SSD, SB_SIZE,
+    SEG_BASE, SEG_SIZE, VAL_MAX,
+};
+use emberkv_core::record::RecordError;
+use emberkv_core::superblock::{decode_superblock, pick_superblock, Superblock};
+use emberkv_proto::{Hello, PROTO_VER};
+
+use crate::sys;
+
+/// Bytes in one GiB.
+const GIB: f64 = 1_073_741_824.0;
+
+/// How long opening a store keeps trying for a busy lock: after `kill -9` the
+/// kernel can hold the file briefly for in-flight io_uring commands
+/// (`docs/architecture.md` section 17).
+pub const RETRY_FOR: Duration = Duration::from_secs(5);
+
+/// Time between two tries of a lock.
+pub const RETRY_STEP: Duration = Duration::from_millis(50);
+
+/// Both superblocks, read together at the start of the file.
+pub const SB_PAIR_LEN: usize = 2 * SB_SIZE as usize;
+
+/// Prefix and suffix of the name of a shard file.
+pub const SHARD_PREFIX: &str = "shard-";
+pub const SHARD_SUFFIX: &str = ".dat";
+
+/// Path of the file of shard `shard_id`: `shard-000.dat`.
+pub fn shard_path(dir: &Path, shard_id: u16) -> PathBuf {
+    dir.join(shard_name(shard_id))
+}
+
+/// File name of shard `shard_id`: `shard-000.dat`.
+pub fn shard_name(shard_id: u16) -> String {
+    format!("{SHARD_PREFIX}{shard_id:03}{SHARD_SUFFIX}")
+}
+
+/// What opening a shard directory hands to the driver: the locked file, the
+/// configuration of the shard and the `HELLO` answer, all taken from the
+/// superblock.
+#[derive(Debug)]
+pub struct OpenedStore {
+    pub file: File,
+    pub cfg: ShardConfig,
+    pub hello: Hello,
+}
+
+/// The names of the `shard-*.dat` files in `dir`, sorted.
+pub fn list_shard_files(dir: &Path) -> Result<Vec<String>, String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(SHARD_PREFIX) && name.ends_with(SHARD_SUFFIX) {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// True when both handles refer to the same file (same device and inode).
+pub fn same_file(a: &File, b: &File) -> bool {
+    match (a.metadata(), b.metadata()) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Error text when `path` is already locked by another process.
+pub fn in_use(path: &Path) -> String {
+    format!(
+        "the store is in use: {} is locked by another process",
+        path.display()
+    )
+}
+
+/// Reads the two superblocks at `path` through a second, read-only handle,
+/// returning `Ok(None)` when `path` no longer names the same inode as `file`.
+pub fn read_if_same(file: &File, path: &Path) -> Result<Option<[u8; SB_PAIR_LEN]>, String> {
+    let mut head = [0; SB_PAIR_LEN];
+    let reader = File::open(path);
+    let same = match &reader {
+        Ok(r) => same_file(file, r),
+        Err(_) => false,
+    };
+    if !same {
+        return Ok(None);
+    }
+    reader
+        .and_then(|mut r| r.read_exact(&mut head))
+        .map(|()| Some(head))
+        .map_err(|e| format!("cannot read the superblocks of {}: {e}", path.display()))
+}
+
+/// Opens, locks and checks the store in `dir`. The exclusive lock stays with
+/// the returned `File`.
+pub fn open_store(
+    dir: &Path,
+    ram_gb: f64,
+    allow_buffered: bool,
+    no_ttl_classes: bool,
+) -> Result<OpenedStore, String> {
+    open_store_until(
+        dir,
+        ram_gb,
+        allow_buffered,
+        no_ttl_classes,
+        Instant::now() + RETRY_FOR,
+    )
+}
+
+/// Like [`open_store`], giving up on a busy lock at `deadline`.
+pub fn open_store_until(
+    dir: &Path,
+    ram_gb: f64,
+    allow_buffered: bool,
+    no_ttl_classes: bool,
+    deadline: Instant,
+) -> Result<OpenedStore, String> {
+    let names = list_shard_files(dir)?;
+    let Some(name) = names.first() else {
+        return Err(format!(
+            "{} holds no store (no {SHARD_PREFIX}*{SHARD_SUFFIX} file); run `emberkv-server format` first",
+            dir.display()
+        ));
+    };
+    let path = dir.join(name);
+    let (file, head) = lock_and_read(&path, allow_buffered, deadline)?;
+    check_store(ram_gb, no_ttl_classes, &names, &path, name, file, &head)
+}
+
+/// Opens `path` for the driver, takes its lock, and reads the two superblocks
+/// through another, read-only `File`.
+///
+/// The lock is taken on the very `File` that is returned. Once held, the file
+/// must still be the one at `path`: if `format --force` replaced it while this
+/// process waited, everything starts again, within the same `deadline`.
+fn lock_and_read(
+    path: &Path,
+    allow_buffered: bool,
+    deadline: Instant,
+) -> Result<(File, [u8; SB_PAIR_LEN]), String> {
+    loop {
+        let retry = |why: String| {
+            if Instant::now() >= deadline {
+                return Err(why);
+            }
+            thread::sleep(RETRY_STEP);
+            Ok(())
+        };
+        let file = match sys::open_shard_file(path, allow_buffered) {
+            Ok(f) => f,
+            // Between `format --force` removing the old file and creating the new one.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                retry(format!("cannot open {}: {e}", path.display()))?;
+                continue;
+            }
+            Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
+        };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                retry(in_use(path))?;
+                continue;
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("cannot lock {}: {e}", path.display()));
+            }
+        }
+        let Some(head) = read_if_same(&file, path)? else {
+            retry(format!(
+                "{} was replaced while it was opened",
+                path.display()
+            ))?;
+            continue;
+        };
+        return Ok((file, head));
+    }
+}
+
+fn check_store(
+    ram_gb: f64,
+    no_ttl_classes: bool,
+    names: &[String],
+    path: &Path,
+    name: &str,
+    file: File,
+    head: &[u8; SB_PAIR_LEN],
+) -> Result<OpenedStore, String> {
+    let (copy_a, copy_b) = head.split_at(SB_SIZE as usize);
+    let Some(sb) = pick_superblock(copy_a, copy_b) else {
+        return Err(format!(
+            "{}: no valid superblock (copy A: {}; copy B: {})",
+            path.display(),
+            why_invalid(copy_a),
+            why_invalid(copy_b)
+        ));
+    };
+    if name != shard_name(sb.shard_id) {
+        return Err(format!(
+            "{}: the superblock belongs to shard {}, not to the shard the file name says",
+            path.display(),
+            sb.shard_id
+        ));
+    }
+    if usize::from(sb.nshards) != names.len() {
+        return Err(format!(
+            "{}: the store has {} shards but the directory holds {} {SHARD_PREFIX}*{SHARD_SUFFIX} files",
+            path.display(),
+            sb.nshards,
+            names.len()
+        ));
+    }
+    if sb.shard_id >= sb.nshards {
+        return Err(format!(
+            "{}: the superblock has shard_id {} for a store of {} shards",
+            path.display(),
+            sb.shard_id,
+            sb.nshards
+        ));
+    }
+    let want_len = u64::from(sb.ssd_segs)
+        .checked_mul(u64::from(SEG_SIZE))
+        .and_then(|segs| segs.checked_add(SEG_BASE));
+    let len = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+        .len();
+    if want_len != Some(len) {
+        return Err(format!(
+            "{}: the file is {len} bytes long, the superblock asks for {} segments",
+            path.display(),
+            sb.ssd_segs
+        ));
+    }
+    // `as` saturates for a float, and NaN cannot get here.
+    let ram_segs = (ram_gb * GIB / f64::from(SEG_SIZE)).floor() as u32;
+    if ram_segs < RAM_SEGS_MIN_SSD {
+        return Err(format!(
+            "--ram-gb {ram_gb} gives {ram_segs} RAM segments, at least {RAM_SEGS_MIN_SSD} are needed"
+        ));
+    }
+    if sb.nshards != 1 {
+        return Err(format!(
+            "the store has {} shards: more than one shard is not supported yet",
+            sb.nshards
+        ));
+    }
+    Ok(opened(file, &sb, ram_segs, no_ttl_classes))
+}
+
+/// Why `copy` is not a superblock, without any of its content.
+fn why_invalid(copy: &[u8]) -> String {
+    match decode_superblock(copy) {
+        Ok(_) => "valid".to_string(),
+        Err(RecordError::BadLimits) => {
+            "seg_size or block differs from this build, or ssd_segs is too large".to_string()
+        }
+        Err(e) => format!("{e:?}"),
+    }
+}
+
+fn opened(file: File, sb: &Superblock, ram_segs: u32, no_ttl_classes: bool) -> OpenedStore {
+    OpenedStore {
+        file,
+        cfg: ShardConfig {
+            shard_id: sb.shard_id,
+            ram_segs,
+            ram_only: false,
+            nshards: sb.nshards,
+            hash_seed: sb.hash_seed,
+            nbuckets: sb.nbuckets,
+            ckpt_d0_bytes: CKPT_D0_BYTES,
+            ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
+            ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+            no_ttl_classes,
+        },
+        hello: Hello {
+            proto_ver: PROTO_VER,
+            shard_id: sb.shard_id,
+            nshards: sb.nshards,
+            hash_seed: sb.hash_seed,
+            key_max: KEY_MAX as u16,
+            val_max: VAL_MAX as u32,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let dir = std::env::temp_dir()
+                .join(format!("emberkv-uring-store-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("make the directory");
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_file_of_a_shard_is_named_with_three_digits() {
+        assert_eq!(
+            shard_path(Path::new("/s"), 0),
+            PathBuf::from("/s/shard-000.dat")
+        );
+        assert_eq!(
+            shard_path(Path::new("d"), 12).to_str(),
+            Some("d/shard-012.dat")
+        );
+    }
+
+    // Kills M1: `read_if_same` (used by `lock_and_read`) must refuse a path
+    // whose inode no longer matches the locked file handle.
+    #[test]
+    fn read_if_same_refuses_a_replaced_file() {
+        let tmp = TempDir::new("m1-same-file");
+        let first = tmp.0.join("first");
+        let second = tmp.0.join("second");
+        fs::write(&first, vec![1u8; SB_PAIR_LEN]).expect("write first");
+        fs::write(&second, vec![2u8; SB_PAIR_LEN]).expect("write second");
+        let file = File::open(&first).expect("open first");
+        assert_eq!(
+            read_if_same(&file, &first).expect("same inode"),
+            Some([1u8; SB_PAIR_LEN])
+        );
+        assert_eq!(
+            read_if_same(&file, &second).expect("different inode"),
+            None,
+            "read superblocks from a different inode than the locked file"
+        );
+    }
+}
