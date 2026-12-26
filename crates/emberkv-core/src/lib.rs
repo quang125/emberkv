@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod check;
+mod ckpt_format;
 pub mod commit;
 pub mod consts;
 pub mod cstream;

@@ -153,7 +153,7 @@ const WORDS_PER_BUCKET: usize = BUCKET_SIZE / size_of::<u64>();
 /// Index of the meta word in a bucket.
 const META_WORD: usize = SLOTS_PER_BUCKET;
 /// Words of one index page.
-const PAGE_WORDS: usize = BUCKETS_PER_PAGE * WORDS_PER_BUCKET;
+pub(crate) const PAGE_WORDS: usize = BUCKETS_PER_PAGE * WORDS_PER_BUCKET;
 const _: () = assert!(WORDS_PER_BUCKET == SLOTS_PER_BUCKET + 1 && PAGE_WORDS == 512);
 
 /// Link value meaning "no overflow bucket follows".
@@ -249,6 +249,8 @@ pub struct Index {
     ovf_limit: u32,
     /// Slots in use.
     used: u64,
+    /// Non-empty slots in overflow buckets, kept by every change.
+    ovf_used: u64,
 }
 
 /// `Index::insert` needed a new overflow bucket and the overflow area already
@@ -275,6 +277,7 @@ impl Index {
             free: Vec::new(),
             ovf_limit: OVF_BUCKETS_MAX,
             used: 0,
+            ovf_used: 0,
         }
     }
 
@@ -315,6 +318,9 @@ impl Index {
             if let Some(cell) = bk.slots.iter_mut().find(|s| s.is_empty()) {
                 *cell = slot;
                 self.used += 1;
+                if matches!(id, BucketId::Overflow(_)) {
+                    self.ovf_used += 1;
+                }
                 return Ok(());
             }
             match next_id(bk) {
@@ -327,6 +333,7 @@ impl Index {
         self.ovf_mut(o).slots[0] = slot;
         self.get_mut(id).next = link(o);
         self.used += 1;
+        self.ovf_used += 1;
         Ok(())
     }
 
@@ -355,6 +362,9 @@ impl Index {
         let after = bk.next;
         let emptied = bk.is_empty();
         self.used -= 1;
+        if matches!(id, BucketId::Overflow(_)) {
+            self.ovf_used -= 1;
+        }
         if let (BucketId::Overflow(o), Some(prev), true) = (id, prev, emptied) {
             self.get_mut(prev).next = after;
             self.release(o);
@@ -397,6 +407,9 @@ impl Index {
                         // right even if a later call of `f` panics.
                         self.get_mut(id).slots[i] = Slot::EMPTY;
                         self.used -= 1;
+                        if matches!(id, BucketId::Overflow(_)) {
+                            self.ovf_used -= 1;
+                        }
                         removed += 1;
                     }
                 }
@@ -421,6 +434,16 @@ impl Index {
     /// Slots in use.
     pub fn used_slots(&self) -> u64 {
         self.used
+    }
+
+    /// Non-empty slots in overflow buckets. O(1): a counter kept by every change.
+    pub fn overflow_slots(&self) -> u64 {
+        self.ovf_used
+    }
+
+    /// `ceil(nbuckets / 64)`: the number of main pages of a checkpoint.
+    pub fn main_pages(&self) -> u32 {
+        self.nbuckets.div_ceil(BUCKETS_PER_PAGE as u32)
     }
 
     /// Overflow buckets that belong to a chain.
@@ -532,6 +555,7 @@ impl Index {
                 self.get_mut(tail).slots[pos] = s;
                 pos += 1;
                 self.used += 1;
+                self.ovf_used += 1;
             }
         }
     }
@@ -628,6 +652,7 @@ impl Index {
         while let Some(BucketId::Overflow(o)) = cur {
             let ob = *self.ovf(o);
             self.used -= ob.used();
+            self.ovf_used -= ob.used();
             self.release(o);
             cur = next_id(&ob);
         }
@@ -747,6 +772,7 @@ mod tests {
         let mut seen = vec![0u8; handed_out];
         let mut used = 0u64;
         let mut chained = 0u32;
+        let mut ovf_used = 0u64;
         // Bits 32..63 of word 7 are 0 in every bucket of a live chain too.
         let high_half_zero = |bk: &Bucket| bk.words()[META_WORD] >> 32 == 0;
         for b in 0..ix.nbuckets {
@@ -770,6 +796,7 @@ mod tests {
                     "overflow bucket {o}: word 7 high half set"
                 );
                 used += ob.used();
+                ovf_used += ob.used();
                 next = ob.next;
             }
         }
@@ -784,12 +811,53 @@ mod tests {
             assert!(ix.ovf(o).is_zero(), "untouched bucket {o} not all zero");
         }
         assert_eq!(used, ix.used_slots());
+        assert_eq!(ovf_used, ix.overflow_slots());
         assert_eq!(chained, ix.overflow_buckets());
     }
 
     // -----------------------------------------------------------------------
     // Slot words, bucket choice, Candidates
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn main_pages_is_ceil_of_buckets_over_64() {
+        for (nb, pages) in [
+            (0, 1),
+            (1, 1),
+            (63, 1),
+            (64, 1),
+            (65, 2),
+            (128, 2),
+            (129, 3),
+        ] {
+            assert_eq!(Index::new(nb).main_pages(), pages, "nbuckets {nb}");
+        }
+    }
+
+    #[test]
+    fn overflow_slots_counts_only_overflow_buckets() {
+        let mut ix = Index::new(4);
+        let p = probe(4, 1, 1, D);
+        assert_eq!(ix.overflow_slots(), 0);
+        for n in 0..7 {
+            ix.insert(p, addr(n), 0, 0).expect("insert");
+        }
+        assert_eq!(ix.overflow_slots(), 0, "seven slots fit the main bucket");
+        for n in 7..10 {
+            ix.insert(p, addr(n), 0, 0).expect("insert");
+        }
+        assert_eq!(ix.overflow_slots(), 3);
+        assert!(ix.remove(p, addr(2)), "a main slot");
+        ix.insert(p, addr(10), 0, 0).expect("insert");
+        assert_eq!(
+            ix.overflow_slots(),
+            3,
+            "the hole in the main bucket is refilled"
+        );
+        assert!(ix.remove(p, addr(8)));
+        assert_eq!(ix.overflow_slots(), 2);
+        check_structure(&ix);
+    }
 
     #[test]
     fn slot_word_matches_formats_layout() {
