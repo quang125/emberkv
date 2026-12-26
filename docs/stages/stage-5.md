@@ -285,7 +285,7 @@ impl Shard {
     - no such slot: garbage, skip it;
     - the lock of the slot is held: add the offset to `left` and do not touch the slot (INV-24);
     - otherwise handle the record. For `Expired`: `unlink`, whatever the expiry in the record says.
-  - **End of the walk:** complete means `visited == rec_total` and the walk did not stop with `Invalid`. Both conditions are needed: a `total_len` that is read as 0 makes `walk_segment` skip to the next block without an error. Complete with `left` empty: finish. Complete with records in `left`: `Draining`. Otherwise it is a failed attempt.
+  - **End of the walk:** complete means `visited == rec_total` and the walk did not stop with `Invalid`. Both conditions are needed: a `total_len` that is read as 0 makes `walk_segment` skip to the next block without an error. Complete with `left` empty: finish. Before finishing, also after `Draining`, `rec_live` of the segment must be 0; otherwise it is a failed attempt. Complete with records in `left`: `Draining`. Otherwise it is a failed attempt.
   - **Failed attempt, `reread == false`:** drop the buffer, `reread = true`, `Reading`, `read_retries += 1`, `ssd_reads_bg += 1`, emit the same `Read` again. The new walk starts at `SEG_HDR` with `visited = 0` and an empty `left`; records already handled have no slot any more and count as garbage.
   - **Failed attempt, `reread == true`:** exactly one of `err_read += 1` (the `ReadDone` carried an error) and `err_corrupt += 1` (invalid data, wrong length, too few records). Then `sweep_segment(seg)` (make it `pub(crate)`): it removes every slot in the segment whose lock is free and returns the offsets of the others. No offset returned: finish. Otherwise `Sweeping`.
   - **Draining:** look at each offset of `left` again, one budget each, with the same rules as in the walk. The buffer is kept for this. **Sweeping:** run `sweep_segment(seg)` again, once per tick, until it returns nothing. It scans the whole index, but only after two failed reads of a segment with a waiting GET in it.
@@ -408,7 +408,7 @@ pub struct Scenario { /* as before, plus */
 |---|---|---|
 | `T-5.5-a.patch` | `cstream.rs`: an expired segment is freed without removing the slots that point into it | `INV-7` |
 | `T-5.5-b.patch` | `ops.rs`: `put_cache` removes only the first cold slot with the same tag instead of all | `INV-8, INV-3, INV-6` |
-| `T-5.5-c.patch` | `cstream.rs`: eviction copies the record to the new segment but does not update the slot | `INV-7` |
+| `T-5.5-c.patch` | `cstream.rs`: eviction copies the record to the new segment but does not update the slot; `rec_live` of both segments still moves | `INV-7` |
 | `T-5.5-d.patch` | `segtab.rs`: a C stream allocates out of the reserve of the durable class (`reserve_clean()` instead of `reserve_cache()`) | `INV-16` |
 | `T-5.5-e.patch` | `cstream.rs`: the image is dropped when the `Write` is submitted, not at `WriteDone` | `INV-7` |
 | `T-5.5-f.patch` | `ram.rs` or `ops.rs`: promotion of a cold cache record inserts a second slot instead of replacing the old one | `INV-8` |

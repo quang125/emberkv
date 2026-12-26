@@ -53,6 +53,6 @@ The "Checked by" column uses these terms: **model** (compare answers with the re
 Listed so that nobody tries to protect them:
 
 - The cache class does not promise to keep any record. A cache key may disappear at any time, even right after a PUT returns `OK`.
-- `rec_live` of a segment and the counters in `Stats` need not be exact.
+- `rec_live` of a D0, D1 or D2 segment and the counters in `Stats` need not be exact. `rec_live` of a cache segment is exact.
 - The order of replies across different keys on one connection is not guaranteed.
 - When the system clock is turned back between two runs, the store's time stays at `wall_floor` until the real clock passes it. `wall_floor` on disk is updated only when the superblock is written, so a record that expired between the last superblock write and the crash may come back to life after a clock rollback.
