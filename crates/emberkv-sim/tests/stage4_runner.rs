@@ -321,6 +321,42 @@ fn results(j: &Journal) -> BTreeMap<u64, &Result<Vec<u8>, IoError>> {
     j.got.iter().map(|g| (g.io, &g.bytes)).collect()
 }
 
+// A `Read` that succeeds marks its unread block too, in either order of the blocks.
+#[test]
+fn a_read_without_a_fault_marks_every_block() {
+    let sc = Scenario {
+        read_err: Chance { num: 1, den: 2 },
+        ..script_scenario(60)
+    };
+    let (mut clean, mut faulted) = (0, 0);
+    for seed in 0..64 {
+        for first in [A, B] {
+            let script = vec![
+                vec![read(1, first, 1)],
+                vec![read(2, A, 2)], // one block read, the other fresh: may fail
+                vec![read(3, A, 1)], // both were marked by it, whatever came of it
+                vec![read(4, B, 1)],
+                vec![read(5, A, 2)],
+            ];
+            let (j, _, result) = run_script(&sc, seed, script, false);
+            result.expect("the run passes");
+            let r = results(&j);
+            if r[&2].is_ok() {
+                clean += 1;
+            } else {
+                faulted += 1;
+            }
+            for io in 3..=5 {
+                assert!(r[&io].is_ok(), "seed {seed}, read {io}");
+            }
+        }
+    }
+    assert!(
+        clean > 20 && faulted > 20,
+        "{clean} clean, {faulted} faulted"
+    );
+}
+
 // Acceptance 1 and 4 (rule of D-30): a read fault is transient. A `Read` may fault only if
 // at least one of its blocks has not been read; the same range read again never faults, and
 // a faulted `Read` marks all its blocks.

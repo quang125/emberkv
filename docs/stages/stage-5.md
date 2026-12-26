@@ -391,14 +391,14 @@ pub struct Scenario { /* as before, plus */
 | `ram_segs`, `ssd_segs`, `nbuckets` | 32, 64, `COLLIDE_NBUCKETS` with `collide_tags = true` | |
 | `steps`, `check_every` | 90 000 (start 80 000), 512 (start 256) | More steps to fill the SSD past `LOW_WATER`, so most seeds evict; the structural check costs a third of a seed at 256, and the checks are still 176 per seed |
 | durable, get, put, delete (percent) | 3, 30, 66, 4 (start 3, 45, 45, 8) | The live data fits in RAM with few writes: a record reaches the SSD only when it leaves RAM after a GET, and the SSD fills only by bytes written. More PUTs turn the RAM over eight times and fill it |
-| values | 6 000 to 8 192 bytes (start 2 to 8 KiB), 10 % short (up to 512 bytes) | Bytes per PUT: with 2 KiB as the lower end eviction came in 20 % of the seeds, with 6 000 in 89 % |
+| values | 6 000 to 8 192 bytes (start 2 to 8 KiB), 10 % short (up to 512 bytes) | Bytes per PUT: with 2 KiB as the lower end eviction came in 20 % of the seeds, with 6 000 in 80 % |
 | keys per class | 3 072 to 4 096 (start 256 to 2 048) | 2 048 keys of 5 KiB fit in RAM, so a segment leaves RAM with few live records; more keys make the RAM drop and admit |
 | TTL | `ttl_pct = 90` (start 80), `ttl_min_s = 1`, `ttl_max_s = 172_800`, `ttl_spread = true` | Fewer records without a TTL, which no C0 to C4 segment holds and only eviction frees |
-| clock jumps, normal mode | chance 1/3 000 (start 1/1 000), up to 3 600 s | Expiry came in all seeds only at the price of an SSD that never filled; expiry and eviction both come in more than 80 % of the seeds this way |
-| `io_lat_max_ns` | 6 ms (start the 90 µs of `durable-basic`) | A 1 MiB `Write` is in flight for a moment only; a crash with a cache write in flight came in 1 seed of 100 at 90 µs and in 6 at 6 ms |
+| clock jumps, normal mode | chance 1/3 000 (start 1/1 000), up to 3 600 s | Expiry came in all seeds only at the price of an SSD that never filled; expiry and eviction both come in about 80 % of the seeds this way |
+| `io_lat_max_ns` | 6 ms (start the 90 µs of `durable-basic`) | A 1 MiB `Write` is in flight for a moment only; a crash with a cache write in flight came in 1 seed of 100 at 90 µs and in 3 at 6 ms |
 | `HotMode` | `seed_pct = 50`, `keys_min = 3 000` (start 1 024), `recent = 3 000` (start 400), `recent_pct = 90` (start 70), clock jump 1/2 000 up to 1 800 s (start 1/3 000, 600 s) | Records need a GET before they leave RAM to be admitted to the SSD; the larger jumps expire the C0 and C1 segments in the reading seeds as well |
 | read faults | flip 1/20, error 1/40, slow 1/20 (1 to 5 ms) | |
-| `DurableModes` | crashes 1 to 3, `reopen_crash = 1/2`, `reopen_window = 40`, `straddle = 1/2`, `straddle_max = 2`, `double = 1/2`, `double_cmds = 1..=6`, `small_ssd_pct = 15`, `small_ssd_segs = 24`, `heavy_pct = 0`, `inflight_pct = 50`, `inflight_wait = 64` | |
+| `DurableModes` | crashes 1 to 3, `reopen_crash = 1/2`, `reopen_window = 40`, `straddle = 1/2`, `straddle_max = 2`, `double = 1/2`, `double_cmds = 1..=6`, `small_ssd_pct = 15`, `small_ssd_segs = 24`, `heavy_pct = 0`, `inflight_pct = 50`, `inflight_wait = 64`, `inflight_cache_pct = 60`, `inflight_cache_wait = 8 000` (both new) | A planned crash waited only for a write of D0. A share of them now waits for the write of a cache segment: 16 seeds of 100 instead of 3 |
 | `trim_noop`, `crash` | 1/2, `Chance::NEVER` (crashes come from `DurableModes`) | |
 
   - `small_ssd_pct = 15` is decided. A store of 24 segments is always below `LOW_WATER` (26), so it evicts all the time and comes near `RESERVE_CACHE` (14): this covers `ram_drop_no_space` and planted bug (d). The other seeds have 64 segments, of which D0 uses a few.

@@ -147,6 +147,11 @@ pub struct DurableModes {
     pub inflight_pct: u8,
     /// Most steps such a crash waits.
     pub inflight_wait: u32,
+    /// Percent of the planned crashes that first wait, up to `inflight_cache_wait` steps,
+    /// for a cache segment `Write` to be in flight. 0 draws nothing.
+    pub inflight_cache_pct: u8,
+    /// Most steps such a crash waits.
+    pub inflight_cache_wait: u32,
 }
 
 /// A named set of parameters for the workload, the simulated disk and the
@@ -585,6 +590,8 @@ fn durable_basic() -> Scenario {
             small_ssd_segs: DURABLE_BASIC_SMALL_SSD_SEGS,
             inflight_pct: 50,
             inflight_wait: 64,
+            inflight_cache_pct: 0,
+            inflight_cache_wait: 0,
         }),
         trim_noop: Chance { num: 1, den: 2 },
         ..cache_ram()
@@ -855,6 +862,8 @@ fn cache_ssd() -> Scenario {
             heavy_pct: 0,
             inflight_pct: 50,
             inflight_wait: 64,
+            inflight_cache_pct: 60,
+            inflight_cache_wait: 8_000,
             ..durable_basic()
                 .durable
                 .expect("durable-basic has the durable modes")
@@ -1361,6 +1370,7 @@ mod tests {
         assert_eq!((d.small_ssd_pct, d.small_ssd_segs), (15, 24));
         assert_eq!(d.heavy_pct, 0);
         assert_eq!((d.inflight_pct, d.inflight_wait), (50, 64));
+        assert_eq!((d.inflight_cache_pct, d.inflight_cache_wait), (60, 8_000));
         assert_eq!(s.trim_noop, Chance { num: 1, den: 2 });
         assert_eq!(s.crash, Chance::NEVER);
         assert!(s.checks_durable_puts());

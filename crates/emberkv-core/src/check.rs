@@ -694,7 +694,12 @@ fn check_cache_rec_live(shard: &Shard, live: &[u32]) -> Result<(), String> {
         if !matches!(meta.stream, Stream::C(_)) {
             continue;
         }
-        let slots = live.get(seg.0 as usize).copied().unwrap_or(0);
+        let Some(&slots) = live.get(seg.0 as usize) else {
+            return Err(format!(
+                "INV-7: segment {:#x} in use is outside the file",
+                seg.0
+            ));
+        };
         if meta.rec_live != slots {
             return Err(format!(
                 "INV-7: cache segment {:#x} has rec_live {} and {} slots point into it",

@@ -32,6 +32,10 @@ struct Tally {
     c_segs_max: u32,
     /// Bit `n` is set once a segment of stream `C(n)` was opened.
     c_classes: u8,
+    /// `err_corrupt` during `Booting` before any data/verify/bg read (superblock tear).
+    err_corrupt_sb: u64,
+    /// Any other `err_corrupt` (cache read, reclaim, verify, or cold GET).
+    err_corrupt_other: u64,
 }
 
 impl Tally {
@@ -64,6 +68,7 @@ impl Probe {
         let tally = self.tally.clone();
         let mut t = tally.borrow_mut();
         let mut d_ram = 0;
+        let mut d_corrupt = 0;
         for (name, now) in self.shard.stats().fields() {
             let before = self.prev.insert(name, now).unwrap_or(0);
             let d = now.saturating_sub(before);
@@ -72,6 +77,22 @@ impl Probe {
                 if name == "client_bytes_cache" || name == "ssd_bytes_d0" {
                     d_ram += d;
                 }
+                if name == "err_corrupt" {
+                    d_corrupt += d;
+                }
+            }
+        }
+        if d_corrupt > 0 {
+            let s = self.shard.stats();
+            let is_sb = self.shard.phase() == Phase::Booting
+                && s.ssd_reads_get == 0
+                && s.ssd_reads_verify == 0
+                && s.ssd_reads_bg == 0
+                && s.recover_verify_reads == 0;
+            if is_sb {
+                t.err_corrupt_sb += d_corrupt;
+            } else {
+                t.err_corrupt_other += d_corrupt;
             }
         }
         t.ram_written += d_ram;
@@ -403,17 +424,18 @@ fn measure_cache_ssd_rates() {
 
 /// Measured over seeds 0 to 99 of `cache-ssd` (`measure_cache_ssd_rates` below), summed
 /// over the openings of each seed. Seeds with the element, of 100 (total over the 100):
-/// RAM turned over 7 to 9 times (mean 8.7); `ram_to_ssd` 100 (733 539); `ram_drop_short_ttl`
-/// 100 (80 219); `ram_drop_cold` 100 (428 616); `ram_drop_no_space` 100 (53 325, 16 small-SSD
-/// seeds); `hit_ssd_cache` 100 (72 068); `read_retries` 100 (5 031); `cseg_freed_expired` 81
-/// (514, max 16); `cseg_freed_evicted` 89 (2 127, max 53); `cseg_reinsert_bytes` 86
-/// (41.6 MB); `ssd_bytes_c` 4.28 GB; segments of C0 to C4 and C7 opened in 100, of C5 and C6
-/// in 0 (the TTL stops at two days); `full_ssd` 0; `err_read` 0; `err_corrupt` 4 seeds (5
-/// in all, every one a superblock torn by a crash); crashes 100 (206; 45 while opening; 3
-/// with a cache write in flight); bit flips 100 (4 368), `EIO` 100 (2 202), slow reads 100
-/// (6 625); 16 small-SSD seeds; D0 over half of the 64 segments in no seed; C segments at
-/// once up to 34 (mean of the maxima 25.3). Time: about 1.1 to 1.4 s per seed in a release build
-/// on a loaded machine (`emberkv-sim --seed N`, which runs the seed twice, takes 2.2 s).
+/// RAM turned over 7 to 9 times (mean 8.6); `ram_to_ssd` 100 (707 009); `ram_drop_short_ttl`
+/// 100 (76 541); `ram_drop_cold` 100 (428 261); `ram_drop_no_space` 100 (47 576, 16 small-SSD
+/// seeds); `hit_ssd_cache` 100 (69 033); `read_retries` 100 (4 837); `cseg_freed_expired` 78
+/// (517, max 16); `cseg_freed_evicted` 80 (1 999, max 53); `cseg_reinsert_bytes` 79
+/// (40.6 MB); `ssd_bytes_c` 4.07 GB; segments of C0 to C4 and C7 opened in 100, of C5 and C6
+/// in 0 (the TTL stops at two days); `full_ssd` 0; `err_read` 0; `err_corrupt` 0 (total
+/// 0; the test allows only a superblock torn by a crash); crashes 100 (206; 38 while
+/// opening; 16 with a cache write in flight); bit flips 100 (4 236), `EIO` 98 (2 109), slow
+/// reads 100 (6 582); 16 small-SSD seeds; D0 over half of the 64 segments in no seed; C
+/// segments at once up to 34 (mean of the maxima 24.1). Time: about 1.1 to 1.4 s per seed in
+/// a release build on a loaded machine (`emberkv-sim --seed N`, which runs the seed twice,
+/// takes 2.2 s).
 /// Seeds of the gate test below, as the contract says, run on `THREADS` threads.
 const SEEDS: u64 = 100;
 const THREADS: u64 = 6;
@@ -446,10 +468,14 @@ fn every_element_of_cache_ssd_happens() {
         );
         assert_eq!(t.c("full_ssd"), 0, "seed {seed}: touched RESERVE_PUT");
         assert_eq!(t.c("err_read"), 0, "seed {seed}: a retry failed");
+        assert_eq!(
+            t.err_corrupt_other, 0,
+            "seed {seed}: err_corrupt outside superblock recovery"
+        );
         assert!(
-            t.c("err_corrupt") <= u64::from(stats.crashes),
-            "seed {seed}: err_corrupt {} after {} crashes",
-            t.c("err_corrupt"),
+            t.err_corrupt_sb <= u64::from(stats.crashes),
+            "seed {seed}: superblock err_corrupt {} after {} crashes",
+            t.err_corrupt_sb,
             stats.crashes
         );
         assert!(stats.crashes >= 1, "seed {seed}: {stats:?}");
@@ -481,7 +507,7 @@ fn every_element_of_cache_ssd_happens() {
         "ram_drop_no_space"
     );
     assert!(
-        any(&|r| r.0.crash_cache_write_in_flight > 0) >= 1,
+        any(&|r| r.0.crash_cache_write_in_flight > 0) >= 5,
         "a crash with a cache write in flight"
     );
     // The elements of the contract's list that the counters show.

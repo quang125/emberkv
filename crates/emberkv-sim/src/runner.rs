@@ -567,6 +567,8 @@ pub struct Runner<M: Machine> {
     crash_plan: VecDeque<u64>,
     /// Steps a due planned crash may still wait for I/O in flight; `None` until decided.
     plan_wait: Option<u32>,
+    /// The same for a crash that waits for a cache segment `Write`.
+    plan_cache_wait: Option<u32>,
     /// The superblock check of INV-19 runs: the two superblocks of `format` are durable.
     sb_armed: bool,
     /// Segments (indexes) the commit `Write`s since the last `Sync` went to.
@@ -660,6 +662,7 @@ impl<M: Machine> Runner<M> {
             marks: 0,
             crash_plan: VecDeque::new(),
             plan_wait: None,
+            plan_cache_wait: None,
             sb_armed: false,
             batch_segs: BTreeSet::new(),
             armed: None,
@@ -1073,11 +1076,17 @@ impl<M: Machine> Runner<M> {
             }
         }
         if self.crash_plan.front().is_some_and(|&at| at <= self.step) {
-            let busy = self.writes_in_flight + self.syncs_in_flight > 0;
+            if self.cache_writes_in_flight == 0 && self.wait_for_cache_write() {
+                return None;
+            }
+            let waited = self.plan_cache_wait.is_some_and(|left| left > 0);
+            let hit = waited && self.cache_writes_in_flight > 0;
+            let busy = hit || self.writes_in_flight + self.syncs_in_flight > 0;
             if !busy && self.wait_for_io() {
                 return None;
             }
             self.plan_wait = None;
+            self.plan_cache_wait = None;
             self.crash_plan.pop_front();
             return Some(CrashKind::Planned);
         }
@@ -1098,6 +1107,27 @@ impl<M: Machine> Runner<M> {
         let mut at: Vec<u64> = (0..n).map(|_| 1 + self.fault_rng.below(span - 1)).collect();
         at.sort_unstable();
         self.crash_plan = at.into();
+    }
+
+    /// True while a due planned crash should wait for a cache segment `Write` in flight.
+    /// Decided once per crash, like `wait_for_io`; `inflight_cache_pct = 0` draws nothing.
+    fn wait_for_cache_write(&mut self) -> bool {
+        let Some(d) = self.sc.durable.filter(|d| d.inflight_cache_pct > 0) else {
+            return false;
+        };
+        let left = match self.plan_cache_wait {
+            Some(left) => left,
+            None => {
+                let pct = u32::from(d.inflight_cache_pct);
+                if self.fault_rng.chance(pct, PCT) {
+                    d.inflight_cache_wait
+                } else {
+                    0
+                }
+            }
+        };
+        self.plan_cache_wait = Some(left.saturating_sub(1));
+        left > 0
     }
 
     /// True while a due planned crash should wait for I/O in flight: decides once, per
@@ -1176,7 +1206,8 @@ impl<M: Machine> Runner<M> {
     /// Decides the fate of a `Read` submitted now (`docs/sim.md` section 4) and records its
     /// blocks as read. A `Read` with at least one block that has not been read since it
     /// was written, trimmed or the last crash draws `read_err`, then `read_flip`; a chance
-    /// of 0 draws nothing. The same range read again has no such block (D-30). Nothing is kept or drawn in a scenario without read faults.
+    /// of 0 draws nothing. The same range read again has no such block (D-30).
+    /// Nothing is kept or drawn in a scenario without read faults.
     fn read_fate(&mut self, offset: u64, len: u32) -> ReadFault {
         if !self.sc.injects_read_faults() {
             return ReadFault::None;
