@@ -809,3 +809,103 @@ fn the_superblock_on_disk_always_points_at_a_whole_stable_checkpoint() {
     }
     assert!(counts(&h).0 >= 4 && in_place > 30, "{:?}", counts(&h));
 }
+
+// Review T-6.2 B: the crash test above, but the I/O in flight completes in a random order
+// (the disk allows it: a `Sync` covers the writes completed before it was submitted).
+#[test]
+fn a_crash_with_io_completed_in_any_order_loses_nothing_acknowledged() {
+    const KEYS: u64 = 400;
+    let nbuckets = 6 * 64 + 20;
+    let (mut effect, mut running, mut sb_open) = (0, 0, 0);
+    for seed in 0..60u64 {
+        let mut rng = Rng::new(seed ^ 0x5EED);
+        let mut c = cfg(nbuckets);
+        c.ckpt_d0_bytes = [1, 32 << 10, 256 << 10][seed as usize % 3];
+        c.ckpt_pages_per_tick = 1 + (seed as u32 % 3);
+        let mut h = open(c, 120);
+        let mut model: BTreeMap<Vec<u8>, History> = BTreeMap::new();
+        let mut keys: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+        let steps = 1_500 + rng.below(5_000) as u32;
+        let sb_write = |h: &H| h.machine.writes.values().any(|&at| at < SEG_BASE);
+        for id in 0..steps + 3_000 {
+            if id >= steps && (seed % 2 == 0 || sb_write(&h)) {
+                break;
+            }
+            if rng.chance(1, 2) {
+                let n = h.pending_len();
+                if n > 0 {
+                    let i = rng.below(n as u64) as usize;
+                    h.step_at(i);
+                }
+            } else {
+                let class = if rng.chance(1, 3) {
+                    Class::Cache
+                } else {
+                    Class::Durable
+                };
+                let key = format!("key-{}", rng.below(KEYS)).into_bytes();
+                let mut value = vec![id as u8; rng.below(VAL_MAX as u64) as usize];
+                value.extend(id.to_le_bytes());
+                value.truncate(VAL_MAX);
+                let op = match rng.below(10) {
+                    0..3 => Op::Get { class, key },
+                    3 => Op::Delete { class, key },
+                    _ => put(class, &key, &value),
+                };
+                let new = match &op {
+                    Op::Put {
+                        class: Class::Durable,
+                        key,
+                        value,
+                        ..
+                    } => Some((key, Some(value.clone()))),
+                    Op::Delete {
+                        class: Class::Durable,
+                        key,
+                    } => Some((key, None)),
+                    _ => None,
+                };
+                if let Some((key, value)) = new {
+                    let history = model.entry(key.clone());
+                    let history = history.or_insert_with(|| vec![(u32::MAX, None)]);
+                    history.push((id, value));
+                    keys.insert(id, key.clone());
+                }
+                h.request(1, id, op);
+            }
+            for (_, id, resp) in h.take_replies() {
+                let Some(key) = keys.remove(&id) else {
+                    continue;
+                };
+                assert!(
+                    matches!(resp, Response::Ok | Response::NotFound),
+                    "{resp:?}"
+                );
+                let history = model.get_mut(&key).expect("a history");
+                let at = history.iter().position(|e| e.0 == id).expect("sent");
+                history.drain(..at);
+            }
+            if id % 500 == 0 {
+                check(&h);
+            }
+        }
+        effect += counts(&h).0;
+        let segs = h.machine.shard.segtab();
+        running += u32::from(segs.ssd_free_counted() > segs.ssd_free());
+        sb_open += u32::from(sb_write(&h));
+        let (mut rng, profile) = crash_rng(seed);
+        let disk = h.crash(&mut rng, &profile);
+        let found = recover(&disk, nbuckets);
+        for (key, history) in &model {
+            let got = found.value(&disk, key, nbuckets);
+            let allowed = history.iter().any(|(_, v)| *v == got);
+            assert!(
+                allowed,
+                "seed {seed}: {key:?} is {:?}",
+                got.map(|v| v.len())
+            );
+        }
+    }
+    let seen = (effect, running, sb_open);
+    assert!(effect > 100 && running > 5, "{seen:?}");
+}
