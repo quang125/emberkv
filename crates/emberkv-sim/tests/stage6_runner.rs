@@ -467,8 +467,8 @@ fn shutdowns_are_deterministic() {
     }
 }
 
-// A machine that never stops is a failure, not a hang: the run ends with INV-22, whether the
-// machine goes quiet or keeps itself busy.
+// A machine that never stops is a failure, not a hang: the run ends with `SHUTDOWN` (INV-22 when
+// a reply is missing as well), whether the machine goes quiet or keeps itself busy.
 #[test]
 fn a_machine_that_never_stops_fails() {
     let sc = Scenario {
@@ -477,7 +477,15 @@ fn a_machine_that_never_stops_fails() {
     };
     for quirk in [Quirk::NeverStops, Quirk::NeverStopsBusy] {
         let f = run(&sc, 3, quirk, None).expect_err("never stops");
-        assert_eq!(f.violation.inv, "INV-22", "{quirk:?}: {f:?}");
+        assert!(
+            ["SHUTDOWN", "INV-22"].contains(&f.violation.inv),
+            "{quirk:?}: {f:?}"
+        );
+        assert_eq!(
+            f.violation.inv == "INV-22",
+            f.violation.detail.contains("without a reply"),
+            "{quirk:?}: {f:?}"
+        );
         assert!(
             f.violation.detail.contains("no Stopped"),
             "{quirk:?}: {f:?}"
@@ -657,12 +665,15 @@ fn every_checkpoint_point_is_hit() {
     let sc = aimed(7, 400);
     let mut crash_at = [0u32; CKPT_POINTS];
     let (mut checkpoints, mut multi, mut crashes) = (0, 0, 0);
+    let (mut aimed, mut missed) = (0, 0);
     for seed in 0..12 {
         let st = run(&sc, seed, Quirk::None, Some(FAKE))
             .unwrap_or_else(|f| panic!("seed {seed}: {f:?}"));
         checkpoints += st.checkpoints;
         multi += st.checkpoints_multi;
         crashes += st.crashes;
+        aimed += st.aimed_crashes;
+        missed += st.aims_missed;
         for (total, n) in crash_at.iter_mut().zip(st.crash_at) {
             *total += n;
         }
@@ -670,6 +681,8 @@ fn every_checkpoint_point_is_hit() {
     assert!(checkpoints > 20, "{checkpoints} checkpoints");
     assert_eq!(multi, checkpoints, "every fake checkpoint has two segments");
     assert!(crashes >= 12 * 7, "{crashes} crashes");
+    assert_eq!(aimed, crashes, "every crash here is aimed");
+    assert!(missed * 4 <= aimed, "{missed} of {aimed} aims missed");
     for p in CkptPoint::ALL {
         assert!(
             crash_at[p.index()] >= 3,
@@ -705,6 +718,9 @@ fn an_aimed_crash_strikes_when_its_point_never_comes() {
         assert_eq!(st.crashes, 5, "seed {seed}: {st:?}");
         assert_eq!(st.crash_at, [0; CKPT_POINTS], "seed {seed}: {st:?}");
         assert_eq!(st.checkpoints, 0, "seed {seed}: {st:?}");
+        // Every one of them was aimed, and none reached a point.
+        assert_eq!(st.aimed_crashes, 5, "seed {seed}: {st:?}");
+        assert_eq!(st.aims_missed, 5, "seed {seed}: {st:?}");
     }
 }
 
@@ -833,4 +849,30 @@ fn the_real_shard_stops_and_reopens() {
         assert_eq!(st.checkpoints, 0, "stage/5 writes none: {st:?}");
     }
     assert!(shutdowns >= 2 && clean == shutdowns, "{shutdowns} {clean}");
+}
+
+#[test]
+fn aimed_crash_does_not_vanish_at_the_workload_boundary() {
+    let mut sc = aimed(1, 800);
+    sc.steps = 600;
+    let stats = toy_stats(&sc, 0).unwrap();
+    assert_eq!(stats.crashes, 1, "{stats:?}");
+    assert_eq!(stats.crash_at, [0; CKPT_POINTS]);
+}
+
+#[test]
+fn a_selected_warm_crash_strikes_inside_the_warm_window() {
+    let sc = Scenario {
+        ckpt: Some(CkptModes {
+            aim_pct: 100,
+            aim_wait: 40,
+            warm_crash_pct: 100,
+            warm_crash_window: 1,
+            ..modes()
+        }),
+        ..base()
+    };
+    let stats = toy_stats(&sc, 0).unwrap();
+    assert!(stats.clean_reopens > 0, "{stats:?}");
+    assert_eq!(stats.crash_after_warm, stats.clean_reopens, "{stats:?}");
 }

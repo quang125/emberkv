@@ -43,7 +43,7 @@ use emberkv_core::types::{Class, Stream, Time};
 use emberkv_hash::Crc32c;
 
 use crate::checker::Checker;
-use crate::disk::{SimDisk, SyncToken, WriteToken};
+use crate::disk::{CrashProfile, SimDisk, SyncToken, WriteToken};
 use crate::model::{Model, ModelConfig, Violation, INV_22, INV_IDS};
 use crate::queue::EventQueue;
 use crate::rng::Rng;
@@ -55,6 +55,9 @@ use crate::workload::{WorkItem, Workload};
 pub const FATAL: &str = "FATAL";
 /// Label of a run that failed on a misaligned or out-of-file I/O.
 pub const IO: &str = "IO";
+/// Label of a run in which the machine was sent `Shutdown` and never emitted `Stopped`
+/// although no reply was missing (`docs/sim.md` section 7). With replies missing it is INV-22.
+pub const SHUTDOWN: &str = "SHUTDOWN";
 /// Label of a run in which the machine panicked (caught by the command line, T-1.10).
 pub const PANIC: &str = "PANIC";
 /// Events kept in the trace of a failure.
@@ -158,6 +161,11 @@ pub struct RunStats {
     pub crash_after_warm: u32,
     /// Cache keys found (a value, not `NOT_FOUND`) by the observation after a clean reopen.
     pub cache_found_after_clean: u32,
+    /// Crashes (planned or interrupting a shutdown) that were aimed at a `CkptPoint`.
+    pub aimed_crashes: u32,
+    /// Of those, the ones that struck without being at their point: the wait ran out, or
+    /// the workload ended first. Part B requires this to stay low.
+    pub aims_missed: u32,
 }
 
 /// Counts of durable PUTs confirmed during one seed or summed over a run
@@ -548,8 +556,11 @@ impl CkptPoint {
 pub const CKPT_POINTS: usize = 7;
 /// Steps `CkptPoint::AfterEffect` lasts, the step of the superblock `SyncDone` included.
 const AFTER_EFFECT_STEPS: u32 = 3;
-/// Steps the clean shutdown that a crash interrupts may run before the crash comes.
-const STOP_CRASH_SPAN: u64 = 48;
+/// The crash that interrupts a shutdown comes `1 + below(span)` steps after `Shutdown`, with
+/// `span = 2^k`, `k` drawn from `1..=STOP_CRASH_BITS`: every length a shutdown can have gets
+/// crashes, short and long ones alike (2 to 4096 steps). The span never goes past the steps
+/// the workload has left.
+const STOP_CRASH_BITS: u64 = 12;
 
 /// The checkpoint as the runner sees it, from what happens outside `Mode::Opening`.
 #[derive(Debug, Default)]
@@ -632,6 +643,23 @@ impl CkptTrack {
                     segs: std::mem::take(&mut self.segs).len(),
                 }
             }
+        }
+    }
+
+    /// A `Trim` of CKPT segments `first..last`. A checkpoint left with no segment, and no
+    /// superblock I/O in flight, was cancelled: it leaves no trace, no aim point and no
+    /// segment counted for the next one.
+    fn forget_segs(&mut self, first: u64, last: u64) {
+        if self.segs.is_empty() {
+            return;
+        }
+        self.segs.retain(|&seg| seg < first || seg >= last);
+        let sb = |list: &[(IoId, WriteKind)]| list.iter().any(|e| e.1 == WriteKind::Superblock);
+        if self.segs.is_empty() && self.active && !sb(&self.writes) && !sb(&self.syncs) {
+            self.active = false;
+            self.just_synced = false;
+            self.writes.clear();
+            self.syncs.clear();
         }
     }
 
@@ -815,6 +843,11 @@ pub struct Runner<M: Machine> {
     handle_n: usize,
     /// Aim of the planned crash that is due; `None` until decided.
     plan_aim: Option<Aim>,
+    /// The same for the crash that interrupts a shutdown: kept apart, so that a planned
+    /// crash that is due keeps its own target and wait across a shutdown.
+    stop_aim: Option<Aim>,
+    /// Step of the crash drawn after a clean reopen; it never waits for an aim or for I/O.
+    warm_at: Option<u64>,
     /// Steps at which graceful shutdowns are planned, ascending.
     shutdown_plan: VecDeque<u64>,
     /// Step from which a crash interrupts the shutdown under way, if one does.
@@ -922,6 +955,8 @@ impl<M: Machine> Runner<M> {
             cause: None,
             handle_n: 0,
             plan_aim: None,
+            stop_aim: None,
+            warm_at: None,
             shutdown_plan: VecDeque::new(),
             stop_crash_at: None,
             stop_steps: 0,
@@ -1032,6 +1067,7 @@ impl<M: Machine> Runner<M> {
         // runner's own steps (opening, sending a GET) do not count against
         // that budget: an opening has its own bound, OPEN_STEPS.
         self.feeding = false;
+        self.strike_open_crashes()?;
         let mut waited = 0u64;
         while !self.stopped
             && (!matches!(self.mode, Mode::Running) || !self.checker.unanswered().is_empty())
@@ -1059,13 +1095,7 @@ impl<M: Machine> Runner<M> {
                     let detail = Self::unobserved(waiting, unsent.len(), "the end of the run");
                     return Err(self.fail(INV_22, detail));
                 }
-                Mode::Stopping => {
-                    let detail = format!(
-                        "no Stopped after Shutdown, {} steps into the shutdown",
-                        self.stop_steps
-                    );
-                    return Err(self.fail(INV_22, detail));
-                }
+                Mode::Stopping => return Err(self.no_stopped()),
                 Mode::Running => {}
             }
         }
@@ -1088,6 +1118,50 @@ impl<M: Machine> Runner<M> {
             }
         }
         Ok(self.digest.finish())
+    }
+
+    /// The machine never emitted `Stopped` after `Shutdown`. It is a failure of its own
+    /// (`SHUTDOWN`), unless a request is missing its reply: then INV-22, as before.
+    fn no_stopped(&self) -> Failure {
+        let detail = format!(
+            "no Stopped after Shutdown, {} steps into the shutdown",
+            self.stop_steps
+        );
+        let missing = self.checker.unanswered().len();
+        if missing == 0 {
+            self.fail(SHUTDOWN, detail)
+        } else {
+            self.fail(
+                INV_22,
+                format!("{missing} request(s) without a reply, and {detail}"),
+            )
+        }
+    }
+
+    /// The workload is over. A planned crash of a `ckpt` scenario that is still waiting
+    /// (for its aim, for I/O) strikes now as an ordinary crash, and the reopening is
+    /// finished: a planned crash is never lost. Other scenarios keep their digests.
+    fn strike_open_crashes(&mut self) -> Result<(), Failure> {
+        if self.sc.ckpt.is_none() {
+            return Ok(());
+        }
+        while !self.stopped && !self.crash_plan.is_empty() {
+            self.crash_plan.pop_front();
+            self.plan_wait = None;
+            self.plan_cache_wait = None;
+            if let Some(Aim::At { .. }) = self.plan_aim.take() {
+                self.stats.aimed_crashes += 1;
+                self.stats.aims_missed += 1;
+            }
+            self.crash(CrashKind::Planned)?;
+            self.mark(true)?;
+            while !self.stopped && !matches!(self.mode, Mode::Running) {
+                if !self.step_once()? {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Opens a machine with the opening function and carries out what it
@@ -1125,11 +1199,7 @@ impl<M: Machine> Runner<M> {
                     return Ok(());
                 }
                 if self.stop_steps >= self.open_steps_max {
-                    let detail = format!(
-                        "no Stopped after Shutdown, {} steps into the shutdown",
-                        self.stop_steps
-                    );
-                    return Err(self.fail(INV_22, detail));
+                    return Err(self.no_stopped());
                 }
                 Ok(())
             }
@@ -1319,6 +1389,9 @@ impl<M: Machine> Runner<M> {
         self.pending_durable_puts.clear();
         if matches!(kind, CrashKind::Straddle | CrashKind::Double) {
             self.crash_plan.pop_back();
+            if self.crash_plan.is_empty() {
+                self.plan_aim = None;
+            }
         }
         let Some(d) = self.sc.durable else {
             return Ok(());
@@ -1374,19 +1447,30 @@ impl<M: Machine> Runner<M> {
                 return Some(CrashKind::Double);
             }
         }
+        if self.warm_at.is_some_and(|at| at <= self.step) {
+            // The crash after a clean reopen: it takes the place of the next planned
+            // one, and waits for nothing, so that it strikes inside its window.
+            self.warm_at = None;
+            if self.crash_plan.pop_front().is_some() {
+                self.plan_wait = None;
+                self.plan_cache_wait = None;
+                self.plan_aim = None;
+            }
+            return Some(CrashKind::Planned);
+        }
         if matches!(self.mode, Mode::Stopping)
             && self.stop_crash_at.is_some_and(|at| at <= self.step)
         {
             // A crash interrupts the shutdown: aimed at a `CkptPoint` now and then.
-            if self.aim_gate() == Some(false) {
+            if self.aim_gate(true) == Some(false) {
                 return None;
             }
-            self.plan_aim = None;
+            self.stop_aim = None;
             self.stop_crash_at = None;
             return Some(CrashKind::Shutdown);
         }
         if self.crash_plan.front().is_some_and(|&at| at <= self.step) {
-            let gate = self.aim_gate();
+            let gate = self.aim_gate(false);
             if gate == Some(false) {
                 return None;
             }
@@ -1419,9 +1503,10 @@ impl<M: Machine> Runner<M> {
     /// is drawn when the scenario has no `ckpt` or no aimed crashes), `Some(false)` while it
     /// waits for its point, `Some(true)` when it strikes: the point is reached, or it has
     /// waited `aim_wait` steps. The draw is made once per crash, from the stream of the faults.
-    fn aim_gate(&mut self) -> Option<bool> {
+    fn aim_gate(&mut self, stop: bool) -> Option<bool> {
         let c = self.sc.ckpt.filter(|c| c.aim_pct > 0)?;
-        let aim = match self.plan_aim {
+        let cur = if stop { self.stop_aim } else { self.plan_aim };
+        let aim = match cur {
             Some(aim) => aim,
             None => {
                 if self.fault_rng.chance(u32::from(c.aim_pct), PCT) {
@@ -1436,17 +1521,32 @@ impl<M: Machine> Runner<M> {
             }
         };
         let Aim::At { target, left } = aim else {
-            self.plan_aim = Some(aim);
+            self.set_aim(stop, aim);
             return None;
         };
-        if self.ck.point() == Some(target) || left == 0 {
+        let hit = self.ck.point() == Some(target);
+        if hit || left == 0 {
+            self.stats.aimed_crashes += 1;
+            self.stats.aims_missed += u32::from(!hit);
             return Some(true);
         }
-        self.plan_aim = Some(Aim::At {
-            target,
-            left: left - 1,
-        });
+        self.set_aim(
+            stop,
+            Aim::At {
+                target,
+                left: left - 1,
+            },
+        );
         Some(false)
+    }
+
+    /// Stores the aim of the crash that is due: of the shutdown's, or of the planned one.
+    fn set_aim(&mut self, stop: bool, aim: Aim) {
+        if stop {
+            self.stop_aim = Some(aim);
+        } else {
+            self.plan_aim = Some(aim);
+        }
     }
 
     /// Forgets what the runner knows of the checkpoint and of a shutdown: the machine is gone.
@@ -1455,13 +1555,15 @@ impl<M: Machine> Runner<M> {
         self.ckpt_segs.clear();
         self.cause = None;
         self.handle_n = 0;
-        self.plan_aim = None;
+        // `plan_aim` stays: a planned crash that is still due keeps its target and its wait.
+        self.stop_aim = None;
         self.stop_crash_at = None;
         self.stop_done = false;
         self.clean_next = false;
         self.clean_open = false;
         self.warm_pending = false;
         self.warm_until = None;
+        self.warm_at = None;
     }
 
     /// Draws the steps of the graceful shutdowns of the seed (`CkptModes`), like the planned crashes.
@@ -1502,9 +1604,13 @@ impl<M: Machine> Runner<M> {
         self.stop_steps = 0;
         self.stop_done = false;
         self.stop_crash_at = None;
+        self.stop_aim = None;
         if let Some(c) = self.sc.ckpt {
             if self.fault_rng.chance(u32::from(c.shutdown_crash_pct), PCT) {
-                let after = 1 + self.fault_rng.below(STOP_CRASH_SPAN);
+                let bits = 1 + self.fault_rng.below(STOP_CRASH_BITS);
+                let left = u64::from(self.sc.steps).saturating_sub(self.step).max(1);
+                let span = (1u64 << bits).min(left);
+                let after = 1 + self.fault_rng.below(span);
                 self.stop_crash_at = Some(self.step.saturating_add(after));
             }
         }
@@ -1530,7 +1636,14 @@ impl<M: Machine> Runner<M> {
             return Err(self.fail(INV_19, detail));
         }
         self.stats.shutdowns += 1;
-        self.disk.crash(&mut self.fault_rng, &self.sc.crash_profile);
+        // Whatever the scenario's crashes keep, a clean stop keeps what a `Sync` covers and
+        // nothing else: the reopening then proves the machine made it durable.
+        let lose_all = CrashProfile {
+            lose_pct: 100,
+            torn_pct: 0,
+            holes_pct: 0,
+        };
+        self.disk.crash(&mut self.fault_rng, &lose_all);
         self.read_blocks.clear();
         self.reads_in_flight.clear();
         self.machine = None;
@@ -1569,10 +1682,7 @@ impl<M: Machine> Runner<M> {
             let soon = self
                 .step
                 .saturating_add(1 + self.fault_rng.below(u64::from(c.warm_crash_window.max(1))));
-            match self.crash_plan.front_mut() {
-                Some(next) => *next = (*next).min(soon),
-                None => self.crash_plan.push_back(soon),
-            }
+            self.warm_at = Some(soon);
         }
     }
 
@@ -1942,7 +2052,8 @@ impl<M: Machine> Runner<M> {
             .clock_jump()
             .unwrap_or((self.sc.clock_jump, self.sc.clock_jump_max_s));
         // The shutdown that is under way may be interrupted by a crash.
-        let can_crash = self.feeding && !self.stopped;
+        // A shutdown whose `Stopped` is out is completed: no crash takes its place.
+        let can_crash = self.feeding && !self.stopped && !self.stop_done;
         let due = if can_crash { self.due_crash() } else { None };
         if let Some(kind) = due {
             self.crash(kind)?;
@@ -2340,15 +2451,16 @@ impl<M: Machine> Runner<M> {
 
     /// A `Trim`: the segments it covers hold no CKPT stream any more.
     fn forget_ckpt_segs(&mut self, offset: u64, len: u64) {
-        if self.ckpt_segs.is_empty() {
-            return;
-        }
         let seg_len = u64::from(SEG_SIZE);
         let first = offset.saturating_sub(SEG_BASE) / seg_len;
         let last = offset
             .saturating_add(len)
             .saturating_sub(SEG_BASE)
             .div_ceil(seg_len);
+        self.ck.forget_segs(first, last);
+        if self.ckpt_segs.is_empty() {
+            return;
+        }
         self.ckpt_segs.retain(|&seg| seg < first || seg >= last);
     }
 
@@ -4492,6 +4604,220 @@ mod ckpt_tests {
         // A superblock write of the checkpoint alone (no CKPT write) still counts.
         t.on_write(D, WriteKind::Superblock, None);
         assert_eq!(t.point(), Some(CkptPoint::SbWriteInFlight));
+    }
+
+    #[test]
+    fn only_a_completed_shutdown_can_keep_the_latest_cache_value() {
+        for clean in [true, false] {
+            let mut r = runner();
+            let now = r.time();
+            let key = b"cache key".to_vec();
+            let value = 1u64.to_le_bytes().to_vec();
+            let put = Op::Put {
+                class: Class::Cache,
+                key: key.clone(),
+                value: value.clone(),
+                ttl_s: 0,
+            };
+            r.checker.on_request(1, 1, &put, now, Phase::Ready, false);
+            r.checker.on_reply(1, 1, &Response::Ok, now).unwrap();
+            r.mode = Mode::Stopping;
+
+            if clean {
+                r.out.push(Action::Stopped);
+                r.execute(now).unwrap();
+                r.finish_shutdown().unwrap();
+                r.open_machine(true).unwrap();
+            } else {
+                r.crash(CrashKind::Shutdown).unwrap();
+            }
+            let resp = Response::Value(value);
+            let result = r
+                .checker
+                .observe_after_restart(Class::Cache, &key, &resp, now);
+            if clean {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().inv, "INV-4");
+            }
+        }
+    }
+
+    #[test]
+    fn a_queued_request_is_not_delivered_after_shutdown() {
+        let mut r = runner();
+        r.mode = Mode::Stopping;
+        r.feeding = true;
+        r.queue.push(
+            r.now_ns,
+            Ev::Work(WorkItem::Request {
+                conn: 1,
+                req_id: 1,
+                op: Op::Stats,
+                bad: false,
+            }),
+        );
+
+        assert!(r.pop_runnable().is_none());
+    }
+
+    #[test]
+    fn a_crash_due_on_the_stopped_step_does_not_interrupt_shutdown() {
+        struct StopOnTick(Phase);
+
+        impl Machine for StopOnTick {
+            fn handle(&mut self, _now: Time, _ev: Event, _out: &mut Vec<Action>) {}
+
+            fn tick(&mut self, _now: Time, out: &mut Vec<Action>) {
+                self.0 = Phase::Stopped;
+                out.push(Action::Stopped);
+            }
+
+            fn check_invariants(
+                &self,
+                _disk: &dyn emberkv_core::api::DiskView,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn phase(&self) -> Phase {
+                self.0
+            }
+        }
+
+        let sc = scenario("toy").unwrap();
+        let mut r = Runner::new(&sc, 0, |_, _| StopOnTick(Phase::Draining));
+        r.machine = Some(StopOnTick(Phase::Draining));
+        r.mode = Mode::Stopping;
+        r.feeding = true;
+        r.stop_crash_at = Some(1);
+        r.queue.push(r.now_ns, Ev::Wake { at: r.now_ns });
+
+        assert!(r.step_once().unwrap());
+        assert_eq!(r.stats.shutdowns, 1);
+        assert_eq!(r.stats.crash_in_stopping, 0);
+    }
+
+    #[test]
+    fn clean_stop_discards_unsynced_writes_even_if_crashes_keep_them() {
+        let mut r = runner();
+        r.sc.crash_profile = crate::disk::CrashProfile {
+            lose_pct: 0,
+            torn_pct: 0,
+            holes_pct: 0,
+        };
+        let bytes = vec![0x5a; BLOCK as usize];
+        let offset = seg_at(1);
+        let stable = r.disk.submit_write(offset, &bytes).unwrap();
+        r.disk.complete_write(stable);
+        let sync = r.disk.submit_sync();
+        r.disk.complete_sync(sync);
+        let pending_offset = offset + u64::from(BLOCK);
+        let pending = r.disk.submit_write(pending_offset, &bytes).unwrap();
+        r.disk.complete_write(pending);
+
+        r.mode = Mode::Stopping;
+        r.out.push(Action::Stopped);
+        r.execute(r.time()).unwrap();
+        r.finish_shutdown().unwrap();
+
+        assert_eq!(r.disk.read(offset, BLOCK), bytes);
+        assert!(r
+            .disk
+            .read(pending_offset, BLOCK)
+            .iter()
+            .all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn cancelled_checkpoint_is_not_an_aim_point_or_part_of_the_next_checkpoint() {
+        let mut r = runner();
+        r.mode = Mode::Running;
+        let kind = r.classify(seg_at(3), &first_block(Stream::Ckpt));
+        r.ck.on_write(A, kind, Some(3));
+        assert_eq!(r.ck.on_write_done(A), Some(WriteKind::Ckpt));
+        assert_eq!(r.ck.point(), Some(CkptPoint::BetweenWrites));
+
+        r.out.push(Action::Trim {
+            offset: seg_at(3),
+            len: u64::from(SEG_SIZE),
+        });
+        r.execute(r.time()).unwrap();
+        assert_eq!(
+            r.ck.point(),
+            None,
+            "the only segment of the attempt was freed"
+        );
+
+        r.ck.on_write(A, WriteKind::Ckpt, Some(4));
+        let cause = r.ck.on_write_done(A);
+        r.ck.on_sync(B, cause);
+        assert_eq!(r.ck.on_sync_done(B), SyncEnd::Ckpt);
+        r.ck.on_write(C, WriteKind::Superblock, None);
+        let cause = r.ck.on_write_done(C);
+        r.ck.on_sync(D, cause);
+        assert_eq!(r.ck.on_sync_done(D), SyncEnd::Effect { segs: 1 });
+    }
+
+    #[test]
+    fn a_shutdown_that_never_ends_is_no_missing_reply() {
+        let mut r = runner();
+        r.mode = Mode::Stopping;
+        let f = r.no_stopped();
+        assert_eq!(f.violation.inv, SHUTDOWN);
+        let now = r.time();
+        r.checker
+            .on_request(1, 1, &Op::Stats, now, Phase::Ready, false);
+        let f = r.no_stopped();
+        assert_eq!(f.violation.inv, "INV-22");
+        assert!(f.violation.detail.contains("without a reply"));
+    }
+
+    #[test]
+    fn a_clean_restart_keeps_the_aim_of_a_planned_crash_that_is_due() {
+        let mut r = runner();
+        let aim = Aim::At {
+            target: CkptPoint::SyncInFlight,
+            left: 7,
+        };
+        r.plan_aim = Some(aim);
+        r.stop_aim = Some(aim);
+        r.forget_checkpoint();
+        assert_eq!(r.plan_aim, Some(aim));
+        assert_eq!(r.stop_aim, None);
+    }
+
+    #[test]
+    fn the_shutdown_crash_comes_at_any_length_of_a_shutdown() {
+        let mut r = runner();
+        r.sc.steps = 100_000;
+        r.sc.ckpt = Some(crate::scenario::CkptModes {
+            d0_bytes: 48 * 1024,
+            max_interval_s: 1,
+            pages_per_tick: 1,
+            wide_pct: 0,
+            wide_nbuckets: 16_384,
+            aim_pct: 0,
+            aim_wait: 0,
+            shutdowns_min: 0,
+            shutdowns_max: 0,
+            shutdown_crash_pct: 100,
+            warm_crash_pct: 0,
+            warm_crash_window: 30,
+        });
+        let mut after = Vec::new();
+        for _ in 0..400 {
+            r.begin_shutdown().unwrap();
+            after.push(r.stop_crash_at.expect("drawn") - r.step);
+        }
+        assert!(after.iter().all(|&a| a >= 1));
+        let longest = after.iter().max().copied().unwrap_or(0);
+        assert!(longest > 1_000, "the longest was {longest}");
+        assert!(after.iter().filter(|&&a| a <= 48).count() > 100);
+        // Never past the end of the workload.
+        r.sc.steps = 10;
+        r.begin_shutdown().unwrap();
+        assert!(r.stop_crash_at.expect("drawn") <= 10);
     }
 
     // Every point has an index of its own, in the order of `ALL`.
