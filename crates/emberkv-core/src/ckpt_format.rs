@@ -33,7 +33,7 @@ pub(crate) const STATE_LEN: usize = 64;
 // Entry kinds (section 9.1).
 const KIND_MAIN: u8 = 1;
 const KIND_OVERFLOW: u8 = 2;
-const KIND_SEGTAB: u8 = 3;
+pub(crate) const KIND_SEGTAB: u8 = 3;
 const KIND_STATE: u8 = 4;
 const KIND_END: u8 = 5;
 
@@ -351,16 +351,24 @@ pub(crate) fn decode_entry(
     let entry = match kind {
         KIND_MAIN => CkptEntry::MainPage { page: id, body },
         KIND_OVERFLOW => CkptEntry::Overflow { page: id, body },
-        KIND_SEGTAB => CkptEntry::SegTable { chunk: id, body },
+        KIND_SEGTAB => {
+            // Every row is checked here (section 9.3), not only by whoever
+            // reads the rows later.
+            for i in 0..len / SEG_ENTRY_LEN {
+                seg_entry_at(body, i)?;
+            }
+            CkptEntry::SegTable { chunk: id, body }
+        }
         KIND_STATE => CkptEntry::State(decode_state(body)?),
         _ => CkptEntry::End,
     };
     // Every valid length is a multiple of 8, so the padding is empty; the
-    // rounding keeps the rule of section 9.1 if a kind ever gets another length.
-    let end = start
-        .checked_add(ENTRY_HDR as usize)
-        .and_then(|e| e.checked_add(len))
+    // rounding keeps the rule of section 9.1 if a kind ever gets another
+    // length. It rounds the length of the entry, whatever `at` is.
+    let end = (ENTRY_HDR as usize)
+        .checked_add(len)
         .and_then(|e| e.checked_next_multiple_of(WORD_LEN))
+        .and_then(|e| e.checked_add(start))
         .and_then(|e| u32::try_from(e).ok())
         .ok_or(EntryError::TooShort)?;
     Ok(Some((entry, end)))
@@ -416,7 +424,9 @@ pub(crate) fn slot_words(body: &[u8]) -> impl Iterator<Item = u64> + '_ {
 /// Length that the `Write` of a segment with `fill` bytes covers
 /// (`formats.md` section 9.1), for the writer and the tests.
 pub(crate) fn write_len(fill: u32) -> u32 {
-    fill.saturating_add(ENTRY_HDR)
+    // Clamp first: for a fill near u32::MAX the rounding would overflow.
+    fill.min(crate::consts::SEG_SIZE)
+        .saturating_add(ENTRY_HDR)
         .next_multiple_of(BLOCK)
         .min(crate::consts::SEG_SIZE)
 }
@@ -1097,5 +1107,41 @@ mod tests {
             slot_words(&[1, 0, 0, 0, 0, 0, 0, 0, 9, 9]).collect::<Vec<_>>(),
             [1]
         );
+    }
+
+    #[test]
+    fn review_decode_checks_every_table_row() {
+        for (offset, bad, error) in [
+            (4, 5, EntryError::BadValue),
+            (5, 7, EntryError::BadValue),
+            (6, 1, EntryError::BadReserved),
+            (7, 1, EntryError::BadReserved),
+        ] {
+            let mut rows = SEGTAB_ENTRY[16..].to_vec();
+            rows[32 + offset] = bad;
+            let entry = with_crc(3, [0; 3], 64, 0, &rows);
+            assert_eq!(seg_entry_at(&rows, 1), Err(error));
+            assert_eq!(decode_entry(&entry, 0), Err(error));
+        }
+    }
+
+    #[test]
+    fn review_write_len_is_total_over_u32() {
+        // A fill past the segment is clamped before it is rounded.
+        for fill in [1_048_577, 4_000_000_000, u32::MAX - 4095, u32::MAX] {
+            assert_eq!(write_len(fill), crate::consts::SEG_SIZE, "{fill}");
+        }
+    }
+
+    #[test]
+    fn review_entry_length_is_independent_of_prefix() {
+        for at in 1..8 {
+            let mut image = vec![0xff; at];
+            image.extend_from_slice(&END_ENTRY);
+            assert_eq!(
+                decode_entry(&image, at as u32),
+                Ok(Some((CkptEntry::End, image.len() as u32)))
+            );
+        }
     }
 }

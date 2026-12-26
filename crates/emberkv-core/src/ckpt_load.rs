@@ -12,16 +12,18 @@
 //!
 //! `add` validates the whole segment first and applies it second, so an `Err`
 //! changes nothing and the same segment can be given again after a re-read.
-//! One exception that a real index never reaches: when `import_page` drops a
-//! slot because the overflow area is at its limit (`OVF_BUCKETS_MAX`,
-//! 2^32 - 1 buckets), a durable slot would be lost. The page has been applied
-//! by then, so the loader is marked broken and every later `add` is `Err`.
+//! That includes the demand for overflow buckets: it is counted before any
+//! page is imported, so a page that would lose a slot to the limit of the
+//! overflow area (`OVF_BUCKETS_MAX`, 2^32 - 1 buckets) is refused whole.
+//! `broken` stays only as a guard for an import that disagrees with that
+//! count, which a correct `import_page` never does.
 
 // The recovery (T-6.3 B) is the caller of this file.
 #![allow(dead_code)]
 
 use crate::ckpt_format::{
-    decode_entry, seg_entry_at, slot_words, CkptEntry, CkptState, SegEntry, SEG_ENTRY_LEN,
+    decode_entry, seg_entry_at, slot_words, CkptEntry, CkptState, EntryError, SegEntry, ENTRY_HDR,
+    KIND_SEGTAB, SEG_ENTRY_LEN,
 };
 use crate::consts::{BUCKETS_PER_PAGE, OFF_BITS, SEG_HDR, SEG_ID_BITS, SEG_SIZE};
 use crate::index::{Index, PAGE_WORDS};
@@ -74,28 +76,47 @@ enum Phase {
 }
 
 /// A main page read, waiting for the overflow entries that may follow it.
-#[derive(Debug, Clone)]
+/// Only the counts: the words are in `Cur` (this segment) and `PendData`
+/// (earlier segments), so a copy of the progress costs nothing.
+#[derive(Debug, Clone, Copy)]
 struct Pending {
     page: u32,
-    words: Box<[u64; PAGE_WORDS]>,
     /// Sum of word 7 of its buckets: the overflow words that must follow.
     want: u64,
-    ovf: Vec<u64>,
+    /// Overflow words read so far.
+    have: u64,
     /// Non-zero slot words of the page, main and overflow.
     slots: u64,
+}
+
+/// The words of the pending page that earlier segments brought.
+#[derive(Debug)]
+struct PendData {
+    words: Box<[u64; PAGE_WORDS]>,
+    ovf: Vec<u64>,
+}
+
+/// The words of the pending page that the segment being walked brings: the
+/// page itself when it starts here, and the overflow words read in it.
+#[derive(Debug, Default)]
+struct Cur {
+    words: Option<Box<[u64; PAGE_WORDS]>>,
+    ovf: Vec<u64>,
 }
 
 /// A complete page, ready for `import_page`.
 #[derive(Debug)]
 struct Import {
     page: u32,
-    words: Box<[u64; PAGE_WORDS]>,
+    /// `None`: the page came with an earlier segment, see `CkptLoad::pend`;
+    /// `ovf` is then the rest of its overflow words.
+    words: Option<Box<[u64; PAGE_WORDS]>>,
     ovf: Vec<u64>,
     slots: u64,
 }
 
 /// What a walk changes in the reader, kept apart until the segment is valid.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Progress {
     phase: Phase,
     /// Number of kind 1 entries so far: the page expected next.
@@ -118,6 +139,8 @@ struct Progress {
 #[derive(Debug)]
 struct Plan {
     prog: Progress,
+    /// Words of the page that is still pending at the end of the segment.
+    cur: Cur,
     imports: Vec<Import>,
     entries: Vec<SegEntry>,
     /// `None` after the end entry.
@@ -137,6 +160,16 @@ pub(crate) struct CkptLoad {
     cur: SegId,
     index: Index,
     prog: Progress,
+    /// Words of the pending page, if `prog.pending` is set.
+    pend: Option<PendData>,
+    /// Most overflow buckets the index can hand out (`OVF_BUCKETS_MAX` of
+    /// `index.rs`, which is private; lowered by tests only).
+    ovf_limit: u64,
+    /// Overflow buckets that the pages imported so far use.
+    ovf_buckets: u64,
+    /// Most overflow words a checkpoint of this file can hold: the count of
+    /// the state entry is 32 bits, and they must fit in the CKPT segments.
+    ovf_cap: u64,
     table: Vec<SegEntry>,
     chain: Vec<SegId>,
     max_seg_seq: u64,
@@ -167,41 +200,74 @@ fn check_slot(w: u64, ssd_segs: u32) -> Result<(), &'static str> {
     }
 }
 
+/// The reason `decode_entry` refused the entry at `at`. A bad row of a table
+/// chunk (the decoder checks every row) is named by its number in the chunk.
+fn entry_error(image: &[u8], at: u32, e: EntryError) -> String {
+    let row = (|| {
+        if !matches!(e, EntryError::BadValue | EntryError::BadReserved) {
+            return None;
+        }
+        let from = at as usize;
+        let head = image.get(from..from.checked_add(ENTRY_HDR as usize)?)?;
+        if head[0] != KIND_SEGTAB {
+            return None;
+        }
+        let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        let body = image.get(from + ENTRY_HDR as usize..)?.get(..len)?;
+        (0..len / SEG_ENTRY_LEN).find(|&i| seg_entry_at(body, i).is_err())
+    })();
+    match row {
+        Some(i) => format!("table entry {i}: {e:?}"),
+        None => format!("entry: {e:?}"),
+    }
+}
+
 /// Move the pending page, if any, to `imports` once its overflow is whole.
-fn flush(p: &mut Progress, imports: &mut Vec<Import>) -> Result<(), String> {
+fn flush(p: &mut Progress, cur: &mut Cur, imports: &mut Vec<Import>) -> Result<(), String> {
     let Some(pd) = p.pending.take() else {
         return Ok(());
     };
-    if pd.ovf.len() as u64 != pd.want {
+    if pd.have != pd.want {
         return Err(format!(
             "page {} has {} overflow slots, its buckets count {}",
-            pd.page,
-            pd.ovf.len(),
-            pd.want
+            pd.page, pd.have, pd.want
         ));
     }
     imports.push(Import {
         page: pd.page,
-        words: pd.words,
-        ovf: pd.ovf,
+        words: cur.words.take(),
+        ovf: core::mem::take(&mut cur.ovf),
         slots: pd.slots,
     });
     Ok(())
 }
 
 impl CkptLoad {
-    /// None when `sb` has no checkpoint. `seg()` is then `ckpt_first_seg`,
-    /// which the caller must find below `ssd_segs` before it reads it.
-    pub(crate) fn new(sb: &Superblock) -> Option<CkptLoad> {
-        let first = sb.ckpt_first_seg?;
+    /// `Ok(None)` when `sb` has no checkpoint. `Err` when its pointer
+    /// `ckpt_first_seg` is outside the file: nothing is read then.
+    /// `nbuckets` of a superblock is not bounded here (open NOTE of T-6.3 A).
+    pub(crate) fn new(sb: &Superblock) -> Result<Option<CkptLoad>, String> {
+        let Some(first) = sb.ckpt_first_seg else {
+            return Ok(None);
+        };
+        if first.0 >= sb.ssd_segs {
+            return Err(format!(
+                "ckpt_first_seg {} is past the last segment ({} segments)",
+                first.0, sb.ssd_segs
+            ));
+        }
         let nbuckets = sb.nbuckets.max(1);
-        Some(CkptLoad {
+        Ok(Some(CkptLoad {
             ssd_segs: sb.ssd_segs,
             nbuckets,
             store_id: short_store_id(sb),
             ckpt_lsn: sb.ckpt_lsn,
             cur: first,
             index: Index::new(nbuckets),
+            pend: None,
+            ovf_limit: u64::from(u32::MAX),
+            ovf_buckets: 0,
+            ovf_cap: (u64::from(sb.ssd_segs) * u64::from(SEG_SIZE) / 8).min(u64::from(u32::MAX)),
             prog: Progress {
                 phase: Phase::Pages,
                 next_page: 0,
@@ -217,7 +283,7 @@ impl CkptLoad {
             chain: Vec::new(),
             max_seg_seq: 0,
             broken: None,
-        })
+        }))
     }
 
     /// The segment to read next.
@@ -237,13 +303,38 @@ impl CkptLoad {
         }
         let plan = self.walk(image)?;
 
+        // The overflow buckets that the pages need, counted before anything
+        // changes: a page that would lose a slot is refused whole.
+        let demands: Vec<u64> = plan.imports.iter().map(|im| self.demand(im)).collect();
+        let need = demands
+            .iter()
+            .fold(self.ovf_buckets, |a, &d| a.saturating_add(d));
+        if need > self.ovf_limit {
+            return Err(format!(
+                "segment {}: overflow area full ({need} overflow buckets needed, {} fit)",
+                self.cur.0, self.ovf_limit
+            ));
+        }
+
         self.prog = plan.prog;
         self.table.extend(plan.entries);
         self.chain.push(self.cur);
         self.max_seg_seq = self.max_seg_seq.max(plan.seg_seq);
-        for im in plan.imports {
+        let mut cur = plan.cur;
+        for (im, demand) in plan.imports.into_iter().zip(demands) {
+            let (words, ovf) = match im.words {
+                Some(w) => (w, im.ovf),
+                None => {
+                    let Some(mut pd) = self.pend.take() else {
+                        return Err(self.break_with("a carried page has no words".to_string()));
+                    };
+                    pd.ovf.extend_from_slice(&im.ovf);
+                    (pd.words, pd.ovf)
+                }
+            };
+            self.ovf_buckets += demand;
             let before = self.index.used_slots();
-            self.index.import_page(im.page, &im.words, &im.ovf);
+            self.index.import_page(im.page, &words, &ovf);
             let got = self.index.used_slots().saturating_sub(before);
             if got != im.slots {
                 return Err(self.break_with(format!(
@@ -251,6 +342,17 @@ impl CkptLoad {
                     im.page, got, im.slots
                 )));
             }
+        }
+        // What is left of the pending page waits for the next segment.
+        match (cur.words.take(), self.pend.as_mut()) {
+            (Some(words), _) => {
+                self.pend = Some(PendData {
+                    words,
+                    ovf: core::mem::take(&mut cur.ovf),
+                });
+            }
+            (None, Some(pd)) => pd.ovf.append(&mut cur.ovf),
+            (None, None) => {}
         }
         match plan.next {
             Some(next) => {
@@ -268,6 +370,25 @@ impl CkptLoad {
                 Ok(LoadStep::Done)
             }
         }
+    }
+
+    /// Overflow buckets that `import_page` takes for `im`: 7 slots each, per
+    /// bucket chain, zero words skipped. The index is fresh for every page
+    /// (pages come once, in order), so nothing is on its free list.
+    fn demand(&self, im: &Import) -> u64 {
+        let (words, head): (&[u64; PAGE_WORDS], &[u64]) = match (&im.words, &self.pend) {
+            (Some(w), _) => (w, &[]),
+            (None, Some(pd)) => (&pd.words, &pd.ovf),
+            (None, None) => return 0,
+        };
+        let mut ovf = head.iter().chain(im.ovf.iter());
+        let mut need = 0u64;
+        for b in words.as_chunks::<BUCKET_WORDS>().0 {
+            let count = usize::try_from(b[COUNT_WORD]).unwrap_or(usize::MAX);
+            let used = ovf.by_ref().take(count).filter(|&&w| w != 0).count() as u64;
+            need += used.div_ceil(COUNT_WORD as u64);
+        }
+        need
     }
 
     /// After `Done`. Calling it before is a programmer error (panic).
@@ -321,21 +442,31 @@ impl CkptLoad {
                 h.chain_seq
             )));
         }
+        // The writer opens the segments of a checkpoint in turn, so seg_seq
+        // grows along the chain (not necessarily by 1). An older image of a
+        // middle segment would go backwards.
+        if !self.chain.is_empty() && h.seg_seq <= self.max_seg_seq {
+            return Err(at_seg(&format!(
+                "seg_seq {} does not grow, the segment before has {}",
+                h.seg_seq, self.max_seg_seq
+            )));
+        }
 
-        let mut p = self.prog.clone();
+        let mut p = self.prog;
+        let mut cur = Cur::default();
         let mut imports = Vec::new();
         let mut entries = Vec::new();
         let mut at = SEG_HDR;
         loop {
             let decoded = decode_entry(image, at)
-                .map_err(|e| at_seg(&format!("offset {at}: entry: {e:?}")))?;
+                .map_err(|e| at_seg(&format!("offset {at}: {}", entry_error(image, at, e))))?;
             let Some((entry, end)) = decoded else {
                 break;
             };
             if p.phase == Phase::Done {
                 return Err(at_seg(&format!("offset {at}: data after the end entry")));
             }
-            self.step(&mut p, entry, &mut imports, &mut entries)
+            self.step(&mut p, &mut cur, entry, &mut imports, &mut entries)
                 .map_err(|m| at_seg(&format!("offset {at}: {m}")))?;
             at = end;
         }
@@ -356,6 +487,7 @@ impl CkptLoad {
         };
         Ok(Plan {
             prog: p,
+            cur,
             imports,
             entries,
             next,
@@ -367,6 +499,7 @@ impl CkptLoad {
     fn step(
         &self,
         p: &mut Progress,
+        cur: &mut Cur,
         entry: CkptEntry<'_>,
         imports: &mut Vec<Import>,
         entries: &mut Vec<SegEntry>,
@@ -377,7 +510,7 @@ impl CkptLoad {
                 if p.phase != Phase::Pages {
                     return Err("a page after the table".to_string());
                 }
-                flush(p, imports)?;
+                flush(p, cur, imports)?;
                 if page != p.next_page {
                     return Err(format!("page {page} where page {} is next", p.next_page));
                 }
@@ -407,15 +540,21 @@ impl CkptLoad {
                     }
                     want = want.saturating_add(b[COUNT_WORD]);
                 }
+                if p.ovf_total.saturating_add(want) > self.ovf_cap {
+                    return Err(format!(
+                        "page {page}: its buckets count {want} overflow slots, more than the checkpoint can hold"
+                    ));
+                }
                 p.slots = p.slots.saturating_add(slots);
                 p.next_page += 1;
                 p.pending = Some(Pending {
                     page,
-                    words,
                     want,
-                    ovf: Vec::new(),
+                    have: 0,
                     slots,
                 });
+                cur.words = Some(words);
+                cur.ovf.clear();
             }
             CkptEntry::Overflow { page, body } => {
                 if p.phase != Phase::Pages {
@@ -431,7 +570,7 @@ impl CkptLoad {
                     ));
                 }
                 let n = (body.len() / 8) as u64;
-                if (pd.ovf.len() as u64).saturating_add(n) > pd.want {
+                if pd.have.saturating_add(n) > pd.want {
                     return Err(format!(
                         "more overflow slots of page {page} than its buckets count ({})",
                         pd.want
@@ -443,8 +582,9 @@ impl CkptLoad {
                         check_slot(w, self.ssd_segs).map_err(|m| format!("{m} (page {page})"))?;
                         slots += 1;
                     }
-                    pd.ovf.push(w);
+                    cur.ovf.push(w);
                 }
+                pd.have += n;
                 pd.slots += slots;
                 p.slots = p.slots.saturating_add(slots);
                 p.ovf_total = p.ovf_total.saturating_add(n);
@@ -458,7 +598,7 @@ impl CkptLoad {
                                 p.next_page
                             ));
                         }
-                        flush(p, imports)?;
+                        flush(p, cur, imports)?;
                         p.phase = Phase::Table;
                     }
                     Phase::Table => {}
@@ -505,13 +645,18 @@ impl CkptLoad {
                                 p.next_page
                             ));
                         }
-                        flush(p, imports)?;
+                        flush(p, cur, imports)?;
                     }
                     Phase::Table => {}
                     _ => return Err("a second state entry".to_string()),
                 }
-                if s.replay_off > SEG_SIZE {
-                    return Err(format!("replay_off {} is past the segment", s.replay_off));
+                // A full tail moves the replay point to offset 64 of the next
+                // segment (architecture.md 12.3 step 2), so SEG_SIZE is out too.
+                if s.replay_off >= SEG_SIZE {
+                    return Err(format!(
+                        "replay_off {} is not inside the segment",
+                        s.replay_off
+                    ));
                 }
                 p.state = Some(s);
                 p.phase = Phase::State;
@@ -559,6 +704,7 @@ impl CkptLoad {
     /// Test hook: cap the overflow area of the index being built.
     pub(crate) fn limit_overflow_for_test(&mut self, n: u32) {
         self.index.limit_overflow_for_test(n);
+        self.ovf_limit = u64::from(n);
     }
 }
 
@@ -830,7 +976,7 @@ mod tests {
 
     /// Feed a whole chain; the reader must ask for the segments in order.
     fn load_all(sb: &Superblock, b: &Built) -> Loaded {
-        let mut ld = CkptLoad::new(sb).expect("checkpoint");
+        let mut ld = CkptLoad::new(sb).unwrap().expect("checkpoint");
         for (i, img) in b.imgs.iter().enumerate() {
             assert_eq!(ld.seg(), b.ids[i]);
             let step = ld.add(img).expect("valid segment");
@@ -876,7 +1022,7 @@ mod tests {
     /// before it), changes nothing, and then takes the good chain to the same
     /// result as a reader that never saw `bad`. Returns the reason.
     fn refused(sb: &Superblock, good: &Built, k: usize, bad: &[u8]) -> String {
-        let mut ld = CkptLoad::new(sb).expect("checkpoint");
+        let mut ld = CkptLoad::new(sb).unwrap().expect("checkpoint");
         for img in &good.imgs[..k] {
             assert!(matches!(ld.add(img), Ok(LoadStep::More(_))));
         }
@@ -1206,7 +1352,7 @@ mod tests {
     fn counts_that_differ_from_the_state_entry_are_refused() {
         let f = default_fix();
         type Edit = fn(&mut CkptState);
-        let edits: [(&str, Edit); 10] = [
+        let edits: [(&str, Edit); 11] = [
             ("pages", |s| s.n_main_pages += 1),
             ("pages", |s| s.n_main_pages -= 1),
             ("overflow slots", |s| s.n_overflow_slots += 1),
@@ -1217,6 +1363,8 @@ mod tests {
             ("replay_seg", |s| s.replay_seg = SegId(SSD_SEGS)),
             ("replay_seg", |s| s.replay_seg = SegId(u32::MAX)),
             ("replay_off", |s| s.replay_off = SEG_SIZE + 8),
+            // The writer moves a full tail to the next segment (section 12.3).
+            ("replay_off", |s| s.replay_off = SEG_SIZE),
         ];
         for (what, edit) in edits {
             let mut state = f.state;
@@ -1233,7 +1381,7 @@ mod tests {
         let good = pack(&entries(&f), &[]);
         let mut sb = sb_for(&f);
         sb.ckpt_lsn += 1;
-        let mut ld = CkptLoad::new(&sb).expect("checkpoint");
+        let mut ld = CkptLoad::new(&sb).unwrap().expect("checkpoint");
         assert!(ld.add(&good.imgs[0]).is_err());
     }
 
@@ -1305,7 +1453,7 @@ mod tests {
         let good = pack(&entries(&f), &[6]);
         let mut a = good.imgs[0].clone();
         rewrite_header(&mut a, |h| h.next_seg = Some(h.seg_id));
-        let mut ld = CkptLoad::new(&sb).expect("checkpoint");
+        let mut ld = CkptLoad::new(&sb).unwrap().expect("checkpoint");
         assert_eq!(ld.add(&a), Ok(LoadStep::More(SegId(IDS[0]))));
         let err = ld.add(&a).expect_err("loop");
         assert!(err.contains("chain_seq 1 where 2"), "{err}");
@@ -1319,7 +1467,7 @@ mod tests {
         let a = two.imgs[0].clone();
         let mut b = two.imgs[1].clone();
         rewrite_header(&mut b, |h| h.next_seg = Some(SegId(IDS[0])));
-        let mut ld = CkptLoad::new(&sb).expect("checkpoint");
+        let mut ld = CkptLoad::new(&sb).unwrap().expect("checkpoint");
         assert_eq!(ld.add(&a), Ok(LoadStep::More(SegId(IDS[1]))));
         assert_eq!(ld.add(&b), Ok(LoadStep::More(SegId(IDS[0]))));
         let err = ld.add(&a).expect_err("loop");
@@ -1418,18 +1566,19 @@ mod tests {
 
     #[test]
     fn a_dropped_slot_is_never_accepted() {
-        // The overflow area is at its limit: `import_page` drops the slot in
-        // the overflow bucket. That is lost data, so the load fails, and the
-        // loader stays failed because the page was already applied.
+        // The overflow area is at its limit: `import_page` would drop the slot
+        // in the overflow bucket. That is lost data, so the load fails. The
+        // demand is checked before anything is applied, so the loader is
+        // unchanged and the same image fails the same way again.
         let f = fixture(64, &[(4, 8)], 1);
         let good = pack(&entries(&f), &[]);
-        let mut ld = CkptLoad::new(&sb_for(&f)).expect("checkpoint");
+        let mut ld = CkptLoad::new(&sb_for(&f)).unwrap().expect("checkpoint");
         ld.limit_overflow_for_test(0);
         let err = ld.add(&good.imgs[0]).expect_err("slot dropped");
         assert!(err.contains("overflow area full"), "{err}");
-        assert!(ld.add(&good.imgs[0]).is_err());
+        assert_eq!(ld.add(&good.imgs[0]), Err(err));
         // With room for one overflow bucket the same chain loads.
-        let mut ld = CkptLoad::new(&sb_for(&f)).expect("checkpoint");
+        let mut ld = CkptLoad::new(&sb_for(&f)).unwrap().expect("checkpoint");
         ld.limit_overflow_for_test(1);
         assert_eq!(ld.add(&good.imgs[0]), Ok(LoadStep::Done));
     }
@@ -1489,7 +1638,7 @@ mod tests {
             // The header, then each entry up to the end of the last one.
             for at in 0..good.fills[k] as usize {
                 for bit in 0..8 {
-                    let mut ld = CkptLoad::new(&sb).expect("checkpoint");
+                    let mut ld = CkptLoad::new(&sb).unwrap().expect("checkpoint");
                     for img in &good.imgs[..k] {
                         ld.add(img).expect("good segment");
                     }
@@ -1587,12 +1736,12 @@ mod tests {
     fn nothing_after_done_and_no_load_without_a_pointer() {
         let f = default_fix();
         let good = pack(&entries(&f), &[]);
-        let mut ld = CkptLoad::new(&sb_for(&f)).expect("checkpoint");
+        let mut ld = CkptLoad::new(&sb_for(&f)).unwrap().expect("checkpoint");
         assert_eq!(ld.add(&good.imgs[0]), Ok(LoadStep::Done));
         assert!(ld.add(&good.imgs[0]).is_err());
         let mut sb = sb_for(&f);
         sb.ckpt_first_seg = None;
-        assert!(CkptLoad::new(&sb).is_none());
+        assert!(CkptLoad::new(&sb).unwrap().is_none());
     }
 
     #[test]
@@ -1610,7 +1759,7 @@ mod tests {
             if round % 5 == 0 {
                 sb.ssd_segs = 1 + rng.below(5000) as u32;
             }
-            let Some(mut ld) = CkptLoad::new(&sb) else {
+            let Some(mut ld) = CkptLoad::new(&sb).unwrap() else {
                 continue;
             };
             for k in 0..6 {
@@ -1644,6 +1793,143 @@ mod tests {
                     Err(m) => assert!(!m.is_empty()),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn review_stale_middle_segment_cannot_erase_a_durable_slot() {
+        // 254 pages fit in each of the first two segments. Only the current
+        // checkpoint has a durable key on page 300, before the replay point.
+        let nb = 509 * 64;
+        let mut old = fixture(nb, &[], 1);
+        old.state.ckpt_lsn -= 1;
+        old.state.replay_off = 4096;
+        let mut new = fixture(nb, &[], 1);
+        let p = probe(nb, 300 * 64, 42, Class::Durable);
+        new.ix
+            .insert(p, Addr::new(SegId(1), 4096).unwrap(), 0, 0)
+            .unwrap();
+        new.state.replay_off = 8192;
+        new.table[0].fill = 8192;
+        let build = |f: &mut Fix, start: u64| {
+            f.state.next_seg_seq = start + 3;
+            let mut b = pack(&entries(f), &[]);
+            assert_eq!(b.imgs.len(), 3);
+            for (i, img) in b.imgs.iter_mut().enumerate() {
+                rewrite_header(img, |h| {
+                    h.seg_seq = start + i as u64;
+                    h.epoch = f.state.epoch;
+                });
+            }
+            b
+        };
+        let previous = build(&mut old, 80);
+        let current = build(&mut new, 100);
+        let sb = sb_for(&new);
+        assert_eq!(load_all(&sb, &current).index.used_slots(), 1);
+        let mut ld = CkptLoad::new(&sb).unwrap().expect("checkpoint");
+        assert_eq!(ld.add(&current.imgs[0]), Ok(LoadStep::More(current.ids[1])));
+        // Same store, epoch, segment id, chain position, successor and page range.
+        if ld.add(&previous.imgs[1]).is_err() {
+            assert_eq!(ld.add(&current.imgs[1]), Ok(LoadStep::More(current.ids[2])));
+        }
+        assert_eq!(ld.add(&current.imgs[2]), Ok(LoadStep::Done));
+        assert_eq!(ld.finish().index.candidates(p).iter().count(), 1);
+    }
+
+    #[test]
+    fn review_dropped_slot_allows_a_correct_reread() {
+        // Same pointer, geometry and capacity for both reads.
+        let bad = fixture(64, &[(4, 15)], 1);
+        let good = fixture(64, &[(4, 8)], 1);
+        let mut ld = CkptLoad::new(&sb_for(&good)).unwrap().expect("checkpoint");
+        ld.limit_overflow_for_test(1);
+        assert!(ld.add(&pack(&entries(&bad), &[]).imgs[0]).is_err());
+        assert_eq!(
+            ld.add(&pack(&entries(&good), &[]).imgs[0]),
+            Ok(LoadStep::Done)
+        );
+        let loaded = ld.finish();
+        assert_eq!(loaded.index.used_slots(), 8);
+        assert_eq!(loaded.index.overflow_slots(), 1);
+        assert_eq!(loaded.chain, [SegId(IDS[0])]);
+        assert_eq!(loaded.table, good.table);
+    }
+
+    #[test]
+    fn review_out_of_file_first_segment_is_refused() {
+        let f = fixture(64, &[], 1);
+        let mut sb = sb_for(&f);
+        sb.ckpt_first_seg = Some(SegId(SSD_SEGS));
+        let err = CkptLoad::new(&sb).expect_err("pointer outside the file");
+        assert!(err.contains("ckpt_first_seg"), "{err}");
+        // The last segment of the file is still fine.
+        sb.ckpt_first_seg = Some(SegId(SSD_SEGS - 1));
+        assert!(CkptLoad::new(&sb).unwrap().is_some());
+    }
+
+    #[test]
+    fn review_zero_header_ends_segment_even_with_old_bytes_later() {
+        let f = default_fix();
+        let mut b = pack(&entries(&f), &[2]);
+        let written = crate::ckpt_format::write_len(b.fills[0]) as usize;
+        assert!(written < SEG_SIZE as usize);
+        b.imgs[0][written..].fill(0x5a);
+        let got = load_all(&sb_for(&f), &b);
+        assert_eq!(pages_of(&got.index), pages_of(&f.ix));
+    }
+    #[test]
+    fn review_seg_seq_must_grow_along_the_chain() {
+        let f = fixture(64, &[(9, 8300)], 2);
+        let good = pack(&entries(&f), &[2]);
+        assert_eq!(good.imgs.len(), 2);
+        let sb = sb_for(&f);
+        // Equal and smaller than the segment before are refused, a gap is not.
+        for seq in [SEQ0, SEQ0 - 1, 0] {
+            let mut bad = good.imgs[1].clone();
+            rewrite_header(&mut bad, |h| h.seg_seq = seq);
+            let m = refused(&sb, &good, 1, &bad);
+            assert!(m.contains("seg_seq"), "{m}");
+        }
+        let mut gap = good.imgs.clone();
+        rewrite_header(&mut gap[1], |h| h.seg_seq = SEQ0 + 50);
+        let mut ld = CkptLoad::new(&sb).unwrap().expect("checkpoint");
+        assert!(ld.add(&gap[0]).is_ok());
+        assert_eq!(ld.add(&gap[1]), Ok(LoadStep::Done));
+        assert_eq!(ld.finish().max_seg_seq, SEQ0 + 50);
+    }
+
+    #[test]
+    fn review_overflow_demand_is_checked_before_the_page_is_applied() {
+        // 8293 overflow slots are 1185 overflow buckets; the page is split
+        // over two segments, so the demand is known in the second one.
+        let f = fixture(64, &[(9, 8300)], 2);
+        let good = pack(&entries(&f), &[2]);
+        let mut ld = CkptLoad::new(&sb_for(&f)).unwrap().expect("checkpoint");
+        ld.limit_overflow_for_test(1000);
+        assert!(ld.add(&good.imgs[0]).is_ok());
+        let err = ld.add(&good.imgs[1]).expect_err("area too small");
+        assert!(err.contains("overflow area full"), "{err}");
+        assert_eq!(ld.seg(), good.ids[1]);
+        ld.limit_overflow_for_test(1185);
+        assert_eq!(ld.add(&good.imgs[1]), Ok(LoadStep::Done));
+        let got = ld.finish();
+        assert_eq!(got.index.used_slots(), 8300);
+        assert_eq!(pages_of(&got.index), pages_of(&f.ix));
+    }
+
+    #[test]
+    fn review_an_impossible_overflow_count_is_refused_at_the_page() {
+        let f = default_fix();
+        let cap = u64::from(SSD_SEGS) * u64::from(SEG_SIZE) / 8;
+        for count in [cap + 1, u64::from(u32::MAX) + 1, u64::MAX] {
+            let e = entries_with(&f, &f.table, &f.state, |page, words, _| {
+                if page == 1 {
+                    words[3 * 8 + 7] = count;
+                }
+            });
+            let m = refused_entries(&f, &e);
+            assert!(m.contains("can hold"), "{count}: {m}");
         }
     }
 }
