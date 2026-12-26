@@ -88,6 +88,10 @@ stats_fields! {
     ram_to_ssd,
     /// Cache segments given back because all their records had expired.
     cseg_freed_expired,
+    /// Cache segments given back for lack of space.
+    cseg_freed_evicted,
+    /// Bytes of records copied to another cache segment when theirs was evicted.
+    cseg_reinsert_bytes,
     /// D0 commits submitted.
     commits,
     /// Records in those commits.
@@ -136,9 +140,9 @@ impl Stats {
 mod tests {
     use super::*;
 
-    /// Names of the table in `docs/architecture.md` section 19 up to T-5.3,
+    /// Names of the table in `docs/architecture.md` section 19 up to T-5.4,
     /// in table order, written out by hand.
-    const NAMES: [&str; 43] = [
+    const NAMES: [&str; 45] = [
         "get_cache",
         "get_durable",
         "put_cache",
@@ -168,6 +172,8 @@ mod tests {
         "ram_to_hot",
         "ram_to_ssd",
         "cseg_freed_expired",
+        "cseg_freed_evicted",
+        "cseg_reinsert_bytes",
         "commits",
         "commit_records",
         "commit_pad_bytes",
@@ -222,20 +228,22 @@ mod tests {
             ram_to_hot: 27,
             ram_to_ssd: 28,
             cseg_freed_expired: 29,
-            commits: 30,
-            commit_records: 31,
-            commit_pad_bytes: 32,
-            ssd_reads_get: 33,
-            ssd_reads_verify: 34,
-            ssd_reads_bg: 35,
-            read_retries: 36,
-            err_corrupt: 37,
-            err_read: 38,
-            index_used_slots: 39,
-            index_overflow_buckets: 40,
-            index_bytes: 41,
-            recover_replayed: 42,
-            recover_verify_reads: 43,
+            cseg_freed_evicted: 30,
+            cseg_reinsert_bytes: 31,
+            commits: 32,
+            commit_records: 33,
+            commit_pad_bytes: 34,
+            ssd_reads_get: 35,
+            ssd_reads_verify: 36,
+            ssd_reads_bg: 37,
+            read_retries: 38,
+            err_corrupt: 39,
+            err_read: 40,
+            index_used_slots: 41,
+            index_overflow_buckets: 42,
+            index_bytes: 43,
+            recover_replayed: 44,
+            recover_verify_reads: 45,
         };
         let text = s.render();
         assert!(text.ends_with('\n'));

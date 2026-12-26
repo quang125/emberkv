@@ -239,12 +239,12 @@ fn ac2_ac3_short_ttl_no_expiry_and_cold_freq0() {
     );
 }
 
-// Acceptance 5: SSD with free segments <= RESERVE_PUT drops admitted records with
+// Acceptance 5: SSD with free segments <= RESERVE_CACHE drops admitted records with
 // ram_drop_no_space without stalling commands.
 #[test]
-fn ac5_small_ssd_at_reserve_put_drops_with_no_space() {
-    // 11 SSD segments: D0 reserves 1 (leaves 10 == RESERVE_PUT), so C streams get none.
-    let mut h = open(11, false);
+fn ac5_small_ssd_at_reserve_cache_drops_with_no_space() {
+    // 15 SSD segments: D0 reserves 1 (leaves 14 == RESERVE_CACHE), so C streams get none.
+    let mut h = open(15, false);
     let mut id = 1;
     let mut next = 0;
 

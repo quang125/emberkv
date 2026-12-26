@@ -166,7 +166,8 @@ fn check_pending_slots(shard: &Shard) -> Result<(), String> {
 }
 
 /// INV-16: every SSD segment in use was taken while the free segments were
-/// above the reserve of its stream.
+/// above the reserve of its stream, and that of a cache stream is at least
+/// `RESERVE_CACHE`, which is constant until stage 6.
 fn check_reserves(shard: &Shard) -> Result<(), String> {
     for seg in shard.segs.ssd_ids_in_use() {
         let Some(meta) = shard.segs.meta(seg) else {
@@ -176,6 +177,15 @@ fn check_reserves(shard: &Shard) -> Result<(), String> {
             return Err(format!(
                 "INV-16: segment {} of stream {:?} was allocated with {} free, its reserve is {}",
                 seg.0, meta.stream, meta.free_at_alloc, meta.reserve_at_alloc
+            ));
+        }
+        // A stream that took a segment below its own level passes the check
+        // above when the lower level was the one recorded.
+        let level = shard.segs.reserve_cache();
+        if matches!(meta.stream, Stream::C(_)) && meta.reserve_at_alloc < level {
+            return Err(format!(
+                "INV-16: segment {} of stream {:?} was allocated with a reserve of {}, below {level}",
+                seg.0, meta.stream, meta.reserve_at_alloc
             ));
         }
     }

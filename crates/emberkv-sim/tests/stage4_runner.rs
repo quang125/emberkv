@@ -44,15 +44,19 @@ fn cold_read_is_the_default_scenario() {
 //
 // Taken again with T-5.3, which adds the STATS line `cseg_freed_expired`. Without that
 // line STATS gives the digests of T-5.2 for all six: no cache segment expires in them.
+//
+// Taken again with T-5.4, which adds the STATS lines `cseg_freed_evicted` and
+// `cseg_reinsert_bytes`. Without these two lines STATS gives the digests of T-5.3 for all
+// six: the new level of the cache streams and eviction change nothing in them.
 #[test]
 fn the_digests_of_the_older_scenarios_do_not_change() {
     let golden: [(&str, u64, u32, u64, u64); 6] = [
-        ("durable-basic", 0, 0xd4f6_85f9, 7360, 7003),
-        ("durable-basic", 1, 0x6049_53f0, 2191, 1833),
-        ("durable-basic", 42, 0xcc03_d7c4, 1919, 1762),
-        ("cache-ram", 0, 0xc2fa_63ec, 0, 0),
-        ("cache-ram", 1, 0xe1c0_bd40, 0, 0),
-        ("cache-ram", 42, 0x4739_5ae5, 0, 0),
+        ("durable-basic", 0, 0x904c_23ce, 7360, 7003),
+        ("durable-basic", 1, 0x76b4_f779, 2191, 1833),
+        ("durable-basic", 42, 0x4230_2d83, 1919, 1762),
+        ("cache-ram", 0, 0xf358_83ed, 0, 0),
+        ("cache-ram", 1, 0xefcc_bf90, 0, 0),
+        ("cache-ram", 42, 0xe16a_ea8b, 0, 0),
     ];
     for (name, seed, digest, puts, after_reopen) in golden {
         let sc = scenario(name).expect("exists");

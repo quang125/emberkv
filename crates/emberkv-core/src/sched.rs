@@ -25,7 +25,7 @@ impl Shard {
         self.pump_commit(out);
         // Step 2: eviction from RAM (section 8.1).
         self.evict_tick(TICK_BUDGET, now, out);
-        // Step 3: expired cache segments (section 11.2).
+        // Step 3: expired and evicted cache segments (sections 11.2, 11.3).
         self.cache_reclaim_tick(TICK_BUDGET, now, out);
         // Step 6.
         if self.eviction_pending() || self.cache_reclaim_pending() {

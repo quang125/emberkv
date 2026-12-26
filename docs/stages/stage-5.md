@@ -408,7 +408,7 @@ pub struct Scenario { /* as before, plus */
 |---|---|---|
 | `T-5.5-a.patch` | `cstream.rs`: an expired segment is freed without removing the slots that point into it | `INV-7` |
 | `T-5.5-b.patch` | `ops.rs`: `put_cache` removes only the first cold slot with the same tag instead of all | `INV-8, INV-3, INV-6` |
-| `T-5.5-c.patch` | `cstream.rs`: eviction copies the record to the new segment but does not update the slot | `INV-7` |
+| `T-5.5-c.patch` | `cstream.rs`: eviction copies the record to the new segment but does not update the slot; `rec_live` of both segments still moves | `INV-7` |
 | `T-5.5-d.patch` | `segtab.rs`: a C stream allocates out of the reserve of the durable class (`reserve_clean()` instead of `reserve_cache()`) | `INV-16` |
 | `T-5.5-e.patch` | `cstream.rs`: the image is dropped when the `Write` is submitted, not at `WriteDone` | `INV-7` |
 | `T-5.5-f.patch` | `ram.rs` or `ops.rs`: promotion of a cold cache record inserts a second slot instead of replacing the old one | `INV-8` |

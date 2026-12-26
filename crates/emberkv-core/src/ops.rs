@@ -2271,6 +2271,8 @@ mod tests {
                 "ram_to_hot",
                 "ram_to_ssd",
                 "cseg_freed_expired",
+                "cseg_freed_evicted",
+                "cseg_reinsert_bytes",
                 "commits",
                 "commit_records",
                 "commit_pad_bytes",

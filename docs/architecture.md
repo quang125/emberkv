@@ -644,7 +644,7 @@ A closed segment of C0 to C6 whose `max_expire <= wall` has expired. It is handl
 When the number of free segments is not greater than `LOW_WATER`:
 
 1. Handle all the expired segments.
-2. Still short: take the closed cache segment with the smallest `seg_seq` across all C streams. Read it. A record that is live, not expired, and has `freq >= 1` is copied to the open segment of the stream matching its current remaining expiry, `freq` decreases by 1. Remaining expiry below `MIN_SSD_TTL`: do not copy, remove the slot. Stop copying when the amount copied reaches `REINSERT_MAX_PCT` percent of the segment. Every remaining slot pointing into the segment is removed. The segment goes to `Free`, with `Trim`. `cseg_freed_evicted` increases; `cseg_reinsert_bytes` increases by the number of bytes copied.
+2. Still short: take the closed cache segment with the smallest `seg_seq` across all C streams. Read it. A record that is live, not expired, and has `freq >= 1` is copied to the open segment of the stream matching its current remaining expiry, `freq` decreases by 1. Remaining expiry below `MIN_SSD_TTL`: do not copy, remove the slot. A record that would take the copied bytes above `REINSERT_MAX_PCT` percent of the segment is not copied; a shorter one behind it may be. Every remaining slot pointing into the segment is removed. The segment goes to `Free`, with `Trim`. `cseg_freed_evicted` increases; `cseg_reinsert_bytes` increases by the number of bytes copied.
 3. Repeat until the number of free segments exceeds `LOW_WATER + LOW_WATER_SLACK`, or no closed cache segment remains.
 
 - The number of free segments in this section does not count `PendingFree` segments: they can be reused only after the next checkpoint.
