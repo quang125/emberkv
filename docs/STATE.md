@@ -6,8 +6,8 @@ This file is the only place that records "where we are". The agent edits it on t
 
 | Item | Value |
 |---|---|
-| Open stage | 4 |
-| Closed stage | 3 |
+| Open stage | 5 |
+| Closed stage | 4 |
 
 The "Open stage" cell holds the number of the stage just closed until the next stage is opened. The "Closed stage" cell holds the number of the most recently closed stage. When the two cells are equal, no stage is open. The spec status of a stage is on the first line of `docs/stages/stage-N.md`.
 
@@ -19,13 +19,12 @@ The table records no hashes. Look up the commit of a task with `git log --onelin
 
 | Task | Status | Notes |
 |---|---|---|
-| T-4.1 | DONE | PASS at review 1; findings fixed |
-| T-4.2 | DONE | PASS at review 1; findings fixed; one of them led to D-27 |
-| T-4.3 | DONE | BLOCK at review 1, fixed; PASS |
-| T-4.4 | DONE | BLOCK at review 1, fixed; `burst` and `burst-fast` (several events per tick) added after a second review, PASS |
-| T-4.5 | DONE | PASS at review 1; SHOULD FIX fixed |
-| T-4.6 | DONE | review not needed; 200 kill -9 rounds passed, rerun after T-4.3 |
-| T-4.7 | DONE | review not needed; 1.0000 reads per cold GET, RAM hit rate 0.7485 (WSL2, data 10 times the RAM) |
+| T-5.1 | DONE | PASS at review 1; findings fixed |
+| T-5.2 | DONE | PASS at review 1; findings fixed |
+| T-5.3 | DONE | PASS at review 1; findings fixed |
+| T-5.4 | DONE | PASS at review 1; test added; reserve of D-28 |
+| T-5.5 | DONE | BLOCK at review 1, fixed; no defect at review 2; read-fault rule of D-30 |
+| T-5.6 | DONE | review not required; H2 and H3 not measured, no public trace on this machine |
 
 ## Open bugs
 
@@ -52,4 +51,4 @@ The agent writes here when the documents are missing something or contradict eac
 | Kind | Next number |
 |---|---|
 | BUG | 4 |
-| D | 28 |
+| D | 31 |

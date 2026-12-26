@@ -59,6 +59,7 @@ fn open() -> Harness<ShardWithTicks> {
         ckpt_d0_bytes: CKPT_D0_BYTES,
         ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
         ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+        no_ttl_classes: false,
     };
     let mut disk = SimDisk::new(SEG_BASE + u64::from(SSD_SEGS) * u64::from(SEG_SIZE));
     let format_cfg = FormatConfig {

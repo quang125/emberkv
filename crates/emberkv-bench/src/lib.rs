@@ -1,16 +1,18 @@
 //! Load generator (`docs/architecture.md` section 17, `docs/stages/stage-9.md`
-//! T-9.1): `fill` loads keys, `stats` prints shard counters, `mix` runs a
-//! configurable GET/PUT mix, and `ycsb` runs YCSB workloads A, B, C, D, and F.
-//! Supports closed-loop and open-loop pacing, mixed durable/cache classes with
-//! configurable TTL distributions, optional result files with full `STATS`
-//! snapshots, and an in-process embedded mode backed by `emberkv-core` and
-//! `emberkv-uring` without TCP.
+//! T-9.1, `docs/stages/stage-5.md` T-5.6): `fill` loads keys, `stats` prints
+//! shard counters, `mix` runs a configurable GET/PUT mix, `ycsb` runs YCSB
+//! workloads A, B, C, D, and F, and `trace` replays Twitter cache-trace CSV
+//! files. Supports closed-loop and open-loop pacing, mixed durable/cache
+//! classes with configurable TTL distributions, optional result files with full
+//! `STATS` snapshots, and an in-process embedded mode backed by `emberkv-core`
+//! and `emberkv-uring` without TCP.
 
 #![forbid(unsafe_code)]
 
 pub mod embedded;
 pub mod hist;
 pub mod report;
+pub mod trace;
 pub mod workload;
 
 use std::collections::BTreeMap;
@@ -34,6 +36,7 @@ use emberkv_proto as _;
 use crate::embedded::{EmbeddedCfg, EmbeddedSession, EmbeddedStore, DEFAULT_RAM_GB_PER_SHARD};
 use crate::hist::Histogram;
 use crate::report::{collect_tcp_stats, format_hit_rate, RunReport, StatsSnapshot};
+use crate::trace::{replay_trace, TraceCfg, DEFAULT_MAX_SECONDS, DEFAULT_SPEED};
 use crate::workload::{
     choose_class, digits, key_for, value_for, Mode, Rng, TtlDist, Workload, Zipf, SEED,
 };
@@ -61,7 +64,9 @@ pub const USAGE: &str = "usage:
                      [--class cache|durable | --durable-pct <0..100>]
                      [--ttl <0|none|s|min..max|t:w,...>]
                      [--mode closed|open] [--rate <ops/s>]
-                     [--seed <u64>] [--out <path>]";
+                     [--seed <u64>] [--out <path>]
+  emberkv-bench trace --file <path> --port <base port> [--host <host>]
+                      [--speed <factor, default 1.0>] [--max-seconds <s, default 86400; 0=all>]";
 
 /// Default host.
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -165,6 +170,20 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError> {
             let spec = RunSpec::parse_ycsb(rest)?;
             let r = execute_run(&spec)?;
             write_run_output(&spec, &r, out)
+        }
+        "trace" => {
+            let cfg = parse_trace_cfg(rest)?;
+            let s = replay_trace(&cfg)?;
+            write_lines(
+                out,
+                &[
+                    ("total", s.total.to_string()),
+                    ("sent", s.sent.to_string()),
+                    ("skipped", s.skipped.to_string()),
+                    ("skipped_pct", format!("{:.2}", s.skipped_pct())),
+                    ("err_full", s.err_full.to_string()),
+                ],
+            )
         }
         other => usage(format!("unknown command `{other}`")),
     }
@@ -449,6 +468,31 @@ fn mode_of(flags: &Flags) -> Result<Mode, BenchError> {
         (Some("open"), None) => usage("--mode open requires --rate"),
         (Some(other), _) => usage(format!("--mode: `{other}` is neither closed nor open")),
     }
+}
+
+fn parse_trace_cfg(args: &[String]) -> Result<TraceCfg, BenchError> {
+    let flags = Flags::parse(args, &["host", "port", "file", "speed", "max-seconds"], &[])?;
+    let target = Target::from(&flags)?;
+    let file_text = flags
+        .text("file")
+        .ok_or_else(|| BenchError::Usage("missing --file".into()))?;
+    if file_text.is_empty() {
+        return usage("--file must not be empty");
+    }
+    let speed: f64 = flags.optional("speed")?.unwrap_or(DEFAULT_SPEED);
+    if !(speed.is_finite() && speed > 0.0) {
+        return usage("--speed must be a finite positive number");
+    }
+    let max_seconds: u64 = flags
+        .optional("max-seconds")?
+        .unwrap_or(DEFAULT_MAX_SECONDS);
+    Ok(TraceCfg {
+        host: target.host,
+        port: target.port,
+        file: PathBuf::from(file_text),
+        speed,
+        max_seconds,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2560,5 +2604,76 @@ mod tests {
         );
         assert_eq!(BenchError::Usage("x".into()).exit_code(), 2);
         assert_eq!(BenchError::Failed("x".into()).exit_code(), 1);
+    }
+
+    #[test]
+    fn trace_cli_parses_flags_and_prints_summary_lines() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&dir).expect("target dir");
+        let trace_path = dir.join(format!(
+            "emberkv-bench-trace-cli-{}.csv",
+            std::process::id()
+        ));
+        std::fs::write(
+            &trace_path,
+            b"1,k1,2,8,1,set,60\n1,k1,2,0,1,get,0\n1,k2,2,0,1,add,0\n1,k1,2,0,1,delete,0\n",
+        )
+        .expect("write trace");
+
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        let mut out = Vec::new();
+        let result = run(
+            &args(&[
+                "trace",
+                "--file",
+                trace_path.to_str().unwrap(),
+                "--port",
+                &port,
+                "--speed",
+                "10",
+                "--max-seconds",
+                "60",
+            ]),
+            &mut out,
+        );
+        let _ = std::fs::remove_file(&trace_path);
+        result.expect("trace cli");
+
+        let parsed = lines(&out);
+        let names: Vec<&str> = parsed.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            ["total", "sent", "skipped", "skipped_pct", "err_full"]
+        );
+        assert_eq!(parsed[0].1, 4.0);
+        assert_eq!(parsed[1].1, 3.0);
+        assert_eq!(parsed[2].1, 1.0);
+        assert_eq!(parsed[3].1, 25.0);
+        assert_eq!(parsed[4].1, 0.0);
+
+        for bad in [
+            &["trace"][..],
+            &["trace", "--port", "7000"][..],
+            &["trace", "--file", "a.csv"][..],
+            &["trace", "--file", "", "--port", "7000"][..],
+            &["trace", "--file", "a.csv", "--port", "0"][..],
+            &["trace", "--file", "a.csv", "--port", "7000", "--speed", "0"][..],
+            &[
+                "trace", "--file", "a.csv", "--port", "7000", "--speed", "-2",
+            ][..],
+            &[
+                "trace", "--file", "a.csv", "--port", "7000", "--speed", "nan",
+            ][..],
+            &[
+                "trace", "--file", "a.csv", "--port", "7000", "--speed", "inf",
+            ][..],
+            &["trace", "--file", "a.csv", "--port", "7000", "--bogus", "1"][..],
+        ] {
+            assert!(
+                matches!(run(&args(bad), &mut Vec::new()), Err(BenchError::Usage(_))),
+                "{bad:?}"
+            );
+        }
     }
 }

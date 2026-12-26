@@ -185,6 +185,7 @@ impl EmbeddedStore {
                 ckpt_d0_bytes: CKPT_D0_BYTES,
                 ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
                 ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+                no_ttl_classes: false,
             };
             let (tx, rx) = mpsc::channel();
             let (ready_tx, ready_rx) = mpsc::channel();
@@ -216,7 +217,7 @@ impl EmbeddedStore {
     }
 
     fn open_dir(dir: &Path, ram_gb: f64, workers: usize) -> Result<EmbeddedStore, String> {
-        let opened = store::open_store(dir, ram_gb, false)?;
+        let opened = store::open_store(dir, ram_gb, false, false)?;
         let shard_cfg = opened.cfg;
         let shard_id = shard_cfg.shard_id;
         let nshards = shard_cfg.nshards;
@@ -990,6 +991,7 @@ mod tests {
             ckpt_d0_bytes: CKPT_D0_BYTES,
             ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
             ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+            no_ttl_classes: false,
         };
         let h1 = thread::spawn(move || shard_loop_ram(shard1_cfg, rx1, replies1, ready1_tx));
         assert_eq!(ready1_rx.recv().expect("ready1"), Ok(()));

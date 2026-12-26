@@ -15,6 +15,10 @@ The design makes eight claims that can be measured. Each has a threshold written
 | H7 | Throughput under skew, 8 shards | at least 80% of uniform | stage 8 |
 | H8 | Recovery after a crash with 80 GB | at most 10 seconds | stage 6 |
 
+## Reads per cold key
+
+With ten times more durable data than RAM, a GET of a key that is not in RAM costs exactly **1.00 reads** of the SSD (stage 4, counted over 100,724 such GETs).
+
 ## Throughput so far
 
 RAM only, one shard, 16 connections, 90% reads, on a machine with an AMD Ryzen AI 9 365 under WSL2: **33,226 operations per second**, p99 756 microseconds.

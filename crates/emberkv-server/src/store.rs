@@ -431,12 +431,23 @@ fn read_random<const N: usize>(source: &Path) -> Result<[u8; N], String> {
 /// Opens, locks and checks the store of `args.dir` (steps 1 to 4 of `run`).
 /// The lock stays with the returned `File`.
 pub fn open_store(args: &StoreArgs) -> Result<OpenedStore, String> {
-    emberkv_uring::store::open_store(&args.dir, args.ram_gb, args.allow_buffered)
+    emberkv_uring::store::open_store(
+        &args.dir,
+        args.ram_gb,
+        args.allow_buffered,
+        args.no_ttl_classes,
+    )
 }
 
 /// `open_store` that gives up on a busy lock at `deadline`.
 pub(crate) fn open_store_until(args: &StoreArgs, deadline: Instant) -> Result<OpenedStore, String> {
-    open_shard_store_until(&args.dir, args.ram_gb, args.allow_buffered, deadline)
+    open_shard_store_until(
+        &args.dir,
+        args.ram_gb,
+        args.allow_buffered,
+        args.no_ttl_classes,
+        deadline,
+    )
 }
 
 /// `run --dir`: open the store, listen, and serve until a stop signal.
@@ -449,7 +460,8 @@ pub fn run_store(args: &StoreArgs) -> Result<(), String> {
     let mut driver = Driver::with_file(listener, hello, file, move |now, out| {
         Shard::open(cfg, now, out)
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?
+    .with_wall_scale(args.wall_scale);
     driver.run(stop).map_err(|e| e.to_string())
 }
 

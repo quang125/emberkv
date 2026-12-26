@@ -501,6 +501,8 @@ pub struct ShardConfig {
     pub ckpt_max_interval_s: u32,
     /// Index pages a checkpoint writes per tick; default `CKPT_PAGES_PER_TICK`.
     pub ckpt_pages_per_tick: u32,
+    /// Measurement only: every admitted cache record goes to C7. Default false.
+    pub no_ttl_classes: bool,
 }
 
 /// Read-only view of the shard file, given to `check_invariants` and `check_quick`.

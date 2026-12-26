@@ -1,0 +1,29 @@
+# scenario: cache-ssd
+# seeds: 1000
+# expect: INV-8, INV-3, INV-6
+diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
+index f312fc8..9e7d2fe 100644
+--- a/crates/emberkv-core/src/ops.rs
++++ b/crates/emberkv-core/src/ops.rs
+@@ -927,6 +927,7 @@ impl Shard {
+         // Step 2: the slot of the key's old record takes the new address; every
+         // cold cache slot with the tag goes (D-13).
+         let mut replaced = false;
++        let mut first_cold = true;
+         for slot in self.index.candidates(probe).iter() {
+             let old = slot.addr();
+             if old == held {
+@@ -942,8 +943,11 @@ impl Shard {
+                         replaced = true;
+                     }
+                 }
+-                Candidate::Cold => self.unlink(probe, old),
+-                Candidate::Other | Candidate::Damaged => {}
++                Candidate::Cold if first_cold => {
++                    first_cold = false;
++                    self.unlink(probe, old);
++                }
++                Candidate::Cold | Candidate::Other | Candidate::Damaged => {}
+             }
+         }
+         if !overwrite {

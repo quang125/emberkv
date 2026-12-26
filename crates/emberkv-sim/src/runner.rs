@@ -30,9 +30,10 @@ use emberkv_core::api::{
     Action, DiskView, Event, IoBuf, IoError, IoId, Machine, Op, Phase, Response,
 };
 use emberkv_core::consts::{BLOCK, SB_SIZE, SEG_BASE, SEG_SIZE};
+use emberkv_core::record::decode_seg_header;
 use emberkv_core::shard::Shard;
 use emberkv_core::superblock::{decode_superblock, format, FormatConfig, Superblock};
-use emberkv_core::types::{Class, Time};
+use emberkv_core::types::{Class, Stream, Time};
 use emberkv_hash::Crc32c;
 
 use crate::checker::Checker;
@@ -105,6 +106,8 @@ pub struct RunStats {
     pub crashes: u32,
     /// Crashes with at least one commit `Write` submitted and not completed.
     pub crash_write_in_flight: u32,
+    /// Crashes with at least one `Write` of a cache segment submitted and not completed.
+    pub crash_cache_write_in_flight: u32,
     /// Crashes with a commit `Sync` submitted and not completed.
     pub crash_sync_in_flight: u32,
     /// Crashes while the machine was opening or the runner was observing.
@@ -205,6 +208,8 @@ enum Ev {
         /// Where the `Write` was, and how many bytes.
         offset: u64,
         len: u64,
+        /// It is the write of a cache segment, not of a commit.
+        cache: bool,
     },
     SyncDone {
         io: IoId,
@@ -438,6 +443,15 @@ pub(crate) fn io_bytes(buf: &IoBuf) -> Option<&[u8]> {
     }
 }
 
+/// True for the write of a cache segment: it starts at offset 0 of a segment, with a
+/// valid header of a stream `C(_)`. Every other write to a segment is one of a commit.
+fn is_cache_write(offset: u64, bytes: &[u8]) -> bool {
+    offset
+        .checked_sub(SEG_BASE)
+        .is_some_and(|at| at.is_multiple_of(u64::from(SEG_SIZE)))
+        && decode_seg_header(bytes).is_ok_and(|h| matches!(h.stream, Stream::C(_)))
+}
+
 /// The disk content of a checked read range, in an aligned buffer.
 pub(crate) fn read_buf(disk: &SimDisk, offset: u64, len: u32) -> Option<AlignedBuf> {
     let data = disk.read(offset, len);
@@ -510,6 +524,9 @@ pub struct Runner<M: Machine> {
     /// trimmed, or since the last crash (`docs/sim.md` section 4). Kept only while the
     /// scenario injects read faults.
     read_blocks: BTreeSet<u64>,
+    /// `Read`s submitted and not completed: id, offset, length. The bytes under one may
+    /// not change before it completes (`docs/sim.md` section 3).
+    reads_in_flight: Vec<(IoId, u64, u64)>,
     queue: EventQueue<Ev>,
     /// Deadlines of the `Wake` events in the queue.
     wakes: BTreeSet<u64>,
@@ -550,6 +567,8 @@ pub struct Runner<M: Machine> {
     crash_plan: VecDeque<u64>,
     /// Steps a due planned crash may still wait for I/O in flight; `None` until decided.
     plan_wait: Option<u32>,
+    /// The same for a crash that waits for a cache segment `Write`.
+    plan_cache_wait: Option<u32>,
     /// The superblock check of INV-19 runs: the two superblocks of `format` are durable.
     sb_armed: bool,
     /// Segments (indexes) the commit `Write`s since the last `Sync` went to.
@@ -561,8 +580,11 @@ pub struct Runner<M: Machine> {
     straddles: u32,
     /// The double crash mode, when it is on.
     double: Option<Double>,
-    /// Commit `Write`s submitted and not completed, and `Sync`s not completed.
+    /// `Write`s submitted and not completed, those of cache segments left out, and
+    /// `Sync`s not completed.
     writes_in_flight: u32,
+    /// `Write`s of cache segments submitted and not completed.
+    cache_writes_in_flight: u32,
     syncs_in_flight: u32,
     stats: RunStats,
     /// Pending durable PUTs on open connections, as `(conn, req_id)`.
@@ -619,6 +641,7 @@ impl<M: Machine> Runner<M> {
             read_rng,
             batch_rng,
             read_blocks: BTreeSet::new(),
+            reads_in_flight: Vec::new(),
             queue: EventQueue::new(),
             wakes: BTreeSet::new(),
             now_ns: 0,
@@ -639,12 +662,14 @@ impl<M: Machine> Runner<M> {
             marks: 0,
             crash_plan: VecDeque::new(),
             plan_wait: None,
+            plan_cache_wait: None,
             sb_armed: false,
             batch_segs: BTreeSet::new(),
             armed: None,
             straddles: 0,
             double: None,
             writes_in_flight: 0,
+            cache_writes_in_flight: 0,
             syncs_in_flight: 0,
             stats: RunStats::default(),
             pending_durable_puts: BTreeSet::new(),
@@ -970,11 +995,13 @@ impl<M: Machine> Runner<M> {
         }
         self.stats.crashes += 1;
         self.stats.crash_write_in_flight += u32::from(self.writes_in_flight > 0);
+        self.stats.crash_cache_write_in_flight += u32::from(self.cache_writes_in_flight > 0);
         self.stats.crash_sync_in_flight += u32::from(self.syncs_in_flight > 0);
         self.stats.crash_while_opening += u32::from(!matches!(self.mode, Mode::Running));
         let fates = self.disk.crash(&mut self.fault_rng, &self.sc.crash_profile);
         self.stats.crash_torn += u32::from(fates.torn_prefix + fates.torn_holes > 0);
         self.read_blocks.clear();
+        self.reads_in_flight.clear();
         self.machine = None;
         self.queue.clear();
         self.wakes.clear();
@@ -988,6 +1015,7 @@ impl<M: Machine> Runner<M> {
         self.double = None;
         self.batch_segs.clear();
         self.writes_in_flight = 0;
+        self.cache_writes_in_flight = 0;
         self.syncs_in_flight = 0;
         self.pending_durable_puts.clear();
         if matches!(kind, CrashKind::Straddle | CrashKind::Double) {
@@ -1048,11 +1076,17 @@ impl<M: Machine> Runner<M> {
             }
         }
         if self.crash_plan.front().is_some_and(|&at| at <= self.step) {
-            let busy = self.writes_in_flight + self.syncs_in_flight > 0;
+            if self.cache_writes_in_flight == 0 && self.wait_for_cache_write() {
+                return None;
+            }
+            let waited = self.plan_cache_wait.is_some_and(|left| left > 0);
+            let hit = waited && self.cache_writes_in_flight > 0;
+            let busy = hit || self.writes_in_flight + self.syncs_in_flight > 0;
             if !busy && self.wait_for_io() {
                 return None;
             }
             self.plan_wait = None;
+            self.plan_cache_wait = None;
             self.crash_plan.pop_front();
             return Some(CrashKind::Planned);
         }
@@ -1073,6 +1107,27 @@ impl<M: Machine> Runner<M> {
         let mut at: Vec<u64> = (0..n).map(|_| 1 + self.fault_rng.below(span - 1)).collect();
         at.sort_unstable();
         self.crash_plan = at.into();
+    }
+
+    /// True while a due planned crash should wait for a cache segment `Write` in flight.
+    /// Decided once per crash, like `wait_for_io`; `inflight_cache_pct = 0` draws nothing.
+    fn wait_for_cache_write(&mut self) -> bool {
+        let Some(d) = self.sc.durable.filter(|d| d.inflight_cache_pct > 0) else {
+            return false;
+        };
+        let left = match self.plan_cache_wait {
+            Some(left) => left,
+            None => {
+                let pct = u32::from(d.inflight_cache_pct);
+                if self.fault_rng.chance(pct, PCT) {
+                    d.inflight_cache_wait
+                } else {
+                    0
+                }
+            }
+        };
+        self.plan_cache_wait = Some(left.saturating_sub(1));
+        left > 0
     }
 
     /// True while a due planned crash should wait for I/O in flight: decides once, per
@@ -1149,16 +1204,17 @@ impl<M: Machine> Runner<M> {
     }
 
     /// Decides the fate of a `Read` submitted now (`docs/sim.md` section 4) and records its
-    /// blocks as read. A `Read` none of whose blocks has been read since it was written,
-    /// trimmed or the last crash draws `read_err`, then `read_flip`; a chance of 0 draws
-    /// nothing. Nothing is kept or drawn in a scenario without read faults.
+    /// blocks as read. A `Read` with at least one block that has not been read since it
+    /// was written, trimmed or the last crash draws `read_err`, then `read_flip`; a chance
+    /// of 0 draws nothing. The same range read again has no such block (D-30).
+    /// Nothing is kept or drawn in a scenario without read faults.
     fn read_fate(&mut self, offset: u64, len: u32) -> ReadFault {
         if !self.sc.injects_read_faults() {
             return ReadFault::None;
         }
         let block = u64::from(BLOCK);
         let blocks = offset / block..(offset + u64::from(len)).div_ceil(block);
-        let fresh = blocks.clone().all(|b| !self.read_blocks.contains(&b));
+        let fresh = blocks.clone().any(|b| !self.read_blocks.contains(&b));
         self.read_blocks.extend(blocks);
         let mut fault = ReadFault::None;
         if fresh {
@@ -1186,6 +1242,17 @@ impl<M: Machine> Runner<M> {
             _ => {}
         }
         fault
+    }
+
+    /// The oldest `Read` in flight that shares a byte with `offset..offset + len`, as the
+    /// end of a failure message.
+    fn read_under(&self, offset: u64, len: u64) -> Option<String> {
+        let end = offset.saturating_add(len);
+        let under = |r: &&(IoId, u64, u64)| r.1 < end && offset < r.1.saturating_add(r.2);
+        let (io, at, n) = self.reads_in_flight.iter().filter(under).min()?;
+        Some(format!(
+            "while the read {io:?} of {n} bytes at {at} is in flight"
+        ))
     }
 
     /// Completion time of a `Read` submitted now: the slow range with the chance `read_slow`,
@@ -1473,6 +1540,10 @@ impl<M: Machine> Runner<M> {
                 len,
                 fault,
             } => {
+                let ended = (io, offset, u64::from(len));
+                if let Some(i) = self.reads_in_flight.iter().position(|r| *r == ended) {
+                    self.reads_in_flight.swap_remove(i);
+                }
                 let result = match fault {
                     ReadFault::Err => Err(IoError::Os(EIO)),
                     ReadFault::None | ReadFault::Flip { .. } => {
@@ -1493,10 +1564,16 @@ impl<M: Machine> Runner<M> {
                 token,
                 offset,
                 len,
+                cache,
             } => {
                 self.disk.complete_write(token);
                 forget_blocks(&mut self.read_blocks, offset, len);
-                self.writes_in_flight = self.writes_in_flight.saturating_sub(1);
+                let in_flight = if cache {
+                    &mut self.cache_writes_in_flight
+                } else {
+                    &mut self.writes_in_flight
+                };
+                *in_flight = in_flight.saturating_sub(1);
                 m.handle(now, Event::WriteDone { io, result: Ok(()) }, &mut out);
             }
             Ev::SyncDone { io, token } => {
@@ -1599,6 +1676,7 @@ impl<M: Machine> Runner<M> {
                     if let Err(e) = self.disk.check_range(offset, u64::from(len)) {
                         return Err(self.disk_failure(e));
                     }
+                    self.reads_in_flight.push((io, offset, u64::from(len)));
                     let fault = self.read_fate(offset, len);
                     let at = self.read_done_at();
                     self.queue.push(
@@ -1616,6 +1694,10 @@ impl<M: Machine> Runner<M> {
                         let detail = format!("IO: write {io:?}: shared window outside its buffer");
                         return Err(self.fail(IO, detail));
                     };
+                    if let Some(read) = self.read_under(offset, bytes.len() as u64) {
+                        let detail = format!("IO: write {io:?} at {offset} {read}");
+                        return Err(self.fail(IO, detail));
+                    }
                     if self.sb_armed {
                         if let Err(detail) =
                             superblock_write_problem(&self.disk, offset, bytes.len())
@@ -1628,8 +1710,13 @@ impl<M: Machine> Runner<M> {
                         Ok(token) => token,
                         Err(e) => return Err(self.disk_failure(e)),
                     };
-                    self.writes_in_flight += 1;
-                    if offset >= SEG_BASE {
+                    // A cache segment is no part of a commit: counted here, it would
+                    // look like a batch over two segments and draw the crash modes
+                    // away from the commits.
+                    let cache = is_cache_write(offset, bytes);
+                    self.writes_in_flight += u32::from(!cache);
+                    self.cache_writes_in_flight += u32::from(cache);
+                    if offset >= SEG_BASE && !cache {
                         let seg = (offset - SEG_BASE) / u64::from(SEG_SIZE);
                         if self.batch_segs.insert(seg) && self.batch_segs.len() == 2 {
                             self.on_straddle();
@@ -1644,6 +1731,7 @@ impl<M: Machine> Runner<M> {
                             token,
                             offset,
                             len,
+                            cache,
                         },
                     );
                 }
@@ -1657,6 +1745,10 @@ impl<M: Machine> Runner<M> {
                 Action::Trim { offset, len } => {
                     if let Err(e) = self.disk.check_range(offset, len) {
                         return Err(self.disk_failure(e));
+                    }
+                    if let Some(read) = self.read_under(offset, len) {
+                        let detail = format!("IO: trim of {len} bytes at {offset} {read}");
+                        return Err(self.fail(IO, detail));
                     }
                     // A `Trim` that does nothing, now and then (`docs/sim.md` section 4).
                     let noop =
@@ -1974,6 +2066,13 @@ mod tests {
         DoubleWake,
         /// Write, Trim, Write on block SEG_BASE at requests 1, 2, 3; replies `Stats`.
         WriteTrimWrite,
+        /// The opening reads two blocks from SEG_BASE and emits, at once or (`true`) when
+        /// the read is done, a `Trim` or a `Write` of one block, `block` blocks further.
+        UnderRead {
+            trim: bool,
+            block: u64,
+            wait: bool,
+        },
         /// Replies `Stats`; in the second run (`true`) the reply to request n differs.
         DifferAt(bool, u32),
         /// The opening emits `Fatal`, then a write with a window outside its buffer.
@@ -2052,6 +2151,20 @@ mod tests {
         }
     }
 
+    /// The `Trim` or `Write` of `Mode::UnderRead`.
+    fn over_read(trim: bool, block: u64) -> Action {
+        let offset = SEG_BASE + block * u64::from(BLOCK);
+        if trim {
+            let len = u64::from(BLOCK);
+            return Action::Trim { offset, len };
+        }
+        Action::Write {
+            io: IoId(2),
+            offset,
+            buf: IoBuf::Owned(pattern()),
+        }
+    }
+
     impl Fake {
         fn open(mode: Mode, shared: Rc<Shared>, now: Time, out: &mut Vec<Action>) -> Fake {
             let phase = match mode {
@@ -2081,6 +2194,17 @@ mod tests {
                 }
                 Mode::WriteSyncAtOpen => {
                     out.extend(write_then_sync());
+                    Phase::Ready
+                }
+                Mode::UnderRead { trim, block, wait } => {
+                    out.push(Action::Read {
+                        io: IoId(1),
+                        offset: SEG_BASE,
+                        len: 2 * BLOCK,
+                    });
+                    if !wait {
+                        out.push(over_read(trim, block));
+                    }
                     Phase::Ready
                 }
                 Mode::WakeAtOpen => {
@@ -2142,6 +2266,7 @@ mod tests {
                         | Mode::Booting(_)
                         | Mode::Broken
                         | Mode::WriteSyncAtOpen
+                        | Mode::UnderRead { .. }
                         | Mode::WakeAtOpen => out.push(stats(conn, req_id, String::new())),
                         Mode::Counter => out.push(stats(conn, req_id, self.instance.to_string())),
                         Mode::NeverReply | Mode::WakeForever => {}
@@ -2238,6 +2363,16 @@ mod tests {
                         out.push(Action::Fatal {
                             reason: "read back other bytes".to_string(),
                         });
+                    }
+                }
+                Event::ReadDone { .. } => {
+                    if let Mode::UnderRead {
+                        trim,
+                        block,
+                        wait: true,
+                    } = self.mode
+                    {
+                        out.push(over_read(trim, block));
                     }
                 }
                 _ => {}
@@ -3012,6 +3147,29 @@ mod tests {
     #[test]
     fn trim_allows_writing_a_block_again() {
         assert!(run(Mode::WriteTrimWrite).is_ok());
+    }
+
+    // Review of T-5.3: the bytes under a `Read` in flight may not change. Next to it, or
+    // once it is done, a `Trim` and a `Write` are fine.
+    #[test]
+    fn a_trim_or_write_under_a_read_in_flight_is_io() {
+        for trim in [true, false] {
+            for block in 0..3 {
+                for wait in [true, false] {
+                    let mode = Mode::UnderRead { trim, block, wait };
+                    if wait || block == 2 {
+                        assert!(run(mode).is_ok(), "{mode:?}");
+                        continue;
+                    }
+                    let f = fail(mode);
+                    assert_failure(&f, IO, 0);
+                    let what = if trim { "IO: trim" } else { "IO: write" };
+                    assert!(f.violation.detail.starts_with(what), "{f:?}");
+                    let read = "while the read IoId(1) of 8192 bytes";
+                    assert!(f.violation.detail.contains(read), "{f:?}");
+                }
+            }
+        }
     }
 
     // Review 1 and 2, finding 4/3: check_seed runs the seed twice through the
