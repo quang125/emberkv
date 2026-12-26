@@ -1480,6 +1480,17 @@ struct CkptWatch {
     last: (u64, u64),
 }
 
+#[test]
+fn a_checkpoint_completed_during_the_delay_does_not_count_as_running() {
+    let last = (2, 8192);
+    assert!(checkpoint_running(last, (2, 12288)));
+    assert!(!checkpoint_running(last, (3, 12288)));
+}
+
+fn checkpoint_running(last: (u64, u64), now: (u64, u64)) -> bool {
+    now.0 == last.0 && now.1 > last.1
+}
+
 impl CkptWatch {
     fn new(server: &Server) -> CkptWatch {
         let client = Client::connect("127.0.0.1", server.port).expect("connect for STATS");
@@ -1503,7 +1514,7 @@ impl CkptWatch {
         if now.0 != self.last.0 {
             self.last = now;
         }
-        now.1 > self.last.1
+        checkpoint_running(self.last, now)
     }
 
     /// Reads the counters until `seen` is true, or `CKPT_WAIT` is over (false).
@@ -1560,7 +1571,7 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
         );
         let mut watch = CkptWatch::new(&server);
         if round % 2 == 1 {
-            during_ckpt += u32::from(watch.wait_until(CkptWatch::is_running));
+            watch.wait_until(CkptWatch::is_running);
             // Not always at its first write.
             thread::sleep(Duration::from_micros(rng.below(6_000)));
         } else {
@@ -1569,7 +1580,9 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
             }
             thread::sleep(Duration::from_millis(delay));
         }
-        ckpt_total += watch.read().0;
+        // Use the same final STATS response for both counts. The checkpoint
+        // seen before the delay may already have finished.
+        let sample = watch.read();
         match stop {
             Stop::Kill => server.kill9(),
             Stop::Term => {
@@ -1582,6 +1595,8 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
                 assert!(err.trim().is_empty(), "{ctx}: stderr after SIGTERM: {err}");
             }
         }
+        ckpt_total += sample.0;
+        during_ckpt += u32::from(checkpoint_running(watch.last, sample));
         flag.store(true, Ordering::Relaxed);
         model = writer
             .join()
