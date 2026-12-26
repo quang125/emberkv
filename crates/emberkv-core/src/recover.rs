@@ -959,19 +959,15 @@ impl Shard {
     /// `seg_seq`, and on the warm path the cache segments. Every other one stays
     /// free. An error when a segment has another use already.
     fn restore_table(&mut self, r: &Replay) -> Result<(), String> {
-        // The header of a replay segment in the chain says when it was opened. One
-        // that is to be opened anew was opened after every durable D0 segment, if
-        // it was open at all when the table was taken.
+        // When the replay segment was opened is asked of the table too, not of its
+        // header: a run after the checkpoint may have opened it anew, with a larger
+        // number than the D0 segments the table has after it. If it was not open yet,
+        // every open or sealed D0 segment of the table is before it.
         let opened = |e: &SegEntry| e.stream == Stream::D0 && e.state != SegState::Reserved;
-        let replay_seq = match r.chain.first() {
-            Some(&seg) => self.segs.meta(seg).map(|m| m.seg_seq),
-            None => {
-                let mut table = r.table.iter();
-                table
-                    .find(|e| e.seg == r.start.seg && opened(e))
-                    .map(|e| e.seg_seq)
-            }
-        };
+        let mut table = r.table.iter();
+        let replay_seq = table
+            .find(|e| e.seg == r.start.seg && opened(e))
+            .map(|e| e.seg_seq);
         for e in &r.table {
             let last_lsn = match e.stream {
                 Stream::D0 if opened(e) && replay_seq.is_none_or(|seq| e.seg_seq < seq) => {
