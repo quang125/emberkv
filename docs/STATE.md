@@ -24,7 +24,7 @@ The table records no hashes. Look up the commit of a task with `git log --onelin
 | T-5.3 | DONE | PASS at review 1; findings fixed |
 | T-5.4 | DONE | PASS at review 1; test added; reserve of D-28 |
 | T-5.5 | DONE | BLOCK at review 1, fixed; no defect at review 2; read-fault rule of D-30 |
-| T-5.6 | DOING | |
+| T-5.6 | DONE | review not required; H2 and H3 not measured, no public trace on this machine |
 
 ## Open bugs
 
