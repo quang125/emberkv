@@ -74,8 +74,14 @@ stats_fields! {
     ram_drop_cold,
     /// Cache records that left RAM because they had expired.
     ram_drop_expired,
+    /// Cache records that left RAM because remaining TTL was below `MIN_SSD_TTL`.
+    ram_drop_short_ttl,
+    /// Cache records that left RAM because no C stream segment could be allocated.
+    ram_drop_no_space,
     /// Records copied from the new area to the hot area.
     ram_to_hot,
+    /// Cache records admitted to a C stream buffer.
+    ram_to_ssd,
     /// D0 commits submitted.
     commits,
     /// Records in those commits.
@@ -124,9 +130,9 @@ impl Stats {
 mod tests {
     use super::*;
 
-    /// Names of the table in `docs/architecture.md` section 19 up to T-4.2,
+    /// Names of the table in `docs/architecture.md` section 19 up to T-5.1,
     /// in table order, written out by hand.
-    const NAMES: [&str; 37] = [
+    const NAMES: [&str; 40] = [
         "get_cache",
         "get_durable",
         "put_cache",
@@ -149,7 +155,10 @@ mod tests {
         "full_ssd",
         "ram_drop_cold",
         "ram_drop_expired",
+        "ram_drop_short_ttl",
+        "ram_drop_no_space",
         "ram_to_hot",
+        "ram_to_ssd",
         "commits",
         "commit_records",
         "commit_pad_bytes",
@@ -197,21 +206,24 @@ mod tests {
             full_ssd: 20,
             ram_drop_cold: 21,
             ram_drop_expired: 22,
-            ram_to_hot: 23,
-            commits: 24,
-            commit_records: 25,
-            commit_pad_bytes: 26,
-            ssd_reads_get: 27,
-            ssd_reads_verify: 28,
-            ssd_reads_bg: 29,
-            read_retries: 30,
-            err_corrupt: 31,
-            err_read: 32,
-            index_used_slots: 33,
-            index_overflow_buckets: 34,
-            index_bytes: 35,
-            recover_replayed: 36,
-            recover_verify_reads: 37,
+            ram_drop_short_ttl: 23,
+            ram_drop_no_space: 24,
+            ram_to_hot: 25,
+            ram_to_ssd: 26,
+            commits: 27,
+            commit_records: 28,
+            commit_pad_bytes: 29,
+            ssd_reads_get: 30,
+            ssd_reads_verify: 31,
+            ssd_reads_bg: 32,
+            read_retries: 33,
+            err_corrupt: 34,
+            err_read: 35,
+            index_used_slots: 36,
+            index_overflow_buckets: 37,
+            index_bytes: 38,
+            recover_replayed: 39,
+            recover_verify_reads: 40,
         };
         let text = s.render();
         assert!(text.ends_with('\n'));

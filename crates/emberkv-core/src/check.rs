@@ -34,6 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::api::{DiskView, Phase};
 use crate::commit::D0Log;
 use crate::consts::{BLOCK, KEY_MAX, KEY_MIN, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX};
+use crate::cstream::C_STREAMS;
 use crate::io::IoPurpose;
 use crate::ops::{key_hash_of, lock_key, Pending, Verify, WriteDur};
 use crate::record::{decode, decode_seg_header, encoded_len, RecordCrc, RecordRef};
@@ -587,6 +588,21 @@ fn ram_places(shard: &Shard) -> Vec<(SegId, &'static str, Want)> {
     }
     for parked in &shard.evict.parked {
         v.push((parked.seg, "the parked segments", EVICTED));
+    }
+    const C_OPEN: [Want; C_STREAMS] = [
+        (SegState::Open, &[Stream::C(0)]),
+        (SegState::Open, &[Stream::C(1)]),
+        (SegState::Open, &[Stream::C(2)]),
+        (SegState::Open, &[Stream::C(3)]),
+        (SegState::Open, &[Stream::C(4)]),
+        (SegState::Open, &[Stream::C(5)]),
+        (SegState::Open, &[Stream::C(6)]),
+        (SegState::Open, &[Stream::C(7)]),
+    ];
+    for (class, seg) in shard.cstreams.open.iter().enumerate() {
+        if let Some(seg) = *seg {
+            v.push((seg, "an open C segment", C_OPEN[class]));
+        }
     }
     v
 }

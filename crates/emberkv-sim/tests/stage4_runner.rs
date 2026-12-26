@@ -34,15 +34,18 @@ fn cold_read_is_the_default_scenario() {
 // Read faults do not change the seeds of the scenarios that existed before: the digests
 // below were taken before this task, with the code of T-4.3. `read_rng` is split off
 // after `fault_rng` and drawn only when the matching chance is not 0.
+//
+// Taken again with T-5.1, which adds three lines to STATS and admits cache records to
+// the SSD: `durable-basic` seed 0 behaves differently, the others differ only in STATS.
 #[test]
 fn the_digests_of_the_older_scenarios_do_not_change() {
     let golden: [(&str, u64, u32, u64, u64); 6] = [
-        ("durable-basic", 0, 0x143f_8c9a, 7362, 7005),
-        ("durable-basic", 1, 0x9907_f7cc, 2191, 1833),
-        ("durable-basic", 42, 0xa4ee_cf26, 1919, 1762),
-        ("cache-ram", 0, 0xdaa0_5b58, 0, 0),
-        ("cache-ram", 1, 0xedd7_165e, 0, 0),
-        ("cache-ram", 42, 0x1af9_482c, 0, 0),
+        ("durable-basic", 0, 0x127f_a362, 7360, 7003),
+        ("durable-basic", 1, 0x1b4f_ffe5, 2191, 1833),
+        ("durable-basic", 42, 0xdd18_9541, 1919, 1762),
+        ("cache-ram", 0, 0x111c_06d0, 0, 0),
+        ("cache-ram", 1, 0x7302_6805, 0, 0),
+        ("cache-ram", 42, 0x15b0_a218, 0, 0),
     ];
     for (name, seed, digest, puts, after_reopen) in golden {
         let sc = scenario(name).expect("exists");

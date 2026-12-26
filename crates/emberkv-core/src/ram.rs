@@ -705,16 +705,35 @@ impl Shard {
                 self.lower_live(addr.seg());
                 return true;
             }
-        } else if freq >= HOT_ENTRY_FREQ
-            && self.copy_from_image(probe, addr, HOT_ENTRY_NEW_FREQ, now)
-        {
-            self.stats.ram_to_hot += 1;
-            return true;
+            if !self.cfg.ram_only && self.admit_from_image(h, probe, addr, now) {
+                return true;
+            }
+        } else {
+            if freq >= HOT_ENTRY_FREQ && self.copy_from_image(probe, addr, HOT_ENTRY_NEW_FREQ, now)
+            {
+                self.stats.ram_to_hot += 1;
+                return true;
+            }
+            if freq >= 1 && !self.cfg.ram_only && self.admit_from_image(h, probe, addr, now) {
+                return true;
+            }
         }
 
         self.unlink(probe, addr);
         self.ghost.insert(h);
         self.stats.ram_drop_cold += 1;
+        true
+    }
+
+    /// `false`, and nothing changed, when the image cannot be read; the caller
+    /// then drops the record, so that no slot outlives its segment.
+    fn admit_from_image(&mut self, h: KeyHash, probe: Probe, addr: Addr, now: Time) -> bool {
+        let Some(Ok(rec)) = self.segs.read(addr) else {
+            return false;
+        };
+        let owned = OwnedRec::copy(&rec, None, std::mem::take(&mut self.copy_buf));
+        self.admit_cache(h, probe, addr, &owned, now);
+        self.copy_buf = owned.data;
         true
     }
 
