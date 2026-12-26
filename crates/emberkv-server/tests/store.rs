@@ -569,6 +569,8 @@ fn store_args(dir: &Path, ram_segs: u32) -> StoreArgs {
         allow_buffered: false,
         wall_scale: 1,
         no_ttl_classes: false,
+        ckpt_d0_mb: None,
+        ckpt_interval_s: None,
     }
 }
 
@@ -948,6 +950,29 @@ fn no_ttl_classes_reaches_the_shard_config_and_is_off_by_default() {
     assert!(!open_store(&args).expect("opens").cfg.no_ttl_classes);
     args.no_ttl_classes = true;
     assert!(open_store(&args).expect("opens").cfg.no_ttl_classes);
+}
+
+#[test]
+fn ckpt_flags_reach_the_shard_config_and_default_to_the_constants() {
+    let dir = run_store_dir("ckpt-flags");
+    let _no_spawn = spawn_lock();
+    let mut args = store_args(dir.path(), RAM_SEGS_MIN_SSD);
+    let cfg = open_store(&args).expect("opens").cfg;
+    assert_eq!(cfg.ckpt_d0_bytes, CKPT_D0_BYTES);
+    assert_eq!(cfg.ckpt_max_interval_s, CKPT_MAX_INTERVAL_S);
+    args.ckpt_d0_mb = Some(1);
+    args.ckpt_interval_s = Some(1);
+    let cfg = open_store(&args).expect("opens").cfg;
+    assert_eq!(cfg.ckpt_d0_bytes, 1 << 20);
+    assert_eq!(cfg.ckpt_max_interval_s, 1);
+    args.ckpt_d0_mb = Some(3);
+    args.ckpt_interval_s = Some(600);
+    let cfg = open_store(&args).expect("opens").cfg;
+    assert_eq!(cfg.ckpt_d0_bytes, 3 << 20);
+    assert_eq!(cfg.ckpt_max_interval_s, 600);
+    // Nothing else changes.
+    assert_eq!(cfg.ckpt_pages_per_tick, CKPT_PAGES_PER_TICK);
+    assert!(!cfg.no_ttl_classes);
 }
 
 // === acceptance 5: HELLO, and D-24 on the wire ================================
@@ -1430,15 +1455,41 @@ fn format_store_for_test(dir: &Path, gb: &str, force: bool) {
     assert_eq!(out.code, Some(0), "format failed: {}", out.stderr);
 }
 
+/// Flags of every server of the kill test: a checkpoint after every MiB of D0 or
+/// every second (T-6.6, D-34). With the defaults no round would reach one.
+const CKPT_FLAGS: [&str; 4] = ["--ckpt-d0-mb", "1", "--ckpt-interval-s", "1"];
+
+/// The value of counter `name` in the STATS text, or `None` when this build of
+/// the server has no such counter.
+fn stat_counter(stats: &str, name: &str) -> Option<u64> {
+    stats.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        (k.trim() == name).then(|| v.trim().parse().ok()).flatten()
+    })
+}
+
+/// `ckpt_count` of the running server, read on a connection of its own while
+/// the writer uses the other. `None` until the core counts checkpoints (T-6.2 B).
+fn ckpt_count_of(server: &Server) -> Option<u64> {
+    let mut c = Client::connect("127.0.0.1", server.port).expect("connect for STATS");
+    let stats = c.stats(0).expect("STATS");
+    stat_counter(&stats, "ckpt_count")
+}
+
 /// The kill test: rounds of write load, stop the server (`stop`), start it
-/// again, wait for it, read every key.
+/// again, wait for it, read every key. The servers run with `CKPT_FLAGS`, and
+/// `ckpt_count` is read before each stop.
 fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
     let dir = TestDir::new(name);
     let seed = cfg.seed;
     format_store_for_test(dir.path(), &cfg.shard_gb, false);
     let mut model = Model::new(cfg.keys);
-    let mut server = Server::start(dir.path(), &[]);
+    let mut server = Server::start(dir.path(), &CKPT_FLAGS);
     let mut client = server.ready_client();
+    // `ckpt_count` of the server of each round, read just before it is stopped.
+    // A server restarts with 0, so the rounds are summed.
+    let mut ckpt_total = 0u64;
+    let mut ckpt_seen = false;
     for round in 0..cfg.rounds {
         let ctx = format!("seed {seed}, {stop:?} round {round}");
         if round > 0 && round % cfg.format_every == 0 {
@@ -1446,7 +1497,7 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
             server.kill9();
             format_store_for_test(dir.path(), &cfg.shard_gb, true);
             model.reset();
-            server = Server::start(dir.path(), &[]);
+            server = Server::start(dir.path(), &CKPT_FLAGS);
             client = server.ready_client();
         }
         let mut rng = Rng(mix(seed ^ u64::from(round)));
@@ -1460,6 +1511,10 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
             cfg.bytes_per_round,
         );
         thread::sleep(Duration::from_millis(delay));
+        if let Some(n) = ckpt_count_of(&server) {
+            ckpt_seen = true;
+            ckpt_total += n;
+        }
         match stop {
             Stop::Kill => server.kill9(),
             Stop::Term => {
@@ -1477,7 +1532,7 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
             .join()
             .unwrap_or_else(|_| panic!("{ctx}: the writer panicked"));
         // The next server opens the store at once.
-        server = Server::start(dir.path(), &[]);
+        server = Server::start(dir.path(), &CKPT_FLAGS);
         client = server.ready_client();
         verify(&mut model, &mut client, &ctx);
     }
@@ -1488,9 +1543,24 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
         model.acked,
         cfg.rounds
     );
+    // Acceptance 4: a run in which no checkpoint ran proves nothing about them.
+    // Gated: before T-6.2 B the core has no `ckpt_count`, and no checkpoint is written.
+    if ckpt_seen {
+        assert!(
+            ckpt_total > 0,
+            "seed {seed}: no checkpoint ran in {} rounds with {CKPT_FLAGS:?}",
+            cfg.rounds
+        );
+    }
     println!(
-        "{name}: {} writes answered in {} rounds, seed {seed}",
-        model.acked, cfg.rounds
+        "{name}: {} writes answered in {} rounds, seed {seed}, ckpt_count summed {}",
+        model.acked,
+        cfg.rounds,
+        if ckpt_seen {
+            ckpt_total.to_string()
+        } else {
+            "absent".to_string()
+        }
     );
 }
 

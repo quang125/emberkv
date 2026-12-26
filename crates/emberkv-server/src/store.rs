@@ -22,7 +22,7 @@ use emberkv_uring::{sys, Driver};
 
 pub use emberkv_uring::store::{shard_path, OpenedStore, RETRY_FOR};
 
-use crate::{FormatArgs, StoreArgs, GIB};
+use crate::{FormatArgs, StoreArgs, GIB, MIB};
 
 /// The operating system's source of random bytes (D-24).
 const RANDOM_SOURCE: &str = "/dev/urandom";
@@ -441,13 +441,21 @@ pub fn open_store(args: &StoreArgs) -> Result<OpenedStore, String> {
 
 /// `open_store` that gives up on a busy lock at `deadline`.
 pub(crate) fn open_store_until(args: &StoreArgs, deadline: Instant) -> Result<OpenedStore, String> {
-    open_shard_store_until(
+    let mut store = open_shard_store_until(
         &args.dir,
         args.ram_gb,
         args.allow_buffered,
         args.no_ttl_classes,
         deadline,
-    )
+    )?;
+    if let Some(mb) = args.ckpt_d0_mb {
+        // The parser has checked that the product fits; D-34.
+        store.cfg.ckpt_d0_bytes = mb.saturating_mul(MIB);
+    }
+    if let Some(s) = args.ckpt_interval_s {
+        store.cfg.ckpt_max_interval_s = s;
+    }
+    Ok(store)
 }
 
 /// `run --dir`: open the store, listen, and serve until a stop signal.

@@ -30,13 +30,17 @@ pub const EXIT_FAILURE: i32 = 1;
 /// Exit code of a bad command line.
 pub const EXIT_USAGE: i32 = 2;
 
+/// Bytes in one MiB.
+pub(crate) const MIB: u64 = 1_048_576;
+
 /// Bytes in one GiB.
 pub(crate) const GIB: f64 = 1_073_741_824.0;
 
 /// How to run the program, printed on a bad command line.
 pub const USAGE: &str = "usage: emberkv-server run --ram-only --port <base port> --ram-gb <gib> \
 --max-keys <keys> [--hash-seed <seed>]
-       emberkv-server run --dir <dir> --port <base port> --ram-gb <gib> [--allow-buffered]
+       emberkv-server run --dir <dir> --port <base port> --ram-gb <gib> [--allow-buffered] \
+[--ckpt-d0-mb <n>] [--ckpt-interval-s <n>]
        emberkv-server format --dir <dir> --shards <n> --shard-gb <gib> --max-keys <keys per shard> [--force]";
 
 /// Arguments of `emberkv-server run --ram-only`.
@@ -71,6 +75,12 @@ pub struct StoreArgs {
     pub wall_scale: u32,
     /// Every cache record goes to class C7 (`--no-ttl-classes`).
     pub no_ttl_classes: bool,
+    /// `--ckpt-d0-mb <n>`, 1 or more. None: `CKPT_D0_BYTES` (D-34). For tests
+    /// and measurements.
+    pub ckpt_d0_mb: Option<u64>,
+    /// `--ckpt-interval-s <n>`, 1 or more. None: `CKPT_MAX_INTERVAL_S` (D-34).
+    /// For tests and measurements.
+    pub ckpt_interval_s: Option<u32>,
 }
 
 /// Arguments of `emberkv-server format`.
@@ -124,6 +134,8 @@ const RUN_GRAMMAR: Grammar = Grammar {
         "--max-keys",
         "--hash-seed",
         "--wall-scale",
+        "--ckpt-d0-mb",
+        "--ckpt-interval-s",
     ],
     alone: &[
         "--ram-only",
@@ -227,6 +239,11 @@ fn parse_run(args: &[String]) -> Result<Command, UsageError> {
         if flags.has("--no-ttl-classes") {
             return usage_err("--no-ttl-classes does not go with --ram-only");
         }
+        for flag in ["--ckpt-d0-mb", "--ckpt-interval-s"] {
+            if flags.value(flag).is_some() {
+                return usage_err(format!("{flag} does not go with --ram-only"));
+            }
+        }
         if flags.value("--dir").is_some() {
             return usage_err("--dir does not go with --ram-only");
         }
@@ -259,6 +276,31 @@ fn parse_run(args: &[String]) -> Result<Command, UsageError> {
             ));
         }
     }
+    let ckpt_d0_mb: Option<u64> = match flags.value("--ckpt-d0-mb") {
+        Some(text) => {
+            let mb: u64 = parse_num("--ckpt-d0-mb", text)?;
+            if mb == 0 {
+                return usage_err("--ckpt-d0-mb must be at least 1");
+            }
+            if mb.checked_mul(MIB).is_none() {
+                return usage_err(format!(
+                    "--ckpt-d0-mb {mb} does not fit in 64 bits as bytes"
+                ));
+            }
+            Some(mb)
+        }
+        None => None,
+    };
+    let ckpt_interval_s: Option<u32> = match flags.value("--ckpt-interval-s") {
+        Some(text) => {
+            let s: u32 = parse_num("--ckpt-interval-s", text)?;
+            if s == 0 {
+                return usage_err("--ckpt-interval-s must be at least 1");
+            }
+            Some(s)
+        }
+        None => None,
+    };
     Ok(Command::RunStore(StoreArgs {
         dir: PathBuf::from(dir),
         port,
@@ -266,6 +308,8 @@ fn parse_run(args: &[String]) -> Result<Command, UsageError> {
         allow_buffered: flags.has("--allow-buffered"),
         wall_scale,
         no_ttl_classes: flags.has("--no-ttl-classes"),
+        ckpt_d0_mb,
+        ckpt_interval_s,
     }))
 }
 
@@ -640,6 +684,8 @@ mod tests {
                 allow_buffered: false,
                 wall_scale: 1,
                 no_ttl_classes: false,
+                ckpt_d0_mb: None,
+                ckpt_interval_s: None,
             }))
         );
         let cmd = parse_args(&args(&[
@@ -750,6 +796,53 @@ mod tests {
         let mut v = FULL.to_vec();
         v.push("--no-ttl-classes");
         assert!(usage_of(&v).contains("--no-ttl-classes"));
+    }
+
+    #[test]
+    fn ckpt_flags_parse_and_go_with_dir_only() {
+        let mut v = DIR_RUN.to_vec();
+        v.extend_from_slice(&["--ckpt-d0-mb", "1", "--ckpt-interval-s", "7"]);
+        match parse_args(&args(&v)) {
+            Ok(Command::RunStore(a)) => {
+                assert_eq!((a.ckpt_d0_mb, a.ckpt_interval_s), (Some(1), Some(7)));
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_args(&args(&DIR_RUN)) {
+            Ok(Command::RunStore(a)) => {
+                assert_eq!((a.ckpt_d0_mb, a.ckpt_interval_s), (None, None));
+            }
+            other => panic!("{other:?}"),
+        }
+        for flag in ["--ckpt-d0-mb", "--ckpt-interval-s"] {
+            let mut v = FULL.to_vec();
+            v.extend_from_slice(&[flag, "1"]);
+            assert!(usage_of(&v).contains(flag), "{flag}");
+        }
+    }
+
+    #[test]
+    fn ckpt_flags_refuse_zero_garbage_and_overflow() {
+        // 2^44 MiB is 2^64 bytes: one past u64.
+        let too_big = (u64::MAX / MIB + 1).to_string();
+        for (flag, bad) in [
+            ("--ckpt-d0-mb", "0"),
+            ("--ckpt-d0-mb", "x"),
+            ("--ckpt-d0-mb", "-1"),
+            ("--ckpt-d0-mb", too_big.as_str()),
+            ("--ckpt-interval-s", "0"),
+            ("--ckpt-interval-s", "x"),
+            ("--ckpt-interval-s", "4294967296"),
+        ] {
+            let mut v = DIR_RUN.to_vec();
+            v.extend_from_slice(&[flag, bad]);
+            assert!(usage_of(&v).contains(flag), "{flag} {bad}");
+        }
+        // The largest value that still fits is accepted.
+        let mut v = DIR_RUN.to_vec();
+        let max = (u64::MAX / MIB).to_string();
+        v.extend_from_slice(&["--ckpt-d0-mb", max.as_str()]);
+        assert!(parse_args(&args(&v)).is_ok());
     }
 
     const FORMAT: [&str; 9] = [
