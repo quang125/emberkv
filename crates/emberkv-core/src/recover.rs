@@ -86,6 +86,7 @@ pub(crate) enum Boot {
     Ckpt {
         sb: Superblock,
         load: Box<CkptLoad>,
+        both_copies_valid: bool,
     },
     Replay(Box<Replay>),
     /// The superblock of the new run is being written and synced.
@@ -133,7 +134,7 @@ pub(crate) struct Replay {
     table: Vec<SegEntry>,
     /// `next_seg_seq` of the state entry, or 1.
     next_seg_seq: u64,
-    /// Nothing accepted yet on the warm path. Always false until T-6.4.
+    /// The checkpoint can keep cache slots as long as replay accepts no record.
     warm: bool,
     /// `mono_ns` when the replay began.
     began_ns: u64,
@@ -404,27 +405,45 @@ impl Shard {
                     return;
                 }
                 let [a, b] = &copies;
+                let both_copies_valid = a.is_some() && b.is_some();
                 let bytes = |c: &Option<AlignedBuf>| {
                     c.as_ref().map_or_else(Vec::new, |b| b.as_slice().to_vec())
                 };
                 match pick_superblock(&bytes(a), &bytes(b)) {
-                    Some(sb) => self.start_replay(sb, now, out),
+                    Some(sb) => self.start_replay(sb, both_copies_valid, now, out),
                     None => self.fail("neither superblock is valid", out),
                 }
             }
-            (BootItem::Ckpt(seg), Some(Boot::Ckpt { sb, mut load })) => {
+            (
+                BootItem::Ckpt(seg),
+                Some(Boot::Ckpt {
+                    sb,
+                    mut load,
+                    both_copies_valid,
+                }),
+            ) => {
                 let step = match &result {
                     Ok(buf) => load.add(buf.as_slice()),
                     Err(e) => Err(format!("{e:?}")),
                 };
                 match step {
                     Ok(LoadStep::More(next)) => {
-                        self.boot = Some(Boot::Ckpt { sb, load });
+                        self.boot = Some(Boot::Ckpt {
+                            sb,
+                            load,
+                            both_copies_valid,
+                        });
                         self.boot_read(BootItem::Ckpt(next), false, out);
                     }
-                    Ok(LoadStep::Done) => self.ckpt_loaded(sb, load.finish(), now, out),
+                    Ok(LoadStep::Done) => {
+                        self.ckpt_loaded(sb, load.finish(), both_copies_valid, now, out)
+                    }
                     Err(_) if !reread => {
-                        self.boot = Some(Boot::Ckpt { sb, load });
+                        self.boot = Some(Boot::Ckpt {
+                            sb,
+                            load,
+                            both_copies_valid,
+                        });
                         self.boot_read(item, true, out);
                     }
                     Err(reason) => {
@@ -464,7 +483,13 @@ impl Shard {
 
     /// Takes over the configuration of the superblock, and reads the first segment
     /// of its checkpoint, or of the D0 log when it has none.
-    fn start_replay(&mut self, sb: Superblock, now: Time, out: &mut Vec<Action>) {
+    fn start_replay(
+        &mut self,
+        sb: Superblock,
+        both_copies_valid: bool,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
         if sb.shard_id != self.cfg.shard_id {
             let reason = format!(
                 "the file belongs to shard {}, not to shard {}",
@@ -500,7 +525,11 @@ impl Shard {
             Some(load) => {
                 let first = load.seg();
                 let load = Box::new(load);
-                self.boot = Some(Boot::Ckpt { sb, load });
+                self.boot = Some(Boot::Ckpt {
+                    sb,
+                    load,
+                    both_copies_valid,
+                });
                 self.boot_read(BootItem::Ckpt(first), false, out);
             }
             None => {
@@ -514,7 +543,14 @@ impl Shard {
     /// The checkpoint of `sb` is read: takes over what it holds, and goes on with
     /// the D0 log from its replay point. The segment table waits for the end of
     /// the replay, which has the last word on the D0 segments.
-    fn ckpt_loaded(&mut self, sb: Superblock, loaded: Loaded, now: Time, out: &mut Vec<Action>) {
+    fn ckpt_loaded(
+        &mut self,
+        sb: Superblock,
+        loaded: Loaded,
+        both_copies_valid: bool,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
         let state = loaded.state;
         self.index = loaded.index;
         self.wall_floor = self.wall_floor.max(state.wall_floor);
@@ -538,15 +574,20 @@ impl Shard {
             table: loaded.table,
             next_seg_seq: state.next_seg_seq,
             max_seg_seq: loaded.max_seg_seq,
+            warm: sb.clean && state.has_cache && both_copies_valid,
             ..Replay::new(sb, start)
         };
         if !replay.warm {
             // Before the first record is replayed: no cache key survives a crash
             // (INV-4), and the segments of these slots may have been used again.
-            self.index
-                .remove_where(|_, slot| slot.class() == Class::Cache);
+            self.drop_cache_slots();
         }
         self.begin_replay(replay, now, out);
+    }
+
+    fn drop_cache_slots(&mut self) {
+        self.index
+            .remove_where(|_, slot| slot.class() == Class::Cache);
     }
 
     fn begin_replay(&mut self, mut replay: Replay, now: Time, out: &mut Vec<Action>) {
@@ -677,6 +718,12 @@ impl Shard {
             };
             match seen {
                 Seen::Accepted(rec) => {
+                    // A later run wrote this record. Its cache layout may have
+                    // reused segments named by the clean checkpoint (D-32).
+                    if r.warm {
+                        r.warm = false;
+                        self.drop_cache_slots();
+                    }
                     let (len, epoch) = (rec.total_len, rec.epoch);
                     match self.apply(r, rec, now, out) {
                         Ok(true) => {}
@@ -935,6 +982,15 @@ impl Shard {
         if let Err(reason) = self.restore_table(&r) {
             return self.fail(&reason, out);
         }
+        if r.warm {
+            let segs = &self.segs;
+            self.index.remove_where(|_, slot| {
+                slot.class() == Class::Cache
+                    && !segs
+                        .meta(slot.addr().seg())
+                        .is_some_and(|m| matches!(m.stream, Stream::C(_)))
+            });
+        }
         if let Err(reason) = self.recount_live() {
             return self.fail(&reason, out);
         }
@@ -983,6 +1039,9 @@ impl Shard {
                     "segment {} of the checkpoint's table has two uses",
                     e.seg.0
                 ));
+            }
+            if matches!(e.stream, Stream::C(_)) {
+                self.close_cache_seg(e.seg);
             }
         }
         Ok(())
@@ -1076,11 +1135,11 @@ impl Shard {
         }
         self.ckpt.last_ns = now.mono_ns;
         self.stats.recover_total_us = micros(self.opened_ns, now);
-        self.phase = if self.shutdown_seen {
-            Phase::Draining
+        if self.shutdown_seen {
+            self.begin_draining();
         } else {
-            Phase::Ready
-        };
+            self.phase = Phase::Ready;
+        }
         // Segments no longer in use may still hold data of the last run.
         for (first, count) in self.segs.free_ranges() {
             out.push(Action::Trim {

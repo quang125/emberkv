@@ -743,9 +743,14 @@ fn shutdown_while_booting_waits_for_ready() {
     h.machine.handle(now, Event::Shutdown, &mut out);
     assert!(out.is_empty());
     assert_eq!(h.machine.phase(), Phase::Booting);
-    while h.step() {}
+    h.run_until_idle();
     assert_eq!(h.machine.phase(), Phase::Stopped);
-    assert_eq!(superblock(&h.disk, 4).epoch, 2);
+    let opening = superblock(&h.disk, 4);
+    assert_eq!(opening.epoch, 2);
+    assert!(!opening.clean);
+    let shutdown = superblock(&h.disk, 5);
+    assert_eq!(shutdown.epoch, opening.epoch);
+    assert!(shutdown.clean);
     let log = h.action_log();
     assert_eq!(log.iter().filter(|a| *a == "Stopped").count(), 1);
     assert_eq!(log.last().map(String::as_str), Some("Stopped"));

@@ -89,6 +89,7 @@ struct Driver {
     io: Vec<Io>,
     replies: Vec<(u32, Response)>,
     fatal: Vec<String>,
+    stopped: usize,
     /// `Write`, `Sync` and `Trim` actions seen.
     changes: usize,
     /// Record reads seen, and the most in flight at once.
@@ -109,6 +110,7 @@ impl Driver {
             io: Vec::new(),
             replies: Vec::new(),
             fatal: Vec::new(),
+            stopped: 0,
             changes: 0,
             record_reads: 0,
             most_reads: 0,
@@ -142,14 +144,15 @@ impl Driver {
                         self.io.push(Io::Record { io, offset, len });
                     }
                 }
-                Action::Write {
-                    io,
-                    offset,
-                    buf: IoBuf::Owned(buf),
-                } => {
+                Action::Write { io, offset, buf } => {
                     self.changes += 1;
-                    let token = self.disk.submit_write(offset, buf.as_slice());
-                    let token = token.expect("a valid write");
+                    let data = match &buf {
+                        IoBuf::Owned(buf) => buf.as_slice(),
+                        IoBuf::Shared { buf, start, len } => {
+                            &buf.as_slice()[*start as usize..(*start + *len) as usize]
+                        }
+                    };
+                    let token = self.disk.submit_write(offset, data).expect("a valid write");
                     self.io.push(Io::Write { io, token });
                 }
                 Action::Sync { io } => {
@@ -162,8 +165,8 @@ impl Driver {
                     self.disk.trim(offset, len);
                 }
                 Action::Fatal { reason } => self.fatal.push(reason),
+                Action::Stopped => self.stopped += 1,
                 Action::WakeAt { .. } => {}
-                other => panic!("{other:?}"),
             }
         }
         self.most_reads = self.most_reads.max(self.reads());
@@ -624,7 +627,11 @@ fn the_superblock_waits_for_a_read_that_the_walk_does_not_wait_for() {
     d.event(Event::Shutdown);
     assert_eq!((d.shard.phase(), d.changes), (Phase::Booting, 0));
     d.complete(0);
-    assert_eq!(d.changes, 1, "the superblock");
+    assert_eq!(d.changes, 1, "the opening superblock");
+    d.settle();
+    assert_eq!(d.shard.phase(), Phase::Stopped);
+    assert_eq!(d.stopped, 1);
+    assert_eq!(d.shard.stats().ckpt_count, 1, "the shutdown checkpoint");
 }
 
 // Acceptance 6 for the replay: bad once, the read is done again and nothing is

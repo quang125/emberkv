@@ -24,10 +24,9 @@ index 0eeed37..68e9731 100644
                  return self.issue_verify_read(op, addr, span, true, out);
              }
 diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recover.rs
-index 0e253f4..b8353d2 100644
 --- a/crates/emberkv-core/src/recover.rs
 +++ b/crates/emberkv-core/src/recover.rs
-@@ -388,7 +388,7 @@ impl Shard {
+@@ -389,7 +389,7 @@
                      .filter(|b| decode_superblock(b.as_slice()).is_ok());
                  match &valid {
                      Some(_) => {}
@@ -36,16 +35,16 @@ index 0e253f4..b8353d2 100644
                          self.boot = Some(Boot::Superblocks { copies, waiting });
                          return self.boot_read(item, true, out);
                      }
-@@ -423,7 +423,7 @@ impl Shard {
-                         self.boot_read(BootItem::Ckpt(next), false, out);
+@@ -438,7 +438,7 @@
+                     Ok(LoadStep::Done) => {
+                         self.ckpt_loaded(sb, load.finish(), both_copies_valid, now, out)
                      }
-                     Ok(LoadStep::Done) => self.ckpt_loaded(sb, load.finish(), now, out),
 -                    Err(_) if !reread => {
 +                    Err(_) if false => {
-                         self.boot = Some(Boot::Ckpt { sb, load });
-                         self.boot_read(item, true, out);
-                     }
-@@ -441,7 +441,7 @@ impl Shard {
+                         self.boot = Some(Boot::Ckpt {
+                             sb,
+                             load,
+@@ -460,7 +460,7 @@
              (BootItem::D0(seg), Some(Boot::Replay(mut replay))) => {
                  let buf = match result {
                      Ok(buf) if buf.len() == SEG_SIZE as usize => buf,
@@ -54,7 +53,7 @@ index 0e253f4..b8353d2 100644
                          replay.reread = true;
                          self.boot = Some(Boot::Replay(replay));
                          return self.boot_read(item, true, out);
-@@ -598,7 +598,7 @@ impl Shard {
+@@ -639,7 +639,7 @@
                  }
                  Err(_) => {
                      let blank = image.iter().take(SEG_HDR as usize).all(|&b| b == 0);
@@ -63,7 +62,7 @@ index 0e253f4..b8353d2 100644
                          return self.read_again(replay, 0, out);
                      }
                      false
-@@ -606,7 +606,7 @@ impl Shard {
+@@ -647,7 +647,7 @@
              };
              // Confirm even a blank or unrelated header at the checkpoint cut.
              // Without a checkpoint a new store has a blank first segment by design.
@@ -72,7 +71,7 @@ index 0e253f4..b8353d2 100644
                  return self.read_again(replay, 0, out);
              }
              if !ours && inside {
-@@ -625,7 +625,7 @@ impl Shard {
+@@ -666,7 +666,7 @@
              let mut before = Before::default();
              if inside {
                  before = r.walk_before(image);
@@ -81,7 +80,7 @@ index 0e253f4..b8353d2 100644
                      return self.read_again(replay, bad_at, out);
                  }
              } else {
-@@ -635,7 +635,7 @@ impl Shard {
+@@ -676,7 +676,7 @@
                  // commit an earlier crash has torn, and name a `next_seg` that has
                  // another use since.
                  match r.look(image, SEG_HDR) {
@@ -90,7 +89,7 @@ index 0e253f4..b8353d2 100644
                      Seen::Accepted(_) => {}
                      _ if first && r.sb.ckpt_first_seg.is_none() => {}
                      _ => return self.leave_chain(replay, now, out),
-@@ -691,7 +691,7 @@ impl Shard {
+@@ -738,7 +738,7 @@
                      r.want += 1;
                      r.prev_epoch = epoch;
                  }
@@ -99,7 +98,7 @@ index 0e253f4..b8353d2 100644
                      let at = r.at;
                      return self.read_again(replay, at, out);
                  }
-@@ -799,7 +799,7 @@ impl Shard {
+@@ -846,7 +846,7 @@
          from: u32,
          out: &mut Vec<Action>,
      ) {

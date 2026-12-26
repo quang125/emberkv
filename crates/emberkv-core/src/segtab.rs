@@ -384,8 +384,8 @@ impl SegTab {
 
     /// Puts a segment of the checkpoint's table back (`docs/formats.md` section
     /// 9.3): `Sealed`, no image, `flushed = durable = fill`, `first_lsn` 0. No
-    /// reserve applies, as in `restore_reserved`. `false`, with nothing changed,
-    /// when it is not free.
+    /// reserve applies, as in `restore_reserved`. Recovery recounts `rec_live`
+    /// from the index. `false`, with nothing changed, when it is not free.
     pub(crate) fn restore_entry(&mut self, e: &SegEntry, last_lsn: Lsn) -> bool {
         if !self.restore_reserved(e.seg, e.stream) {
             return false;
@@ -396,7 +396,6 @@ impl SegTab {
             meta.flushed = e.fill;
             meta.durable = e.fill;
             meta.rec_total = e.rec_total;
-            meta.rec_live = e.rec_live;
             meta.max_expire = e.max_expire;
             meta.seg_seq = e.seg_seq;
             meta.last_lsn = last_lsn;
