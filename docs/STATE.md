@@ -19,11 +19,11 @@ The table records no hashes. Look up the commit of a task with `git log --onelin
 
 | Task | Status | Notes |
 |---|---|---|
-| T-5.1 | TODO | |
-| T-5.2 | TODO | |
-| T-5.3 | TODO | |
-| T-5.4 | TODO | |
-| T-5.5 | TODO | |
+| T-5.1 | DONE | PASS at review 1; findings fixed |
+| T-5.2 | DONE | PASS at review 1; findings fixed |
+| T-5.3 | DONE | PASS at review 1; findings fixed |
+| T-5.4 | DONE | PASS at review 1; test added; reserve of D-28 |
+| T-5.5 | REVIEW | BLOCK at review 1, fixed; second review to come |
 | T-5.6 | TODO | |
 
 ## Open bugs

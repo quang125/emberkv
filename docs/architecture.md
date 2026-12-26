@@ -351,8 +351,13 @@ pub enum SegImage { Mutable(AlignedBuf), Frozen(Rc<AlignedBuf>) }
 - An address can be read from RAM when its segment has an `image`.
 - The image of a segment is zeroed on every allocation, including when the buffer is reused.
 - `seg_seq` is the shard-wide counter for all streams, including RAM segments, starting from 1. Each segment gets the next number when it is opened.
+<<<<<<< HEAD
 - `rec_live` counts live records in the sense of section 14.3 step 4: a slot points directly at it, or a slot points at its hot copy. It decreases when such a slot is removed or replaced by another record. Copying a durable record into a hot copy, and pointing the slot back to `home` when the copy is evicted, do not change the `rec_live` of the segment holding the original. It is used to decide when to sweep and which segment to choose. For a D0, D1 or D2 segment it is an estimate and never a reason to release the segment. For a cache segment it is exact: it equals the number of slots that point into the segment, because no hot copy names a cache record. There `rec_live = 0` is a condition for release (section 7.4), never a sufficient one.
 - `free_at_alloc` and `reserve_at_alloc` are recorded when an SSD segment is taken from the free list. `free_at_alloc` is the number of free segments just before the take, counted the same way as in the allocation decision (section 7.2). `reserve_at_alloc` depends on the stream: CKPT is 0; D1, D2 are `RESERVE_CKPT`; D0 is `RESERVE_CLEAN`; the C streams are `RESERVE_PUT`. The structure checker requires `free_at_alloc > reserve_at_alloc` for every SSD segment in use (INV-16).
+=======
+- `rec_live` counts live records in the sense of section 14.3 step 4: a slot points directly at it, or a slot points at its hot copy. It decreases when such a slot is removed or replaced by another record. Copying a durable record into a hot copy, and pointing the slot back to `home` when the copy is evicted, do not change the `rec_live` of the segment holding the original. It is used only to decide when to sweep and which segment to choose, never to release a segment.
+- `free_at_alloc` and `reserve_at_alloc` are recorded when an SSD segment is taken from the free list. `free_at_alloc` is the number of free segments just before the take, counted the same way as in the allocation decision (section 7.2). `reserve_at_alloc` depends on the stream: CKPT is 0; D1, D2 are `RESERVE_CKPT`; D0 is `RESERVE_CLEAN`; the C streams are `RESERVE_CACHE`. The structure checker requires `free_at_alloc > reserve_at_alloc` for every SSD segment in use (INV-16).
+>>>>>>> decision/D-28
 - RAM segments, and every segment rebuilt when the store is opened (section 13.5), have `bad = false`, `free_at_alloc = NONE_U32`, `reserve_at_alloc = 0`.
 
 ### 7.2 Allocating SSD segments
@@ -366,12 +371,13 @@ pub enum SegImage { Mutable(AlignedBuf), Frozen(Rc<AlignedBuf>) }
 | `RESERVE_CKPT` | `2 × N + 2` | Only the CKPT stream is given segments |
 | `RESERVE_CLEAN` | `RESERVE_CKPT + RESERVE_CLEAN_SEGS` | Adds D1, D2 (the cleaner) |
 | `RESERVE_DELETE` | `RESERVE_CLEAN + RESERVE_DELETE_SEGS` | Adds D0; a durable DELETE is rejected with `ERR_FULL` |
-| `RESERVE_PUT` | `RESERVE_DELETE + RESERVE_PUT_SEGS` | A durable PUT is rejected with `ERR_FULL`; the C streams are not given segments |
+| `RESERVE_PUT` | `RESERVE_DELETE + RESERVE_PUT_SEGS` | A durable PUT is rejected with `ERR_FULL` |
+| `RESERVE_CACHE` | `RESERVE_PUT + RESERVE_CACHE_SEGS` | Durable commands still run; the C streams are not given segments (D-28) |
 | `LOW_WATER` | `RESERVE_PUT + max(LOW_WATER_MIN_SEGS, LOW_WATER_PCT% of the number of segments)` | Every stream is still given segments, but reclamation runs |
 
 - The margin is `LOW_WATER − RESERVE_PUT`. The cleaner needs it, because space the cleaner recovers can be reused only after a checkpoint: from the moment sweeping starts until the checkpoint takes effect, durable commands and the cleaner's copies both take segments from the margin.
-- Read the table from top to bottom: each row adds a right over the row above it. A write stream is given a segment when the number of free segments is greater than its level: CKPT greater than 0; D1, D2 greater than `RESERVE_CKPT`; D0 greater than `RESERVE_CLEAN`; the C streams greater than `RESERVE_PUT`.
-- When comparing with `RESERVE_CLEAN`, `RESERVE_DELETE`, `RESERVE_PUT` and `LOW_WATER`, the number of free segments is increased by the number of segments the running checkpoint has taken. Those segments are made up for when the checkpoint takes effect and the old checkpoint is returned, so a running checkpoint does not wrongly make durable commands get `ERR_FULL`.
+- Read the table from top to bottom: each row adds a right over the row above it. A write stream is given a segment when the number of free segments is greater than its level: CKPT greater than 0; D1, D2 greater than `RESERVE_CKPT`; D0 greater than `RESERVE_CLEAN`; the C streams greater than `RESERVE_CACHE`.
+- When comparing with `RESERVE_CLEAN`, `RESERVE_DELETE`, `RESERVE_PUT`, `RESERVE_CACHE` and `LOW_WATER`, the number of free segments is increased by the number of segments the running checkpoint has taken. Those segments are made up for when the checkpoint takes effect and the old checkpoint is returned, so a running checkpoint does not wrongly make durable commands get `ERR_FULL`.
 - Whether to accept a durable command is decided when the command starts to run (right when it arrives, or when it is taken from the queue of a lock), before the record is appended and before an LSN is assigned: a durable PUT that starts when the number of free segments is not greater than `RESERVE_PUT` gets `ERR_FULL`; a durable DELETE that starts when the number of free segments is not greater than `RESERVE_DELETE` gets `ERR_FULL`.
 - D0 needs to be given a segment only when the number of free segments is greater than `RESERVE_CLEAN`; with the two thresholds above, that is always true. If a segment still cannot be given, the command gets `ERR_FULL`.
 - If the C stream cannot be given a segment, the record being admitted is dropped (`ram_drop_no_space`); no command has to wait.

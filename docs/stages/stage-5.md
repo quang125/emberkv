@@ -122,7 +122,7 @@ impl Shard { pub fn cstreams(&self) -> &CacheStreams; }
     2. `append_cache` with `RecordSpec { lsn: 0, epoch: self.epoch, expire_at, class: Cache, tombstone: false, home: None, key, value }`.
     3. `Some(new)`: `index.replace(probe, addr, new, span_of(new.offset(), encoded_len(key, value, false)))`, `index.set_freq(probe, new, 0)`, `lower_live(addr.seg())`, `raise_live(new.seg())`, `ram_to_ssd += 1`.
     4. `None`: `unlink`, `ghost.insert(h)`, `ram_drop_no_space += 1`.
-  - `append_cache`: with an open segment, `segs.append`. With none, `segs.alloc_ssd(Stream::C(class), now)`, which already checks `ssd_free > reserve_put()` and `ram_free > 0`; on success set `open[class]`, `segs_opened += 1`, append. **In this task only**, an open segment without room for the record returns `None`; T-5.2 replaces that branch.
+  - `append_cache`: with an open segment, `segs.append`. With none, `segs.alloc_ssd(Stream::C(class), now)`, which already checks `ssd_free > reserve_put()` (`reserve_cache()` from T-5.4 on) and `ram_free > 0`; on success set `open[class]`, `segs_opened += 1`, append. **In this task only**, an open segment without room for the record returns `None`; T-5.2 replaces that branch.
   - Do not open a segment for a record that is then not appended: a stream without records holds no buffer.
   - `SegTab::append` already maintains `max_expire` (`merge_expire`). Nothing to add. With `no_ttl_classes`, C7 may have `max_expire != 0`; expiry looks at C0 to C6 only, so this is harmless.
   - Emergency eviction (`evict_urgent`, RAM full): `alloc_ssd` returns `None`, so admission never takes the RAM segment that is being freed. Records still go into an open buffer with room; the others are dropped. The victim is always freed.
@@ -132,7 +132,7 @@ impl Shard { pub fn cstreams(&self) -> &CacheStreams; }
   2. A cache record with `freq = 1` leaves the new area with 599 seconds left: not admitted, slot removed, `ram_drop_short_ttl` rose by 1. Without an expiry: goes to C7.
   3. A cache record with `freq = 0` leaves the new area: not admitted, however long its TTL; `ram_drop_cold` rose by 1.
   4. An admitted record that is not yet on the SSD is served by GET from the buffer without a `Read`.
-  5. A C stream gets a segment only when the number of free segments is greater than `RESERVE_PUT`. When it gets none, the record is dropped (slot removed, hash put in the filter of recent drops), `ram_drop_no_space` rises by 1, and the running command is not held up. Tested for no free SSD segment above the reserve, and for `ram_free == 0`.
+  5. A C stream gets a segment only when the number of free segments is greater than `RESERVE_PUT` (`RESERVE_CACHE` from T-5.4 on, D-28). When it gets none, the record is dropped (slot removed, hash put in the filter of recent drops), `ram_drop_no_space` rises by 1, and the running command is not held up. Tested for no free SSD segment above the reserve, and for `ram_free == 0`.
   6. `max_expire` of a segment equals the latest expiry of its records; a C7 segment has `max_expire = 0` (with TTL classes on).
   7. A cache record with `freq = 0` leaves the hot area with at least `MIN_SSD_TTL` left, or without an expiry: admitted into the stream of its TTL class. With less left: slot removed.
   8. A record with `freq = 2` in the new area, and one with `freq = 1` in the hot area, while no hot segment can be had but the C buffer has room: admitted, with `freq` 0.
@@ -317,6 +317,8 @@ impl Shard {
 // segtab.rs
 impl SegTab {
     pub fn ssd_segs(&self) -> u32;
+    /// reserve_put() + RESERVE_CACHE_SEGS (D-28): the level of the C streams.
+    pub fn reserve_cache(&self) -> u32;
     /// reserve_put() + max(LOW_WATER_MIN_SEGS, ssd_segs * LOW_WATER_PCT / 100), computed in u64.
     pub fn low_water(&self) -> u32;
 }
@@ -345,15 +347,15 @@ pub struct CacheStreams { /* as before, plus */
   - `reinserted` survives the second read, so a segment never writes more than `REINSERT_MAX_BYTES`. Draining applies the same rules, with the time and `freq` of that moment. Sweeping copies nothing.
   - **Finish** counts `cseg_freed_evicted` instead of `cseg_freed_expired`.
   - Progress: each evicted segment frees 1 MiB and writes at most 256 KiB, so eviction always gains space.
-  - **Reserves:** `pick_ssd` already uses `reserve_put()` for C streams. Do not change it.
-  - **`check.rs`:** `check_reserves` also requires `reserve_at_alloc >= reserve_put()` for every C segment in use, or it returns `INV-16: …`. Without it, a C stream that uses a lower reserve is not seen, because `free_at_alloc > reserve_at_alloc` still holds. `RESERVE_PUT` is constant in this stage; stage 6 makes it vary and must revisit this check.
+  - **Reserves (D-28):** `RESERVE_CACHE_SEGS = 4` in `consts.rs`; `pick_ssd` uses `reserve_cache()` for C streams instead of `reserve_put()`. Nothing changes for D0, durable commands or `low_water()`. Tests of T-5.1 that count on the old level are moved to the new one.
+  - **`check.rs`:** `check_reserves` also requires `reserve_at_alloc >= reserve_cache()` for every C segment in use, or it returns `INV-16: …`. Without it, a C stream that uses a lower reserve is not seen, because `free_at_alloc > reserve_at_alloc` still holds. `RESERVE_PUT` is constant in this stage; stage 6 makes it vary and must revisit this check.
 - **Acceptance:**
   1. The number of free segments is not greater than `LOW_WATER`: expired segments are handled first, then the closed cache segment with the smallest `seg_seq` over all C streams. Eviction repeats until the number of free segments exceeds `LOW_WATER + LOW_WATER_SLACK`, or no closed cache segment is left.
   2. A live, unexpired record with `freq >= 1` in an evicted segment is copied to the open segment of a C stream with `freq` lowered by 1, at most `REINSERT_MAX_PCT` percent of the segment size; every other slot pointing into the segment is removed. The segment becomes `Free`, with a `Trim`. `cseg_freed_evicted` rises by 1; `cseg_reinsert_bytes` rises by exactly the bytes copied.
   3. The record is copied to the stream of its current remaining time, which may differ from the old one. Less than `MIN_SSD_TTL` left: not copied, slot removed.
-  4. Writing ten times the SSD capacity of cache data: the number of segments in use never exceeds `ssd_segs`; a C stream never gets a segment when the number of free segments is not greater than `RESERVE_PUT`.
-  5. SSD full of cache data, a durable PUT arrives: with C streams stopped by their reserve and `RESERVE_PUT + 1` segments free, it succeeds at once, and eviction then brings the free segments above `LOW_WATER`. With exactly `RESERVE_PUT` free it gets `ERR_FULL` without a change of state, and succeeds after one cache segment was reclaimed (see "Risks", first item).
-  6. `check_invariants` extends INV-16 to the C streams: every C segment in use has `free_at_alloc > reserve_at_alloc`, with `reserve_at_alloc` equal to `RESERVE_PUT` at the time of allocation. A test sets a lower `reserve_at_alloc` by hand and gets an error with `INV-16`.
+  4. Writing ten times the SSD capacity of cache data: the number of segments in use never exceeds `ssd_segs`; a C stream never gets a segment when the number of free segments is not greater than `RESERVE_CACHE`.
+  5. SSD full of cache data, a durable PUT arrives: with C streams stopped by their reserve, exactly `RESERVE_CACHE` segments are free; durable PUTs that open `RESERVE_CACHE_SEGS` new D0 segments all succeed without waiting for eviction, and eviction then brings the free segments above `LOW_WATER`. With exactly `RESERVE_PUT` free it gets `ERR_FULL` without a change of state, and succeeds after one cache segment was reclaimed (see "Risks", first item).
+  6. `check_invariants` extends INV-16 to the C streams: every C segment in use has `free_at_alloc > reserve_at_alloc`, with `reserve_at_alloc` equal to `RESERVE_CACHE` at the time of allocation. A test sets a lower `reserve_at_alloc` by hand and gets an error with `INV-16`.
   7. A live record in an evicted segment whose lock is held is skipped and looked at again later. The segment becomes `Free` only after every such record was handled.
   8. An evicted segment where the walk is still incomplete after the second read: handled as in T-5.3 acceptance 7 (`remove_where`, `err_corrupt` rises by 1, then the segment is freed). Records copied in the first walk stay readable at their new place, and the total copied stays within the limit.
   9. An evicted segment holds the old version of a cache record that was copied to the hot area (T-5.2 acceptance 5): the old version is not live and is not copied. After the segment is freed, a GET of the key returns the right value from RAM without a `Read`.
@@ -398,7 +400,7 @@ pub struct Scenario { /* as before, plus */
 | `DurableModes` | crashes 1 to 3, `reopen_crash = 1/2`, `reopen_window = 40`, `straddle = 1/2`, `straddle_max = 2`, `double = 1/2`, `double_cmds = 1..=6`, `small_ssd_pct = 15`, `small_ssd_segs = 24`, `heavy_pct = 0`, `inflight_pct = 50`, `inflight_wait = 64` |
 | `trim_noop`, `crash` | 1/2, `Chance::NEVER` (crashes come from `DurableModes`) |
 
-  - `small_ssd_pct = 15` is decided. A store of 24 segments is always below `LOW_WATER` (26), so it evicts all the time and comes near `RESERVE_PUT` (10): this covers `ram_drop_no_space` and planted bug (d). The other seeds have 64 segments, of which D0 uses a few.
+  - `small_ssd_pct = 15` is decided. A store of 24 segments is always below `LOW_WATER` (26), so it evicts all the time and comes near `RESERVE_CACHE` (14): this covers `ram_drop_no_space` and planted bug (d). The other seeds have 64 segments, of which D0 uses a few.
   - **Measuring test** in `stage5_runner.rs`: 100 seeds. More than half of them have each of: RAM turned over at least three times, `ram_to_ssd`, `ram_drop_short_ttl`, `ram_drop_cold`, `hit_ssd_cache`, `read_retries`, `cseg_freed_expired`, `cseg_freed_evicted` and `cseg_reinsert_bytes` above 0, and a crash. At least one seed has `ram_drop_no_space > 0`, at least one a crash with a cache write in flight. No 64-segment seed ends with D0 holding more than half the SSD. Goal: under 2 seconds per seed in a release build.
   - **Planted bugs.** Each patch starts with `# scenario: cache-ssd`, `# seeds: 1000` and its `# expect:` line. (a) to (d) are the approved four; (e) to (h) are added for the new states.
 
@@ -407,7 +409,7 @@ pub struct Scenario { /* as before, plus */
 | `T-5.5-a.patch` | `cstream.rs`: an expired segment is freed without removing the slots that point into it | `INV-7` |
 | `T-5.5-b.patch` | `ops.rs`: `put_cache` removes only the first cold slot with the same tag instead of all | `INV-8, INV-3, INV-6` |
 | `T-5.5-c.patch` | `cstream.rs`: eviction copies the record to the new segment but does not update the slot | `INV-7` |
-| `T-5.5-d.patch` | `segtab.rs`: a C stream allocates out of the reserve of the durable class (`reserve_clean()` instead of `reserve_put()`) | `INV-16` |
+| `T-5.5-d.patch` | `segtab.rs`: a C stream allocates out of the reserve of the durable class (`reserve_clean()` instead of `reserve_cache()`) | `INV-16` |
 | `T-5.5-e.patch` | `cstream.rs`: the image is dropped when the `Write` is submitted, not at `WriteDone` | `INV-7` |
 | `T-5.5-f.patch` | `ram.rs` or `ops.rs`: promotion of a cold cache record inserts a second slot instead of replacing the old one | `INV-8` |
 | `T-5.5-g.patch` | `cstream.rs`: reclaim ignores held locks | `INV-24, INV-7` |
@@ -483,7 +485,7 @@ pub struct StoreArgs { /* as before, plus */ pub wall_scale: u32, pub no_ttl_cla
 
 ## Risks and decisions for the human
 
-- **Proposed decision: a higher reserve for the C streams.** A C stream may take a segment while 11 are free, which leaves exactly `RESERVE_PUT` (10), and at 10 a durable PUT is refused (`free <= RESERVE_PUT`). So the cache class alone can make a durable PUT get `ERR_FULL` until the next segment is reclaimed, against the aim "the durable class always has its reserve". Eviction starts at 26 free segments, so this needs a burst or a tiny SSD, and no acknowledged data is at risk. Recommendation: accept a separate level `RESERVE_CACHE = RESERVE_PUT + 4` for the C streams. It changes `formats.md` section 1, `architecture.md` sections 7.1 and 7.2, and the text of INV-16, so it is not part of this spec. Until then T-5.4 acceptance 5 describes the current behaviour.
+- **A higher reserve for the C streams** was proposed here and is decided: D-28. The C streams stop at `RESERVE_CACHE = RESERVE_PUT + 4`; T-5.4 brings it into the code.
 - **H2 or H3 is FAIL or INCONCLUSIVE.** This does not block closing the stage. Thresholds are not changed after the numbers are known. The real result goes into the close report; the human accepts it or opens a `D-n` on `MIN_SSD_TTL`, the `freq` condition or the number of TTL classes.
 - **A trace without TTLs or with very long ones** says nothing about H3. Use another cluster and note the reason, or record H3 as INCONCLUSIVE.
 - **Traces are downloaded data.** Never commit them (R11 and `.gitignore`).
