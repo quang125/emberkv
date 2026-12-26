@@ -70,6 +70,7 @@ enum Act {
 enum Fault {
     Error,
     Short,
+    BlankBlock,
     /// One bit of the byte at this offset of the file.
     Flip(u64),
 }
@@ -181,6 +182,10 @@ impl Probe {
             Some(Fault::Error) => *result = Err(IoError::Os(5)),
             Some(Fault::Short) => {
                 *result = Ok(emberkv_buf::AlignedBuf::zeroed(BLOCK as usize).expect("a buffer"));
+            }
+            Some(Fault::BlankBlock) => {
+                let buf = result.as_mut().expect("a read of the disk");
+                buf.as_mut_slice()[..BLOCK as usize].fill(0);
             }
             Some(Fault::Flip(at)) => {
                 let buf = result.as_mut().expect("a read of the disk");
@@ -1413,7 +1418,7 @@ fn a_replay_segment_that_never_became_durable_is_opened_anew() {
     let st = stats(&h);
     assert_eq!(
         (st.recover_replayed, st.read_retries, st.err_corrupt),
-        (0, 0, 0)
+        (0, 1, 0)
     );
     assert_eq!(h.machine.shard.install_mark(), s.ckpt_lsn);
     // It is the only one the log has: no reserved segment after it.
@@ -1442,7 +1447,7 @@ fn a_replay_segment_that_never_became_durable_is_opened_anew() {
 // the segment is opened anew.
 #[test]
 fn a_leftover_header_at_the_replay_point_is_not_used() {
-    for first_lsn in [0, 7] {
+    for (first_lsn, wrong_chain) in [(0, false), (7, false), (0, true)] {
         let (mut disk, s) = lost_first_commit(0);
         let (ckpt_segs, _) = ckpt(&disk);
         let left = SegHeader {
@@ -1454,10 +1459,11 @@ fn a_leftover_header_at_the_replay_point_is_not_used() {
             next_seg: Some(SegId(ckpt_segs[0])),
             epoch: 1,
             store_id: u64_at(&STORE_ID, 0),
-            chain_seq: s.chain_seq,
+            chain_seq: s.chain_seq + u64::from(wrong_chain),
         };
         poke_header(&mut disk, s.seg, &left);
         let mut h = open(disk, cfg(64));
+        assert_eq!(stats(&h).read_retries, u64::from(wrong_chain));
         assert_eq!(d0_reserved(&h), [s.seg]);
         put_ok(&mut h, b"b", b"2");
         let mut h = open(crash(h, &LOSE_ALL), cfg(64));
@@ -2145,4 +2151,66 @@ fn many_crashes_in_a_row_lose_nothing_that_was_acknowledged() {
         && met.ahead > 5
         && met.with_cache > 3;
     assert!(enough, "{met:?}");
+}
+
+#[test]
+fn an_unopened_post_cut_segment_stays_free_after_a_new_replay_header() {
+    let c = cfg(64);
+    let mut h = new_store(60, c.clone());
+    put_ok(&mut h, b"before", b"acknowledged");
+    let before = fill_segment(&mut h);
+    let start = d0_reserved(&h)[0];
+    let held = |a: &Act| matches!(a, Act::Write { offset, .. } if place_of(*offset) == Some(start));
+    for i in 0..140u32 {
+        h.request(1, i, dput(&i.to_le_bytes(), &[1; VAL_MAX]));
+    }
+    let after = tail(&h).0;
+    assert_ne!(after, start);
+    assert_ne!(after, before);
+    assert!(h.machine.queue.iter().any(|(_, act)| held(act)));
+    start_ckpt(&mut h);
+    finish_ckpt(&mut h, held);
+    let disk = crash(h, &LOSE_ALL);
+    let cut = state(&disk);
+    assert_eq!((cut.seg, cut.off), (start, SEG_HDR));
+    let rows = table(&disk);
+    let seq = |seg| rows.iter().find(|row| row.0 == seg).unwrap().4;
+    let after_seq = seq(after);
+    assert!(seq(before) < seq(start) && seq(start) < after_seq);
+    assert!(header(&disk, start).is_none() && header(&disk, after).is_none());
+
+    let mut h = open(disk, c.clone());
+    assert!(h.machine.shard.segtab().meta(SegId(after)).is_none());
+    assert_value(&mut h, b"before", b"acknowledged");
+    put_ok(&mut h, b"new run", b"acknowledged");
+    assert!(header(&h.disk, start).unwrap().seg_seq > after_seq);
+
+    let mut interrupted = start_open(crash(h, &LOSE_ALL), c.clone(), clock0(), Faults::default());
+    while complete(&mut interrupted, |a| matches!(a, Act::Read { .. })) {}
+    assert_eq!(interrupted.machine.phase(), Phase::Booting);
+    assert!(complete(&mut interrupted, |a| matches!(
+        a,
+        Act::Write { .. }
+    )));
+    let mut h = open(crash(interrupted, &LOSE_ALL), c);
+    assert_eq!(stats(&h).recover_replayed, 1);
+    assert_value(&mut h, b"before", b"acknowledged");
+    assert_value(&mut h, b"new run", b"acknowledged");
+    let after = h.machine.shard.segtab().meta(SegId(after));
+    assert!(after.is_none_or(|m| m.state == SegState::Reserved));
+}
+
+#[test]
+fn a_blank_first_read_at_offset_64_is_retried() {
+    let c = cfg(64);
+    let (disk, cut) = lost_first_commit(0);
+    let mut h = open(disk, c.clone());
+    put_ok(&mut h, b"after checkpoint", b"acknowledged");
+    let disk = crash(h, &LOSE_ALL);
+    assert_eq!(log_after_ckpt(&disk).accepted, 1);
+    let mut h = open_with(disk, c, vec![(seg_offset(cut.seg), Fault::BlankBlock, 1)]);
+    assert_ready(&h);
+    assert_value(&mut h, b"a", b"1");
+    assert_value(&mut h, b"after checkpoint", b"acknowledged");
+    assert_eq!(stats(&h).read_retries, 1);
 }

@@ -604,12 +604,14 @@ impl Shard {
                     false
                 }
             };
+            // Confirm even a blank or unrelated header at the checkpoint cut.
+            // Without a checkpoint a new store has a blank first segment by design.
+            if !ours && first && r.sb.ckpt_first_seg.is_some() && !r.reread {
+                return self.read_again(replay, 0, out);
+            }
             if !ours && inside {
                 // Going on would open the segment anew, over records that were
                 // durable when the checkpoint was made (D-33).
-                if !r.reread {
-                    return self.read_again(replay, 0, out);
-                }
                 let reason = format!(
                     "D0 segment {} has no valid header, and the checkpoint has its \
                      replay point at offset {} in it",
