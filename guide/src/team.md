@@ -57,7 +57,6 @@ The exact models, taken from the run logs on 26 December 2026, in the middle of 
 | Gemini web app, driven through Claude in Chrome | Neon, as the app names it | Web research for T-9.3, one trial |
 
 - **Written ahead** means that the code waits on its own branch. It is reviewed and merged when its stage opens.
-- Antigravity also offers Claude models. One run of T-4.3 with `claude-opus-5-5-high` used up its five-hour quota in about four minutes and returned nothing. GPT then did the task, and Claude models are no longer called that way.
 
 ### The Gemini web app: what the trial showed
 
