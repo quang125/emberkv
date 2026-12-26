@@ -629,6 +629,14 @@ fn an_empty_directory_asks_for_format() {
     assert!(reason.contains("format"), "{reason}");
 }
 
+/// Inverts one byte. The ids in a superblock are random, so writing a fixed value over
+/// one of their bytes changes nothing once in 256 runs.
+fn flip_byte(file: &File, at: u64) {
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, at).expect("peek");
+    file.write_all_at(&[!byte[0]], at).expect("poke");
+}
+
 #[test]
 fn one_good_superblock_is_enough_and_two_bad_ones_are_not() {
     let dir = run_store_dir("open-copies");
@@ -638,9 +646,9 @@ fn one_good_superblock_is_enough_and_two_bad_ones_are_not() {
         .open(dir.file())
         .expect("open");
     // Copy B damaged: A is used. Then A damaged too.
-    file.write_all_at(&[0xFF], SB_SIZE + 20).expect("poke");
+    flip_byte(&file, SB_SIZE + 20);
     assert!(open_store(&store_args(dir.path(), 64)).is_ok());
-    file.write_all_at(&[0xFF], 20).expect("poke");
+    flip_byte(&file, 20);
     let reason = refusal(&dir, 64);
     assert!(reason.contains("no valid superblock"), "{reason}");
     assert!(
