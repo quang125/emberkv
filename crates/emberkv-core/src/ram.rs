@@ -846,7 +846,7 @@ impl Shard {
 
     /// Removes every slot of `seg` whose lock is not held. Returns the offsets
     /// the remaining slots (lock held) point at.
-    fn sweep_segment(&mut self, seg: SegId) -> BTreeSet<u32> {
+    pub(crate) fn sweep_segment(&mut self, seg: SegId) -> BTreeSet<u32> {
         self.unlink_where(|a| a.seg() == seg)
     }
 

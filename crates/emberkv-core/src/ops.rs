@@ -2270,6 +2270,7 @@ mod tests {
                 "ram_drop_no_space",
                 "ram_to_hot",
                 "ram_to_ssd",
+                "cseg_freed_expired",
                 "commits",
                 "commit_records",
                 "commit_pad_bytes",

@@ -559,6 +559,23 @@ impl SegTab {
         true
     }
 
+    /// Makes the SSD segment `seg` `Free`. `false`, with nothing changed, for a
+    /// RAM segment, a free segment, one that still has an image, or one that is
+    /// not `Sealed`. The caller answers for the rest: no slot points into the
+    /// segment, no `Write` of it and no `Read` by a background task is in
+    /// flight, and a `Trim` follows (`docs/architecture.md` section 7.3).
+    pub(crate) fn free_ssd(&mut self, seg: SegId) -> bool {
+        let reclaimable = !seg.is_ram_only()
+            && self
+                .meta(seg)
+                .is_some_and(|m| m.state == SegState::Sealed && m.image.is_none());
+        if reclaimable {
+            self.ssd[seg.0 as usize] = None;
+            self.ssd_free.insert(seg);
+        }
+        reclaimable
+    }
+
     /// The CRC of the records of this store, to read the images with.
     pub fn record_crc(&self) -> &RecordCrc {
         &self.crc
@@ -1997,6 +2014,40 @@ mod tests {
             "it can be dropped when it is sealed and durable"
         );
         assert!(!t.drop_image(open));
+    }
+
+    #[test]
+    fn free_ssd_takes_only_a_sealed_ssd_segment_without_an_image() {
+        let mut t = SegTab::new(4, 40, 7);
+        let ram = t.alloc_ram(Stream::RamNew, at(1)).expect("room");
+        t.seal(ram);
+        let seg = t.alloc_ssd(Stream::C(2), at(1)).expect("room");
+        let reserved = t.reserve_ssd(Stream::D0).expect("room");
+        t.append(seg, &cache_spec(b"k", b"v", 9)).expect("fits");
+        let refused = |t: &mut SegTab, id| {
+            let before = (t.meta(id).cloned(), t.ssd_free(), t.ram_used());
+            assert!(!t.free_ssd(id), "{id:?}");
+            assert_eq!((t.meta(id).cloned(), t.ssd_free(), t.ram_used()), before);
+        };
+        for id in [ram, seg, reserved, SegId(30), SegId(40), SegId(u32::MAX)] {
+            refused(&mut t, id);
+        }
+        t.seal(seg);
+        refused(&mut t, seg); // Its image is still there.
+        t.meta_mut(seg).expect("in use").flushed = BLOCK;
+        assert!(t.drop_image(seg));
+        t.meta_mut(seg).expect("in use").state = SegState::Open;
+        refused(&mut t, seg);
+        t.meta_mut(seg).expect("in use").state = SegState::Sealed;
+
+        let free = t.ssd_free();
+        assert!(t.free_ssd(seg));
+        assert_eq!((t.meta(seg), t.ssd_free()), (None, free + 1));
+        refused(&mut t, seg);
+        // The smallest free id: the same segment, in another use.
+        assert_eq!(t.alloc_ssd(Stream::C(0), at(2)), Some(seg));
+        let again = t.meta(seg).map(|m| (m.rec_total, m.fill));
+        assert_eq!(again, Some((0, SEG_HDR)));
     }
 
     // T-5.2: no sync covers a cache segment, so what counts is what was submitted.
