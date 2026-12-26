@@ -8,8 +8,9 @@ use std::rc::Rc;
 use emberkv_buf::AlignedBuf;
 
 use crate::consts::{
-    BLOCK, MAX_SSD_SEGS, NONE_U32, RAM_SEG_BASE, RESERVE_CLEAN_SEGS, RESERVE_DELETE_SEGS,
-    RESERVE_PUT_SEGS, SEG_BASE, SEG_HDR, SEG_ID_BITS, SEG_SIZE,
+    BLOCK, LOW_WATER_MIN_SEGS, LOW_WATER_PCT, MAX_SSD_SEGS, NONE_U32, RAM_SEG_BASE,
+    RESERVE_CACHE_SEGS, RESERVE_CLEAN_SEGS, RESERVE_DELETE_SEGS, RESERVE_PUT_SEGS, SEG_BASE,
+    SEG_HDR, SEG_ID_BITS, SEG_SIZE,
 };
 use crate::record::{
     decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordError,
@@ -390,6 +391,12 @@ impl SegTab {
         runs
     }
 
+    /// SSD segments of the store, free or not.
+    pub fn ssd_segs(&self) -> u32 {
+        // Built from a u32 in `new`.
+        self.ssd.len() as u32
+    }
+
     /// SSD segments in state `Free`.
     pub fn ssd_free(&self) -> u32 {
         // At most ssd_segs ids, which is a u32.
@@ -424,9 +431,23 @@ impl SegTab {
     }
 
     /// `RESERVE_PUT`: with no more free SSD segments than this, durable PUT is
-    /// refused and the cache streams get none.
+    /// refused.
     pub fn reserve_put(&self) -> u32 {
         self.reserve_delete() + RESERVE_PUT_SEGS
+    }
+
+    /// `RESERVE_CACHE` (D-28): with no more free SSD segments than this, the
+    /// cache streams get none.
+    pub fn reserve_cache(&self) -> u32 {
+        self.reserve_put() + RESERVE_CACHE_SEGS
+    }
+
+    /// `LOW_WATER`: with no more free SSD segments than this, segments are
+    /// reclaimed for lack of space.
+    pub fn low_water(&self) -> u32 {
+        let part = u64::from(self.ssd_segs()) * u64::from(LOW_WATER_PCT) / 100;
+        // At most ssd_segs, which is a u32.
+        self.reserve_put() + LOW_WATER_MIN_SEGS.max(part as u32)
     }
 
     /// The segment `stream` would get now and the reserve applied to it; `None`
@@ -436,7 +457,7 @@ impl SegTab {
             Stream::Ckpt => 0,
             Stream::D1 | Stream::D2 => self.reserve_ckpt(),
             Stream::D0 => self.reserve_clean(),
-            Stream::C(_) => self.reserve_put(),
+            Stream::C(_) => self.reserve_cache(),
             Stream::RamNew | Stream::RamHot => panic!("{stream:?} is not an SSD stream"),
         };
         if self.ssd_free() <= reserve {
@@ -1508,13 +1529,14 @@ mod tests {
         Stream::C(7),
     ];
 
-    /// The reserve of each stream with `N = 0`, as the stage 3 spec gives it.
+    /// The reserve of each stream with `N = 0`, as the stage 3 spec gives it, and
+    /// D-28 for the cache streams.
     fn reserve_in_spec(stream: Stream) -> u32 {
         match stream {
             Stream::Ckpt => 0,
             Stream::D1 | Stream::D2 => 2,
             Stream::D0 => 6,
-            _ => 10,
+            _ => 14,
         }
     }
 
@@ -1537,6 +1559,28 @@ mod tests {
         assert_eq!(t.reserve_clean(), 6);
         assert_eq!(t.reserve_delete(), 8);
         assert_eq!(t.reserve_put(), 10);
+        assert_eq!(t.reserve_cache(), 14);
+    }
+
+    // T-5.4: `LOW_WATER` is RESERVE_PUT + max(16, 6 % rounded down).
+    #[test]
+    fn low_water_is_a_part_of_the_ssd_but_at_least_a_number_of_segments() {
+        let cases = [
+            (0, 26),
+            (24, 26),
+            (64, 26),
+            (283, 26),
+            (284, 27),
+            (1_000, 70),
+            (MAX_SSD_SEGS, 10 + 251_658),
+        ];
+        for (ssd_segs, low_water) in cases {
+            let mut t = SegTab::new(RAM, 0, 0);
+            t.ssd = (0..ssd_segs).map(|_| None).collect();
+            assert_eq!(t.ssd_segs(), ssd_segs);
+            assert_eq!(t.low_water(), low_water, "{ssd_segs} segments");
+            assert!(t.low_water() > t.reserve_cache());
+        }
     }
 
     #[test]
@@ -1585,16 +1629,16 @@ mod tests {
 
     #[test]
     fn a_fresh_table_hands_out_ssd_ids_from_zero() {
-        let mut t = SegTab::new(RAM, 14, 0);
-        assert_eq!(t.ssd_free(), 14);
+        let mut t = SegTab::new(RAM, 18, 0);
+        assert_eq!(t.ssd_free(), 18);
         assert!(t.ssd_ids_in_use().is_empty());
         assert_eq!(t.alloc_ssd(Stream::C(1), at(1)), Some(SegId(0)));
         assert_eq!(t.reserve_ssd(Stream::D0), Some(SegId(1)));
         assert_eq!(t.alloc_ssd(Stream::D1, at(1)), Some(SegId(2)));
         assert_eq!(t.ssd_ids_in_use(), [SegId(0), SegId(1), SegId(2)]);
-        assert_eq!(t.ssd_free(), 11);
+        assert_eq!(t.ssd_free(), 15);
         assert!(t.meta(SegId(3)).is_none());
-        assert!(t.meta(SegId(14)).is_none());
+        assert!(t.meta(SegId(18)).is_none());
         // RAM ids are a separate space.
         assert_eq!(t.alloc_ram(Stream::RamNew, at(1)), Some(ram(0)));
         assert_eq!(t.ram_ids_in_use(), [ram(0)]);

@@ -8,7 +8,9 @@
 //!
 //! A written segment whose records have all expired is reclaimed (section
 //! 11.2): read whole, walked record by record until no slot points into it,
-//! then freed and trimmed. Eviction for lack of space follows in T-5.4.
+//! then freed and trimmed. When free segments run short, the oldest written
+//! segment goes the same way (section 11.3), but records that were read since
+//! they were written are copied to an open buffer first, up to a limit.
 //!
 //! A C segment in use is in exactly one place: `open`, `writing`, `closed` or
 //! `reclaim`.
@@ -19,7 +21,9 @@ use std::rc::Rc;
 use emberkv_buf::AlignedBuf;
 
 use crate::api::{Action, IoBuf, IoError};
-use crate::consts::{BLOCK, KEY_MIN, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE};
+use crate::consts::{
+    BLOCK, KEY_MIN, LOW_WATER_SLACK, REC_ALIGN, REC_HDR, REINSERT_MAX_PCT, SEG_HDR, SEG_SIZE,
+};
 use crate::index::Probe;
 use crate::io::IoPurpose;
 use crate::ops::{key_hash_of, lock_key, probe_of};
@@ -29,7 +33,7 @@ use crate::record::{
 };
 use crate::segtab::{ssd_offset, SegImage};
 use crate::shard::Shard;
-use crate::types::{span_of, ttl_class, Addr, Class, KeyHash, SegId, Stream, Time};
+use crate::types::{span_of, ttl_class, Addr, Class, KeyHash, SegId, Slot, Stream, Time};
 
 /// Number of SSD cache streams (`C0`..`C7`).
 pub const C_STREAMS: usize = 8;
@@ -38,6 +42,8 @@ pub const C_STREAMS: usize = 8;
 pub(crate) const C_NO_EXPIRY: u8 = 7;
 /// Length of the shortest record: a segment with less room than this is full.
 const REC_MIN: u32 = (REC_HDR + KEY_MIN as u32).next_multiple_of(REC_ALIGN);
+/// Most bytes of records copied out of one evicted segment.
+pub(crate) const REINSERT_MAX_BYTES: u32 = SEG_SIZE * REINSERT_MAX_PCT / 100;
 
 /// Per-shard state of the eight cache streams `C0..C7`.
 #[derive(Debug, Default)]
@@ -54,6 +60,9 @@ pub struct CacheStreams {
     /// The segment being reclaimed. At most one at a time: its read buffer is
     /// outside `ram_segs`.
     pub(crate) reclaim: Option<CacheReclaim>,
+    /// Eviction is on: set with no more than `LOW_WATER` free segments, cleared
+    /// above `LOW_WATER + LOW_WATER_SLACK` and when no closed segment is left.
+    pub(crate) evicting: bool,
     /// Segments whose slots were removed by a sweep of the index instead of a walk.
     #[cfg(test)]
     pub(crate) sweeps: u64,
@@ -64,8 +73,7 @@ pub struct CacheStreams {
 pub(crate) enum ReclaimKind {
     /// Every record in it has expired.
     Expired,
-    /// SSD segments run short. Built from T-5.4 on.
-    #[allow(dead_code)]
+    /// SSD segments run short.
     Evict,
 }
 
@@ -99,10 +107,19 @@ pub(crate) struct CacheReclaim {
     pub kind: ReclaimKind,
     /// The segment has been read a second time, or is about to be.
     pub reread: bool,
-    /// Bytes reinserted from this segment, both walks together. Used from T-5.4 on.
-    #[allow(dead_code)]
+    /// Bytes reinserted from this segment, both walks together.
     pub reinserted: u32,
     pub phase: ReclaimPhase,
+}
+
+/// The part of a `CacheReclaim` that handling one record needs, next to the
+/// buffer the record lies in.
+struct Handling<'a> {
+    seg: SegId,
+    kind: ReclaimKind,
+    reinserted: &'a mut u32,
+    now: Time,
+    out: &'a mut Vec<Action>,
 }
 
 /// What a step of a reclaim came to.
@@ -311,7 +328,7 @@ impl Shard {
             let Some(mut current) = current.or_else(|| self.next_reclaim(now, out)) else {
                 return;
             };
-            let goes_on = match self.reclaim_step(&mut current, &mut budget) {
+            let goes_on = match self.reclaim_step(&mut current, &mut budget, now, out) {
                 // A slot still points into the segment although every record the
                 // walk found was handled: what was read is not what was written.
                 Progress::Done if self.live_records(current.seg) == 0 => {
@@ -376,19 +393,39 @@ impl Shard {
     }
 
     /// Takes the next segment to reclaim out of its place and emits its `Read`:
-    /// the closed segment that expires first, once it has expired.
+    /// the closed segment that expires first, once it has expired; else, while
+    /// free segments are short, the oldest closed segment.
     fn next_reclaim(&mut self, now: Time, out: &mut Vec<Action>) -> Option<CacheReclaim> {
-        let &(max_expire, seg_seq, seg) = self.cstreams.expiry.first()?;
-        if max_expire > now.wall_s {
-            return None;
+        let free = self.segs.ssd_free();
+        let low_water = self.segs.low_water();
+        if free <= low_water {
+            self.cstreams.evicting = true;
+        } else if free > low_water + LOW_WATER_SLACK {
+            self.cstreams.evicting = false;
         }
-        self.cstreams.expiry.pop_first();
-        self.cstreams.closed.remove(&seg_seq);
+        let expired = self.cstreams.expiry.first();
+        let (kind, seg_seq, seg) = match expired.filter(|e| e.0 <= now.wall_s) {
+            Some(&(_, seg_seq, seg)) => {
+                self.cstreams.expiry.pop_first();
+                self.cstreams.closed.remove(&seg_seq);
+                (ReclaimKind::Expired, seg_seq, seg)
+            }
+            None if self.cstreams.evicting => {
+                let Some((seg_seq, seg)) = self.cstreams.closed.pop_first() else {
+                    self.cstreams.evicting = false;
+                    return None;
+                };
+                let max_expire = self.segs.meta(seg).map_or(0, |m| m.max_expire);
+                self.cstreams.expiry.remove(&(max_expire, seg_seq, seg));
+                (ReclaimKind::Evict, seg_seq, seg)
+            }
+            None => return None,
+        };
         self.read_for_reclaim(seg, seg_seq, false, out);
         Some(CacheReclaim {
             seg,
             seg_seq,
-            kind: ReclaimKind::Expired,
+            kind,
             reread: false,
             reinserted: 0,
             phase: ReclaimPhase::Reading,
@@ -411,8 +448,23 @@ impl Shard {
     }
 
     /// Goes on with `current`. Each record looked at costs one unit of `budget`.
-    fn reclaim_step(&mut self, current: &mut CacheReclaim, budget: &mut u32) -> Progress {
+    /// The buffer of `current` holds the record while `self` copies it, so
+    /// `current` is not in `cstreams.reclaim` meanwhile.
+    fn reclaim_step(
+        &mut self,
+        current: &mut CacheReclaim,
+        budget: &mut u32,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) -> Progress {
         let seg = current.seg;
+        let mut handling = Handling {
+            seg,
+            kind: current.kind,
+            reinserted: &mut current.reinserted,
+            now,
+            out,
+        };
         // Four bytes: `self` is changed while a record is held.
         let crc = self.segs.record_crc().clone();
         match &mut current.phase {
@@ -450,7 +502,7 @@ impl Shard {
                 *budget -= 1;
                 *visited = visited.saturating_add(1);
                 *next = offset;
-                if !self.reclaim_record(seg, at, &rec) {
+                if !self.reclaim_record(&mut handling, at, &rec) {
                     left.insert(at);
                 }
             },
@@ -461,7 +513,7 @@ impl Shard {
                     }
                     *budget -= 1;
                     let rec = record_at(buf.as_slice(), at, &crc);
-                    rec.is_some_and(|rec| !self.reclaim_record(seg, at, &rec))
+                    rec.is_some_and(|rec| !self.reclaim_record(&mut handling, at, &rec))
                 });
                 if left.is_empty() {
                     Progress::Done
@@ -479,24 +531,84 @@ impl Shard {
         }
     }
 
-    /// Handles the record `rec` found at offset `at` of `seg`: one that no slot
-    /// points at is garbage, any other loses its slot. False, with nothing
-    /// changed, when the lock of its slot is held (INV-24).
-    fn reclaim_record(&mut self, seg: SegId, at: u32, rec: &RecordRef<'_>) -> bool {
-        let Some(addr) = Addr::new(seg, at) else {
+    /// Handles the record `rec` found at offset `at` of the segment: one that no
+    /// slot points at is garbage, any other loses its slot, unless eviction
+    /// copies it. False, with nothing changed, when the lock of its slot is held
+    /// (INV-24).
+    fn reclaim_record(
+        &mut self,
+        handling: &mut Handling<'_>,
+        at: u32,
+        rec: &RecordRef<'_>,
+    ) -> bool {
+        let Some(addr) = Addr::new(handling.seg, at) else {
             return true; // Not reached: a record starts within the segment.
         };
         let h = key_hash_of(self.cfg.hash_seed, rec.class, rec.key);
         let probe = probe_of(h, rec.class);
         let slots = self.index.candidates(probe);
-        if !slots.iter().any(|s| s.addr() == addr) {
+        let Some(slot) = slots.iter().find(|s| s.addr() == addr) else {
             return true;
-        }
+        };
         let lock = lock_key(h.bucket(self.cfg.nbuckets), h.tag(), rec.class);
         if self.locks.is_held(lock) {
             return false;
         }
-        self.unlink(probe, addr);
+        let evicting = handling.kind == ReclaimKind::Evict;
+        if !evicting || !self.reinsert(handling, probe, slot, rec) {
+            self.unlink(probe, addr);
+        }
+        true
+    }
+
+    /// Copies the live record `rec` of an evicted segment, at which `slot`
+    /// points, to the stream of the time it has left, and its slot with it. Its
+    /// lock is free. False, with the slot unchanged, when the record is not worth
+    /// it, `REINSERT_MAX_BYTES` would be exceeded or no segment can be had. Such a
+    /// record did not leave RAM: the filter and the `ram_drop_*` counters are not
+    /// for it.
+    fn reinsert(
+        &mut self,
+        handling: &mut Handling<'_>,
+        probe: Probe,
+        slot: Slot,
+        rec: &RecordRef<'_>,
+    ) -> bool {
+        let now = handling.now;
+        // One lower with every copy, so a record nobody reads is not copied for ever.
+        let Some(freq) = slot.freq().checked_sub(1) else {
+            return false;
+        };
+        // `None` for an expired record as well.
+        let Some(target) = self.cache_ttl_class(rec.expire_at, now.wall_s) else {
+            return false;
+        };
+        let total_len = encoded_len(rec.key.len(), rec.value.len(), false);
+        let reinserted = handling.reinserted.saturating_add(total_len);
+        if reinserted > REINSERT_MAX_BYTES {
+            return false;
+        }
+        let spec = RecordSpec {
+            lsn: 0,
+            epoch: self.epoch,
+            expire_at: rec.expire_at,
+            class: Class::Cache,
+            tombstone: false,
+            home: None,
+            key: rec.key,
+            value: rec.value,
+        };
+        let Some(new) = self.append_cache(target, &spec, now, handling.out) else {
+            return false;
+        };
+        let old = slot.addr();
+        self.index
+            .replace(probe, old, new, span_of(new.offset(), total_len));
+        self.index.set_freq(probe, new, freq);
+        self.lower_live(old.seg());
+        self.raise_live(new.seg());
+        *handling.reinserted = reinserted;
+        self.stats.cseg_reinsert_bytes += u64::from(total_len);
         true
     }
 
@@ -547,7 +659,7 @@ impl Shard {
         self.stats.segs_freed += 1;
         match done.kind {
             ReclaimKind::Expired => self.stats.cseg_freed_expired += 1,
-            ReclaimKind::Evict => {} // T-5.4 counts it.
+            ReclaimKind::Evict => self.stats.cseg_freed_evicted += 1,
         }
         out.push(Action::Trim {
             offset: ssd_offset(done.seg, 0),
@@ -820,12 +932,12 @@ mod tests {
         assert_eq!(rig.shard.stats().hit_ram_cache, hits_before + 1);
     }
 
-    // Acceptance 5a: no free SSD segment above RESERVE_PUT -> dropped with ram_drop_no_space.
+    // Acceptance 5a: no free SSD segment above RESERVE_CACHE -> dropped with ram_drop_no_space.
     #[test]
-    fn ac5_no_ssd_above_reserve_put_drops_with_no_space() {
-        // 11 SSD segments: D0 reserves 1, leaving exactly `reserve_put()` (10) free.
-        let mut rig = D0Rig::with(cfg(RAM_SEGS_MIN_SSD), 11);
-        let reserve = rig.shard.segs.reserve_put();
+    fn ac5_no_ssd_above_reserve_cache_drops_with_no_space() {
+        // 15 SSD segments: D0 reserves 1, leaving exactly `reserve_cache()` (14) free.
+        let mut rig = D0Rig::with(cfg(RAM_SEGS_MIN_SSD), 15);
+        let reserve = rig.shard.segs.reserve_cache();
         assert_eq!(rig.shard.segs.ssd_free(), reserve);
 
         // Put and read once so freq=1, TTL=3600 -> wants C1.
@@ -1379,17 +1491,20 @@ mod write_tests {
     // The stream then holds no buffer.
     #[test]
     fn a_full_buffer_is_written_even_when_no_new_segment_can_be_had() {
-        // 12 SSD segments, one of them reserved by D0: one above the reserve.
-        let mut rig = D0Rig::with(cfg(RAM_SEGS_MIN_SSD), 12);
+        // 16 SSD segments, one of them reserved by D0: one above the reserve.
+        let mut rig = D0Rig::with(cfg(RAM_SEGS_MIN_SSD), 16);
         let seg = fill_c(&mut rig, 1, 2_000);
-        assert_eq!(rig.shard.segs.ssd_free(), rig.shard.segs.reserve_put());
+        assert_eq!(rig.shard.segs.ssd_free(), rig.shard.segs.reserve_cache());
         admit(&mut rig, &[(b"k", &[3; 3_000], TTL_C1)]);
         assert_eq!(slots(&rig, b"k"), []);
         assert_eq!(stats(&rig).ram_drop_no_space, 1);
         assert_eq!(rig.shard.cstreams.open, [None; C_STREAMS]);
         assert_eq!(rig.shard.cstreams.writing, BTreeSet::from([seg]));
         assert_eq!(writes(&rig).len(), 1);
-        rig.settle();
+        // Without a tick: so short of space, the next one evicts the segment.
+        let io = rig.io.pop_front().expect("the write");
+        let done = rig.complete(io);
+        rig.event(done);
         assert_eq!(rig.shard.cstreams.closed.len(), 1);
         // Nothing is left to flush, and flushing it again is a no-op.
         let mut out = Vec::new();
@@ -2817,5 +2932,650 @@ mod reclaim_tests {
         rig.io.clear();
         rig.event(Event::WriteDone { io, result: Ok(()) });
         assert!(matches!(&rig.others[..], [Action::Fatal { .. }]));
+    }
+
+    /// T-5.4: eviction for lack of space. The rigs have 64 SSD segments:
+    /// `LOW_WATER` is 26, and eviction stops above 34.
+    mod evict {
+        use super::*;
+        use crate::consts::{RESERVE_CACHE_SEGS, VAL_MAX};
+
+        const LOW: u32 = 26;
+
+        fn probe(key: &[u8]) -> Probe {
+            probe_of(key_hash_of(SEED, Class::Cache, key), Class::Cache)
+        }
+
+        fn set_freq(rig: &mut D0Rig, key: &[u8], freq: u8) {
+            let addr = slot(rig, key).addr();
+            rig.shard.index.set_freq(probe(key), addr, freq);
+        }
+
+        /// Takes free SSD segments away until `left` remain.
+        fn leave_free(rig: &mut D0Rig, left: u32) {
+            while rig.shard.segs.ssd_free() > left {
+                rig.shard.segs.reserve_ssd(Stream::Ckpt).expect("free");
+            }
+            assert_eq!(rig.shard.segs.ssd_free(), left);
+        }
+
+        /// One written segment for each TTL, with one record: the key is the
+        /// number of the segment.
+        fn written(rig: &mut D0Rig, ttls: &[u32]) -> Vec<SegId> {
+            let mut segs = Vec::new();
+            for (i, &ttl_s) in (0u8..).zip(ttls) {
+                admit(rig, &[(&[i], b"v", ttl_s)]);
+                flush_all(rig);
+                rig.settle();
+                segs.push(seg_of(rig, &[i]));
+            }
+            assert_eq!(rig.shard.cstreams.closed.len(), ttls.len());
+            segs
+        }
+
+        /// The one segment being read to be reclaimed.
+        fn being_read(rig: &D0Rig) -> SegId {
+            assert_eq!((rig.reads().len(), phase_of(rig)), (1, "reading"));
+            let seg = rig.shard.cstreams.reclaim.as_ref().expect("a reclaim").seg;
+            let (_, offset, len) = rig.reads()[0];
+            assert_eq!((offset, len), (ssd_offset(seg, 0), SEG_SIZE));
+            seg
+        }
+
+        /// Segments evicted, segments expired, bytes reinserted.
+        fn freed(rig: &D0Rig) -> (u64, u64, u64) {
+            let s = stats(rig);
+            (
+                s.cseg_freed_evicted,
+                s.cseg_freed_expired,
+                s.cseg_reinsert_bytes,
+            )
+        }
+
+        fn len_of(key: &[u8], value: &[u8]) -> u32 {
+            encoded_len(key.len(), value.len(), false)
+        }
+
+        /// `seg` was evicted, the only one so far; nothing points into it.
+        fn assert_evicted(rig: &D0Rig, seg: SegId) {
+            assert_eq!(slots_into(rig, seg), []);
+            assert_eq!(others(rig), [trim_of(seg)]);
+            let s = stats(rig);
+            assert_eq!((s.cseg_freed_evicted, s.segs_freed), (1, 1));
+            assert_eq!(s.cseg_freed_expired, 0);
+            rig.check();
+        }
+
+        // Acceptance 1: expired segments first, then the oldest over all streams.
+        #[test]
+        fn expired_segments_go_first_then_the_oldest() {
+            let mut rig = D0Rig::new();
+            let segs = written(&mut rig, &[3_600, 0, 100_000, 800, 700, 3_600]);
+            rig.now = at(rig.now.wall_s + 800);
+            leave_free(&mut rig, LOW);
+            rig.tick();
+            assert!(rig.shard.cstreams.evicting);
+            for (i, k) in [4, 3, 0, 1, 2, 5].into_iter().enumerate() {
+                assert_eq!(being_read(&rig), segs[k]);
+                let expired = i.min(2) as u64;
+                assert_eq!(freed(&rig), (i as u64 - expired, expired, 0));
+                assert!(rig.step());
+                assert_eq!(others(&rig)[i], trim_of(segs[k]));
+                assert_eq!(slots(&rig, &[k as u8]), []);
+            }
+            // Short of LOW + 8, but nothing is left to evict.
+            assert_eq!(rig.shard.segs.ssd_free(), LOW + 6);
+            assert!(rig.io.is_empty() && !rig.shard.cstreams.evicting);
+        }
+
+        // Acceptance 1: starts at LOW_WATER, goes on until more than
+        // LOW_WATER + LOW_WATER_SLACK are free, and does not start again between.
+        #[test]
+        fn eviction_runs_from_low_water_until_the_slack_is_free() {
+            assert_eq!(LOW_WATER_SLACK, 8);
+            let mut rig = D0Rig::new();
+            let segs = written(&mut rig, &[0; 14]);
+            assert_eq!(rig.shard.segs.low_water(), LOW);
+            leave_free(&mut rig, LOW + 1);
+            assert!(!tick_wakes(&mut rig));
+            assert!(rig.io.is_empty() && !rig.shard.cstreams.evicting);
+            leave_free(&mut rig, LOW);
+            assert!(!tick_wakes(&mut rig));
+            assert_eq!(being_read(&rig), segs[0]);
+            rig.settle();
+            assert_eq!(rig.shard.segs.ssd_free(), LOW + 9);
+            assert_eq!(freed(&rig), (9, 0, 0));
+            let left: Vec<SegId> = rig.shard.cstreams.closed.values().copied().collect();
+            assert_eq!(left, segs[9..]);
+            // Off: any number of ticks, and any number above LOW_WATER.
+            for free in [LOW + 9, LOW + 8, LOW + 1] {
+                leave_free(&mut rig, free);
+                assert!(!tick_wakes(&mut rig));
+                assert!(rig.io.is_empty() && !rig.shard.cstreams.evicting);
+            }
+            leave_free(&mut rig, LOW);
+            rig.settle();
+            assert_eq!(freed(&rig), (14, 0, 0));
+            assert_eq!(rig.shard.segs.ssd_free(), LOW + 5);
+        }
+
+        // Acceptance 2. The slot of each record with a `freq` moves, one lower; the
+        // others go. The filter and the counters of records leaving RAM are not touched.
+        #[test]
+        fn a_record_that_was_read_is_copied_with_its_freq_lowered() {
+            let recs: [Rec; 5] = [
+                (b"f0", b"zero", TTL_C1),
+                (b"f1", &[1; 5_000], TTL_C1),
+                (b"f2", b"two", TTL_C1),
+                (b"f3", b"", TTL_C1),
+                (b"gone", b"deleted", TTL_C1),
+            ];
+            let mut rig = cold_rig(&recs);
+            let seg = seg_of(&rig, b"f0");
+            for (freq, (key, ..)) in (0..4).zip(recs) {
+                set_freq(&mut rig, key, freq);
+            }
+            assert_eq!(now(&mut rig, cdel(b"gone")), Response::Ok);
+            let before = stats(&rig);
+            leave_free(&mut rig, LOW);
+            rig.settle();
+            assert_evicted(&rig, seg);
+            assert_eq!(slots(&rig, b"f0"), []);
+            let open = rig.shard.cstreams.open_seg(1).expect("an open buffer");
+            assert_ne!(open, seg);
+            let mut bytes = 0;
+            for (freq, (key, value, ttl_s)) in (0..3).zip(&recs[1..4]) {
+                let s = slot(&rig, key);
+                assert_eq!((s.addr().seg(), s.freq()), (open, freq));
+                let total_len = len_of(key, value);
+                assert_eq!(s.span(), span_of(s.addr().offset(), total_len));
+                bytes += u64::from(total_len);
+                let rec = rig
+                    .shard
+                    .segs
+                    .read(s.addr())
+                    .expect("image")
+                    .expect("valid");
+                assert_eq!((rec.key, rec.value), (*key, *value));
+                assert_eq!((rec.lsn, rec.epoch), (0, EPOCH));
+                assert_eq!(rec.expire_at, rig.now.wall_s + ttl_s);
+                assert_eq!(rec.class, Class::Cache);
+            }
+            assert_eq!(live(&rig, open), 3);
+            assert_eq!(freed(&rig), (1, 0, bytes));
+            let s = stats(&rig);
+            assert_eq!((s.ssd_reads_bg, s.read_retries), (1, 0));
+            assert_eq!(s.ram_to_ssd, before.ram_to_ssd);
+            assert_eq!(s.ram_drop_no_space, 0);
+            for (key, ..) in recs {
+                let h = key_hash_of(SEED, Class::Cache, key);
+                assert!(!rig.shard.ghost.contains(h));
+            }
+            assert_eq!(now(&mut rig, cget(b"f0")), Response::NotFound);
+            for (key, value, _) in &recs[1..4] {
+                assert_eq!(now(&mut rig, cget(key)), value_of(value));
+            }
+        }
+
+        // Acceptance 2: `freq` falls with every copy, so nobody's record goes round
+        // for ever, although the store stays short of space.
+        #[test]
+        fn a_record_nobody_reads_is_copied_at_most_three_times() {
+            let mut rig = cold_rig(&[(b"k", b"v", 0)]);
+            set_freq(&mut rig, b"k", 3);
+            leave_free(&mut rig, LOW - 2);
+            for round in 1..=4 {
+                let seg = seg_of(&rig, b"k");
+                flush_all(&mut rig);
+                rig.settle();
+                assert_eq!(slots_into(&rig, seg), []);
+                assert!(is_free(&rig, seg));
+                let copies = u64::from(len_of(b"k", b"v")) * round.min(3);
+                assert_eq!(freed(&rig), (round, 0, copies));
+                assert_eq!(slots(&rig, b"k").len(), usize::from(round < 4));
+            }
+            assert_eq!(rig.shard.cstreams.open, [None; C_STREAMS]);
+            assert!(rig.shard.cstreams.closed.is_empty() && rig.io.is_empty());
+        }
+
+        /// 31 records of `BIG` bytes, one of `last` and one of 40, all with `freq` 1.
+        const BIG: u32 = 8_232;
+        fn quarter(last: u32) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+            let keys = small_keys(33);
+            let totals = [vec![BIG; 31], vec![last, 40]].concat();
+            let values = totals
+                .iter()
+                .map(|t| vec![7; VAL_MAX.min((t - REC_HDR) as usize - 4)]);
+            (keys, values.collect())
+        }
+
+        // Acceptance 2: at most REINSERT_MAX_PCT percent, to the byte. A record that
+        // does not fit does not keep a shorter one behind it from being copied.
+        #[test]
+        fn a_quarter_of_the_segment_is_copied_at_most() {
+            assert_eq!(REINSERT_MAX_BYTES, 262_144);
+            let rest = REINSERT_MAX_BYTES - 31 * BIG;
+            let copied = [
+                (rest, 32, REINSERT_MAX_BYTES),
+                (rest + 8, 31, 31 * BIG + 40),
+            ];
+            for (last, gone, bytes) in copied {
+                let (keys, values) = quarter(last);
+                let recs = keys.iter().zip(&values);
+                let recs: Vec<Rec> = recs.map(|(k, v)| (&k[..], &v[..], 0)).collect();
+                let mut rig = cold_rig(&recs);
+                let seg = seg_of(&rig, &keys[0]);
+                for key in &keys {
+                    assert_eq!(seg_of(&rig, key), seg);
+                    set_freq(&mut rig, key, 1);
+                }
+                leave_free(&mut rig, LOW);
+                rig.settle();
+                assert_evicted(&rig, seg);
+                for (i, key) in keys.iter().enumerate() {
+                    assert_eq!(slots(&rig, key).is_empty(), i == gone, "{last} {i}");
+                }
+                assert_eq!(freed(&rig).2, u64::from(bytes));
+            }
+        }
+
+        // Acceptance 2 and 8: the limit counts both walks together, and the budget
+        // of a tick does not cut it.
+        #[test]
+        fn the_limit_holds_over_ticks_and_a_second_read() {
+            // 600 records take three ticks.
+            let keys = small_keys(600);
+            let recs: Vec<Rec> = keys.iter().map(|k| (&k[..], &[3; 400][..], 0)).collect();
+            let mut rig = cold_rig(&recs);
+            let seg = seg_of(&rig, &keys[0]);
+            for key in &keys {
+                set_freq(&mut rig, key, 2);
+            }
+            leave_free(&mut rig, LOW);
+            rig.tick();
+            end_io(&mut rig, 0);
+            assert!(tick_wakes(&mut rig));
+            assert_eq!(slots_into(&rig, seg).len(), 600 - TICK_BUDGET as usize);
+            assert!(tick_wakes(&mut rig));
+            assert!(!tick_wakes(&mut rig));
+            assert_evicted(&rig, seg);
+            let one = len_of(&keys[0], &[3; 400]);
+            let kept = REINSERT_MAX_BYTES / one;
+            assert!((2 * TICK_BUDGET..600).contains(&kept));
+            assert_eq!(freed(&rig).2, u64::from(kept * one));
+
+            // The first walk copies 20 records and ends at a bad one.
+            let keys = small_keys(40);
+            let value = [7; VAL_MAX];
+            let recs: Vec<Rec> = keys.iter().map(|k| (&k[..], &value[..], 0)).collect();
+            let mut rig = cold_rig(&recs);
+            let seg = seg_of(&rig, &keys[0]);
+            for key in &keys {
+                set_freq(&mut rig, key, 1);
+            }
+            leave_free(&mut rig, LOW);
+            rig.tick();
+            let mut bad = whole(&rig, seg);
+            bad.as_mut_slice()[(SEG_HDR + 20 * BIG + 100) as usize] ^= 1;
+            end_read(&mut rig, 0, Ok(bad));
+            rig.tick();
+            assert_eq!(being_read(&rig), seg);
+            assert_eq!(freed(&rig), (0, 0, u64::from(20 * BIG)));
+            rig.settle();
+            assert_evicted(&rig, seg);
+            assert_eq!(freed(&rig).2, u64::from(31 * BIG));
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(slots(&rig, key).len(), usize::from(i < 31));
+            }
+            assert_eq!(stats(&rig).read_retries, 1);
+        }
+
+        // Acceptance 3.
+        #[test]
+        fn a_record_goes_to_the_stream_of_the_time_it_has_left() {
+            const PASSED: u32 = 2_000;
+            // Time left, and the stream for it.
+            let left = [
+                (1_600, Some(0)),
+                (600, Some(0)),
+                (599, None),
+                (1_799, Some(0)),
+                (1_800, Some(1)),
+                (5_000, Some(1)),
+                (0, None),
+            ];
+            for no_ttl_classes in [false, true] {
+                let mut c = cfg(RAM_SEGS_MIN_SSD);
+                c.no_ttl_classes = no_ttl_classes;
+                let mut rig = D0Rig::with(c, SSD_SEGS);
+                let keys = small_keys(left.len() as u32);
+                let recs = keys.iter().zip(left);
+                let recs: Vec<Rec> = recs
+                    .map(|(k, l)| (&k[..], &b"v"[..], PASSED + l.0))
+                    .collect();
+                admit(&mut rig, &recs);
+                flush_all(&mut rig);
+                rig.settle();
+                let seg = seg_of(&rig, &keys[0]);
+                for key in &keys {
+                    assert_eq!(seg_of(&rig, key), seg);
+                    set_freq(&mut rig, key, 3);
+                }
+                rig.now = at(rig.now.wall_s + PASSED);
+                leave_free(&mut rig, LOW);
+                rig.settle();
+                assert_evicted(&rig, seg);
+                for (key, (left_s, class)) in keys.iter().zip(left) {
+                    let class = class.map(|c| if no_ttl_classes { C_NO_EXPIRY } else { c });
+                    let segs: Vec<SegId> =
+                        slots(&rig, key).iter().map(|s| s.addr().seg()).collect();
+                    let want = class.map(|c| rig.shard.cstreams.open_seg(c).expect("open"));
+                    assert_eq!(segs, Vec::from_iter(want), "{left_s} s left");
+                }
+            }
+        }
+
+        // A segment that expires while it is evicted is finished as evicted, and an
+        // expired record is not copied.
+        #[test]
+        fn a_segment_that_expires_during_its_eviction_counts_as_evicted() {
+            let mut rig = cold_rig(&[(b"k", b"v", TTL_C0)]);
+            let seg = seg_of(&rig, b"k");
+            set_freq(&mut rig, b"k", 3);
+            leave_free(&mut rig, LOW);
+            rig.tick();
+            assert_eq!(being_read(&rig), seg);
+            rig.now = at(rig.now.wall_s + TTL_C0);
+            rig.settle();
+            assert_evicted(&rig, seg);
+            assert_eq!(freed(&rig), (1, 0, 0));
+            assert_eq!(slots(&rig, b"k"), []);
+        }
+
+        // Acceptance 5: at RESERVE_CACHE the C streams stop; the D0 segments between it
+        // and RESERVE_PUT are there without waiting for the eviction.
+        #[test]
+        fn durable_puts_have_segments_of_their_own_while_eviction_catches_up() {
+            let mut rig = D0Rig::new();
+            written(&mut rig, &[0; 30]);
+            let level = rig.shard.segs.reserve_cache();
+            assert_eq!(level, 14);
+            leave_free(&mut rig, level);
+            admit(&mut rig, &[(b"refused", b"v", 0)]);
+            assert_eq!(slots(&rig, b"refused"), []);
+            assert_eq!(stats(&rig).ram_drop_no_space, 1);
+            assert_eq!(rig.shard.segs.ssd_free(), level);
+            rig.tick();
+            let evicted = being_read(&rig);
+
+            // The eviction does not get its read. Everything else goes on.
+            rig.unchecked = true;
+            let value = [9; VAL_MAX];
+            let put = |rig: &mut D0Rig, n: u32| {
+                let id = rig.send(dput(&n.to_le_bytes(), &value, 0));
+                rig.tick();
+                while rig.io.len() > 1 {
+                    assert!(rig.step_at(1));
+                }
+                let replies = rig.take_replies();
+                assert_eq!((replies.len(), replies[0].0), (1, id));
+                replies[0].1.clone()
+            };
+            let opened = stats(&rig).segs_opened;
+            let mut n = 0;
+            while rig.shard.segs.ssd_free() > rig.shard.segs.reserve_put() {
+                assert_eq!(put(&mut rig, n), Response::Ok, "PUT {n}");
+                n += 1;
+                assert!(n < 1_000);
+            }
+            assert_eq!(
+                stats(&rig).segs_opened - opened,
+                u64::from(RESERVE_CACHE_SEGS)
+            );
+            assert_eq!(freed(&rig), (0, 0, 0));
+            assert_eq!(stats(&rig).full_ssd, 0);
+            rig.unchecked = false;
+            rig.check();
+
+            // At RESERVE_PUT: refused, and nothing has changed.
+            let (before, lsn) = (trace(&rig), rig.next_lsn());
+            let id = rig.send(dput(b"late", b"v", 0));
+            assert_eq!(rig.take_replies(), [(id, Response::ErrFull)]);
+            assert_eq!(stats(&rig).full_ssd, 1);
+            rig.shard.stats.full_ssd = 0;
+            assert_eq!((trace(&rig), rig.next_lsn()), (before, lsn));
+
+            // One segment reclaimed is enough.
+            assert!(rig.step());
+            assert!(is_free(&rig, evicted));
+            assert_eq!(freed(&rig).0, 1);
+            assert_eq!(rig.shard.segs.ssd_free(), rig.shard.segs.reserve_put() + 1);
+            assert_eq!(put(&mut rig, n), Response::Ok);
+            rig.settle();
+            assert!(rig.shard.segs.ssd_free() > LOW + LOW_WATER_SLACK);
+            assert_eq!(rig.req(dget(&0u32.to_le_bytes())), value_of(&value));
+            assert_eq!(rig.req(dget(&n.to_le_bytes())), value_of(&value));
+        }
+
+        // Acceptance 6.
+        #[test]
+        fn a_c_segment_taken_with_a_lower_reserve_is_inv_16() {
+            let mut rig = cold_rig(&[(b"k", b"v", 0)]);
+            let seg = seg_of(&rig, b"k");
+            let level = rig.shard.segs.reserve_cache();
+            let meta = rig.shard.segs.meta(seg).expect("in use");
+            assert_eq!(meta.reserve_at_alloc, level);
+            assert!(meta.free_at_alloc > level);
+            let lower = [
+                rig.shard.segs.reserve_put(),
+                rig.shard.segs.reserve_clean(),
+                level - 1,
+                0,
+            ];
+            for (free, reserve) in lower.map(|l| (63, l)).into_iter().chain([(level, level)]) {
+                let meta = rig.shard.segs.meta_mut(seg).expect("in use");
+                (meta.free_at_alloc, meta.reserve_at_alloc) = (free, reserve);
+                for got in [
+                    rig.shard.check_invariants(&rig.disk),
+                    rig.shard.check_quick(&rig.disk),
+                ] {
+                    let err = got.expect_err("a lower reserve");
+                    assert!(err.starts_with("INV-16"), "{reserve}: {err}");
+                }
+            }
+            let meta = rig.shard.segs.meta_mut(seg).expect("in use");
+            (meta.free_at_alloc, meta.reserve_at_alloc) = (level + 1, level);
+            rig.check();
+        }
+
+        // Acceptance 7 (INV-24). The record is copied with the `freq` it has when its
+        // lock is free, not before.
+        #[test]
+        fn a_record_behind_a_held_lock_is_copied_after_the_reply() {
+            let mut rig = cold_rig(&[(b"x", b"1", 0), (b"k", b"2", 0), (b"y", b"3", 0)]);
+            let seg = seg_of(&rig, b"k");
+            let id = rig.send(cget(b"k"));
+            let held = slot(&rig, b"k");
+            assert_eq!(held.freq(), 0);
+            leave_free(&mut rig, LOW);
+            rig.tick();
+            end_io(&mut rig, 1);
+            for _ in 0..3 {
+                assert!(tick_wakes(&mut rig));
+                assert_eq!(phase_of(&rig), "draining");
+                assert_eq!(slots_into(&rig, seg), [held]);
+                assert!(!is_free(&rig, seg) && rig.others.is_empty());
+            }
+            end_io(&mut rig, 0);
+            assert_eq!(rig.take_replies(), [(id, value_of(b"2"))]);
+            let read = slot(&rig, b"k");
+            assert_eq!((read.addr(), read.freq()), (held.addr(), 1));
+            assert!(!tick_wakes(&mut rig));
+            assert_evicted(&rig, seg);
+            assert_eq!(slot(&rig, b"k").freq(), 0);
+            assert_eq!(freed(&rig).2, u64::from(len_of(b"k", b"2")));
+            assert_eq!(now(&mut rig, cget(b"k")), value_of(b"2"));
+
+            // With a `freq` before the GET, the GET takes the record to RAM.
+            let mut rig = cold_rig(&[(b"k", b"2", 0)]);
+            let seg = seg_of(&rig, b"k");
+            set_freq(&mut rig, b"k", 1);
+            rig.send(cget(b"k"));
+            leave_free(&mut rig, LOW);
+            rig.tick();
+            end_io(&mut rig, 1);
+            assert!(tick_wakes(&mut rig));
+            assert_eq!(slots_into(&rig, seg).len(), 1);
+            end_io(&mut rig, 0);
+            assert_eq!(rig.take_replies()[0].1, value_of(b"2"));
+            rig.tick();
+            assert_evicted(&rig, seg);
+            assert_eq!(freed(&rig).2, 0);
+            assert!(seg_of(&rig, b"k").is_ram_only());
+        }
+
+        // Acceptance 8: what the first walk copied stays, the sweep copies nothing.
+        #[test]
+        fn a_segment_that_stays_bad_keeps_what_was_copied() {
+            for second in EVERY_BAD {
+                let keys = small_keys(RECS);
+                let value = &REC_VALUE[..];
+                let recs: Vec<Rec> = keys.iter().map(|k| (&k[..], value, 0)).collect();
+                let mut rig = cold_rig(&recs);
+                let seg = seg_of(&rig, &keys[0]);
+                for key in &keys {
+                    set_freq(&mut rig, key, 2);
+                }
+                leave_free(&mut rig, LOW);
+                rig.tick();
+                let result = bad_read(&rig, seg, Bad::Missing);
+                end_read(&mut rig, 0, result);
+                rig.tick();
+                assert_eq!(being_read(&rig), seg);
+                assert_eq!(freed(&rig).2, u64::from(2 * REC_LEN));
+                let result = bad_read(&rig, seg, second);
+                end_read(&mut rig, 0, result);
+                rig.tick();
+                assert_evicted(&rig, seg);
+                let s = stats(&rig);
+                let err_read = u64::from(matches!(second, Bad::Error));
+                assert_eq!((s.err_read, s.err_corrupt), (err_read, 1 - err_read));
+                assert_eq!((s.read_retries, rig.shard.cstreams.sweeps), (1, 1));
+                // The walk of a flipped segment gives records 2 to 4 as well.
+                let kept = if matches!(second, Bad::Flipped) { 5 } else { 2 };
+                assert_eq!(s.cseg_reinsert_bytes, kept * u64::from(REC_LEN));
+                for (i, key) in (0..).zip(&keys) {
+                    let want = if i < kept {
+                        assert_eq!(slot(&rig, key).freq(), 1);
+                        value_of(value)
+                    } else {
+                        Response::NotFound
+                    };
+                    assert_eq!(now(&mut rig, cget(key)), want, "{second:?} {i}");
+                }
+            }
+        }
+
+        // Acceptance 9.
+        #[test]
+        fn the_old_place_of_a_promoted_record_is_not_copied() {
+            let mut rig = cold_rig(&[(b"k", b"v", 0)]);
+            let seg = seg_of(&rig, b"k");
+            for _ in 0..2 {
+                assert_eq!(rig.req(cget(b"k")), value_of(b"v"));
+            }
+            let hot = slot(&rig, b"k");
+            assert!(hot.addr().seg().is_ram_only());
+            leave_free(&mut rig, LOW);
+            rig.settle();
+            assert_evicted(&rig, seg);
+            assert_eq!(freed(&rig).2, 0);
+            assert_eq!(slot(&rig, b"k"), hot);
+            assert_eq!(now(&mut rig, cget(b"k")), value_of(b"v"));
+            assert!(rig.io.is_empty());
+        }
+
+        // Acceptance 10: D0, open buffers and buffers being written cannot be evicted.
+        #[test]
+        fn with_nothing_to_evict_the_shard_sleeps() {
+            let mut rig = D0Rig::new();
+            admit(&mut rig, &[(b"a", b"v", 0), (b"b", b"v", TTL_C1)]);
+            leave_free(&mut rig, 5);
+            for _ in 0..5 {
+                assert!(!tick_wakes(&mut rig));
+                assert!(rig.io.is_empty() && !rig.shard.cstreams.evicting);
+            }
+            flush_all(&mut rig);
+            for _ in 0..5 {
+                assert!(!tick_wakes(&mut rig));
+                assert!(rig.reads().is_empty());
+            }
+            // The first `WriteDone` starts the eviction again.
+            assert!(rig.step());
+            assert_eq!(rig.reads().len(), 1);
+            rig.settle();
+            assert_eq!(freed(&rig).0, 2);
+            assert_eq!(rig.shard.segs.ssd_free(), 7);
+        }
+
+        // Every C stream is refused a segment: the records go, the eviction does not
+        // stop. They do not count as records that left RAM.
+        #[test]
+        fn eviction_goes_on_when_no_stream_gets_a_segment() {
+            let mut rig = D0Rig::new();
+            let segs = written(&mut rig, &[0, TTL_C1, 0]);
+            for i in 0..3 {
+                set_freq(&mut rig, &[i], 3);
+            }
+            let level = rig.shard.segs.reserve_cache();
+            leave_free(&mut rig, level - 2);
+            rig.tick();
+            for (i, seg) in segs.iter().enumerate() {
+                assert_eq!(being_read(&rig), *seg);
+                assert!(rig.step());
+                assert!(is_free(&rig, *seg));
+                // One free, two free: still not above the level. The third is evicted
+                // with exactly `level` free, which is not above it either.
+                assert_eq!(rig.shard.segs.ssd_free(), level - 1 + i as u32);
+                assert_eq!(slots(&rig, &[i as u8]), []);
+            }
+            assert_eq!(freed(&rig), (3, 0, 0));
+            assert_eq!(stats(&rig).ram_drop_no_space, 0);
+            for i in 0..3u8 {
+                let h = key_hash_of(SEED, Class::Cache, &[i]);
+                assert!(!rig.shard.ghost.contains(h));
+            }
+            assert!(rig.io.is_empty() && rig.shard.cstreams.reclaim.is_none());
+        }
+
+        // A copy may fill the open buffer: it is written and the next one is opened in
+        // the middle of the walk, neither of them in the segment being evicted.
+        #[test]
+        fn a_copy_may_close_a_full_buffer() {
+            let keys = small_keys(4);
+            let value = [5; 3_000];
+            let recs: Vec<Rec> = keys.iter().map(|k| (&k[..], &value[..], TTL_C1)).collect();
+            let mut rig = cold_rig(&recs);
+            let seg = seg_of(&rig, &keys[0]);
+            for key in &keys {
+                set_freq(&mut rig, key, 1);
+            }
+            // Room for two of the four.
+            let room = 2 * len_of(&keys[0], &value) + 100;
+            let full = fill_c(&mut rig, 1, room.next_multiple_of(8));
+            leave_free(&mut rig, LOW);
+            rig.tick();
+            end_io(&mut rig, 0);
+            rig.tick();
+            assert_evicted(&rig, seg);
+            let open = rig.shard.cstreams.open_seg(1).expect("a new buffer");
+            assert!(open != seg && open != full);
+            assert_eq!(rig.shard.cstreams.writing, BTreeSet::from([full]));
+            let at: Vec<SegId> = keys.iter().map(|k| seg_of(&rig, k)).collect();
+            assert_eq!(at, [full, full, open, open]);
+            for key in &keys {
+                assert_eq!(now(&mut rig, cget(key)), value_of(&value));
+            }
+        }
     }
 }
