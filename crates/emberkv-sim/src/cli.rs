@@ -1724,8 +1724,8 @@ mod tests {
     }
 
     // T-3.5: a panic of the real shard while it opens again after a crash of the default
-    // scenario (`durable-basic`, then `cold-read` from T-4.4) is found, and fails at the step
-    // of that opening, not at 0.
+    // scenario (`durable-basic`, then `cold-read` from T-4.4, `cache-ssd` from T-5.5) is
+    // found, and fails at the step of that opening, not at 0.
     #[test]
     fn guard_locates_a_panic_when_reopening_after_a_crash() {
         let sc = Scenario {

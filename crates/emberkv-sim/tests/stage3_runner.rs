@@ -374,11 +374,12 @@ fn a_seed_runs_twice_with_the_same_digest() {
     }
 }
 
-// `durable-basic` was the default scenario from T-3.5 to T-4.3; from T-4.4 it is `cold-read`
-// (`stage4_runner.rs`), and this one stays a scenario of the full gate.
+// `durable-basic` was the default scenario from T-3.5 to T-4.3, then `cold-read` to T-5.4;
+// from T-5.5 it is `cache-ssd` (`stage5_runner.rs`), and this one stays a scenario of the
+// full gate.
 #[test]
 fn durable_basic_is_not_the_default_scenario_any_more() {
-    assert_eq!(emberkv_sim::scenario::DEFAULT_SCENARIO, "cold-read");
+    assert_eq!(emberkv_sim::scenario::DEFAULT_SCENARIO, "cache-ssd");
     assert_eq!(durable_basic().name, "durable-basic");
 }
 

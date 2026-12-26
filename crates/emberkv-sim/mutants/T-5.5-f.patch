@@ -1,0 +1,23 @@
+# scenario: cache-ssd
+# seeds: 1000
+# expect: INV-8
+diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
+index a8ba41a..657a9b8 100644
+--- a/crates/emberkv-core/src/ram.rs
++++ b/crates/emberkv-core/src/ram.rs
+@@ -816,8 +816,13 @@ impl Shard {
+             return false;
+         };
+         let total_len = encoded_len(key.len(), value.len(), rec.home.is_some());
+-        self.index
+-            .replace(probe, addr, new, span_of(new.offset(), total_len));
++        let span = span_of(new.offset(), total_len);
++        if rec.home.is_none() && !addr.seg().is_ram_only() {
++            // Planted: a promoted cold cache record gets a second slot.
++            let _ = self.index.insert(probe, new, span, freq);
++        } else {
++            self.index.replace(probe, addr, new, span);
++        }
+         self.index.set_freq(probe, new, freq);
+         // Without a `home` the copy is the record from now on, and the one at
+         // `addr` is garbage, in a C segment too.

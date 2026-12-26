@@ -654,15 +654,22 @@ fn check_ram_places(shard: &Shard) -> Result<(), String> {
     Ok(())
 }
 
-/// INV-7 for every slot, INV-8 across them, and INV-18 for the durable ones.
+/// INV-7 for every slot, INV-8 across them, and INV-18 for the durable ones. Also INV-7:
+/// `rec_live` of every cache segment is the number of slots that point into it. Reclaim and
+/// eviction rely on it (a segment with `rec_live > 0` is not released by counting).
 fn check_slots(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String> {
     let mut slots: Vec<(u32, Slot)> = Vec::new();
     shard
         .index
         .for_each_slot(|bucket, slot| slots.push((bucket, slot)));
     let mut keys: BTreeSet<(u8, Cow<[u8]>)> = BTreeSet::new();
+    // Slots per SSD segment, indexed by segment id (a RAM-only id is out of range).
+    let mut live = vec![0u32; shard.segs.ssd_segs() as usize];
     for (bucket, slot) in slots {
         let found = check_slot(shard, disk, depth, bucket, slot)?;
+        if let Some(n) = live.get_mut(slot.addr().seg().0 as usize) {
+            *n += 1;
+        }
         if !keys.insert((found.class.code(), found.key.clone())) {
             return Err(format!(
                 "INV-8: two slots point at records of {:?} key {} (one is {})",
@@ -673,6 +680,31 @@ fn check_slots(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), S
         }
         if found.class == Class::Durable {
             check_durable_slot(shard, disk, depth, bucket, slot, &found)?;
+        }
+    }
+    check_cache_rec_live(shard, &live)
+}
+
+/// INV-7: `rec_live` of each cache segment in use equals the slots that point into it.
+fn check_cache_rec_live(shard: &Shard, live: &[u32]) -> Result<(), String> {
+    for seg in shard.segs.ssd_ids_in_use() {
+        let Some(meta) = shard.segs.meta(seg) else {
+            continue;
+        };
+        if !matches!(meta.stream, Stream::C(_)) {
+            continue;
+        }
+        let Some(&slots) = live.get(seg.0 as usize) else {
+            return Err(format!(
+                "INV-7: segment {:#x} in use is outside the file",
+                seg.0
+            ));
+        };
+        if meta.rec_live != slots {
+            return Err(format!(
+                "INV-7: cache segment {:#x} has rec_live {} and {} slots point into it",
+                seg.0, meta.rec_live, slots
+            ));
         }
     }
     Ok(())
