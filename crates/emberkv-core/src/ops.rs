@@ -865,7 +865,15 @@ impl Shard {
         } else {
             match self.urgent_victim() {
                 Some(victim) => Some(victim),
-                None => return Response::ErrFull,
+                None => {
+                    if self.has_evictable_segment() && self.urgent_evict_failed.is_none() {
+                        self.urgent_evict_failed = Some(format!(
+                            "INV-23: at {} ns, urgent_victim returned None while an evictable segment existed (cache PUT refused for lack of RAM)",
+                            now.mono_ns
+                        ));
+                    }
+                    return Response::ErrFull;
+                }
             }
         };
         // Then the new slot, before the record exists, so at a placeholder
@@ -884,6 +892,12 @@ impl Shard {
             // The new slot does not stay.
             if !overwrite {
                 self.index.remove(probe, held);
+            }
+            if self.urgent_evict_failed.is_none() {
+                self.urgent_evict_failed = Some(format!(
+                    "INV-23: at {} ns, urgent eviction victim {urgent:?}, yet cache PUT was refused with ERR_FULL for lack of RAM",
+                    now.mono_ns
+                ));
             }
             return Response::ErrFull;
         };
@@ -973,7 +987,19 @@ impl Shard {
         // victim read-only first, so a RAM refusal leaves the index alone.
         let len = encoded_len(rec.key.len(), rec.value.len(), false);
         let victim = if self.d0_needs_segment(len) && self.segs.ram_free() == 0 {
-            Some(self.urgent_victim()?)
+            match self.urgent_victim() {
+                Some(victim) => Some(victim),
+                None => {
+                    if self.has_evictable_segment() && self.urgent_evict_failed.is_none() {
+                        let kind = if rec.tombstone { "DELETE" } else { "PUT" };
+                        self.urgent_evict_failed = Some(format!(
+                            "INV-23: at {} ns, urgent_victim returned None while an evictable segment existed (durable {kind} refused for lack of RAM)",
+                            now.mono_ns
+                        ));
+                    }
+                    return None;
+                }
+            }
         } else {
             None
         };
@@ -992,7 +1018,15 @@ impl Shard {
         let lock = self.lock_of(checked);
         self.locks.hold(lock);
         let Some((lsn, addr)) = self.append_d0(rec, now) else {
+            // Not reached: D0 had room, or urgent eviction freed a RAM segment.
             self.locks.release(lock);
+            if self.urgent_evict_failed.is_none() {
+                let kind = if rec.tombstone { "DELETE" } else { "PUT" };
+                self.urgent_evict_failed = Some(format!(
+                    "INV-23: at {} ns, urgent eviction victim {victim:?}, yet durable {kind} was refused with ERR_FULL for lack of RAM",
+                    now.mono_ns
+                ));
+            }
             return None;
         };
         if rec.tombstone {
@@ -4036,6 +4070,118 @@ mod cold_tests {
         });
         assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
         assert!(queued > 1, "evictable segments were queued");
+    }
+
+    // Review of T-4.8, finding 3: each arm of `urgent_victim` and its priority
+    // order (Cursor -> Parked -> Queued).
+    #[test]
+    fn urgent_victim_returns_parked_before_queued() {
+        let (mut rig, del) = half_walked_rig();
+        // Finish the walk while the lock is still held so SegId(0) is parked,
+        // without starting any queued segment.
+        let saved_new = std::mem::replace(&mut rig.shard.new_area, crate::segtab::Fifo::new());
+        assert_eq!(rig.shard.evict_tick(10_000, rig.now), 0);
+        rig.shard.new_area = saved_new;
+        assert!(rig.shard.evict.cursor.is_none());
+        assert_eq!(rig.shard.evict.parked.len(), 1);
+        assert_eq!(rig.shard.evict.parked[0].seg, SegId(0));
+        // While the lock is held, Parked(0) is blocked and Queued is chosen.
+        assert!(matches!(
+            rig.shard.urgent_victim(),
+            Some(crate::ram::Urgent::Queued(..))
+        ));
+        // Release the lock with no tick in between; RAM is still full and queued
+        // segments are also free. Parked(0) must be returned first.
+        for _ in 0..2 {
+            let io = rig.io.pop_front().expect("io");
+            let ev = rig.complete(io);
+            rig.event(ev);
+        }
+        assert_eq!(rig.take_replies(), [(del, Response::Ok)]);
+        assert_eq!(rig.shard.segs.ram_free(), 0);
+        assert!(rig.shard.new_area.len() > 1);
+        assert_eq!(
+            rig.shard.urgent_victim(),
+            Some(crate::ram::Urgent::Parked(0))
+        );
+        assert!(rig.shard.has_evictable_segment());
+    }
+
+    #[test]
+    fn urgent_victim_returns_cursor_before_parked_and_queued() {
+        let (mut rig, del) = half_walked_rig();
+        // Park another segment ahead of the queued segments so all three
+        // candidate classes exist at once.
+        let parked_seg = rig.shard.new_area.pop_front().expect("queued segment");
+        rig.shard.evict.parked.push(crate::ram::Parked {
+            seg: parked_seg,
+            left: std::collections::BTreeSet::new(),
+            swept: false,
+        });
+        // Release the lock with no tick in between.
+        for _ in 0..2 {
+            let io = rig.io.pop_front().expect("io");
+            let ev = rig.complete(io);
+            rig.event(ev);
+        }
+        assert_eq!(rig.take_replies(), [(del, Response::Ok)]);
+        assert_eq!(rig.shard.segs.ram_free(), 0);
+        assert_eq!(rig.shard.urgent_victim(), Some(crate::ram::Urgent::Cursor));
+        assert!(rig.shard.has_evictable_segment());
+    }
+
+    #[test]
+    fn urgent_victim_returns_queued_hot_when_chosen() {
+        let mut rig = cold_rig(&[(b"h", b"val", 0)]);
+        for _ in 0..2 {
+            assert_eq!(rig.req(dget(b"h")), value_of(b"val"));
+        }
+        let hot = seal_hot(&mut rig);
+        rig.shard.hot_area.push_back(hot);
+        fill_remaining_ram(&mut rig);
+        // Ensure the new area is not over quota so `pick_area` chooses Hot.
+        while rig.shard.new_area.len() > crate::ram::new_area_quota(rig.shard.cfg.ram_segs) as usize
+        {
+            let seg = rig.shard.new_area.pop_front().expect("new segment");
+            // Keep ram_free at 0 by leaving the segment sealed but unqueued.
+            let _ = seg;
+        }
+        assert_eq!(rig.shard.segs.ram_free(), 0);
+        assert_eq!(
+            rig.shard.urgent_victim(),
+            Some(crate::ram::Urgent::Queued(crate::ram::Area::Hot, hot))
+        );
+        assert!(rig.shard.has_evictable_segment());
+    }
+
+    #[test]
+    fn has_evictable_segment_is_false_when_all_segments_are_blocked() {
+        let mut rig = D0Rig::new();
+        rig.unchecked = true;
+        let k = b"locked";
+        put(&mut rig, k, b"old", 0);
+        rig.fill_first_segment();
+        fill_remaining_ram(&mut rig);
+        // Lock one key in every queued segment? Easier: pop queues so none are
+        // queued, leaving only locked SegId(0) in the cursor.
+        rig.shard.new_area = crate::segtab::Fifo::new();
+        rig.shard.hot_area = crate::segtab::Fifo::new();
+        let del = rig.send(ddel(k));
+        rig.shard.evict.cursor = Some(crate::ram::Cursor::new(SegId(0)));
+        assert_eq!(rig.shard.urgent_victim(), None);
+        assert!(!rig.shard.has_evictable_segment());
+        // Once the lock clears, both agree again.
+        let mut out = Vec::new();
+        rig.shard.pump_commit(&mut out);
+        rig.take_actions(out);
+        for _ in 0..2 {
+            let io = rig.io.pop_front().expect("io");
+            let ev = rig.complete(io);
+            rig.event(ev);
+        }
+        assert_eq!(rig.take_replies(), [(del, Response::Ok)]);
+        assert_eq!(rig.shard.urgent_victim(), Some(crate::ram::Urgent::Cursor));
+        assert!(rig.shard.has_evictable_segment());
     }
 
     fn cache_put(key: &[u8], v: &[u8]) -> Op {

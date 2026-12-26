@@ -28,10 +28,10 @@ pub const EXIT_FAILURE: i32 = 1;
 
 /// How to run the program, printed on a bad command line.
 pub const USAGE: &str = "usage:
-  emberkv-bench fill --port <base port> [--host <host>] --keys <n> --key-size <bytes> --value-size <bytes> [--class cache]
+  emberkv-bench fill --port <base port> [--host <host>] --keys <n> --key-size <bytes> --value-size <bytes> [--class cache|durable]
   emberkv-bench stats --port <base port> [--host <host>]     (prints the STATS text of shard 0)
   emberkv-bench mix  --port <base port> [--host <host>] --keys <n> --get-pct <0..100> --seconds <s> --conns <c> --zipf <theta>
-                     [--key-size <bytes, default 16>] [--value-size <bytes, default 16>]";
+                     [--key-size <bytes, default 16>] [--value-size <bytes, default 16>] [--class cache|durable]";
 
 /// Default host.
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -339,6 +339,7 @@ struct MixCfg {
     zipf: f64,
     key_size: usize,
     value_size: usize,
+    class: Class,
 }
 
 impl MixCfg {
@@ -355,6 +356,7 @@ impl MixCfg {
                 "zipf",
                 "key-size",
                 "value-size",
+                "class",
             ],
         )?;
         let cfg = MixCfg {
@@ -366,6 +368,7 @@ impl MixCfg {
             zipf: flags.require("zipf")?,
             key_size: flags.optional("key-size")?.unwrap_or(DEFAULT_KEY_SIZE),
             value_size: flags.optional("value-size")?.unwrap_or(DEFAULT_VALUE_SIZE),
+            class: class_of(&flags)?,
         };
         check_sizes(cfg.keys, cfg.key_size, cfg.value_size)?;
         if cfg.get_pct > 100 {
@@ -528,7 +531,7 @@ fn worker(
         let key = key_for(i, cfg.key_size);
         let is_get = rng.below(100) < u64::from(cfg.get_pct);
         let outcome = if is_get {
-            match client.get(Class::Cache, &key) {
+            match client.get(cfg.class, &key) {
                 Ok(Ok(Some(v))) if v != value_for(i, cfg.value_size) => {
                     Err(format!("GET of key {i} returned a wrong value"))
                 }
@@ -537,7 +540,7 @@ fn worker(
                 Err(e) => Err(format!("GET of key {i}: {e}")),
             }
         } else {
-            match client.put(Class::Cache, &key, &value_for(i, cfg.value_size), 0) {
+            match client.put(cfg.class, &key, &value_for(i, cfg.value_size), 0) {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(status)) => Err(format!("PUT of key {i} answered {status:?}")),
                 Err(e) => Err(format!("PUT of key {i}: {e}")),
@@ -587,6 +590,10 @@ mod tests {
         store: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
         gets: AtomicU64,
         puts: AtomicU64,
+        get_cache: AtomicU64,
+        get_durable: AtomicU64,
+        put_cache: AtomicU64,
+        put_durable: AtomicU64,
         /// Every PUT answers this instead of `OK`, when set.
         put_status: Mutex<Option<Status>>,
         /// Every GET hit returns this value instead of the stored one.
@@ -631,6 +638,14 @@ mod tests {
                                 }
                                 Opcode::Get => {
                                     fake.gets.fetch_add(1, Ordering::SeqCst);
+                                    match req.class {
+                                        Class::Cache => {
+                                            fake.get_cache.fetch_add(1, Ordering::SeqCst)
+                                        }
+                                        Class::Durable => {
+                                            fake.get_durable.fetch_add(1, Ordering::SeqCst)
+                                        }
+                                    };
                                     match fake.store.lock().expect("lock").get(&req.key) {
                                         Some(v) => {
                                             resp.payload = fake
@@ -645,6 +660,14 @@ mod tests {
                                 }
                                 Opcode::Put => {
                                     fake.puts.fetch_add(1, Ordering::SeqCst);
+                                    match req.class {
+                                        Class::Cache => {
+                                            fake.put_cache.fetch_add(1, Ordering::SeqCst)
+                                        }
+                                        Class::Durable => {
+                                            fake.put_durable.fetch_add(1, Ordering::SeqCst)
+                                        }
+                                    };
                                     if let Some(st) = *fake.put_status.lock().expect("lock") {
                                         resp.status = st;
                                     } else {
@@ -880,6 +903,101 @@ mod tests {
             matches!(err, BenchError::Failed(ref m) if m.contains("wrong value")),
             "{err}"
         );
+    }
+
+    #[test]
+    fn mix_sends_requested_class_for_get_and_put() {
+        // Default class is cache for both GET and PUT.
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        run(&mix_args(&port, "50", &[]), &mut Vec::new()).expect("default class");
+        assert!(fake.get_cache.load(Ordering::SeqCst) > 0);
+        assert!(fake.put_cache.load(Ordering::SeqCst) > 0);
+        assert_eq!(fake.get_durable.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.put_durable.load(Ordering::SeqCst), 0);
+
+        // Durable GETs must carry Class::Durable.
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        run(
+            &mix_args(&port, "100", &["--class", "durable"]),
+            &mut Vec::new(),
+        )
+        .expect("durable gets");
+        assert!(fake.get_durable.load(Ordering::SeqCst) > 0);
+        assert_eq!(fake.get_cache.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.put_durable.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.put_cache.load(Ordering::SeqCst), 0);
+
+        // Durable PUTs must carry Class::Durable.
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        run(
+            &mix_args(&port, "0", &["--class", "durable"]),
+            &mut Vec::new(),
+        )
+        .expect("durable puts");
+        assert!(fake.put_durable.load(Ordering::SeqCst) > 0);
+        assert_eq!(fake.put_cache.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.get_durable.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.get_cache.load(Ordering::SeqCst), 0);
+
+        // Explicit --class cache carries Class::Cache.
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        run(
+            &mix_args(&port, "50", &["--class", "cache"]),
+            &mut Vec::new(),
+        )
+        .expect("explicit cache");
+        assert!(fake.get_cache.load(Ordering::SeqCst) > 0);
+        assert!(fake.put_cache.load(Ordering::SeqCst) > 0);
+        assert_eq!(fake.get_durable.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.put_durable.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn mix_class_flag_is_parsed_and_bad_value_is_usage_error() {
+        let base = [
+            "--port",
+            "7000",
+            "--keys",
+            "10",
+            "--get-pct",
+            "50",
+            "--seconds",
+            "1",
+            "--conns",
+            "1",
+            "--zipf",
+            "0",
+        ];
+        assert_eq!(
+            MixCfg::parse(&args(&base)).expect("default").class,
+            Class::Cache
+        );
+
+        let mut with_cache = args(&base);
+        with_cache.extend(args(&["--class", "cache"]));
+        assert_eq!(
+            MixCfg::parse(&with_cache).expect("cache").class,
+            Class::Cache
+        );
+
+        let mut with_durable = args(&base);
+        with_durable.extend(args(&["--class", "durable"]));
+        assert_eq!(
+            MixCfg::parse(&with_durable).expect("durable").class,
+            Class::Durable
+        );
+
+        let mut bad = args(&["mix"]);
+        bad.extend(args(&base));
+        bad.extend(args(&["--class", "invalid"]));
+        assert!(matches!(
+            run(&bad, &mut Vec::new()),
+            Err(BenchError::Usage(_))
+        ));
     }
 
     // ----- helpers -----

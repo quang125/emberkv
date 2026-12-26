@@ -19,7 +19,7 @@ flowchart TD
 2. **Isolation.** Every agent has its own git worktree or clone, so several can work at once and a failed attempt costs nothing.
 3. **Tests first**, at least one per acceptance criterion.
 4. **Trust, but rerun.** A report is a claim. The coordinator runs the gates again before committing, also because some agents work in sandboxes that cannot run every test.
-5. **Review by fresh eyes.** The reviewer sees the contract and the code, not the coder's reasoning. It may block only with a reproduction, and it plants bugs of its own to test the tests.
+5. **Review by fresh eyes.** Where possible another vendor reviews: Gemini read the Opus code of T-5.2, and Opus read the Gemini code of T-5.1. The reviewer sees the contract and the code, not the coder's reasoning. It may block only with a reproduction, and it plants bugs of its own to test the tests.
 6. **Merge.** Task branches go to `stage/N`. `main` moves only when a whole stage has closed.
 
 ## One stage

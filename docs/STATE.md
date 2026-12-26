@@ -22,14 +22,14 @@ The table records no hashes. Look up the commit of a task with `git log --onelin
 | T-4.1 | DONE | PASS at review 1; findings fixed |
 | T-4.2 | DONE | PASS at review 1; findings fixed; one of them led to D-27 |
 | T-4.3 | DONE | BLOCK at review 1, fixed; PASS |
-| T-4.4 | TODO | |
+| T-4.4 | DONE | BLOCK at review 1, fixed; `burst` and `burst-fast` (several events per tick) added after a second review, PASS |
 | T-4.5 | DONE | PASS at review 1; SHOULD FIX fixed |
 | T-4.6 | DONE | review not needed; 200 kill -9 rounds passed, rerun after T-4.3 |
-| T-4.7 | TODO | |
+| T-4.7 | DONE | review not needed; 1.0000 reads per cold GET, RAM hit rate 0.7485 (WSL2, data 10 times the RAM) |
 
 ## Open bugs
 
-- **BUG-3** (minor, a test): `accept_pauses_on_fd_shortage_and_recovers` in `crates/emberkv-uring/tests/net.rs` failed 1 of 84 runs under load. Not analysed yet; the code may be right and the test too strict.
+None.
 
 ## Open questions
 

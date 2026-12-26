@@ -4,7 +4,7 @@
 //! The checker numbers requests in arrival order, maps (`conn`, `req_id`) to
 //! that number for the [`Model`], tracks which connections are closed, and
 //! calls `Machine::check_quick` every `check_every` steps and
-//! `Machine::check_invariants` every `CHECK_FULL_EVERY` steps.
+//! `Machine::check_invariants` every `full_every` steps.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +15,7 @@ use crate::model::{Model, Violation, INV_22, INV_IDS};
 
 /// Default number of steps between two periodic checks (`docs/sim.md` section 6.4).
 pub const CHECK_EVERY: u32 = 64;
-/// Steps between two full checks (`check_invariants`); the other periodic
+/// Default number of steps between two full checks (`check_invariants`); the other periodic
 /// checks call `check_quick`.
 pub const CHECK_FULL_EVERY: u32 = 4096;
 
@@ -53,6 +53,8 @@ fn structural(r: Result<(), String>) -> Result<(), Violation> {
 pub struct Checker {
     model: Model,
     check_every: u32,
+    /// Period of the full check, normally [`CHECK_FULL_EVERY`].
+    full_every: u32,
     /// Steps counted by `after_step`.
     steps: u64,
     /// Number given to the next request.
@@ -72,12 +74,19 @@ impl Checker {
         Checker {
             model,
             check_every,
+            full_every: CHECK_FULL_EVERY,
             steps: 0,
             next_req_no: 0,
             pending: BTreeMap::new(),
             open: BTreeSet::new(),
             closed: BTreeSet::new(),
         }
+    }
+
+    /// Sets the period of the full check of `after_step`; 0 counts as 1.
+    pub fn full_every(mut self, full_every: u32) -> Checker {
+        self.full_every = full_every;
+        self
     }
 
     /// A request reached the machine; see `Model::on_send`.
@@ -168,12 +177,12 @@ impl Checker {
         self.pending.keys().copied().collect()
     }
 
-    /// Counts a step. Every [`CHECK_FULL_EVERY`] steps runs
+    /// Counts a step. Every `full_every` steps runs
     /// [`Checker::check_now`]; at the other multiples of `check_every` calls
     /// `m.check_quick(disk)`, unless the machine is `Booting` or `Stopped`.
     pub fn after_step(&mut self, m: &dyn Machine, disk: &dyn DiskView) -> Result<(), Violation> {
         self.steps += 1;
-        if self.steps.is_multiple_of(u64::from(CHECK_FULL_EVERY)) {
+        if self.steps.is_multiple_of(u64::from(self.full_every.max(1))) {
             return self.check_now(m, disk);
         }
         if !self
