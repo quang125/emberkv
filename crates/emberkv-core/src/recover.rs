@@ -43,7 +43,7 @@
 
 use emberkv_buf::AlignedBuf;
 
-use crate::api::{Action, IoBuf, IoError, Phase};
+use crate::api::{Action, IoError, Phase};
 use crate::commit::{D0Log, FIRST_CHAIN_SEQ};
 use crate::consts::{BLOCK, REC_HDR, REPLAY_READS_MAX, SB_SIZE, SEG_HDR, SEG_SIZE};
 use crate::index::{Index, IndexFull};
@@ -52,15 +52,11 @@ use crate::ops::{is_expired, key_hash_of, lock_key, probe_of, OpId, Pending, Ver
 use crate::record::{decode, decode_seg_header, RecordCrc, RecordRef};
 use crate::segtab::{ssd_offset, SegImage, SegState, SegTab};
 use crate::shard::Shard;
-use crate::superblock::{
-    decode_superblock, encode_superblock, pick_superblock, superblock_offset, Superblock,
-};
+use crate::superblock::{decode_superblock, pick_superblock, superblock_offset, Superblock};
 use crate::types::{span_of, Addr, Class, Lsn, SegId, Stream, Time};
 
 /// Superblock copies on disk.
 const SB_COPIES: usize = 2;
-/// `SB_SIZE` as a buffer length.
-const SB_LEN: usize = SB_SIZE as usize;
 /// `SB_SIZE` as the length of a `Read`.
 const SB_READ: u32 = SB_SIZE as u32;
 /// No record starts closer than this to the end of a segment: the shortest one
@@ -78,7 +74,7 @@ pub(crate) enum Boot {
     },
     Replay(Box<Replay>),
     /// The superblock of the new run is being written and synced.
-    Superblock,
+    Superblock(Superblock),
 }
 
 /// The walk along the D0 chain.
@@ -716,19 +712,8 @@ impl Shard {
             epoch,
             ..r.sb
         };
-        let mut bytes = [0; SB_LEN];
-        encode_superblock(&sb, &mut bytes);
-        let Some(mut buf) = AlignedBuf::zeroed(SB_LEN) else {
-            return self.fail("no buffer for the superblock", out);
-        };
-        buf.as_mut_slice().copy_from_slice(&bytes);
-        self.boot = Some(Boot::Superblock);
-        self.stats.ssd_bytes_ckpt += SB_SIZE;
-        out.push(Action::Write {
-            io: self.io.alloc(IoPurpose::SbWrite),
-            offset: superblock_offset(sb_seq),
-            buf: IoBuf::Owned(buf),
-        });
+        self.write_superblock(&sb, out);
+        self.boot = Some(Boot::Superblock(sb));
     }
 
     /// Makes `seg`, the last segment of the chain, end after its last accepted
@@ -765,8 +750,12 @@ impl Shard {
     }
 
     /// The superblock of the new run is durable: the shard is open.
-    pub(crate) fn superblock_synced(&mut self, out: &mut Vec<Action>) {
-        self.boot = None;
+    pub(crate) fn superblock_synced(&mut self, now: Time, out: &mut Vec<Action>) {
+        // From here on it is the one a checkpoint replaces.
+        if let Some(Boot::Superblock(sb)) = self.boot.take() {
+            self.sb = Some(sb);
+        }
+        self.ckpt.last_ns = now.mono_ns;
         self.phase = if self.shutdown_seen {
             Phase::Draining
         } else {
@@ -804,7 +793,7 @@ fn image_mut(segs: &mut SegTab, seg: SegId) -> Option<&mut [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::DiskView;
+    use crate::api::{DiskView, IoBuf};
     use crate::consts::NONE_U32;
     use crate::record::{encode, RecordSpec};
 

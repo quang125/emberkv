@@ -215,6 +215,7 @@ impl Shard {
         now: Time,
         out: &mut Vec<Action>,
     ) -> Option<Addr> {
+        self.note_index_size();
         let idx = usize::from(class);
         // Do not open a segment for a record that would not fit in it.
         let total_len = encoded_len(spec.key.len(), spec.value.len(), spec.home.is_some());
@@ -396,7 +397,8 @@ impl Shard {
     /// the closed segment that expires first, once it has expired; else, while
     /// free segments are short, the oldest closed segment.
     fn next_reclaim(&mut self, now: Time, out: &mut Vec<Action>) -> Option<CacheReclaim> {
-        let free = self.segs.ssd_free();
+        self.note_index_size();
+        let free = self.segs.ssd_free_counted();
         let low_water = self.segs.low_water();
         if free <= low_water {
             self.cstreams.evicting = true;
@@ -960,8 +962,8 @@ mod tests {
     // Acceptance 5a: no free SSD segment above RESERVE_CACHE -> dropped with ram_drop_no_space.
     #[test]
     fn ac5_no_ssd_above_reserve_cache_drops_with_no_space() {
-        // 15 SSD segments: D0 reserves 1, leaving exactly `reserve_cache()` (14) free.
-        let mut rig = D0Rig::with(cfg(RAM_SEGS_MIN_SSD), 15);
+        // 19 SSD segments: D0 reserves 1, leaving exactly `reserve_cache()` (18) free.
+        let mut rig = D0Rig::with(cfg(RAM_SEGS_MIN_SSD), 19);
         let reserve = rig.shard.segs.reserve_cache();
         assert_eq!(rig.shard.segs.ssd_free(), reserve);
 
@@ -1516,8 +1518,8 @@ mod write_tests {
     // The stream then holds no buffer.
     #[test]
     fn a_full_buffer_is_written_even_when_no_new_segment_can_be_had() {
-        // 16 SSD segments, one of them reserved by D0: one above the reserve.
-        let mut rig = D0Rig::with(cfg(RAM_SEGS_MIN_SSD), 16);
+        // 20 SSD segments, one of them reserved by D0: one above the reserve.
+        let mut rig = D0Rig::with(cfg(RAM_SEGS_MIN_SSD), 20);
         let seg = fill_c(&mut rig, 1, 2_000);
         assert_eq!(rig.shard.segs.ssd_free(), rig.shard.segs.reserve_cache());
         admit(&mut rig, &[(b"k", &[3; 3_000], TTL_C1)]);
@@ -2982,12 +2984,12 @@ mod reclaim_tests {
     }
 
     /// T-5.4: eviction for lack of space. The rigs have 64 SSD segments:
-    /// `LOW_WATER` is 26, and eviction stops above 34.
+    /// `LOW_WATER` is 30, and eviction stops above 38.
     mod evict {
         use super::*;
         use crate::consts::{RESERVE_CACHE_SEGS, VAL_MAX};
 
-        const LOW: u32 = 26;
+        const LOW: u32 = 30;
 
         fn probe(key: &[u8]) -> Probe {
             probe_of(key_hash_of(SEED, Class::Cache, key), Class::Cache)
@@ -3000,9 +3002,7 @@ mod reclaim_tests {
 
         /// Takes free SSD segments away until `left` remain.
         fn leave_free(rig: &mut D0Rig, left: u32) {
-            while rig.shard.segs.ssd_free() > left {
-                rig.shard.segs.reserve_ssd(Stream::Ckpt).expect("free");
-            }
+            rig.leave_free(left);
             assert_eq!(rig.shard.segs.ssd_free(), left);
         }
 
@@ -3346,7 +3346,7 @@ mod reclaim_tests {
             let mut rig = D0Rig::new();
             written(&mut rig, &[0; 30]);
             let level = rig.shard.segs.reserve_cache();
-            assert_eq!(level, 14);
+            assert_eq!(level, 18);
             leave_free(&mut rig, level);
             admit(&mut rig, &[(b"refused", b"v", 0)]);
             assert_eq!(slots(&rig, b"refused"), []);

@@ -34,12 +34,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::{DiskView, Phase};
 use crate::commit::D0Log;
-use crate::consts::{BLOCK, KEY_MAX, KEY_MIN, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX};
+use crate::consts::{
+    BLOCK, KEY_MAX, KEY_MIN, NONE_U32, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX,
+};
 use crate::cstream::C_STREAMS;
 use crate::io::IoPurpose;
 use crate::ops::{key_hash_of, lock_key, Pending, Verify, WriteDur};
 use crate::record::{decode, decode_seg_header, encoded_len, RecordCrc, RecordRef};
-use crate::segtab::{cold_range, decode_cold, ssd_offset, SegMeta, SegState};
+use crate::segtab::{cold_range, decode_cold, ssd_offset, SegMeta, SegState, SegTab};
 use crate::shard::Shard;
 use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Slot, Stream};
 
@@ -167,13 +169,19 @@ fn check_pending_slots(shard: &Shard) -> Result<(), String> {
 }
 
 /// INV-16: every SSD segment in use was taken while the free segments were
-/// above the reserve of its stream, and that of a cache stream is at least
-/// `RESERVE_CACHE`, which is constant until stage 6.
+/// above the reserve of its stream, and that of a cache stream is at least the
+/// lowest `RESERVE_CACHE` this store can have: the level itself moves with the
+/// index and with the segments in use. An entry rebuilt when the store was opened
+/// was allocated in an earlier run and says nothing.
 fn check_reserves(shard: &Shard) -> Result<(), String> {
+    let level = SegTab::lowest_reserve_cache(shard.index.main_pages());
     for seg in shard.segs.ssd_ids_in_use() {
         let Some(meta) = shard.segs.meta(seg) else {
             continue;
         };
+        if meta.free_at_alloc == NONE_U32 {
+            continue;
+        }
         if meta.free_at_alloc <= meta.reserve_at_alloc {
             return Err(format!(
                 "INV-16: segment {} of stream {:?} was allocated with {} free, its reserve is {}",
@@ -182,7 +190,6 @@ fn check_reserves(shard: &Shard) -> Result<(), String> {
         }
         // A stream that took a segment below its own level passes the check
         // above when the lower level was the one recorded.
-        let level = shard.segs.reserve_cache();
         if matches!(meta.stream, Stream::C(_)) && meta.reserve_at_alloc < level {
             return Err(format!(
                 "INV-16: segment {} of stream {:?} was allocated with a reserve of {}, below {level}",

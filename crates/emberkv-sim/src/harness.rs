@@ -66,7 +66,18 @@ impl<M: Machine> Harness<M> {
 
     /// Completes the oldest pending I/O and calls `tick`; false if no I/O is pending.
     pub fn step(&mut self) -> bool {
-        let Some(io) = self.pending.pop_front() else {
+        self.step_at(0)
+    }
+
+    /// Number of I/O submitted and not completed yet.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Completes the pending I/O number `i` (0 is the oldest), in any order, and calls
+    /// `tick`; false if there is none.
+    pub fn step_at(&mut self, i: usize) -> bool {
+        let Some(io) = self.pending.remove(i) else {
             return false;
         };
         let ev = match io {
