@@ -1,0 +1,16 @@
+# scenario: cold-read
+# seeds: 1000
+# expect: INV-2
+diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
+index 22fe226..139df5a 100644
+--- a/crates/emberkv-core/src/ops.rs
++++ b/crates/emberkv-core/src/ops.rs
+@@ -686,7 +686,7 @@ impl Shard {
+         }
+         match decode_cold(buf.as_slice(), addr, self.segs.record_crc()) {
+             Err(_) => ColdRead::Invalid,
+-            Ok(rec) if rec.class == class && rec.key == key => ColdRead::Match(rec),
++            Ok(rec) if rec.class == class => ColdRead::Match(rec),
+             Ok(_) => ColdRead::Other,
+         }
+     }

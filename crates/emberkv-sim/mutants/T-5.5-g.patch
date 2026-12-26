@@ -1,0 +1,20 @@
+# scenario: cache-ssd
+# seeds: 1000
+# expect: INV-24, INV-7, IO
+diff --git a/crates/emberkv-core/src/cstream.rs b/crates/emberkv-core/src/cstream.rs
+index 5db3cd6..c6119e1 100644
+--- a/crates/emberkv-core/src/cstream.rs
++++ b/crates/emberkv-core/src/cstream.rs
+@@ -550,10 +550,8 @@ impl Shard {
+         let Some(slot) = slots.iter().find(|s| s.addr() == addr) else {
+             return true;
+         };
+-        let lock = lock_key(h.bucket(self.cfg.nbuckets), h.tag(), rec.class);
+-        if self.locks.is_held(lock) {
+-            return false;
+-        }
++        // Planted: a held lock is ignored.
++        let _lock = lock_key(h.bucket(self.cfg.nbuckets), h.tag(), rec.class);
+         let evicting = handling.kind == ReclaimKind::Evict;
+         if !evicting || !self.reinsert(handling, probe, slot, rec) {
+             self.unlink(probe, addr);

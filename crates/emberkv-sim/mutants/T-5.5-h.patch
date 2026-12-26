@@ -1,0 +1,28 @@
+# scenario: cache-ssd
+# seeds: 1000
+# expect: INV-7
+diff --git a/crates/emberkv-core/src/cstream.rs b/crates/emberkv-core/src/cstream.rs
+index 5db3cd6..dcea04e 100644
+--- a/crates/emberkv-core/src/cstream.rs
++++ b/crates/emberkv-core/src/cstream.rs
+@@ -331,7 +331,7 @@ impl Shard {
+             let goes_on = match self.reclaim_step(&mut current, &mut budget, now, out) {
+                 // A slot still points into the segment although every record the
+                 // walk found was handled: what was read is not what was written.
+-                Progress::Done if self.live_records(current.seg) == 0 => {
++                Progress::Done => {
+                     self.finish_reclaim(&current, out);
+                     true
+                 }
+@@ -483,10 +483,7 @@ impl Shard {
+                 let (WalkStop::Stopped { offset }, Some((at, rec))) = (stop, found) else {
+                     // A `total_len` read as 0 ends the walk without an error, so
+                     // the count is needed as well.
+-                    let rec_total = self.segs.meta(seg).map_or(0, |m| m.rec_total);
+-                    if stop != WalkStop::End || *visited != rec_total {
+-                        return Progress::Incomplete;
+-                    }
++                    // Planted: an invalid record or a short walk counts as complete.
+                     if left.is_empty() {
+                         return Progress::Done;
+                     }

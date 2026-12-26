@@ -975,6 +975,23 @@ fn accept_shortage_child() {
         rlim_max: original.rlim_max,
     });
     let server = start(Mode::Echo);
+    let ticks = |seen: &[Seen]| {
+        seen.iter()
+            .filter(|s| matches!(s, Seen::Tick { .. }))
+            .count()
+    };
+    // The kernel reserves an fd when it starts an accept and gives it back when
+    // no connection is waiting. Filling in that moment would leave that one
+    // number free (BUG-3), so the driver first gets past its first submission:
+    // it ticks only after that.
+    let started = Instant::now();
+    while ticks(&server.seen()) == 0 {
+        assert!(
+            started.elapsed() < THREAD_TIMEOUT,
+            "the driver never ticked"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
     let mut fillers = Vec::new();
     let no_fd_left = loop {
         match File::open("/dev/null") {
@@ -993,11 +1010,6 @@ fn accept_shortage_child() {
     let mut lines = io::stdin().lock().lines();
     let mut next_line = || lines.next().expect("parent line").expect("read stdin");
     assert_eq!(next_line(), "MEASURE");
-    let ticks = |seen: &[Seen]| {
-        seen.iter()
-            .filter(|s| matches!(s, Seen::Tick { .. }))
-            .count()
-    };
     let before = ticks(&server.seen());
     thread::sleep(MEASURE_WINDOW);
     let after = ticks(&server.seen());

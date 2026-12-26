@@ -567,6 +567,8 @@ fn store_args(dir: &Path, ram_segs: u32) -> StoreArgs {
         port: 1,
         ram_gb: f64::from(ram_segs) / 1024.0,
         allow_buffered: false,
+        wall_scale: 1,
+        no_ttl_classes: false,
     }
 }
 
@@ -629,6 +631,14 @@ fn an_empty_directory_asks_for_format() {
     assert!(reason.contains("format"), "{reason}");
 }
 
+/// Inverts one byte. The ids in a superblock are random, so writing a fixed value over
+/// one of their bytes changes nothing once in 256 runs.
+fn flip_byte(file: &File, at: u64) {
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, at).expect("peek");
+    file.write_all_at(&[!byte[0]], at).expect("poke");
+}
+
 #[test]
 fn one_good_superblock_is_enough_and_two_bad_ones_are_not() {
     let dir = run_store_dir("open-copies");
@@ -638,9 +648,9 @@ fn one_good_superblock_is_enough_and_two_bad_ones_are_not() {
         .open(dir.file())
         .expect("open");
     // Copy B damaged: A is used. Then A damaged too.
-    file.write_all_at(&[0xFF], SB_SIZE + 20).expect("poke");
+    flip_byte(&file, SB_SIZE + 20);
     assert!(open_store(&store_args(dir.path(), 64)).is_ok());
-    file.write_all_at(&[0xFF], 20).expect("poke");
+    flip_byte(&file, 20);
     let reason = refusal(&dir, 64);
     assert!(reason.contains("no valid superblock"), "{reason}");
     assert!(
@@ -733,6 +743,7 @@ fn a_superblock_with_shard_id_at_or_above_nshards_is_refused() {
         ckpt_d0_bytes: CKPT_D0_BYTES,
         ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
         ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+        no_ttl_classes: false,
     };
     let now = Time {
         mono_ns: 0,
@@ -876,6 +887,67 @@ fn run_refuses_a_bad_store_with_a_reason_and_exit_code_1() {
     let out = run_to_end(&["run", "--dir", e, "--port", &port, "--ram-gb", "1"]);
     assert_eq!(out.code, Some(1), "{}", out.stderr);
     assert!(out.stderr.contains("format"), "{}", out.stderr);
+}
+
+/// Acceptance 6: at `--wall-scale 60` a cache record with `ttl_s = 120` expires
+/// after 2 real seconds. It is read after 1 real second and is `NOT_FOUND` by 3
+/// real seconds. Nothing here depends on an exact sleep: the early read is
+/// repeated with a fresh key when a loaded machine made it late, and the
+/// disappearance is polled for under a deadline.
+fn check_ttl_at_wall_scale_60(c: &mut Client) {
+    let mut seen_at_one_second = false;
+    for attempt in 0..5 {
+        let key = format!("ttl120-{attempt}").into_bytes();
+        let t0 = Instant::now();
+        assert_eq!(c.put(Class::Cache, &key, b"t", 120).expect("io"), Ok(()));
+        let until_one_second = Duration::from_secs(1).saturating_sub(t0.elapsed());
+        thread::sleep(until_one_second);
+        let got = c.get(Class::Cache, &key).expect("io");
+        let late = t0.elapsed();
+        if late < Duration::from_millis(1800) {
+            // The record is two real seconds old at most 1.8 s ago: still there.
+            assert_eq!(got, Ok(Some(b"t".to_vec())), "read after {late:?}");
+            seen_at_one_second = true;
+            // Gone by the deadline; never before about two real seconds.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let gone_at = loop {
+                if c.get(Class::Cache, &key).expect("io") == Ok(None) {
+                    break t0.elapsed();
+                }
+                assert!(Instant::now() < deadline, "record never expired");
+                thread::sleep(Duration::from_millis(20));
+            };
+            assert!(
+                gone_at >= Duration::from_millis(1900),
+                "expired after only {gone_at:?}"
+            );
+            // 3 s of real time is 180 s of store time: still NOT_FOUND.
+            assert_eq!(c.get(Class::Cache, &key).expect("io"), Ok(None));
+            break;
+        }
+    }
+    assert!(
+        seen_at_one_second,
+        "the machine was too slow for five tries"
+    );
+}
+
+#[test]
+fn wall_scale_60_expires_a_ttl_120_cache_record_after_two_real_seconds() {
+    let dir = run_store_dir("wall-scale-ttl");
+    let mut server = Server::start(dir.path(), &["--wall-scale", "60"]);
+    let mut c = server.ready_client();
+    check_ttl_at_wall_scale_60(&mut c);
+}
+
+#[test]
+fn no_ttl_classes_reaches_the_shard_config_and_is_off_by_default() {
+    let dir = run_store_dir("no-ttl-classes");
+    let _no_spawn = spawn_lock();
+    let mut args = store_args(dir.path(), RAM_SEGS_MIN_SSD);
+    assert!(!open_store(&args).expect("opens").cfg.no_ttl_classes);
+    args.no_ttl_classes = true;
+    assert!(open_store(&args).expect("opens").cfg.no_ttl_classes);
 }
 
 // === acceptance 5: HELLO, and D-24 on the wire ================================

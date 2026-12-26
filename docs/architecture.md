@@ -45,8 +45,8 @@ crates/
   emberkv-core/             shard state machine; no I/O; unsafe forbidden
   emberkv-proto/            protocol encoding and decoding; pure
   emberkv-sim/              deterministic simulator, reference model, checkers
-  emberkv-uring/            io_uring loop: socket, file, timer; module sys wraps every libc call
-  emberkv-server/           the executable: creates the store, opens the store, spawns shard threads
+  emberkv-uring/            io_uring loop: socket, file, timer; module sys wraps every libc call; module store opens, locks and checks a shard directory
+  emberkv-server/           the executable: creates the store, spawns shard threads (reuses emberkv_uring::store to open)
   emberkv-client/           synchronous client library, with routing by shard
   emberkv-bench/            load generator and trace replayer
 ```
@@ -331,7 +331,7 @@ pub struct SegMeta {
     pub stream: Stream,
     pub image: Option<SegImage>,  // image in RAM
     pub fill: u32,                // bytes appended so far
-    pub flushed: u32,             // bytes submitted for writing (D and CKPT streams)
+    pub flushed: u32,             // bytes submitted for writing (D, C and CKPT streams)
     pub durable: u32,             // bytes confirmed by fsync
     pub rec_total: u32,           // number of records appended
     pub rec_live: u32,            // estimate
@@ -351,8 +351,8 @@ pub enum SegImage { Mutable(AlignedBuf), Frozen(Rc<AlignedBuf>) }
 - An address can be read from RAM when its segment has an `image`.
 - The image of a segment is zeroed on every allocation, including when the buffer is reused.
 - `seg_seq` is the shard-wide counter for all streams, including RAM segments, starting from 1. Each segment gets the next number when it is opened.
-- `rec_live` counts live records in the sense of section 14.3 step 4: a slot points directly at it, or a slot points at its hot copy. It decreases when such a slot is removed or replaced by another record. Copying a durable record into a hot copy, and pointing the slot back to `home` when the copy is evicted, do not change the `rec_live` of the segment holding the original. It is used only to decide when to sweep and which segment to choose, never to release a segment.
-- `free_at_alloc` and `reserve_at_alloc` are recorded when an SSD segment is taken from the free list. `free_at_alloc` is the number of free segments just before the take, counted the same way as in the allocation decision (section 7.2). `reserve_at_alloc` depends on the stream: CKPT is 0; D1, D2 are `RESERVE_CKPT`; D0 is `RESERVE_CLEAN`; the C streams are `RESERVE_PUT`. The structure checker requires `free_at_alloc > reserve_at_alloc` for every SSD segment in use (INV-16).
+- `rec_live` counts live records in the sense of section 14.3 step 4: a slot points directly at it, or a slot points at its hot copy. It decreases when such a slot is removed or replaced by another record. Copying a durable record into a hot copy, and pointing the slot back to `home` when the copy is evicted, do not change the `rec_live` of the segment holding the original. It is used to decide when to sweep and which segment to choose. For a D0, D1 or D2 segment it is an estimate and never a reason to release the segment. For a cache segment it is exact: it equals the number of slots that point into the segment, because no hot copy names a cache record. There `rec_live = 0` is a condition for release (section 7.4), never a sufficient one.
+- `free_at_alloc` and `reserve_at_alloc` are recorded when an SSD segment is taken from the free list. `free_at_alloc` is the number of free segments just before the take, counted the same way as in the allocation decision (section 7.2). `reserve_at_alloc` depends on the stream: CKPT is 0; D1, D2 are `RESERVE_CKPT`; D0 is `RESERVE_CLEAN`; the C streams are `RESERVE_CACHE`. The structure checker requires `free_at_alloc > reserve_at_alloc` for every SSD segment in use (INV-16).
 - RAM segments, and every segment rebuilt when the store is opened (section 13.5), have `bad = false`, `free_at_alloc = NONE_U32`, `reserve_at_alloc = 0`.
 
 ### 7.2 Allocating SSD segments
@@ -366,12 +366,13 @@ pub enum SegImage { Mutable(AlignedBuf), Frozen(Rc<AlignedBuf>) }
 | `RESERVE_CKPT` | `2 × N + 2` | Only the CKPT stream is given segments |
 | `RESERVE_CLEAN` | `RESERVE_CKPT + RESERVE_CLEAN_SEGS` | Adds D1, D2 (the cleaner) |
 | `RESERVE_DELETE` | `RESERVE_CLEAN + RESERVE_DELETE_SEGS` | Adds D0; a durable DELETE is rejected with `ERR_FULL` |
-| `RESERVE_PUT` | `RESERVE_DELETE + RESERVE_PUT_SEGS` | A durable PUT is rejected with `ERR_FULL`; the C streams are not given segments |
+| `RESERVE_PUT` | `RESERVE_DELETE + RESERVE_PUT_SEGS` | A durable PUT is rejected with `ERR_FULL` |
+| `RESERVE_CACHE` | `RESERVE_PUT + RESERVE_CACHE_SEGS` | Durable commands still run; the C streams are not given segments (D-28) |
 | `LOW_WATER` | `RESERVE_PUT + max(LOW_WATER_MIN_SEGS, LOW_WATER_PCT% of the number of segments)` | Every stream is still given segments, but reclamation runs |
 
 - The margin is `LOW_WATER − RESERVE_PUT`. The cleaner needs it, because space the cleaner recovers can be reused only after a checkpoint: from the moment sweeping starts until the checkpoint takes effect, durable commands and the cleaner's copies both take segments from the margin.
-- Read the table from top to bottom: each row adds a right over the row above it. A write stream is given a segment when the number of free segments is greater than its level: CKPT greater than 0; D1, D2 greater than `RESERVE_CKPT`; D0 greater than `RESERVE_CLEAN`; the C streams greater than `RESERVE_PUT`.
-- When comparing with `RESERVE_CLEAN`, `RESERVE_DELETE`, `RESERVE_PUT` and `LOW_WATER`, the number of free segments is increased by the number of segments the running checkpoint has taken. Those segments are made up for when the checkpoint takes effect and the old checkpoint is returned, so a running checkpoint does not wrongly make durable commands get `ERR_FULL`.
+- Read the table from top to bottom: each row adds a right over the row above it. A write stream is given a segment when the number of free segments is greater than its level: CKPT greater than 0; D1, D2 greater than `RESERVE_CKPT`; D0 greater than `RESERVE_CLEAN`; the C streams greater than `RESERVE_CACHE`.
+- When comparing with `RESERVE_CLEAN`, `RESERVE_DELETE`, `RESERVE_PUT`, `RESERVE_CACHE` and `LOW_WATER`, the number of free segments is increased by the number of segments the running checkpoint has taken. Those segments are made up for when the checkpoint takes effect and the old checkpoint is returned, so a running checkpoint does not wrongly make durable commands get `ERR_FULL`.
 - Whether to accept a durable command is decided when the command starts to run (right when it arrives, or when it is taken from the queue of a lock), before the record is appended and before an LSN is assigned: a durable PUT that starts when the number of free segments is not greater than `RESERVE_PUT` gets `ERR_FULL`; a durable DELETE that starts when the number of free segments is not greater than `RESERVE_DELETE` gets `ERR_FULL`.
 - D0 needs to be given a segment only when the number of free segments is greater than `RESERVE_CLEAN`; with the two thresholds above, that is always true. If a segment still cannot be given, the command gets `ERR_FULL`.
 - If the C stream cannot be given a segment, the record being admitted is dropped (`ram_drop_no_space`); no command has to wait.
@@ -399,7 +400,7 @@ Before walking a segment just read from the SSD, the background task sets to 0 e
 
 Reclaiming a closed segment (expiring or evicting a cache segment, sweeping a durable segment) requires finding every slot that still points into it, by walking its records. The walk rule in `formats.md` section 7.4 stops at the first invalid record, and after that the record boundaries are no longer known.
 
-**Cache segment.** The walk is sufficient when the number of records visited equals the segment's `rec_total`. If the number of records visited is smaller than `rec_total` (including when the walk reaches the end of the segment without meeting any corrupt record), or the `ReadDone` carries an error, read again exactly once (section 18) and walk again from offset 64 on the new buffer, counting from the start. A record handled in the earlier pass has no slot pointing at it, so it is skipped. If it is still short after the second read: call `remove_where` to remove every cache class slot whose segment ID in the address equals this segment, and only then return the segment. A slot whose lock is held waits for the lock to be released before it is removed (section 6.3). Counters: `err_corrupt` increases if the cause is invalid data, `err_read` increases if it is a `ReadDone` that carries an error.
+**Cache segment.** The walk is sufficient when it did not stop at an invalid record, the number of records visited equals the segment's `rec_total`, and, once every record found has been handled, `rec_live` of the segment is 0. The last condition catches a read that brought as many valid records as were written, but not the same ones. If the number of records visited is smaller than `rec_total` (including when the walk reaches the end of the segment without meeting any corrupt record), or the `ReadDone` carries an error, read again exactly once (section 18) and walk again from offset 64 on the new buffer, counting from the start. A record handled in the earlier pass has no slot pointing at it, so it is skipped. If it is still short after the second read: call `remove_where` to remove every cache class slot whose segment ID in the address equals this segment, and only then return the segment. A slot whose lock is held waits for the lock to be released before it is removed (section 6.3). Counters: `err_corrupt` increases if the cause is invalid data, `err_read` increases if it is a `ReadDone` that carries an error.
 
 **Durable segment (D0, D1, D2).** The torn remainder of a lost batch stays permanently in the D0 segment (the rule in `formats.md` section 7.6 jumps over it), so the cleaner must not stop at the first invalid record:
 
@@ -540,11 +541,13 @@ No I/O.
 
 A durable class slot is created only in step 4, that is, after the record has become durable (INV-18).
 
-A bad verification read (an invalid record or a `ReadDone` that carries an error) is read again exactly once (section 18). If the second read is still bad, that candidate is treated as the old version of the key: it will be replaced or removed, and the command still returns `OK`. The operation remembers only one old-version address (`found`), under three rules:
+A bad verification read (an invalid record or a `ReadDone` that carries an error) is read again exactly once (section 18). If the second read is still bad, that candidate is damaged: its key is not known. The command still returns `OK`. The operation remembers the candidate that matches the key (`found`) and the addresses of the damaged candidates (`damaged`), and decides only when its last verification read is back, under three rules (D-27):
 
 - A candidate that matches the key is always `found`.
-- A bad candidate is `found` when `found` is still empty.
-- A bad candidate that cannot become `found` (because `found` is already set), or that must yield `found` to a candidate matching the key, has its slot removed immediately. The operation holds the lock, so it is allowed to remove slots that belong to the lock (section 6.3).
+- If there is a match, no damaged candidate loses its slot: a key has one slot (INV-8), so each of them is a different key.
+- If there is no match, each damaged candidate may be the old version of the key, so none of them may survive: the one with the smallest address becomes the old version, which the install step replaces or removes, and the others have their slots removed. The operation holds the lock, so it is allowed to remove slots that belong to the lock (section 6.3).
+
+The result does not depend on the order in which the reads finish. `damaged` holds at most one address per candidate. A match in RAM ends the verification without any `Read`, and the damaged candidates keep their slots in that case too.
 
 ### 9.4 DELETE
 
@@ -563,13 +566,13 @@ enum Pending {
     WriteDur { conn, req_id, probe, key, is_delete, lsn, new_addr, verify: Verify, committed: bool, arrived: Time },
     Replay   { probe, key, is_delete, lsn, new_addr, verify: Verify },  // only during recovery
 }
-enum Verify { Pending { waiting: u32, found: Option<Addr> }, Done { old: Option<Addr> } }
+enum Verify { Pending { waiting: u32, found: Option<Addr>, damaged: Vec<Addr> }, Done { old: Option<Addr> } }
 ```
 
 - The table is a slab: a `Vec<Option<Pending>>` with a list of free indexes. `OpId` is a 32-bit index plus a 32-bit generation number.
 - `arrived` is the `Time` at which the request reached the shard. The expiry of a PUT is computed from it (section 6.3).
 - `GetCold`: `cur` is the address of the cold candidate being read. The next candidate is the first cold candidate after the slot with address `cur` in walk order. `reread` records that one reread has been done for the current candidate. `bad_seen` records that the operation has met a candidate that was still bad after the reread (section 9.1 steps 6, 7).
-- `Verify`: `waiting` is the number of verification `Read`s that have not returned; `found` is the old-version address found so far (section 9.3); `old` is the final result, used in the install step.
+- `Verify`: `waiting` is the number of verification `Read`s that have not returned; `found` is the address of the candidate that matched the key, if one has been seen; `damaged` are the addresses of the candidates that are still bad after the reread (section 9.3); `old` is the final result, used in the install step.
 - `Replay` goes through the same verification and install steps, with no commit step, and replies to nobody. An expired record is applied as a delete record (section 13.2).
 - The verification results and `cur` stay correct until the operation resumes, thanks to the rule in section 6.3 (INV-24).
 - The pending I/O table (`IoTable`, module `io`) is also a slab. Each entry records the purpose (`IoPurpose`): commit write, commit sync, read at startup, superblock write and sync, read for GET, verification read, segment write, read for a background task, checkpoint write and sync.
@@ -634,14 +637,14 @@ A closed segment of C0 to C6 whose `max_expire <= wall` has expired. It is handl
 - A C stream segment is considered for expiry or eviction only after its `WriteDone` has returned. By then the image has been dropped, so the walk always starts with a `Read` of the whole segment.
 - Handling: read the segment, walk the records, remove every slot still pointing into it, then put the segment back to `Free` and emit `Trim` (section 7.3). Write no bytes. `cseg_freed_expired` increases.
 - A live record whose lock is held is skipped and considered again later. The segment goes to `Free` only after every such record has been handled (section 6.3).
-- The walk is sufficient when the number of records visited equals the segment's `rec_total`. If it falls short, follow section 7.4.
+- When the walk is sufficient, and what follows when it is not, is in section 7.4.
 
 ### 11.3 Eviction when space is short
 
 When the number of free segments is not greater than `LOW_WATER`:
 
 1. Handle all the expired segments.
-2. Still short: take the closed cache segment with the smallest `seg_seq` across all C streams. Read it. A record that is live, not expired, and has `freq >= 1` is copied to the open segment of the stream matching its current remaining expiry, `freq` decreases by 1. Remaining expiry below `MIN_SSD_TTL`: do not copy, remove the slot. Stop copying when the amount copied reaches `REINSERT_MAX_PCT` percent of the segment. Every remaining slot pointing into the segment is removed. The segment goes to `Free`, with `Trim`. `cseg_freed_evicted` increases; `cseg_reinsert_bytes` increases by the number of bytes copied.
+2. Still short: take the closed cache segment with the smallest `seg_seq` across all C streams. Read it. A record that is live, not expired, and has `freq >= 1` is copied to the open segment of the stream matching its current remaining expiry, `freq` decreases by 1. Remaining expiry below `MIN_SSD_TTL`: do not copy, remove the slot. A record that would take the copied bytes above `REINSERT_MAX_PCT` percent of the segment is not copied; a shorter one behind it may be. Every remaining slot pointing into the segment is removed. The segment goes to `Free`, with `Trim`. `cseg_freed_evicted` increases; `cseg_reinsert_bytes` increases by the number of bytes copied.
 3. Repeat until the number of free segments exceeds `LOW_WATER + LOW_WATER_SLACK`, or no closed cache segment remains.
 
 - The number of free segments in this section does not count `PendingFree` segments: they can be reused only after the next checkpoint.
@@ -797,6 +800,7 @@ When the store is opened, the state of each SSD segment is rebuilt in the follow
 
 Details:
 
+- On warm startup, `rec_live` of every C segment is counted again from the slots of the loaded index; the value in the table is not used.
 - Item 2, when the segment holding the tail has no valid header yet: it is `Reserved` for D0, has no image and has no reserved segment yet (section 13.2 step 5).
 - Item 3, "located before the replay segment": a D0 segment in the table with a `seg_seq` smaller than the `seg_seq` of the replay segment. The `seg_seq` of the replay segment is taken from its header on the disk when that header passes the checks in `formats.md` section 7.6; otherwise from its entry in the table when that entry is not `Reserved`. Having neither means the replay segment has never been opened: every D0 segment opened in the table lies before it. Another D0 entry in the table that the chain does not reach falls under item 5.
 - A segment that goes to `Free` under item 4 also gets `Trim`, merged together with item 5.
@@ -947,7 +951,7 @@ Read errors. General rule: every SSD read whose result is bad (an invalid record
 | Durable class GET | The slot stays; continue with the remaining candidates. If a candidate matches the key, return it; if no candidate matches, return `ERR_CORRUPT` (section 9.1) |
 | Cache class GET | Remove the slot; treat as absent |
 | A durable class candidate inside an image built from the SSD at store open (section 13.2 step 5) whose record is invalid | Like a cold candidate that is still bad after the reread: for GET, follow the first row of this table; for a verification read, follow the row below. Emit no extra `Read` |
-| Verification read for a durable PUT, DELETE, or when replaying D0 | Treat that candidate as the old version of the key (it will be replaced or removed, section 9.3). The command still returns `OK` |
+| Verification read for a durable PUT, DELETE, or when replaying D0 | If another candidate matches the key, the slot stays unchanged. If none does, treat the candidate as an old version of the key: it will be replaced or removed (section 9.3, D-27). The command still returns `OK` |
 | The cleaner reads a durable segment | Walk leniently, rescue records by reference, and only then quarantine (section 7.4) |
 | Expiry or eviction of a cache segment | Scan the whole index with `remove_where` (section 7.4) |
 | Superblock | Use the other copy; if both are bad, `Fatal` |

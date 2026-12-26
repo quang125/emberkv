@@ -115,8 +115,19 @@ pub fn read_if_same(file: &File, path: &Path) -> Result<Option<[u8; SB_PAIR_LEN]
 
 /// Opens, locks and checks the store in `dir`. The exclusive lock stays with
 /// the returned `File`.
-pub fn open_store(dir: &Path, ram_gb: f64, allow_buffered: bool) -> Result<OpenedStore, String> {
-    open_store_until(dir, ram_gb, allow_buffered, Instant::now() + RETRY_FOR)
+pub fn open_store(
+    dir: &Path,
+    ram_gb: f64,
+    allow_buffered: bool,
+    no_ttl_classes: bool,
+) -> Result<OpenedStore, String> {
+    open_store_until(
+        dir,
+        ram_gb,
+        allow_buffered,
+        no_ttl_classes,
+        Instant::now() + RETRY_FOR,
+    )
 }
 
 /// Like [`open_store`], giving up on a busy lock at `deadline`.
@@ -124,6 +135,7 @@ pub fn open_store_until(
     dir: &Path,
     ram_gb: f64,
     allow_buffered: bool,
+    no_ttl_classes: bool,
     deadline: Instant,
 ) -> Result<OpenedStore, String> {
     let names = list_shard_files(dir)?;
@@ -135,7 +147,7 @@ pub fn open_store_until(
     };
     let path = dir.join(name);
     let (file, head) = lock_and_read(&path, allow_buffered, deadline)?;
-    check_store(ram_gb, &names, &path, name, file, &head)
+    check_store(ram_gb, no_ttl_classes, &names, &path, name, file, &head)
 }
 
 /// Opens `path` for the driver, takes its lock, and reads the two superblocks
@@ -189,6 +201,7 @@ fn lock_and_read(
 
 fn check_store(
     ram_gb: f64,
+    no_ttl_classes: bool,
     names: &[String],
     path: &Path,
     name: &str,
@@ -254,7 +267,7 @@ fn check_store(
             sb.nshards
         ));
     }
-    Ok(opened(file, &sb, ram_segs))
+    Ok(opened(file, &sb, ram_segs, no_ttl_classes))
 }
 
 /// Why `copy` is not a superblock, without any of its content.
@@ -268,7 +281,7 @@ fn why_invalid(copy: &[u8]) -> String {
     }
 }
 
-fn opened(file: File, sb: &Superblock, ram_segs: u32) -> OpenedStore {
+fn opened(file: File, sb: &Superblock, ram_segs: u32, no_ttl_classes: bool) -> OpenedStore {
     OpenedStore {
         file,
         cfg: ShardConfig {
@@ -281,6 +294,7 @@ fn opened(file: File, sb: &Superblock, ram_segs: u32) -> OpenedStore {
             ckpt_d0_bytes: CKPT_D0_BYTES,
             ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
             ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+            no_ttl_classes,
         },
         hello: Hello {
             proto_ver: PROTO_VER,

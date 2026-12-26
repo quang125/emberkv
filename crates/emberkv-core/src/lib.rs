@@ -6,6 +6,7 @@ pub mod api;
 pub mod check;
 pub mod commit;
 pub mod consts;
+pub mod cstream;
 pub mod index;
 pub mod io;
 pub mod ops;

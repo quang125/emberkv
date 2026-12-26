@@ -43,6 +43,7 @@ Each constant is declared exactly once. Most are in `crates/emberkv-core/src/con
 | `RESERVE_CLEAN_SEGS` | 4 | Reserve for D1, D2 above the checkpoint level |
 | `RESERVE_DELETE_SEGS` | 2 | Reserve for delete records above the cleaner level |
 | `RESERVE_PUT_SEGS` | 2 | Distance between the threshold for accepting durable DELETE and the threshold for accepting durable PUT |
+| `RESERVE_CACHE_SEGS` | 4 | Segments kept for durable PUTs above the level at which they are refused; the cache streams stop there (D-28) |
 | `LOW_WATER_MIN_SEGS` | 16 | The fixed part of `LOW_WATER` |
 | `LOW_WATER_PCT` | 6 | The proportional part of `LOW_WATER` (percent of the number of SSD segments, rounded down) |
 | `LOW_WATER_SLACK` | 8 | Eviction of cache segments stops when the free count exceeds `LOW_WATER` plus this number |

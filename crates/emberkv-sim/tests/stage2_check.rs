@@ -35,6 +35,7 @@ fn cfg(ram_segs: u32) -> ShardConfig {
         ckpt_d0_bytes: CKPT_D0_BYTES,
         ckpt_max_interval_s: CKPT_MAX_INTERVAL_S,
         ckpt_pages_per_tick: CKPT_PAGES_PER_TICK,
+        no_ttl_classes: false,
     }
 }
 
@@ -368,12 +369,12 @@ fn cache_ram() -> Scenario {
     scenario("cache-ram").expect("cache-ram exists")
 }
 
-// `DEFAULT_SCENARIO` was `cache-ram` for T-2.6 and is `durable-basic` from T-3.5 (the
-// task changes it in its own commit); `cache-ram` stays a scenario, and its gate is
-// `sim-full`.
+// `DEFAULT_SCENARIO` was `cache-ram` for T-2.6, `durable-basic` from T-3.5 to T-4.3 and
+// was `cold-read` from T-4.4 to T-5.4 and is `cache-ssd` from T-5.5 (the task changes it in
+// its own commit); `cache-ram` stays a scenario, and its gate is `sim-full`.
 #[test]
 fn cache_ram_is_not_the_default_scenario_any_more() {
-    assert_eq!(DEFAULT_SCENARIO, "durable-basic");
+    assert_eq!(DEFAULT_SCENARIO, "cache-ssd");
     assert_eq!(cache_ram().name, "cache-ram");
 }
 

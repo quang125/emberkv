@@ -40,6 +40,15 @@ pub enum IoPurpose {
         span: u8,
         reread: bool,
     },
+    /// The `Write` of the closed cache segment `seg`, in its use `seg_seq`.
+    CacheWrite { seg: SegId, seg_seq: u64 },
+    /// The `Read` of the whole cache segment `seg`, in its use `seg_seq`, to
+    /// reclaim it; `reread` when it is the second one.
+    CacheRead {
+        seg: SegId,
+        seg_seq: u64,
+        reread: bool,
+    },
 }
 
 /// Bits of an `IoId` that hold the entry index; the bits above hold the

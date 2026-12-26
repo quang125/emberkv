@@ -2,9 +2,10 @@
 # seeds: 500
 # expect: INV-7
 diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
+index f65a445..392614b 100644
 --- a/crates/emberkv-core/src/ram.rs
 +++ b/crates/emberkv-core/src/ram.rs
-@@ -657,7 +657,8 @@
+@@ -657,7 +657,8 @@ impl Shard {
              return true;
          }
          if is_expired(expire_at, now.wall_s) {
@@ -14,8 +15,8 @@ diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
              self.stats.ram_drop_expired += 1;
              return true;
          }
-@@ -686,7 +687,8 @@
-             return true;
+@@ -695,7 +696,8 @@ impl Shard {
+             }
          }
  
 -        self.unlink(probe, addr);

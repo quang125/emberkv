@@ -90,7 +90,7 @@ impl KeyHash {
 }
 ```
 
-  - CRC32C uses the Castagnoli polynomial, implemented with a slicing-by-8 lookup table (eight tables of 256 entries, 8 bytes processed per round), without `unsafe`. The simulator computes a great deal of CRC; a byte-at-a-time lookup is about three times slower. The way `KeyHash` splits the bits follows `formats.md` section 2.
+  - CRC32C uses the Castagnoli polynomial, implemented with a slicing-by-16 lookup table (16 tables of 256 entries, 16 bytes processed per round; by 8 until T-4.4), without `unsafe`. The simulator computes a great deal of CRC; a byte-at-a-time lookup is about three times slower. The way `KeyHash` splits the bits follows `formats.md` section 2.
   - Every name above is exported at the crate root.
   - `KEY_MIN`, `KEY_MAX`, `VAL_MAX` are declared only here. `emberkv-core` re-exports them in `consts`; `emberkv-proto` and `emberkv-client` take them directly from this crate. The same holds for `Class` and `KeyHash`, which the core re-exports in `types`.
   - The two reference libraries are only in the `[dev-dependencies]` of `emberkv-hash`: `xxhash-rust = { version = "0.8", features = ["xxh64"] }` and `crc32c = "0.6"`.

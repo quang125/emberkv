@@ -188,9 +188,9 @@ const CRC32C_POLY_REFLECTED: u32 = 0x82F6_3B78;
 const CRC32C_INIT: u32 = u32::MAX;
 /// One table entry per byte value.
 const CRC32C_TABLE_LEN: usize = 1 << u8::BITS;
-/// Bytes handled by one round of the slicing-by-8 loop; also the number of tables.
-const CRC32C_SLICES: usize = 8;
-/// Slicing-by-8 lookup tables, built at compile time. Entry `b` of table `k`
+/// Bytes handled by one round of the slicing-by-16 loop; also the number of tables.
+const CRC32C_SLICES: usize = 16;
+/// Slicing-by-16 lookup tables, built at compile time. Entry `b` of table `k`
 /// is the register after byte `b` followed by `k` zero bytes.
 static CRC32C_TABLES: [[u32; CRC32C_TABLE_LEN]; CRC32C_SLICES] = crc32c_tables();
 
@@ -250,15 +250,23 @@ impl Crc32c {
         let (rounds, rest) = data.as_chunks::<CRC32C_SLICES>();
         for c in rounds {
             let [s0, s1, s2, s3] = state.to_le_bytes();
-            // The first byte of the round still has seven bytes after it.
-            state = t[7][usize::from(c[0] ^ s0)]
-                ^ t[6][usize::from(c[1] ^ s1)]
-                ^ t[5][usize::from(c[2] ^ s2)]
-                ^ t[4][usize::from(c[3] ^ s3)]
-                ^ t[3][usize::from(c[4])]
-                ^ t[2][usize::from(c[5])]
-                ^ t[1][usize::from(c[6])]
-                ^ t[0][usize::from(c[7])];
+            // The first byte of the round still has fifteen bytes after it.
+            state = t[15][usize::from(c[0] ^ s0)]
+                ^ t[14][usize::from(c[1] ^ s1)]
+                ^ t[13][usize::from(c[2] ^ s2)]
+                ^ t[12][usize::from(c[3] ^ s3)]
+                ^ t[11][usize::from(c[4])]
+                ^ t[10][usize::from(c[5])]
+                ^ t[9][usize::from(c[6])]
+                ^ t[8][usize::from(c[7])]
+                ^ t[7][usize::from(c[8])]
+                ^ t[6][usize::from(c[9])]
+                ^ t[5][usize::from(c[10])]
+                ^ t[4][usize::from(c[11])]
+                ^ t[3][usize::from(c[12])]
+                ^ t[2][usize::from(c[13])]
+                ^ t[1][usize::from(c[14])]
+                ^ t[0][usize::from(c[15])];
         }
         for &byte in rest {
             // `as u8` keeps the low byte of the register on purpose.

@@ -1,0 +1,70 @@
+# Longer runs on main, once a night (D-29). They do not replace the gates that close a
+# stage; for those see sim-full.yml.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Seeds per scenario
+        default: "2000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash # with pipefail
+
+jobs:
+  sim:
+    name: sim ${{ matrix.scenario }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [durable-basic, cache-ram, cold-read, burst, burst-fast]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain of rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release -p emberkv-sim
+      - name: Simulate seeds that no earlier night has run
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+          SEEDS: ${{ inputs.seeds || '2000' }}
+          NIGHT: ${{ github.run_number }}
+        run: |
+          [[ "$SEEDS" =~ ^[0-9]{1,5}$ ]] || { echo "seeds must be a number up to 99999"; exit 2; }
+          first=$((1000000 + NIGHT * 100000))
+          target/release/emberkv-sim --scenario "$SCENARIO" \
+            --seeds "$first..$((first + SEEDS))" --jobs "$(nproc)" 2>&1 | tee sim.log
+      - name: Keep the log of a failure, which names the seed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sim-${{ matrix.scenario }}
+          path: sim.log
+
+  mutants:
+    name: mutants.sh all
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain of rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Every planted bug must be caught
+        run: scripts/mutants.sh all
