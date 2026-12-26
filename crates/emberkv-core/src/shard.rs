@@ -87,6 +87,12 @@ pub struct Shard {
     pub(crate) install: InstallMark,
     /// The first segment of the D0 chain.
     pub(crate) d0_first: SegId,
+    /// Where `check_chain` starts to count LSNs: a D0 segment, and the LSN before
+    /// its first record. `(d0_first, 0)` without a checkpoint: with one, the LSNs
+    /// of the segments before the replay segment are not known.
+    pub(crate) d0_base: (SegId, Lsn),
+    /// `mono_ns` of `open`.
+    pub(crate) opened_ns: u64,
     /// D0 segments that are sealed and not durable yet, in chain order.
     pub(crate) d0_closing: VecDeque<SegId>,
     /// D0 records not submitted yet.
@@ -161,6 +167,8 @@ impl Shard {
             ckpt_lsn: 0,
             install: InstallMark::new(0),
             d0_first: SegId(0),
+            d0_base: (SegId(0), 0),
+            opened_ns: now.mono_ns,
             d0_closing: VecDeque::new(),
             d0_unsubmitted: 0,
             ghost: Ghost::new(),
@@ -198,6 +206,7 @@ impl Shard {
             .expect("enough SSD segments");
         shard.d0 = Some(D0Log::new(first, epoch));
         shard.d0_first = first;
+        shard.d0_base = (first, 0);
         shard.sb = Some(Superblock {
             shard_id: shard.cfg.shard_id,
             nshards: shard.cfg.nshards,

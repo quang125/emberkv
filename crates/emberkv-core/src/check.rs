@@ -10,8 +10,8 @@
 //!   segment that has no image is read from the disk (`cold_range`);
 //! - INV-8: no two slots point at records of the same (group, key);
 //! - INV-9: a hot copy points back to a valid SSD original;
-//! - INV-11: along the D0 chain, LSNs go up by 1 and epochs never go down, up to
-//!   the last LSN given out; `durable_lsn < next_lsn`; the segment after the
+//! - INV-11: along the D0 chain, from `Shard::d0_base` on, LSNs go up by 1 and
+//!   epochs never go down, up to the last LSN given out; `durable_lsn < next_lsn`; the segment after the
 //!   open one is `Reserved`, and no segment of the chain is free;
 //! - INV-15: the RAM segments in use and the images of D0 and C segments, counted
 //!   from the segment table, are each in exactly one place (open, closing, being
@@ -339,12 +339,14 @@ fn verify_reads_counted(shard: &Shard) -> usize {
 }
 
 /// INV-11 along the D0 chain, from its first segment to the reserved one, and
-/// the part of INV-17 about the disk.
+/// the part of INV-17 about the disk. The LSNs count from `Shard::d0_base` on:
+/// the segments before it come from the table of a checkpoint, without them.
 fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> Result<(), String> {
     let reserved = d0.reserved_seg();
     let mut chain: BTreeSet<SegId> = BTreeSet::new();
     let mut seg = shard.d0_first;
     // Last LSN, lower bound on the last epoch, and `chain_seq` of the last segment.
+    let (base, base_lsn) = shard.d0_base;
     let mut last: Option<(Lsn, u32)> = None;
     let mut chain_seq: Option<u64> = None;
     while seg != reserved {
@@ -389,10 +391,15 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
             )));
         }
         check_synced(seg, meta, disk)?;
+        if seg == base {
+            last = Some((base_lsn, 0));
+        }
         // A torn record left by a crash can look whole to the quick walk, which
         // reads no CRC, and lead it astray: only the full walk can blame.
         let crc = shard.segs.record_crc();
-        let walked = if cold {
+        let walked = if last.is_none() {
+            Ok(None)
+        } else if cold {
             skip_cold(meta, last, header.epoch)
         } else {
             check_records(meta, image, crc, last, d0.durable_lsn(), depth)
@@ -425,7 +432,13 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
             ))
         }
     }
-    let end = last.map_or(0, |(lsn, _)| lsn);
+    if last.is_none() && base != reserved {
+        return Err(format!(
+            "INV-11: D0 segment {}, where the LSNs start, is not in the chain",
+            base.0
+        ));
+    }
+    let end = last.map_or(base_lsn, |(lsn, _)| lsn);
     if end + 1 != d0.next_lsn() {
         return Err(format!(
             "INV-11: the chain ends at LSN {end}, next_lsn is {}",

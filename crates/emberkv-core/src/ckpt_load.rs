@@ -18,9 +18,6 @@
 //! `broken` stays only as a guard for an import that disagrees with that
 //! count, which a correct `import_page` never does.
 
-// The recovery (T-6.3 B) is the caller of this file.
-#![allow(dead_code)]
-
 use crate::ckpt_format::{
     decode_entry, seg_entry_at, slot_words, CkptEntry, CkptState, EntryError, SegEntry, ENTRY_HDR,
     KIND_SEGTAB, SEG_ENTRY_LEN,
@@ -38,6 +35,8 @@ const BUCKET_WORDS: usize = 8;
 const COUNT_WORD: usize = 7;
 /// Mask of the address bits of a slot word.
 const ADDR_MASK: u64 = (1 << (SEG_ID_BITS + OFF_BITS)) - 1;
+/// Mask of the read counter of a slot word (`formats.md` section 4).
+const FREQ_BITS_MASK: u64 = 0b11 << (SEG_ID_BITS + OFF_BITS + 16 + 1);
 /// First reserved bit of a slot word (`formats.md` section 4).
 const RESERVED_SHIFT: u32 = 61;
 
@@ -187,6 +186,10 @@ fn short_store_id(sb: &Superblock) -> u64 {
 fn check_slot(w: u64, ssd_segs: u32) -> Result<(), &'static str> {
     if w >> RESERVED_SHIFT != 0 {
         return Err("a slot has reserved bits set");
+    }
+    // The writer clears the read counter (`formats.md` section 9.2).
+    if w & FREQ_BITS_MASK != 0 {
+        return Err("a slot has a read counter that is not 0");
     }
     match Addr::from_raw(w & ADDR_MASK) {
         Some(a) if !a.is_none() => {

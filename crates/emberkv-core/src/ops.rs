@@ -566,7 +566,11 @@ impl Shard {
             // Only an image read from the SSD can be damaged: the image of a
             // RAM-only segment is written by this shard.
             Some(Err(_)) if class == Class::Durable && !slot.addr().seg().is_ram_only() => {
-                Candidate::Damaged
+                if self.is_ahead_of_replay(slot.addr()) {
+                    Candidate::Cold
+                } else {
+                    Candidate::Damaged
+                }
             }
             // A record that does not decode is not the key's record. In a
             // RAM-only shard every record is in RAM, so a slot with no RAM
@@ -575,6 +579,18 @@ impl Shard {
             // reports them (INV-7, T-2.6). Stage 2 spec, T-2.4 contract.
             Some(_) | None => Candidate::Other,
         }
+    }
+
+    /// A slot of a checkpoint may point at a record the replay has not come to
+    /// yet, in the segment it is walking. The walk has not looked at those bytes,
+    /// so damage there may be one bad read: the record is read by itself, like a
+    /// record of the segments that follow.
+    fn is_ahead_of_replay(&self, addr: Addr) -> bool {
+        self.phase == Phase::Booting
+            && self
+                .segs
+                .meta(addr.seg())
+                .is_some_and(|m| addr.offset() >= m.fill)
     }
 
     /// GET (`docs/architecture.md` section 9.1, steps 1 to 4). Answers at once,
@@ -2295,6 +2311,9 @@ mod tests {
                 "ckpt_aborted",
                 "recover_replayed",
                 "recover_verify_reads",
+                "recover_ckpt_us",
+                "recover_replay_us",
+                "recover_total_us",
             ]
         );
         let get = |n: &str| lines.iter().find(|l| l.0 == n).expect("listed").1;

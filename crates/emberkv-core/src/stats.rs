@@ -125,6 +125,13 @@ stats_fields! {
     /// `Read` actions issued to verify replayed records when the store was
     /// opened, re-reads included.
     recover_verify_reads,
+    /// Latest opening: microseconds until the checkpoint was loaded; 0 when there
+    /// was none.
+    recover_ckpt_us,
+    /// Latest opening: microseconds from there until the D0 log was replayed.
+    recover_replay_us,
+    /// Latest opening: microseconds until the shard was `Ready`.
+    recover_total_us,
 }
 
 impl Stats {
@@ -144,9 +151,9 @@ impl Stats {
 mod tests {
     use super::*;
 
-    /// Names of the table in `docs/architecture.md` section 19 up to T-6.2,
+    /// Names of the table in `docs/architecture.md` section 19 up to T-6.3,
     /// in table order, written out by hand.
-    const NAMES: [&str; 47] = [
+    const NAMES: [&str; 50] = [
         "get_cache",
         "get_durable",
         "put_cache",
@@ -194,6 +201,9 @@ mod tests {
         "ckpt_aborted",
         "recover_replayed",
         "recover_verify_reads",
+        "recover_ckpt_us",
+        "recover_replay_us",
+        "recover_total_us",
     ];
 
     #[test]
@@ -252,6 +262,9 @@ mod tests {
             ckpt_aborted: 45,
             recover_replayed: 46,
             recover_verify_reads: 47,
+            recover_ckpt_us: 48,
+            recover_replay_us: 49,
+            recover_total_us: 50,
         };
         let text = s.render();
         assert!(text.ends_with('\n'));

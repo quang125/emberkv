@@ -12,6 +12,8 @@ pub enum BootItem {
     Superblock(usize),
     /// A whole D0 segment.
     D0(SegId),
+    /// A whole CKPT segment.
+    Ckpt(SegId),
 }
 
 /// What an I/O action is for.

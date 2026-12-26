@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use emberkv_buf::AlignedBuf;
 
+use crate::ckpt_format::SegEntry;
 use crate::consts::{
     BLOCK, LOW_WATER_MIN_SEGS, LOW_WATER_PCT, MAX_SSD_SEGS, NONE_U32, RAM_SEG_BASE,
     RESERVE_CACHE_SEGS, RESERVE_CLEAN_SEGS, RESERVE_DELETE_SEGS, RESERVE_PUT_SEGS, SEG_BASE,
@@ -381,13 +382,70 @@ impl SegTab {
         true
     }
 
+    /// Puts a segment of the checkpoint's table back (`docs/formats.md` section
+    /// 9.3): `Sealed`, no image, `flushed = durable = fill`, `first_lsn` 0. No
+    /// reserve applies, as in `restore_reserved`. `false`, with nothing changed,
+    /// when it is not free.
+    pub(crate) fn restore_entry(&mut self, e: &SegEntry, last_lsn: Lsn) -> bool {
+        if !self.restore_reserved(e.seg, e.stream) {
+            return false;
+        }
+        if let Some(meta) = self.meta_mut(e.seg) {
+            meta.state = SegState::Sealed;
+            meta.fill = e.fill;
+            meta.flushed = e.fill;
+            meta.durable = e.fill;
+            meta.rec_total = e.rec_total;
+            meta.rec_live = e.rec_live;
+            meta.max_expire = e.max_expire;
+            meta.seg_seq = e.seg_seq;
+            meta.last_lsn = last_lsn;
+        }
+        true
+    }
+
+    /// Puts a segment of the CKPT chain that was loaded back: `Sealed`, no image.
+    /// `false`, with nothing changed, when it is not free.
+    pub(crate) fn restore_ckpt(&mut self, seg: SegId) -> bool {
+        if !self.restore_reserved(seg, Stream::Ckpt) {
+            return false;
+        }
+        if let Some(meta) = self.meta_mut(seg) {
+            meta.state = SegState::Sealed;
+        }
+        true
+    }
+
+    /// The part of the D0 segment `seg`, restored by `restore_d0`, that lies
+    /// before the replay point `off`: `rec_total` valid records, the last one of
+    /// LSN `last_lsn`. All of it is on disk.
+    pub(crate) fn replayed_before(
+        &mut self,
+        seg: SegId,
+        off: u32,
+        rec_total: u32,
+        max_expire: u32,
+        last_lsn: Lsn,
+    ) {
+        if let Some(meta) = self.meta_mut(seg) {
+            meta.fill = off;
+            meta.flushed = off / BLOCK * BLOCK;
+            meta.durable = meta.flushed;
+            meta.rec_total = rec_total;
+            meta.max_expire = max_expire;
+            meta.last_lsn = last_lsn;
+        }
+    }
+
     /// Count a replayed record of `seg`: it ends at `end` and everything before
     /// is on disk, up to the end of its block.
     pub(crate) fn replayed(&mut self, seg: SegId, end: u32, lsn: Lsn, expire_at: u32) {
         let Some(meta) = self.meta_mut(seg) else {
             return;
         };
-        if meta.rec_total == 0 {
+        // The first one, unless the segment holds the records before the replay
+        // point (`replayed_before`).
+        if meta.last_lsn == 0 {
             meta.first_lsn = lsn;
         }
         meta.max_expire = merge_expire(meta.max_expire, meta.rec_total, expire_at);
@@ -916,7 +974,7 @@ impl Chain {
 
 /// `max_expire` after appending a record that expires at `expire_at` (0: never)
 /// to a segment holding `rec_total` records whose `max_expire` is `current`.
-fn merge_expire(current: u32, rec_total: u32, expire_at: u32) -> u32 {
+pub(crate) fn merge_expire(current: u32, rec_total: u32, expire_at: u32) -> u32 {
     if rec_total == 0 || expire_at == 0 {
         expire_at
     } else if current == 0 {
