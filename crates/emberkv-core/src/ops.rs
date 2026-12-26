@@ -1298,6 +1298,7 @@ impl Shard {
             probe,
             key,
             is_delete,
+            lsn,
             new_addr,
             span,
             ..
@@ -1306,6 +1307,7 @@ impl Shard {
             return Ok(());
         };
         self.install_replayed(probe, old, new_addr, (!is_delete).then_some(span))?;
+        self.install.mark_installed(lsn);
         let h = key_hash_of(self.cfg.hash_seed, probe.class, &key);
         let lock = lock_key(h.bucket(self.cfg.nbuckets), h.tag(), probe.class);
         self.release_lock(lock, now, out);
@@ -1343,6 +1345,7 @@ impl Shard {
         let d0 = self.d0.as_mut()?;
         let before = d0.open_seg();
         let appended = d0.append(&mut self.segs, rec, now)?;
+        self.install.issue(appended.0, appended.1);
         self.d0_unsubmitted += 1;
         if d0.open_seg() != before {
             self.stats.segs_opened += 1;
@@ -1413,6 +1416,7 @@ impl Shard {
             self.fail("no index slot left for a committed record", out);
             return;
         }
+        self.install.mark_installed(write.lsn);
         reply(write.conn, write.req_id, Response::Ok, out);
         let checked = Checked {
             h: key_hash_of(self.cfg.hash_seed, Class::Durable, &write.key),
@@ -6015,5 +6019,192 @@ mod cold_tests {
                 assert!(text.starts_with("INV-17: 2 verification"), "{text}");
             }
         }
+    }
+
+    // T-6.1 acceptance 3: ERR_FULL before an LSN creates no gap.
+    #[test]
+    fn err_full_before_lsn_leaves_no_gap_in_install_mark() {
+        let mut c = cfg(RAM_SEGS_MIN_SSD);
+        c.nbuckets = 1;
+        // `reserve_put()` is 10; with 12 SSD segments (1 reserved for D0), 11 are free.
+        let mut rig = D0Rig::with(c, 12);
+        assert_eq!(rig.req(dput(b"a", b"1", 0)), Response::Ok);
+        assert_eq!(rig.shard.install_mark(), 1);
+        assert_eq!(rig.next_lsn(), 2);
+
+        // SSD reserve reached: PUT gets ERR_FULL before taking an LSN.
+        while rig.shard.segs.ssd_free() > rig.shard.segs.reserve_put() {
+            let k = format!("f{}", rig.next_lsn());
+            assert_eq!(rig.req(dput(k.as_bytes(), &[7; VAL_MAX], 0)), Response::Ok);
+        }
+        let (lsn_before, mark_before) = (rig.next_lsn(), rig.shard.install_mark());
+        assert_eq!(rig.req(dput(b"refused", b"v", 0)), Response::ErrFull);
+        assert_eq!(rig.next_lsn(), lsn_before);
+        assert_eq!(rig.shard.install_mark(), mark_before);
+        assert!(rig.shard.uninstalled_lsns().is_empty());
+
+        // Index full: PUT gets ERR_FULL before taking an LSN.
+        let mut c = cfg(RAM_SEGS_MIN_SSD);
+        c.nbuckets = 1;
+        let mut rig = D0Rig::with(c, SSD_SEGS);
+        rig.shard.index.limit_overflow_for_test(0);
+        for k in 0..7u8 {
+            assert_eq!(rig.req(dput(&[k], b"v", 0)), Response::Ok);
+        }
+        assert_eq!(rig.req(dput(&[9], b"v", 0)), Response::ErrFull);
+        assert_eq!(rig.next_lsn(), 8);
+        assert_eq!(rig.shard.install_mark(), 7);
+        assert!(rig.shard.uninstalled_lsns().is_empty());
+        assert_eq!(rig.req(ddel(&[0])), Response::Ok);
+        assert_eq!(rig.next_lsn(), 9);
+        assert_eq!(rig.shard.install_mark(), 8);
+        assert!(rig.shard.uninstalled_lsns().is_empty());
+        assert_idle(&rig);
+    }
+
+    // T-6.1 acceptance 4: every issued LSN installs even after ConnClosed and
+    // for a DELETE of an absent key.
+    #[test]
+    fn issued_lsns_install_after_conn_closed_and_for_absent_delete() {
+        let mut rig = D0Rig::new();
+        rig.unchecked = true;
+        // Three keys with distinct tags so they do not share a lock.
+        let (k0, k1, k2) = (b"key-alpha", b"key-beta", b"key-gamma");
+        assert_eq!(rig.req(dput(k0, b"old0", 0)), Response::Ok);
+        assert_eq!(rig.req(dput(k1, b"old1", 0)), Response::Ok);
+        rig.fill_first_segment();
+        rig.go_cold(SegId(0));
+        rig.unchecked = false;
+        rig.check();
+
+        let mark0 = rig.shard.install_mark();
+        let lsn_put = rig.next_lsn();
+        rig.send_on(77, dput(k0, b"updated", 0));
+        rig.event(Event::ConnClosed { conn: 77 });
+        rig.send_on(88, ddel(k2)); // absent key
+        rig.event(Event::ConnClosed { conn: 88 });
+        rig.send_on(99, ddel(k1)); // existing key
+        rig.event(Event::ConnClosed { conn: 99 });
+
+        assert_eq!(rig.shard.uninstalled_lsns().len(), 3);
+        assert_eq!(rig.shard.install_mark(), mark0);
+        rig.settle();
+
+        assert!(rig.replies.is_empty());
+        assert_eq!(rig.shard.install_mark(), lsn_put + 2);
+        assert!(rig.shard.uninstalled_lsns().is_empty());
+        assert!(rig.shard.install.installed().is_empty());
+        assert_eq!(rig.req(dget(k0)), value_of(b"updated"));
+        assert_eq!(rig.req(dget(k1)), Response::NotFound);
+        assert_eq!(rig.req(dget(k2)), Response::NotFound);
+        assert_idle(&rig);
+    }
+
+    // T-6.1 acceptance 6: three waiting durable writes (LSN 5, 6, 7); install 5
+    // and 7, smallest uninstalled entry is 6 with its exact D0 address; install
+    // 6, table is empty.
+    #[test]
+    fn uninstalled_table_exposes_smallest_lsn_and_exact_d0_address() {
+        let mut rig = D0Rig::new();
+        rig.unchecked = true;
+        // Three distinct keys (distinct locks) all stored in segment 0, then made cold.
+        let keys: [&[u8]; 3] = [b"alpha", b"beta", b"gamma"];
+        let lock_of = |k: &[u8]| {
+            let h = key_hash_of(SEED, Class::Durable, k);
+            lock_key(h.bucket(rig.shard.cfg.nbuckets), h.tag(), Class::Durable)
+        };
+        assert_ne!(lock_of(keys[0]), lock_of(keys[1]));
+        assert_ne!(lock_of(keys[1]), lock_of(keys[2]));
+        assert_ne!(lock_of(keys[0]), lock_of(keys[2]));
+        for k in keys {
+            assert_eq!(rig.req(dput(k, b"old", 0)), Response::Ok);
+        }
+        rig.fill_first_segment();
+        let target_base = rig.next_lsn();
+        rig.go_cold(SegId(0));
+        rig.unchecked = false;
+        rig.check();
+
+        // Issue three durable writes on distinct keys, each waiting for one
+        // verification read of segment 0.
+        let (lsn5, lsn6, lsn7) = (target_base, target_base + 1, target_base + 2);
+        rig.send(dput(keys[0], b"v5", 0));
+        rig.send(dput(keys[1], b"v6", 0));
+        rig.send(dput(keys[2], b"v7", 0));
+        let addr_of_lsn = |rig: &D0Rig, want: Lsn| {
+            rig.shard
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    Pending::WriteDur(w) if w.lsn == want => Some(w.new_addr),
+                    _ => None,
+                })
+                .expect("waiting write")
+        };
+        let (a5, a6, a7) = (
+            addr_of_lsn(&rig, lsn5),
+            addr_of_lsn(&rig, lsn6),
+            addr_of_lsn(&rig, lsn7),
+        );
+        assert!(!a5.seg().is_ram_only());
+        assert!(!a6.seg().is_ram_only());
+        assert!(!a7.seg().is_ram_only());
+        assert_eq!(rig.shard.uninstalled_lsns().get(&lsn6), Some(&a6));
+
+        // Commit all three so only their verification reads remain.
+        commit(&mut rig);
+        assert_eq!(rig.shard.install_mark(), lsn5 - 1);
+        assert_eq!(rig.reads().len(), 3);
+
+        // Install lsn5 (read 0), then lsn7 (now read 1, skipping lsn6 at read 0).
+        rig.step_at(0);
+        assert_eq!(rig.shard.install_mark(), lsn5);
+        rig.step_at(1);
+        assert_eq!(rig.shard.install_mark(), lsn5);
+        assert_eq!(
+            rig.shard.install.installed(),
+            &std::collections::BTreeSet::from([lsn7])
+        );
+        assert_eq!(rig.shard.install.replay_point(), Some((lsn6, a6)));
+        assert_eq!(
+            rig.shard.uninstalled_lsns().first_key_value(),
+            Some((&lsn6, &a6))
+        );
+        rig.check();
+
+        // Install lsn6: table becomes empty and mark jumps to lsn7.
+        rig.step_at(0);
+        assert_eq!(rig.shard.install_mark(), lsn7);
+        assert!(rig.shard.uninstalled_lsns().is_empty());
+        assert!(rig.shard.install.installed().is_empty());
+        assert_eq!(rig.shard.install.replay_point(), None);
+        assert_idle(&rig);
+    }
+
+    // Prompt watch item: hot copy address is never stored in uninstalled table;
+    // the table holds the D0 address where the record was written.
+    #[test]
+    fn uninstalled_address_is_always_d0_not_ram_hot() {
+        let (mut rig, keys, _) = cold_keys(1, 2);
+        // Promote keys[0] to RAM_HOT by reading it twice while cold.
+        assert_eq!(rig.req(dget(&keys[0])), value_of(b"old"));
+        assert_eq!(rig.req(dget(&keys[0])), value_of(b"old"));
+        assert!(addrs(&rig, &keys[0])[0].seg().is_ram_only());
+        assert!(rig.shard.uninstalled_lsns().is_empty());
+        assert_eq!(rig.shard.install_mark(), rig.next_lsn() - 1);
+
+        // Overwriting it records the new D0 address, not the RAM_HOT address.
+        let lsn = rig.next_lsn();
+        rig.send(dput(&keys[0], b"new", 0));
+        let entry = rig
+            .shard
+            .uninstalled_lsns()
+            .get(&lsn)
+            .copied()
+            .expect("uninstalled");
+        assert!(!entry.seg().is_ram_only());
+        rig.settle();
+        assert!(rig.shard.uninstalled_lsns().is_empty());
+        assert_eq!(rig.shard.install_mark(), lsn);
     }
 }
