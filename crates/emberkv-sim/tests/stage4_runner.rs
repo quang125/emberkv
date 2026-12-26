@@ -24,11 +24,12 @@ fn cold_read() -> Scenario {
 // The default scenario, and the scenarios of the older stages
 // ---------------------------------------------------------------------------
 
-// Acceptance 1: `cold-read` is the default scenario from T-4.4 (`docs/sim.md` section 7).
+// `cold-read` was the default scenario from T-4.4 to T-5.4; from T-5.5 it is `cache-ssd`
+// (`stage5_runner.rs`), and this one stays a scenario of the full gate.
 #[test]
-fn cold_read_is_the_default_scenario() {
-    assert_eq!(DEFAULT_SCENARIO, "cold-read");
-    assert_eq!(cold_read().name, DEFAULT_SCENARIO);
+fn cold_read_is_not_the_default_scenario_any_more() {
+    assert_eq!(DEFAULT_SCENARIO, "cache-ssd");
+    assert_eq!(cold_read().name, "cold-read");
 }
 
 // Read faults do not change the seeds of the scenarios that existed before: the digests
@@ -320,9 +321,45 @@ fn results(j: &Journal) -> BTreeMap<u64, &Result<Vec<u8>, IoError>> {
     j.got.iter().map(|g| (g.io, &g.bytes)).collect()
 }
 
-// Acceptance 1 and 4: a read fault is transient. A block that has been read does not fail
-// again; a `Read` that touches one such block is not faulted either, and a faulted `Read`
-// marks all its blocks.
+// A `Read` that succeeds marks its unread block too, in either order of the blocks.
+#[test]
+fn a_read_without_a_fault_marks_every_block() {
+    let sc = Scenario {
+        read_err: Chance { num: 1, den: 2 },
+        ..script_scenario(60)
+    };
+    let (mut clean, mut faulted) = (0, 0);
+    for seed in 0..64 {
+        for first in [A, B] {
+            let script = vec![
+                vec![read(1, first, 1)],
+                vec![read(2, A, 2)], // one block read, the other fresh: may fail
+                vec![read(3, A, 1)], // both were marked by it, whatever came of it
+                vec![read(4, B, 1)],
+                vec![read(5, A, 2)],
+            ];
+            let (j, _, result) = run_script(&sc, seed, script, false);
+            result.expect("the run passes");
+            let r = results(&j);
+            if r[&2].is_ok() {
+                clean += 1;
+            } else {
+                faulted += 1;
+            }
+            for io in 3..=5 {
+                assert!(r[&io].is_ok(), "seed {seed}, read {io}");
+            }
+        }
+    }
+    assert!(
+        clean > 20 && faulted > 20,
+        "{clean} clean, {faulted} faulted"
+    );
+}
+
+// Acceptance 1 and 4 (rule of D-30): a read fault is transient. A `Read` may fault only if
+// at least one of its blocks has not been read; the same range read again never faults, and
+// a faulted `Read` marks all its blocks.
 #[test]
 fn a_block_that_has_been_read_never_fails_again() {
     let sc = Scenario {
@@ -332,19 +369,23 @@ fn a_block_that_has_been_read_never_fails_again() {
     let script = vec![
         vec![read(1, A, 1)],        // fresh: EIO
         vec![read(2, A, 1)],        // read before: fine
-        vec![read(3, A, 2)],        // A and B, A was read: fine, and B is read now
-        vec![read(4, B, 1)],        // B was marked by the line above: fine
+        vec![read(3, A, 2)],        // A and B, B was not read: EIO, and B is read now
+        vec![read(4, A, 2)],        // the same range again: fine
+        vec![read(7, B, 1)],        // B was marked by the faulted read: fine
         vec![read(5, C, 2)],        // fresh: EIO
+        vec![read(8, C, 2)],        // the same range again: fine
         vec![read(6, C + 4096, 1)], // the second block of the faulted read: fine
     ];
     let (j, stats, result) = run_script(&sc, 1, script, false);
     result.expect("the run passes");
     let r = results(&j);
     assert!(is_eio(r[&1]), "{:?}", r[&1]);
-    assert!(r[&2].is_ok() && r[&3].is_ok() && r[&4].is_ok());
+    assert!(r[&2].is_ok());
+    assert!(is_eio(r[&3]), "B was never read");
+    assert!(r[&4].is_ok() && r[&7].is_ok());
     assert!(is_eio(r[&5]));
-    assert!(r[&6].is_ok());
-    assert_eq!(stats.read_errs, 2);
+    assert!(r[&8].is_ok() && r[&6].is_ok());
+    assert_eq!(stats.read_errs, 3);
 }
 
 // A `Write` that completes and a `Trim` (with an effect or without) make a block fresh

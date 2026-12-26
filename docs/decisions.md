@@ -270,3 +270,13 @@ D-1 to D-19 were settled when the initial documentation package was written (202
 - **Cost:** Up to 4 segments per shard hold no cache data when the SSD is full. A store of 24 segments drops more cache records for lack of space.
 - **Limitation:** When durable commands write faster than eviction frees space, `ERR_FULL` still comes, only later. D0 itself is not reclaimed before stage 7.
 - **Affects:** `formats.md` section 1 (a constant; no change to the bytes on disk); `architecture.md` sections 7.1, 7.2; `invariants.md` INV-16; `stages/stage-5.md` T-5.1, T-5.4, T-5.5; `stages/stage-7.md` T-7.4, acceptance 8.
+
+## D-30: A read fault may hit a `Read` when any of its blocks is unread
+
+- **Status:** APPROVED (by the coordinator, under the human's delegation)
+- **Date:** 2026-12-26
+- **Context:** The simulator injected a fault into a `Read` only when none of its blocks had been read before. One GET of a single record marked its block, so the whole-segment read that reclaim makes of that segment could never fault. Reclaim was hardly ever tested against read faults: 0 bad walks in 524 reclaims, against 32 in 517 with the rule below (60 seeds of a temporary scenario, review of T-5.3, point 4).
+- **Options:** (A) Keep "all blocks unread". (B) "Any block unread". (C) Draw faults without the memory of reads and let the core cope with a second fault.
+- **Choice:** B. A `Read` marks all its blocks when it is submitted, so the same range read again has no unread block and succeeds. The core repeats a read with the same offset and length (`issue_get_read`, the verification read, `boot_read`, `read_for_reclaim`), so every repetition is clean. A block turns unread again only by a completed `Write`, a `Trim` or a crash, and neither `Write` nor `Trim` may start under a `Read` in flight (`IO`). Two operations may each see a fault on a shared block; each has its own clean second read.
+- **Cost:** The digests of the scenarios with read faults change (`cold-read`, `burst`, `burst-fast`). The scenarios without read faults and the golden digests keep theirs. More reads fail, so the core's repeat paths run more often.
+- **Affects:** `sim.md` section 4; `runner.rs` `read_fate`; the test `a_block_that_has_been_read_never_fails_again`.

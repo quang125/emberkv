@@ -1,0 +1,16 @@
+# scenario: cache-ssd
+# seeds: 1000
+# expect: INV-16
+diff --git a/crates/emberkv-core/src/segtab.rs b/crates/emberkv-core/src/segtab.rs
+index 8cd39ad..4f7a5cc 100644
+--- a/crates/emberkv-core/src/segtab.rs
++++ b/crates/emberkv-core/src/segtab.rs
+@@ -457,7 +457,7 @@ impl SegTab {
+             Stream::Ckpt => 0,
+             Stream::D1 | Stream::D2 => self.reserve_ckpt(),
+             Stream::D0 => self.reserve_clean(),
+-            Stream::C(_) => self.reserve_cache(),
++            Stream::C(_) => self.reserve_clean(),
+             Stream::RamNew | Stream::RamHot => panic!("{stream:?} is not an SSD stream"),
+         };
+         if self.ssd_free() <= reserve {
