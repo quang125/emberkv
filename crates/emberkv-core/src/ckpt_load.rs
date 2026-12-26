@@ -1513,6 +1513,9 @@ mod tests {
             word(1, 1, true) | (1 << 63),
             // Only a tag, no address.
             1 << 40,
+            // Read counters: the writer clears them (`docs/formats.md` section 9.2).
+            word(1, 1, true) | (1 << 57),
+            word(1, 1, false) | (1 << 58),
         ];
         for w in bad_words {
             // In a main bucket (page 0, bucket 5 has three slots), in an

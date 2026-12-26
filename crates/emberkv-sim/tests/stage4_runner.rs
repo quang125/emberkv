@@ -56,15 +56,19 @@ fn cold_read_is_not_the_default_scenario_any_more() {
 // 1 and 42 are stores of 24 segments, which refuse durable PUTs sooner; that code with the
 // lines and with 2 for the segments of a checkpoint gives the digests below for all six.
 // No checkpoint starts in them.
+//
+// Taken again with T-6.3, which adds the STATS lines `recover_ckpt_us`,
+// `recover_replay_us` and `recover_total_us`. Without these three lines STATS gives the
+// digests of T-6.2 for all six.
 #[test]
 fn the_digests_of_the_older_scenarios_do_not_change() {
     let golden: [(&str, u64, u32, u64, u64); 6] = [
-        ("durable-basic", 0, 0xa5d5_c116, 7360, 7003),
-        ("durable-basic", 1, 0x000b_b095, 1462, 1104),
-        ("durable-basic", 42, 0xb61b_e0ca, 1273, 1116),
-        ("cache-ram", 0, 0x2f24_8841, 0, 0),
-        ("cache-ram", 1, 0x3f61_7357, 0, 0),
-        ("cache-ram", 42, 0x0df4_2493, 0, 0),
+        ("durable-basic", 0, 0x4725_0faa, 7360, 7003),
+        ("durable-basic", 1, 0x319e_3a35, 1462, 1104),
+        ("durable-basic", 42, 0xd40e_8964, 1273, 1116),
+        ("cache-ram", 0, 0x7d43_21b6, 0, 0),
+        ("cache-ram", 1, 0x2079_ba4d, 0, 0),
+        ("cache-ram", 42, 0xec96_18b1, 0, 0),
     ];
     for (name, seed, digest, puts, after_reopen) in golden {
         let sc = scenario(name).expect("exists");
