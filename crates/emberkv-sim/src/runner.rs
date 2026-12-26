@@ -21,6 +21,12 @@
 //! GET is answered (nothing left to process before that is INV-22). Since
 //! every step may end in a crash, a crash may also come while reopening,
 //! right after the check at `Ready`, or between the GETs: it starts over.
+//!
+//! A scenario with `ckpt` (stage 6) also shuts the machine down gracefully: the
+//! runner sends no new request, delivers `Event::Shutdown` and runs in `Mode::Stopping`
+//! until `Action::Stopped`; then `SimDisk::crash` drops what no `Sync` covers,
+//! `Checker::on_clean_restart`, and a new machine is opened (section 6.3 of `sim.md`).
+//! It also aims planned crashes at the steps of a checkpoint (`CkptPoint`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -41,7 +47,7 @@ use crate::disk::{SimDisk, SyncToken, WriteToken};
 use crate::model::{Model, ModelConfig, Violation, INV_22, INV_IDS};
 use crate::queue::EventQueue;
 use crate::rng::Rng;
-use crate::scenario::{DurableModes, Scenario};
+use crate::scenario::{CkptModes, DurableModes, Scenario};
 use crate::toy::{ToyConfig, ToyStore};
 use crate::workload::{WorkItem, Workload};
 
@@ -136,6 +142,22 @@ pub struct RunStats {
     pub read_faults_ready: u32,
     /// `Read`s given the slow latency range.
     pub read_slows: u32,
+    /// Checkpoints that took effect (the `SyncDone` of their superblock), seen outside `Mode::Opening`.
+    pub checkpoints: u32,
+    /// Of those, the ones that wrote more than one CKPT segment.
+    pub checkpoints_multi: u32,
+    /// Graceful shutdowns that ended in `Stopped`.
+    pub shutdowns: u32,
+    /// Times the machine was opened after a graceful shutdown.
+    pub clean_reopens: u32,
+    /// Crashes by `CkptPoint`, indexed by `CkptPoint::index`.
+    pub crash_at: [u32; CKPT_POINTS],
+    /// Crashes while the machine was `Stopping`.
+    pub crash_in_stopping: u32,
+    /// Crashes within `warm_crash_window` steps after a clean reopen was `Ready`.
+    pub crash_after_warm: u32,
+    /// Cache keys found (a value, not `NOT_FOUND`) by the observation after a clean reopen.
+    pub cache_found_after_clean: u32,
 }
 
 /// Counts of durable PUTs confirmed during one seed or summed over a run
@@ -167,6 +189,8 @@ enum CrashKind {
     Straddle,
     /// The double crash mode.
     Double,
+    /// A crash that interrupts a graceful shutdown.
+    Shutdown,
 }
 
 /// The double crash mode after a crash of the straddling mode: a few durable
@@ -208,8 +232,8 @@ enum Ev {
         /// Where the `Write` was, and how many bytes.
         offset: u64,
         len: u64,
-        /// It is the write of a cache segment, not of a commit.
-        cache: bool,
+        /// What the write was (`write_kind`).
+        kind: WriteKind,
     },
     SyncDone {
         io: IoId,
@@ -332,8 +356,12 @@ enum Seen {
     },
     /// The machine crashed after this step.
     Crash,
-    /// A new machine is opened after a crash.
+    /// A new machine is opened after a crash or a clean shutdown.
     Reopen,
+    /// `Event::Shutdown` was delivered.
+    Shutdown,
+    /// The machine stopped and the disk crashed: a clean shutdown is over.
+    CleanStop,
 }
 
 impl fmt::Display for Seen {
@@ -369,6 +397,8 @@ impl fmt::Display for Seen {
             Seen::Wake { at } => write!(f, "Wake {{ at: {at} }}"),
             Seen::Crash => write!(f, "Crash"),
             Seen::Reopen => write!(f, "Reopen"),
+            Seen::Shutdown => write!(f, "Shutdown"),
+            Seen::CleanStop => write!(f, "CleanStop"),
         }
     }
 }
@@ -429,6 +459,8 @@ enum Mode {
     },
     /// Serving the workload.
     Running,
+    /// `Shutdown` is sent; waiting for `Stopped`.
+    Stopping,
 }
 
 /// The bytes a write action writes; `None` when a shared window does not fit its buffer.
@@ -443,13 +475,196 @@ pub(crate) fn io_bytes(buf: &IoBuf) -> Option<&[u8]> {
     }
 }
 
-/// True for the write of a cache segment: it starts at offset 0 of a segment, with a
-/// valid header of a stream `C(_)`. Every other write to a segment is one of a commit.
-fn is_cache_write(offset: u64, bytes: &[u8]) -> bool {
-    offset
-        .checked_sub(SEG_BASE)
-        .is_some_and(|at| at.is_multiple_of(u64::from(SEG_SIZE)))
-        && decode_seg_header(bytes).is_ok_and(|h| matches!(h.stream, Stream::C(_)))
+/// What a `Write` of the machine is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteKind {
+    /// Below `SEG_BASE`.
+    Superblock,
+    /// A write of a commit batch: the default for a write into a segment.
+    Commit,
+    /// The write of a cache segment.
+    Cache,
+    /// A write of the checkpoint stream.
+    Ckpt,
+}
+
+/// The kind of a `Write` from its offset and bytes alone: an offset below `SEG_BASE` is
+/// a `Superblock`; at the start of a segment with a valid header the stream decides
+/// (`C(_)` is `Cache`, `Ckpt` is `Ckpt`); anything else is a `Commit`. Replaces `is_cache_write`.
+fn write_kind(offset: u64, bytes: &[u8]) -> WriteKind {
+    let Some(at) = offset.checked_sub(SEG_BASE) else {
+        return WriteKind::Superblock;
+    };
+    if !at.is_multiple_of(u64::from(SEG_SIZE)) {
+        return WriteKind::Commit;
+    }
+    match decode_seg_header(bytes) {
+        Ok(h) if matches!(h.stream, Stream::C(_)) => WriteKind::Cache,
+        Ok(h) if h.stream == Stream::Ckpt => WriteKind::Ckpt,
+        _ => WriteKind::Commit,
+    }
+}
+
+/// Where an aimed crash strikes (`docs/stages/stage-6.md`, "Life of a checkpoint"). The
+/// runner derives the point from the actions and completions of the CKPT stream and of
+/// the superblock outside `Mode::Opening`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CkptPoint {
+    /// A checkpoint is under way and none of its I/O is in flight: the copying goes on.
+    BetweenWrites,
+    /// A CKPT `Write` is in flight and its `Sync` is not emitted yet.
+    BeforeSync,
+    /// The CKPT `Sync` is in flight.
+    SyncInFlight,
+    /// The step in which the CKPT `Sync` completed: the superblock `Write` was just emitted.
+    AfterSync,
+    /// The superblock `Write` is in flight.
+    SbWriteInFlight,
+    /// The superblock `Sync` is in flight.
+    SbSyncInFlight,
+    /// The checkpoint took effect a moment ago (`AFTER_EFFECT_STEPS` steps).
+    AfterEffect,
+}
+
+impl CkptPoint {
+    /// Every point, in order.
+    pub const ALL: [CkptPoint; CKPT_POINTS] = [
+        CkptPoint::BetweenWrites,
+        CkptPoint::BeforeSync,
+        CkptPoint::SyncInFlight,
+        CkptPoint::AfterSync,
+        CkptPoint::SbWriteInFlight,
+        CkptPoint::SbSyncInFlight,
+        CkptPoint::AfterEffect,
+    ];
+
+    /// Index in `RunStats::crash_at`.
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Number of `CkptPoint`s.
+pub const CKPT_POINTS: usize = 7;
+/// Steps `CkptPoint::AfterEffect` lasts, the step of the superblock `SyncDone` included.
+const AFTER_EFFECT_STEPS: u32 = 3;
+/// Steps the clean shutdown that a crash interrupts may run before the crash comes.
+const STOP_CRASH_SPAN: u64 = 48;
+
+/// The checkpoint as the runner sees it, from what happens outside `Mode::Opening`.
+#[derive(Debug, Default)]
+struct CkptTrack {
+    /// From the first CKPT `Write` to the `SyncDone` of the superblock.
+    active: bool,
+    /// I/O of the checkpoint in flight: `Write`s of kind `Ckpt` and `Superblock`.
+    writes: Vec<(IoId, WriteKind)>,
+    /// `Sync`s of the checkpoint in flight, with the kind of the `Write` whose
+    /// completion made the machine emit them.
+    syncs: Vec<(IoId, WriteKind)>,
+    /// Segments of CKPT written by this checkpoint.
+    segs: BTreeSet<u64>,
+    /// The step in which the CKPT `Sync` completed.
+    just_synced: bool,
+    /// Steps `AfterEffect` still holds.
+    effect_left: u32,
+}
+
+/// What the end of a checkpoint's `Sync` was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncEnd {
+    /// Not a `Sync` of the checkpoint.
+    Other,
+    /// The CKPT `Sync`.
+    Ckpt,
+    /// The superblock `Sync`: the checkpoint took effect; it wrote this many CKPT segments.
+    Effect { segs: usize },
+}
+
+impl CkptTrack {
+    /// Called at the start of every step.
+    fn begin_step(&mut self) {
+        self.just_synced = false;
+        self.effect_left = self.effect_left.saturating_sub(1);
+    }
+
+    /// A `Write` submitted outside `Mode::Opening`.
+    fn on_write(&mut self, io: IoId, kind: WriteKind, seg: Option<u64>) {
+        match kind {
+            WriteKind::Ckpt => {
+                self.active = true;
+                self.effect_left = 0;
+                self.segs.extend(seg);
+                self.writes.push((io, kind));
+            }
+            WriteKind::Superblock => self.writes.push((io, kind)),
+            WriteKind::Commit | WriteKind::Cache => {}
+        }
+    }
+
+    /// A `Sync` emitted; `cause` is the kind of the `Write` whose `WriteDone` was
+    /// being handled, if any.
+    fn on_sync(&mut self, io: IoId, cause: Option<WriteKind>) {
+        if let Some(kind) = cause {
+            self.syncs.push((io, kind));
+        }
+    }
+
+    /// A `WriteDone`; the kind of the checkpoint's `Write` it ends, if it is one.
+    fn on_write_done(&mut self, io: IoId) -> Option<WriteKind> {
+        let i = self.writes.iter().position(|w| w.0 == io)?;
+        Some(self.writes.remove(i).1)
+    }
+
+    /// A `SyncDone`.
+    fn on_sync_done(&mut self, io: IoId) -> SyncEnd {
+        let Some(i) = self.syncs.iter().position(|s| s.0 == io) else {
+            return SyncEnd::Other;
+        };
+        match self.syncs.remove(i).1 {
+            WriteKind::Ckpt => {
+                self.just_synced = true;
+                SyncEnd::Ckpt
+            }
+            _ => {
+                self.active = false;
+                self.effect_left = AFTER_EFFECT_STEPS;
+                SyncEnd::Effect {
+                    segs: std::mem::take(&mut self.segs).len(),
+                }
+            }
+        }
+    }
+
+    /// Where a crash now would strike, if a checkpoint is under way or has just taken effect.
+    fn point(&self) -> Option<CkptPoint> {
+        let in_flight = |kind, list: &[(IoId, WriteKind)]| list.iter().any(|e| e.1 == kind);
+        if self.just_synced {
+            Some(CkptPoint::AfterSync)
+        } else if in_flight(WriteKind::Superblock, &self.syncs) {
+            Some(CkptPoint::SbSyncInFlight)
+        } else if in_flight(WriteKind::Superblock, &self.writes) {
+            Some(CkptPoint::SbWriteInFlight)
+        } else if in_flight(WriteKind::Ckpt, &self.syncs) {
+            Some(CkptPoint::SyncInFlight)
+        } else if in_flight(WriteKind::Ckpt, &self.writes) {
+            Some(CkptPoint::BeforeSync)
+        } else if self.active {
+            Some(CkptPoint::BetweenWrites)
+        } else if self.effect_left > 0 {
+            Some(CkptPoint::AfterEffect)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether the next planned crash is aimed at a `CkptPoint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Aim {
+    /// Not aimed.
+    Free,
+    /// Waiting for `target`, for at most `left` more steps.
+    At { target: CkptPoint, left: u32 },
 }
 
 /// The disk content of a checked read range, in an aligned buffer.
@@ -585,8 +800,37 @@ pub struct Runner<M: Machine> {
     writes_in_flight: u32,
     /// `Write`s of cache segments submitted and not completed.
     cache_writes_in_flight: u32,
+    /// `Write`s of CKPT segments submitted and not completed.
+    ckpt_writes_in_flight: u32,
     syncs_in_flight: u32,
     stats: RunStats,
+    /// The checkpoint as seen from outside the machine.
+    ck: CkptTrack,
+    /// Segments (indexes) whose last header write was one of the CKPT stream: a later
+    /// write into one of them, from the middle of the segment, is a CKPT write too.
+    ckpt_segs: BTreeSet<u64>,
+    /// The `WriteDone` being handled belongs to the checkpoint: kind of its `Write`.
+    cause: Option<WriteKind>,
+    /// Actions of the batch being carried out that came from `handle`, not from `tick`.
+    handle_n: usize,
+    /// Aim of the planned crash that is due; `None` until decided.
+    plan_aim: Option<Aim>,
+    /// Steps at which graceful shutdowns are planned, ascending.
+    shutdown_plan: VecDeque<u64>,
+    /// Step from which a crash interrupts the shutdown under way, if one does.
+    stop_crash_at: Option<u64>,
+    /// Steps of the shutdown under way so far (bounded by `OPEN_STEPS`).
+    stop_steps: u64,
+    /// The machine emitted `Stopped` while `Stopping`; the shutdown is finished at the end of the step.
+    stop_done: bool,
+    /// The next opening follows a graceful shutdown.
+    clean_next: bool,
+    /// The machine now running (or being opened) follows a graceful shutdown.
+    clean_open: bool,
+    /// A crash may be drawn when the machine is `Ready` after the clean reopen.
+    warm_pending: bool,
+    /// Last step of the window after a clean reopen was `Ready`.
+    warm_until: Option<u64>,
     /// Pending durable PUTs on open connections, as `(conn, req_id)`.
     pending_durable_puts: BTreeSet<(u64, u32)>,
     /// Durable PUTs answered `OK` during this run.
@@ -670,8 +914,22 @@ impl<M: Machine> Runner<M> {
             double: None,
             writes_in_flight: 0,
             cache_writes_in_flight: 0,
+            ckpt_writes_in_flight: 0,
             syncs_in_flight: 0,
             stats: RunStats::default(),
+            ck: CkptTrack::default(),
+            ckpt_segs: BTreeSet::new(),
+            cause: None,
+            handle_n: 0,
+            plan_aim: None,
+            shutdown_plan: VecDeque::new(),
+            stop_crash_at: None,
+            stop_steps: 0,
+            stop_done: false,
+            clean_next: false,
+            clean_open: false,
+            warm_pending: false,
+            warm_until: None,
             pending_durable_puts: BTreeSet::new(),
             counts: RunCounts::default(),
         };
@@ -744,6 +1002,9 @@ impl<M: Machine> Runner<M> {
         if let Some(d) = self.sc.durable {
             self.plan_crashes(&d);
         }
+        if let Some(c) = self.sc.ckpt {
+            self.plan_shutdowns(&c);
+        }
         // Step 0 is the opening itself.
         self.open_machine(false)?;
         self.mark(true)?;
@@ -798,6 +1059,13 @@ impl<M: Machine> Runner<M> {
                     let detail = Self::unobserved(waiting, unsent.len(), "the end of the run");
                     return Err(self.fail(INV_22, detail));
                 }
+                Mode::Stopping => {
+                    let detail = format!(
+                        "no Stopped after Shutdown, {} steps into the shutdown",
+                        self.stop_steps
+                    );
+                    return Err(self.fail(INV_22, detail));
+                }
                 Mode::Running => {}
             }
         }
@@ -827,6 +1095,11 @@ impl<M: Machine> Runner<M> {
     fn open_machine(&mut self, reopen: bool) -> Result<(), Failure> {
         if reopen {
             self.stats.reopens += 1;
+            if std::mem::take(&mut self.clean_next) {
+                self.stats.clean_reopens += 1;
+                self.clean_open = true;
+                self.warm_pending = true;
+            }
         }
         self.mode = Mode::Opening { reopen };
         let now = self.time();
@@ -847,6 +1120,19 @@ impl<M: Machine> Runner<M> {
     fn settle(&mut self) -> Result<(), Failure> {
         match &self.mode {
             Mode::Running => Ok(()),
+            Mode::Stopping => {
+                if self.stop_done {
+                    return Ok(());
+                }
+                if self.stop_steps >= self.open_steps_max {
+                    let detail = format!(
+                        "no Stopped after Shutdown, {} steps into the shutdown",
+                        self.stop_steps
+                    );
+                    return Err(self.fail(INV_22, detail));
+                }
+                Ok(())
+            }
             Mode::Opening { reopen } => {
                 let reopen = *reopen;
                 if self.stopped {
@@ -885,6 +1171,7 @@ impl<M: Machine> Runner<M> {
                         return Err(self.failure(v));
                     }
                 }
+                self.on_warm_ready();
                 self.start_observation();
                 self.settle()
             }
@@ -997,7 +1284,17 @@ impl<M: Machine> Runner<M> {
         self.stats.crash_write_in_flight += u32::from(self.writes_in_flight > 0);
         self.stats.crash_cache_write_in_flight += u32::from(self.cache_writes_in_flight > 0);
         self.stats.crash_sync_in_flight += u32::from(self.syncs_in_flight > 0);
-        self.stats.crash_while_opening += u32::from(!matches!(self.mode, Mode::Running));
+        self.stats.crash_while_opening += u32::from(matches!(
+            self.mode,
+            Mode::Opening { .. } | Mode::Observing { .. }
+        ));
+        if let Some(point) = self.ck.point() {
+            self.stats.crash_at[point.index()] += 1;
+        }
+        self.stats.crash_in_stopping += u32::from(matches!(self.mode, Mode::Stopping));
+        if self.warm_until.is_some_and(|until| self.step <= until) {
+            self.stats.crash_after_warm += 1;
+        }
         let fates = self.disk.crash(&mut self.fault_rng, &self.sc.crash_profile);
         self.stats.crash_torn += u32::from(fates.torn_prefix + fates.torn_holes > 0);
         self.read_blocks.clear();
@@ -1016,7 +1313,9 @@ impl<M: Machine> Runner<M> {
         self.batch_segs.clear();
         self.writes_in_flight = 0;
         self.cache_writes_in_flight = 0;
+        self.ckpt_writes_in_flight = 0;
         self.syncs_in_flight = 0;
+        self.forget_checkpoint();
         self.pending_durable_puts.clear();
         if matches!(kind, CrashKind::Straddle | CrashKind::Double) {
             self.crash_plan.pop_back();
@@ -1041,7 +1340,7 @@ impl<M: Machine> Runner<M> {
                 }
             }
             CrashKind::Double => self.stats.double_crashes += 1,
-            CrashKind::Planned => {
+            CrashKind::Planned | CrashKind::Shutdown => {
                 // Now and then the next planned crash comes while opening.
                 if d.reopen_crash.hit(&mut self.fault_rng) {
                     let soon = self
@@ -1075,7 +1374,29 @@ impl<M: Machine> Runner<M> {
                 return Some(CrashKind::Double);
             }
         }
+        if matches!(self.mode, Mode::Stopping)
+            && self.stop_crash_at.is_some_and(|at| at <= self.step)
+        {
+            // A crash interrupts the shutdown: aimed at a `CkptPoint` now and then.
+            if self.aim_gate() == Some(false) {
+                return None;
+            }
+            self.plan_aim = None;
+            self.stop_crash_at = None;
+            return Some(CrashKind::Shutdown);
+        }
         if self.crash_plan.front().is_some_and(|&at| at <= self.step) {
+            let gate = self.aim_gate();
+            if gate == Some(false) {
+                return None;
+            }
+            if gate == Some(true) {
+                self.plan_wait = None;
+                self.plan_cache_wait = None;
+                self.plan_aim = None;
+                self.crash_plan.pop_front();
+                return Some(CrashKind::Planned);
+            }
             if self.cache_writes_in_flight == 0 && self.wait_for_cache_write() {
                 return None;
             }
@@ -1087,10 +1408,172 @@ impl<M: Machine> Runner<M> {
             }
             self.plan_wait = None;
             self.plan_cache_wait = None;
+            self.plan_aim = None;
             self.crash_plan.pop_front();
             return Some(CrashKind::Planned);
         }
         None
+    }
+
+    /// Whether a due crash is aimed at a `CkptPoint`: `None` when it is not (and nothing
+    /// is drawn when the scenario has no `ckpt` or no aimed crashes), `Some(false)` while it
+    /// waits for its point, `Some(true)` when it strikes: the point is reached, or it has
+    /// waited `aim_wait` steps. The draw is made once per crash, from the stream of the faults.
+    fn aim_gate(&mut self) -> Option<bool> {
+        let c = self.sc.ckpt.filter(|c| c.aim_pct > 0)?;
+        let aim = match self.plan_aim {
+            Some(aim) => aim,
+            None => {
+                if self.fault_rng.chance(u32::from(c.aim_pct), PCT) {
+                    let i = self.fault_rng.below(CKPT_POINTS as u64);
+                    Aim::At {
+                        target: CkptPoint::ALL[usize::try_from(i).unwrap_or(0)],
+                        left: c.aim_wait,
+                    }
+                } else {
+                    Aim::Free
+                }
+            }
+        };
+        let Aim::At { target, left } = aim else {
+            self.plan_aim = Some(aim);
+            return None;
+        };
+        if self.ck.point() == Some(target) || left == 0 {
+            return Some(true);
+        }
+        self.plan_aim = Some(Aim::At {
+            target,
+            left: left - 1,
+        });
+        Some(false)
+    }
+
+    /// Forgets what the runner knows of the checkpoint and of a shutdown: the machine is gone.
+    fn forget_checkpoint(&mut self) {
+        self.ck = CkptTrack::default();
+        self.ckpt_segs.clear();
+        self.cause = None;
+        self.handle_n = 0;
+        self.plan_aim = None;
+        self.stop_crash_at = None;
+        self.stop_done = false;
+        self.clean_next = false;
+        self.clean_open = false;
+        self.warm_pending = false;
+        self.warm_until = None;
+    }
+
+    /// Draws the steps of the graceful shutdowns of the seed (`CkptModes`), like the planned crashes.
+    fn plan_shutdowns(&mut self, c: &CkptModes) {
+        let n = uniform(
+            &mut self.fault_rng,
+            u64::from(c.shutdowns_min),
+            u64::from(c.shutdowns_max),
+        );
+        let span = u64::from(self.sc.steps)
+            .saturating_sub(u64::from(self.sc.steps) / PLAN_TAIL_DIV)
+            .max(2);
+        let mut at: Vec<u64> = (0..n).map(|_| 1 + self.fault_rng.below(span - 1)).collect();
+        at.sort_unstable();
+        self.shutdown_plan = at.into();
+    }
+
+    /// A planned shutdown is due and the machine can take it: the workload runs and
+    /// nothing else is under way.
+    fn shutdown_due(&self) -> bool {
+        self.feeding
+            && !self.stopped
+            && matches!(self.mode, Mode::Running)
+            && self.double.is_none()
+            && self.phase() == Some(Phase::Ready)
+            && self
+                .shutdown_plan
+                .front()
+                .is_some_and(|&at| at <= self.step)
+    }
+
+    /// Starts a graceful shutdown: no new request from now on; `Event::Shutdown` goes to
+    /// the machine, and the run goes on in `Mode::Stopping` until `Stopped`.
+    fn begin_shutdown(&mut self) -> Result<(), Failure> {
+        self.shutdown_plan.pop_front();
+        self.note(Seen::Shutdown);
+        self.mode = Mode::Stopping;
+        self.stop_steps = 0;
+        self.stop_done = false;
+        self.stop_crash_at = None;
+        if let Some(c) = self.sc.ckpt {
+            if self.fault_rng.chance(u32::from(c.shutdown_crash_pct), PCT) {
+                let after = 1 + self.fault_rng.below(STOP_CRASH_SPAN);
+                self.stop_crash_at = Some(self.step.saturating_add(after));
+            }
+        }
+        let now = self.time();
+        self.deliver(now, Event::Shutdown)?;
+        self.settle()
+    }
+
+    /// The machine emitted `Stopped` while `Stopping`: what no `Sync` covers is dropped
+    /// (everything the next run needs is durable by now, and this proves it), the checker
+    /// takes it as a clean shutdown, and a new machine is opened.
+    fn finish_shutdown(&mut self) -> Result<(), Failure> {
+        if !self.stop_done {
+            return Ok(());
+        }
+        self.check_all_answered("Stopped")?;
+        if let Some(m) = self.machine.as_ref() {
+            if let Err(v) = self.checker.check_now(m, &self.disk) {
+                return Err(self.failure(v));
+            }
+        }
+        if let Err(detail) = superblock_problem(&self.disk, self.sb_armed) {
+            return Err(self.fail(INV_19, detail));
+        }
+        self.stats.shutdowns += 1;
+        self.disk.crash(&mut self.fault_rng, &self.sc.crash_profile);
+        self.read_blocks.clear();
+        self.reads_in_flight.clear();
+        self.machine = None;
+        self.queue.clear();
+        self.wakes.clear();
+        self.checker.on_clean_restart();
+        self.workload.reset_conns();
+        self.note(Seen::CleanStop);
+        self.mode = Mode::Opening { reopen: true };
+        self.open_steps = 0;
+        self.queue.push(self.now_ns, Ev::Reopen);
+        self.armed = None;
+        self.double = None;
+        self.batch_segs.clear();
+        self.writes_in_flight = 0;
+        self.cache_writes_in_flight = 0;
+        self.ckpt_writes_in_flight = 0;
+        self.syncs_in_flight = 0;
+        self.forget_checkpoint();
+        self.pending_durable_puts.clear();
+        self.clean_next = true;
+        Ok(())
+    }
+
+    /// The machine is `Ready` after a clean reopen: a crash may be planned within the
+    /// window of `warm_crash_window` steps, and crashes in the window are counted.
+    fn on_warm_ready(&mut self) {
+        if !std::mem::take(&mut self.warm_pending) {
+            return;
+        }
+        let Some(c) = self.sc.ckpt else {
+            return;
+        };
+        self.warm_until = Some(self.step.saturating_add(u64::from(c.warm_crash_window)));
+        if self.fault_rng.chance(u32::from(c.warm_crash_pct), PCT) {
+            let soon = self
+                .step
+                .saturating_add(1 + self.fault_rng.below(u64::from(c.warm_crash_window.max(1))));
+            match self.crash_plan.front_mut() {
+                Some(next) => *next = (*next).min(soon),
+                None => self.crash_plan.push_back(soon),
+            }
+        }
     }
 
     /// Draws how many crashes the seed plans and the steps they come at.
@@ -1295,8 +1778,9 @@ impl<M: Machine> Runner<M> {
         loop {
             let (at, ev) = self.queue.pop()?;
             if let Ev::Work(_) = ev {
-                if !self.feeding {
-                    // Generated before the workload stopped: never sent.
+                if !self.feeding || matches!(self.mode, Mode::Stopping) {
+                    // Generated before the workload stopped, or before the shutdown
+                    // began: never sent. The chain is started again after the reopen.
                     continue;
                 }
                 self.schedule_work(at);
@@ -1323,9 +1807,13 @@ impl<M: Machine> Runner<M> {
         };
         self.now_ns = self.now_ns.max(at);
         self.step += 1;
+        self.ck.begin_step();
         let opening = matches!(self.mode, Mode::Opening { .. });
         if opening {
             self.open_steps += 1;
+        }
+        if matches!(self.mode, Mode::Stopping) {
+            self.stop_steps += 1;
         }
         self.own_step = opening || matches!(ev, Ev::Observe { .. });
         self.note(ev.seen());
@@ -1373,6 +1861,7 @@ impl<M: Machine> Runner<M> {
             }
         }
         self.after_step_faults()?;
+        self.finish_shutdown()?;
         self.mark(true)?;
         Ok(true)
     }
@@ -1396,6 +1885,7 @@ impl<M: Machine> Runner<M> {
             };
             self.now_ns = self.now_ns.max(at);
             self.step += 1;
+            self.ck.begin_step();
             ran += 1;
             self.own_step = false;
             self.note(ev.seen());
@@ -1435,6 +1925,7 @@ impl<M: Machine> Runner<M> {
                 }
             }
             let crashed = self.after_step_faults()?;
+            self.finish_shutdown()?;
             self.mark(true)?;
             if crashed || end_of_batch {
                 return Ok(true);
@@ -1450,6 +1941,7 @@ impl<M: Machine> Runner<M> {
             .workload
             .clock_jump()
             .unwrap_or((self.sc.clock_jump, self.sc.clock_jump_max_s));
+        // The shutdown that is under way may be interrupted by a crash.
         let can_crash = self.feeding && !self.stopped;
         let due = if can_crash { self.due_crash() } else { None };
         if let Some(kind) = due {
@@ -1457,6 +1949,9 @@ impl<M: Machine> Runner<M> {
             return Ok(true);
         } else if can_crash && self.sc.crash.num > 0 && self.sc.crash.hit(&mut self.fault_rng) {
             self.crash(CrashKind::Planned)?;
+            return Ok(true);
+        } else if self.shutdown_due() {
+            self.begin_shutdown()?;
             return Ok(true);
         } else if jump_chance.hit(&mut self.fault_rng) {
             let max = u64::from(jump_max_s.max(1));
@@ -1564,17 +2059,21 @@ impl<M: Machine> Runner<M> {
                 token,
                 offset,
                 len,
-                cache,
+                kind,
             } => {
                 self.disk.complete_write(token);
                 forget_blocks(&mut self.read_blocks, offset, len);
-                let in_flight = if cache {
-                    &mut self.cache_writes_in_flight
-                } else {
-                    &mut self.writes_in_flight
+                let in_flight = match kind {
+                    WriteKind::Cache => &mut self.cache_writes_in_flight,
+                    WriteKind::Ckpt => &mut self.ckpt_writes_in_flight,
+                    WriteKind::Commit | WriteKind::Superblock => &mut self.writes_in_flight,
                 };
                 *in_flight = in_flight.saturating_sub(1);
+                // A `Sync` the machine emits in this handle belongs to the checkpoint when
+                // the `Write` was one of its own.
+                self.cause = self.ck.on_write_done(io);
                 m.handle(now, Event::WriteDone { io, result: Ok(()) }, &mut out);
+                self.handle_n = out.len();
             }
             Ev::SyncDone { io, token } => {
                 self.disk.complete_sync(token);
@@ -1582,6 +2081,13 @@ impl<M: Machine> Runner<M> {
                 // After every `SyncDone` a valid superblock is durable (INV-19).
                 if let Err(detail) = superblock_problem(&self.disk, self.sb_armed) {
                     return Err(self.fail(INV_19, detail));
+                }
+                match self.ck.on_sync_done(io) {
+                    SyncEnd::Effect { segs } => {
+                        self.stats.checkpoints += 1;
+                        self.stats.checkpoints_multi += u32::from(segs > 1);
+                    }
+                    SyncEnd::Ckpt | SyncEnd::Other => {}
                 }
                 m.handle(now, Event::SyncDone { io, result: Ok(()) }, &mut out);
             }
@@ -1630,7 +2136,9 @@ impl<M: Machine> Runner<M> {
     /// is made by the caller, once per step.
     fn execute(&mut self, now: Time) -> Result<(), Failure> {
         let mut out = std::mem::take(&mut self.out);
-        for a in out.drain(..) {
+        let from_handle = std::mem::take(&mut self.handle_n);
+        let cause = self.cause.take();
+        for (i, a) in out.drain(..).enumerate() {
             // A shared window outside its buffer has no bytes to digest.
             if let Action::Write { io, buf, .. } = &a {
                 if io_bytes(buf).is_none() {
@@ -1650,6 +2158,10 @@ impl<M: Machine> Runner<M> {
                         _ => None,
                     };
                     let is_observed = observed.is_some();
+                    if self.clean_open && matches!(observed, Some(Some((Class::Cache, _)))) {
+                        self.stats.cache_found_after_clean +=
+                            u32::from(matches!(resp, Response::Value(_)));
+                    }
                     let judged = match observed {
                         Some(Some((class, key))) => {
                             self.checker.observe_after_restart(class, &key, &resp, now)
@@ -1710,17 +2222,27 @@ impl<M: Machine> Runner<M> {
                         Ok(token) => token,
                         Err(e) => return Err(self.disk_failure(e)),
                     };
-                    // A cache segment is no part of a commit: counted here, it would
+                    // A cache or CKPT segment is no part of a commit: counted here, it would
                     // look like a batch over two segments and draw the crash modes
                     // away from the commits.
-                    let cache = is_cache_write(offset, bytes);
-                    self.writes_in_flight += u32::from(!cache);
-                    self.cache_writes_in_flight += u32::from(cache);
-                    if offset >= SEG_BASE && !cache {
-                        let seg = (offset - SEG_BASE) / u64::from(SEG_SIZE);
-                        if self.batch_segs.insert(seg) && self.batch_segs.len() == 2 {
-                            self.on_straddle();
+                    let kind = self.classify(offset, bytes);
+                    match kind {
+                        WriteKind::Cache => self.cache_writes_in_flight += 1,
+                        WriteKind::Ckpt => self.ckpt_writes_in_flight += 1,
+                        WriteKind::Commit | WriteKind::Superblock => self.writes_in_flight += 1,
+                    }
+                    let seg = offset
+                        .checked_sub(SEG_BASE)
+                        .map(|at| at / u64::from(SEG_SIZE));
+                    if kind == WriteKind::Commit {
+                        if let Some(seg) = seg {
+                            if self.batch_segs.insert(seg) && self.batch_segs.len() == 2 {
+                                self.on_straddle();
+                            }
                         }
+                    }
+                    if !matches!(self.mode, Mode::Opening { .. }) {
+                        self.ck.on_write(io, kind, seg);
                     }
                     let at = self.complete_at();
                     let len = bytes.len() as u64;
@@ -1731,13 +2253,16 @@ impl<M: Machine> Runner<M> {
                             token,
                             offset,
                             len,
-                            cache,
+                            kind,
                         },
                     );
                 }
                 Action::Sync { io } => {
                     let token = self.disk.submit_sync();
                     self.syncs_in_flight += 1;
+                    if i < from_handle && !matches!(self.mode, Mode::Opening { .. }) {
+                        self.ck.on_sync(io, cause);
+                    }
                     self.batch_segs.clear();
                     let at = self.complete_at();
                     self.queue.push(at, Ev::SyncDone { io, token });
@@ -1759,6 +2284,7 @@ impl<M: Machine> Runner<M> {
                         self.disk.trim(offset, len);
                     }
                     forget_blocks(&mut self.read_blocks, offset, len);
+                    self.forget_ckpt_segs(offset, len);
                 }
                 Action::WakeAt { mono_ns } => {
                     let at = mono_ns.max(self.now_ns);
@@ -1767,8 +2293,13 @@ impl<M: Machine> Runner<M> {
                     }
                 }
                 Action::Stopped => {
-                    self.stopped = true;
                     self.check_all_answered("Stopped")?;
+                    if matches!(self.mode, Mode::Stopping) {
+                        // A graceful shutdown: the run goes on with a new machine.
+                        self.stop_done = true;
+                    } else {
+                        self.stopped = true;
+                    }
                 }
                 Action::Fatal { reason } => {
                     // The store must reopen from what is durable (INV-19).
@@ -1783,6 +2314,42 @@ impl<M: Machine> Runner<M> {
         }
         self.out = out;
         Ok(())
+    }
+
+    /// `write_kind`, with the memory of which segments hold a CKPT stream: a write into the
+    /// middle of such a segment is a CKPT write, whatever its first bytes are.
+    fn classify(&mut self, offset: u64, bytes: &[u8]) -> WriteKind {
+        let kind = write_kind(offset, bytes);
+        let Some(at) = offset.checked_sub(SEG_BASE) else {
+            return kind;
+        };
+        let seg = at / u64::from(SEG_SIZE);
+        if at.is_multiple_of(u64::from(SEG_SIZE)) {
+            if kind == WriteKind::Ckpt {
+                self.ckpt_segs.insert(seg);
+            } else {
+                self.ckpt_segs.remove(&seg);
+            }
+            kind
+        } else if kind == WriteKind::Commit && self.ckpt_segs.contains(&seg) {
+            WriteKind::Ckpt
+        } else {
+            kind
+        }
+    }
+
+    /// A `Trim`: the segments it covers hold no CKPT stream any more.
+    fn forget_ckpt_segs(&mut self, offset: u64, len: u64) {
+        if self.ckpt_segs.is_empty() {
+            return;
+        }
+        let seg_len = u64::from(SEG_SIZE);
+        let first = offset.saturating_sub(SEG_BASE) / seg_len;
+        let last = offset
+            .saturating_add(len)
+            .saturating_sub(SEG_BASE)
+            .div_ceil(seg_len);
+        self.ckpt_segs.retain(|&seg| seg < first || seg >= last);
     }
 
     /// INV-22: every request on an open connection has its reply.
@@ -1938,6 +2505,7 @@ fn toy_runner(sc: &Scenario, seed: u64) -> Runner<ToyStore> {
 /// The runner of one seed of a scenario of the real shard; its opening
 /// function is `Shard::open`. `None` when the scenario runs the toy store.
 pub fn shard_runner(sc: &Scenario, seed: u64) -> Option<Runner<Shard>> {
+    let sc = &sc.for_seed(seed);
     let cfg = sc.shard_config()?;
     Some(Runner::new(sc, seed, move |now, out| {
         Shard::open(cfg.clone(), now, out)
@@ -3732,5 +4300,207 @@ mod superblock_tests {
                 "{profile:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod ckpt_tests {
+    use emberkv_core::consts::{SEG_BASE, SEG_SIZE};
+    use emberkv_core::record::{encode_seg_header, SegHeader};
+    use emberkv_core::types::SegId;
+
+    use super::*;
+    use crate::scenario::scenario;
+
+    /// A segment's first block: a valid header of `stream`, then zeros.
+    fn first_block(stream: Stream) -> Vec<u8> {
+        let head = SegHeader {
+            stream,
+            seg_id: SegId(0),
+            created_s: 1,
+            seg_seq: 1,
+            first_lsn: 1,
+            next_seg: None,
+            epoch: 1,
+            store_id: 7,
+            chain_seq: 0,
+        };
+        let mut bytes = vec![0u8; BLOCK as usize];
+        encode_seg_header(&head, &mut bytes);
+        bytes
+    }
+
+    fn seg_at(n: u64) -> u64 {
+        SEG_BASE + n * u64::from(SEG_SIZE)
+    }
+
+    // The five cases of `write_kind`.
+    #[test]
+    fn write_kind_of_each_kind() {
+        let blank = vec![0u8; BLOCK as usize];
+        assert_eq!(write_kind(0, &blank), WriteKind::Superblock);
+        assert_eq!(write_kind(SB_SIZE, &blank), WriteKind::Superblock);
+        assert_eq!(
+            write_kind(SEG_BASE - 4096, &first_block(Stream::Ckpt)),
+            WriteKind::Superblock
+        );
+        assert_eq!(
+            write_kind(seg_at(1), &first_block(Stream::Ckpt)),
+            WriteKind::Ckpt
+        );
+        assert_eq!(
+            write_kind(seg_at(1), &first_block(Stream::C(3))),
+            WriteKind::Cache
+        );
+        assert_eq!(
+            write_kind(seg_at(2), &first_block(Stream::D0)),
+            WriteKind::Commit
+        );
+        assert_eq!(
+            write_kind(seg_at(2), &first_block(Stream::D1)),
+            WriteKind::Commit
+        );
+        assert_eq!(
+            write_kind(seg_at(2), &first_block(Stream::RamNew)),
+            WriteKind::Commit
+        );
+        // No valid header at the start of a segment: a commit.
+        assert_eq!(write_kind(seg_at(2), &blank), WriteKind::Commit);
+        // A header in the middle of a segment is no header.
+        let at = seg_at(2) + u64::from(BLOCK);
+        assert_eq!(
+            write_kind(at, &first_block(Stream::Ckpt)),
+            WriteKind::Commit
+        );
+        assert_eq!(
+            write_kind(at, &first_block(Stream::C(0))),
+            WriteKind::Commit
+        );
+        // A header with a flipped bit is no header.
+        let mut bad = first_block(Stream::Ckpt);
+        bad[10] ^= 1;
+        assert_eq!(write_kind(seg_at(2), &bad), WriteKind::Commit);
+    }
+
+    fn runner() -> Runner<ToyStore> {
+        let sc = scenario("toy").expect("toy exists");
+        toy_runner(&sc, 1)
+    }
+
+    // A CKPT segment written in several pieces: the later pieces are CKPT writes too, until
+    // the segment is trimmed or written again as something else.
+    #[test]
+    fn later_writes_into_a_ckpt_segment_are_ckpt_writes() {
+        let mut r = runner();
+        let mid = seg_at(4) + u64::from(BLOCK);
+        let blank = vec![0u8; BLOCK as usize];
+        assert_eq!(r.classify(mid, &blank), WriteKind::Commit);
+        assert_eq!(
+            r.classify(seg_at(4), &first_block(Stream::Ckpt)),
+            WriteKind::Ckpt
+        );
+        assert_eq!(r.classify(mid, &blank), WriteKind::Ckpt);
+        // Another segment is not affected.
+        assert_eq!(
+            r.classify(seg_at(5) + u64::from(BLOCK), &blank),
+            WriteKind::Commit
+        );
+        // A trim of a neighbour changes nothing; a trim of the segment does.
+        r.forget_ckpt_segs(seg_at(5), u64::from(SEG_SIZE));
+        assert_eq!(r.classify(mid, &blank), WriteKind::Ckpt);
+        r.forget_ckpt_segs(seg_at(3), 2 * u64::from(SEG_SIZE));
+        assert_eq!(r.classify(mid, &blank), WriteKind::Commit);
+        // Written again from its start as a D0 segment: a commit.
+        assert_eq!(
+            r.classify(seg_at(4), &first_block(Stream::Ckpt)),
+            WriteKind::Ckpt
+        );
+        assert_eq!(
+            r.classify(seg_at(4), &first_block(Stream::D0)),
+            WriteKind::Commit
+        );
+        assert_eq!(r.classify(mid, &blank), WriteKind::Commit);
+    }
+
+    const A: IoId = IoId(1);
+    const B: IoId = IoId(2);
+    const C: IoId = IoId(3);
+    const D: IoId = IoId(4);
+
+    // The steps of "Life of a checkpoint", in the order of the table.
+    #[test]
+    fn the_points_follow_the_life_of_a_checkpoint() {
+        let mut t = CkptTrack::default();
+        assert_eq!(t.point(), None);
+        // `Fill` before the first write: nothing is known yet.
+        t.begin_step();
+        t.on_write(A, WriteKind::Ckpt, Some(3));
+        assert_eq!(t.point(), Some(CkptPoint::BeforeSync));
+        // `Wait` -> `Fill`: nothing in flight, the checkpoint goes on.
+        t.begin_step();
+        assert_eq!(t.on_write_done(A), Some(WriteKind::Ckpt));
+        assert_eq!(t.point(), Some(CkptPoint::BetweenWrites));
+        // The second segment: the last write.
+        t.begin_step();
+        t.on_write(B, WriteKind::Ckpt, Some(4));
+        assert_eq!(t.point(), Some(CkptPoint::BeforeSync));
+        // Its `WriteDone` emits the CKPT `Sync` in the same handle.
+        t.begin_step();
+        let cause = t.on_write_done(B);
+        t.on_sync(C, cause);
+        assert_eq!(t.point(), Some(CkptPoint::SyncInFlight));
+        // Its `SyncDone` emits the superblock `Write` in the same handle.
+        t.begin_step();
+        assert_eq!(t.on_sync_done(C), SyncEnd::Ckpt);
+        t.on_write(D, WriteKind::Superblock, None);
+        assert_eq!(t.point(), Some(CkptPoint::AfterSync));
+        t.begin_step();
+        assert_eq!(t.point(), Some(CkptPoint::SbWriteInFlight));
+        // The superblock `WriteDone` emits its `Sync`.
+        t.begin_step();
+        let cause = t.on_write_done(D);
+        assert_eq!(cause, Some(WriteKind::Superblock));
+        t.on_sync(IoId(5), cause);
+        assert_eq!(t.point(), Some(CkptPoint::SbSyncInFlight));
+        // It takes effect after two CKPT segments.
+        t.begin_step();
+        assert_eq!(t.on_sync_done(IoId(5)), SyncEnd::Effect { segs: 2 });
+        assert_eq!(t.point(), Some(CkptPoint::AfterEffect));
+        for _ in 1..AFTER_EFFECT_STEPS {
+            t.begin_step();
+            assert_eq!(t.point(), Some(CkptPoint::AfterEffect));
+        }
+        t.begin_step();
+        assert_eq!(t.point(), None);
+    }
+
+    // A `Sync` of a commit, an unknown `IoId` and a superblock `Write` of the opening are
+    // no part of a checkpoint, even when they come in a step of one.
+    #[test]
+    fn what_is_not_the_checkpoint_is_not_tracked() {
+        let mut t = CkptTrack::default();
+        t.on_write(A, WriteKind::Commit, Some(1));
+        t.on_write(B, WriteKind::Cache, Some(2));
+        assert_eq!(t.point(), None);
+        assert_eq!(t.on_write_done(A), None);
+        assert_eq!(t.on_write_done(IoId(99)), None);
+        // A `Sync` emitted in the handle of a commit `WriteDone`: no cause.
+        t.on_sync(C, None);
+        assert_eq!(t.on_sync_done(C), SyncEnd::Other);
+        assert_eq!(t.on_sync_done(IoId(98)), SyncEnd::Other);
+        assert_eq!(t.point(), None);
+        // A superblock write of the checkpoint alone (no CKPT write) still counts.
+        t.on_write(D, WriteKind::Superblock, None);
+        assert_eq!(t.point(), Some(CkptPoint::SbWriteInFlight));
+    }
+
+    // Every point has an index of its own, in the order of `ALL`.
+    #[test]
+    fn point_indexes() {
+        for (i, p) in CkptPoint::ALL.iter().enumerate() {
+            assert_eq!(p.index(), i);
+        }
+        assert_eq!(CkptPoint::ALL.len(), CKPT_POINTS);
+        assert!(CkptPoint::ALL.windows(2).all(|w| w[0] < w[1]));
     }
 }
