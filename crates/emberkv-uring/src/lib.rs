@@ -3,6 +3,7 @@
 mod conn;
 pub mod driver;
 mod file;
+pub mod store;
 pub mod sys;
 
-pub use driver::Driver;
+pub use driver::{wake_pair, Driver, WakeReceiver, Waker};

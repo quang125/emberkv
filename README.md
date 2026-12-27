@@ -26,7 +26,7 @@ Work in progress, not ready for real data. The project is built in ten stages; `
 | 3 | A durable class that survives crashes, in simulation | closed |
 | 4 | Data larger than RAM, running on real files | closed |
 | 5 | Cache spilling to SSD | closed |
-| 6 | Checkpoints, fast recovery, clean shutdown | planned |
+| 6 | Checkpoints, fast recovery, clean shutdown | open |
 | 7 | The durable-class cleaner (space reclamation) | planned |
 | 8 | Multiple shards | planned |
 | 9 | The measurement campaign and final report | planned |

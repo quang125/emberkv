@@ -569,6 +569,8 @@ fn store_args(dir: &Path, ram_segs: u32) -> StoreArgs {
         allow_buffered: false,
         wall_scale: 1,
         no_ttl_classes: false,
+        ckpt_d0_mb: None,
+        ckpt_interval_s: None,
     }
 }
 
@@ -948,6 +950,29 @@ fn no_ttl_classes_reaches_the_shard_config_and_is_off_by_default() {
     assert!(!open_store(&args).expect("opens").cfg.no_ttl_classes);
     args.no_ttl_classes = true;
     assert!(open_store(&args).expect("opens").cfg.no_ttl_classes);
+}
+
+#[test]
+fn ckpt_flags_reach_the_shard_config_and_default_to_the_constants() {
+    let dir = run_store_dir("ckpt-flags");
+    let _no_spawn = spawn_lock();
+    let mut args = store_args(dir.path(), RAM_SEGS_MIN_SSD);
+    let cfg = open_store(&args).expect("opens").cfg;
+    assert_eq!(cfg.ckpt_d0_bytes, CKPT_D0_BYTES);
+    assert_eq!(cfg.ckpt_max_interval_s, CKPT_MAX_INTERVAL_S);
+    args.ckpt_d0_mb = Some(1);
+    args.ckpt_interval_s = Some(1);
+    let cfg = open_store(&args).expect("opens").cfg;
+    assert_eq!(cfg.ckpt_d0_bytes, 1 << 20);
+    assert_eq!(cfg.ckpt_max_interval_s, 1);
+    args.ckpt_d0_mb = Some(3);
+    args.ckpt_interval_s = Some(600);
+    let cfg = open_store(&args).expect("opens").cfg;
+    assert_eq!(cfg.ckpt_d0_bytes, 3 << 20);
+    assert_eq!(cfg.ckpt_max_interval_s, 600);
+    // Nothing else changes.
+    assert_eq!(cfg.ckpt_pages_per_tick, CKPT_PAGES_PER_TICK);
+    assert!(!cfg.no_ttl_classes);
 }
 
 // === acceptance 5: HELLO, and D-24 on the wire ================================
@@ -1430,15 +1455,124 @@ fn format_store_for_test(dir: &Path, gb: &str, force: bool) {
     assert_eq!(out.code, Some(0), "format failed: {}", out.stderr);
 }
 
+/// Flags of every server of the kill test: a checkpoint after every MiB of D0 or
+/// every second (T-6.6, D-34). With the defaults no round would reach one.
+const CKPT_FLAGS: [&str; 4] = ["--ckpt-d0-mb", "1", "--ckpt-interval-s", "1"];
+
+/// The longest wait for a checkpoint: `bytes_per_round` is enough D0 for one, and the
+/// interval is a second.
+const CKPT_WAIT: Duration = Duration::from_secs(10);
+
+/// Checkpoints a round tries to be stopped in; the writer may send one MiB for each.
+/// One try misses in about a quarter of the rounds: the checkpoint is over before the
+/// last STATS answer.
+const CKPT_TRIES: u32 = 6;
+
+/// The value of counter `name` in the STATS text, or `None` when this build of
+/// the server has no such counter.
+fn stat_counter(stats: &str, name: &str) -> Option<u64> {
+    stats.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        (k.trim() == name).then(|| v.trim().parse().ok()).flatten()
+    })
+}
+
+/// What the running server says of its checkpoints, on a connection of its own while
+/// the writer uses the other.
+struct CkptWatch {
+    client: Client,
+    /// `ckpt_count` and `ssd_bytes_ckpt` when `ckpt_count` was last seen to change.
+    last: (u64, u64),
+}
+
+#[test]
+fn a_checkpoint_completed_during_the_delay_does_not_count_as_running() {
+    let last = (2, 8192);
+    assert!(checkpoint_running(last, (2, 12288)));
+    assert!(!checkpoint_running(last, (3, 12288)));
+}
+
+fn checkpoint_running(last: (u64, u64), now: (u64, u64)) -> bool {
+    now.0 == last.0 && now.1 > last.1
+}
+
+impl CkptWatch {
+    fn new(server: &Server) -> CkptWatch {
+        let client = Client::connect("127.0.0.1", server.port).expect("connect for STATS");
+        let mut watch = CkptWatch {
+            client,
+            last: (0, 0),
+        };
+        watch.last = watch.read();
+        watch
+    }
+
+    fn read(&mut self) -> (u64, u64) {
+        let stats = self.client.stats(0).expect("STATS");
+        let of = |name: &str| stat_counter(&stats, name).unwrap_or_else(|| panic!("no {name}"));
+        (of("ckpt_count"), of("ssd_bytes_ckpt"))
+    }
+
+    /// True while a checkpoint runs: it has written, and is not counted yet.
+    fn is_running(&mut self) -> bool {
+        let now = self.read();
+        if now.0 != self.last.0 {
+            self.last = now;
+        }
+        checkpoint_running(self.last, now)
+    }
+
+    /// Reads the counters until `seen` is true, or `CKPT_WAIT` is over (false).
+    fn wait_until(&mut self, seen: fn(&mut CkptWatch) -> bool) -> bool {
+        let deadline = Instant::now() + CKPT_WAIT;
+        while !seen(self) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Waits for a checkpoint, then up to 6 ms more so that the stop is not always at
+    /// its first write. When it is over by then, tries the next one with half the
+    /// wait. Returns the counters just before the stop.
+    fn wait_inside(&mut self, rng: &mut Rng) -> (u64, u64) {
+        let mut sample = self.last;
+        for n in 0..CKPT_TRIES {
+            let seen = self.wait_until(CkptWatch::is_running);
+            thread::sleep(Duration::from_micros(rng.below(6_000) >> n));
+            sample = self.read();
+            if !seen || checkpoint_running(self.last, sample) {
+                break;
+            }
+            if n + 1 < CKPT_TRIES {
+                self.last = sample;
+            }
+        }
+        sample
+    }
+}
+
 /// The kill test: rounds of write load, stop the server (`stop`), start it
-/// again, wait for it, read every key.
+/// again, wait for it, read every key. The servers run with `CKPT_FLAGS`.
+///
+/// A round of `delay_ms` alone is shorter than the time to a checkpoint: one MiB of
+/// D0 takes about 220 ms (a sync for every 32 commands), and the checkpoint then runs
+/// for 6 to 10 ms, a few in a hundred of the time. So every second round lasts until a
+/// checkpoint is seen running, and the stop comes within its few milliseconds
+/// (`CkptWatch::wait_inside`); one round in four lasts until a checkpoint is over, and `delay_ms` more.
 fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
     let dir = TestDir::new(name);
     let seed = cfg.seed;
     format_store_for_test(dir.path(), &cfg.shard_gb, false);
     let mut model = Model::new(cfg.keys);
-    let mut server = Server::start(dir.path(), &[]);
+    let mut server = Server::start(dir.path(), &CKPT_FLAGS);
     let mut client = server.ready_client();
+    // `ckpt_count` of the server of each round, read just before it is stopped.
+    // A server restarts with 0, so the rounds are summed.
+    let mut ckpt_total = 0u64;
+    // Rounds stopped while a checkpoint ran.
+    let mut during_ckpt = 0u32;
     for round in 0..cfg.rounds {
         let ctx = format!("seed {seed}, {stop:?} round {round}");
         if round > 0 && round % cfg.format_every == 0 {
@@ -1446,9 +1580,16 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
             server.kill9();
             format_store_for_test(dir.path(), &cfg.shard_gb, true);
             model.reset();
-            server = Server::start(dir.path(), &[]);
+            server = Server::start(dir.path(), &CKPT_FLAGS);
             client = server.ready_client();
         }
+        let inside = round % 2 == 1;
+        let budget = cfg.bytes_per_round
+            + if inside {
+                (CKPT_TRIES as usize) << 20
+            } else {
+                0
+            };
         let mut rng = Rng(mix(seed ^ u64::from(round)));
         let delay = rng.below(cfg.delay_ms.end() - cfg.delay_ms.start() + 1) + cfg.delay_ms.start();
         let flag = Arc::new(AtomicBool::new(false));
@@ -1457,9 +1598,20 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
             model,
             Rng(mix(seed ^ 0x77 ^ u64::from(round))),
             flag.clone(),
-            cfg.bytes_per_round,
+            budget,
         );
-        thread::sleep(Duration::from_millis(delay));
+        let mut watch = CkptWatch::new(&server);
+        // The same last STATS answer serves both counts: a checkpoint seen before the
+        // delay may be over.
+        let sample = if inside {
+            watch.wait_inside(&mut rng)
+        } else {
+            if round % 4 == 2 {
+                watch.wait_until(|w| w.read().0 > 0);
+            }
+            thread::sleep(Duration::from_millis(delay));
+            watch.read()
+        };
         match stop {
             Stop::Kill => server.kill9(),
             Stop::Term => {
@@ -1472,12 +1624,14 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
                 assert!(err.trim().is_empty(), "{ctx}: stderr after SIGTERM: {err}");
             }
         }
+        ckpt_total += sample.0;
+        during_ckpt += u32::from(checkpoint_running(watch.last, sample));
         flag.store(true, Ordering::Relaxed);
         model = writer
             .join()
             .unwrap_or_else(|_| panic!("{ctx}: the writer panicked"));
         // The next server opens the store at once.
-        server = Server::start(dir.path(), &[]);
+        server = Server::start(dir.path(), &CKPT_FLAGS);
         client = server.ready_client();
         verify(&mut model, &mut client, &ctx);
     }
@@ -1488,8 +1642,16 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
         model.acked,
         cfg.rounds
     );
+    // Acceptance 4: a run in which no checkpoint ran proves nothing about them.
+    assert!(
+        ckpt_total > 0 && during_ckpt > 0,
+        "seed {seed}: {ckpt_total} checkpoints ran in {} rounds with {CKPT_FLAGS:?}, \
+         {during_ckpt} rounds were stopped during one",
+        cfg.rounds
+    );
     println!(
-        "{name}: {} writes answered in {} rounds, seed {seed}",
+        "{name}: {} writes answered in {} rounds, seed {seed}, ckpt_count summed {ckpt_total}, \
+         {during_ckpt} rounds stopped during a checkpoint",
         model.acked, cfg.rounds
     );
 }

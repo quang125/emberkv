@@ -10,8 +10,8 @@
 //!   segment that has no image is read from the disk (`cold_range`);
 //! - INV-8: no two slots point at records of the same (group, key);
 //! - INV-9: a hot copy points back to a valid SSD original;
-//! - INV-11: along the D0 chain, LSNs go up by 1 and epochs never go down, up to
-//!   the last LSN given out; `durable_lsn < next_lsn`; the segment after the
+//! - INV-11: along the D0 chain, from `Shard::d0_base` on, LSNs go up by 1 and
+//!   epochs never go down, up to the last LSN given out; `durable_lsn < next_lsn`; the segment after the
 //!   open one is `Reserved`, and no segment of the chain is free;
 //! - INV-15: the RAM segments in use and the images of D0 and C segments, counted
 //!   from the segment table, are each in exactly one place (open, closing, being
@@ -34,12 +34,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::{DiskView, Phase};
 use crate::commit::D0Log;
-use crate::consts::{BLOCK, KEY_MAX, KEY_MIN, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX};
+use crate::consts::{
+    BLOCK, KEY_MAX, KEY_MIN, NONE_U32, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX,
+};
 use crate::cstream::C_STREAMS;
 use crate::io::IoPurpose;
 use crate::ops::{key_hash_of, lock_key, Pending, Verify, WriteDur};
 use crate::record::{decode, decode_seg_header, encoded_len, RecordCrc, RecordRef};
-use crate::segtab::{cold_range, decode_cold, ssd_offset, SegMeta, SegState};
+use crate::segtab::{cold_range, decode_cold, ssd_offset, SegMeta, SegState, SegTab};
 use crate::shard::Shard;
 use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Slot, Stream};
 
@@ -132,6 +134,7 @@ fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String>
     check_reserves(shard)?;
     if let Some(d0) = &shard.d0 {
         check_waiting_writes(shard, d0)?;
+        check_install_mark(shard, d0)?;
         check_chain(shard, d0, disk, depth)?;
     }
     check_slots(shard, disk, depth)?;
@@ -166,13 +169,19 @@ fn check_pending_slots(shard: &Shard) -> Result<(), String> {
 }
 
 /// INV-16: every SSD segment in use was taken while the free segments were
-/// above the reserve of its stream, and that of a cache stream is at least
-/// `RESERVE_CACHE`, which is constant until stage 6.
+/// above the reserve of its stream, and that of a cache stream is at least the
+/// lowest `RESERVE_CACHE` this store can have: the level itself moves with the
+/// index and with the segments in use. An entry rebuilt when the store was opened
+/// was allocated in an earlier run and says nothing.
 fn check_reserves(shard: &Shard) -> Result<(), String> {
+    let level = SegTab::lowest_reserve_cache(shard.index.main_pages());
     for seg in shard.segs.ssd_ids_in_use() {
         let Some(meta) = shard.segs.meta(seg) else {
             continue;
         };
+        if meta.free_at_alloc == NONE_U32 {
+            continue;
+        }
         if meta.free_at_alloc <= meta.reserve_at_alloc {
             return Err(format!(
                 "INV-16: segment {} of stream {:?} was allocated with {} free, its reserve is {}",
@@ -181,7 +190,6 @@ fn check_reserves(shard: &Shard) -> Result<(), String> {
         }
         // A stream that took a segment below its own level passes the check
         // above when the lower level was the one recorded.
-        let level = shard.segs.reserve_cache();
         if matches!(meta.stream, Stream::C(_)) && meta.reserve_at_alloc < level {
             return Err(format!(
                 "INV-16: segment {} of stream {:?} was allocated with a reserve of {}, below {level}",
@@ -245,6 +253,78 @@ fn check_waiting_writes(shard: &Shard, d0: &D0Log) -> Result<(), String> {
     Ok(())
 }
 
+/// INV-11: `ckpt_lsn <= install_mark <= durable_lsn < next_lsn`, plus the
+/// consistency of `installed` and `uninstalled` (`architecture.md` section 12.2).
+/// Catches a frozen mark (with nothing in flight, `uninstalled` and `installed`
+/// must be empty and `install_mark == next_lsn - 1`) and a mark advancing over
+/// a gap.
+fn check_install_mark(shard: &Shard, d0: &D0Log) -> Result<(), String> {
+    let (ckpt, mark, durable, next) = (
+        shard.ckpt_lsn,
+        shard.install.mark(),
+        d0.durable_lsn(),
+        d0.next_lsn(),
+    );
+    if !(ckpt <= mark && mark <= durable && durable < next) {
+        return Err(format!(
+            "INV-11: ckpt_lsn {ckpt}, install_mark {mark}, durable_lsn {durable}, next_lsn {next}"
+        ));
+    }
+    let installed = shard.install.installed();
+    if let Some(&bad) = installed.iter().find(|&&lsn| lsn <= mark || lsn > durable) {
+        return Err(format!(
+            "INV-11: installed LSN {bad} is outside ({mark}, {durable}]"
+        ));
+    }
+    let uninstalled = shard.install.uninstalled();
+    if let Some((&min_lsn, _)) = uninstalled.first_key_value() {
+        if min_lsn != mark.saturating_add(1) {
+            return Err(format!(
+                "INV-11: smallest uninstalled LSN is {min_lsn}, expected {}",
+                mark.saturating_add(1)
+            ));
+        }
+    }
+    for (&lsn, &addr) in uninstalled {
+        if lsn <= mark || lsn >= next || installed.contains(&lsn) {
+            return Err(format!(
+                "INV-11: uninstalled LSN {lsn} inconsistent with mark {mark}, next {next}"
+            ));
+        }
+        if addr.seg().is_ram_only() {
+            return Err(format!(
+                "INV-11: uninstalled LSN {lsn} points to RAM segment {}",
+                addr.seg().0
+            ));
+        }
+    }
+    let mut waiting = BTreeMap::new();
+    let mut any_replay = false;
+    for op in shard.ops.iter() {
+        match op {
+            Pending::WriteDur(write) => {
+                waiting.insert(write.lsn, write.new_addr);
+            }
+            Pending::Replay { .. } => any_replay = true,
+            Pending::Queued(_) | Pending::GetCold { .. } => {}
+        }
+    }
+    if !any_replay && waiting != *uninstalled {
+        return Err(format!(
+            "INV-11: uninstalled table has {} entries, waiting durable writes have {}",
+            uninstalled.len(),
+            waiting.len()
+        ));
+    }
+    if waiting.is_empty() && !any_replay && (!installed.is_empty() || mark != next - 1) {
+        return Err(format!(
+            "INV-11: frozen install_mark {mark} with nothing in flight (next_lsn {next}, {} installed)",
+            installed.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Verification reads the waiting operations count as in flight.
 fn verify_reads_counted(shard: &Shard) -> usize {
     let waiting = shard.ops.iter().map(|op| match op {
@@ -259,12 +339,14 @@ fn verify_reads_counted(shard: &Shard) -> usize {
 }
 
 /// INV-11 along the D0 chain, from its first segment to the reserved one, and
-/// the part of INV-17 about the disk.
+/// the part of INV-17 about the disk. The LSNs count from `Shard::d0_base` on:
+/// the segments before it come from the table of a checkpoint, without them.
 fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> Result<(), String> {
     let reserved = d0.reserved_seg();
     let mut chain: BTreeSet<SegId> = BTreeSet::new();
     let mut seg = shard.d0_first;
     // Last LSN, lower bound on the last epoch, and `chain_seq` of the last segment.
+    let (base, base_lsn) = shard.d0_base;
     let mut last: Option<(Lsn, u32)> = None;
     let mut chain_seq: Option<u64> = None;
     while seg != reserved {
@@ -309,10 +391,15 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
             )));
         }
         check_synced(seg, meta, disk)?;
+        if seg == base {
+            last = Some((base_lsn, 0));
+        }
         // A torn record left by a crash can look whole to the quick walk, which
         // reads no CRC, and lead it astray: only the full walk can blame.
         let crc = shard.segs.record_crc();
-        let walked = if cold {
+        let walked = if last.is_none() {
+            Ok(None)
+        } else if cold {
             skip_cold(meta, last, header.epoch)
         } else {
             check_records(meta, image, crc, last, d0.durable_lsn(), depth)
@@ -345,7 +432,13 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
             ))
         }
     }
-    let end = last.map_or(0, |(lsn, _)| lsn);
+    if last.is_none() && base != reserved {
+        return Err(format!(
+            "INV-11: D0 segment {}, where the LSNs start, is not in the chain",
+            base.0
+        ));
+    }
+    let end = last.map_or(base_lsn, |(lsn, _)| lsn);
     if end + 1 != d0.next_lsn() {
         return Err(format!(
             "INV-11: the chain ends at LSN {end}, next_lsn is {}",
@@ -2202,6 +2295,66 @@ mod cold_tests {
         let mut rig = cold_rig();
         let meta = rig.shard.segs.meta_mut(SegId(0)).expect("in use");
         meta.durable = meta.fill - 1;
+        assert_both(&rig, "INV-11");
+    }
+
+    // T-6.1 acceptance 7: ckpt_lsn <= install_mark <= durable_lsn < next_lsn.
+    #[test]
+    fn install_mark_ordering_is_inv_11() {
+        // ckpt_lsn > install_mark
+        let mut rig = cold_rig();
+        rig.shard.ckpt_lsn = rig.shard.install_mark() + 1;
+        assert_both(&rig, "INV-11");
+
+        // install_mark > durable_lsn
+        let mut rig = cold_rig();
+        let d0 = rig.shard.d0.as_ref().expect("d0");
+        rig.shard.install.mark_installed(d0.durable_lsn() + 1);
+        assert_both(&rig, "INV-11");
+
+        // frozen mark with nothing in flight
+        let mut rig = cold_rig();
+        let prev = rig.shard.install_mark() - 1;
+        rig.shard.install.reset(prev);
+        assert_both(&rig, "INV-11");
+    }
+
+    #[test]
+    fn uninstalled_gap_and_wrong_address_are_inv_11() {
+        // Mark advances over a gap (uninstalled min != mark + 1).
+        let mut rig = cold_rig();
+        rig.send(dput(b"g1", b"1", 0));
+        let (lsn, addr) = rig
+            .shard
+            .uninstalled_lsns()
+            .first_key_value()
+            .map(|(&l, &a)| (l, a))
+            .expect("waiting");
+        rig.shard.install.reset(lsn - 1);
+        rig.shard.install.issue(lsn + 1, addr);
+        assert_both(&rig, "INV-11");
+
+        // Wrong address in uninstalled (RAM segment).
+        let mut rig = cold_rig();
+        rig.send(dput(b"bad", b"1", 0));
+        let lsn = *rig.shard.uninstalled_lsns().keys().next().expect("waiting");
+        let ram_addr = Addr::new(SegId(crate::consts::RAM_SEG_BASE), SEG_HDR).expect("ram addr");
+        rig.shard.install.reset(lsn - 1);
+        rig.shard.install.issue(lsn, ram_addr);
+        assert_both(&rig, "INV-11");
+
+        // Wrong D0 address in uninstalled (doesn't match WriteDur.new_addr).
+        let mut rig = cold_rig();
+        rig.send(dput(b"bad2", b"1", 0));
+        let (lsn, addr) = rig
+            .shard
+            .uninstalled_lsns()
+            .first_key_value()
+            .map(|(&l, &a)| (l, a))
+            .expect("waiting");
+        let other = Addr::new(addr.seg(), addr.offset() + 8).expect("other addr");
+        rig.shard.install.reset(lsn - 1);
+        rig.shard.install.issue(lsn, other);
         assert_both(&rig, "INV-11");
     }
 

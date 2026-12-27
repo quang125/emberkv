@@ -49,15 +49,26 @@ fn cold_read_is_not_the_default_scenario_any_more() {
 // Taken again with T-5.4, which adds the STATS lines `cseg_freed_evicted` and
 // `cseg_reinsert_bytes`. Without these two lines STATS gives the digests of T-5.3 for all
 // six: the new level of the cache streams and eviction change nothing in them.
+//
+// Taken again with T-6.2, which adds the STATS lines `ckpt_count` and `ckpt_aborted` and
+// raises every reserve by 4, because a checkpoint needs at least two segments. The code of
+// T-6.2 part A with these two lines gives the same digests for four of the six. `durable-basic`
+// 1 and 42 are stores of 24 segments, which refuse durable PUTs sooner; that code with the
+// lines and with 2 for the segments of a checkpoint gives the digests below for all six.
+// No checkpoint starts in them.
+//
+// Taken again with T-6.3, which adds the STATS lines `recover_ckpt_us`,
+// `recover_replay_us` and `recover_total_us`. Without these three lines STATS gives the
+// digests of T-6.2 for all six.
 #[test]
 fn the_digests_of_the_older_scenarios_do_not_change() {
     let golden: [(&str, u64, u32, u64, u64); 6] = [
-        ("durable-basic", 0, 0x904c_23ce, 7360, 7003),
-        ("durable-basic", 1, 0x76b4_f779, 2191, 1833),
-        ("durable-basic", 42, 0x4230_2d83, 1919, 1762),
-        ("cache-ram", 0, 0xf358_83ed, 0, 0),
-        ("cache-ram", 1, 0xefcc_bf90, 0, 0),
-        ("cache-ram", 42, 0xe16a_ea8b, 0, 0),
+        ("durable-basic", 0, 0x4725_0faa, 7360, 7003),
+        ("durable-basic", 1, 0x319e_3a35, 1462, 1104),
+        ("durable-basic", 42, 0xd40e_8964, 1273, 1116),
+        ("cache-ram", 0, 0x7d43_21b6, 0, 0),
+        ("cache-ram", 1, 0x2079_ba4d, 0, 0),
+        ("cache-ram", 42, 0xec96_18b1, 0, 0),
     ];
     for (name, seed, digest, puts, after_reopen) in golden {
         let sc = scenario(name).expect("exists");

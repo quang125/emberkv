@@ -13,7 +13,7 @@ use emberkv_core::types::{Lsn, SegId, Stream, Time};
 use emberkv_sim::disk::{CrashProfile, SimDisk, WriteToken};
 use emberkv_sim::rng::Rng;
 
-const SSD_SEGS: u32 = 16;
+const SSD_SEGS: u32 = 20;
 const EPOCH: u32 = 3;
 const NOW: Time = Time {
     mono_ns: 0,

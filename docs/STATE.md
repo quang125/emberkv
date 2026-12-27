@@ -6,25 +6,25 @@ This file is the only place that records "where we are". The agent edits it on t
 
 | Item | Value |
 |---|---|
-| Open stage | 5 |
+| Open stage | 6 |
 | Closed stage | 5 |
 
 The "Open stage" cell holds the number of the stage just closed until the next stage is opened. The "Closed stage" cell holds the number of the most recently closed stage. When the two cells are equal, no stage is open. The spec status of a stage is on the first line of `docs/stages/stage-N.md`.
 
 ## Tasks of the open stage
 
-Status: `TODO`, `DOING`, `REVIEW`, `DONE`, and `SPLIT` for a task that has been split into other tasks. At any moment only one task is `DOING`; the only exception is a task that a review has just sent back.
+Status: `TODO`, `DOING`, `REVIEW`, `DONE`, and `SPLIT` for a task that has been split into other tasks. At any moment only one task is `DOING`; the exceptions are a task that a review has just sent back and, from stage 6, tasks whose parts the stage spec lets run in parallel.
 
 The table records no hashes. Look up the commit of a task with `git log --oneline --grep='^T-N.x:'`.
 
 | Task | Status | Notes |
 |---|---|---|
-| T-5.1 | DONE | PASS at review 1; findings fixed |
-| T-5.2 | DONE | PASS at review 1; findings fixed |
-| T-5.3 | DONE | PASS at review 1; findings fixed |
-| T-5.4 | DONE | PASS at review 1; test added; reserve of D-28 |
-| T-5.5 | DONE | BLOCK at review 1, fixed; no defect at review 2; read-fault rule of D-30 |
-| T-5.6 | DONE | review not required; H2 and H3 not measured, no public trace on this machine |
+| T-6.1 | DONE | review not required |
+| T-6.2 | DONE | PASS at review 1 of part B; test added; findings 4 and 5 go with T-6.3; merged together with T-6.3, part B |
+| T-6.3 | DONE | part A: BLOCK at review 1, fixed; part B: BLOCK at review 1, fixed (a blank first read, two weak tests) |
+| T-6.4 | DOING | written on `task/T-6.4`: BLOCK at review 1, fixed there; not merged, last gates and a reading of the diff are open |
+| T-6.5 | DOING | part A merged: BLOCK at reviews 1 and 2, fixed; part B after T-6.4. `aims_missed` must stay low there |
+| T-6.6 | DOING | part A merged |
 
 ## Open bugs
 
@@ -51,4 +51,4 @@ The agent writes here when the documents are missing something or contradict eac
 | Kind | Next number |
 |---|---|
 | BUG | 4 |
-| D | 31 |
+| D | 36 |

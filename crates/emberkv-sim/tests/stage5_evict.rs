@@ -20,7 +20,7 @@ const HASH_SEED: u64 = 0x5E5E;
 /// Store time when a store is opened.
 const START_S: u32 = 1_000;
 /// The level at which the cache streams stop (D-28).
-const RESERVE_CACHE: u32 = 14;
+const RESERVE_CACHE: u32 = 18;
 
 /// Durable keys written before anything else.
 const DURABLE: u32 = 5;
@@ -249,9 +249,9 @@ fn ten_times_the_ssd_in_cache_data() {
         assert!(s.cseg_reinsert_bytes <= most, "{s:?}");
         // D0 needs one or two of the segments; the cache streams take none below.
         assert!(fewest >= RESERVE_CACHE - 1, "{fewest} free");
-        // Eviction keeps up: what is short of LOW_WATER is not written yet, or open.
+        // Eviction keeps up: what is short of LOW_WATER (30) is not written yet, or open.
         let c = written(&h).len();
-        assert!(h.machine.segtab().ssd_free() > 26 || c == 0, "{c} written");
+        assert!(h.machine.segtab().ssd_free() > 30 || c == 0, "{c} written");
         for i in n - 6_000..n {
             get_cache(&mut h, i);
         }
