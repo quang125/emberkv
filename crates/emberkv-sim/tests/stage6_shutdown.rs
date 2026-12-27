@@ -422,6 +422,18 @@ fn fallback_to_clean_copy_replays_newer_durable_writes_in_either_segment() {
 }
 
 fn edit_checkpoint_entry(disk: &mut SimDisk, kind: u8, edit: impl FnOnce(&mut [u8])) {
+    let mut edit = Some(edit);
+    edit_checkpoint_entry_where(disk, kind, |body| {
+        edit.take().unwrap()(body);
+        true
+    });
+}
+
+fn edit_checkpoint_entry_where(
+    disk: &mut SimDisk,
+    kind: u8,
+    mut edit: impl FnMut(&mut [u8]) -> bool,
+) {
     let seg = chosen(disk).ckpt_first_seg.unwrap();
     let offset = ssd_offset(seg, 0);
     let mut bytes = disk.read(offset, SEG_SIZE);
@@ -429,8 +441,7 @@ fn edit_checkpoint_entry(disk: &mut SimDisk, kind: u8, edit: impl FnOnce(&mut [u
     loop {
         let len = u32::from_le_bytes(bytes[entry + 4..entry + 8].try_into().unwrap()) as usize;
         let end = entry + 16 + len;
-        if bytes[entry] == kind {
-            edit(&mut bytes[entry + 16..end]);
+        if bytes[entry] == kind && edit(&mut bytes[entry + 16..end]) {
             let mut crc = Crc32c::new();
             crc.update(&bytes[entry..entry + 12]);
             crc.update(&bytes[entry + 16..end]);
@@ -601,4 +612,255 @@ fn expired_cache_is_hidden_and_reclaimed_only_after_ready() {
         request(&mut h, get(Class::Cache, b"ssd")),
         Response::Value(b"on disk".to_vec())
     );
+}
+
+#[test]
+fn review_foreign_copy_cannot_confirm_clean() {
+    let mut h = open(stop(populated()));
+    put_ok(&mut h, Class::Cache, b"second", b"run", 0);
+    let mut other = chosen(&h.disk);
+    let at = superblock_offset(other.sb_seq);
+    other.sb_seq -= 2;
+    other.epoch -= 1;
+    other.store_id[0] ^= 1;
+    let mut bytes = [0; SB_SIZE as usize];
+    emberkv_core::superblock::encode_superblock(&other, &mut bytes);
+    let mut disk = h.crash(&mut Rng::new(0), &LOSE_ALL);
+    disk.poke(at, &bytes);
+    assert!(chosen(&disk).clean);
+    let mut h = open(disk);
+    assert!(cache_segments(&h).is_empty());
+    assert_eq!(
+        request(&mut h, get(Class::Cache, b"ssd")),
+        Response::NotFound
+    );
+    assert_eq!(
+        request(&mut h, get(Class::Durable, b"durable")),
+        Response::Value(b"value".to_vec())
+    );
+}
+
+#[test]
+fn review_exhausted_next_segment_sequence_cannot_panic_on_shutdown() {
+    let mut disk = stop(populated());
+    edit_checkpoint_entry(&mut disk, 4, |state| {
+        state[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+    });
+    let mut h = start(disk);
+    h.run_until_idle();
+    if h.machine.phase() == Phase::Ready {
+        shutdown(&mut h);
+        h.run_until_idle();
+    }
+    assert_eq!(h.machine.phase(), Phase::Stopped);
+    assert!(h.action_log().last().unwrap().starts_with("Fatal"));
+}
+
+#[test]
+fn review_future_checkpoint_epoch_cannot_hide_acknowledged_data() {
+    let mut h = open(stop(populated()));
+    put_ok(&mut h, Class::Durable, b"later", b"acked", 0);
+    let mut disk = h.crash(&mut Rng::new(0), &LOSE_ALL);
+    let sb = chosen(&disk);
+    let future = sb.epoch + 1;
+    edit_checkpoint_entry(&mut disk, 4, |state| {
+        state[52..56].copy_from_slice(&future.to_le_bytes());
+    });
+    let mut h = start(disk);
+    h.run_until_idle();
+    assert_eq!(h.machine.phase(), Phase::Stopped);
+    assert!(h.action_log().last().unwrap().contains("checkpoint epoch"));
+    assert!(h
+        .action_log()
+        .iter()
+        .all(|a| !a.starts_with("Write") && !a.starts_with("Trim")));
+    assert_eq!(chosen(&h.disk), sb);
+}
+
+#[test]
+fn review_cache_record_count_must_cover_restored_slots() {
+    let mut disk = stop(populated());
+    edit_checkpoint_entry(&mut disk, 3, |table| {
+        let e = table
+            .as_chunks_mut::<32>()
+            .0
+            .iter_mut()
+            .find(|e| e[5] == Stream::C(7).code())
+            .unwrap();
+        e[12..16].fill(0);
+    });
+    let mut h = open(disk);
+    assert!(cache_segments(&h).is_empty());
+    assert_eq!(
+        request(&mut h, get(Class::Cache, b"ssd")),
+        Response::NotFound
+    );
+}
+
+#[test]
+fn review_duplicate_cache_sequences_cannot_be_restored() {
+    let mut disk = stop(populated());
+    edit_checkpoint_entry(&mut disk, 3, |table| {
+        let mut entries = table
+            .as_chunks_mut::<32>()
+            .0
+            .iter_mut()
+            .filter(|e| matches!(Stream::from_code(e[5]), Some(Stream::C(_))));
+        let seq = entries.next().unwrap()[24..32].to_vec();
+        entries.next().unwrap()[24..32].copy_from_slice(&seq);
+    });
+    let h = open(disk);
+    assert!(cache_segments(&h).is_empty());
+}
+
+#[test]
+fn review_cache_slot_cannot_read_across_a_segment_boundary() {
+    use emberkv_core::types::Addr;
+
+    let mut disk = stop(populated());
+    let mut target = SegId(0);
+    edit_checkpoint_entry(&mut disk, 3, |table| {
+        let row = table
+            .as_chunks_mut::<32>()
+            .0
+            .iter_mut()
+            .find(|e| e[5] == Stream::C(7).code())
+            .unwrap();
+        target = SegId(u32::from_le_bytes(row[..4].try_into().unwrap()));
+        row[8..12].copy_from_slice(&SEG_SIZE.to_le_bytes());
+    });
+    edit_checkpoint_entry_where(&mut disk, 1, |page| {
+        // formats.md section 4: the address uses bits 0..40, the span 59..61.
+        const ADDR_MASK: u64 = (1 << 40) - 1;
+        for bucket in page.as_chunks_mut::<64>().0 {
+            for word in bucket[..56].as_chunks_mut::<8>().0 {
+                let slot = u64::from_le_bytes(*word);
+                let Some(addr) = Addr::from_raw(slot & ADDR_MASK) else {
+                    continue;
+                };
+                if addr.seg() == target {
+                    let addr = Addr::new(target, SEG_SIZE - BLOCK).unwrap();
+                    let metadata = slot & !(ADDR_MASK | (3 << 59));
+                    *word = (metadata | addr.raw() | (3 << 59)).to_le_bytes();
+                    return true;
+                }
+            }
+        }
+        false
+    });
+    let mut h = open(disk);
+    assert!(cache_segments(&h).is_empty());
+    assert_eq!(
+        request(&mut h, get(Class::Cache, b"ssd")),
+        Response::NotFound
+    );
+    assert_eq!(
+        request(&mut h, get(Class::Durable, b"durable")),
+        Response::Value(b"value".to_vec())
+    );
+}
+
+#[test]
+fn review_replay_chain_sequence_cannot_overflow() {
+    use emberkv_core::record::encode_seg_header;
+
+    let mut disk = stop(populated());
+    let mut replay = SegId(0);
+    edit_checkpoint_entry(&mut disk, 4, |state| {
+        replay = SegId(u32::from_le_bytes(state[24..28].try_into().unwrap()));
+        state[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+    });
+    let at = ssd_offset(replay, 0);
+    let mut bytes = disk.read(at, SEG_HDR);
+    let mut header = decode_seg_header(&bytes).unwrap();
+    assert!(header.next_seg.is_some());
+    header.chain_seq = u64::MAX;
+    encode_seg_header(&header, &mut bytes);
+    disk.poke(at, &bytes);
+
+    let mut h = start(disk);
+    h.run_until_idle();
+    assert_eq!(h.machine.phase(), Phase::Stopped);
+    assert!(h.action_log().last().unwrap().starts_with("Fatal"));
+}
+
+#[test]
+fn review_replay_lsn_cannot_overflow() {
+    use emberkv_core::record::{encode, RecordCrc, RecordSpec};
+    use emberkv_core::superblock::encode_superblock;
+
+    let mut disk = stop(populated());
+    let mut sb = chosen(&disk);
+    sb.ckpt_lsn = u64::MAX - 1;
+    let mut replay_at = 0;
+    edit_checkpoint_entry(&mut disk, 4, |state| {
+        state[..8].copy_from_slice(&sb.ckpt_lsn.to_le_bytes());
+        state[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        let seg = SegId(u32::from_le_bytes(state[24..28].try_into().unwrap()));
+        let off = u32::from_le_bytes(state[28..32].try_into().unwrap());
+        replay_at = ssd_offset(seg, off);
+    });
+    let mut bytes = [0; SB_SIZE as usize];
+    encode_superblock(&sb, &mut bytes);
+    disk.poke(superblock_offset(sb.sb_seq), &bytes);
+    let crc = RecordCrc::new(u64::from_le_bytes(sb.store_id[..8].try_into().unwrap()));
+    let len = encode(
+        &RecordSpec {
+            class: Class::Durable,
+            key: b"last",
+            value: b"value",
+            lsn: u64::MAX,
+            epoch: sb.epoch,
+            expire_at: 0,
+            tombstone: false,
+            home: None,
+        },
+        &crc,
+        &mut bytes,
+    );
+    disk.poke(replay_at, &bytes[..len as usize]);
+
+    let mut h = start(disk);
+    h.run_until_idle();
+    assert_eq!(h.machine.phase(), Phase::Stopped);
+    assert!(h.action_log().last().unwrap().starts_with("Fatal"));
+}
+
+#[test]
+fn review_checkpoint_index_must_fit_on_disk_before_allocation() {
+    use emberkv_core::superblock::{decode_superblock, encode_superblock};
+
+    let mut disk = stop(populated());
+    // A 64 MiB bucket array can't have a checkpoint on a 64 MiB data area.
+    for offset in [0, SB_SIZE] {
+        let mut bytes: [u8; SB_SIZE as usize] =
+            disk.read(offset, SB_SIZE as u32).try_into().unwrap();
+        let mut sb = decode_superblock(&bytes).unwrap();
+        sb.nbuckets = 1_048_576;
+        encode_superblock(&sb, &mut bytes);
+        disk.poke(offset, &bytes);
+    }
+    let mut h = start(disk);
+    assert!(h.step());
+    assert!(h.step());
+    assert_eq!(h.machine.phase(), Phase::Stopped);
+    assert!(h.action_log().last().unwrap().contains("cannot fit"));
+}
+
+#[test]
+fn review_conflicting_bucket_counts_stop_before_allocating_without_checkpoint() {
+    use emberkv_core::superblock::encode_superblock;
+
+    let mut disk = new_disk();
+    let mut sb = chosen(&disk);
+    assert!(sb.ckpt_first_seg.is_none());
+    sb.nbuckets = 1_048_576;
+    let mut bytes = [0; SB_SIZE as usize];
+    encode_superblock(&sb, &mut bytes);
+    disk.poke(superblock_offset(sb.sb_seq), &bytes);
+    let mut h = start(disk);
+    assert!(h.step());
+    assert!(h.step());
+    assert_eq!(h.machine.phase(), Phase::Stopped);
+    assert!(h.action_log().last().unwrap().contains("index size"));
 }

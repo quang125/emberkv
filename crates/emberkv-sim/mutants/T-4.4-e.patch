@@ -87,10 +87,10 @@ diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recove
 -                    Seen::Damaged if !r.reread => return self.read_again(replay, SEG_HDR, out),
 +                    Seen::Damaged if false => return self.read_again(replay, SEG_HDR, out),
                      Seen::Accepted(_) => {}
-                     _ if first && r.sb.ckpt_first_seg.is_none() => {}
-                     _ => return self.leave_chain(replay, now, out),
+                     Seen::EpochConflict => {
+                         return self.checkpoint_epoch_conflict(replay, SEG_HDR, out);
 @@ -738,7 +738,7 @@
-                     r.want += 1;
+                     r.want = next_lsn;
                      r.prev_epoch = epoch;
                  }
 -                Seen::Damaged if !r.reread => {
