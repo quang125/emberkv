@@ -9,6 +9,7 @@
 
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -43,6 +44,10 @@ pub const SB_PAIR_LEN: usize = 2 * SB_SIZE as usize;
 pub const SHARD_PREFIX: &str = "shard-";
 pub const SHARD_SUFFIX: &str = ".dat";
 
+/// Three decimal digits in each file name, starting at 000
+/// (`docs/formats.md` section 8).
+pub const MAX_SHARDS: u16 = 1000;
+
 /// Path of the file of shard `shard_id`: `shard-000.dat`.
 pub fn shard_path(dir: &Path, shard_id: u16) -> PathBuf {
     dir.join(shard_name(shard_id))
@@ -53,30 +58,31 @@ pub fn shard_name(shard_id: u16) -> String {
     format!("{SHARD_PREFIX}{shard_id:03}{SHARD_SUFFIX}")
 }
 
-/// What opening a shard directory hands to the driver: the locked file, the
-/// configuration of the shard and the `HELLO` answer, all taken from the
-/// superblock.
+/// What opening a shard directory hands to the driver of one shard: the locked
+/// file, the configuration of the shard and the `HELLO` answer, all taken from
+/// the superblock.
 #[derive(Debug)]
-pub struct OpenedStore {
+pub struct OpenedShard {
     pub file: File,
     pub cfg: ShardConfig,
     pub hello: Hello,
 }
 
-/// The names of the `shard-*.dat` files in `dir`, sorted.
-pub fn list_shard_files(dir: &Path) -> Result<Vec<String>, String> {
+/// The paths of the `shard-*.dat` files in `dir`, sorted, names that are not
+/// UTF-8 included.
+pub fn list_shard_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-    let mut names = Vec::new();
+    let mut paths = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
         let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if name.starts_with(SHARD_PREFIX) && name.ends_with(SHARD_SUFFIX) {
-            names.push(name.to_string());
+        let bytes = name.as_bytes();
+        if bytes.starts_with(SHARD_PREFIX.as_bytes()) && bytes.ends_with(SHARD_SUFFIX.as_bytes()) {
+            paths.push(entry.path());
         }
     }
-    names.sort();
-    Ok(names)
+    paths.sort();
+    Ok(paths)
 }
 
 /// True when both handles refer to the same file (same device and inode).
@@ -113,14 +119,14 @@ pub fn read_if_same(file: &File, path: &Path) -> Result<Option<[u8; SB_PAIR_LEN]
         .map_err(|e| format!("cannot read the superblocks of {}: {e}", path.display()))
 }
 
-/// Opens, locks and checks the store in `dir`. The exclusive lock stays with
-/// the returned `File`.
+/// Opens, locks and checks every shard of the store in `dir`; the result is in
+/// `shard_id` order. Each exclusive lock stays with the `File` returned.
 pub fn open_store(
     dir: &Path,
     ram_gb: f64,
     allow_buffered: bool,
     no_ttl_classes: bool,
-) -> Result<OpenedStore, String> {
+) -> Result<Vec<OpenedShard>, String> {
     open_store_until(
         dir,
         ram_gb,
@@ -130,24 +136,52 @@ pub fn open_store(
     )
 }
 
-/// Like [`open_store`], giving up on a busy lock at `deadline`.
+/// Like [`open_store`], giving up on a busy lock at `deadline`. The whole store
+/// is checked before anything is returned; an error releases every lock.
 pub fn open_store_until(
     dir: &Path,
     ram_gb: f64,
     allow_buffered: bool,
     no_ttl_classes: bool,
     deadline: Instant,
-) -> Result<OpenedStore, String> {
-    let names = list_shard_files(dir)?;
-    let Some(name) = names.first() else {
+) -> Result<Vec<OpenedShard>, String> {
+    let paths = list_shard_files(dir)?;
+    if paths.is_empty() {
         return Err(format!(
             "{} holds no store (no {SHARD_PREFIX}*{SHARD_SUFFIX} file); run `emberkv-server format` first",
             dir.display()
         ));
-    };
-    let path = dir.join(name);
-    let (file, head) = lock_and_read(&path, allow_buffered, deadline)?;
-    check_store(ram_gb, no_ttl_classes, &names, &path, name, file, &head)
+    }
+    if paths.len() > usize::from(MAX_SHARDS) {
+        return Err(format!("too many shard files: {}", paths.len()));
+    }
+    let nshards = paths.len() as u16;
+    // `as` saturates for a float, and NaN cannot get here.
+    let total = (ram_gb * GIB / f64::from(SEG_SIZE)).floor() as u64;
+    let ram_segs = u32::try_from(total / u64::from(nshards)).unwrap_or(u32::MAX);
+    let mut shards = Vec::with_capacity(paths.len());
+    let mut identity = None;
+    for (id, path) in (0..nshards).zip(paths) {
+        let (file, head) = lock_and_read(&path, allow_buffered, deadline)?;
+        let sb = check_shard(&path, &file, &head, id, nshards)?;
+        let (store_id, seed) = *identity.get_or_insert((sb.store_id, sb.hash_seed));
+        if sb.store_id != store_id {
+            return Err(format!("{}: store_id differs from shard 0", path.display()));
+        }
+        if sb.hash_seed != seed {
+            return Err(format!(
+                "{}: hash_seed differs from shard 0",
+                path.display()
+            ));
+        }
+        shards.push(opened(file, &sb, ram_segs, no_ttl_classes));
+    }
+    if ram_segs < RAM_SEGS_MIN_SSD {
+        return Err(format!(
+            "--ram-gb {ram_gb} gives {ram_segs} RAM segments per shard, at least {RAM_SEGS_MIN_SSD} are needed"
+        ));
+    }
+    Ok(shards)
 }
 
 /// Opens `path` for the driver, takes its lock, and reads the two superblocks
@@ -199,15 +233,14 @@ fn lock_and_read(
     }
 }
 
-fn check_store(
-    ram_gb: f64,
-    no_ttl_classes: bool,
-    names: &[String],
+/// Check the selected superblock against the file and its position in the store.
+fn check_shard(
     path: &Path,
-    name: &str,
-    file: File,
+    file: &File,
     head: &[u8; SB_PAIR_LEN],
-) -> Result<OpenedStore, String> {
+    id: u16,
+    nshards: u16,
+) -> Result<Superblock, String> {
     let (copy_a, copy_b) = head.split_at(SB_SIZE as usize);
     let Some(sb) = pick_superblock(copy_a, copy_b) else {
         return Err(format!(
@@ -217,19 +250,19 @@ fn check_store(
             why_invalid(copy_b)
         ));
     };
-    if name != shard_name(sb.shard_id) {
+    if path.file_name() != Some(shard_name(sb.shard_id).as_ref()) {
         return Err(format!(
             "{}: the superblock belongs to shard {}, not to the shard the file name says",
             path.display(),
             sb.shard_id
         ));
     }
-    if usize::from(sb.nshards) != names.len() {
+    if sb.nshards != nshards {
         return Err(format!(
             "{}: the store has {} shards but the directory holds {} {SHARD_PREFIX}*{SHARD_SUFFIX} files",
             path.display(),
             sb.nshards,
-            names.len()
+            nshards
         ));
     }
     if sb.shard_id >= sb.nshards {
@@ -238,6 +271,13 @@ fn check_store(
             path.display(),
             sb.shard_id,
             sb.nshards
+        ));
+    }
+    if sb.shard_id != id {
+        return Err(format!(
+            "{}: the superblock belongs to shard {}, but the file name sorts as shard {id}",
+            path.display(),
+            sb.shard_id
         ));
     }
     let want_len = u64::from(sb.ssd_segs)
@@ -254,20 +294,7 @@ fn check_store(
             sb.ssd_segs
         ));
     }
-    // `as` saturates for a float, and NaN cannot get here.
-    let ram_segs = (ram_gb * GIB / f64::from(SEG_SIZE)).floor() as u32;
-    if ram_segs < RAM_SEGS_MIN_SSD {
-        return Err(format!(
-            "--ram-gb {ram_gb} gives {ram_segs} RAM segments, at least {RAM_SEGS_MIN_SSD} are needed"
-        ));
-    }
-    if sb.nshards != 1 {
-        return Err(format!(
-            "the store has {} shards: more than one shard is not supported yet",
-            sb.nshards
-        ));
-    }
-    Ok(opened(file, &sb, ram_segs, no_ttl_classes))
+    Ok(sb)
 }
 
 /// Why `copy` is not a superblock, without any of its content.
@@ -281,8 +308,8 @@ fn why_invalid(copy: &[u8]) -> String {
     }
 }
 
-fn opened(file: File, sb: &Superblock, ram_segs: u32, no_ttl_classes: bool) -> OpenedStore {
-    OpenedStore {
+fn opened(file: File, sb: &Superblock, ram_segs: u32, no_ttl_classes: bool) -> OpenedShard {
+    OpenedShard {
         file,
         cfg: ShardConfig {
             shard_id: sb.shard_id,

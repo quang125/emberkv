@@ -1,5 +1,5 @@
-//! The store on files: `format` creates the file of a shard, `run --dir` opens,
-//! locks and checks it (`docs/architecture.md` sections 16 and 17,
+//! The store on files: `format` creates the shard files, `run --dir` opens,
+//! locks and checks them (`docs/architecture.md` sections 16 and 17,
 //! `docs/formats.md` section 8).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -16,11 +16,12 @@ use emberkv_core::shard::Shard;
 use emberkv_core::superblock::{format, FormatConfig};
 use emberkv_core::types::Time;
 use emberkv_uring::store::{
-    in_use, list_shard_files, open_store_until as open_shard_store_until, same_file, RETRY_STEP,
+    in_use, list_shard_files, open_store_until as open_shard_store_until, same_file, MAX_SHARDS,
+    RETRY_STEP,
 };
 use emberkv_uring::{sys, Driver};
 
-pub use emberkv_uring::store::{shard_path, OpenedStore, RETRY_FOR};
+pub use emberkv_uring::store::{shard_path, OpenedShard, RETRY_FOR};
 
 use crate::{FormatArgs, StoreArgs, GIB, MIB};
 
@@ -41,8 +42,12 @@ const TEMP_SUFFIX: &str = ".tmp";
 /// File mode of every shard file `format` creates.
 const SHARD_FILE_MODE: u32 = 0o600;
 
-/// The one shard this version runs (more come in stage 8).
-const ONLY_SHARD: u16 = 0;
+pub(crate) fn check_shard_count(shards: u16) -> Result<(), String> {
+    if !(1..=MAX_SHARDS).contains(&shards) {
+        return Err(format!("--shards must be between 1 and {MAX_SHARDS}"));
+    }
+    Ok(())
+}
 
 fn temp_shard_path(dir: &Path, shard_id: u16) -> PathBuf {
     dir.join(format!(
@@ -99,54 +104,67 @@ pub(crate) fn plan_format(shard_gb: f64, max_keys: u64) -> Result<FormatPlan, St
     })
 }
 
-/// Creates the shard file in `args.dir` (`format`, steps 1 to 6 of the
-/// contract). Nothing is printed here, and nothing printed or returned ever
-/// holds the `store_id`.
+/// Creates all shard files in `args.dir`. Errors never include the store ID.
 pub fn format_store(args: &FormatArgs) -> Result<(), String> {
     format_store_with(args, Path::new(RANDOM_SOURCE), sys::now())
 }
 
 /// `format_store` with the source of random bytes and the clock given.
 fn format_store_with(args: &FormatArgs, random: &Path, now: Time) -> Result<(), String> {
+    check_shard_count(args.shards)?;
     let plan = plan_format(args.shard_gb, args.max_keys)?;
-    if args.shards != 1 {
-        return Err(format!(
-            "--shards {} is not supported yet: one shard only",
-            args.shards
-        ));
-    }
-    // The ids are drawn before any file is touched: no randomness, no store.
+    // Draw once for the whole store, before touching any files.
     let (store_id, hash_seed) = draw_ids(random)?;
 
     let dir = args.dir.as_path();
     fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // Serialize formatters before listing: a second --force must never act
+    // on a partial list left over from the first formatter's creation loop.
+    let directory = File::open(dir).map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
+    let deadline = Instant::now() + RETRY_FOR;
+    lock_until(&directory, deadline, dir)?;
     let old = list_shard_files(dir)?;
     if !old.is_empty() && !args.force {
         return Err(format!(
-            "{} already holds a store ({}); use --force to replace it",
-            dir.display(),
-            old.join(", ")
+            "{} already holds a store; use --force to replace it",
+            dir.display()
         ));
     }
     // Lock, verify and remove all old files, then drop their handles so their
-    // blocks are free before the new store is allocated.
-    lock_and_remove(dir, &old)?;
+    // blocks are free before the new store is allocated. The directory lock
+    // taken above keeps other formatters out meanwhile.
+    lock_and_remove(&old, deadline)?;
     remove_stale_temps(dir);
 
-    let temp_path = temp_shard_path(dir, ONLY_SHARD);
-    let final_path = shard_path(dir, ONLY_SHARD);
-    let cfg = FormatConfig {
-        shard_id: ONLY_SHARD,
-        nshards: 1,
-        ssd_segs: plan.ssd_segs,
-        nbuckets: plan.nbuckets,
-    };
-    format_new_file(dir, &temp_path, &final_path, &cfg, store_id, hash_seed, now)
+    let mut created: Vec<File> = Vec::with_capacity(usize::from(args.shards));
+    let result = (0..args.shards).try_for_each(|shard_id| {
+        let cfg = FormatConfig {
+            shard_id,
+            nshards: args.shards,
+            ssd_segs: plan.ssd_segs,
+            nbuckets: plan.nbuckets,
+        };
+        let temp_path = temp_shard_path(dir, shard_id);
+        let final_path = shard_path(dir, shard_id);
+        let file = format_new_file(dir, &temp_path, &final_path, &cfg, store_id, hash_seed, now)?;
+        created.push(file);
+        Ok(())
+    });
+    if result.is_err() {
+        // The locks of the files made so far are still held: remove their
+        // names, then report the original error.
+        for id in 0..created.len() {
+            let _ = fs::remove_file(shard_path(dir, id as u16));
+        }
+    }
+    result
 }
 
-/// Creates the new store under `temp_path` (mode 0600, locked), builds it,
-/// links it to `final_path`, removes `temp_path`, and syncs `dir`. On any
-/// failure, removes `temp_path` before dropping its lock.
+/// Creates one shard under `temp_path` (mode 0600, locked), builds it, links
+/// it to `final_path`, removes `temp_path`, and (for the last shard) syncs
+/// `dir`. Returns the locked file: the caller keeps it until the whole store
+/// is made. On any failure, removes `temp_path` (and `final_path` if it is
+/// this very file) before dropping the lock.
 fn format_new_file(
     dir: &Path,
     temp_path: &Path,
@@ -155,7 +173,7 @@ fn format_new_file(
     store_id: [u8; STORE_ID_LEN],
     hash_seed: u64,
     now: Time,
-) -> Result<(), String> {
+) -> Result<File, String> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -166,22 +184,23 @@ fn format_new_file(
     let built = write_store(
         &file, dir, temp_path, final_path, cfg, store_id, hash_seed, now,
     );
-    if built.is_err() {
-        // Best effort: remove the temporary file before dropping its lock.
+    if let Err(e) = built {
+        // Best effort: remove the names before dropping the lock.
         let _ = fs::remove_file(temp_path);
+        if File::open(final_path).is_ok_and(|f| same_file(&file, &f)) {
+            let _ = fs::remove_file(final_path);
+        }
+        return Err(format!("{}: {e}", final_path.display()));
     }
-    drop(file);
-    built
+    Ok(file)
 }
 
-/// Locks and checks `(dev, ino)` of every file in `names` in `dir` (retrying
-/// within `RETRY_FOR`), then removes them and closes all handles.
-fn lock_and_remove(dir: &Path, names: &[String]) -> Result<(), String> {
-    let deadline = Instant::now() + RETRY_FOR;
-    let mut to_remove: Vec<(PathBuf, Option<File>)> = Vec::new();
-    for name in names {
-        let path = dir.join(name);
-        if let Some(entry) = lock_same_file(&path, deadline)? {
+/// Locks and checks `(dev, ino)` of every file in `paths` (retrying until
+/// `deadline`), then removes them all and closes all handles.
+fn lock_and_remove(paths: &[PathBuf], deadline: Instant) -> Result<(), String> {
+    let mut to_remove: Vec<(&PathBuf, Option<File>)> = Vec::new();
+    for path in paths {
+        if let Some(entry) = lock_same_file(path, deadline)? {
             to_remove.push((path, entry));
         }
     }
@@ -268,6 +287,24 @@ fn remove_stale_temps(dir: &Path) {
             let _ = fs::remove_file(&path);
         }
         drop(file);
+    }
+}
+
+/// Takes the exclusive lock of `file`, trying again until `deadline`.
+fn lock_until(file: &File, deadline: Instant, path: &Path) -> Result<(), String> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(in_use(path));
+                }
+                thread::sleep(RETRY_STEP);
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("cannot lock {}: {e}", path.display()));
+            }
+        }
     }
 }
 
@@ -366,7 +403,7 @@ fn write_store(
 
 /// Allocates the file, carries out the actions of `superblock::format` in
 /// order, syncs the file, links it to its real name, removes the temporary
-/// name, and syncs the directory.
+/// name, and, after the last shard, syncs the directory.
 fn build_store(
     io: &mut impl StoreIo,
     cfg: &FormatConfig,
@@ -400,7 +437,10 @@ fn build_store(
     io.sync_file()?;
     io.link_file()?;
     io.remove_temp()?;
-    io.sync_dir()
+    if cfg.shard_id + 1 == cfg.nshards {
+        io.sync_dir()?;
+    }
+    Ok(())
 }
 
 /// `store_id` and `hash_seed` (D-24): two separate reads of `source`, so that
@@ -428,44 +468,57 @@ fn read_random<const N: usize>(source: &Path) -> Result<[u8; N], String> {
 // run --dir
 // ---------------------------------------------------------------------------
 
-/// Opens, locks and checks the store of `args.dir` (steps 1 to 4 of `run`).
-/// The lock stays with the returned `File`.
-pub fn open_store(args: &StoreArgs) -> Result<OpenedStore, String> {
+/// Opens all shards in ID order. Each returned file holds its own lock.
+pub fn open_store(args: &StoreArgs) -> Result<Vec<OpenedShard>, String> {
     open_store_until(args, Instant::now() + RETRY_FOR)
 }
 
 /// `open_store` that gives up on a busy lock at `deadline`.
-pub(crate) fn open_store_until(args: &StoreArgs, deadline: Instant) -> Result<OpenedStore, String> {
-    let mut store = open_shard_store_until(
+pub(crate) fn open_store_until(
+    args: &StoreArgs,
+    deadline: Instant,
+) -> Result<Vec<OpenedShard>, String> {
+    let mut shards = open_shard_store_until(
         &args.dir,
         args.ram_gb,
         args.allow_buffered,
         args.no_ttl_classes,
         deadline,
     )?;
-    if let Some(mb) = args.ckpt_d0_mb {
-        // The parser has checked that the product fits; D-34.
-        store.cfg.ckpt_d0_bytes = mb.saturating_mul(MIB);
+    for shard in &mut shards {
+        if let Some(mb) = args.ckpt_d0_mb {
+            // The parser has checked that the product fits; D-34.
+            shard.cfg.ckpt_d0_bytes = mb.saturating_mul(MIB);
+        }
+        if let Some(s) = args.ckpt_interval_s {
+            shard.cfg.ckpt_max_interval_s = s;
+        }
     }
-    if let Some(s) = args.ckpt_interval_s {
-        store.cfg.ckpt_max_interval_s = s;
-    }
-    Ok(store)
+    Ok(shards)
 }
 
 /// `run --dir`: open the store, listen, and serve until a stop signal.
-pub fn run_store(args: &StoreArgs) -> Result<(), String> {
+pub fn run_store(args: &StoreArgs) -> i32 {
+    run_store_inner(args).unwrap_or_else(|reason| crate::finish(Err(reason)))
+}
+
+fn run_store_inner(args: &StoreArgs) -> Result<i32, String> {
     let stop = sys::stop_flag().map_err(|e| format!("cannot install signal handlers: {e}"))?;
     // One time limit for the lock and the port.
     let deadline = Instant::now() + RETRY_FOR;
-    let OpenedStore { file, cfg, hello } = open_store_until(args, deadline)?;
+    let shards = open_store_until(args, deadline)?;
+    let Ok([OpenedShard { file, cfg, hello }]) = <[_; 1]>::try_from(shards) else {
+        eprintln!("emberkv-server: serving more than one shard is not supported yet");
+        return Ok(crate::EXIT_USAGE);
+    };
     let listener = bind_until(args.port, deadline)?;
     let mut driver = Driver::with_file(listener, hello, file, move |now, out| {
         Shard::open(cfg, now, out)
     })
     .map_err(|e| e.to_string())?
     .with_wall_scale(args.wall_scale);
-    driver.run(stop).map_err(|e| e.to_string())
+    driver.run(stop).map_err(|e| e.to_string())?;
+    Ok(crate::EXIT_OK)
 }
 
 /// Listens on `127.0.0.1:port`, trying again while the port is busy.
@@ -487,6 +540,7 @@ mod tests {
     use super::*;
     use emberkv_core::consts::SB_SIZE;
     use emberkv_core::superblock::decode_superblock;
+    use std::time::Duration;
 
     // `shard_path` and `read_if_same` tests live in `emberkv_uring::store`.
 
@@ -716,6 +770,52 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_shard_syncs_the_directory() {
+        let mut rec = Recorder::default();
+        for shard_id in 0..4 {
+            let cfg = FormatConfig {
+                shard_id,
+                nshards: 4,
+                ..cfg()
+            };
+            build_store(&mut rec, &cfg, ID, 1, NOW).unwrap();
+            assert_eq!(
+                rec.steps.last().unwrap(),
+                if shard_id == 3 {
+                    "sync dir"
+                } else {
+                    "remove temp"
+                }
+            );
+        }
+        assert_eq!(
+            rec.steps
+                .iter()
+                .filter(|s| s.as_str() == "sync dir")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn invalid_counts_leave_an_existing_store_untouched() {
+        let tmp = TempDir::new("bad-count");
+        let path = shard_path(&tmp.0, 0);
+        fs::write(&path, b"old").unwrap();
+        for shards in [0, 1001] {
+            let args = FormatArgs {
+                dir: tmp.0.clone(),
+                shards,
+                shard_gb: 0.01,
+                max_keys: 100,
+                force: true,
+            };
+            assert!(format_store(&args).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"old");
+        }
+    }
+
+    #[test]
     fn a_step_that_fails_stops_format_there_and_the_error_reaches_the_caller() {
         for fail_at in 0..8 {
             let mut rec = Recorder {
@@ -828,5 +928,88 @@ mod tests {
         );
         assert!(stale_locked.exists(), "locked temp file must be left alone");
         assert!(shard_path(dir, 0).exists());
+    }
+
+    fn small_args(dir: &Path, shards: u16, force: bool) -> FormatArgs {
+        FormatArgs {
+            dir: dir.to_path_buf(),
+            shards,
+            shard_gb: 0.015625,
+            max_keys: 100,
+            force,
+        }
+    }
+
+    fn rand_source(dir: &Path) -> PathBuf {
+        let source = dir.join("rand");
+        fs::write(&source, [5u8; 16]).expect("write rand");
+        source
+    }
+
+    // Contract step 4: a failure in shard k removes the shard files made
+    // before it. A locked temporary name of shard 2 (left by a live process
+    // with the same pid, so `remove_stale_temps` must keep it) makes
+    // `create_new` fail after shards 0 and 1 are linked.
+    #[test]
+    fn a_failure_in_a_later_shard_removes_the_shards_made_before_it() {
+        let tmp = TempDir::new("later-failure");
+        let source = rand_source(&tmp.0);
+        let dir = tmp.0.join("store");
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = temp_shard_path(&dir, 2);
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&blocker)
+            .unwrap();
+        held.try_lock().unwrap();
+        let err = format_store_with(&small_args(&dir, 3, false), &source, NOW);
+        assert!(err.is_err(), "shard 2 cannot be created");
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [blocker.file_name().unwrap()],
+            "left over: {names:?}"
+        );
+    }
+
+    // Contract step 2: the directory lock keeps a second formatter out.
+    #[test]
+    fn a_locked_directory_stops_format_before_it_changes_anything() {
+        let tmp = TempDir::new("dir-lock");
+        let source = rand_source(&tmp.0);
+        let dir = tmp.0.join("store");
+        fs::create_dir_all(&dir).unwrap();
+        let holder = File::open(&dir).unwrap();
+        holder.try_lock().unwrap();
+        let started = Instant::now();
+        let err = format_store_with(&small_args(&dir, 2, false), &source, NOW)
+            .expect_err("directory is locked");
+        assert!(err.contains("in use"), "{err}");
+        assert!(started.elapsed() >= RETRY_FOR - Duration::from_millis(500));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    // A non-UTF-8 `shard-*.dat` name is a shard file for `format` too.
+    #[test]
+    fn a_non_utf8_shard_name_counts_as_an_old_store() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let tmp = TempDir::new("non-utf8");
+        let source = rand_source(&tmp.0);
+        let dir = tmp.0.join("store");
+        fs::create_dir_all(&dir).unwrap();
+        let odd = dir.join(OsString::from_vec(b"shard-\xff.dat".to_vec()));
+        fs::write(&odd, b"old").unwrap();
+        let err = format_store_with(&small_args(&dir, 1, false), &source, NOW);
+        assert!(err.is_err_and(|e| e.contains("--force")));
+        assert_eq!(fs::read(&odd).unwrap(), b"old");
+        format_store_with(&small_args(&dir, 1, true), &source, NOW).unwrap();
+        assert!(!odd.exists());
     }
 }
