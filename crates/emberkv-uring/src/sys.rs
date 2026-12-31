@@ -2,8 +2,8 @@
 //! (`docs/architecture.md` sections 3 and 16).
 //!
 //! The raw clock fed to the core, the stop flag set by `SIGINT` and `SIGTERM`,
-//! opening the file of a shard with `O_DIRECT`, and allocating its space. Other
-//! crates call these instead of `libc`.
+//! opening the file of a shard with `O_DIRECT`, allocating its space, and
+//! pinning a thread to a core. Other crates call these instead of `libc`.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -162,6 +162,59 @@ pub fn allocate(file: &File, len: u64) -> io::Result<()> {
     })
 }
 
+/// Core numbers a `cpu_set_t` has room for.
+const CORE_LIMIT: usize = libc::CPU_SETSIZE as usize;
+
+/// The cores the calling thread may run on, in ascending order. Asked before
+/// any thread is pinned, these are the cores the process is allowed to use:
+/// `taskset` and a cpuset narrow the list.
+pub fn allowed_cores() -> io::Result<Vec<usize>> {
+    let mut set = no_cores();
+    // SAFETY: `set` is a live, writable `cpu_set_t` and the size passed is its
+    // own size, so the kernel writes inside it. Pid 0 is the calling thread.
+    let rc = unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(&set), &mut set) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((0..CORE_LIMIT)
+        // SAFETY: `core` is below `CPU_SETSIZE`, so the bit is inside `set`,
+        // which the call only reads.
+        .filter(|&core| unsafe { libc::CPU_ISSET(core, &set) })
+        .collect())
+}
+
+/// Lets the calling thread run on `core` only; other threads keep their cores.
+/// Fails if the process is not allowed to use `core`.
+pub fn pin_current_thread(core: usize) -> io::Result<()> {
+    if core >= CORE_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "core {core} is past the last core number {}",
+                CORE_LIMIT - 1
+            ),
+        ));
+    }
+    let mut set = no_cores();
+    // SAFETY: `core` is below `CPU_SETSIZE` (checked above), so the bit written
+    // is inside `set`.
+    unsafe { libc::CPU_SET(core, &mut set) };
+    // SAFETY: `set` is a live `cpu_set_t` that the call only reads, and the size
+    // passed is its own size. Pid 0 is the calling thread.
+    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A `cpu_set_t` without any core.
+fn no_cores() -> libc::cpu_set_t {
+    // SAFETY: `cpu_set_t` is a plain array of integers, for which all-zero bytes
+    // are a valid value: the empty set.
+    unsafe { std::mem::zeroed() }
+}
+
 /// Makes `call` again for as long as a signal interrupts it (`EINTR`).
 fn until_not_interrupted(mut call: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     loop {
@@ -268,6 +321,35 @@ mod tests {
             assert_eq!(result.err().and_then(|e| e.raw_os_error()), last);
             assert_eq!(calls, 3);
         }
+    }
+
+    #[test]
+    fn pinning_moves_only_the_calling_thread_to_an_allowed_core() {
+        let before = allowed_cores().expect("cores");
+        assert!(!before.is_empty());
+        assert!(before.windows(2).all(|w| w[0] < w[1]), "{before:?}");
+        for &core in [before.first(), before.last()].into_iter().flatten() {
+            let pinned = std::thread::spawn(move || {
+                pin_current_thread(core).expect("pin");
+                allowed_cores().expect("cores")
+            });
+            assert_eq!(pinned.join().expect("join"), [core]);
+        }
+        assert_eq!(allowed_cores().expect("cores"), before);
+    }
+
+    #[test]
+    fn pinning_to_a_core_that_cannot_be_used_is_an_error() {
+        let before = allowed_cores().expect("cores");
+        for core in [CORE_LIMIT, usize::MAX] {
+            let err = pin_current_thread(core).expect_err("no such number");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        if !before.contains(&(CORE_LIMIT - 1)) {
+            let err = pin_current_thread(CORE_LIMIT - 1).expect_err("no such core");
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        }
+        assert_eq!(allowed_cores().expect("cores"), before);
     }
 
     #[test]

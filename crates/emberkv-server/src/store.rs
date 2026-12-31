@@ -1,16 +1,17 @@
 //! The store on files: `format` creates the shard files, `run --dir` opens,
-//! locks and checks them (`docs/architecture.md` sections 16 and 17,
-//! `docs/formats.md` section 8).
+//! locks and checks them, then serves each shard on a thread of its own
+//! (`docs/architecture.md` sections 16 and 17, `docs/formats.md` section 8).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::Instant;
 
-use emberkv_core::api::{Action, IoBuf};
+use emberkv_core::api::{Action, IoBuf, Machine, ShardConfig};
 use emberkv_core::consts::{MAX_SSD_SEGS, SEG_BASE, SEG_SIZE, SLOTS_PER_BUCKET};
 use emberkv_core::shard::Shard;
 use emberkv_core::superblock::{format, FormatConfig};
@@ -498,27 +499,155 @@ pub(crate) fn open_store_until(
 }
 
 /// `run --dir`: open the store, listen, and serve until a stop signal.
+///
+/// Returns once every shard has stopped, or on an error found before any shard
+/// thread runs. An error of a running shard ends the whole process, see
+/// [`serve_shards`].
 pub fn run_store(args: &StoreArgs) -> i32 {
-    run_store_inner(args).unwrap_or_else(|reason| crate::finish(Err(reason)))
+    crate::finish(run_store_inner(args))
 }
 
-fn run_store_inner(args: &StoreArgs) -> Result<i32, String> {
+fn run_store_inner(args: &StoreArgs) -> Result<(), String> {
     let stop = sys::stop_flag().map_err(|e| format!("cannot install signal handlers: {e}"))?;
-    // One time limit for the lock and the port.
+    // One time limit for the locks and the ports.
     let deadline = Instant::now() + RETRY_FOR;
     let shards = open_store_until(args, deadline)?;
-    let Ok([OpenedShard { file, cfg, hello }]) = <[_; 1]>::try_from(shards) else {
-        eprintln!("emberkv-server: serving more than one shard is not supported yet");
-        return Ok(crate::EXIT_USAGE);
+    let ports = shard_ports(args.port, shards.len())?;
+    let cores = if args.pin {
+        let allowed = sys::allowed_cores()
+            .map_err(|e| format!("cannot list the cores this process may use: {e}"))?;
+        pin_plan(allowed, shards.len())?
+    } else {
+        vec![None; shards.len()]
     };
-    let listener = bind_until(args.port, deadline)?;
-    let mut driver = Driver::with_file(listener, hello, file, move |now, out| {
-        Shard::open(cfg, now, out)
-    })
-    .map_err(|e| e.to_string())?
-    .with_wall_scale(args.wall_scale);
-    driver.run(stop).map_err(|e| e.to_string())?;
-    Ok(crate::EXIT_OK)
+    // Every port is taken before any shard starts: opening a shard writes to
+    // its file, and a busy port must not leave a store that is half open.
+    let mut jobs = Vec::with_capacity(shards.len());
+    for ((shard, port), core) in shards.into_iter().zip(ports).zip(cores) {
+        jobs.push(ShardJob {
+            shard,
+            listener: bind_until(port, deadline)?,
+            core,
+            wall_scale: args.wall_scale,
+        });
+    }
+    serve_shards(jobs, stop, Shard::open)
+}
+
+/// The port of each shard: `base + shard_id`.
+fn shard_ports(base: u16, nshards: usize) -> Result<Vec<u16>, String> {
+    let ports: Vec<u16> = (base..=u16::MAX).take(nshards).collect();
+    if ports.len() < nshards {
+        return Err(format!(
+            "--port {base} is too high: {nshards} shards need the ports up to {}",
+            usize::from(base) + nshards - 1
+        ));
+    }
+    Ok(ports)
+}
+
+/// The core of each shard with `--pin`: shard `i` gets the `i`-th of `allowed`.
+fn pin_plan(allowed: Vec<usize>, nshards: usize) -> Result<Vec<Option<usize>>, String> {
+    if nshards > allowed.len() {
+        return Err(format!(
+            "--pin needs one core per shard: the store has {nshards} shards, this process may use {} cores",
+            allowed.len()
+        ));
+    }
+    Ok(allowed.into_iter().take(nshards).map(Some).collect())
+}
+
+/// All that the thread of one shard works with. It is moved into that thread:
+/// nothing in it is shared with another shard.
+struct ShardJob {
+    shard: OpenedShard,
+    listener: TcpListener,
+    /// The core to pin the thread to.
+    core: Option<usize>,
+    wall_scale: u32,
+}
+
+/// Runs every shard on a thread of its own until all have stopped. The threads
+/// share the `stop` flag and nothing else, and each shard boots by itself:
+/// clients of one that is ready do not wait for the others.
+///
+/// A shard that fails ends the process from its own thread, see
+/// [`end_process`]; this function does not return then.
+fn serve_shards<M: Machine>(
+    jobs: Vec<ShardJob>,
+    stop: &'static AtomicBool,
+    open: impl Fn(ShardConfig, Time, &mut Vec<Action>) -> M + Copy + Send + 'static,
+) -> Result<(), String> {
+    let mut threads = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let id = job.shard.cfg.shard_id;
+        let thread = thread::Builder::new()
+            .name(format!("shard-{id}"))
+            .spawn(move || {
+                let _guard = EndProcessOnPanic;
+                serve_shard(job, stop, open);
+            })
+            // The caller ends the process, and with it the shards already running.
+            .map_err(|e| format!("cannot start the thread of shard {id}: {e}"))?;
+        threads.push((id, thread));
+    }
+    for (id, thread) in threads {
+        thread
+            .join()
+            .map_err(|_| format!("the thread of shard {id} panicked"))?;
+    }
+    Ok(())
+}
+
+/// The life of one shard, all of it on the calling thread: the ring belongs to
+/// the thread that opens it. Returns when the shard has stopped.
+fn serve_shard<M: Machine>(
+    job: ShardJob,
+    stop: &AtomicBool,
+    open: impl FnOnce(ShardConfig, Time, &mut Vec<Action>) -> M,
+) {
+    let OpenedShard { file, cfg, hello } = job.shard;
+    let id = cfg.shard_id;
+    if let Some(core) = job.core {
+        if let Err(e) = sys::pin_current_thread(core) {
+            end_process(id, &format!("cannot pin the thread to core {core}: {e}"));
+        }
+    }
+    let opened = Driver::with_file(job.listener, hello, file, move |now, out| {
+        open(cfg, now, out)
+    });
+    let mut driver = match opened {
+        Ok(driver) => driver.with_wall_scale(job.wall_scale),
+        Err(e) => end_process(id, &e.to_string()),
+    };
+    if let Err(e) = driver.run(stop) {
+        // `driver` is still alive here, so its buffers outlive the process.
+        end_process(id, &e.to_string());
+    }
+}
+
+/// Writes why shard `id` failed to stderr and ends the process at once with
+/// [`crate::EXIT_FAILURE`]. The other shards get no graceful shutdown: for
+/// them this is a crash, which recovery handles.
+fn end_process(id: u16, reason: &str) -> ! {
+    // Not `eprintln`: a closed stderr must not turn the exit into a panic.
+    // Format first so the error reaches stderr in a single write.
+    let msg = format!("emberkv-server: shard {id}: {reason}\n");
+    let _ = io::stderr().write_all(msg.as_bytes());
+    std::process::exit(crate::EXIT_FAILURE)
+}
+
+/// Ends the process when the thread that holds it panics. Without this, one
+/// shard would be gone while the others go on serving. The panic itself has
+/// been reported on stderr by then.
+struct EndProcessOnPanic;
+
+impl Drop for EndProcessOnPanic {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            std::process::exit(crate::EXIT_FAILURE);
+        }
+    }
 }
 
 /// Listens on `127.0.0.1:port`, trying again while the port is busy.
@@ -1011,5 +1140,403 @@ mod tests {
         assert_eq!(fs::read(&odd).unwrap(), b"old");
         format_store_with(&small_args(&dir, 1, true), &source, NOW).unwrap();
         assert!(!odd.exists());
+    }
+
+    // --- T-8.2: ports, pinning, independent booting, and fatal exit ----------
+
+    #[test]
+    fn shard_ports_computes_port_base_plus_shard_id_and_rejects_overflow() {
+        assert_eq!(shard_ports(7000, 1), Ok(vec![7000]));
+        assert_eq!(shard_ports(7000, 4), Ok(vec![7000, 7001, 7002, 7003]));
+        assert_eq!(shard_ports(u16::MAX, 1), Ok(vec![u16::MAX]));
+        assert_eq!(
+            shard_ports(u16::MAX - 1, 2),
+            Ok(vec![u16::MAX - 1, u16::MAX])
+        );
+        let err = shard_ports(u16::MAX, 2).expect_err("port 65536 overflows u16");
+        assert!(err.contains("--port") && err.contains("65536"), "{err}");
+        assert!(shard_ports(u16::MAX - 2, 4).is_err());
+    }
+
+    #[test]
+    fn pin_plan_picks_first_n_allowed_cores_and_rejects_shortage() {
+        assert_eq!(pin_plan(vec![2, 5, 9], 2), Ok(vec![Some(2), Some(5)]));
+        assert_eq!(
+            pin_plan(vec![2, 5, 9], 3),
+            Ok(vec![Some(2), Some(5), Some(9)])
+        );
+        let err = pin_plan(vec![2, 5], 3).expect_err("3 shards need 3 cores");
+        assert!(
+            err.contains("--pin") && err.contains("3 shards") && err.contains("2 cores"),
+            "{err}"
+        );
+        assert!(pin_plan(vec![], 1).is_err());
+    }
+
+    /// Sends one request to `127.0.0.1:port` and returns the decoded response.
+    fn raw_call(
+        port: u16,
+        opcode: emberkv_proto::Opcode,
+        key: &[u8],
+    ) -> emberkv_proto::ResponseFrame {
+        use emberkv_core::types::Class;
+        use emberkv_proto::{encode_request, parse_response, Parsed, RequestFrame};
+        use std::net::TcpStream;
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut out = Vec::new();
+        encode_request(
+            &RequestFrame {
+                opcode,
+                class: Class::Durable,
+                req_id: 1,
+                ttl_s: 0,
+                key: key.to_vec(),
+                value: Vec::new(),
+            },
+            &mut out,
+        );
+        stream.write_all(&out).expect("write");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            if let Parsed::Frame { frame, .. } = parse_response(&buf) {
+                return frame;
+            }
+            let n = stream.read(&mut chunk).expect("read");
+            assert!(n > 0, "closed before response");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    fn test_jobs(dir: &Path, nshards: u16) -> (Vec<ShardJob>, Vec<u16>) {
+        let source = rand_source(dir);
+        let store_dir = dir.join("store");
+        format_store_with(&small_args(&store_dir, nshards, false), &source, NOW).expect("format");
+        let args = StoreArgs {
+            dir: store_dir,
+            port: 1,
+            ram_gb: f64::from(nshards * 32) / 1024.0,
+            pin: false,
+            allow_buffered: true,
+            wall_scale: 1,
+            no_ttl_classes: false,
+            ckpt_d0_mb: None,
+            ckpt_interval_s: None,
+        };
+        let shards = open_store(&args).expect("open_store");
+        let mut jobs = Vec::with_capacity(shards.len());
+        let mut ports = Vec::with_capacity(shards.len());
+        for shard in shards {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            ports.push(listener.local_addr().expect("addr").port());
+            jobs.push(ShardJob {
+                shard,
+                listener,
+                core: None,
+                wall_scale: 1,
+            });
+        }
+        (jobs, ports)
+    }
+
+    // Acceptance 1 and 5: each shard runs `open` and `Driver::run` on its own
+    // named thread, and a shard that finishes `Booting` first serves while
+    // another shard is still `Booting`.
+    #[test]
+    fn serve_shards_runs_distinct_threads_and_boots_shards_independently() {
+        use emberkv_core::api::{DiskView, Event, Phase, Response};
+        use emberkv_proto::{Opcode, Status};
+        use std::sync::atomic::Ordering;
+
+        static RELEASE_SHARD0: AtomicBool = AtomicBool::new(false);
+        RELEASE_SHARD0.store(false, Ordering::Release);
+
+        struct BootProbe {
+            shard_id: u16,
+            open_thread: thread::ThreadId,
+            open_name: String,
+            phase: Phase,
+        }
+
+        impl BootProbe {
+            fn open(cfg: ShardConfig, now: Time, out: &mut Vec<Action>) -> Self {
+                let phase = if cfg.shard_id == 0 {
+                    out.push(Action::WakeAt {
+                        mono_ns: now.mono_ns.saturating_add(5_000_000),
+                    });
+                    Phase::Booting
+                } else {
+                    Phase::Ready
+                };
+                BootProbe {
+                    shard_id: cfg.shard_id,
+                    open_thread: thread::current().id(),
+                    open_name: thread::current().name().unwrap_or("").to_string(),
+                    phase,
+                }
+            }
+        }
+
+        impl Machine for BootProbe {
+            fn handle(&mut self, _now: Time, ev: Event, out: &mut Vec<Action>) {
+                match ev {
+                    Event::Shutdown => {
+                        self.phase = Phase::Stopped;
+                        out.push(Action::Stopped);
+                    }
+                    Event::Request { conn, req_id, .. } => {
+                        let resp = if self.phase == Phase::Booting {
+                            Response::ErrNotReady
+                        } else {
+                            let same = thread::current().id() == self.open_thread;
+                            Response::Value(
+                                format!(
+                                    "{}:{}:{same}:{:?}",
+                                    self.shard_id, self.open_name, self.open_thread
+                                )
+                                .into_bytes(),
+                            )
+                        };
+                        out.push(Action::Reply { conn, req_id, resp });
+                    }
+                    _ => {}
+                }
+            }
+
+            fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
+                if self.phase == Phase::Booting {
+                    if RELEASE_SHARD0.load(Ordering::Acquire) {
+                        self.phase = Phase::Ready;
+                    } else {
+                        out.push(Action::WakeAt {
+                            mono_ns: now.mono_ns.saturating_add(5_000_000),
+                        });
+                    }
+                }
+            }
+
+            fn check_invariants(&self, _: &dyn DiskView) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn phase(&self) -> Phase {
+                self.phase
+            }
+        }
+
+        let tmp = TempDir::new("independent-boot");
+        let (jobs, ports) = test_jobs(&tmp.0, 3);
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let caller_tid = format!("{:?}", thread::current().id());
+
+        let server = thread::spawn(move || serve_shards(jobs, stop, BootProbe::open));
+
+        // Shard 0 is still Booting; shards 1 and 2 must already serve.
+        let r0 = raw_call(ports[0], Opcode::Get, b"probe");
+        assert_eq!(r0.status, Status::ErrNotReady, "shard 0 must still boot");
+
+        let mut tids = Vec::new();
+        for id in [1usize, 2] {
+            let r = raw_call(ports[id], Opcode::Get, b"probe");
+            assert_eq!(
+                r.status,
+                Status::Ok,
+                "shard {id} must serve while shard 0 boots"
+            );
+            let text = String::from_utf8(r.payload).expect("utf-8");
+            let parts: Vec<&str> = text.split(':').collect();
+            assert_eq!(parts[0], id.to_string());
+            assert_eq!(parts[1], format!("shard-{id}"));
+            assert_eq!(parts[2], "true", "open and handle ran on different threads");
+            assert_ne!(parts[3], caller_tid, "shard {id} ran on the caller thread");
+            tids.push(parts[3].to_string());
+        }
+        // Shard 0 is still Booting after shards 1 and 2 answered.
+        assert_eq!(
+            raw_call(ports[0], Opcode::Get, b"probe").status,
+            Status::ErrNotReady
+        );
+
+        // Release shard 0 and wait for it to finish Booting and serve.
+        RELEASE_SHARD0.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let r0 = loop {
+            let r = raw_call(ports[0], Opcode::Get, b"probe");
+            if r.status == Status::Ok {
+                break r;
+            }
+            assert_eq!(r.status, Status::ErrNotReady);
+            assert!(Instant::now() < deadline, "shard 0 never left Booting");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let text = String::from_utf8(r0.payload).expect("utf-8");
+        let parts: Vec<&str> = text.split(':').collect();
+        assert_eq!(parts[0], "0");
+        assert_eq!(parts[1], "shard-0");
+        assert_eq!(parts[2], "true");
+        assert_ne!(parts[3], caller_tid);
+        tids.push(parts[3].to_string());
+        assert_ne!(tids[0], tids[1]);
+        assert_ne!(tids[0], tids[2]);
+        assert_ne!(tids[1], tids[2]);
+
+        stop.store(true, Ordering::Release);
+        server
+            .join()
+            .expect("server thread panicked")
+            .expect("serve_shards");
+    }
+
+    // Acceptance 4: when one shard emits `Fatal`, the process writes the error
+    // to stderr and exits non-zero without trying a graceful shutdown of the
+    // other shards.
+    #[test]
+    fn fatal_in_one_shard_ends_process_without_graceful_shutdown() {
+        use emberkv_core::api::{DiskView, Event, Op, Phase, Response};
+        use emberkv_proto::{Opcode, Status};
+        use std::process::{Command, Stdio};
+
+        const ENV_DIR: &str = "EMBERKV_TEST_FATAL_SUBPROCESS_DIR";
+
+        if let Ok(dir) = std::env::var(ENV_DIR) {
+            let dir = PathBuf::from(dir);
+            let (jobs, ports) = test_jobs(&dir, 2);
+
+            struct FatalProbe {
+                shard_id: u16,
+                phase: Phase,
+                marker_dir: PathBuf,
+            }
+
+            impl Machine for FatalProbe {
+                fn handle(&mut self, _now: Time, ev: Event, out: &mut Vec<Action>) {
+                    match ev {
+                        Event::Shutdown => {
+                            let _ = fs::write(
+                                self.marker_dir.join(format!("shutdown-{}", self.shard_id)),
+                                b"shutdown",
+                            );
+                            self.phase = Phase::Stopped;
+                            out.push(Action::Stopped);
+                        }
+                        Event::Request { conn, req_id, op } => match op {
+                            Op::Delete { .. } => {
+                                self.phase = Phase::Stopped;
+                                out.push(Action::Fatal {
+                                    reason: format!("injected fatal on shard {}", self.shard_id),
+                                });
+                            }
+                            _ => out.push(Action::Reply {
+                                conn,
+                                req_id,
+                                resp: Response::Ok,
+                            }),
+                        },
+                        _ => {}
+                    }
+                }
+
+                fn tick(&mut self, _now: Time, _out: &mut Vec<Action>) {}
+                fn check_invariants(&self, _: &dyn DiskView) -> Result<(), String> {
+                    Ok(())
+                }
+                fn phase(&self) -> Phase {
+                    self.phase
+                }
+            }
+
+            let ports_tmp = dir.join("ports.tmp");
+            fs::write(&ports_tmp, format!("{} {}", ports[0], ports[1])).expect("write ports");
+            fs::rename(&ports_tmp, dir.join("ports.txt")).expect("publish ports");
+
+            let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+            let _ = serve_shards(jobs, stop, |cfg, _now, _out| FatalProbe {
+                shard_id: cfg.shard_id,
+                phase: Phase::Ready,
+                marker_dir: PathBuf::from(std::env::var(ENV_DIR).expect("env")),
+            });
+            return;
+        }
+
+        let tmp = TempDir::new("fatal-shard");
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "store::tests::fatal_in_one_shard_ends_process_without_graceful_shutdown",
+            ])
+            .env(ENV_DIR, &tmp.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn subprocess");
+
+        let ports_path = tmp.0.join("ports.txt");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ports_text = loop {
+            if let Ok(text) = fs::read_to_string(&ports_path) {
+                break text;
+            }
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                let mut err = String::new();
+                if let Some(mut s) = child.stderr.take() {
+                    let _ = s.read_to_string(&mut err);
+                }
+                panic!("subprocess exited early with {status}: {err}");
+            }
+            assert!(Instant::now() < deadline, "subprocess never wrote ports");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let ports: Vec<u16> = ports_text
+            .split_whitespace()
+            .map(|p| p.parse().expect("port"))
+            .collect();
+        assert_eq!(ports.len(), 2);
+
+        // Both shards are live and serving.
+        assert_eq!(raw_call(ports[0], Opcode::Get, b"ok").status, Status::Ok);
+        assert_eq!(raw_call(ports[1], Opcode::Get, b"ok").status, Status::Ok);
+
+        // Trigger Fatal on shard 1; the connection may close before any reply.
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", ports[1])).expect("connect");
+        let mut frame = Vec::new();
+        emberkv_proto::encode_request(
+            &emberkv_proto::RequestFrame {
+                opcode: Opcode::Delete,
+                class: emberkv_core::types::Class::Durable,
+                req_id: 7,
+                ttl_s: 0,
+                key: b"boom".to_vec(),
+                value: Vec::new(),
+            },
+            &mut frame,
+        );
+        stream.write_all(&frame).expect("send fatal trigger");
+        drop(stream);
+
+        let output = child.wait_with_output().expect("wait");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(crate::EXIT_FAILURE),
+            "expected non-zero exit, stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("shard 1") && stderr.contains("injected fatal on shard 1"),
+            "stderr missed fatal reason: {stderr}"
+        );
+        assert!(
+            !tmp.0.join("shutdown-0").exists(),
+            "shard 0 received Shutdown on another shard's Fatal"
+        );
+        assert!(
+            !tmp.0.join("shutdown-1").exists(),
+            "shard 1 received Shutdown on its own Fatal"
+        );
     }
 }

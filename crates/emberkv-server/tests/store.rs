@@ -69,21 +69,62 @@ const SB_AT_HASH_SEED: usize = 32;
 const SB_AT_SEG_SIZE: usize = 40;
 const SB_AT_BLOCK: usize = 44;
 const SB_AT_SSD_SEGS: usize = 48;
+const SB_AT_CKPT_LSN: usize = 80;
 const SB_AT_CRC: usize = 4092;
 const SB_LEN: usize = SB_SIZE as usize;
 
-/// Held while a child process is started and while [`free_port`] has its
-/// listener open: a child forked in that moment would inherit the listener.
-static SPAWN: Mutex<()> = Mutex::new(());
+/// Held while a child process is started and while [`free_port`] or
+/// [`free_port_range`] has its probe listeners open: a child forked in that
+/// moment would inherit the listeners. Also tracks port ranges already handed
+/// out in this test binary so concurrent multi-shard tests do not collide.
+static SPAWN: Mutex<Vec<std::ops::Range<u16>>> = Mutex::new(Vec::new());
 
-fn spawn_lock() -> MutexGuard<'static, ()> {
+fn spawn_lock() -> MutexGuard<'static, Vec<std::ops::Range<u16>>> {
     SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn free_port() -> u16 {
-    let _lock = spawn_lock();
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    l.local_addr().expect("addr").port()
+    let mut used = spawn_lock();
+    free_port_range_locked(&mut used, 1)
+}
+
+fn free_port_range(n: u16) -> u16 {
+    let mut used = spawn_lock();
+    free_port_range_locked(&mut used, n)
+}
+
+fn free_port_range_locked(used: &mut Vec<std::ops::Range<u16>>, n: u16) -> u16 {
+    assert!(n >= 1);
+    for _ in 0..500 {
+        let Ok(first) = TcpListener::bind("127.0.0.1:0") else {
+            continue;
+        };
+        let base = first.local_addr().expect("addr").port();
+        let Some(end) = base.checked_add(n) else {
+            continue;
+        };
+        if used.iter().any(|r| base < r.end && r.start < end) {
+            continue;
+        }
+        let mut listeners = Vec::with_capacity(usize::from(n));
+        listeners.push(first);
+        let mut ok = true;
+        for port in (base + 1)..end {
+            match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(l) => listeners.push(l),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            drop(listeners);
+            used.push(base..end);
+            return base;
+        }
+    }
+    panic!("cannot find {n} consecutive free ports");
 }
 
 // --- a directory of one test --------------------------------------------------
@@ -163,11 +204,15 @@ struct Server {
 
 impl Server {
     fn start(dir: &Path, extra: &[&str]) -> Server {
-        let port = free_port();
-        let lock = spawn_lock();
+        Self::start_shards(dir, 1, RUN_RAM_GB, extra)
+    }
+
+    fn start_shards(dir: &Path, nshards: u16, ram_gb: &str, extra: &[&str]) -> Server {
+        let mut lock = spawn_lock();
+        let port = free_port_range_locked(&mut lock, nshards);
         let child = Command::new(SERVER)
             .args(["run", "--dir", dir.to_str().expect("utf-8 path")])
-            .args(["--port", &port.to_string(), "--ram-gb", RUN_RAM_GB])
+            .args(["--port", &port.to_string(), "--ram-gb", ram_gb])
             .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -176,42 +221,90 @@ impl Server {
             .expect("spawn server");
         drop(lock);
         let mut server = Server { child, port };
-        server.wait_listening();
+        server.wait_listening_all(nshards);
         server
     }
 
-    /// Waits until the port accepts a connection. A server that exits first
-    /// is a failure: nobody retries for it.
-    fn wait_listening(&mut self) {
+    fn start_shards_taskset(
+        cores: &[usize],
+        dir: &Path,
+        nshards: u16,
+        ram_gb: &str,
+        extra: &[&str],
+    ) -> Server {
+        let list = cores
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut lock = spawn_lock();
+        let port = free_port_range_locked(&mut lock, nshards);
+        let child = Command::new("taskset")
+            .args(["-c", &list, SERVER])
+            .args(["run", "--dir", dir.to_str().expect("utf-8 path")])
+            .args(["--port", &port.to_string(), "--ram-gb", ram_gb])
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn server under taskset");
+        drop(lock);
+        let mut server = Server { child, port };
+        server.wait_listening_all(nshards);
+        server
+    }
+
+    /// Waits until every shard port accepts a connection. A server that exits
+    /// first is a failure: nobody retries for it.
+    fn wait_listening_all(&mut self, nshards: u16) {
         let start = Instant::now();
-        while TcpStream::connect(("127.0.0.1", self.port)).is_err() {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                let mut err = String::new();
-                if let Some(mut e) = self.child.stderr.take() {
-                    let _ = e.read_to_string(&mut err);
+        for id in 0..nshards {
+            let port = self.port + id;
+            while TcpStream::connect(("127.0.0.1", port)).is_err() {
+                if let Some(status) = self.child.try_wait().expect("try_wait") {
+                    let mut err = String::new();
+                    if let Some(mut e) = self.child.stderr.take() {
+                        let _ = e.read_to_string(&mut err);
+                    }
+                    panic!("server exited early with {status}: {err}");
                 }
-                panic!("server exited early with {status}: {err}");
+                assert!(start.elapsed() < WAIT, "shard {id} never listened");
+                thread::sleep(Duration::from_millis(10));
             }
-            assert!(start.elapsed() < WAIT, "server never listened");
-            thread::sleep(Duration::from_millis(10));
         }
     }
 
     /// A client of this server, once its shard answers requests.
     fn ready_client(&mut self) -> Client {
+        self.ready_client_n(1)
+    }
+
+    /// A client of this server, once every shard answers requests.
+    fn ready_client_n(&mut self, nshards: u16) -> Client {
         let start = Instant::now();
         loop {
             if let Ok(mut c) = Client::connect("127.0.0.1", self.port) {
-                match c.get(Class::Durable, b"ready-probe") {
-                    Ok(Ok(_)) => return c,
-                    Ok(Err(Status::ErrNotReady)) | Err(_) => {}
-                    Ok(Err(other)) => panic!("probe answered {other:?}"),
+                let mut all_ready = true;
+                for i in 0..usize::from(nshards) * 8 {
+                    let key = format!("ready-probe-{i}");
+                    match c.get(Class::Durable, key.as_bytes()) {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(Status::ErrNotReady)) | Err(_) => {
+                            all_ready = false;
+                            break;
+                        }
+                        Ok(Err(other)) => panic!("probe answered {other:?}"),
+                    }
+                }
+                if all_ready {
+                    return c;
                 }
             }
             if let Some(status) = self.child.try_wait().expect("try_wait") {
                 panic!("server exited while starting: {status}");
             }
-            assert!(start.elapsed() < READY_WITHIN, "shard never became ready");
+            assert!(start.elapsed() < READY_WITHIN, "shards never became ready");
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -417,25 +510,17 @@ fn format_refuses_too_many_segments_and_does_nothing() {
 }
 
 #[test]
-fn only_serving_multiple_shards_and_pinning_are_still_unsupported() {
-    let dir = TestDir::new("format-unsupported");
+fn format_rejects_shard_counts_outside_1_to_1000() {
+    let dir = TestDir::new("format-bad-shards");
     let target = dir.path().join("s");
-    let t = target.to_str().expect("utf-8");
-    let out = run_to_end(&["run", "--dir", t, "--port", "7", "--ram-gb", "1", "--pin"]);
-    assert_eq!(out.code, Some(2), "{}", out.stderr);
-    assert!(out.stderr.contains("not supported yet"), "{}", out.stderr);
-    assert!(!target.exists());
-    let mut args = format_args(&target, SMALL_GB, &[]);
-    args[4] = "1001";
-    let out = run_to_end(&args);
-    assert_eq!(out.code, Some(2), "{}", out.stderr);
-    assert!(out.stderr.contains("--shards"));
-    assert!(!target.exists());
-    args[4] = "2";
-    assert_eq!(run_to_end(&args).code, Some(0));
-    let out = run_to_end(&["run", "--dir", t, "--port", "7", "--ram-gb", "1"]);
-    assert_eq!(out.code, Some(2), "{}", out.stderr);
-    assert!(out.stderr.contains("not supported yet"), "{}", out.stderr);
+    for bad in ["0", "1001"] {
+        let mut args = format_args(&target, SMALL_GB, &[]);
+        args[4] = bad;
+        let out = run_to_end(&args);
+        assert_eq!(out.code, Some(2), "{bad}: {}", out.stderr);
+        assert!(out.stderr.contains("--shards"), "{bad}: {}", out.stderr);
+        assert!(!target.exists(), "{bad} created the directory");
+    }
 }
 
 // Acceptance 2.
@@ -565,6 +650,7 @@ fn store_args(dir: &Path, ram_segs: u32) -> StoreArgs {
         port: 1,
         ram_gb: f64::from(ram_segs) / 1024.0,
         allow_buffered: false,
+        pin: false,
         wall_scale: 1,
         no_ttl_classes: false,
         ckpt_d0_mb: None,
@@ -1079,9 +1165,15 @@ fn split_ram_per_shard() {
     let out = run_shards(&dir, min - 1);
     assert_eq!(out.code, Some(1));
     assert!(out.stderr.contains("--ram-gb"), "{}", out.stderr);
-    let out = run_shards(&dir, min);
-    assert_eq!(out.code, Some(2));
-    assert!(out.stderr.contains("not supported yet"), "{}", out.stderr);
+    // With the exact minimum RAM, all four shards start and answer HELLO.
+    let ram = store_args(dir.path(), min).ram_gb.to_string();
+    let mut server = Server::start_shards(dir.path(), 4, &ram, &[]);
+    for id in 0..4u16 {
+        let hello = Hello::decode(&raw_hello(server.port + id)).expect("HELLO");
+        assert_eq!((hello.shard_id, hello.nshards), (id, 4));
+    }
+    let (code, err) = server.terminate();
+    assert_eq!(code, Some(0), "{err}");
 }
 
 #[test]
@@ -1955,4 +2047,312 @@ fn sigterm_under_write_load_exits_zero_and_keeps_every_confirmed_key() {
         ..KillCfg::short()
     };
     kill_rounds("sigterm-short", &cfg, Stop::Term);
+}
+
+// === T-8.2: one thread, ring, file and port per shard; --pin; Fatal ==========
+
+/// Reads `Cpus_allowed_list` for every `shard-*` thread of process `pid`.
+fn shard_thread_cpus(pid: u32) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let task_dir = format!("/proc/{pid}/task");
+    for entry in fs::read_dir(&task_dir).expect("read /proc/<pid>/task") {
+        let path = entry.expect("task entry").path();
+        let Ok(comm) = fs::read_to_string(path.join("comm")) else {
+            continue;
+        };
+        let name = comm.trim();
+        if !name.starts_with("shard-") {
+            continue;
+        }
+        let status = fs::read_to_string(path.join("status")).expect("read thread status");
+        let cpus = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+            .expect("Cpus_allowed_list in /proc/<pid>/task/<tid>/status")
+            .trim()
+            .to_string();
+        assert!(
+            out.insert(name.to_string(), cpus).is_none(),
+            "duplicate thread name {name}"
+        );
+    }
+    out
+}
+
+/// Counts open `io_uring` file descriptors of process `pid`.
+fn io_uring_fd_count(pid: u32) -> usize {
+    let fd_dir = format!("/proc/{pid}/fd");
+    fs::read_dir(&fd_dir)
+        .expect("read /proc/<pid>/fd")
+        .filter_map(|e| fs::read_link(e.ok()?.path()).ok())
+        .filter(|target| target.to_string_lossy().contains("io_uring"))
+        .count()
+}
+
+fn format_run_shards(dir: &TestDir, count: &str, extra: &[&str]) -> Output {
+    let mut args = format_args(dir.path(), RUN_GB, extra);
+    args[4] = count;
+    run_to_end(&args)
+}
+
+// Acceptance 1: each shard has its own thread, ring, file, and port_base + id.
+#[test]
+fn multi_shard_server_listens_on_consecutive_ports_with_own_thread_ring_and_file() {
+    let dir = TestDir::new("t82-four-shards");
+    let out = format_run_shards(&dir, "4", &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let (sb, _) = superblocks(&dir);
+    let ram = store_args(dir.path(), 4 * RAM_SEGS_MIN_SSD)
+        .ram_gb
+        .to_string();
+    let mut server = Server::start_shards(dir.path(), 4, &ram, &[]);
+
+    for id in 0..4u16 {
+        let payload = raw_hello(server.port + id);
+        assert_eq!(
+            Hello::decode(&payload),
+            Some(Hello {
+                proto_ver: PROTO_VER,
+                shard_id: id,
+                nshards: 4,
+                hash_seed: sb.hash_seed,
+                key_max: 255,
+                val_max: 8192,
+            })
+        );
+    }
+
+    let pid = server.child.id();
+    let threads = shard_thread_cpus(pid);
+    let names: Vec<&str> = threads.keys().map(String::as_str).collect();
+    assert_eq!(names, ["shard-0", "shard-1", "shard-2", "shard-3"]);
+    assert_eq!(io_uring_fd_count(pid), 4, "expected one io_uring per shard");
+
+    let mut client = server.ready_client_n(4);
+    for i in 0..64u32 {
+        let key = format!("ms-key-{i}");
+        let val = format!("ms-val-{i}");
+        assert_eq!(
+            client
+                .put(Class::Durable, key.as_bytes(), val.as_bytes(), 0)
+                .expect("put"),
+            Ok(())
+        );
+        assert_eq!(
+            client.get(Class::Durable, key.as_bytes()).expect("get"),
+            Ok(Some(val.into_bytes()))
+        );
+    }
+    for id in 0..4u16 {
+        let stats = client.stats(id).expect("stats");
+        assert!(
+            stat_counter(&stats, "put_durable").unwrap_or(0) > 0,
+            "shard {id} served no durable PUTs: {stats}"
+        );
+    }
+    drop(client);
+    let (code, err) = server.terminate();
+    assert_eq!(code, Some(0), "{err}");
+}
+
+// Acceptance 1: port_base + shard_id overflow and a busy shard port are
+// rejected cleanly before any shard starts.
+#[test]
+fn run_rejects_port_overflow_and_busy_shard_port_before_starting_shards() {
+    let dir = four_shards("t82-ports");
+    let d = dir.path().to_str().expect("utf-8");
+    let ram = store_args(dir.path(), 4 * RAM_SEGS_MIN_SSD)
+        .ram_gb
+        .to_string();
+
+    let out = run_to_end(&["run", "--dir", d, "--port", "65534", "--ram-gb", &ram]);
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert!(out.stderr.contains("--port"), "{}", out.stderr);
+
+    let base = free_port_range(4);
+    let busy = TcpListener::bind(("127.0.0.1", base + 2)).expect("hold shard 2 port");
+    let out = run_to_end(&[
+        "run",
+        "--dir",
+        d,
+        "--port",
+        &base.to_string(),
+        "--ram-gb",
+        &ram,
+    ]);
+    drop(busy);
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert!(
+        out.stderr.contains(&(base + 2).to_string()),
+        "stderr should name the busy port {}: {}",
+        base + 2,
+        out.stderr
+    );
+    // All shard locks were released on error.
+    let _no_spawn = spawn_lock();
+    assert_eq!(
+        open_store(&store_args(dir.path(), 4 * RAM_SEGS_MIN_SSD))
+            .expect("locks released")
+            .len(),
+        4
+    );
+}
+
+// Acceptance 2: `--pin` pins shard `i` to the `i`-th allowed core, and refuses
+// when the store has more shards than allowed cores.
+#[test]
+fn pin_assigns_each_shard_thread_to_its_allowed_core_and_rejects_too_few_cores() {
+    let allowed = emberkv_uring::sys::allowed_cores().expect("allowed_cores");
+    assert!(!allowed.is_empty());
+    let chosen: Vec<usize> = if allowed.len() >= 3 {
+        vec![
+            allowed[0],
+            allowed[allowed.len() / 2],
+            allowed[allowed.len() - 1],
+        ]
+    } else {
+        allowed
+    };
+    let n = chosen.len() as u16;
+    let core_list = chosen
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    // Too many shards for the allowed cores -> error, non-zero exit.
+    let too_many = TestDir::new("t82-pin-too-many");
+    let n_plus_one = (n + 1).to_string();
+    assert_eq!(format_shards(&too_many, &n_plus_one, &[]).code, Some(0));
+    let ram_over = store_args(too_many.path(), u32::from(n + 1) * RAM_SEGS_MIN_SSD)
+        .ram_gb
+        .to_string();
+    let port_over = free_port_range(n + 1).to_string();
+    let out = {
+        let _lock = spawn_lock();
+        Command::new("taskset")
+            .args([
+                "-c",
+                &core_list,
+                SERVER,
+                "run",
+                "--dir",
+                too_many.path().to_str().expect("utf-8"),
+                "--port",
+                &port_over,
+                "--ram-gb",
+                &ram_over,
+                "--pin",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run taskset")
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("--pin") && stderr.contains("cores"),
+        "{stderr}"
+    );
+
+    // Exact match: shard i runs pinned to chosen[i].
+    let dir = TestDir::new("t82-pin-ok");
+    assert_eq!(format_run_shards(&dir, &n.to_string(), &[]).code, Some(0));
+    let ram = store_args(dir.path(), u32::from(n) * RAM_SEGS_MIN_SSD)
+        .ram_gb
+        .to_string();
+    let mut server = Server::start_shards_taskset(&chosen, dir.path(), n, &ram, &["--pin"]);
+    for id in 0..n {
+        let hello = Hello::decode(&raw_hello(server.port + id)).expect("HELLO");
+        assert_eq!((hello.shard_id, hello.nshards), (id, n));
+    }
+    let cpus = shard_thread_cpus(server.child.id());
+    for (i, &core) in chosen.iter().enumerate() {
+        let name = format!("shard-{i}");
+        assert_eq!(
+            cpus.get(&name).map(String::as_str),
+            Some(core.to_string().as_str()),
+            "expected {name} on core {core}, got {cpus:?}"
+        );
+    }
+    let mut c = server.ready_client_n(n);
+    assert_eq!(
+        c.put(Class::Durable, b"pinned-k", b"pinned-v", 0)
+            .expect("put"),
+        Ok(())
+    );
+    assert_eq!(
+        c.get(Class::Durable, b"pinned-k").expect("get"),
+        Ok(Some(b"pinned-v".to_vec()))
+    );
+    drop(c);
+    let (code, err) = server.terminate();
+    assert_eq!(code, Some(0), "{err}");
+}
+
+// Acceptance 4 (real binary): when one shard emits `Fatal`, the server writes
+// the error to stderr and exits non-zero without cleanly shutting down the
+// other shard.
+#[test]
+fn fatal_in_one_shard_of_real_server_exits_nonzero_without_clean_shutdown() {
+    let dir = TestDir::new("t82-fatal-bin");
+    assert_eq!(format_run_shards(&dir, "2", &[]).code, Some(0));
+    let (sb0_init, _) = superblocks(&dir);
+    let ram = store_args(dir.path(), 2 * RAM_SEGS_MIN_SSD)
+        .ram_gb
+        .to_string();
+
+    // Run once and kill -9 so shard 0 is dirty (`clean == false`).
+    let mut server = Server::start_shards(dir.path(), 2, &ram, &[]);
+    let mut client = server.ready_client_n(2);
+    for i in 0..16u32 {
+        let k = format!("dirty-{i}");
+        assert_eq!(
+            client
+                .put(Class::Durable, k.as_bytes(), b"val", 0)
+                .expect("put"),
+            Ok(())
+        );
+    }
+    drop(client);
+    server.kill9();
+    let (a0, b0) = superblocks(&dir);
+    assert!(
+        !a0.clean && !b0.clean,
+        "shard 0 must be dirty after kill -9"
+    );
+
+    // Make shard 1 pass `open_store` but emit `Action::Fatal` in `Shard`:
+    // `ckpt_lsn = 1` with `ckpt_first_seg = None` is valid to decode yet fatal
+    // during boot.
+    patch_superblocks(&shard_path(dir.path(), 1), |b| {
+        b[SB_AT_CKPT_LSN..SB_AT_CKPT_LSN + 8].copy_from_slice(&1u64.to_le_bytes());
+    });
+
+    let port = free_port_range(2).to_string();
+    let out = run_to_end(&[
+        "run",
+        "--dir",
+        dir.path().to_str().expect("utf-8"),
+        "--port",
+        &port,
+        "--ram-gb",
+        &ram,
+    ]);
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("shard 1") && out.stderr.contains("ckpt_lsn"),
+        "expected shard 1 fatal reason on stderr, got: {}",
+        out.stderr
+    );
+    assert!(!shows_store_id(&out.stderr, &sb0_init.store_id));
+
+    // Shard 0 did not perform a graceful shutdown (`clean` stays false).
+    let (a0_after, b0_after) = superblocks(&dir);
+    assert!(
+        !a0_after.clean && !b0_after.clean,
+        "shard 0 should not have cleanly shut down on shard 1's Fatal"
+    );
 }
