@@ -28,7 +28,7 @@ use emberkv_client::{Class, Client, Status};
 use emberkv_core::api::{Action, Event, ShardConfig};
 use emberkv_core::consts::{
     BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, MAX_SSD_SEGS, NONE_U32,
-    RAM_SEGS_MIN_SSD, SB_SIZE, SEG_BASE, SEG_SIZE,
+    RAM_SEGS_MIN_SSD, SB_SIZE, SEG_BASE, SEG_SIZE, VAL_MAX,
 };
 use emberkv_core::shard::Shard;
 use emberkv_core::superblock::{decode_superblock, Superblock};
@@ -1680,6 +1680,76 @@ fn kill_9_200_rounds_lose_no_confirmed_key() {
         cfg.seed,
         started.elapsed()
     );
+}
+
+#[test]
+fn sigterm_keeps_a_cache_key_read_from_ssd_across_restart() {
+    let dir = run_store_dir("sigterm-warm-cache");
+    let mut server = Server::start(dir.path(), &[]);
+    let mut c = server.ready_client();
+    let value = vec![7; VAL_MAX];
+
+    // Heat more than one C segment of records. The oldest heated record lands
+    // in the first C7 segment, which must be written before the test sends SIGTERM.
+    for i in 0..160_u32 {
+        let key = i.to_le_bytes();
+        assert_eq!(
+            c.put(Class::Cache, &key, &value, 0).expect("put I/O"),
+            Ok(())
+        );
+        assert_eq!(
+            c.get(Class::Cache, &key).expect("get I/O"),
+            Ok(Some(value.clone()))
+        );
+    }
+    let stat = |c: &mut Client, name: &str| {
+        stat_counter(&c.stats(0).expect("stats I/O"), name).expect("counter")
+    };
+    let mut wrote_c = false;
+    for _ in 0..320 {
+        let mut batch = c.pipeline();
+        for _ in 0..32 {
+            batch.put(Class::Cache, b"cold filler", &value, 0);
+        }
+        assert!(batch
+            .finish()
+            .expect("batch I/O")
+            .iter()
+            .all(|r| r.status == Status::Ok));
+        if stat(&mut c, "ssd_bytes_c") >= u64::from(SEG_SIZE) {
+            wrote_c = true;
+            break;
+        }
+    }
+    assert!(wrote_c, "expected a full C segment write");
+    let before = stat(&mut c, "hit_ssd_cache");
+    let key = (0..120_u32)
+        .map(u32::to_le_bytes)
+        .find(|key| {
+            // Try each key once. A second cold GET could promote it back to RAM.
+            assert_eq!(
+                c.get(Class::Cache, key).expect("cold get I/O"),
+                Ok(Some(value.clone()))
+            );
+            let cold = stat(&mut c, "hit_ssd_cache") > before;
+            if !cold {
+                thread::sleep(Duration::from_millis(10));
+            }
+            cold
+        })
+        .expect("a cache key served by an SSD read");
+
+    let (code, stderr) = server.terminate();
+    assert_eq!(code, Some(0), "{stderr}");
+    let mut server = Server::start(dir.path(), &[]);
+    let mut c = server.ready_client();
+    assert_eq!(
+        c.get(Class::Cache, &key).expect("warm get I/O"),
+        Ok(Some(value))
+    );
+    assert_eq!(stat(&mut c, "recover_replayed"), 0);
+    let (code, stderr) = server.terminate();
+    assert_eq!(code, Some(0), "{stderr}");
 }
 
 // SIGTERM under write load: exit code 0, nothing on stderr (a `Write` cut by

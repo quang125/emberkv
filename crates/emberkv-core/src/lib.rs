@@ -10,6 +10,7 @@ mod ckpt_load;
 pub mod commit;
 pub mod consts;
 pub mod cstream;
+mod drain;
 pub mod index;
 pub mod io;
 pub mod ops;

@@ -14,7 +14,7 @@
 //!
 //! The order and the budgets are part of the deterministic behaviour.
 
-use crate::api::{Action, IoBuf};
+use crate::api::{Action, IoBuf, Phase};
 use crate::consts::{TICK_BUDGET, TICK_WAKE_NS};
 use crate::shard::Shard;
 use crate::types::Time;
@@ -23,16 +23,25 @@ impl Shard {
     /// Runs the background jobs of one tick of a `Ready` or `Draining` shard.
     /// `now` carries store time in `wall_s`.
     pub(crate) fn run_background(&mut self, now: Time, out: &mut Vec<Action>) {
-        // Step 1: the D0 commit (section 10.2).
-        self.pump_commit(out);
-        // Step 2: eviction from RAM (section 8.1).
-        self.evict_tick(TICK_BUDGET, now, out);
-        // Step 3: expired and evicted cache segments (sections 11.2, 11.3).
-        self.cache_reclaim_tick(TICK_BUDGET, now, out);
+        if !self.cache_is_quiet() {
+            // Step 1: the D0 commit (section 10.2).
+            self.pump_commit(out);
+            // Step 2: eviction from RAM (section 8.1).
+            self.evict_tick(TICK_BUDGET, now, out);
+            // Step 3: expired and evicted cache segments (sections 11.2, 11.3).
+            self.cache_reclaim_tick(TICK_BUDGET, now, out);
+        }
         // Step 4: the checkpoint (section 12).
         self.ckpt_tick(now, out);
-        // Step 6.
-        if self.eviction_pending() || self.cache_reclaim_pending() || self.ckpt_pending() {
+    }
+
+    /// Step 6 runs after the drain transition, which can start a fresh
+    /// checkpoint without submitting I/O.
+    pub(crate) fn wake_background(&self, now: Time, out: &mut Vec<Action>) {
+        let pending = self.ckpt_pending()
+            || (!self.cache_is_quiet()
+                && (self.eviction_pending() || self.cache_reclaim_pending()));
+        if self.phase != Phase::Stopped && pending {
             out.push(Action::WakeAt {
                 mono_ns: now.mono_ns.saturating_add(TICK_WAKE_NS),
             });

@@ -49,21 +49,25 @@
 //! records are missing (`Replay::durable_after`). Then the store does not open,
 //! and its file stays as it is.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use emberkv_buf::AlignedBuf;
 
 use crate::api::{Action, IoError, Phase};
-use crate::ckpt_format::SegEntry;
+use crate::ckpt_format::{SegEntry, ENTRY_HDR};
 use crate::ckpt_load::{CkptLoad, LoadStep, Loaded};
 use crate::commit::{D0Log, FIRST_CHAIN_SEQ};
-use crate::consts::{BLOCK, REC_HDR, REPLAY_READS_MAX, SB_SIZE, SEG_HDR, SEG_SIZE};
+use crate::consts::{
+    BLOCK, BUCKETS_PER_PAGE, REC_HDR, REPLAY_READS_MAX, SB_SIZE, SEG_HDR, SEG_SIZE,
+};
 use crate::index::{Index, IndexFull};
 use crate::io::{BootItem, IoPurpose};
 use crate::ops::{is_expired, key_hash_of, lock_key, probe_of, OpId, Pending, Verify};
 use crate::record::{decode, decode_seg_header, RecordCrc, RecordRef};
-use crate::segtab::{merge_expire, ssd_offset, SegImage, SegState, SegTab};
+use crate::segtab::{cold_range, merge_expire, ssd_offset, SegImage, SegState, SegTab};
 use crate::shard::Shard;
 use crate::superblock::{decode_superblock, pick_superblock, superblock_offset, Superblock};
-use crate::types::{span_of, Addr, Class, Lsn, SegId, Stream, Time};
+use crate::types::{span_of, Addr, Class, Lsn, SegId, Slot, Stream, Time};
 
 /// Superblock copies on disk.
 const SB_COPIES: usize = 2;
@@ -86,6 +90,7 @@ pub(crate) enum Boot {
     Ckpt {
         sb: Superblock,
         load: Box<CkptLoad>,
+        both_copies_valid: bool,
     },
     Replay(Box<Replay>),
     /// The superblock of the new run is being written and synced.
@@ -133,7 +138,7 @@ pub(crate) struct Replay {
     table: Vec<SegEntry>,
     /// `next_seg_seq` of the state entry, or 1.
     next_seg_seq: u64,
-    /// Nothing accepted yet on the warm path. Always false until T-6.4.
+    /// The checkpoint can keep cache slots as long as replay accepts no record.
     warm: bool,
     /// `mono_ns` when the replay began.
     began_ns: u64,
@@ -185,6 +190,8 @@ enum Seen {
     /// A valid record that is not the next one, with its epoch, or an empty
     /// rest of a block, with epoch 0.
     NotNext(u32),
+    /// The checkpoint claims a future epoch and would hide the expected LSN.
+    EpochConflict,
     /// Not a valid record, and not empty either.
     Damaged,
 }
@@ -275,6 +282,14 @@ impl Replay {
                 key: rec.key.to_vec(),
                 total_len: rec.total_len,
             }),
+            Ok(rec)
+                if rec.class == Class::Durable
+                    && rec.lsn == self.want
+                    && self.start.epoch > self.sb.epoch
+                    && rec.epoch < self.start.epoch =>
+            {
+                Seen::EpochConflict
+            }
             Ok(rec) => Seen::NotNext(rec.epoch),
             Err(_) => {
                 if rest_of_block_is_zero(rest, at) {
@@ -403,28 +418,61 @@ impl Shard {
                     self.boot = Some(Boot::Superblocks { copies, waiting });
                     return;
                 }
-                let [a, b] = &copies;
-                let bytes = |c: &Option<AlignedBuf>| {
-                    c.as_ref().map_or_else(Vec::new, |b| b.as_slice().to_vec())
-                };
-                match pick_superblock(&bytes(a), &bytes(b)) {
-                    Some(sb) => self.start_replay(sb, now, out),
+                let [a, b] = copies
+                    .each_ref()
+                    .map(|c| c.as_ref().map_or(&[][..], AlignedBuf::as_slice));
+                let pair = decode_superblock(a).ok().zip(decode_superblock(b).ok());
+                // The store's index size is fixed at format time.
+                if pair
+                    .as_ref()
+                    .is_some_and(|(a, b)| a.store_id == b.store_id && a.nbuckets != b.nbuckets)
+                {
+                    return self.fail("the superblock copies disagree on the index size", out);
+                }
+                // A copy from another store cannot corroborate a clean shutdown.
+                let both_copies_valid = pair.is_some_and(|(a, b)| {
+                    a.store_id == b.store_id
+                        && a.shard_id == b.shard_id
+                        && a.nshards == b.nshards
+                        && a.hash_seed == b.hash_seed
+                        && a.ssd_segs == b.ssd_segs
+                        && a.d0_first_seg == b.d0_first_seg
+                });
+                match pick_superblock(a, b) {
+                    Some(sb) => self.start_replay(sb, both_copies_valid, now, out),
                     None => self.fail("neither superblock is valid", out),
                 }
             }
-            (BootItem::Ckpt(seg), Some(Boot::Ckpt { sb, mut load })) => {
+            (
+                BootItem::Ckpt(seg),
+                Some(Boot::Ckpt {
+                    sb,
+                    mut load,
+                    both_copies_valid,
+                }),
+            ) => {
                 let step = match &result {
                     Ok(buf) => load.add(buf.as_slice()),
                     Err(e) => Err(format!("{e:?}")),
                 };
                 match step {
                     Ok(LoadStep::More(next)) => {
-                        self.boot = Some(Boot::Ckpt { sb, load });
+                        self.boot = Some(Boot::Ckpt {
+                            sb,
+                            load,
+                            both_copies_valid,
+                        });
                         self.boot_read(BootItem::Ckpt(next), false, out);
                     }
-                    Ok(LoadStep::Done) => self.ckpt_loaded(sb, load.finish(), now, out),
+                    Ok(LoadStep::Done) => {
+                        self.ckpt_loaded(sb, load.finish(), both_copies_valid, now, out)
+                    }
                     Err(_) if !reread => {
-                        self.boot = Some(Boot::Ckpt { sb, load });
+                        self.boot = Some(Boot::Ckpt {
+                            sb,
+                            load,
+                            both_copies_valid,
+                        });
                         self.boot_read(item, true, out);
                     }
                     Err(reason) => {
@@ -464,7 +512,13 @@ impl Shard {
 
     /// Takes over the configuration of the superblock, and reads the first segment
     /// of its checkpoint, or of the D0 log when it has none.
-    fn start_replay(&mut self, sb: Superblock, now: Time, out: &mut Vec<Action>) {
+    fn start_replay(
+        &mut self,
+        sb: Superblock,
+        both_copies_valid: bool,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
         if sb.shard_id != self.cfg.shard_id {
             let reason = format!(
                 "the file belongs to shard {}, not to shard {}",
@@ -484,6 +538,16 @@ impl Shard {
         if sb.ckpt_first_seg.is_none() && sb.ckpt_lsn != 0 {
             return self.fail("the superblock has a ckpt_lsn and no checkpoint", out);
         }
+        if sb.ckpt_lsn == Lsn::MAX {
+            return self.fail("the D0 record numbers of the store are used up", out);
+        }
+        // Each main page occupies one block plus its entry header and fits
+        // entirely in one CKPT segment (formats.md sections 9.1 and 9.2).
+        let pages_per_seg = (SEG_SIZE - SEG_HDR) / (BLOCK + ENTRY_HDR);
+        let main_pages = sb.nbuckets.div_ceil(BUCKETS_PER_PAGE as u32);
+        if sb.ckpt_first_seg.is_some() && main_pages.div_ceil(pages_per_seg) >= sb.ssd_segs {
+            return self.fail("the checkpoint index cannot fit in the store", out);
+        }
         let load = match CkptLoad::new(&sb) {
             Ok(load) => load,
             Err(reason) => return self.fail(&reason, out),
@@ -500,7 +564,11 @@ impl Shard {
             Some(load) => {
                 let first = load.seg();
                 let load = Box::new(load);
-                self.boot = Some(Boot::Ckpt { sb, load });
+                self.boot = Some(Boot::Ckpt {
+                    sb,
+                    load,
+                    both_copies_valid,
+                });
                 self.boot_read(BootItem::Ckpt(first), false, out);
             }
             None => {
@@ -514,7 +582,14 @@ impl Shard {
     /// The checkpoint of `sb` is read: takes over what it holds, and goes on with
     /// the D0 log from its replay point. The segment table waits for the end of
     /// the replay, which has the last word on the D0 segments.
-    fn ckpt_loaded(&mut self, sb: Superblock, loaded: Loaded, now: Time, out: &mut Vec<Action>) {
+    fn ckpt_loaded(
+        &mut self,
+        sb: Superblock,
+        loaded: Loaded,
+        both_copies_valid: bool,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
         let state = loaded.state;
         self.index = loaded.index;
         self.wall_floor = self.wall_floor.max(state.wall_floor);
@@ -534,19 +609,71 @@ impl Shard {
             ckpt_lsn: state.ckpt_lsn,
             epoch: state.epoch,
         };
-        let replay = Replay {
+        let mut replay = Replay {
             table: loaded.table,
             next_seg_seq: state.next_seg_seq,
             max_seg_seq: loaded.max_seg_seq,
+            warm: sb.clean && state.has_cache && both_copies_valid && state.epoch == sb.epoch,
             ..Replay::new(sb, start)
         };
+        if let Err(reason) = self.validate_checkpoint_slots(&mut replay) {
+            return self.fail(reason, out);
+        }
         if !replay.warm {
             // Before the first record is replayed: no cache key survives a crash
             // (INV-4), and the segments of these slots may have been used again.
-            self.index
-                .remove_where(|_, slot| slot.class() == Class::Cache);
+            self.drop_cache_slots();
         }
         self.begin_replay(replay, now, out);
+    }
+
+    fn validate_checkpoint_slots(&self, replay: &mut Replay) -> Result<(), &'static str> {
+        // Validate the C metadata before restoring any of it. In particular,
+        // count the slots afresh and leave the stored rec_live estimate unused.
+        let mut cache = BTreeMap::new();
+        if replay.warm {
+            let mut sequences = BTreeSet::new();
+            for row in replay
+                .table
+                .iter()
+                .filter(|e| matches!(e.stream, Stream::C(_)))
+            {
+                if row.rec_total > row.fill.saturating_sub(SEG_HDR) / REC_MIN
+                    || !sequences.insert(row.seg_seq)
+                {
+                    replay.warm = false;
+                    break;
+                }
+                cache.insert(row.seg, (row, row.rec_total));
+            }
+        }
+
+        let mut durable_fits = true;
+        self.index.for_each_slot(|_, slot| match slot.class() {
+            Class::Durable => durable_fits &= slot_read_fits(slot),
+            Class::Cache if replay.warm => {
+                // The end-of-replay safety net removes slots with no C row.
+                if let Some((row, slots_left)) = cache.get_mut(&slot.addr().seg()) {
+                    if *slots_left == 0 || slot.addr().offset() >= row.fill || !slot_read_fits(slot)
+                    {
+                        replay.warm = false;
+                    } else {
+                        *slots_left -= 1;
+                    }
+                }
+            }
+            Class::Cache => {}
+        });
+        if durable_fits {
+            Ok(())
+        } else {
+            Err("a durable checkpoint slot crosses its segment boundary")
+        }
+    }
+
+    fn drop_cache_slots(&mut self) {
+        self.index
+            .remove_where(|_, slot| slot.class() == Class::Cache);
     }
 
     fn begin_replay(&mut self, mut replay: Replay, now: Time, out: &mut Vec<Action>) {
@@ -637,6 +764,9 @@ impl Shard {
                 match r.look(image, SEG_HDR) {
                     Seen::Damaged if !r.reread => return self.read_again(replay, SEG_HDR, out),
                     Seen::Accepted(_) => {}
+                    Seen::EpochConflict => {
+                        return self.checkpoint_epoch_conflict(replay, SEG_HDR, out);
+                    }
                     _ if first && r.sb.ckpt_first_seg.is_none() => {}
                     _ => return self.leave_chain(replay, now, out),
                 }
@@ -677,6 +807,15 @@ impl Shard {
             };
             match seen {
                 Seen::Accepted(rec) => {
+                    let Some(next_lsn) = r.want.checked_add(1) else {
+                        return self.fail("the D0 record numbers of the store are used up", out);
+                    };
+                    // A later run wrote this record. Its cache layout may have
+                    // reused segments named by the clean checkpoint (D-32).
+                    if r.warm {
+                        r.warm = false;
+                        self.drop_cache_slots();
+                    }
                     let (len, epoch) = (rec.total_len, rec.epoch);
                     match self.apply(r, rec, now, out) {
                         Ok(true) => {}
@@ -688,12 +827,16 @@ impl Shard {
                         Err(IndexFull) => return self.index_is_full(out),
                     }
                     r.at += len;
-                    r.want += 1;
+                    r.want = next_lsn;
                     r.prev_epoch = epoch;
                 }
                 Seen::Damaged if !r.reread => {
                     let at = r.at;
                     return self.read_again(replay, at, out);
+                }
+                Seen::EpochConflict => {
+                    let at = r.at;
+                    return self.checkpoint_epoch_conflict(replay, at, out);
                 }
                 other => {
                     if let Seen::NotNext(epoch) = other {
@@ -726,8 +869,11 @@ impl Shard {
             let reason = format!("D0 segment {} names no usable next segment", r.seg.0);
             return self.fail(&reason, out);
         };
+        let Some(chain_seq) = r.chain_seq.checked_add(1) else {
+            return self.fail("the D0 chain numbers of the store are used up", out);
+        };
         r.seg = next;
-        r.chain_seq += 1;
+        r.chain_seq = chain_seq;
         r.accepted = false;
         r.at = 0;
         r.reread = false;
@@ -786,6 +932,16 @@ impl Shard {
 
     fn index_is_full(&mut self, out: &mut Vec<Action>) {
         self.fail("no index slot left for a record of the log", out);
+    }
+
+    fn checkpoint_epoch_conflict(&mut self, replay: Box<Replay>, at: u32, out: &mut Vec<Action>) {
+        if !replay.reread {
+            return self.read_again(replay, at, out);
+        }
+        self.fail(
+            "the checkpoint epoch would hide the next durable record",
+            out,
+        );
     }
 
     /// The segment of `replay` proves that the record of LSN `durable` was
@@ -900,11 +1056,14 @@ impl Shard {
         let Some(sb_seq) = r.sb.sb_seq.checked_add(1) else {
             return self.fail("the superblock numbers of the store are used up", out);
         };
+        let next_seg_seq = r.next_seg_seq.max(r.max_seg_seq.saturating_add(1));
+        if next_seg_seq == u64::MAX {
+            return self.fail("the segment numbers of the store are used up", out);
+        }
         self.stats.recover_replay_us = micros(r.began_ns, now);
         self.epoch = epoch;
         self.segs.set_epoch(epoch);
-        self.segs
-            .set_next_seg_seq(r.next_seg_seq.max(r.max_seg_seq.saturating_add(1)));
+        self.segs.set_next_seg_seq(next_seg_seq);
         // The segment after the last one of the chain, or the first one of a
         // chain that has none: D0 writes over it whatever it holds.
         if !self.segs.restore_reserved(r.seg, Stream::D0) {
@@ -934,6 +1093,15 @@ impl Shard {
         };
         if let Err(reason) = self.restore_table(&r) {
             return self.fail(&reason, out);
+        }
+        if r.warm {
+            let segs = &self.segs;
+            self.index.remove_where(|_, slot| {
+                slot.class() == Class::Cache
+                    && !segs
+                        .meta(slot.addr().seg())
+                        .is_some_and(|m| matches!(m.stream, Stream::C(_)))
+            });
         }
         if let Err(reason) = self.recount_live() {
             return self.fail(&reason, out);
@@ -983,6 +1151,9 @@ impl Shard {
                     "segment {} of the checkpoint's table has two uses",
                     e.seg.0
                 ));
+            }
+            if matches!(e.stream, Stream::C(_)) {
+                self.close_cache_seg(e.seg);
             }
         }
         Ok(())
@@ -1076,11 +1247,11 @@ impl Shard {
         }
         self.ckpt.last_ns = now.mono_ns;
         self.stats.recover_total_us = micros(self.opened_ns, now);
-        self.phase = if self.shutdown_seen {
-            Phase::Draining
+        if self.shutdown_seen {
+            self.begin_draining();
         } else {
-            Phase::Ready
-        };
+            self.phase = Phase::Ready;
+        }
         // Segments no longer in use may still hold data of the last run.
         for (first, count) in self.segs.free_ranges() {
             out.push(Action::Trim {
@@ -1107,6 +1278,13 @@ fn micros(from_ns: u64, now: Time) -> u64 {
 fn rest_of_block_is_zero(rest: &[u8], at: u32) -> bool {
     let to_block_end = (BLOCK - at % BLOCK) as usize;
     rest.iter().take(to_block_end).all(|&b| b == 0)
+}
+
+/// Whether the read of the whole record of `slot` stays inside its segment.
+fn slot_read_fits(slot: Slot) -> bool {
+    let addr = slot.addr();
+    let (offset, len) = cold_range(addr, slot.span());
+    offset + u64::from(len) <= ssd_offset(addr.seg(), SEG_SIZE)
 }
 
 /// The image of a segment.

@@ -4,7 +4,8 @@
 //! checkpoint; `tick` starts commits, runs eviction from RAM and goes on with the
 //! checkpoint (`sched`, `ram`, `ckpt`). After `Shutdown` the shard is `Draining`
 //! until every operation that arrived before has been answered and a running
-//! checkpoint is over, then `Stopped`. An I/O error on the write path is `Fatal`.
+//! checkpoint is over. It flushes the C streams and takes a clean checkpoint
+//! before `Stopped`. An I/O error on the write path is `Fatal`.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -16,6 +17,7 @@ use crate::ckpt::Checkpointer;
 use crate::commit::{D0Log, InstallMark};
 use crate::consts::{RAM_SEGS_MIN, RAM_SEGS_MIN_SSD, RAM_SEG_BASE, SEG_ID_BITS};
 use crate::cstream::CacheStreams;
+use crate::drain::Drain;
 use crate::index::Index;
 use crate::io::{IoPurpose, IoTable};
 use crate::ops::{Ghost, KeyLocks, OpId, OpTable};
@@ -52,6 +54,8 @@ pub struct Shard {
     pub(crate) boot: Option<Boot>,
     /// `Shutdown` came while `Booting`.
     pub(crate) shutdown_seen: bool,
+    /// Some only while `Draining` in a shard with a file.
+    pub(crate) drain: Option<Drain>,
     /// Epoch of this run, written into new cache records. `segs` and `d0` hold
     /// the same value for the segment headers and the durable records.
     pub(crate) epoch: u32,
@@ -149,6 +153,7 @@ impl Shard {
             wall_floor: 0,
             boot: None,
             shutdown_seen: false,
+            drain: None,
             epoch: RAM_ONLY_EPOCH,
             index,
             segs,
@@ -249,7 +254,7 @@ impl Shard {
             }
             Event::Shutdown => match self.phase {
                 Phase::Booting => self.shutdown_seen = true,
-                Phase::Ready => self.phase = Phase::Draining,
+                Phase::Ready => self.begin_draining(),
                 Phase::Draining | Phase::Stopped => {}
             },
             Event::ConnClosed { conn } => self.forget_conn(conn),
@@ -257,7 +262,7 @@ impl Shard {
             Event::WriteDone { io, result } => self.io_done(Done::Write, io, result, now, out),
             Event::SyncDone { io, result } => self.io_done(Done::Sync, io, result, now, out),
         }
-        self.stop_if_drained(out);
+        self.drain_step(now, out);
         self.refresh_gauges();
     }
 
@@ -346,22 +351,11 @@ impl Shard {
 
     /// Stops the shard for good, without `Stopped` (section 4.2).
     pub(crate) fn fail(&mut self, reason: &str, out: &mut Vec<Action>) {
+        self.drain = None;
         self.phase = Phase::Stopped;
         out.push(Action::Fatal {
             reason: reason.to_string(),
         });
-    }
-
-    /// Ends a clean shutdown once every operation and a running checkpoint are
-    /// over (section 13.3, steps 1, 2 and 6). Every record not durable yet has its
-    /// operation in `ops`, so the last commit is over too. Called at the end of
-    /// `tick` as well: a checkpoint can be cancelled there, with nothing in flight
-    /// that would bring another event.
-    fn stop_if_drained(&mut self, out: &mut Vec<Action>) {
-        if self.phase == Phase::Draining && self.ops.is_empty() && self.ckpt.run.is_none() {
-            self.phase = Phase::Stopped;
-            out.push(Action::Stopped);
-        }
     }
 
     /// Advances background work (`docs/architecture.md` section 15), in a
@@ -370,7 +364,8 @@ impl Shard {
         if matches!(self.phase, Phase::Ready | Phase::Draining) {
             let now = self.store_time(now);
             self.run_background(now, out);
-            self.stop_if_drained(out);
+            self.drain_step(now, out);
+            self.wake_background(now, out);
             self.refresh_gauges();
         }
     }

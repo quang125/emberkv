@@ -31,7 +31,7 @@ use crate::ram::OwnedRec;
 use crate::record::{
     decode, encoded_len, walk_segment, RecordCrc, RecordRef, RecordSpec, WalkStop,
 };
-use crate::segtab::{ssd_offset, SegImage};
+use crate::segtab::{ssd_offset, SegImage, SegState};
 use crate::shard::Shard;
 use crate::types::{span_of, ttl_class, Addr, Class, KeyHash, SegId, Slot, Stream, Time};
 
@@ -303,18 +303,37 @@ impl Shard {
     /// records, so its image goes and the segment is closed. A completion for
     /// another use of the segment is ignored.
     pub(crate) fn cache_write_done(&mut self, seg: SegId, seg_seq: u64) {
-        let Some(meta) = self.segs.meta(seg).filter(|m| m.seg_seq == seg_seq) else {
-            return;
-        };
-        let (stream, max_expire) = (meta.stream, meta.max_expire);
-        if !self.cstreams.writing.remove(&seg) {
+        if !self.segs.meta(seg).is_some_and(|m| m.seg_seq == seg_seq)
+            || !self.cstreams.writing.remove(&seg)
+        {
             return;
         }
         let dropped = self.segs.drop_image(seg);
         debug_assert!(dropped, "a written C segment must have a frozen image");
-        self.cstreams.closed.insert(seg_seq, seg);
-        if stream != Stream::C(C_NO_EXPIRY) && max_expire != 0 {
-            self.cstreams.expiry.insert((max_expire, seg_seq, seg));
+        self.close_cache_seg(seg);
+    }
+
+    /// Puts a `Sealed` C segment without image into `closed` and, for C0 to C6
+    /// with an expiry, into `expiry`.
+    pub(crate) fn close_cache_seg(&mut self, seg: SegId) {
+        let Some(meta) = self.segs.meta(seg) else {
+            return; // The caller has already found or restored the segment.
+        };
+        debug_assert_eq!(meta.state, SegState::Sealed);
+        debug_assert!(matches!(meta.stream, Stream::C(_)) && meta.image.is_none());
+        self.cstreams.closed.insert(meta.seg_seq, seg);
+        if meta.stream != Stream::C(C_NO_EXPIRY) && meta.max_expire != 0 {
+            self.cstreams
+                .expiry
+                .insert((meta.max_expire, meta.seg_seq, seg));
+        }
+    }
+
+    /// Drops a running reclaim: its segment goes back with `close_cache_seg`.
+    /// Records already handled stay handled.
+    pub(crate) fn abandon_reclaim(&mut self) {
+        if let Some(reclaim) = self.cstreams.reclaim.take() {
+            self.close_cache_seg(reclaim.seg);
         }
     }
 
@@ -2149,9 +2168,8 @@ mod write_tests {
         assert_eq!(rig.req(cget(b"k")), value_of(b"v"));
     }
 
-    // A clean shutdown waits for a cold GET and not for a cache write.
     #[test]
-    fn shutdown_waits_for_the_cold_get_and_not_for_the_cache_write() {
+    fn shutdown_waits_for_the_cold_get_and_the_cache_write() {
         let mut rig = cold_rig(&[(b"k", b"v", TTL_C1)]);
         admit(&mut rig, &[(b"w", b"w", TTL_C1)]);
         flush_all(&mut rig);
@@ -2160,9 +2178,10 @@ mod write_tests {
         assert_eq!(rig.shard.phase(), Phase::Draining);
         assert!(rig.step_at(1), "the read");
         assert_eq!(rig.take_replies(), [(id, value_of(b"v"))]);
-        assert_eq!(rig.shard.phase(), Phase::Stopped);
+        assert_eq!(rig.shard.phase(), Phase::Draining);
         assert_eq!(rig.io.len(), 1, "the cache write is still out");
-        while rig.step() {}
+        assert!(rig.others.is_empty());
+        rig.settle();
         assert!(matches!(&rig.others[..], [Action::Stopped]));
     }
 
@@ -2963,12 +2982,16 @@ mod reclaim_tests {
         assert_eq!(slots_into(&rig, seg).len(), 1);
         end_io(&mut rig, 0);
         assert_eq!(rig.take_replies()[0].1, Response::NotFound);
+        assert!(others(&rig).is_empty());
+        rig.settle();
         assert_eq!(others(&rig), ["Stopped"]);
 
         let (mut rig, seg, _) = reading_rig();
         rig.event(Event::Shutdown);
+        assert!(rig.shard.cstreams.reclaim.is_none());
+        assert!(others(&rig).is_empty());
+        rig.settle();
         assert_eq!(others(&rig), ["Stopped"]);
-        while rig.step() {}
         assert!(!is_free(&rig, seg));
         assert_eq!(rig.others.len(), 1);
     }

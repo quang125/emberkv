@@ -3297,12 +3297,14 @@ mod durable_tests {
         assert_eq!(rig.others.len(), 1);
     }
 
-    // With nothing waiting, `Shutdown` stops the shard at once.
     #[test]
-    fn shutdown_of_an_idle_shard_is_immediate() {
+    fn shutdown_of_an_idle_file_shard_waits_for_its_checkpoint() {
         let mut rig = D0Rig::new();
         assert_eq!(rig.req(dput(b"k", b"v", 0)), Response::Ok);
         rig.event(Event::Shutdown);
+        assert_eq!(rig.shard.phase(), Phase::Draining);
+        assert!(rig.others.is_empty());
+        rig.settle();
         assert!(matches!(rig.others.as_slice(), [Action::Stopped]));
     }
 
@@ -5101,6 +5103,9 @@ mod cold_tests {
         assert!(rig.others.is_empty());
         rig.step();
         assert_eq!(rig.take_replies(), [(id, value_of(b"d"))]);
+        assert_eq!(rig.shard.phase(), Phase::Draining);
+        assert!(rig.others.is_empty());
+        rig.settle();
         assert!(matches!(rig.others.as_slice(), [Action::Stopped]));
         assert_eq!(rig.shard.phase(), Phase::Stopped);
     }
