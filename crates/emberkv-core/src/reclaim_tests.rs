@@ -104,25 +104,27 @@ fn old_value(i: u32) -> Vec<u8> {
     v
 }
 
+/// Keys and the value each has.
+type Values = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// A shard whose first D0 segment no slot points into any more, while the
 /// checkpoint in effect still does: it holds LSNs that the checkpoint covers,
 /// and every key in it was written again after that checkpoint. The first
 /// `kept` keys are not written again. Returns the rig, the segment and the
 /// value each key has.
-fn swept_first_segment(kept: u32, nbuckets: u32) -> (D0Rig, SegId, Vec<(Vec<u8>, Vec<u8>)>) {
+fn swept_first_segment(kept: u32, nbuckets: u32) -> (D0Rig, SegId, Values) {
     let mut c = cfg(crate::consts::RAM_SEGS_MIN_SSD);
     c.nbuckets = nbuckets;
     let mut rig = D0Rig::with(c, 64);
     rig.unchecked = true;
-    let seg = rig.shard.d0.as_ref().expect("a log").open_seg();
     let mut n = 0;
     while rig.shard.new_area.is_empty() {
         assert_eq!(rig.req(dput(&key(n), &old_value(n), 0)), Response::Ok);
         n += 1;
     }
-    let seg = seg.unwrap_or_else(|| rig.shard.new_area.ids()[0]);
+    let seg = rig.shard.new_area.ids()[0];
     checkpoint(&mut rig);
-    let mut want: Vec<(Vec<u8>, Vec<u8>)> = (0..kept).map(|i| (key(i), old_value(i))).collect();
+    let mut want: Values = (0..kept).map(|i| (key(i), old_value(i))).collect();
     for i in kept..n {
         let value = format!("new{i}").into_bytes();
         assert_eq!(rig.req(dput(&key(i), &value, 0)), Response::Ok);
