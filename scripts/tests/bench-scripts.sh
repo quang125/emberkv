@@ -135,11 +135,18 @@ if [[ "$cmd" == wipefs && " $* " == *" --no-act "* ]]; then
         echo "wipefs: error: probing failed" >&2
         exit 1
     fi
-    if [[ -f "$dir/log/signatures" ]]; then /usr/bin/cat "$dir/log/signatures"; fi
-    if [[ -f "$dir/log/disk_has_ext4" ]]; then
-        uuid="$(/usr/bin/cat "$dir/log/disk_has_ext4")"
-        printf 'ext4 0x438 %s\n' "${uuid:-0000-old}"
-    fi
+    # Pad the columns as util-linux does: each to its widest value, trailing
+    # blanks included when a signature has no UUID.
+    {
+        if [[ -f "$dir/log/signatures" ]]; then /usr/bin/cat "$dir/log/signatures"; fi
+        if [[ -f "$dir/log/disk_has_ext4" ]]; then
+            uuid="$(/usr/bin/cat "$dir/log/disk_has_ext4")"
+            printf 'ext4 0x438 %s\n' "${uuid:-0000-old}"
+        fi
+    } | /usr/bin/awk '{ row[NR] = $0; t[NR] = $1; o[NR] = $2; u[NR] = $3; n[NR] = NF
+            if (length($1) > tw) tw = length($1); if (length($2) > ow) ow = length($2) }
+        END { for (i = 1; i <= NR; i++)
+            if (n[i] == 2 || n[i] == 3) printf "%-*s %-*s %s\n", tw, t[i], ow, o[i], u[i]; else print row[i] }'
     exit 0
 fi
 printf '%s %s\n' "$cmd" "$*" >>"$dir/log/invoked.log"
@@ -199,6 +206,12 @@ case "$cmd" in
         if [[ "${STUB_NON_RZAT:-0}" != 1 ]]; then
             rm -f "$dir/log/disk_has_ext4" "$dir/log/signatures"
         fi
+        if [[ -n "${STUB_PARTIAL_DISCARD:-}" ]]; then
+            printf '%s\n' "$STUB_PARTIAL_DISCARD" >"$dir/log/signatures"
+        fi
+        if [[ -n "${STUB_SIGNAL_SECOND_DISCARD:-}" && "$(grep -c '^blkdiscard ' "$dir/log/invoked.log")" == 2 ]]; then
+            kill "-$STUB_SIGNAL_SECOND_DISCARD" "$PPID"
+        fi
         if [[ -n "${STUB_SIGNATURE_AFTER_DISCARD:-}" ]]; then
             printf '%s\n' "$STUB_SIGNATURE_AFTER_DISCARD" >"$dir/log/signatures"
         fi
@@ -235,6 +248,8 @@ STUB
 
     ln -s /usr/bin/setsid "$d/bin/setsid"
     ln -s /usr/bin/sleep "$d/bin/sleep"
+    ln -s /usr/bin/rm "$d/bin/rm"
+    ln -s /usr/bin/mkfifo "$d/bin/mkfifo"
 
     cat >"$d/bin/python3" <<'STUB'
 #!/bin/bash
@@ -1644,7 +1659,12 @@ echo "=== review T-9.2-3 tests ==="
 
 # One wipe run on a clean fake disk; extra arguments override the defaults.
 # SIG_WRAP restores the default SIGINT action however the suite was started.
-SIG_WRAP=(python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])')
+# (nohup and some runners start the suite with SIGHUP ignored, which Bash
+# cannot trap afterwards.)
+SIG_WRAP=(python3 -c 'import os, signal, sys
+for name in ("SIGINT", "SIGHUP", "SIGTERM", "SIGPIPE"):
+    signal.signal(getattr(signal, name), signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])')
 wipe_args() {
     local d="$1"
     WIPE_ARGS=(--name t --drive "$d/dev/nvme0n1" --mem-limit 1G --cgroup-mode dir --cgroup-dir "$d/cg"
@@ -1914,6 +1934,130 @@ PATH="$d/bin:$PATH" BENCH_PROC_ROOT="$d/proc" BENCH_SYS_ROOT="$d/sys" \
 assert_eq "bench_env rejects a system named twice" "2" "$rc"
 assert_not_contains "help claims no latency percentiles" "p999_us" "$("$RUN_SCRIPT" --help)"
 assert_eq "byte stats read leading zeros as decimal" "9 8 10 2" "$(compute_byte_stats 08 09 10)"
+
+echo "=== review T-9.2-4 tests ==="
+
+# The controller sends no signal: record any "kill" it runs.
+record_kills() {
+    sed -i "s|^set -euo pipefail\$|set -euo pipefail\nkill() { printf '%s\\\\n' \"\$*\" >>'$1/log/kill.log'; builtin kill \"\$@\"; }|" "$1/bench-run"
+}
+assert_no_kill() {
+    local name="$1" d="$2"
+    [[ ! -e "$d/log/kill.log" ]] && pass "$name: the controller signals nothing" ||
+        fail "$name: the controller signalled: $(tr '\n' ';' <"$d/log/kill.log")"
+}
+
+d="$(make_clean_wipe_env between_runs)"
+record_kills "$d"
+STUB_SIGNAL_SECOND_DISCARD=TERM wipe_run "$d"
+assert_eq "signal between two runs exit status" "143" "$rc"
+assert_eq "signal between two runs reached the second preparation" "2" "$(grep -c '^blkdiscard ' "$d/log/invoked.log")"
+assert_no_kill "signal between two runs" "$d"
+assert_machine_restored "signal between two runs" "$d"
+
+# A second fork that does not happen leaves "$!" naming the first supervisor.
+d="$(make_clean_wipe_env no_fork)"
+record_kills "$d"
+sed -i 's/^launch_supervisor() {$/launch_supervisor() {\n    (($2 != 2)) || return 0/' "$d/bench-run"
+wipe_run "$d"
+[[ "$rc" != 0 ]] && pass "failed fork exits non-zero" || fail "failed fork exits non-zero"
+assert_contains "failed fork message" "could not start the workload supervisor" "$err"
+assert_no_kill "failed fork" "$d"
+assert_machine_restored "failed fork" "$d"
+
+d="$(make_clean_wipe_env no_worker_fork)"
+sed -i 's/^    worker = os.fork()$/    raise OSError("Resource temporarily unavailable")/' "$d/bench-run"
+wipe_run "$d"
+[[ "$rc" != 0 ]] && pass "failed worker fork exits non-zero" || fail "failed worker fork exits non-zero"
+assert_contains "failed worker fork message" "cannot start the workload" "$err"
+assert_machine_restored "failed worker fork" "$d"
+
+# Orphans under a parent that never reaps them (a container init, for example).
+NO_REAP=(python3 -c 'import ctypes, os, sys
+ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)
+child = os.fork()
+if child == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+sys.exit(code if code >= 0 else 128 - code)')
+d="$(make_clean_wipe_env zombie_orphan)"
+wipe_args "$d"
+rc=0
+err="$(PATH="$d/bin:$PATH" "${NO_REAP[@]}" "${SIG_WRAP[@]}" "$d/bench-run" "${WIPE_ARGS[@]}" \
+    --load-cmd "sleep 20 >/dev/null 2>&1 & echo \$! >>'$d/log/holders'" 2>&1)" || rc=$?
+assert_eq "zombie left in the group does not fail the run" "0" "$rc"
+assert_not_contains "zombie left in the group is not reported as running" "cannot confirm" "$err"
+assert_holders_stopped zombie_orphan "$d"
+
+# A zombie that stays in the group: its parent left the group and never reaps.
+d="$(make_clean_wipe_env zombie_held)"
+sed -i -e 's/^readonly STOP_TERM_TENTHS=100$/readonly STOP_TERM_TENTHS=5/' \
+    -e 's/^readonly STOP_KILL_TENTHS=100$/readonly STOP_KILL_TENTHS=5/' "$d/bench-run"
+cat >"$d/hold_zombie.py" <<'PY'
+import os, sys, time
+if os.fork() == 0:
+    os._exit(0)
+os.setpgid(0, 0)
+with open(sys.argv[1], "w") as out:
+    out.write("%d\n" % os.getpid())
+time.sleep(8)
+PY
+wipe_run "$d" --load-cmd "python3 '$d/hold_zombie.py' '$d/log/holders' >/dev/null 2>&1 & sleep 1"
+assert_not_contains "a held zombie counts as stopped" "cannot confirm" "$err"
+assert_contains "the escaped holder is reported" "outside the workload process group" "$err"
+[[ "$rc" != 0 ]] && pass "an escaped process fails the run" || fail "an escaped process fails the run"
+holder="$(cat "$d/log/holders")"
+pid_running "$holder" && pass "an escaped process is not hunted" || fail "an escaped process is not hunted"
+assert_eq "an escaped process prevents the next run" "1" "$(grep -c '^blkdiscard ' "$d/log/invoked.log")"
+kill -KILL "$holder" 2>/dev/null || true
+
+# Killing the script itself still stops the workload (the control pipe closes).
+d="$(make_clean_wipe_env controller_killed)"
+signal_run "$d" KILL --load-cmd "$(grandchild_load "$d")"
+waited=0
+while pid_running "$(cat "$d/log/holders")" && ((waited < 50)); do
+    sleep 0.1
+    waited=$((waited + 1))
+done
+assert_holders_stopped "SIGKILL of bench-run" "$d"
+
+# Nothing found on PATH takes part in a decision about wiping.
+for tool in awk sort paste tr grep sed cut; do
+    d="$(make_clean_wipe_env "shadow_$tool")"
+    mkdir -p "$d/shadow"
+    printf '#!/bin/sh\n/usr/bin/cat >/dev/null\nexit 0\n' >"$d/shadow/$tool"
+    chmod +x "$d/shadow/$tool"
+    printf 'zfs_member 0x3f000 1234567\n' >"$d/log/signatures"
+    wipe_args "$d"
+    rc=0
+    err="$(PATH="$d/shadow:$d/bin:$PATH" "$d/bench-run" "${WIPE_ARGS[@]}" </dev/null 2>&1)" || rc=$?
+    assert_refused "shadowed_$tool" "carries on-disk signatures: zfs_member" "$d"
+done
+
+rc=0
+err="$(bash -c 'source "$1"
+    probe_signatures() { SIGNATURES="   "$'\''\n'\''; }
+    WIPE_DEV=/fake/disk
+    authorize_signatures
+    echo AUTHORIZED' _ "$RUN_SCRIPT" 2>&1)" || rc=$?
+assert_contains "signatures that cannot be named are refused" "cannot name the signatures" "$err"
+assert_not_contains "signatures that cannot be named are not authorized" "AUTHORIZED" "$err"
+
+# wipefs pads its columns, so a partial discard changes the text of a line.
+d="$(make_clean_wipe_env padded)"
+printf 'gpt 0x200\ngpt 0x13ffffe00\nPMBR 0x1fe\n' >"$d/log/signatures"
+STUB_PARTIAL_DISCARD='gpt 0x200' wipe_run "$d" --prepare-mode blkdiscard --erase-signature gpt,PMBR
+assert_eq "a surviving authorized signature is recognized whatever the padding" "0" "$rc"
+[[ "$rc" == 0 ]] || tail -n 8 <<<"$err" >&2
+
+# --device given as a by-id link.
+d="$(make_stub_env env_device_link)"
+ln -s nvme0n1 "$d/dev/by-id-ssd"
+rm "$d/bin/readlink" # the stub does not follow links
+out="$(PATH="$d/bin:$PATH" BENCH_PROC_ROOT="$d/proc" BENCH_SYS_ROOT="$d/sys" \
+    STUB_FINDMNT_MAJMIN='259:0 ext4 rw,noatime' STUB_LSBLK_PKNAME='' \
+    "$ENV_SCRIPT" --device "$d/dev/by-id-ssd")"
+assert_contains "bench_env --device follows a link" '"filesystem": "ext4"' "$out"
 
 echo "=== results: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 ((FAIL_COUNT == 0))
