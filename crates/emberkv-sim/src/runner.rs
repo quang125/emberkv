@@ -47,7 +47,7 @@ use crate::disk::{CrashProfile, SimDisk, SyncToken, WriteToken};
 use crate::model::{Model, ModelConfig, Violation, INV_22, INV_IDS};
 use crate::queue::EventQueue;
 use crate::rng::Rng;
-use crate::scenario::{CkptModes, DurableModes, Scenario};
+use crate::scenario::{CkptModes, DurableModes, MachineKind, Scenario};
 use crate::toy::{ToyConfig, ToyStore};
 use crate::workload::{WorkItem, Workload};
 
@@ -1525,9 +1525,22 @@ impl<M: Machine> Runner<M> {
     fn draw_aim(&mut self) -> Option<Aim> {
         let c = self.sc.ckpt.filter(|c| c.aim_pct > 0)?;
         if self.fault_rng.chance(u32::from(c.aim_pct), PCT) {
-            let i = self.fault_rng.below(CKPT_POINTS as u64);
+            // Narrow checkpoints fit in one segment. Only the wide seeds can
+            // target the gap between two checkpoint writes.
+            let last = CKPT_POINTS as u64;
+            let i = match self.sc.machine {
+                MachineKind::ShardFile { nbuckets, .. } if c.wide_pct > 0 => {
+                    if nbuckets < c.wide_nbuckets {
+                        1 + self.fault_rng.below(last - 1)
+                    } else {
+                        // Give the point that only wide seeds can hit extra chances.
+                        self.fault_rng.below(last + 2) % last
+                    }
+                }
+                _ => self.fault_rng.below(last),
+            };
             Some(Aim::At {
-                target: CkptPoint::ALL[usize::try_from(i).unwrap_or(0)],
+                target: CkptPoint::ALL[i as usize],
                 left: c.aim_wait,
             })
         } else {

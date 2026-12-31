@@ -1,10 +1,4 @@
-//! T-6.5 part A: the runner of the simulator follows graceful shutdowns and aims crashes at
-//! the steps of a checkpoint. The core of `stage/5` writes no checkpoint and stops without a
-//! clean superblock, so these tests drive the toy store, wrapped in small fakes that misbehave
-//! on purpose or write the I/O of a checkpoint in the order of "Life of a checkpoint".
-//!
-//! Left for part B: the scenario `ckpt` itself, the counters test over real checkpoints,
-//! INV-20, the planted bugs, and `DEFAULT_SCENARIO`.
+//! T-6.5: runner tests with a wrapped toy store and coverage tests with the real shard.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -14,6 +8,7 @@ use emberkv_buf::AlignedBuf;
 use emberkv_core::api::{Action, DiskView, Event, IoBuf, IoId, Machine, Op, Phase, Response};
 use emberkv_core::consts::{BLOCK, SEG_BASE, SEG_SIZE};
 use emberkv_core::record::{encode_seg_header, SegHeader};
+use emberkv_core::shard::Shard;
 use emberkv_core::types::{Class, SegId, Stream, Time};
 use emberkv_sim::runner::{
     check_seed, run_seed, shard_runner, CkptPoint, Failure, RunStats, Runner, CKPT_POINTS,
@@ -46,6 +41,8 @@ enum Quirk {
     SilentStop,
     /// After a graceful shutdown every durable GET of the observation says `NOT_FOUND`.
     LosesDurableAfterClean,
+    /// Opening after a clean stop emits `Fatal`.
+    FatalAfterClean,
 }
 
 /// Ticks a `SlowStop` machine takes before it starts to stop.
@@ -128,6 +125,11 @@ impl Wrap {
         };
         let inner = ToyStore::open(cfg, now, out);
         let after_clean = shared.stopped.get() > 0;
+        if after_clean && quirk == Quirk::FatalAfterClean {
+            out.push(Action::Fatal {
+                reason: "cannot load shutdown checkpoint".into(),
+            });
+        }
         shared.opened.set(shared.opened.get() + 1);
         shared.observed.borrow_mut().push(0);
         Wrap {
@@ -561,6 +563,20 @@ fn a_violation_after_a_clean_shutdown_is_still_caught() {
     assert_eq!(caught, 10);
 }
 
+#[test]
+fn fatal_on_a_clean_reopen_is_inv_19() {
+    let sc = Scenario {
+        ckpt: Some(modes()),
+        ..base()
+    };
+    let f = run(&sc, 0, Quirk::FatalAfterClean, None).expect_err("clean reopen must succeed");
+    assert_eq!(f.violation.inv, "INV-19");
+    assert!(f
+        .violation
+        .detail
+        .contains("cannot load shutdown checkpoint"));
+}
+
 // Without a shutdown the same machine is correct: the failure above comes from the shutdown.
 #[test]
 fn the_quirk_is_harmless_without_a_shutdown() {
@@ -774,7 +790,7 @@ fn nothing_is_counted_while_opening() {
 
 #[test]
 fn no_older_scenario_has_ckpt_modes() {
-    for name in scenario_names() {
+    for name in scenario_names().into_iter().filter(|&name| name != "ckpt") {
         let sc = scenario(name).expect("listed");
         assert_eq!(sc.ckpt, None, "{name}");
         // A seed of such a scenario is the scenario.
@@ -849,9 +865,7 @@ fn the_digests_of_the_older_scenarios_are_unchanged() {
 
 // ---- the real shard ------------------------------------------------------------------
 
-// The real shard writes checkpoints and opens from them. Until T-6.4 it stops without a clean
-// superblock, so the cache is lost at every graceful reopen, which section 6.3 allows. The
-// durable class is not. 300 seeds with 2 604 checkpoints passed when this was written.
+// The real shard writes checkpoints and opens from them across multiple shutdowns.
 #[test]
 fn the_real_shard_stops_and_reopens() {
     let mut sc = scenario("cache-ssd").expect("exists");
@@ -875,6 +889,179 @@ fn the_real_shard_stops_and_reopens() {
     }
     assert!(shutdowns >= 2 && clean == shutdowns, "{shutdowns} {clean}");
     assert!(checkpoints >= 4, "{checkpoints}");
+}
+
+const CKPT_SEEDS: u64 = 24;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct CkptLoad {
+    ssd_data_bytes: u64,
+    narrow_overflow_buckets: u64,
+    verify_reads: u64,
+}
+
+/// Sample the real shard at structural checks, including those just before a crash.
+struct CkptProbe {
+    shard: Shard,
+    load: Rc<Cell<CkptLoad>>,
+    narrow: bool,
+}
+
+impl CkptProbe {
+    fn sample_load(&self) {
+        let segs = self.shard.segtab();
+        let data_bytes: u64 = segs
+            .ssd_ids_in_use()
+            .into_iter()
+            .filter_map(|id| segs.meta(id))
+            .filter(|meta| meta.rec_live > 0)
+            .map(|meta| match meta.stream {
+                Stream::D0 => u64::from(meta.durable),
+                Stream::C(_) => u64::from(meta.flushed),
+                _ => 0,
+            })
+            .sum();
+        let stats = self.shard.stats();
+        let mut load = self.load.get();
+        load.ssd_data_bytes = load.ssd_data_bytes.max(data_bytes);
+        if self.narrow {
+            load.narrow_overflow_buckets = load
+                .narrow_overflow_buckets
+                .max(stats.index_overflow_buckets);
+        }
+        load.verify_reads = load.verify_reads.max(stats.ssd_reads_verify);
+        self.load.set(load);
+    }
+}
+
+impl Machine for CkptProbe {
+    fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>) {
+        self.shard.handle(now, ev, out);
+    }
+
+    fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
+        self.shard.tick(now, out);
+    }
+
+    fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String> {
+        self.sample_load();
+        self.shard.check_invariants(disk)
+    }
+
+    fn check_quick(&self, disk: &dyn DiskView) -> Result<(), String> {
+        self.sample_load();
+        self.shard.check_quick(disk)
+    }
+
+    fn phase(&self) -> Phase {
+        self.shard.phase()
+    }
+}
+
+struct CkptRates {
+    counters: [(&'static str, u32); 13],
+    crash_at: [u32; CKPT_POINTS],
+    aimed: u32,
+    missed: u32,
+    load: CkptLoad,
+}
+
+fn ckpt_rates() -> CkptRates {
+    let sc = scenario("ckpt").expect("ckpt exists");
+    let narrow_buckets = sc.shard_config().expect("shard config").nbuckets;
+    let load = Rc::new(Cell::new(CkptLoad::default()));
+    let mut rates = CkptRates {
+        counters: [("", 0); 13],
+        crash_at: [0; CKPT_POINTS],
+        aimed: 0,
+        missed: 0,
+        load: CkptLoad::default(),
+    };
+    for seed in 0..CKPT_SEEDS {
+        let one = sc.for_seed(seed);
+        let cfg = one.shard_config().expect("shard config");
+        let load = Rc::clone(&load);
+        let mut r = Runner::new(&one, seed, move |now, out| CkptProbe {
+            shard: Shard::open(cfg.clone(), now, out),
+            load: Rc::clone(&load),
+            narrow: cfg.nbuckets == narrow_buckets,
+        });
+        r.run()
+            .unwrap_or_else(|f| panic!("seed {seed}, step {}: {:?}", f.step, f.violation));
+        let st = r.stats();
+        let counters = [
+            ("crashes", st.crashes),
+            ("checkpoints", st.checkpoints),
+            ("checkpoints_multi", st.checkpoints_multi),
+            ("shutdowns", st.shutdowns),
+            ("clean_reopens", st.clean_reopens),
+            ("crash_in_stopping", st.crash_in_stopping),
+            ("crash_after_warm", st.crash_after_warm),
+            ("cache_found_after_clean", st.cache_found_after_clean),
+            ("read_flips", st.read_flips),
+            ("read_errs", st.read_errs),
+            ("read_faults_booting", st.read_faults_booting),
+            ("read_faults_ready", st.read_faults_ready),
+            ("read_slows", st.read_slows),
+        ];
+        for ((label, total), (name, n)) in rates.counters.iter_mut().zip(counters) {
+            *label = name;
+            *total += n;
+        }
+        for (total, n) in rates.crash_at.iter_mut().zip(st.crash_at) {
+            *total += n;
+        }
+        rates.aimed += st.aimed_crashes;
+        rates.missed += st.aims_missed;
+    }
+    rates.load = load.get();
+    rates
+}
+
+#[test]
+fn ckpt_covers_shutdown_and_every_checkpoint_point() {
+    let CkptRates {
+        counters,
+        crash_at,
+        aimed,
+        missed,
+        load,
+    } = ckpt_rates();
+    for (name, count) in counters {
+        assert!(count > 0, "{name} was never reached");
+    }
+    for (point, count) in CkptPoint::ALL.into_iter().zip(crash_at) {
+        assert!(count > 0, "{point:?} was never reached");
+    }
+    assert!(aimed > 0 && missed <= aimed / 4, "{missed}/{aimed} missed");
+    assert!(load.ssd_data_bytes > 32 * u64::from(SEG_SIZE), "{load:?}");
+    assert!(load.narrow_overflow_buckets >= 64, "{load:?}");
+    assert!(load.verify_reads > 0, "{load:?}");
+}
+
+#[test]
+#[ignore = "measures ckpt coverage and runtime"]
+fn measure_ckpt_rates() {
+    let start = std::time::Instant::now();
+    let CkptRates {
+        counters,
+        crash_at,
+        aimed,
+        missed,
+        load,
+    } = ckpt_rates();
+    for (name, count) in counters {
+        println!("{name}: {count}");
+    }
+    for (point, count) in CkptPoint::ALL.into_iter().zip(crash_at) {
+        println!("{point:?}: {count}");
+    }
+    println!("aims_missed: {missed}/{aimed}");
+    println!("load peaks: {load:?}");
+    println!(
+        "{:.3} s/seed",
+        start.elapsed().as_secs_f64() / CKPT_SEEDS as f64
+    );
 }
 
 #[test]
