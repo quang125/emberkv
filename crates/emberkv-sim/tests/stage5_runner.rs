@@ -453,7 +453,7 @@ fn measure_cache_ssd_rates() {
 const SEEDS: u64 = 100;
 const THREADS: u64 = 6;
 
-// `cache-ssd` is the default scenario from T-5.5.
+// `cache-ssd` was the default scenario in T-5.5; from T-6.5 it is `ckpt`.
 #[test]
 fn cache_ssd_is_not_the_default_scenario_any_more() {
     assert_eq!(DEFAULT_SCENARIO, "ckpt");
