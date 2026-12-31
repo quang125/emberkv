@@ -25,7 +25,7 @@ use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use emberkv_client::Client;
+use emberkv_client::{Client, Reply};
 use emberkv_hash::{Class, KEY_MAX, VAL_MAX};
 use emberkv_proto::Status;
 
@@ -63,6 +63,10 @@ pub const USAGE: &str = "usage:
                      [--pin-cores <c1,c2,...|a-b>] [--per-shard]
                      [--record <path>] [--allow-err-full]
                      [--seed <u64>] [--out <path>]
+                     [--pipeline <1..=1023, default 1>]
+                       above 1 (TCP, closed loop only) each thread sends that many requests as one
+                       batch; the latency of a request is from the send of its batch until the
+                       client has read its own reply (replies are read shard by shard)
   emberkv-bench ycsb --workload <a|b|c|d|f>
                      (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
                      --keys <n> --seconds <s> (--conns <c> | --threads <t>) [--zipf <theta, default 0.99>]
@@ -90,6 +94,9 @@ const FILL_BATCH: usize = 512;
 const VERIFY_BATCH_DEFAULT: usize = 256;
 /// Periodic checkpoint interval (keys) while `fill --record` runs.
 const RECORD_FILL_SAVE_EVERY: u64 = 100_000;
+/// Largest `mix --pipeline`: a batch may go to one shard as a whole, and a
+/// connection allows 1 024 unanswered requests (`docs/protocol.md` section 5).
+const PIPELINE_MAX: usize = 1023;
 
 /// Flags shared by `mix` and `ycsb` (value flags).
 const RUN_VALUE_FLAGS: &[&str] = &[
@@ -1036,12 +1043,15 @@ struct RunSpec {
     allow_err_full: bool,
     seed: u64,
     out_path: Option<PathBuf>,
+    /// Requests each thread sends as one batch; 1 is one request at a time.
+    pipeline: usize,
 }
 
 impl RunSpec {
     fn parse_mix(args: &[String]) -> Result<RunSpec, BenchError> {
         let mut allowed = RUN_VALUE_FLAGS.to_vec();
         allowed.push("get-pct");
+        allowed.push("pipeline");
         let flags = Flags::parse(args, &allowed, RUN_BOOL_FLAGS)?;
         let get_pct: u8 = flags.require("get-pct")?;
         if get_pct > 100 {
@@ -1130,7 +1140,27 @@ impl RunSpec {
         let seed: u64 = flags.optional("seed")?.unwrap_or(SEED);
         let out_path = flags.text("out").map(PathBuf::from);
         let target = TargetCfg::from_flags(flags, keys, durable_pct)?;
+        let pipeline: usize = flags.optional("pipeline")?.unwrap_or(1);
+        if !(1..=PIPELINE_MAX).contains(&pipeline) {
+            return usage(format!("--pipeline must be 1..={PIPELINE_MAX}"));
+        }
+        if pipeline > 1 {
+            // The batched loop keeps no record and stops by time only.
+            if record.is_some() {
+                return usage("--pipeline cannot be used with --record");
+            }
+            if ops.is_some() {
+                return usage("--pipeline cannot be used with --ops");
+            }
+            if !matches!(target, TargetCfg::Tcp(_)) {
+                return usage("--pipeline needs a server (--port), not --embedded");
+            }
+            if !matches!(mode, Mode::Closed) {
+                return usage("--pipeline cannot be used with --mode open");
+            }
+        }
         Ok(RunSpec {
+            pipeline,
             command,
             workload,
             target,
@@ -1207,6 +1237,9 @@ impl RunSpec {
         p.push(("key_size".into(), self.key_size.to_string()));
         p.push(("value_size".into(), self.value_size.to_string()));
         p.push(("seed".into(), self.seed.to_string()));
+        if self.pipeline > 1 {
+            p.push(("pipeline".into(), self.pipeline.to_string()));
+        }
         p
     }
 }
@@ -1836,6 +1869,15 @@ fn worker(mut ctx: WorkerCtx<'_>) -> WorkerResult {
     };
 
     ctx.start_line.wait();
+    if pin_err.is_none() && spec.pipeline > 1 {
+        match (ctx.session, ctx.duration) {
+            (Session::Tcp(client), Some(duration)) => {
+                return pipeline_worker(spec, client, rng, ctx.zipf, ctx.cache_zipf, duration);
+            }
+            // `RunSpec` parsing refuses every other combination.
+            _ => unreachable!("--pipeline needs a server and --seconds"),
+        }
+    }
     if let Some(msg) = pin_err {
         errors.push(msg);
         return WorkerResult {
@@ -2083,6 +2125,131 @@ fn worker(mut ctx: WorkerCtx<'_>) -> WorkerResult {
     }
 }
 
+/// One generated request of a batch.
+struct Planned {
+    class: Class,
+    is_get: bool,
+    key_id: u64,
+    key: Vec<u8>,
+    shard: usize,
+    ttl_s: u32,
+}
+
+/// The closed loop of `mix --pipeline <d>`, `d > 1`: batches of `d` requests
+/// until the run time is over; a batch once sent is read to its end. The
+/// random numbers are drawn in the same order as one request at a time, so a
+/// seed gives the same requests at every depth.
+///
+/// The latency of a request runs from the send of its batch until the client
+/// has read its own reply.
+fn pipeline_worker(
+    spec: &RunSpec,
+    mut client: Client,
+    mut rng: Rng,
+    zipf: &Zipf,
+    cache_zipf: &Zipf,
+    duration: Duration,
+) -> WorkerResult {
+    let depth = spec.pipeline;
+    let mut done = WorkerResult {
+        hist: Histogram::new(),
+        ops: 0,
+        requests: 0,
+        hit_cache: 0,
+        miss_cache: 0,
+        hit_durable: 0,
+        miss_durable: 0,
+        err_full: 0,
+        err_corrupt: 0,
+        shard_ops: vec![0; usize::from(client.nshards())],
+        elapsed: Duration::ZERO,
+        errors: Vec::new(),
+    };
+    let mut batch = Vec::with_capacity(depth);
+    let begin = Instant::now();
+    loop {
+        batch.clear();
+        for _ in 0..depth {
+            let class = choose_class(spec.durable_pct, &mut rng);
+            let is_get = rng.below(100) < u64::from(spec.get_pct);
+            let key_id = match class {
+                Class::Durable => zipf.sample(&mut rng),
+                Class::Cache => cache_zipf.sample(&mut rng),
+            };
+            let key = key_for(key_id, spec.key_size);
+            let shard = usize::from(client.shard_for(class, &key));
+            let ttl_s = if is_get { 0 } else { spec.ttl.sample(&mut rng) };
+            batch.push(Planned {
+                class,
+                is_get,
+                key_id,
+                key,
+                shard,
+                ttl_s,
+            });
+        }
+        let mut pipe = client.pipeline();
+        for r in &batch {
+            if r.is_get {
+                pipe.get(r.class, &r.key);
+            } else {
+                let value = value_for(r.key_id, spec.value_size);
+                pipe.put(r.class, &r.key, &value, r.ttl_s);
+            }
+        }
+        let mut read_at = vec![None; depth];
+        let sent = Instant::now();
+        let replies = pipe.finish_with(|i| read_at[i] = Some(Instant::now()));
+        let now = Instant::now();
+        done.elapsed = now - begin;
+        done.requests += depth as u64;
+        let replies = match replies {
+            Ok(replies) => replies,
+            Err(e) => {
+                done.errors.push(format!("batch of {depth} requests: {e}"));
+                break;
+            }
+        };
+        for ((r, reply), at) in batch.iter().zip(replies).zip(read_at) {
+            if let Err(msg) = check_reply(r, &reply, spec.value_size) {
+                done.errors.push(msg);
+                continue;
+            }
+            if r.is_get {
+                let hit = reply.status == Status::Ok;
+                match (r.class, hit) {
+                    (Class::Cache, true) => done.hit_cache += 1,
+                    (Class::Cache, false) => done.miss_cache += 1,
+                    (Class::Durable, true) => done.hit_durable += 1,
+                    (Class::Durable, false) => done.miss_durable += 1,
+                }
+            }
+            let lat = at.unwrap_or(now).saturating_duration_since(sent);
+            done.hist
+                .record(u64::try_from(lat.as_nanos()).unwrap_or(u64::MAX));
+            done.ops += 1;
+            done.shard_ops[r.shard] += 1;
+        }
+        if !done.errors.is_empty() || done.elapsed >= duration {
+            break;
+        }
+    }
+    done
+}
+
+/// What `do_get` and `do_put` check, for a reply of a batch.
+fn check_reply(r: &Planned, reply: &Reply, value_size: usize) -> Result<(), String> {
+    let key_id = r.key_id;
+    match (r.is_get, reply.status) {
+        (true, Status::Ok) if reply.payload != value_for(key_id, value_size) => {
+            Err(format!("GET of key {key_id} returned a wrong value"))
+        }
+        (true, Status::Ok | Status::NotFound) | (false, Status::Ok) => Ok(()),
+        (true, status) => Err(format!("GET of key {key_id} answered {status:?}")),
+        (false, status) => Err(format!("PUT of key {key_id} answered {status:?}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2134,6 +2301,7 @@ mod tests {
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut s) = stream else { return };
+                let _ = s.set_nodelay(true);
                 let fake = Arc::clone(&fake);
                 thread::spawn(move || {
                     let mut buf = Vec::new();
@@ -3774,6 +3942,14 @@ mod tests {
         puts: AtomicU64,
         wrong_shard: AtomicU64,
         not_ready: std::sync::atomic::AtomicBool,
+        /// Keyed requests in the order they arrived.
+        log: Mutex<Vec<(Opcode, Vec<u8>)>>,
+        /// Answer every keyed request with `ERR_WRONG_SHARD`.
+        refuse: std::sync::atomic::AtomicBool,
+        /// Close the connection instead of answering a keyed request.
+        hang_up: std::sync::atomic::AtomicBool,
+        /// Wait this long before handling the bytes of one read.
+        delay_ms: AtomicU64,
     }
 
     fn bind_consecutive(count: u16) -> (Vec<TcpListener>, u16) {
@@ -3811,6 +3987,7 @@ mod tests {
             thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(mut s) = stream else { return };
+                    let _ = s.set_nodelay(true);
                     state.conns_accepted.fetch_add(1, Ordering::SeqCst);
                     let state = Arc::clone(&state);
                     thread::spawn(move || {
@@ -3850,6 +4027,14 @@ mod tests {
                                         }
                                     }
                                     Opcode::Get | Opcode::Put | Opcode::Delete => {
+                                        if state.hang_up.load(Ordering::SeqCst) {
+                                            return;
+                                        }
+                                        state
+                                            .log
+                                            .lock()
+                                            .unwrap()
+                                            .push((req.opcode, req.key.clone()));
                                         let h = emberkv_hash::KeyHash(emberkv_hash::key_hash(
                                             hash_seed,
                                             req.class.code(),
@@ -3866,6 +4051,11 @@ mod tests {
                                         }
                                     }
                                 }
+                                if state.refuse.load(Ordering::SeqCst)
+                                    && !matches!(req.opcode, Opcode::Hello | Opcode::Stats)
+                                {
+                                    resp.status = Status::ErrWrongShard;
+                                }
                                 let mut out = Vec::new();
                                 encode_response(&resp, &mut out);
                                 use std::io::Write as _;
@@ -3875,7 +4065,11 @@ mod tests {
                             }
                             match s.read(&mut chunk) {
                                 Ok(0) | Err(_) => return,
-                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                Ok(n) => {
+                                    let ms = state.delay_ms.load(Ordering::SeqCst);
+                                    thread::sleep(Duration::from_millis(ms));
+                                    buf.extend_from_slice(&chunk[..n]);
+                                }
                             }
                         }
                     });
@@ -4014,6 +4208,229 @@ mod tests {
             sum_shard_ops += reported;
         }
         assert_eq!(sum_shard_ops, total_ops);
+    }
+
+    /// Runs `mix` against `port` and returns the printed lines and the
+    /// `--out` report.
+    fn mix_report(port: u16, tag: &str, extra: &[&str]) -> (Vec<(String, f64)>, String) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!(
+                "emberkv-bench-t85-{tag}-{}.txt",
+                std::process::id()
+            ));
+        let port = port.to_string();
+        let mut argv = vec![
+            "mix",
+            "--port",
+            &port,
+            "--keys",
+            "300",
+            "--zipf",
+            "0.99",
+            "--per-shard",
+            "--out",
+            path.to_str().unwrap(),
+        ];
+        argv.extend_from_slice(extra);
+        let mut out = Vec::new();
+        run(&args(&argv), &mut out).expect("mix");
+        let text = std::fs::read_to_string(&path).expect("read report");
+        let _ = std::fs::remove_file(&path);
+        (lines(&out), text)
+    }
+
+    fn report_value(text: &str, name: &str) -> u64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
+            .unwrap_or_else(|| panic!("no {name} in the report"))
+            .parse()
+            .expect("number")
+    }
+
+    #[test]
+    fn mix_pipeline_counts_every_request_once_and_per_shard() {
+        let (base, shards) = start_multi_fake(4, 0x0D07);
+        let (printed, text) = mix_report(
+            base,
+            "count",
+            &[
+                "--get-pct",
+                "80",
+                "--seconds",
+                "0.2",
+                "--threads",
+                "2",
+                "--pipeline",
+                "7",
+            ],
+        );
+        assert_eq!(printed.len(), 8, "the same lines as one request at a time");
+        assert!(text.contains("pipeline=7\n"));
+        let ops = report_value(&text, "ops");
+        assert!(ops > 0);
+        assert_eq!(
+            ops % 7,
+            0,
+            "a batch that was sent is read and counted whole"
+        );
+        let mut seen = 0;
+        for (i, s) in shards.iter().enumerate() {
+            let here = s.log.lock().unwrap().len() as u64;
+            assert_eq!(report_value(&text, &format!("shard_{i}_ops")), here);
+            assert_eq!(s.wrong_shard.load(Ordering::SeqCst), 0);
+            seen += here;
+        }
+        assert_eq!(seen, ops);
+    }
+
+    #[test]
+    fn mix_pipeline_sends_the_same_requests_as_one_at_a_time() {
+        let sequences = |depth: &str, tag: &str| {
+            let (base, shards) = start_multi_fake(4, 0x5EED);
+            mix_report(
+                base,
+                tag,
+                &[
+                    "--get-pct",
+                    "70",
+                    "--seconds",
+                    "0.2",
+                    "--threads",
+                    "1",
+                    "--pipeline",
+                    depth,
+                ],
+            );
+            shards
+                .iter()
+                .map(|s| s.log.lock().unwrap().clone())
+                .collect::<Vec<_>>()
+        };
+        let one = sequences("1", "seq1");
+        let many = sequences("9", "seq9");
+        for (shard, (a, b)) in one.iter().zip(&many).enumerate() {
+            // The runs differ in length only.
+            let n = a.len().min(b.len());
+            assert!(n > 20, "shard {shard}: only {n} requests to compare");
+            assert_eq!(a[..n], b[..n], "shard {shard}");
+        }
+        let all: Vec<_> = many.iter().flatten().collect();
+        let gets = all.iter().filter(|(op, _)| *op == Opcode::Get).count();
+        let pct = 100 * gets / all.len();
+        assert!((60..=80).contains(&pct), "GET share {pct}%");
+    }
+
+    #[test]
+    fn mix_pipeline_latency_is_from_the_send_of_the_batch_to_the_own_reply() {
+        let (base, shards) = start_multi_fake(4, 0x1A7E);
+        // The last shard to be read answers late.
+        shards[3].delay_ms.store(200, Ordering::SeqCst);
+        let port = base.to_string();
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "4000",
+                "--get-pct",
+                "100",
+                "--seconds",
+                "0.5",
+                "--threads",
+                "1",
+                "--zipf",
+                "0",
+                "--pipeline",
+                "64",
+            ]),
+            &mut out,
+        )
+        .expect("mix");
+        let parsed: BTreeMap<String, f64> = lines(&out).into_iter().collect();
+        // Replies of shards 0 to 2 are read before the slow one: their latency
+        // is short. A batch time shared out over 64 requests would be 3 ms.
+        assert!(parsed["p50_us"] < 150_000.0, "p50 {}", parsed["p50_us"]);
+        // Replies of shard 3 waited for the whole delay.
+        assert!(parsed["p99_us"] >= 190_000.0, "p99 {}", parsed["p99_us"]);
+    }
+
+    #[test]
+    fn mix_pipeline_fails_on_an_error_status_or_a_closed_connection() {
+        for (refuse, wanted) in [(true, "ErrWrongShard"), (false, "batch of 8 requests")] {
+            let (base, shards) = start_multi_fake(2, 0xBAD);
+            if refuse {
+                shards[1].refuse.store(true, Ordering::SeqCst);
+            } else {
+                shards[1].hang_up.store(true, Ordering::SeqCst);
+            }
+            let port = base.to_string();
+            let mut out = Vec::new();
+            let err = run(
+                &args(&[
+                    "mix",
+                    "--port",
+                    &port,
+                    "--keys",
+                    "200",
+                    "--get-pct",
+                    "50",
+                    "--seconds",
+                    "5",
+                    "--threads",
+                    "2",
+                    "--zipf",
+                    "0",
+                    "--pipeline",
+                    "8",
+                ]),
+                &mut out,
+            )
+            .expect_err("the run must fail");
+            let text = format!("{err:?}");
+            assert!(text.contains(wanted), "{text}");
+            assert!(out.is_empty(), "no numbers from a failed run");
+        }
+    }
+
+    #[test]
+    fn mix_pipeline_usage_errors() {
+        let base = [
+            "mix",
+            "--keys",
+            "10",
+            "--get-pct",
+            "50",
+            "--seconds",
+            "1",
+            "--threads",
+            "1",
+            "--zipf",
+            "0",
+        ];
+        let cases: [&[&str]; 4] = [
+            &["--port", "7000", "--pipeline", "0"],
+            &["--port", "7000", "--pipeline", "1024"],
+            &[
+                "--port",
+                "7000",
+                "--pipeline",
+                "2",
+                "--mode",
+                "open",
+                "--rate",
+                "10",
+            ],
+            &["--embedded", "--ram-only", "--pipeline", "2"],
+        ];
+        for extra in cases {
+            let mut argv = base.to_vec();
+            argv.extend_from_slice(extra);
+            let err = run(&args(&argv), &mut Vec::new()).expect_err("usage");
+            assert!(matches!(err, BenchError::Usage(_)), "{extra:?}: {err:?}");
+        }
     }
 
     #[test]

@@ -949,3 +949,81 @@ fn fake_cluster_drop_unblocks_blocked_worker() {
     dropper.join().expect("dropper joined");
     drop(s);
 }
+
+/// A shard of two that answers `HELLO` at once and every other request only
+/// after `gate` has let it through.
+fn gated_shard(
+    listener: TcpListener,
+    shard_id: u16,
+    arrived: std::sync::mpsc::Sender<()>,
+    gate: Option<std::sync::mpsc::Receiver<()>>,
+) {
+    std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().expect("accept");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            while let Parsed::Frame { frame, consumed } = parse_request(&buf) {
+                buf.drain(..consumed);
+                let req = frame.expect("well-formed request");
+                let mut resp = ResponseFrame {
+                    status: Status::NotFound,
+                    req_id: req.req_id,
+                    payload: Vec::new(),
+                };
+                if req.opcode == Opcode::Hello {
+                    resp.status = Status::Ok;
+                    resp.payload = HelloSpec::normal(shard_id, 2, 0x77).payload();
+                } else {
+                    let _ = arrived.send(());
+                    if let Some(gate) = &gate {
+                        let _ = gate.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+                let mut out = Vec::new();
+                encode_response(&resp, &mut out);
+                if s.write_all(&out).is_err() {
+                    return;
+                }
+            }
+            match s.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    });
+}
+
+#[test]
+fn pipeline_writes_every_shard_before_reading_and_reports_each_reply() {
+    let (mut listeners, base) = bind_consecutive(2);
+    let (arrived_0, _keep) = std::sync::mpsc::channel();
+    let (arrived_1, got_1) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let one = listeners.pop().expect("shard 1");
+    let zero = listeners.pop().expect("shard 0");
+    // Shard 0, read first, answers only once shard 1 has its request.
+    gated_shard(zero, 0, arrived_0, Some(gate));
+    gated_shard(one, 1, arrived_1, None);
+    std::thread::spawn(move || {
+        if got_1.recv().is_ok() {
+            let _ = release.send(());
+        }
+    });
+    let mut client = Client::connect("127.0.0.1", base).expect("connect");
+    let k0 = find_key_for_shard(0x77, Class::Cache, 2, 0);
+    let k1 = find_key_for_shard(0x77, Class::Cache, 2, 1);
+
+    let mut p = client.pipeline();
+    p.get(Class::Cache, &k1);
+    p.get(Class::Cache, &k0);
+    let mut read = Vec::new();
+    let start = std::time::Instant::now();
+    let replies = p.finish_with(|i| read.push(i)).expect("finish");
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "shard 1 got its request only after shard 0 had answered"
+    );
+    assert_eq!(replies.len(), 2);
+    assert_eq!(read, [1, 0], "positions in the order read: shard 0 first");
+}
