@@ -1126,7 +1126,9 @@ mod tests {
                 "{name}"
             );
             if let Some(cfg) = s.shard_config() {
-                assert_eq!(cfg.nbuckets, COLLIDE_NBUCKETS, "{name}");
+                if s.collide_tags {
+                    assert_eq!(cfg.nbuckets, COLLIDE_NBUCKETS, "{name}");
+                }
                 assert_eq!(cfg.hash_seed, COLLIDE_HASH_SEED, "{name}");
                 assert!(cfg.nshards == 1 && cfg.shard_id == 0, "{name}");
                 assert_eq!(
@@ -1287,8 +1289,7 @@ mod tests {
         assert_eq!((d.double_cmds_min, d.double_cmds_max), (1, 8));
         assert!(d.reopen_crash.num > 0 && d.reopen_window > 0);
         assert!(s.trim_noop.num > 0);
-        // No other scenario has the modes; the cache scenario and the toy store never
-        // turn `Trim` into a no-op.
+        // Shard scenarios with durable crashes also exercise lost Trims.
         for name in scenario_names() {
             let other = scenario(name).expect("exists");
             if ![
@@ -1297,6 +1298,7 @@ mod tests {
                 "burst",
                 "burst-fast",
                 "cache-ssd",
+                "ckpt",
             ]
             .contains(&name)
             {
@@ -1357,7 +1359,7 @@ mod tests {
         assert!(s.checks_durable_puts());
         // Every other scenario without read faults injects none and has no slow read.
         for name in scenario_names() {
-            if !["cold-read", "cache-ssd"].contains(&name) {
+            if !["cold-read", "cache-ssd", "ckpt"].contains(&name) {
                 let o = scenario(name).expect("exists");
                 assert!(!o.injects_read_faults(), "{name}");
                 assert_eq!(o.read_slow, Chance::NEVER, "{name}");
@@ -1487,11 +1489,13 @@ mod tests {
         assert_eq!(s.trim_noop, Chance { num: 1, den: 2 });
         assert_eq!(s.crash, Chance::NEVER);
         assert!(s.checks_durable_puts());
-        // Only `cache-ssd` enables `ttl_spread`.
+        // The SSD cache and checkpoint workloads spread TTLs across the C streams.
         for name in scenario_names() {
-            if name != "cache-ssd" {
-                assert!(!scenario(name).expect("exists").ttl_spread, "{name}");
-            }
+            assert_eq!(
+                scenario(name).expect("exists").ttl_spread,
+                ["cache-ssd", "ckpt"].contains(&name),
+                "{name}"
+            );
         }
     }
 
@@ -1588,6 +1592,7 @@ mod tests {
         assert_eq!((s.keys_min, s.keys_per_class), (8192, 8192));
         assert!(!s.collide_tags);
         assert_eq!((s.durable_pct, s.delete_pct, s.ttl_min_s), (25, 10, 600));
+        assert!(s.ttl_spread && s.trim_noop.num > 0);
         assert!(s.read_flip.num > 0 && s.read_err.num > 0 && s.read_slow.num > 0);
         let c = s.ckpt.expect("checkpoint modes");
         assert_eq!(
