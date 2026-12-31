@@ -1,11 +1,9 @@
 //! Durable-class cleaner segment selection (`docs/architecture.md` sections
 //! 7.2, 7.4, 14.1, and 14.2).
 //!
-//! Written ahead of stage 7: streams D1/D2, checkpoints, and the sweep loop do
-//! not exist yet, so this module holds only pure selection logic over `SegTab`.
-//! Nothing calls it from `tick` yet; all selection types and functions are
-//! `pub` from the library crate, avoiding dead-code warnings without a blanket
-//! allow attribute.
+//! The rules are pure functions over a `SegTab`; `Shard::cleaner_select` gathers
+//! their inputs from the shard. Nothing calls it from `tick` yet: the sweep comes
+//! with T-7.3.
 //!
 //! Score arithmetic uses exact integer cross-multiplication in `u128` (no
 //! floating point): for `0 < rec_live < rec_total`,
@@ -24,8 +22,10 @@
 
 use std::cmp::Ordering;
 
+use crate::api::Phase;
 use crate::consts::{DURABLE_GARBAGE_PCT, LOW_WATER_SLACK, SEG_SIZE};
 use crate::segtab::{SegMeta, SegState, SegTab};
+use crate::shard::Shard;
 use crate::types::{Lsn, SegId, Stream};
 
 /// Exact integer score for durable segment selection (`docs/architecture.md`
@@ -288,6 +288,42 @@ pub fn select_segment(segs: &SegTab, input: &SelectInput) -> Option<SegId> {
         return None;
     }
     Some(seg)
+}
+
+impl Shard {
+    /// The segment the cleaner would start to sweep now (sections 14.1 and 14.2):
+    /// `None` when it has no reason to start, when no segment is a candidate, when
+    /// the destination has no room for the best one, and while the shard is not
+    /// `Ready` or a checkpoint runs. Changes nothing but the size of the index
+    /// the reserves are computed from.
+    pub fn cleaner_select(&mut self) -> Option<SegId> {
+        if self.phase != Phase::Ready {
+            return None;
+        }
+        // For `N`, and with it `RESERVE_CKPT` and `LOW_WATER`.
+        self.note_index_size();
+        let unused = |open: Option<SegId>| {
+            let fill = open.and_then(|seg| Some(self.segs.meta(seg)?.fill));
+            fill.map_or(0, |fill| SEG_SIZE.saturating_sub(fill))
+        };
+        let [d1, d2] = self.copies.open.map(unused);
+        let has_closed_cache = self.segs.ssd_ids_in_use().into_iter().any(|seg| {
+            self.segs
+                .meta(seg)
+                .is_some_and(|m| matches!(m.stream, Stream::C(_)) && m.state == SegState::Sealed)
+        });
+        let input = SelectInput {
+            ckpt_lsn: self.ckpt_lsn,
+            // The number of the segment opened last.
+            current_seg_seq: self.segs.next_seg_seq().saturating_sub(1),
+            ckpt_running: self.ckpt.run.is_some(),
+            free_segs: self.segs.ssd_free(),
+            pending_free_segs: self.segs.pending_free_count(),
+            has_closed_cache,
+            dest_open_unused: DestOpenUnused { d1, d2 },
+        };
+        select_segment(&self.segs, &input)
+    }
 }
 
 #[cfg(test)]
@@ -728,5 +764,124 @@ mod tests {
             ..too_small
         };
         assert_eq!(select_segment(&tab2, &d1_fits), Some(d1));
+    }
+}
+
+#[cfg(test)]
+mod shard_tests {
+    use super::*;
+    use crate::api::Response;
+    use crate::consts::VAL_MAX;
+    use crate::record::RecordSpec;
+    use crate::shard::testkit::{dput, D0Rig, EPOCH};
+    use crate::types::Class;
+
+    fn append(rig: &mut D0Rig, stream: Stream) -> SegId {
+        let value = [1u8; VAL_MAX];
+        let spec = RecordSpec {
+            lsn: 1,
+            epoch: EPOCH,
+            expire_at: 0,
+            class: Class::Durable,
+            tombstone: false,
+            home: None,
+            key: b"copy",
+            value: &value,
+        };
+        let mut out = Vec::new();
+        let addr = rig.shard.append_copy(stream, &spec, rig.now, &mut out);
+        rig.take_actions(out);
+        addr.expect("room").seg()
+    }
+
+    /// Fills a D1 segment with records nothing points at, until it is sealed.
+    fn sealed_d1(rig: &mut D0Rig) -> SegId {
+        let first = append(rig, Stream::D1);
+        while append(rig, Stream::D1) == first {}
+        rig.settle();
+        first
+    }
+
+    fn start_ckpt(rig: &mut D0Rig) {
+        let mut out = Vec::new();
+        assert!(rig.shard.start_ckpt(false, rig.now, &mut out));
+        rig.take_actions(out);
+    }
+
+    fn finish_ckpt(rig: &mut D0Rig) {
+        while rig.shard.ckpt.run.is_some() {
+            if !rig.step() {
+                rig.tick();
+            }
+        }
+    }
+
+    // Acceptance 1 and 5 on the shard: the LSN of the latest durable checkpoint and
+    // the running one are the shard's own.
+    #[test]
+    fn a_copy_segment_is_selected_only_after_a_checkpoint_has_its_lsns() {
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(b"a", b"one", 0)), Response::Ok);
+        let seg = sealed_d1(&mut rig);
+        rig.shard.note_index_size();
+        let low_water = rig.shard.segs.low_water();
+        assert_eq!(rig.shard.cleaner_select(), None, "space is not short");
+        rig.leave_free(low_water);
+        assert_eq!(rig.shard.cleaner_select(), None, "no checkpoint has LSN 1");
+        // The checkpoint gives back the segments `leave_free` took for the old one.
+        start_ckpt(&mut rig);
+        finish_ckpt(&mut rig);
+        rig.unchecked = true;
+        rig.leave_free(low_water);
+        assert_eq!(rig.shard.cleaner_select(), Some(seg));
+        start_ckpt(&mut rig);
+        assert_eq!(rig.shard.cleaner_select(), None, "a checkpoint runs");
+    }
+
+    // Acceptance 7 on the shard: the room left in the open D2 segment counts.
+    #[test]
+    fn the_open_destination_segment_of_the_shard_counts_as_room() {
+        for open_d2 in [false, true] {
+            let mut rig = D0Rig::new();
+            assert_eq!(rig.req(dput(b"a", b"one", 0)), Response::Ok);
+            let seg = sealed_d1(&mut rig);
+            // Half of it lives.
+            let total = rig.shard.segs.meta(seg).expect("in use").rec_total;
+            for _ in 0..total / 2 {
+                rig.shard.raise_live(seg);
+            }
+            if open_d2 {
+                append(&mut rig, Stream::D2);
+            }
+            start_ckpt(&mut rig);
+            finish_ckpt(&mut rig);
+            // No segment is left that D1 or D2 may be given.
+            rig.unchecked = true;
+            rig.shard.note_index_size();
+            let reserve = rig.shard.segs.reserve_ckpt();
+            rig.leave_free(reserve);
+            assert_eq!(rig.shard.cleaner_select(), open_d2.then_some(seg));
+        }
+    }
+
+    // Acceptance 6 with a checkpoint: a D0 segment before the replay point and a
+    // D1 segment come back from its table, and their `rec_live` from the slots.
+    #[test]
+    fn the_durable_totals_match_a_scan_after_a_reopen_from_a_checkpoint() {
+        let mut rig = D0Rig::new();
+        let value = vec![2u8; VAL_MAX];
+        for i in 0..200u32 {
+            let key = format!("k{}", i % 90).into_bytes();
+            assert_eq!(rig.req(dput(&key, &value, 0)), Response::Ok);
+        }
+        sealed_d1(&mut rig);
+        start_ckpt(&mut rig);
+        finish_ckpt(&mut rig);
+        rig.crash_and_reopen();
+        rig.check();
+        let totals = rig.shard.segs.durable_totals();
+        assert_eq!(totals, rig.shard.segs.scan_durable_totals());
+        let (total, live) = totals;
+        assert!(live > 0 && live < total, "{totals:?}");
     }
 }
