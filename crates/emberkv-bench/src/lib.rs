@@ -49,21 +49,23 @@ pub const EXIT_FAILURE: i32 = 1;
 /// How to run the program, printed on a bad command line.
 pub const USAGE: &str = "usage:
   emberkv-bench fill --port <base port> [--host <host>] --keys <n> --key-size <bytes> --value-size <bytes> [--class cache|durable]
-  emberkv-bench stats --port <base port> [--host <host>]     (prints the STATS text of shard 0)
+  emberkv-bench stats --port <base port> [--host <host>] [--shard <id|all>]
   emberkv-bench mix  (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
-                     --keys <n> --get-pct <0..100> --seconds <s> --conns <c> --zipf <theta>
+                     --keys <n> --get-pct <0..100> --seconds <s> (--conns <c> | --threads <t>) --zipf <theta>
                      [--key-size <bytes, default 16>] [--value-size <bytes, default 16>]
                      [--class cache|durable | --durable-pct <0..100>]
                      [--ttl <0|none|s|min..max|t:w,...>]
                      [--mode closed|open] [--rate <ops/s>]
+                     [--pin-cores <c1,c2,...|a-b>] [--per-shard]
                      [--seed <u64>] [--out <path>]
   emberkv-bench ycsb --workload <a|b|c|d|f>
                      (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
-                     --keys <n> --seconds <s> --conns <c> [--zipf <theta, default 0.99>]
+                     --keys <n> --seconds <s> (--conns <c> | --threads <t>) [--zipf <theta, default 0.99>]
                      [--key-size <bytes, default 16>] [--value-size <bytes, default 16>]
                      [--class cache|durable | --durable-pct <0..100>]
                      [--ttl <0|none|s|min..max|t:w,...>]
                      [--mode closed|open] [--rate <ops/s>]
+                     [--pin-cores <c1,c2,...|a-b>] [--per-shard]
                      [--seed <u64>] [--out <path>]
   emberkv-bench trace --file <path> --port <base port> [--host <host>]
                       [--speed <factor, default 1.0>] [--max-seconds <s, default 86400; 0=all>]";
@@ -85,6 +87,7 @@ const RUN_VALUE_FLAGS: &[&str] = &[
     "keys",
     "seconds",
     "conns",
+    "threads",
     "zipf",
     "key-size",
     "value-size",
@@ -93,6 +96,7 @@ const RUN_VALUE_FLAGS: &[&str] = &[
     "ttl",
     "mode",
     "rate",
+    "pin-cores",
     "seed",
     "out",
     "ram-gb",
@@ -103,7 +107,7 @@ const RUN_VALUE_FLAGS: &[&str] = &[
 ];
 
 /// Boolean flags shared by `mix` and `ycsb`.
-const RUN_BOOL_FLAGS: &[&str] = &["embedded", "ram-only", "no-prefill"];
+const RUN_BOOL_FLAGS: &[&str] = &["embedded", "ram-only", "no-prefill", "per-shard"];
 
 /// Why a run did not complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,13 +157,47 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError> {
             write_lines(out, &[("filled", done.to_string())])
         }
         "stats" => {
-            let flags = Flags::parse(rest, &["host", "port"], &[])?;
-            let text = match Target::from(&flags)?.connect()?.stats(0) {
-                Ok(t) => t,
-                Err(e) => return failed(format!("STATS: {e}")),
-            };
-            out.write_all(text.as_bytes())
-                .or_else(|e| failed(format!("cannot write the result: {e}")))
+            let flags = Flags::parse(rest, &["host", "port", "shard"], &[])?;
+            let mut client = Target::from(&flags)?.connect()?;
+            match flags.text("shard") {
+                None => {
+                    let text = match client.stats(0) {
+                        Ok(t) => t,
+                        Err(e) => return failed(format!("STATS: {e}")),
+                    };
+                    out.write_all(text.as_bytes())
+                        .or_else(|e| failed(format!("cannot write the result: {e}")))
+                }
+                Some("all") => {
+                    let all = collect_tcp_stats(&mut client).map_err(BenchError::Failed)?;
+                    for (shard, text) in all {
+                        if let Err(e) = writeln!(out, "[shard={shard}]") {
+                            return failed(format!("cannot write the result: {e}"));
+                        }
+                        if let Err(e) = out.write_all(text.as_bytes()) {
+                            return failed(format!("cannot write the result: {e}"));
+                        }
+                        if !text.ends_with('\n') {
+                            if let Err(e) = writeln!(out) {
+                                return failed(format!("cannot write the result: {e}"));
+                            }
+                        }
+                    }
+                    out.flush()
+                        .or_else(|e| failed(format!("cannot write the result: {e}")))
+                }
+                Some(raw) => {
+                    let shard: u16 = raw
+                        .parse()
+                        .map_err(|_| BenchError::Usage(format!("--shard: `{raw}` is invalid")))?;
+                    let text = match client.stats(shard) {
+                        Ok(t) => t,
+                        Err(e) => return failed(format!("STATS shard {shard}: {e}")),
+                    };
+                    out.write_all(text.as_bytes())
+                        .or_else(|e| failed(format!("cannot write the result: {e}")))
+                }
+            }
         }
         "mix" => {
             let spec = RunSpec::parse_mix(rest)?;
@@ -204,6 +242,7 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
             miss_cache: r.miss_cache,
             hit_durable: r.hit_durable,
             miss_durable: r.miss_durable,
+            shard_ops: r.shard_ops.clone(),
             stats_before: r.stats_before.clone(),
             stats_after: r.stats_after.clone(),
         };
@@ -211,15 +250,24 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
             return failed(e);
         }
     }
-    write_lines(
-        out,
-        &[
-            ("ops_per_s", format!("{:.0}", r.ops_per_s)),
-            ("p50_us", format!("{:.1}", r.p50_us)),
-            ("p99_us", format!("{:.1}", r.p99_us)),
-            ("p999_us", format!("{:.1}", r.p999_us)),
-        ],
-    )
+    let mut summary = vec![
+        ("ops_per_s".to_string(), format!("{:.0}", r.ops_per_s)),
+        ("p50_us".to_string(), format!("{:.1}", r.p50_us)),
+        ("p99_us".to_string(), format!("{:.1}", r.p99_us)),
+        ("p999_us".to_string(), format!("{:.1}", r.p999_us)),
+    ];
+    if spec.per_shard {
+        for (shard, rate) in r.shard_ops_per_s.iter().enumerate() {
+            summary.push((format!("shard_{shard}_ops_per_s"), format!("{rate:.0}")));
+        }
+    }
+    for (name, value) in &summary {
+        if let Err(e) = writeln!(out, "{name}={value}") {
+            return failed(format!("cannot write the result: {e}"));
+        }
+    }
+    out.flush()
+        .or_else(|e| failed(format!("cannot write the result: {e}")))
 }
 
 fn write_lines(out: &mut dyn Write, lines: &[(&str, String)]) -> Result<(), BenchError> {
@@ -453,6 +501,66 @@ fn durable_pct_of(flags: &Flags) -> Result<u8, BenchError> {
     }
 }
 
+fn threads_of(flags: &Flags) -> Result<usize, BenchError> {
+    let has_conns = flags.text("conns").is_some();
+    let has_threads = flags.text("threads").is_some();
+    if has_conns && has_threads {
+        return usage("--threads and --conns cannot be used together");
+    }
+    let (name, count): (&str, usize) = if has_threads {
+        ("threads", flags.require("threads")?)
+    } else if has_conns {
+        ("conns", flags.require("conns")?)
+    } else {
+        return usage("missing --conns (or --threads)");
+    };
+    if count == 0 || count > 4096 {
+        return usage(format!("--{name} must be 1..=4096"));
+    }
+    Ok(count)
+}
+
+/// Parses a comma-separated list of CPU core IDs and inclusive ranges (`a-b`),
+/// e.g. `"8,9,10-15"`.
+fn parse_core_list(text: &str) -> Result<Vec<usize>, BenchError> {
+    if text.is_empty() {
+        return usage("--pin-cores must not be empty");
+    }
+    let mut cores = Vec::new();
+    for part in text.split(',') {
+        if part.is_empty() {
+            return usage(format!("--pin-cores: empty item in `{text}`"));
+        }
+        if let Some((start_s, end_s)) = part.split_once('-') {
+            let start: usize = start_s
+                .parse()
+                .map_err(|_| BenchError::Usage(format!("--pin-cores: invalid core `{start_s}`")))?;
+            let end: usize = end_s
+                .parse()
+                .map_err(|_| BenchError::Usage(format!("--pin-cores: invalid core `{end_s}`")))?;
+            if start > end {
+                return usage(format!("--pin-cores: range `{part}` has start > end"));
+            }
+            let len = end - start + 1;
+            if cores.len().saturating_add(len) > 4096 {
+                return usage("--pin-cores lists more than 4096 cores");
+            }
+            for c in start..=end {
+                cores.push(c);
+            }
+        } else {
+            let c: usize = part
+                .parse()
+                .map_err(|_| BenchError::Usage(format!("--pin-cores: invalid core `{part}`")))?;
+            if cores.len() >= 4096 {
+                return usage("--pin-cores lists more than 4096 cores");
+            }
+            cores.push(c);
+        }
+    }
+    Ok(cores)
+}
+
 fn mode_of(flags: &Flags) -> Result<Mode, BenchError> {
     let rate: Option<f64> = flags.optional("rate")?;
     let mode_text = flags.text("mode");
@@ -577,6 +685,9 @@ struct RunSpec {
     zipf: f64,
     key_size: usize,
     value_size: usize,
+    pin_cores: Vec<usize>,
+    pin_cores_spec: Option<String>,
+    per_shard: bool,
     seed: u64,
     out_path: Option<PathBuf>,
 }
@@ -621,10 +732,7 @@ impl RunSpec {
         if !(seconds.is_finite() && seconds > 0.0 && seconds <= 1e6) {
             return usage("--seconds must be a positive number");
         }
-        let conns: usize = flags.require("conns")?;
-        if conns == 0 || conns > 4096 {
-            return usage("--conns must be 1..=4096");
-        }
+        let conns = threads_of(flags)?;
         if !(zipf.is_finite() && zipf >= 0.0) {
             return usage("--zipf must be 0 or more");
         }
@@ -634,6 +742,11 @@ impl RunSpec {
             None => TtlDist::None,
         };
         let mode = mode_of(flags)?;
+        let (pin_cores, pin_cores_spec) = match flags.text("pin-cores") {
+            Some(raw) => (parse_core_list(raw)?, Some(raw.to_string())),
+            None => (Vec::new(), None),
+        };
+        let per_shard = flags.flag("per-shard");
         let seed: u64 = flags.optional("seed")?.unwrap_or(SEED);
         let out_path = flags.text("out").map(PathBuf::from);
         let target = TargetCfg::from_flags(flags, keys, durable_pct)?;
@@ -651,6 +764,9 @@ impl RunSpec {
             zipf,
             key_size,
             value_size,
+            pin_cores,
+            pin_cores_spec,
+            per_shard,
             seed,
             out_path,
         })
@@ -687,6 +803,10 @@ impl RunSpec {
         p.push(("ttl".into(), self.ttl.to_string()));
         p.push(("seconds".into(), format!("{}", self.seconds)));
         p.push(("conns".into(), self.conns.to_string()));
+        p.push(("threads".into(), self.conns.to_string()));
+        if let Some(cores) = &self.pin_cores_spec {
+            p.push(("pin_cores".into(), cores.clone()));
+        }
         p.push(("mode".into(), self.mode.name().into()));
         if let Mode::Open { rate } = self.mode {
             p.push(("rate".into(), format!("{rate}")));
@@ -706,6 +826,20 @@ enum Session {
 }
 
 impl Session {
+    fn nshards(&self) -> u16 {
+        match self {
+            Session::Tcp(c) => c.nshards(),
+            Session::Embedded(s) => s.nshards(),
+        }
+    }
+
+    fn shard_for(&self, class: Class, key: &[u8]) -> u16 {
+        match self {
+            Session::Tcp(c) => c.shard_for(class, key),
+            Session::Embedded(s) => s.shard_for(class, key),
+        }
+    }
+
     fn get(&mut self, class: Class, key: &[u8]) -> Result<Result<Option<Vec<u8>>, Status>, String> {
         match self {
             Session::Tcp(c) => c.get(class, key).map_err(|e| e.to_string()),
@@ -727,7 +861,7 @@ impl Session {
     }
 }
 
-/// What one worker saw. Kept extensible for per-shard metrics (T-8.5).
+/// What one worker saw, including per-shard completed operations (T-8.5).
 struct WorkerResult {
     hist: Histogram,
     ops: u64,
@@ -736,11 +870,12 @@ struct WorkerResult {
     miss_cache: u64,
     hit_durable: u64,
     miss_durable: u64,
+    shard_ops: Vec<u64>,
     elapsed: Duration,
     errors: Vec<String>,
 }
 
-/// Throughput, latency percentiles, hit/miss counts, and `STATS` snapshots of a run.
+/// Throughput, latency percentiles, per-shard throughput, hit/miss counts, and `STATS` snapshots of a run.
 #[derive(Debug, Clone)]
 struct MixResult {
     ops: u64,
@@ -754,6 +889,8 @@ struct MixResult {
     miss_cache: u64,
     hit_durable: u64,
     miss_durable: u64,
+    shard_ops: Vec<u64>,
+    shard_ops_per_s: Vec<f64>,
     stats_before: StatsSnapshot,
     stats_after: StatsSnapshot,
 }
@@ -861,6 +998,17 @@ fn execute_run_with(
     spec: &RunSpec,
     after_prefill: &dyn Fn(&EmbeddedStore) -> Result<(), BenchError>,
 ) -> Result<MixResult, BenchError> {
+    if !spec.pin_cores.is_empty() {
+        let allowed = emberkv_uring::sys::allowed_cores()
+            .map_err(|e| BenchError::Failed(format!("cannot list allowed cores: {e}")))?;
+        for &core in &spec.pin_cores {
+            if allowed.binary_search(&core).is_err() {
+                return failed(format!(
+                    "--pin-cores: core {core} is not in the allowed cores for this process"
+                ));
+            }
+        }
+    }
     let want_stats = spec.out_path.is_some();
     let embedded_prefilled = matches!(&spec.target, TargetCfg::Embedded(e) if e.prefill);
     let (mut sessions, mut embedded_store, mut stats_client) = match &spec.target {
@@ -899,6 +1047,7 @@ fn execute_run_with(
         Vec::new()
     };
 
+    let nshards = usize::from(sessions[0].nshards());
     let zipf = Zipf::new(spec.keys, spec.zipf);
     let next_key = AtomicU64::new(spec.keys);
     let start_line = Barrier::new(spec.conns);
@@ -931,6 +1080,7 @@ fn execute_run_with(
     let mut miss_cache = 0u64;
     let mut hit_durable = 0u64;
     let mut miss_durable = 0u64;
+    let mut shard_ops = vec![0u64; nshards];
     for r in &results {
         hist.merge(&r.hist);
         ops += r.ops;
@@ -939,6 +1089,9 @@ fn execute_run_with(
         miss_cache += r.miss_cache;
         hit_durable += r.hit_durable;
         miss_durable += r.miss_durable;
+        for (dst, &src) in shard_ops.iter_mut().zip(&r.shard_ops) {
+            *dst += src;
+        }
         errors.extend(r.errors.iter().cloned());
         elapsed = elapsed.max(r.elapsed);
     }
@@ -981,6 +1134,16 @@ fn execute_run_with(
         Mode::Closed => elapsed.as_secs_f64(),
     };
     let (p50_us, p99_us, p999_us) = latency_percentiles_us(&hist);
+    let shard_ops_per_s = shard_ops
+        .iter()
+        .map(|&count| {
+            if elapsed_s > 0.0 {
+                count as f64 / elapsed_s
+            } else {
+                0.0
+            }
+        })
+        .collect();
     Ok(MixResult {
         ops,
         requests,
@@ -997,6 +1160,8 @@ fn execute_run_with(
         miss_cache,
         hit_durable,
         miss_durable,
+        shard_ops,
+        shard_ops_per_s,
         stats_before,
         stats_after,
     })
@@ -1053,6 +1218,7 @@ fn worker(
     let mut miss_cache = 0u64;
     let mut hit_durable = 0u64;
     let mut miss_durable = 0u64;
+    let mut shard_ops = vec![0u64; usize::from(session.nshards())];
     let conns = spec.conns as u64;
     let is_latest = spec.workload == Some(Workload::D);
     let is_rmw = spec.workload == Some(Workload::F);
@@ -1064,7 +1230,31 @@ fn worker(
         (Class::Durable, false) => miss_durable += 1,
     };
 
+    let pin_err = if !spec.pin_cores.is_empty() {
+        let core = spec.pin_cores[(n as usize) % spec.pin_cores.len()];
+        emberkv_uring::sys::pin_current_thread(core)
+            .err()
+            .map(|e| format!("worker {n}: cannot pin to core {core}: {e}"))
+    } else {
+        None
+    };
+
     start_line.wait();
+    if let Some(msg) = pin_err {
+        errors.push(msg);
+        return WorkerResult {
+            hist,
+            ops,
+            requests,
+            hit_cache,
+            miss_cache,
+            hit_durable,
+            miss_durable,
+            shard_ops,
+            elapsed: Duration::ZERO,
+            errors,
+        };
+    }
     let begin = Instant::now();
     let mut last = begin;
     let mut step = 0u64;
@@ -1091,34 +1281,42 @@ fn worker(
 
         let class = choose_class(spec.durable_pct, &mut rng);
         let is_get = rng.below(100) < u64::from(spec.get_pct);
-        let outcome = if is_latest {
+        let (shard, outcome) = if is_latest {
             if is_get {
                 let total = next_key.load(Ordering::Relaxed);
                 let rank = zipf.sample(&mut rng);
                 let key_id = total.saturating_sub(1).saturating_sub(rank);
                 let key = key_for(key_id, spec.key_size);
+                let shard = usize::from(session.shard_for(class, &key));
                 requests += 1;
-                do_get(&mut session, class, key_id, &key, spec.value_size).map(|hit| {
+                let res = do_get(&mut session, class, key_id, &key, spec.value_size).map(|hit| {
                     record_get(class, hit);
-                })
+                });
+                (shard, res)
             } else {
                 let key_id = next_key.fetch_add(1, Ordering::Relaxed);
                 if (spec.key_size as u32) < digits(key_id) {
-                    Err(format!(
-                        "new key id {key_id} does not fit in --key-size {}",
-                        spec.key_size
-                    ))
+                    (
+                        0,
+                        Err(format!(
+                            "new key id {key_id} does not fit in --key-size {}",
+                            spec.key_size
+                        )),
+                    )
                 } else {
                     let key = key_for(key_id, spec.key_size);
+                    let shard = usize::from(session.shard_for(class, &key));
                     let ttl_s = spec.ttl.sample(&mut rng);
                     requests += 1;
-                    do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s)
+                    let res = do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s);
+                    (shard, res)
                 }
             }
         } else {
             let key_id = zipf.sample(&mut rng);
             let key = key_for(key_id, spec.key_size);
-            if is_get {
+            let shard = usize::from(session.shard_for(class, &key));
+            let res = if is_get {
                 requests += 1;
                 do_get(&mut session, class, key_id, &key, spec.value_size).map(|hit| {
                     record_get(class, hit);
@@ -1138,7 +1336,8 @@ fn worker(
                 let ttl_s = spec.ttl.sample(&mut rng);
                 requests += 1;
                 do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s)
-            }
+            };
+            (shard, res)
         };
 
         let now = Instant::now();
@@ -1147,6 +1346,7 @@ fn worker(
                 let lat = now.saturating_duration_since(measure_from);
                 hist.record(u64::try_from(lat.as_nanos()).unwrap_or(u64::MAX));
                 ops += 1;
+                shard_ops[shard] += 1;
             }
             Err(msg) => {
                 errors.push(msg);
@@ -1169,6 +1369,7 @@ fn worker(
         miss_cache,
         hit_durable,
         miss_durable,
+        shard_ops,
         elapsed: last - begin,
         errors,
     }
@@ -2837,5 +3038,399 @@ mod tests {
         assert!(execute_run(&spec).is_ok(), "control: nothing is damaged");
         let err = execute_run_with(&spec, &|s| erase_all(&spec, s)).expect_err("must fail");
         assert!(err.to_string().contains("cache GET miss"), "{err:?}");
+    }
+
+    // ----- T-8.5: multi-shard --threads, --pin-cores, --per-shard, stats --shard -----
+
+    #[derive(Default)]
+    struct MultiShardFake {
+        conns_accepted: AtomicU64,
+        gets: AtomicU64,
+        puts: AtomicU64,
+        wrong_shard: AtomicU64,
+        not_ready: std::sync::atomic::AtomicBool,
+    }
+
+    fn bind_consecutive(count: u16) -> (Vec<TcpListener>, u16) {
+        for _ in 0..200 {
+            let first = TcpListener::bind("127.0.0.1:0").expect("bind base");
+            let base = first.local_addr().expect("addr").port();
+            if base.checked_add(count - 1).is_none() {
+                continue;
+            }
+            let mut listeners = vec![first];
+            let mut ok = true;
+            for i in 1..count {
+                match TcpListener::bind(("127.0.0.1", base + i)) {
+                    Ok(l) => listeners.push(l),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return (listeners, base);
+            }
+        }
+        panic!("could not bind {count} consecutive loopback ports");
+    }
+
+    fn start_multi_fake(nshards: u16, hash_seed: u64) -> (u16, Vec<Arc<MultiShardFake>>) {
+        let (listeners, base) = bind_consecutive(nshards);
+        let mut shards = Vec::with_capacity(usize::from(nshards));
+        for (idx, listener) in listeners.into_iter().enumerate() {
+            let shard_id = idx as u16;
+            let state = Arc::new(MultiShardFake::default());
+            shards.push(Arc::clone(&state));
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut s) = stream else { return };
+                    state.conns_accepted.fetch_add(1, Ordering::SeqCst);
+                    let state = Arc::clone(&state);
+                    thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 65536];
+                        loop {
+                            while let Parsed::Frame { frame, consumed } = parse_request(&buf) {
+                                buf.drain(..consumed);
+                                let req = frame.expect("well-formed");
+                                let mut resp = ResponseFrame {
+                                    status: Status::Ok,
+                                    req_id: req.req_id,
+                                    payload: Vec::new(),
+                                };
+                                match req.opcode {
+                                    Opcode::Hello => {
+                                        Hello {
+                                            proto_ver: PROTO_VER,
+                                            shard_id,
+                                            nshards,
+                                            hash_seed,
+                                            key_max: 255,
+                                            val_max: 8192,
+                                        }
+                                        .encode(&mut resp.payload);
+                                    }
+                                    Opcode::Stats => {
+                                        if state.not_ready.load(Ordering::SeqCst) {
+                                            resp.status = Status::ErrNotReady;
+                                        } else {
+                                            let g = state.gets.load(Ordering::SeqCst);
+                                            let p = state.puts.load(Ordering::SeqCst);
+                                            resp.payload = format!(
+                                                "shard={shard_id}\nget_cache={g}\nput_cache={p}\n"
+                                            )
+                                            .into_bytes();
+                                        }
+                                    }
+                                    Opcode::Get | Opcode::Put | Opcode::Delete => {
+                                        let h = emberkv_hash::KeyHash(emberkv_hash::key_hash(
+                                            hash_seed,
+                                            req.class.code(),
+                                            &req.key,
+                                        ));
+                                        if h.shard(nshards) != shard_id {
+                                            state.wrong_shard.fetch_add(1, Ordering::SeqCst);
+                                            resp.status = Status::ErrWrongShard;
+                                        } else if req.opcode == Opcode::Get {
+                                            state.gets.fetch_add(1, Ordering::SeqCst);
+                                            resp.status = Status::NotFound;
+                                        } else if req.opcode == Opcode::Put {
+                                            state.puts.fetch_add(1, Ordering::SeqCst);
+                                        }
+                                    }
+                                }
+                                let mut out = Vec::new();
+                                encode_response(&resp, &mut out);
+                                use std::io::Write as _;
+                                if s.write_all(&out).is_err() {
+                                    return;
+                                }
+                            }
+                            match s.read(&mut chunk) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        (base, shards)
+    }
+
+    #[test]
+    fn mix_threads_flag_opens_per_thread_connections_to_every_shard() {
+        let (base, shards) = start_multi_fake(4, 0x51A7_D00D);
+        let port = base.to_string();
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "400",
+                "--get-pct",
+                "95",
+                "--seconds",
+                "0.25",
+                "--threads",
+                "3",
+                "--zipf",
+                "0",
+                "--per-shard",
+            ]),
+            &mut out,
+        )
+        .expect("multi-shard mix with --threads");
+
+        let parsed = lines(&out);
+        let names: Vec<&str> = parsed.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "ops_per_s",
+                "p50_us",
+                "p99_us",
+                "p999_us",
+                "shard_0_ops_per_s",
+                "shard_1_ops_per_s",
+                "shard_2_ops_per_s",
+                "shard_3_ops_per_s",
+            ]
+        );
+        for (i, s) in shards.iter().enumerate() {
+            assert_eq!(
+                s.conns_accepted.load(Ordering::SeqCst),
+                3,
+                "shard {i} must receive one connection per generator thread"
+            );
+            assert_eq!(
+                s.wrong_shard.load(Ordering::SeqCst),
+                0,
+                "shard {i} got misrouted key"
+            );
+            let handled = s.gets.load(Ordering::SeqCst) + s.puts.load(Ordering::SeqCst);
+            assert!(handled > 0, "shard {i} handled 0 ops");
+            assert!(parsed[4 + i].1 > 0.0, "shard {i} ops_per_s was 0");
+        }
+    }
+
+    #[test]
+    fn mix_zipf_per_shard_identifies_bottleneck_shard_and_records_report() {
+        let seed = 0xCAFE_1234_5678_9ABC;
+        let (base, shards) = start_multi_fake(4, seed);
+        let port = base.to_string();
+        let out_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("emberkv-bench-t85-zipf-{}.txt", std::process::id()));
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "500",
+                "--get-pct",
+                "95",
+                "--seconds",
+                "0.3",
+                "--threads",
+                "2",
+                "--zipf",
+                "0.99",
+                "--per-shard",
+                "--out",
+                out_path.to_str().unwrap(),
+            ]),
+            &mut out,
+        )
+        .expect("zipf mix");
+
+        let parsed: BTreeMap<String, f64> = lines(&out).into_iter().collect();
+        let hot_key = key_for(0, DEFAULT_KEY_SIZE);
+        let hot_shard =
+            emberkv_hash::KeyHash(emberkv_hash::key_hash(seed, Class::Cache.code(), &hot_key))
+                .shard(4);
+        let hot_rate = parsed[&format!("shard_{hot_shard}_ops_per_s")];
+        for s in 0..4u16 {
+            if s != hot_shard {
+                let other_rate = parsed[&format!("shard_{s}_ops_per_s")];
+                assert!(
+                    hot_rate > other_rate,
+                    "expected hot shard {hot_shard} ({hot_rate}) > shard {s} ({other_rate})"
+                );
+            }
+        }
+
+        let text = std::fs::read_to_string(&out_path).expect("read report");
+        let _ = std::fs::remove_file(&out_path);
+        assert!(text.contains("threads=2\n"));
+        assert!(text.contains("[per_shard]\n"));
+        let total_ops: u64 = text
+            .lines()
+            .find_map(|l| l.strip_prefix("ops="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut sum_shard_ops = 0u64;
+        for (i, s) in shards.iter().enumerate() {
+            let reported: u64 = text
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("shard_{i}_ops=")))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let server_saw = s.gets.load(Ordering::SeqCst) + s.puts.load(Ordering::SeqCst);
+            assert_eq!(reported, server_saw, "shard {i} op count mismatch");
+            sum_shard_ops += reported;
+        }
+        assert_eq!(sum_shard_ops, total_ops);
+    }
+
+    #[test]
+    fn mix_threads_and_pin_cores_validation_and_worker_pinning() {
+        let base = [
+            "mix",
+            "--port",
+            "7000",
+            "--keys",
+            "10",
+            "--get-pct",
+            "95",
+            "--seconds",
+            "0.1",
+            "--zipf",
+            "0",
+        ];
+        for extra in [
+            &[][..],
+            &["--threads", "2", "--conns", "2"][..],
+            &["--threads", "0"][..],
+            &["--threads", "4097"][..],
+            &["--threads", "1", "--pin-cores", ""][..],
+            &["--threads", "1", "--pin-cores", "3-1"][..],
+            &["--threads", "1", "--pin-cores", "abc"][..],
+            &["--threads", "1", "--pin-cores", "0,"][..],
+        ] {
+            let mut cmd = args(&base);
+            cmd.extend(args(extra));
+            assert!(
+                matches!(run(&cmd, &mut Vec::new()), Err(BenchError::Usage(_))),
+                "expected Usage error for {extra:?}"
+            );
+        }
+        assert_eq!(parse_core_list("0").unwrap(), vec![0]);
+        assert_eq!(parse_core_list("0,2-4,7").unwrap(), vec![0, 2, 3, 4, 7]);
+
+        // Pinning to an impossible core fails cleanly before spawning workers.
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        let err = run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "10",
+                "--get-pct",
+                "95",
+                "--seconds",
+                "0.1",
+                "--threads",
+                "2",
+                "--zipf",
+                "0",
+                "--pin-cores",
+                "999999",
+            ]),
+            &mut Vec::new(),
+        )
+        .expect_err("disallowed core must fail");
+        assert!(
+            matches!(err, BenchError::Failed(ref m) if m.contains("not in the allowed cores")),
+            "{err}"
+        );
+
+        // Pinning workers to allowed cores succeeds and leaves the main thread unpinned.
+        let allowed = emberkv_uring::sys::allowed_cores().expect("allowed cores");
+        let core_arg = if allowed.len() >= 2 {
+            format!("{},{}", allowed[0], allowed[1])
+        } else {
+            allowed[0].to_string()
+        };
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "50",
+                "--get-pct",
+                "95",
+                "--seconds",
+                "0.15",
+                "--threads",
+                "2",
+                "--zipf",
+                "0",
+                "--pin-cores",
+                &core_arg,
+            ]),
+            &mut out,
+        )
+        .expect("pinned run");
+        assert!(lines(&out)[0].1 > 0.0);
+        assert_eq!(
+            emberkv_uring::sys::allowed_cores().expect("allowed after"),
+            allowed
+        );
+    }
+
+    #[test]
+    fn stats_shard_flag_reads_single_or_all_shards_and_rejects_not_ready() {
+        let (base, shards) = start_multi_fake(4, 42);
+        let port = base.to_string();
+
+        let mut out0 = Vec::new();
+        run(&args(&["stats", "--port", &port]), &mut out0).expect("default stats");
+        assert!(String::from_utf8(out0).unwrap().starts_with("shard=0\n"));
+
+        let mut out2 = Vec::new();
+        run(
+            &args(&["stats", "--port", &port, "--shard", "2"]),
+            &mut out2,
+        )
+        .expect("shard 2 stats");
+        assert!(String::from_utf8(out2).unwrap().starts_with("shard=2\n"));
+
+        let mut out_all = Vec::new();
+        run(
+            &args(&["stats", "--port", &port, "--shard", "all"]),
+            &mut out_all,
+        )
+        .expect("all shards stats");
+        let all_text = String::from_utf8(out_all).unwrap();
+        for s in 0..4 {
+            assert!(all_text.contains(&format!("[shard={s}]\nshard={s}\n")));
+        }
+
+        shards[3].not_ready.store(true, Ordering::SeqCst);
+        let err = run(
+            &args(&["stats", "--port", &port, "--shard", "all"]),
+            &mut Vec::new(),
+        )
+        .expect_err("shard 3 not ready");
+        assert!(matches!(err, BenchError::Failed(_)), "{err:?}");
+
+        let bad = run(
+            &args(&["stats", "--port", &port, "--shard", "nope"]),
+            &mut Vec::new(),
+        );
+        assert!(matches!(bad, Err(BenchError::Usage(_))), "{bad:?}");
     }
 }
