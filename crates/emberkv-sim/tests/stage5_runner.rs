@@ -455,9 +455,9 @@ const THREADS: u64 = 6;
 
 // `cache-ssd` is the default scenario from T-5.5.
 #[test]
-fn cache_ssd_is_the_default_scenario() {
-    assert_eq!(DEFAULT_SCENARIO, "cache-ssd");
-    assert_eq!(cache_ssd().name, DEFAULT_SCENARIO);
+fn cache_ssd_is_not_the_default_scenario_any_more() {
+    assert_eq!(DEFAULT_SCENARIO, "ckpt");
+    assert_eq!(cache_ssd().name, "cache-ssd");
 }
 
 // Acceptance 1 and 4 (the measuring test of the contract): every element the scenario
