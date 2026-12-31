@@ -96,8 +96,8 @@ maxmemory-policy allkeys-lru
 - **Client RSS inside cgroup (`scripts/bench-run.sh`):** Because
   `scripts/bench-run.sh` places `--load-cmd`, `--warmup-cmd`, and
   `--measure-cmd` inside the same `MemoryMax` cgroup, running a TCP load
-  generator inside `bench-run.sh` charges client RSS (including
-  `emberkv-bench`'s `8 * keys` bytes `Zipf` CDF when `theta > 0`) against the
+  generator inside `bench-run.sh` charges client
+  RSS against the
   server's `MemoryMax`. For large key counts where client RSS is significant,
   either run the server in its own capped cgroup with the TCP client outside
   (matching `scripts/bench-h6.sh`), or subtract client RSS identically on both
@@ -340,8 +340,7 @@ chosen before the run:
 All flags below are checked against `crates/emberkv-server/src/lib.rs` and
 `crates/emberkv-bench/src/lib.rs`. Size `<ssd_gb>` so live durable data stays
 `< 75%` of SSD capacity plus cache SSD capacity, and size `<ram_gb>` after
-subtracting `~13 * max_keys` (index) and `8 * keys` (Zipf CDF if client runs
-in-cgroup). Add `--force` to `format` for non-wipe diagnostic re-runs.
+subtracting `~13 * max_keys` (index). Add `--force` to `format` for non-wipe diagnostic re-runs.
 
 ```bash
 EMBER_SRV=./target/release/emberkv-server

@@ -107,8 +107,8 @@ Every non-default parameter and its reason (T-9.2 item 6):
 - **Client RSS inside cgroup (`scripts/bench-run.sh`):** Because
   `scripts/bench-run.sh` runs `--load-cmd`, `--warmup-cmd`, and `--measure-cmd`
   inside one `MemoryMax` cgroup, running the TCP benchmark client inside
-  `bench-run.sh` charges client RSS (`.NET` `Resp.benchmark` CLR heap, or
-  `emberkv-bench`'s `8 * keys` bytes `Zipf` CDF when `theta > 0`) against the
+  `bench-run.sh` charges client RSS (`.NET` `Resp.benchmark` CLR heap
+  or `emberkv-bench`'s own memory) against the
   server's `MemoryMax`. For large key counts where client RSS is material,
   either run the server inside its own capped cgroup with the TCP load
   generator outside (matching `scripts/bench-h6.sh`), or subtract client RSS
@@ -120,8 +120,8 @@ Every non-default parameter and its reason (T-9.2 item 6):
   section 5) and
   `ram_gb = (mem_limit_bytes - 13 * keys - client_rss_bytes - overhead_bytes) / 1073741824`
   (where `13 * keys` accounts for the hash index outside `--ram-gb` and
-  `client_rss_bytes` includes `8 * keys` for `Zipf` if `emberkv-bench` runs
-  inside the same cgroup). Pass `--force` to `emberkv-server format` when
+  `client_rss_bytes` is the load generator's memory if it runs inside the same
+  cgroup). Pass `--force` to `emberkv-server format` when
   running non-wipe diagnostic re-runs.
 
 ## Load tool and commands wrapped in `scripts/bench-run.sh`

@@ -108,10 +108,8 @@ Every non-default parameter and its reason (T-9.2 item 6):
     (for example `>= 115` GiB for 80 GiB live data with ~1 KiB records).
   - `emberkv-server`'s `--ram-gb` (`crates/emberkv-server/src/lib.rs`) sizes
     record-image segments only; the hash index adds `~13 * max_keys` bytes
-    (H1) outside `--ram-gb`, and `emberkv-bench`'s `Zipf::new`
-    (`crates/emberkv-bench/src/workload.rs`) allocates `8 * keys` bytes when
-    `theta > 0` inside the same embedded process. Set:
-    `ram_gb = (mem_limit_bytes - 13 * keys - 8 * keys - overhead_bytes) / 1073741824`
+    (H1) outside `--ram-gb`. Set:
+    `ram_gb = (mem_limit_bytes - 13 * keys - overhead_bytes) / 1073741824`
     (with `overhead_bytes` of 256-512 MiB for I/O buffers and runtime
     overhead), and verify `memory.peak < MemoryMax`.
 
@@ -304,13 +302,14 @@ MEASURE_CMD="$EMBER_BENCH ycsb --workload a --embedded --dir $MOUNT/emberkv \
 
 Use `--workload b` and `--workload c` for YCSB B and C. Size `<ssd_gb>` and
 `<ram_gb>` using the sizing formulas above so live durable data stays under 75%
-of SSD capacity and record images + hash index + `Zipf` CDF fit inside
+of SSD capacity and record images + hash index fit inside
 `--mem-limit 8G` without hitting OOM.
 
 ## Points where the workload is not equivalent
 
 1. **Key distribution (Zipf 0.99):** `emberkv-bench` samples ranks with exact
-   Zipf `1 / (rank + 1)^0.99` (top 10% of 1M keys receive 80%-90% of accesses).
+   Zipf `1 / (rank + 1)^0.99` (top 10% of 1M ranks receive 80%-90% of accesses)
+   and scrambles them over the key space.
    `db_bench_tool.cc` has no `--zipf` flag (`docs/bench/research.md`).
    `--read_random_exp_range` is exponential, not Zipf; `mixgraph` uses a
    two-term power-law model that must be checked and calibrated (`TO VERIFY`)

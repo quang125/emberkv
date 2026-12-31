@@ -98,16 +98,13 @@ runbook:
    - **Client RSS accounting:** Because `scripts/bench-run.sh` runs
      `--load-cmd`, `--warmup-cmd`, and `--measure-cmd` inside that single
      cgroup, running a TCP load generator inside `bench-run.sh` charges client
-     RSS against the server's `MemoryMax`. In particular, `emberkv-bench`'s
-     `Zipf::new(n, theta)` (`crates/emberkv-bench/src/workload.rs`) allocates
-     `8 * keys` bytes when `theta > 0` (640 MiB for 80M keys), and `.NET`
+     RSS against the server's `MemoryMax`. `emberkv-bench`'s Zipf sampler needs constant memory, but `.NET`
      `Resp.benchmark` allocates its own CLR heap. For TCP server comparisons
      where client RSS is material, either run the server in its own capped
      cgroup and keep the TCP client outside it (as `scripts/bench-h6.sh` does),
      or measure and subtract client RSS identically on both sides and confirm
      cgroup `memory.peak` never hits `MemoryMax`. For embedded comparisons,
-     client and store share one process inside the cgroup, so subtract
-     `8 * keys` bytes (when `theta > 0`) when sizing `--ram-gb`.
+     client and store share one process inside the cgroup.
 4. **Clean drive, load, warm-up, then measure (T-9.2 item 3).**
    `scripts/bench-run.sh` defaults to `--dry-run` (prints planned commands
    only). For real measurements, pass `--execute --wipe <dev>
@@ -253,8 +250,9 @@ Checked against `crates/emberkv-server/src/lib.rs`,
   `[stats_before:shard=<i>]`, and `[stats_after:shard=<i>]`.
 - `emberkv-bench` key format is fixed-width zero-padded decimal (`key_for`),
   max 255 bytes; value max is 8192 bytes; Zipf draws `1 / (rank + 1)^theta`
-  (default `0.99` for `ycsb`) using an `8 * keys`-byte CDF vector when
-  `theta > 0`.
+  (default `0.99` for `ycsb`) in constant memory and, in `mix` and YCSB A, B, C
+  and F, spreads the ranks over the keys with a fixed bijection
+  (`workload::Scramble`).
 - **Sizing formulas for emberkv (from `docs/design.md` sections 5 and 6,
   `crates/emberkv-server/src/lib.rs`, and `crates/emberkv-bench/src/workload.rs`):**
   - Target live durable dataset: `live_bytes = keys * (key_bytes + val_bytes)`.
@@ -268,10 +266,8 @@ Checked against `crates/emberkv-server/src/lib.rs`,
     (for example `>= 115` GiB for 80 GiB live data with ~1 KiB records).
   - Record-image RAM (`--ram-gb`): `--ram-gb` sizes record-image segments only;
     the hash index adds `index_bytes ~= 13 * max_keys` bytes (H1) outside
-    `--ram-gb`, and `Zipf::new` adds `zipf_bytes = 8 * keys` bytes when
-    `theta > 0` in embedded mode (or when TCP `emberkv-bench` runs inside the
-    same cgroup). Set:
-    `ram_gb = (mem_limit_bytes - 13 * max_keys - zipf_bytes - overhead_bytes) / 1073741824`,
+    `--ram-gb`. Set:
+    `ram_gb = (mem_limit_bytes - 13 * max_keys - overhead_bytes) / 1073741824`,
     leaving headroom (`overhead_bytes`, e.g., 256-512 MiB for I/O buffers,
     stack, and OS metadata) so cgroup v2 `MemoryMax` (`MemorySwapMax=0`) does
     not OOM-kill the process.

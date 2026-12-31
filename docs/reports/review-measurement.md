@@ -45,12 +45,22 @@ positive controls.
 
 ## Limits that remain
 
+- H4 needs `ssd_bytes_d1` and `ssd_bytes_d2`, which only a server with the
+  cleaner (stage 7) reports. Against an older server it is `INCONCLUSIVE`.
 - A killed generator loses its record as a whole: the mark says so, nothing repairs it.
 - After a warm restart the `cache_segs` estimate of `soak.sh` is too low, so
   `check` can fail a good run; it cannot pass a bad one for this reason.
 - `full_ssd` counted between the last sample and a crash of the machine is lost.
 - H4 waits for the counters to stand still for three looks `H4_SETTLE_S` apart; a
   write that starts after that is not counted.
+
+## Changes merged after the fixes
+
+The pipelined generator and the in-process warm-up (`--warmup-seconds`) follow
+the same rules: scrambled keys, rejected PUTs apart from operations, and, for
+the warm-up, writes recorded like any other and a failure that stops the run
+before anything is measured. The `8 * keys` bytes the old Zipf sampler needed
+are gone from the sizing formulas in `docs/bench/`.
 
 ## Results measured before this change
 
