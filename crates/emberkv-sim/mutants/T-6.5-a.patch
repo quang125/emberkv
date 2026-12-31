@@ -1,0 +1,17 @@
+# scenario: ckpt
+# seeds: 1000
+# expect: INV-19
+diff --git a/crates/emberkv-core/src/ckpt.rs b/crates/emberkv-core/src/ckpt.rs
+index 19922b8..bc41c00 100644
+--- a/crates/emberkv-core/src/ckpt.rs
++++ b/crates/emberkv-core/src/ckpt.rs
+@@ -407,8 +407,7 @@ impl Shard {
+                 self.cancel_ckpt(out);
+             }
+         } else if self.enter_ckpt(CkptStep::LastWrite, CkptStep::Sync) {
+-            let io = self.io.alloc(IoPurpose::CkptSync);
+-            out.push(Action::Sync { io });
++            self.ckpt_synced(now, out);
+         }
+     }
+ 

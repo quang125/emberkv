@@ -1,0 +1,69 @@
+# scenario: ckpt
+# seeds: 1000
+# expect: INV-1, INV-7, INV-8, INV-19
+diff --git a/crates/emberkv-core/src/ckpt.rs b/crates/emberkv-core/src/ckpt.rs
+index 19922b8..faf65bd 100644
+--- a/crates/emberkv-core/src/ckpt.rs
++++ b/crates/emberkv-core/src/ckpt.rs
+@@ -76,6 +76,7 @@ pub(crate) struct CkptRun {
+     state: CkptState,
+     /// Next main page to export; `main_pages()` when all are.
+     next_page: u32,
++    deferred_overflow: Option<u32>,
+     /// Table, state and end entries are staged.
+     tail_staged: bool,
+     /// Encoded entries not yet in a segment, in order. Outside `ram_segs`.
+@@ -180,6 +181,7 @@ impl Shard {
+                 epoch: self.epoch,
+             },
+             next_page: 0,
++            deferred_overflow: None,
+             tail_staged: false,
+             staged: VecDeque::new(),
+             segs: Vec::new(),
+@@ -249,6 +251,21 @@ impl Shard {
+     fn fill_ckpt(&mut self, out: &mut Vec<Action>) {
+         let most_pages = self.cfg.ckpt_pages_per_tick.max(1);
+         let mut pages = 0;
++        if let Some(run) = self.ckpt.run.as_mut().filter(|run| run.step == CkptStep::Fill) {
++            if let Some(page) = run.deferred_overflow.take() {
++                let mut primary = [0; PAGE_WORDS];
++                let mut overflow = Vec::new();
++                self.index.export_page(page, &mut primary, &mut overflow);
++                for word in &mut overflow {
++                    match ckpt_word(&self.segs, *word) {
++                        Ok(stored) => *word = stored,
++                        Err(reason) => return self.fail(&reason, out),
++                    }
++                }
++                encode_overflow(page, &overflow, &mut run.staged);
++                run.state.n_overflow_slots += overflow.len() as u32;
++            }
++        }
+         loop {
+             let Some(run) = self.ckpt.run.as_mut() else {
+                 return;
+@@ -261,6 +278,8 @@ impl Shard {
+                     return self.close_ckpt_seg(seg, true, out);
+                 }
+                 run.staged.pop_front();
++            } else if run.deferred_overflow.is_some() {
++                return;
+             } else if run.next_page < run.state.n_main_pages {
+                 if pages == most_pages {
+                     return;
+@@ -295,13 +314,8 @@ impl Shard {
+                 *word = ckpt_word(&self.segs, *word)?;
+             }
+         }
+-        for word in &mut overflow {
+-            *word = ckpt_word(&self.segs, *word)?;
+-        }
+         encode_main_page(run.next_page, &primary, &mut run.staged);
+-        encode_overflow(run.next_page, &overflow, &mut run.staged);
+-        // An index has far fewer than 2^32 overflow slots (`OVF_BUCKETS_MAX`).
+-        run.state.n_overflow_slots += overflow.len() as u32;
++        run.deferred_overflow = (!overflow.is_empty()).then_some(run.next_page);
+         run.next_page += 1;
+         Ok(())
+     }

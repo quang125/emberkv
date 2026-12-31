@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::api::{DiskView, Phase};
 use crate::commit::D0Log;
 use crate::consts::{
-    BLOCK, KEY_MAX, KEY_MIN, NONE_U32, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX,
+    BLOCK, KEY_MAX, KEY_MIN, NONE_U32, REC_ALIGN, REC_HDR, SB_SIZE, SEG_HDR, SEG_SIZE, VAL_MAX,
 };
 use crate::cstream::C_STREAMS;
 use crate::io::IoPurpose;
@@ -43,6 +43,7 @@ use crate::ops::{key_hash_of, lock_key, Pending, Verify, WriteDur};
 use crate::record::{decode, decode_seg_header, encoded_len, RecordCrc, RecordRef};
 use crate::segtab::{cold_range, decode_cold, ssd_offset, SegMeta, SegState, SegTab};
 use crate::shard::Shard;
+use crate::superblock::decode_superblock;
 use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Slot, Stream};
 
 // ---------------------------------------------------------------------------
@@ -130,6 +131,9 @@ fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String>
         // Replay has a partial segment table and index.
         return Ok(());
     }
+    if shard.phase == Phase::Ready && !shard.cfg.ram_only {
+        check_ready_superblock(shard, disk)?;
+    }
     check_ram_budget(shard)?;
     check_reserves(shard)?;
     if let Some(d0) = &shard.d0 {
@@ -139,6 +143,31 @@ fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String>
     }
     check_slots(shard, disk, depth)?;
     check_ram_places(shard)
+}
+
+/// INV-20: Ready requires a durable dirty superblock for this epoch.
+fn check_ready_superblock(shard: &Shard, disk: &dyn DiskView) -> Result<(), String> {
+    let is_current = |sb: &crate::superblock::Superblock| !sb.clean && sb.epoch == shard.epoch;
+    if !shard.sb.as_ref().is_some_and(is_current) {
+        return Err(format!(
+            "INV-20: in-memory superblock is missing, clean or from another epoch (Ready epoch {})",
+            shard.epoch
+        ));
+    }
+    let len = SB_SIZE as usize;
+    let newest = [0, SB_SIZE]
+        .into_iter()
+        .filter(|&offset| disk.is_stable(offset, len))
+        .filter_map(|offset| decode_superblock(&disk.read_at(offset, len)).ok())
+        // On a tie copy A wins, as in `pick_superblock`.
+        .reduce(|a, b| if b.sb_seq > a.sb_seq { b } else { a });
+    if !newest.as_ref().is_some_and(is_current) {
+        return Err(format!(
+            "INV-20: newest valid stable superblock is missing, clean or from another epoch (Ready epoch {})",
+            shard.epoch
+        ));
+    }
+    Ok(())
 }
 
 /// INV-24: each saved candidate address is still in the probe of the lock
@@ -1737,6 +1766,7 @@ mod durable_tests {
     use crate::record::{encode, encode_seg_header, RecordSpec};
     use crate::segtab::SegImage;
     use crate::shard::testkit::*;
+    use crate::superblock::{encode_superblock, superblock_offset};
     use crate::types::Addr;
 
     /// Three keys written, one commit each: segment 0 is open.
@@ -1787,6 +1817,71 @@ mod durable_tests {
                 Ok(()) => panic!("want {inv}, got Ok"),
             }
         }
+    }
+
+    #[test]
+    fn ready_with_a_clean_or_wrong_epoch_memory_superblock_is_inv_20() {
+        let mut rig = D0Rig::new();
+        rig.check();
+        rig.shard.sb.as_mut().unwrap().clean = true;
+        assert_both(&rig, "INV-20");
+        let sb = rig.shard.sb.as_mut().unwrap();
+        sb.clean = false;
+        sb.epoch -= 1;
+        assert_both(&rig, "INV-20");
+        rig.shard.sb = None;
+        assert_both(&rig, "INV-20");
+    }
+
+    #[test]
+    fn ready_checks_only_the_newest_valid_stable_superblock() {
+        let mut rig = D0Rig::new();
+        let mut sb = rig.shard.sb.clone().unwrap();
+        let mut bytes = [0; SB_SIZE as usize];
+        sb.sb_seq -= 1;
+        sb.clean = true;
+        encode_superblock(&sb, &mut bytes);
+        let offset = superblock_offset(sb.sb_seq);
+        rig.disk.poke(offset, &bytes);
+        rig.check(); // An older clean copy is fine.
+
+        sb.sb_seq += 2;
+        encode_superblock(&sb, &mut bytes);
+        rig.disk.poke(offset, &bytes);
+        assert_both(&rig, "INV-20");
+
+        rig.disk.unsynced.insert(offset / u64::from(BLOCK));
+        rig.check(); // A newer unsynced copy is ignored.
+        rig.disk.unsynced.clear();
+        rig.disk.flip(offset);
+        rig.check(); // A newer invalid copy is ignored.
+
+        sb.clean = false;
+        sb.epoch -= 1;
+        encode_superblock(&sb, &mut bytes);
+        rig.disk.poke(offset, &bytes);
+        assert_both(&rig, "INV-20");
+        rig.disk.unsynced.extend([0, 1]);
+        assert_both(&rig, "INV-20");
+    }
+
+    #[test]
+    fn ready_checks_the_copy_recovery_selects_on_a_sequence_tie() {
+        let mut rig = D0Rig::new();
+        let mut sb = rig.shard.sb.clone().unwrap();
+        let mut dirty = [0; SB_SIZE as usize];
+        encode_superblock(&sb, &mut dirty);
+        sb.clean = true;
+        let mut clean = [0; SB_SIZE as usize];
+        encode_superblock(&sb, &mut clean);
+        rig.disk.poke(0, &clean);
+        rig.disk.poke(SB_SIZE, &dirty);
+        assert!(
+            crate::superblock::pick_superblock(&clean, &dirty)
+                .unwrap()
+                .clean
+        );
+        assert_both(&rig, "INV-20");
     }
 
     /// Address of the record of `key` in the log.
