@@ -1,0 +1,19 @@
+# scenario: ckpt
+# seeds: 1000
+# expect: INV-20, INV-4
+diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recover.rs
+index 4dec394..5e8d9b7 100644
+--- a/crates/emberkv-core/src/recover.rs
++++ b/crates/emberkv-core/src/recover.rs
+@@ -1120,6 +1120,11 @@ impl Shard {
+             epoch,
+             ..r.sb
+         };
++        if r.warm {
++            self.boot = Some(Boot::Superblock(sb));
++            self.superblock_synced(now, out);
++            return;
++        }
+         self.write_superblock(&sb, out);
+         self.boot = Some(Boot::Superblock(sb));
+     }

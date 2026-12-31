@@ -787,6 +787,8 @@ Images during replay: the read buffer of the replay does not count toward `ram_s
 
 A start is warm only when both superblock copies are valid, the chosen one has `clean = 1`, its state entry has `has_cache = 1`, and the replay under `formats.md` section 7.6, `next_seg` included, accepts no record. Otherwise it is a crash recovery (D-32).
 
+A crash can leave this warm-start disk state after the clean superblock reaches the disk during shutdown, or before the dirty superblock reaches the disk during startup (D-36).
+
 1. Use the index in the checkpoint as it is. Do not remove cache class slots. The segment table is rebuilt per section 13.5.
 2. Read the D0 segment that holds the replay point to build the image of the open segment. Replay nothing: after a clean shutdown, the replay point coincides with the D0 tail, and the tail is set as in the case "no record was accepted" in section 13.2 step 5, including setting to 0 the part of the image from the tail onward and checking the part of the image before the replay point. If a record is accepted under `formats.md` section 7.6, at the replay point or at offset 64 of `next_seg`, then this superblock is not the latest: the shard abandons the warm path and takes the crash recovery path (section 13.2).
 3. Write a superblock with `clean = 0` and the new `epoch` (section 13.1), then fsync it **before** moving to `Ready` (INV-20). This way a later crash is not mistaken for a clean shutdown.

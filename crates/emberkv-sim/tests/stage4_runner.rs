@@ -28,7 +28,7 @@ fn cold_read() -> Scenario {
 // (`stage5_runner.rs`), and this one stays a scenario of the full gate.
 #[test]
 fn cold_read_is_not_the_default_scenario_any_more() {
-    assert_eq!(DEFAULT_SCENARIO, "cache-ssd");
+    assert_eq!(DEFAULT_SCENARIO, "ckpt");
     assert_eq!(cold_read().name, "cold-read");
 }
 
