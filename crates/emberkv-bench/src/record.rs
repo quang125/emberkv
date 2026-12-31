@@ -12,11 +12,18 @@
 //! A 10-million-key record takes 40 MiB plus a 64-byte header and 4-byte body
 //! CRC32C. Saves are atomic (`.tmp` + `sync_all` + `rename`) so an interrupted
 //! save never damages an existing record file.
+//!
+//! A writer confirms versions in memory and saves them at the end, so a killed
+//! writer would leave a file that silently misses confirmed writes. Therefore
+//! the file is marked open ([`RecordTable::mark_open`]) before the first write
+//! and unmarked only by the save that follows the last one. A marked file is
+//! stale: nothing can be concluded from it. The limit of this scheme: the
+//! record of a killed writer is lost as a whole, not repaired.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use emberkv_hash::{crc32c, xxh64};
@@ -32,6 +39,9 @@ const MAGIC: &[u8; 8] = b"EKVREC01";
 
 /// Size of the binary header in bytes.
 const HEADER_LEN: usize = 64;
+
+/// Header offset of the open-writer mark (4 bytes, 0 when the file is complete).
+const OPEN_AT: usize = 44;
 
 /// Number of striped per-key locks serializing concurrent durable operations on
 /// the same key without distorting Zipf distributions.
@@ -174,6 +184,8 @@ pub struct RecordTable {
     total_confirmed: AtomicU64,
     entries: Vec<AtomicU32>,
     locks: Vec<Mutex<()>>,
+    /// A writer may have confirmed writes that the file does not hold.
+    open: AtomicBool,
 }
 
 impl RecordTable {
@@ -201,7 +213,33 @@ impl RecordTable {
             total_confirmed: AtomicU64::new(0),
             entries,
             locks,
+            open: AtomicBool::new(false),
         })
+    }
+
+    /// Marks the file at `path` as having an open writer, durably, before the
+    /// writer sends its first request.
+    pub fn mark_open(&self, path: &Path) -> Result<(), String> {
+        self.open.store(true, Ordering::Release);
+        self.save_atomic(path)
+    }
+
+    /// Ends the open state; the next save writes a complete record.
+    pub fn close(&self) {
+        self.open.store(false, Ordering::Release);
+    }
+
+    /// Loads a record and refuses a stale one.
+    pub fn load_complete(path: &Path) -> Result<Self, String> {
+        let rec = Self::load(path)?;
+        if rec.open.load(Ordering::Acquire) {
+            return Err(format!(
+                "record {} is stale: its writer did not finish, so confirmed writes may be \
+                 missing from it and nothing can be checked against it",
+                path.display()
+            ));
+        }
+        Ok(rec)
     }
 
     pub fn keys(&self) -> u64 {
@@ -361,6 +399,7 @@ impl RecordTable {
             total_confirmed: AtomicU64::new(total_confirmed),
             entries,
             locks,
+            open: AtomicBool::new(hdr[OPEN_AT..OPEN_AT + 4] != [0; 4]),
         })
     }
 
@@ -385,6 +424,8 @@ impl RecordTable {
             hdr[32..40].copy_from_slice(&self.total_confirmed().to_le_bytes());
             let hdr_crc = crc32c(&hdr[0..40]);
             hdr[40..44].copy_from_slice(&hdr_crc.to_le_bytes());
+            let open = u32::from(self.open.load(Ordering::Acquire));
+            hdr[OPEN_AT..OPEN_AT + 4].copy_from_slice(&open.to_le_bytes());
             file.write_all(&hdr)?;
 
             // Stream entries in 256 KiB chunks while computing incremental CRC32C.
@@ -410,7 +451,15 @@ impl RecordTable {
         fs::rename(&tmp, path).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             format!("cannot rename {} to {}: {e}", tmp.display(), path.display())
-        })
+        })?;
+        // The rename, and with it the open mark, must survive a power loss too.
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| format!("cannot sync {}: {e}", parent.display()))
     }
 
     /// Streams uniformly sampled confirmed key IDs (`confirmed > 0`) in
@@ -472,6 +521,24 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn a_record_whose_writer_did_not_finish_is_refused() {
+        let path = temp_path("stale");
+        let rec = RecordTable::new(4, 16, 64, 1).expect("new");
+        rec.mark_open(&path).expect("mark");
+        let (_, v) = rec.begin_put(0).expect("begin");
+        rec.commit_put(0, v);
+        // The writer dies here: nothing else reaches the file.
+        let err = RecordTable::load_complete(&path).err().expect("stale");
+        assert!(err.contains("stale"), "{err}");
+        rec.save_atomic(&path).expect("periodic save");
+        assert!(RecordTable::load_complete(&path).is_err(), "still open");
+        rec.close();
+        rec.save_atomic(&path).expect("final save");
+        let loaded = RecordTable::load_complete(&path).expect("complete");
+        assert_eq!(loaded.state(0), (1, 1));
+    }
 
     fn temp_path(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

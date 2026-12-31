@@ -70,6 +70,11 @@ pub struct TraceSummary {
     pub sent: u64,
     pub skipped: u64,
     pub err_full: u64,
+    /// Trace time from the first to the last replayed record, in seconds.
+    pub span_s: u64,
+    /// Whole wall seconds the replay ended later than its schedule. The
+    /// server's `--wall-scale` clock does not wait for a late replay.
+    pub behind_s: u64,
 }
 
 impl TraceSummary {
@@ -397,6 +402,7 @@ pub(crate) fn replay_trace_with_diag(
             }
         }
         batch_ts = Some(record.ts_s);
+        summary.span_s = summary.span_s.max(record.ts_s.saturating_sub(origin));
         batch.push(Pending { line_no, record });
     }
 
@@ -410,6 +416,12 @@ pub(crate) fn replay_trace_with_diag(
             cfg.speed,
             &mut summary,
         )?;
+    }
+
+    if let Some(started_at) = start {
+        let due = summary.span_s as f64 / cfg.speed;
+        // The cast saturates at 0 for a replay that is not late.
+        summary.behind_s = (started_at.elapsed().as_secs_f64() - due) as u64;
     }
 
     Ok(summary)
@@ -661,6 +673,7 @@ mod tests {
                 sent: 0,
                 skipped: 0,
                 err_full: 0,
+                ..TraceSummary::default()
             }
         );
         assert_eq!(summary.skipped_pct(), 0.0);
@@ -695,6 +708,7 @@ mod tests {
                 sent: 4,
                 skipped: 6,
                 err_full: 0,
+                ..TraceSummary::default()
             }
         );
         assert!((summary.skipped_pct() - 60.0).abs() < 1e-9);
@@ -823,6 +837,7 @@ mod tests {
                 sent: 3,
                 skipped: 0,
                 err_full: 2,
+                ..TraceSummary::default()
             }
         );
 

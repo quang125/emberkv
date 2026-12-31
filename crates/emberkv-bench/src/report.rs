@@ -43,9 +43,25 @@ pub struct RunReport {
     pub miss_cache: u64,
     pub hit_durable: u64,
     pub miss_durable: u64,
+    /// Requests answered `ERR_FULL` or `ERR_CORRUPT`: not operations, so not
+    /// in `ops`, the throughput or the latencies.
+    pub err_full: u64,
+    pub err_corrupt: u64,
+    /// Operations slower than 100 s, the largest latency that is measured.
+    pub latency_over_100s: u64,
     pub shard_ops: Vec<u64>,
     pub stats_before: StatsSnapshot,
     pub stats_after: StatsSnapshot,
+}
+
+/// A latency in microseconds; `INCONCLUSIVE` when it is not finite, which
+/// means the percentile lies above the measured range.
+pub fn format_us(us: f64) -> String {
+    if us.is_finite() {
+        format!("{us:.1}")
+    } else {
+        "INCONCLUSIVE".to_string()
+    }
 }
 
 /// Formats `hits / (hits + misses)` to four decimals, or `"na"` when there were no GETs.
@@ -70,9 +86,12 @@ impl RunReport {
         let _ = writeln!(s, "requests={}", self.requests);
         let _ = writeln!(s, "elapsed_s={:.6}", self.elapsed_s);
         let _ = writeln!(s, "ops_per_s={:.0}", self.ops_per_s);
-        let _ = writeln!(s, "p50_us={:.1}", self.p50_us);
-        let _ = writeln!(s, "p99_us={:.1}", self.p99_us);
-        let _ = writeln!(s, "p999_us={:.1}", self.p999_us);
+        let _ = writeln!(s, "p50_us={}", format_us(self.p50_us));
+        let _ = writeln!(s, "p99_us={}", format_us(self.p99_us));
+        let _ = writeln!(s, "p999_us={}", format_us(self.p999_us));
+        let _ = writeln!(s, "err_full={}", self.err_full);
+        let _ = writeln!(s, "err_corrupt={}", self.err_corrupt);
+        let _ = writeln!(s, "latency_over_100s={}", self.latency_over_100s);
         let _ = writeln!(s, "hit_cache={}", self.hit_cache);
         let _ = writeln!(s, "miss_cache={}", self.miss_cache);
         let _ = writeln!(
@@ -145,13 +164,16 @@ mod tests {
             miss_cache: 50,
             hit_durable: 0,
             miss_durable: 0,
+            err_full: 7,
+            err_corrupt: 0,
+            latency_over_100s: 0,
             shard_ops: vec![300, 200],
             stats_before: vec![(0, "get_cache=1\nput_cache=2\n".into())],
             stats_after: vec![(0, "get_cache=251\nput_cache=252\n".into())],
         };
         let text = report.render();
         assert!(text.contains("[params]\ncommand=ycsb\nworkload=A\nkeys=1000\n"));
-        assert!(text.contains("[result]\nops=500\nrequests=500\nelapsed_s=0.500000\nops_per_s=1000\np50_us=12.3\np99_us=45.6\np999_us=78.9\n"));
+        assert!(text.contains("[result]\nops=500\nrequests=500\nelapsed_s=0.500000\nops_per_s=1000\np50_us=12.3\np99_us=45.6\np999_us=78.9\nerr_full=7\nerr_corrupt=0\nlatency_over_100s=0\n"));
         assert!(text.contains(
             "hit_cache=150\nmiss_cache=50\nhit_rate_cache=0.7500\nhit_durable=0\nmiss_durable=0\nhit_rate_durable=na\n"
         ));
