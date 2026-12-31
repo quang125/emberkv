@@ -89,6 +89,9 @@ pub struct Shard {
     pub(crate) ckpt: Checkpointer,
     /// `ckpt_lsn` of the checkpoint in effect; 0 while there is none.
     pub(crate) ckpt_lsn: Lsn,
+    /// The segment that holds the replay point of the checkpoint in effect, or
+    /// of the replay that opened the store. INV-11: it stays in the D0 chain.
+    pub(crate) ckpt_replay: Option<SegId>,
     /// Install mark and uninstalled D0 LSNs (`docs/architecture.md` section 12.2).
     pub(crate) install: InstallMark,
     /// The first segment of the D0 chain.
@@ -176,6 +179,7 @@ impl Shard {
             sb: None,
             ckpt: Checkpointer::default(),
             ckpt_lsn: 0,
+            ckpt_replay: None,
             install: InstallMark::new(0),
             d0_first: SegId(0),
             d0_base: (SegId(0), 0),

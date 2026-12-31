@@ -366,6 +366,7 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
     let (base, base_lsn) = shard.d0_base;
     let mut last: Option<(Lsn, u32)> = None;
     let mut chain_seq: Option<u64> = None;
+    let mut from_replay = false;
     while seg != reserved {
         let fail = |why: String| format!("INV-11: D0 segment {}: {why}", seg.0);
         if !chain.insert(seg) {
@@ -375,8 +376,11 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
             return Err(fail("it is in the chain and free".to_string()));
         };
         // A swept segment stays in the chain until it is given back. Only one the
-        // checkpoint in effect covers can have been swept (INV-12).
-        let swept = meta.state == SegState::PendingFree && meta.last_lsn <= shard.ckpt_lsn;
+        // checkpoint in effect covers can have been swept (INV-12), and none from
+        // its replay segment on (INV-11).
+        from_replay |= shard.ckpt_replay == Some(seg);
+        let swept =
+            !from_replay && meta.state == SegState::PendingFree && meta.last_lsn <= shard.ckpt_lsn;
         let want = if d0.open_seg() == Some(seg) {
             SegState::Open
         } else if swept {

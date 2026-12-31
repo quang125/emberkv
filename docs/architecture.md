@@ -835,7 +835,7 @@ The cleaner does not start sweeping a segment when the space remaining at the ta
 
 ### 14.2 Choosing a segment
 
-Candidates: D0, D1, D2 segments in state `Sealed`, with `bad = false`, with `last_lsn <= ckpt_lsn` of the latest durable checkpoint. The LSN condition guarantees that every delete record in the segment has ceased to matter, and that every record of the segment has passed the install step.
+Candidates: D0, D1, D2 segments in state `Sealed`, with `bad = false`, with `last_lsn <= ckpt_lsn` of the latest durable checkpoint, and not the segment that holds the replay point of that checkpoint. The LSN condition guarantees that every delete record in the segment has ceased to matter, and that every record of the segment has passed the install step. It does not exclude the replay segment: one sealed without a new record after the checkpoint has `last_lsn = ckpt_lsn`, and it must stay in the D0 chain (INV-11). After an opening, the replay segment of that opening counts until the next checkpoint takes effect.
 
 Score: `(1 - u) * age / u`, with `u = rec_live / rec_total` and age being the current `seg_seq` minus the `seg_seq` of the segment. If `u = 0` (or `rec_total = 0`) the score is infinite. A segment with `u = 1` (score 0) is never chosen. Choose the highest score; on a tie, choose the smaller `seg_id`.
 

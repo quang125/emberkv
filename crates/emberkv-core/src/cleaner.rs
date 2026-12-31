@@ -239,12 +239,23 @@ pub fn pick_best(
     ckpt_lsn: Lsn,
     current_seg_seq: u64,
 ) -> Option<(SegId, CleanScore)> {
+    pick_best_where(segs, ckpt_lsn, current_seg_seq, |_| true)
+}
+
+/// `pick_best` among the segments that `allow` accepts: what rules a segment
+/// out beyond its own entry in the table.
+fn pick_best_where(
+    segs: &SegTab,
+    ckpt_lsn: Lsn,
+    current_seg_seq: u64,
+    allow: impl Fn(SegId) -> bool,
+) -> Option<(SegId, CleanScore)> {
     let mut best: Option<(SegId, CleanScore)> = None;
     for seg in segs.ssd_ids_in_use() {
         let Some(meta) = segs.meta(seg) else {
             continue;
         };
-        if !is_candidate(meta, ckpt_lsn) {
+        if !is_candidate(meta, ckpt_lsn) || !allow(seg) {
             continue;
         }
         let age = current_seg_seq.saturating_sub(meta.seg_seq);
@@ -270,6 +281,14 @@ pub fn pick_best(
 /// 14.2): checks `should_start`, picks the best candidate with `pick_best`, and
 /// checks `fits_destination` for that winning candidate.
 pub fn select_segment(segs: &SegTab, input: &SelectInput) -> Option<SegId> {
+    select_segment_where(segs, input, |_| true)
+}
+
+fn select_segment_where(
+    segs: &SegTab,
+    input: &SelectInput,
+    allow: impl Fn(SegId) -> bool,
+) -> Option<SegId> {
     let (durable_rec_total, durable_rec_live) = segs.durable_totals();
     let trigger = CleanTrigger {
         ckpt_running: input.ckpt_running,
@@ -283,7 +302,7 @@ pub fn select_segment(segs: &SegTab, input: &SelectInput) -> Option<SegId> {
     if !should_start(&trigger) {
         return None;
     }
-    let (seg, _) = pick_best(segs, input.ckpt_lsn, input.current_seg_seq)?;
+    let (seg, _) = pick_best_where(segs, input.ckpt_lsn, input.current_seg_seq, allow)?;
     let meta = segs.meta(seg)?;
     let dest = dest_stream(meta.stream)?;
     let dest_space = dest_space_bytes(
@@ -329,7 +348,7 @@ impl Shard {
             has_closed_cache,
             dest_open_unused: DestOpenUnused { d1, d2 },
         };
-        select_segment(&self.segs, &input)
+        select_segment_where(&self.segs, &input, |seg| self.ckpt_replay != Some(seg))
     }
 }
 
@@ -811,6 +830,11 @@ impl Shard {
     /// and becomes `PendingFree`. A D1 or D2 image whose `Write` is in flight
     /// stays until the `WriteDone`.
     fn finish_sweep(&mut self, seg: SegId) {
+        // Not reached: a candidate is older than the replay segment of any later
+        // checkpoint. INV-11 is not left to that argument.
+        if self.ckpt_replay == Some(seg) {
+            return;
+        }
         let meta = self.segs.meta(seg);
         if meta.is_some_and(|m| m.stream == Stream::D0 && m.image.is_some()) {
             self.forget_evictable(seg);
@@ -1850,6 +1874,41 @@ mod shard_tests {
             let mut rig = rig();
             ok(&mut rig, "a", b"one");
             rig
+        }
+
+        /// A D0 segment sealed with no record after the checkpoint: its
+        /// `last_lsn` equals `ckpt_lsn`, and it holds the replay point (INV-11).
+        #[test]
+        fn the_replay_segment_is_no_candidate() {
+            let mut rig = rig();
+            rig.unchecked = true;
+            let seg = rig.shard.d0_first;
+            while rig.shard.segs.meta(seg).expect("in use").fill < SEG_SIZE - BLOCK {
+                ok(&mut rig, "k", b"v");
+            }
+            checkpoint(&mut rig);
+            ok(&mut rig, "big", &vec![1; VAL_MAX]);
+            rig.unchecked = false;
+            let low_water = rig.shard.segs.low_water();
+            rig.leave_free(low_water);
+            for reopened in [false, true] {
+                if reopened {
+                    rig.crash_and_reopen();
+                    rig.shard.note_index_size();
+                    let low_water = rig.shard.segs.low_water();
+                    rig.leave_free(low_water);
+                }
+                let meta = rig.shard.segs.meta(seg).expect("in use");
+                // Everything but the replay point lets it through.
+                assert!(is_candidate(meta, rig.shard.ckpt_lsn), "{reopened}");
+                assert_eq!(rig.shard.cleaner_select(), None, "{reopened}");
+                rig.check();
+            }
+            // A later checkpoint has its replay point further on.
+            checkpoint(&mut rig);
+            let low_water = rig.shard.segs.low_water();
+            rig.leave_free(low_water);
+            assert_eq!(rig.shard.cleaner_select(), Some(seg));
         }
 
         // Acceptance 7: one read brings a `total_len` of 0 for a live record.

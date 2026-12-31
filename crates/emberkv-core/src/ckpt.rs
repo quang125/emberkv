@@ -509,6 +509,7 @@ impl Shard {
         };
         self.sb = run.new_sb;
         self.ckpt_lsn = run.state.ckpt_lsn;
+        self.ckpt_replay = Some(run.state.replay_seg);
         let old = std::mem::replace(&mut self.ckpt.live, run.segs);
         self.segs.set_ckpt_held(0);
         self.stats.ckpt_count += 1;

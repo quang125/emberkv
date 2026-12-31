@@ -1091,6 +1091,7 @@ impl Shard {
             }
             _ => (r.start.seg, r.start.ckpt_lsn),
         };
+        self.ckpt_replay = Some(r.start.seg);
         if let Err(reason) = self.restore_table(&r) {
             return self.fail(&reason, out);
         }
