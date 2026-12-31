@@ -384,8 +384,8 @@ impl SegTab {
 
     /// Puts a segment of the checkpoint's table back (`docs/formats.md` section
     /// 9.3): `Sealed`, no image, `flushed = durable = fill`, `first_lsn` 0. No
-    /// reserve applies, as in `restore_reserved`. `false`, with nothing changed,
-    /// when it is not free.
+    /// reserve applies, as in `restore_reserved`. Recovery recounts `rec_live`
+    /// from the index. `false`, with nothing changed, when it is not free.
     pub(crate) fn restore_entry(&mut self, e: &SegEntry, last_lsn: Lsn) -> bool {
         if !self.restore_reserved(e.seg, e.stream) {
             return false;
@@ -396,7 +396,6 @@ impl SegTab {
             meta.flushed = e.fill;
             meta.durable = e.fill;
             meta.rec_total = e.rec_total;
-            meta.rec_live = e.rec_live;
             meta.max_expire = e.max_expire;
             meta.seg_seq = e.seg_seq;
             meta.last_lsn = last_lsn;
@@ -663,7 +662,7 @@ impl SegTab {
     /// starts with a valid header, the next `seg_seq`, `fill` at `SEG_HDR`, and
     /// the allocation fields of a RAM segment. Counts the image against
     /// `ram_segs`; the caller puts the entry in the table. `None`, with nothing
-    /// changed, when the RAM budget is used up.
+    /// changed, when the RAM budget or the segment numbers are used up.
     ///
     /// The buffer of a CKPT segment is outside the budget
     /// (`docs/architecture.md` section 8.1).
@@ -672,8 +671,9 @@ impl SegTab {
         if budgeted && self.ram_free() == 0 {
             return None;
         }
-        let mut buf = self.zeroed_image()?;
         let seg_seq = self.next_seg_seq;
+        let next_seg_seq = seg_seq.checked_add(1)?;
+        let mut buf = self.zeroed_image()?;
         let header = SegHeader {
             stream,
             seg_id: seg,
@@ -686,7 +686,7 @@ impl SegTab {
             chain_seq: chain.chain_seq,
         };
         encode_seg_header(&header, buf.as_mut_slice());
-        self.next_seg_seq += 1;
+        self.next_seg_seq = next_seg_seq;
         if budgeted {
             self.ram_used += 1;
         }

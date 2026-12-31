@@ -195,3 +195,80 @@ fn c6_signals_set_the_stop_flag_and_stop_an_idle_driver() {
         );
     }
 }
+
+// T-8.4 acceptance 2: a second SIGTERM while the stop flag is already set
+// terminates the process immediately with a non-zero exit code. Runs in a
+// subprocess so the test runner itself is never terminated and no signal
+// handler is installed in the parent process.
+#[test]
+fn second_sigterm_while_stopping_exits_immediately_with_nonzero_code() {
+    const ENV_MARKER: &str = "EMBERKV_SIGNAL_SECOND_SIGTERM_MARKER";
+
+    if let Ok(marker) = std::env::var(ENV_MARKER) {
+        let flag = sys::stop_flag().expect("stop_flag");
+        let ready = format!("{marker}.ready");
+        std::fs::write(&ready, b"ready").expect("write ready marker");
+        wait_until("first SIGTERM", || flag_set(flag));
+        // Signal the parent that the first SIGTERM was observed, then stay
+        // alive until the second SIGTERM terminates the process directly.
+        std::fs::write(&marker, b"stopping").expect("write stopping marker");
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            thread::sleep(POLL_STEP);
+        }
+        panic!("second SIGTERM never terminated the subprocess");
+    }
+
+    let marker_dir =
+        std::env::temp_dir().join(format!("emberkv-signal-second-term-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&marker_dir);
+    std::fs::create_dir_all(&marker_dir).expect("create marker dir");
+    let marker = marker_dir.join("state");
+    let ready = marker_dir.join("state.ready");
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut child = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "second_sigterm_while_stopping_exits_immediately_with_nonzero_code",
+        ])
+        .env(ENV_MARKER, &marker)
+        .spawn()
+        .expect("spawn subprocess");
+
+    let send_sigterm = |pid: u32| {
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -TERM failed");
+    };
+
+    wait_until("subprocess ready", || ready.exists());
+    send_sigterm(child.id());
+    wait_until("subprocess observed first SIGTERM", || marker.exists());
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "first SIGTERM must not exit the process"
+    );
+
+    send_sigterm(child.id());
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second SIGTERM did not exit the subprocess"
+        );
+        thread::sleep(POLL_STEP);
+    };
+    let _ = std::fs::remove_dir_all(&marker_dir);
+
+    assert_eq!(
+        status.code(),
+        Some(128 + libc::SIGTERM),
+        "expected non-zero exit code from second SIGTERM, got {status:?}"
+    );
+}

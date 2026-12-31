@@ -1,6 +1,6 @@
 //! Server program: parses the command line, creates stores (`format`) and
-//! runs one shard on one io_uring, on RAM only or on a file
-//! (`docs/architecture.md` section 17).
+//! runs them: one thread and one io_uring per shard, on RAM only (one shard) or
+//! on files (`docs/architecture.md` sections 16 and 17).
 
 #![forbid(unsafe_code)]
 
@@ -39,7 +39,7 @@ pub(crate) const GIB: f64 = 1_073_741_824.0;
 /// How to run the program, printed on a bad command line.
 pub const USAGE: &str = "usage: emberkv-server run --ram-only --port <base port> --ram-gb <gib> \
 --max-keys <keys> [--hash-seed <seed>]
-       emberkv-server run --dir <dir> --port <base port> --ram-gb <gib> [--allow-buffered] \
+       emberkv-server run --dir <dir> --port <base port> --ram-gb <gib> [--pin] [--allow-buffered] \
 [--ckpt-d0-mb <n>] [--ckpt-interval-s <n>]
        emberkv-server format --dir <dir> --shards <n> --shard-gb <gib> --max-keys <keys per shard> [--force]";
 
@@ -64,10 +64,14 @@ pub struct RunArgs {
 pub struct StoreArgs {
     /// Directory of the shard files (`--dir`).
     pub dir: PathBuf,
-    /// Port of shard 0 (`--port`).
+    /// Port of shard 0 (`--port`); shard `i` listens on `port + i`.
     pub port: u16,
-    /// RAM for record images in GiB (`--ram-gb`); may be fractional.
+    /// RAM for record images of the whole store in GiB (`--ram-gb`); may be
+    /// fractional.
     pub ram_gb: f64,
+    /// Pin the thread of shard `i` to the `i`-th core the process may use
+    /// (`--pin`).
+    pub pin: bool,
     /// Open the file without `O_DIRECT` when the file system refuses the flag.
     pub allow_buffered: bool,
     /// Store time runs this many times as fast as real time (`--wall-scale`),
@@ -88,7 +92,7 @@ pub struct StoreArgs {
 pub struct FormatArgs {
     /// Directory of the shard files (`--dir`); made when missing.
     pub dir: PathBuf,
-    /// Number of shards (`--shards`); only 1 is supported before stage 8.
+    /// Number of shard files to create (`--shards`).
     pub shards: u16,
     /// Size of the file of each shard in GiB (`--shard-gb`).
     pub shard_gb: f64,
@@ -217,9 +221,6 @@ pub fn parse_args(args: &[String]) -> Result<Command, UsageError> {
 
 fn parse_run(args: &[String]) -> Result<Command, UsageError> {
     let flags = Flags::scan(&RUN_GRAMMAR, args)?;
-    if flags.has("--pin") {
-        return usage_err("--pin is not supported yet (core pinning comes with stage 8)");
-    }
     let port: u16 = flags.number("--port")?;
     if port == 0 {
         return usage_err("--port must not be 0");
@@ -247,8 +248,10 @@ fn parse_run(args: &[String]) -> Result<Command, UsageError> {
         if flags.value("--dir").is_some() {
             return usage_err("--dir does not go with --ram-only");
         }
-        if flags.has("--allow-buffered") {
-            return usage_err("--allow-buffered does not go with --ram-only");
+        for flag in ["--allow-buffered", "--pin"] {
+            if flags.has(flag) {
+                return usage_err(format!("{flag} does not go with --ram-only"));
+            }
         }
         let max_keys: u64 = flags.number("--max-keys")?;
         if max_keys == 0 {
@@ -305,6 +308,7 @@ fn parse_run(args: &[String]) -> Result<Command, UsageError> {
         dir: PathBuf::from(dir),
         port,
         ram_gb,
+        pin: flags.has("--pin"),
         allow_buffered: flags.has("--allow-buffered"),
         wall_scale,
         no_ttl_classes: flags.has("--no-ttl-classes"),
@@ -317,12 +321,7 @@ fn parse_format(args: &[String]) -> Result<Command, UsageError> {
     let flags = Flags::scan(&FORMAT_GRAMMAR, args)?;
     let dir = flags.required("--dir")?;
     let shards: u16 = flags.number("--shards")?;
-    if shards == 0 {
-        return usage_err("--shards must be at least 1");
-    }
-    if shards != 1 {
-        return usage_err("--shards above 1 is not supported yet (more shards come with stage 8)");
-    }
+    store::check_shard_count(shards).map_err(UsageError)?;
     let shard_gb = parse_gib("--shard-gb", flags.required("--shard-gb")?)?;
     let max_keys: u64 = flags.number("--max-keys")?;
     if max_keys == 0 {
@@ -356,7 +355,7 @@ fn parse_gib(flag: &str, text: &str) -> Result<f64, UsageError> {
 pub fn execute(cmd: &Command) -> i32 {
     match cmd {
         Command::RunRam(args) => run(args),
-        Command::RunStore(args) => finish(store::run_store(args)),
+        Command::RunStore(args) => store::run_store(args),
         Command::Format(args) => match store::format_store(args) {
             Ok(()) => {
                 // No `store_id`, ever (D-24).
@@ -681,6 +680,7 @@ mod tests {
                 dir: PathBuf::from("/d"),
                 port: 7001,
                 ram_gb: 0.5,
+                pin: false,
                 allow_buffered: false,
                 wall_scale: 1,
                 no_ttl_classes: false,
@@ -752,19 +752,19 @@ mod tests {
     }
 
     #[test]
-    fn pin_is_not_supported_yet_on_either_form_of_run() {
-        for form in [
-            &["run", "--dir", "d", "--port", "1", "--ram-gb", "1"][..],
-            &FULL[..],
-        ] {
-            let mut v = form.to_vec();
-            v.push("--pin");
-            let msg = usage_of(&v);
-            assert!(
-                msg.contains("--pin") && msg.contains("not supported yet"),
-                "{msg}"
-            );
+    fn pin_goes_with_dir_only_and_is_off_by_default() {
+        for (extra, want) in [(&[][..], false), (&["--pin"][..], true)] {
+            let mut v = DIR_RUN.to_vec();
+            v.extend_from_slice(extra);
+            match parse_args(&args(&v)).expect("valid") {
+                Command::RunStore(a) => assert_eq!(a.pin, want),
+                other => panic!("not a run on files: {other:?}"),
+            }
         }
+        let mut v = FULL.to_vec();
+        v.push("--pin");
+        let msg = usage_of(&v);
+        assert!(msg.contains("--pin") && msg.contains("--ram-only"), "{msg}");
     }
 
     const DIR_RUN: [&str; 7] = ["run", "--dir", "d", "--port", "1", "--ram-gb", "1"];
@@ -882,16 +882,19 @@ mod tests {
     }
 
     #[test]
-    fn format_refuses_more_than_one_shard_saying_so() {
-        let mut v = FORMAT.to_vec();
-        v[4] = "2";
-        let msg = usage_of(&v);
-        assert!(
-            msg.contains("--shards") && msg.contains("not supported yet"),
-            "{msg}"
-        );
-        v[4] = "0";
-        assert!(parse_args(&args(&v)).is_err());
+    fn format_accepts_counts_that_fit_three_digit_shard_names() {
+        let mut v = FORMAT;
+        for count in ["2", "4", "1000"] {
+            v[4] = count;
+            let Ok(Command::Format(format)) = parse_args(&args(&v)) else {
+                panic!("rejected {count} shards");
+            };
+            assert_eq!(format.shards.to_string(), count);
+        }
+        for bad in ["0", "1001", "65536"] {
+            v[4] = bad;
+            assert!(usage_of(&v).contains("--shards"));
+        }
     }
 
     #[test]

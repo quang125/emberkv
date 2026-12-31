@@ -883,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ram_only_or_draining_shard_starts_no_checkpoint() {
+    fn a_ram_only_or_draining_shard_starts_no_periodic_checkpoint() {
         let mut c = cfg(RAM_SEGS_MIN_SSD);
         (c.ckpt_d0_bytes, c.ckpt_max_interval_s) = (0, 0);
         let mut rig = Rig::new(c);
@@ -898,9 +898,12 @@ mod tests {
         rig.event(Event::Shutdown);
         start(&mut rig);
         assert!(rig.shard.ckpt.run.is_none());
+        assert_eq!(counts(&rig), (0, 0));
         rig.settle();
         assert!(matches!(&rig.others[..], [Action::Stopped]));
-        assert_eq!(counts(&rig), (0, 0));
+        assert_eq!(counts(&rig), (1, 0));
+        assert!(rig.shard.sb.as_ref().unwrap().clean);
+        assert!(in_effect(&rig).state.has_cache);
     }
 
     // -----------------------------------------------------------------------
@@ -1709,15 +1712,23 @@ mod tests {
                 if ckpt_first {
                     finish(&mut rig);
                     assert_eq!(rig.shard.phase(), Phase::Draining);
+                    assert_eq!(counts(&rig), (1, 0));
+                    assert!(!rig.shard.sb.as_ref().unwrap().clean);
                 }
                 while let Some(at) = find(&rig, |p| !of_ckpt(p)) {
                     assert!(rig.step_at(at));
                 }
                 assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
-                assert_eq!(rig.shard.phase() == Phase::Stopped, ckpt_first);
+                assert_eq!(rig.shard.phase(), Phase::Draining);
                 finish(&mut rig);
-                assert_eq!(counts(&rig), (1, 0), "after {n} I/Os");
-                assert!(matches!(&rig.others[..], [Action::Stopped]));
+                assert_eq!(counts(&rig), (2, 0), "after {n} I/Os");
+                let sb = rig.shard.sb.as_ref().unwrap();
+                assert!(sb.clean && in_effect(&rig).state.has_cache);
+                assert!(!read_superblock(&rig, sb.sb_seq - 1).clean);
+                assert!(matches!(
+                    &rig.others[..],
+                    [Action::Trim { .. }, Action::Stopped]
+                ));
                 assert!(rig.shard.phase() == Phase::Stopped && rig.io.is_empty());
             }
         }
@@ -1743,29 +1754,48 @@ mod tests {
                 break;
             }
         }
-        rig.settle();
-        assert!(matches!(&rig.others[..], [Action::Stopped]));
+        finish(&mut rig);
+        assert_eq!(counts(&rig), (2, 0));
+        let sb = rig.shard.sb.as_ref().unwrap();
+        assert!(sb.clean && in_effect(&rig).state.has_cache);
+        assert!(!read_superblock(&rig, sb.sb_seq - 1).clean);
+        assert!(matches!(
+            &rig.others[..],
+            [Action::Trim { .. }, Action::Stopped]
+        ));
     }
 
     // Cancelled in a `tick`, with nothing in flight: no event follows, so that `tick`
     // has to end the shutdown.
     #[test]
-    fn a_checkpoint_cancelled_while_draining_ends_the_shutdown() {
+    fn a_cancelled_periodic_checkpoint_is_followed_by_a_clean_attempt() {
         let mut rig = rig_of(PAGES_PER_SEG + 1);
         put_ok(&mut rig, b"k", b"v");
         rig.leave_free(1);
         rig.shard.cfg.ckpt_pages_per_tick = 10;
+        let dirty = rig.shard.sb.clone();
         start(&mut rig);
         rig.event(Event::Shutdown);
         assert!(rig.others.is_empty() && rig.io.is_empty());
-        while rig.shard.phase() != Phase::Stopped {
+        while counts(&rig).1 == 0 {
             assert_eq!(step_of(&rig), Some(CkptStep::Fill));
             rig.tick();
         }
         assert_eq!(counts(&rig), (0, 1));
+        assert_eq!(rig.shard.phase(), Phase::Draining);
+        assert!(matches!(&rig.others[..], [Action::Trim { .. }]));
+        while rig.shard.phase() != Phase::Stopped {
+            assert_eq!(step_of(&rig), Some(CkptStep::Fill));
+            rig.tick();
+        }
+        assert_eq!(counts(&rig), (0, 2));
+        assert_eq!(rig.shard.sb, dirty);
         let others = &rig.others[..];
         assert!(
-            matches!(others, [Action::Trim { .. }, Action::Stopped]),
+            matches!(
+                others,
+                [Action::Trim { .. }, Action::Trim { .. }, Action::Stopped]
+            ),
             "{others:?}"
         );
     }

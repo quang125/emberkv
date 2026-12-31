@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Machine check for rule R4 / INV-14: emberkv-core stays a pure state machine.
 #
-#   scripts/lint-core.sh              scan crates/emberkv-core; last line "LINT OK" on success
+#   scripts/lint-core.sh              scan crates/emberkv-core, and look for state shared
+#                                     between threads; last line "LINT OK" on success
 #   scripts/lint-core.sh --self-test  prove the scanner catches every forbidden form
 #
 # Source scan, over every file under crates/emberkv-core/src (any extension, symlinks
@@ -35,6 +36,15 @@
 # Manifest scan: the dependency list comes from `cargo metadata`, so every TOML spelling
 # counts. The only dependencies allowed, of any kind and on any target, are emberkv-buf
 # and emberkv-hash, under their own names, as the sibling crates in the workspace.
+#
+# Shared-state scan (T-8.2, criterion 3): shards share nothing but the stop flag. Every
+# file under crates/emberkv-uring/src and crates/emberkv-core/src is tokenized, and each
+# line that names Mutex, RwLock, mpsc, Atomic*, or another std type that threads share
+# (SHARED_NAMES below) must be in SHARED_ALLOWED, word for word and as many times as
+# listed there; an entry that no longer matches fails too. Comments, strings and inline
+# `#[cfg(test)] mod x { .. }` modules do not count; any other test-only code does.
+# Not caught: sharing through Arc, a static with a hand-written Sync, or a file
+# descriptor. Review covers those.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -43,13 +53,23 @@ ALLOWED_DEPS=("emberkv-buf" "emberkv-hash")
 
 # scan_sources <dir>: print each offending location to stderr; return 1 if any.
 scan_sources() {
-    timeout 120 python3 -I - "$1" <<'PY'
+    scan core "$1"
+}
+
+# scan_shared <crates dir>: the shared-state scan of emberkv-uring and emberkv-core.
+scan_shared() {
+    scan shared "$1"
+}
+
+scan() { # scan core|shared <dir>
+    timeout 120 python3 -I - "$2" "$1" <<'PY'
 import os
 import re
 import sys
 import unicodedata
 
 ROOT = sys.argv[1]
+MODE = sys.argv[2]
 
 # Pass 1: the strings of the T-0.3 contract, on lines that do not start with //.
 TEXT_RULES = [
@@ -115,6 +135,8 @@ def tokenize(src):
                 line += 1
             if raw_hashes is None:
                 if c == "\\":
+                    if src.startswith("\n", j + 1):
+                        line += 1
                     j += 2
                     continue
                 if c == '"':
@@ -378,6 +400,89 @@ def after_trivia(src, i):
     return src[i:]
 
 
+# The shared-state scan. Names of std types and modules through which threads share state.
+SHARED_CRATES = ["emberkv-uring", "emberkv-core"]
+SHARED_NAMES = re.compile(r"Mutex|RwLock|mpsc|mpmc|Atomic|Condvar|Barrier|OnceLock|LazyLock")
+# (file, line of code, number of times). Every entry needs a reason.
+SHARED_ALLOWED = [
+    # The stop flag: set by the signal handler, read by the loop of every shard.
+    ("emberkv-uring/src/sys.rs", "use std::sync::atomic::{AtomicBool, Ordering};", 1),
+    ("emberkv-uring/src/sys.rs", "static STOP: AtomicBool = AtomicBool::new(false);", 1),
+    ("emberkv-uring/src/sys.rs", "pub fn stop_flag() -> io::Result<&'static AtomicBool> {", 1),
+    ("emberkv-uring/src/driver.rs", "use std::sync::atomic::{AtomicBool, Ordering};", 1),
+    ("emberkv-uring/src/driver.rs", "pub fn run(&mut self, stop: &AtomicBool) -> io::Result<()> {", 1),
+    # Installing its signal handlers once, before any shard runs.
+    ("emberkv-uring/src/sys.rs", "use std::sync::OnceLock;", 1),
+    ("emberkv-uring/src/sys.rs", "static INSTALLED: OnceLock<Result<(), i32>> = OnceLock::new();", 1),
+    # The wakeup of `Driver::run_embedded` (T-9.1): between the caller and one shard,
+    # inside emberkv-bench. `Driver::run`, which the server uses, never touches it.
+    ("emberkv-uring/src/driver.rs", "signaled: Arc<AtomicBool>,", 2),
+    ("emberkv-uring/src/driver.rs", "let signaled = Arc::new(AtomicBool::new(false));", 1),
+    ("emberkv-uring/src/driver.rs", "fn drain_wake(&mut self, signaled: &AtomicBool) {", 1),
+]
+
+
+def without_test_modules(toks):
+    """toks without the inline modules marked with exactly `#[cfg(test)]`."""
+    marker = [
+        ("punct", "#"), ("punct", "["), ("ident", "cfg"), ("punct", "("),
+        ("ident", "test"), ("punct", ")"), ("punct", "]"), ("ident", "mod"),
+    ]
+    kv = [(k, v) for k, v, _ in toks]
+    out, i = [], 0
+    while i < len(toks):
+        if (kv[i:i + 8] == marker
+                and i + 9 < len(toks)
+                and toks[i + 8][0] in ("ident", "rawident")
+                and kv[i + 9] == ("punct", "{")):
+            depth, i = 1, i + 10
+            while i < len(toks) and depth:
+                if toks[i][0] == "punct":
+                    depth += {"{": 1, "}": -1}.get(toks[i][1], 0)
+                i += 1
+        else:
+            out.append(toks[i])
+            i += 1
+    return out
+
+
+def scan_shared():
+    problems, found = [], {}
+    for crate in SHARED_CRATES:
+        src = os.path.join(ROOT, crate, "src")
+        if not os.path.isdir(src):
+            problems.append("source directory not found: %s" % src)
+        for dirpath, dirnames, filenames in os.walk(src, followlinks=True, onerror=lambda e: problems.append("%s: %s" % (e.filename, e.strerror))):
+            dirnames.sort()
+            for name in sorted(filenames):
+                path = os.path.join(dirpath, name)
+                try:
+                    with open(path, "rb") as f:
+                        text = f.read().decode("utf-8", errors="replace")
+                except OSError as e:
+                    problems.append("%s: cannot read (%s)" % (path, e.strerror or e))
+                    continue
+                lines = text.split("\n")
+                hits = {line for kind, val, line in without_test_modules(tokenize(text))
+                        if kind in ("ident", "rawident") and SHARED_NAMES.search(val)}
+                for line in sorted(hits):
+                    key = (os.path.relpath(path, ROOT), lines[line - 1].strip())
+                    found.setdefault(key, []).append(line)
+    for path, code, times in SHARED_ALLOWED:
+        lines = found.pop((path, code), [])
+        if len(lines) != times:
+            problems.append("%s: allowed %d time(s), found on lines %s: %s" % (path, times, lines, code))
+    for (path, code), lines in found.items():
+        for line in lines:
+            problems.append("%s:%d: %s" % (path, line, code))
+    if problems:
+        print("state shared between threads (only the stop flag is allowed):", file=sys.stderr)
+        for p in problems:
+            print("  " + p, file=sys.stderr)
+        return 1
+    return 0
+
+
 def main():
     if not os.path.isdir(ROOT):
         print("lint: source directory not found: %s" % ROOT, file=sys.stderr)
@@ -420,7 +525,7 @@ def main():
     return 0
 
 
-sys.exit(main())
+sys.exit(scan_shared() if MODE == "shared" else main())
 PY
 }
 
@@ -739,6 +844,58 @@ RS
         failed=1
     fi
 
+    # Shared-state scan: the real sources pass; each planted line fails.
+    local tree="$tmp/shared" file line
+    fresh_tree() {
+        rm -rf "$tree"
+        mkdir -p "$tree/emberkv-uring" "$tree/emberkv-core"
+        cp -r "$ROOT/crates/emberkv-uring/src" "$tree/emberkv-uring/src"
+        cp -r "$ROOT/crates/emberkv-core/src" "$tree/emberkv-core/src"
+    }
+    expect_shared() { # expect_shared <pass|fail> <label>
+        if scan_shared "$tree" 2>/dev/null; then
+            [ "$1" = pass ] || { echo "self-test: shared-state scan missed: $2" >&2; failed=1; }
+        else
+            [ "$1" = fail ] || { echo "self-test: shared-state scan rejected: $2" >&2; failed=1; }
+        fi
+    }
+    fresh_tree
+    expect_shared pass "the sources as they are"
+    for file in emberkv-uring/src/driver.rs emberkv-uring/src/conn.rs emberkv-core/src/shard.rs; do
+        for line in \
+            'static M: std::sync::Mutex<u8> = std::sync::Mutex::new(0);' \
+            'use std::sync::{Arc, RwLock as L};' \
+            'use std::sync::mpsc;' \
+            'static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);' \
+            'pub struct P { signaled: Arc<AtomicBool>, }' \
+            'static STOP: AtomicBool = AtomicBool::new(false);' \
+            '#[cfg(not(test))] mod hidden { use std::sync::Mutex; }' \
+            $'#[cfg(test)]\nuse std::sync::Mutex;' \
+            $'pub const S: &str = "a \\\n b";\nuse std::sync::Mutex;'
+        do
+            fresh_tree
+            printf '%s\n' "$line" >> "$tree/$file"
+            expect_shared fail "$file: $line"
+        done
+        fresh_tree
+        printf '%s\n' '// A Mutex in a comment.' 'pub const T: &str = "AtomicU8";' \
+            '#[cfg(test)] mod more { use std::sync::Mutex; }' >> "$tree/$file"
+        expect_shared pass "$file: comment, string and test module"
+    done
+    # A copy of an allowed line is one too many; an allowed line that is gone is stale.
+    fresh_tree
+    printf 'pub struct P {\n    signaled: Arc<AtomicBool>,\n}\n' >> "$tree/emberkv-uring/src/driver.rs"
+    expect_shared fail "an allowed line once more"
+    fresh_tree
+    sed -i '/^use std::sync::OnceLock;$/d' "$tree/emberkv-uring/src/sys.rs"
+    expect_shared fail "an allowed line that is gone"
+    fresh_tree
+    printf 'use std::sync::Mutex;\n' > "$tree/emberkv-uring/src/extra.inc"
+    expect_shared fail "a new file"
+    fresh_tree
+    rm -rf "$tree/emberkv-core"
+    expect_shared fail "a missing crate"
+
     if [ "$failed" -ne 0 ]; then
         echo "LINT SELF-TEST FAILED" >&2
         return 1
@@ -754,6 +911,7 @@ case "${1:-}" in
         status=0
         scan_sources "$CORE_DIR/src" || status=1
         scan_manifest "$CORE_DIR/Cargo.toml" || status=1
+        scan_shared "$ROOT/crates" || status=1
         if [ "$status" -ne 0 ]; then
             echo "LINT FAILED" >&2
             exit 1
