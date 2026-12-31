@@ -2,8 +2,6 @@
 
 - Commit: 38be6e01733803b48b6ace08522cb57e021a8f93 (stage/6...HEAD)
 - Verdict: BLOCK
-- Reviewer: gpt-6.3-astra
-- Author: gpt-6.2-sol
 
 | # | Level | File:line | Problem | How to reproduce |
 |---|---|---|---|---|
@@ -85,10 +83,17 @@ Joined count_aim to crash by seed and step. Every point has direct hits in both 
 
 ## Not checked
 
-Review in progress.
+The review run was cut off by the provider before the reviewer wrote this section. Reviewer: gpt-6.3-astra; author of the code: gpt-6.2-sol.
 
-The supplied review was cut off at this section.
+## Resolution
 
-## Mutant g retest
+1. Gates: they run again on the final commit; the result is in the merge.
+2. Fixed in 7f23acb: the three fixtures have a valid disk state, INV-20 is unchanged.
+3. Contract gap, not a core bug: D-36 (a3a9924). The runner reads the disk after the crash and decides by itself whether a warm start is allowed (bba98fd). Wrong, stale and deleted values still fail INV-4.
+4. Fixed by 3; mutant g is now caught by INV-19, the split page (df59eba).
+5. Fixed in b1f1212: a slow read of `ckpt` takes 7 to 12 ms, above the ordinary 6 ms. Older scenarios keep their digests.
+6. Fixed in a3974d2, with a test that failed before.
+7. Accepted: the history is not rewritten.
+8. Fixed in b1f1212: `clean_reopens` counts at `Ready`, and the coverage test counts warm starts and the crashes after them on the real shard. With `warm` forced to false both are 0 and the test fails.
 
-After D-36, the planted patch first fails at seed 16, step 22284, with INV-19. The reload reports more overflow slots for page 7 than its main buckets declare (13). The unpatched shard passes seed 16. The patch and its expected invariants are unchanged.
+About half of the clean reopens of `ckpt` find an empty cache. That is the contract: a cache record that is only in RAM is dropped at shutdown (`architecture.md` section 13.3, step 4).
