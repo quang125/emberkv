@@ -166,6 +166,226 @@ pub struct RunStats {
     /// Of those, the ones that struck away from their point, including plans
     /// that struck at the end of the run or were replaced by another crash.
     pub aims_missed: u32,
+    /// The sweep; all 0 in a scenario without `sweep`.
+    pub sweep: SweepHits,
+}
+
+/// Where a crash aimed at the cleaner strikes (`docs/architecture.md` section
+/// 14.3 and the wait for the next checkpoint). The runner derives the points from
+/// the machine's actions and `Machine::clean_view`; several can hold at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepPoint {
+    /// The read of a whole durable segment is in flight: nothing of it is swept.
+    ReadInFlight,
+    /// That read completed a moment ago: the walk begins.
+    ReadDone,
+    /// Bytes were appended to D1 or D2 a moment ago: copying, slots repointed.
+    Copying,
+    /// A `Write` of D1 or D2 is in flight.
+    CopyWrite,
+    /// A `Write` of D1 or D2 completed that no `Sync` has covered.
+    CopyUnsynced,
+    /// The `Sync` of the copies is in flight.
+    CopySync,
+    /// A segment became `PendingFree` a moment ago.
+    SweepEnd,
+    /// Segments wait in `PendingFree` and no checkpoint is under way.
+    SweptBeforeCkpt,
+    /// Segments wait in `PendingFree` while a checkpoint is under way.
+    CkptWithPending,
+}
+
+impl SweepPoint {
+    /// Every point, in order.
+    pub const ALL: [SweepPoint; SWEEP_POINTS] = [
+        SweepPoint::ReadInFlight,
+        SweepPoint::ReadDone,
+        SweepPoint::Copying,
+        SweepPoint::CopyWrite,
+        SweepPoint::CopyUnsynced,
+        SweepPoint::CopySync,
+        SweepPoint::SweepEnd,
+        SweepPoint::SweptBeforeCkpt,
+        SweepPoint::CkptWithPending,
+    ];
+
+    /// Index in `SweepHits::reached` and `SweepHits::crashed`.
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Name in the summary of the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            SweepPoint::ReadInFlight => "read-in-flight",
+            SweepPoint::ReadDone => "read-done",
+            SweepPoint::Copying => "copying",
+            SweepPoint::CopyWrite => "copy-write",
+            SweepPoint::CopyUnsynced => "copy-unsynced",
+            SweepPoint::CopySync => "copy-sync",
+            SweepPoint::SweepEnd => "sweep-end",
+            SweepPoint::SweptBeforeCkpt => "swept-before-ckpt",
+            SweepPoint::CkptWithPending => "ckpt-with-pending",
+        }
+    }
+}
+
+/// Number of `SweepPoint`s.
+pub const SWEEP_POINTS: usize = 9;
+/// Steps the points that last "a moment" hold, the step they start in included.
+const SWEEP_MOMENT_STEPS: u32 = 3;
+/// Numbers of a `SweepHits` as a list.
+pub const SWEEP_HITS_LEN: usize = 2 * SWEEP_POINTS + 6;
+
+/// How often a run, or several summed, came to each `SweepPoint` and crashed there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SweepHits {
+    /// Runs of a scenario with `sweep`.
+    pub seeds: u64,
+    /// Times each point began to hold.
+    pub reached: [u64; SWEEP_POINTS],
+    /// Crashes that struck while each point held.
+    pub crashed: [u64; SWEEP_POINTS],
+    /// Crashes aimed at a point.
+    pub aimed: u64,
+    /// Of those, the ones that struck away from their point.
+    pub missed: u64,
+    /// Crashes forced when the read of a sweep was submitted.
+    pub forced: u64,
+    /// Times `rec_live` of a segment was set to 0.
+    pub skews: u64,
+    /// Durable PUTs answered `ERR_FULL`.
+    pub full_puts: u64,
+}
+
+impl SweepHits {
+    /// The numbers in a fixed order, for the worker protocol.
+    pub fn to_list(self) -> [u64; SWEEP_HITS_LEN] {
+        let mut out = [0; SWEEP_HITS_LEN];
+        let head = [
+            self.seeds,
+            self.aimed,
+            self.missed,
+            self.forced,
+            self.skews,
+            self.full_puts,
+        ];
+        let all = head.into_iter().chain(self.reached).chain(self.crashed);
+        for (to, from) in out.iter_mut().zip(all) {
+            *to = from;
+        }
+        out
+    }
+
+    /// The inverse of `to_list`.
+    pub fn from_list(list: [u64; SWEEP_HITS_LEN]) -> SweepHits {
+        let [seeds, aimed, missed, forced, skews, full_puts, ..] = list;
+        let mut hits = SweepHits {
+            seeds,
+            aimed,
+            missed,
+            forced,
+            skews,
+            full_puts,
+            ..SweepHits::default()
+        };
+        hits.reached.copy_from_slice(&list[6..6 + SWEEP_POINTS]);
+        hits.crashed.copy_from_slice(&list[6 + SWEEP_POINTS..]);
+        hits
+    }
+
+    /// Adds `other` to `self`.
+    pub fn add(&mut self, other: SweepHits) {
+        let (mut sum, more) = (self.to_list(), other.to_list());
+        for (to, from) in sum.iter_mut().zip(more) {
+            *to = to.saturating_add(from);
+        }
+        *self = SweepHits::from_list(sum);
+    }
+}
+
+/// The cleaner as the runner sees it.
+#[derive(Debug, Default)]
+struct SweepTrack {
+    /// Reads of whole durable segments in flight.
+    reads: Vec<IoId>,
+    /// `Write`s of D1 and D2 in flight.
+    writes: Vec<IoId>,
+    /// Completed `Write`s of D1 and D2 that no `Sync` has covered.
+    unsynced: u32,
+    /// `Sync`s in flight: how many of those each covers, and whether it is the
+    /// `Sync` of the copies.
+    syncs: Vec<(IoId, u32, bool)>,
+    /// `Machine::clean_view` of the last step; `None` before the first one.
+    view: Option<(u32, u64)>,
+    /// Steps left of `ReadDone`, `Copying` and `SweepEnd`.
+    read_left: u32,
+    copied_left: u32,
+    ended_left: u32,
+    /// The points that held after the last step.
+    held: [bool; SWEEP_POINTS],
+}
+
+impl SweepTrack {
+    fn begin_step(&mut self) {
+        self.read_left = self.read_left.saturating_sub(1);
+        self.copied_left = self.copied_left.saturating_sub(1);
+        self.ended_left = self.ended_left.saturating_sub(1);
+    }
+
+    fn on_read_done(&mut self, io: IoId) {
+        if let Some(i) = self.reads.iter().position(|&r| r == io) {
+            self.reads.swap_remove(i);
+            self.read_left = SWEEP_MOMENT_STEPS;
+        }
+    }
+
+    fn on_write_done(&mut self, io: IoId) {
+        if let Some(i) = self.writes.iter().position(|&w| w == io) {
+            self.writes.swap_remove(i);
+            self.unsynced += 1;
+        }
+    }
+
+    fn on_sync(&mut self, io: IoId, of_copies: bool) {
+        if self.unsynced > 0 {
+            self.syncs.push((io, self.unsynced, of_copies));
+        }
+    }
+
+    fn on_sync_done(&mut self, io: IoId) {
+        if let Some(i) = self.syncs.iter().position(|s| s.0 == io) {
+            let covered = self.syncs.remove(i).1;
+            self.unsynced = self.unsynced.saturating_sub(covered);
+        }
+    }
+
+    fn see(&mut self, view: (u32, u64)) {
+        if let Some((pending, bytes)) = self.view {
+            if view.0 > pending {
+                self.ended_left = SWEEP_MOMENT_STEPS;
+            }
+            if view.1 > bytes {
+                self.copied_left = SWEEP_MOMENT_STEPS;
+            }
+        }
+        self.view = Some(view);
+    }
+
+    fn holds(&self, point: SweepPoint, ckpt_active: bool) -> bool {
+        let pending = self.view.is_some_and(|v| v.0 > 0);
+        match point {
+            SweepPoint::ReadInFlight => !self.reads.is_empty(),
+            SweepPoint::ReadDone => self.read_left > 0,
+            SweepPoint::Copying => self.copied_left > 0,
+            SweepPoint::CopyWrite => !self.writes.is_empty(),
+            SweepPoint::CopyUnsynced => self.unsynced > 0,
+            SweepPoint::CopySync => self.syncs.iter().any(|s| s.2),
+            SweepPoint::SweepEnd => self.ended_left > 0,
+            SweepPoint::SweptBeforeCkpt => pending && !ckpt_active,
+            SweepPoint::CkptWithPending => pending && ckpt_active,
+        }
+    }
 }
 
 /// Counts of durable PUTs confirmed during one seed or summed over a run
@@ -176,6 +396,8 @@ pub struct RunCounts {
     pub durable_puts_ok: u64,
     /// Durable PUTs answered `OK` after the first reopen of the machine in the same seed.
     pub durable_puts_ok_after_reopen: u64,
+    /// The sweep; all 0 in a scenario without `sweep`.
+    pub sweep: SweepHits,
 }
 
 impl RunCounts {
@@ -185,6 +407,7 @@ impl RunCounts {
         self.durable_puts_ok_after_reopen = self
             .durable_puts_ok_after_reopen
             .saturating_add(other.durable_puts_ok_after_reopen);
+        self.sweep.add(other.sweep);
     }
 }
 
@@ -494,6 +717,8 @@ enum WriteKind {
     Cache,
     /// A write of the checkpoint stream.
     Ckpt,
+    /// A write of D1 or D2.
+    Copy,
 }
 
 /// The kind of a `Write` from its offset and bytes alone: an offset below `SEG_BASE` is
@@ -608,7 +833,7 @@ impl CkptTrack {
                 self.writes.push((io, kind));
             }
             WriteKind::Superblock => self.writes.push((io, kind)),
-            WriteKind::Commit | WriteKind::Cache => {}
+            WriteKind::Commit | WriteKind::Cache | WriteKind::Copy => {}
         }
     }
 
@@ -693,6 +918,8 @@ enum Aim {
     Free,
     /// Waiting for `target`, for at most `left` more steps.
     At { target: CkptPoint, left: u32 },
+    /// The same for a step of the cleaner.
+    Sweep { target: SweepPoint, left: u32 },
 }
 
 /// The disk content of a checked read range, in an aligned buffer.
@@ -837,6 +1064,12 @@ pub struct Runner<M: Machine> {
     /// Segments (indexes) whose last header write was one of the CKPT stream: a later
     /// write into one of them, from the middle of the segment, is a CKPT write too.
     ckpt_segs: BTreeSet<u64>,
+    /// The same for D1 and D2.
+    copy_segs: BTreeSet<u64>,
+    /// The cleaner as seen from outside; kept only with `sweep`.
+    sw: SweepTrack,
+    /// The read of a sweep was submitted and a crash is to come at once.
+    pre_sweep: bool,
     /// The `WriteDone` being handled belongs to the checkpoint: kind of its `Write`.
     cause: Option<WriteKind>,
     /// Actions of the batch being carried out that came from `handle`, not from `tick`.
@@ -952,6 +1185,9 @@ impl<M: Machine> Runner<M> {
             stats: RunStats::default(),
             ck: CkptTrack::default(),
             ckpt_segs: BTreeSet::new(),
+            copy_segs: BTreeSet::new(),
+            sw: SweepTrack::default(),
+            pre_sweep: false,
             cause: None,
             handle_n: 0,
             plan_aim: None,
@@ -1371,6 +1607,10 @@ impl<M: Machine> Runner<M> {
             self.stats.crash_at[point.index()] += 1;
         }
         self.stats.crash_in_stopping += u32::from(matches!(self.mode, Mode::Stopping));
+        for point in SweepPoint::ALL {
+            self.stats.sweep.crashed[point.index()] +=
+                u64::from(self.sw.holds(point, self.ck.active));
+        }
         if self.warm_until.is_some_and(|until| self.step <= until) {
             self.stats.crash_after_warm += 1;
         }
@@ -1463,6 +1703,11 @@ impl<M: Machine> Runner<M> {
         if self.warm_at.is_some_and(|at| at <= self.step) {
             return Some(self.warm_crash());
         }
+        if std::mem::take(&mut self.pre_sweep) && !self.crash_plan.is_empty() {
+            self.stats.sweep.forced += 1;
+            self.force_planned_crash();
+            return Some(CrashKind::Planned);
+        }
         if matches!(self.mode, Mode::Stopping)
             && self.stop_crash_at.is_some_and(|at| at <= self.step)
         {
@@ -1523,7 +1768,19 @@ impl<M: Machine> Runner<M> {
     }
 
     fn draw_aim(&mut self) -> Option<Aim> {
-        let c = self.sc.ckpt.filter(|c| c.aim_pct > 0)?;
+        let sweep = self.sc.sweep.filter(|s| s.aim_pct > 0);
+        if let Some(s) = sweep {
+            if self.fault_rng.chance(u32::from(s.aim_pct), PCT) {
+                let i = self.fault_rng.below(SWEEP_POINTS as u64);
+                return Some(Aim::Sweep {
+                    target: SweepPoint::ALL[usize::try_from(i).unwrap_or(0)],
+                    left: s.aim_wait,
+                });
+            }
+        }
+        let Some(c) = self.sc.ckpt.filter(|c| c.aim_pct > 0) else {
+            return sweep.map(|_| Aim::Free);
+        };
         if self.fault_rng.chance(u32::from(c.aim_pct), PCT) {
             let i = self.fault_rng.below(CKPT_POINTS as u64);
             Some(Aim::At {
@@ -1536,9 +1793,16 @@ impl<M: Machine> Runner<M> {
     }
 
     fn count_aim(&mut self, aim: Option<Aim>) {
-        if let Some(Aim::At { target, .. }) = aim {
-            self.stats.aimed_crashes += 1;
-            self.stats.aims_missed += u32::from(self.ck.point() != Some(target));
+        match aim {
+            Some(Aim::At { target, .. }) => {
+                self.stats.aimed_crashes += 1;
+                self.stats.aims_missed += u32::from(self.ck.point() != Some(target));
+            }
+            Some(Aim::Sweep { target, .. }) => {
+                self.stats.sweep.aimed += 1;
+                self.stats.sweep.missed += u64::from(!self.sw.holds(target, self.ck.active));
+            }
+            Some(Aim::Free) | None => {}
         }
     }
 
@@ -1549,21 +1813,33 @@ impl<M: Machine> Runner<M> {
     fn aim_gate(&mut self, stop: bool) -> Option<bool> {
         let cur = if stop { self.stop_aim } else { self.plan_aim };
         let aim = cur.or_else(|| self.draw_aim())?;
-        let Aim::At { target, left } = aim else {
-            self.set_aim(stop, aim);
-            return None;
+        let (left, there, later) = match aim {
+            Aim::Free => {
+                self.set_aim(stop, aim);
+                return None;
+            }
+            Aim::At { target, left } => (
+                left,
+                self.ck.point() == Some(target),
+                Aim::At {
+                    target,
+                    left: left.saturating_sub(1),
+                },
+            ),
+            Aim::Sweep { target, left } => (
+                left,
+                self.sw.holds(target, self.ck.active),
+                Aim::Sweep {
+                    target,
+                    left: left.saturating_sub(1),
+                },
+            ),
         };
-        if left == 0 || self.ck.point() == Some(target) {
+        if left == 0 || there {
             self.count_aim(Some(aim));
             return Some(true);
         }
-        self.set_aim(
-            stop,
-            Aim::At {
-                target,
-                left: left - 1,
-            },
-        );
+        self.set_aim(stop, later);
         Some(false)
     }
 
@@ -1580,6 +1856,9 @@ impl<M: Machine> Runner<M> {
     fn forget_checkpoint(&mut self) {
         self.ck = CkptTrack::default();
         self.ckpt_segs.clear();
+        self.copy_segs.clear();
+        self.sw = SweepTrack::default();
+        self.pre_sweep = false;
         self.cause = None;
         self.handle_n = 0;
         // `plan_aim` stays: a planned crash that is still due keeps its target and its wait.
@@ -1792,7 +2071,62 @@ impl<M: Machine> Runner<M> {
 
     /// Durable PUTs answered `OK` during the run so far.
     pub fn counts(&self) -> RunCounts {
-        self.counts
+        let mut sweep = self.stats.sweep;
+        sweep.seeds = u64::from(self.sc.sweep.is_some());
+        RunCounts {
+            sweep,
+            ..self.counts
+        }
+    }
+
+    /// Looks at the cleaner after a step and counts the points that began to hold;
+    /// now and then makes an estimate of the machine wrong.
+    fn watch_sweep(&mut self) {
+        let Some(modes) = self.sc.sweep else {
+            return;
+        };
+        let Some(m) = self.machine.as_mut() else {
+            return;
+        };
+        if self.feeding
+            && matches!(self.mode, Mode::Running)
+            && modes.skew.num > 0
+            && modes.skew.hit(&mut self.fault_rng)
+        {
+            let draw = self.fault_rng.next_u64();
+            self.stats.sweep.skews += u64::from(m.skew_rec_live(draw));
+        }
+        if !matches!(m.phase(), Phase::Booting) {
+            self.sw.see(m.clean_view());
+        }
+        for point in SweepPoint::ALL {
+            let holds = self.sw.holds(point, self.ck.active);
+            let i = point.index();
+            self.stats.sweep.reached[i] += u64::from(holds && !self.sw.held[i]);
+            self.sw.held[i] = holds;
+        }
+    }
+
+    /// A `Read` was submitted: in a scenario with `sweep`, note one of a whole
+    /// durable segment, the first step of a sweep (`docs/architecture.md` 14.3).
+    fn on_sweep_read(&mut self, io: IoId, offset: u64, len: u32) {
+        let Some(modes) = self.sc.sweep else {
+            return;
+        };
+        let segment = offset
+            .checked_sub(SEG_BASE)
+            .is_some_and(|at| at.is_multiple_of(u64::from(SEG_SIZE)));
+        if len != SEG_SIZE || !segment || matches!(self.mode, Mode::Opening { .. }) {
+            return;
+        }
+        let durable = decode_seg_header(&self.disk.read(offset, BLOCK))
+            .is_ok_and(|h| matches!(h.stream, Stream::D0 | Stream::D1 | Stream::D2));
+        if durable {
+            self.sw.reads.push(io);
+            if modes.pre_sweep.num > 0 && self.feeding && modes.pre_sweep.hit(&mut self.fault_rng) {
+                self.pre_sweep = true;
+            }
+        }
     }
 
     fn phase(&self) -> Option<Phase> {
@@ -1950,6 +2284,7 @@ impl<M: Machine> Runner<M> {
         self.now_ns = self.now_ns.max(at);
         self.step += 1;
         self.ck.begin_step();
+        self.sw.begin_step();
         let opening = matches!(self.mode, Mode::Opening { .. });
         if opening {
             self.open_steps += 1;
@@ -2031,6 +2366,7 @@ impl<M: Machine> Runner<M> {
             self.now_ns = self.now_ns.max(at);
             self.step += 1;
             self.ck.begin_step();
+            self.sw.begin_step();
             ran += 1;
             self.own_step = false;
             self.note(ev.seen());
@@ -2086,6 +2422,7 @@ impl<M: Machine> Runner<M> {
             .workload
             .clock_jump()
             .unwrap_or((self.sc.clock_jump, self.sc.clock_jump_max_s));
+        self.watch_sweep();
         // The shutdown that is under way may be interrupted by a crash.
         // A shutdown whose `Stopped` is out is completed: no crash takes its place.
         let can_crash = self.machine.is_some() && !self.stopped && !self.stop_done;
@@ -2193,6 +2530,7 @@ impl<M: Machine> Runner<M> {
                 if let Some(i) = self.reads_in_flight.iter().position(|r| *r == ended) {
                     self.reads_in_flight.swap_remove(i);
                 }
+                self.sw.on_read_done(io);
                 let result = match fault {
                     ReadFault::Err => Err(IoError::Os(EIO)),
                     ReadFault::None | ReadFault::Flip { .. } => {
@@ -2220,8 +2558,11 @@ impl<M: Machine> Runner<M> {
                 let in_flight = match kind {
                     WriteKind::Cache => &mut self.cache_writes_in_flight,
                     WriteKind::Ckpt => &mut self.ckpt_writes_in_flight,
-                    WriteKind::Commit | WriteKind::Superblock => &mut self.writes_in_flight,
+                    WriteKind::Commit | WriteKind::Superblock | WriteKind::Copy => {
+                        &mut self.writes_in_flight
+                    }
                 };
+                self.sw.on_write_done(io);
                 *in_flight = in_flight.saturating_sub(1);
                 // A `Sync` the machine emits in this handle belongs to the checkpoint when
                 // the `Write` was one of its own.
@@ -2231,6 +2572,7 @@ impl<M: Machine> Runner<M> {
             }
             Ev::SyncDone { io, token } => {
                 self.disk.complete_sync(token);
+                self.sw.on_sync_done(io);
                 self.syncs_in_flight = self.syncs_in_flight.saturating_sub(1);
                 // After every `SyncDone` a valid superblock is durable (INV-19).
                 if let Err(detail) = superblock_problem(&self.disk, self.sb_armed) {
@@ -2331,7 +2673,12 @@ impl<M: Machine> Runner<M> {
                     if let Err(v) = judged {
                         return Err(self.failure(v));
                     }
-                    if !is_observed && self.pending_durable_puts.remove(&(conn, req_id)) && is_ok {
+                    let durable_put =
+                        !is_observed && self.pending_durable_puts.remove(&(conn, req_id));
+                    if durable_put && self.sc.sweep.is_some() && resp == Response::ErrFull {
+                        self.stats.sweep.full_puts += 1;
+                    }
+                    if durable_put && is_ok {
                         self.counts.durable_puts_ok += 1;
                         if self.stats.reopens > 0 {
                             self.counts.durable_puts_ok_after_reopen += 1;
@@ -2343,6 +2690,7 @@ impl<M: Machine> Runner<M> {
                         return Err(self.disk_failure(e));
                     }
                     self.reads_in_flight.push((io, offset, u64::from(len)));
+                    self.on_sweep_read(io, offset, len);
                     let fault = self.read_fate(offset, len);
                     let at = self.read_done_at();
                     self.queue.push(
@@ -2384,6 +2732,10 @@ impl<M: Machine> Runner<M> {
                         WriteKind::Cache => self.cache_writes_in_flight += 1,
                         WriteKind::Ckpt => self.ckpt_writes_in_flight += 1,
                         WriteKind::Commit | WriteKind::Superblock => self.writes_in_flight += 1,
+                        WriteKind::Copy => {
+                            self.writes_in_flight += 1;
+                            self.sw.writes.push(io);
+                        }
                     }
                     let seg = offset
                         .checked_sub(SEG_BASE)
@@ -2414,6 +2766,9 @@ impl<M: Machine> Runner<M> {
                 Action::Sync { io } => {
                     let token = self.disk.submit_sync();
                     self.syncs_in_flight += 1;
+                    // Neither a commit's nor the checkpoint's: that of the copies.
+                    let of_copies = self.batch_segs.is_empty() && cause.is_none();
+                    self.sw.on_sync(io, of_copies);
                     if i < from_handle && !matches!(self.mode, Mode::Opening { .. }) {
                         self.ck.on_sync(io, cause);
                     }
@@ -2473,20 +2828,32 @@ impl<M: Machine> Runner<M> {
     /// `write_kind`, with the memory of which segments hold a CKPT stream: a write into the
     /// middle of such a segment is a CKPT write, whatever its first bytes are.
     fn classify(&mut self, offset: u64, bytes: &[u8]) -> WriteKind {
-        let kind = write_kind(offset, bytes);
+        let mut kind = write_kind(offset, bytes);
         let Some(at) = offset.checked_sub(SEG_BASE) else {
             return kind;
         };
         let seg = at / u64::from(SEG_SIZE);
         if at.is_multiple_of(u64::from(SEG_SIZE)) {
-            if kind == WriteKind::Ckpt {
-                self.ckpt_segs.insert(seg);
-            } else {
-                self.ckpt_segs.remove(&seg);
+            // A segment of D1 or D2 is no part of a commit either.
+            if decode_seg_header(bytes).is_ok_and(|h| matches!(h.stream, Stream::D1 | Stream::D2)) {
+                kind = WriteKind::Copy;
+            }
+            self.ckpt_segs.remove(&seg);
+            self.copy_segs.remove(&seg);
+            match kind {
+                WriteKind::Ckpt => {
+                    self.ckpt_segs.insert(seg);
+                }
+                WriteKind::Copy => {
+                    self.copy_segs.insert(seg);
+                }
+                WriteKind::Superblock | WriteKind::Commit | WriteKind::Cache => {}
             }
             kind
         } else if kind == WriteKind::Commit && self.ckpt_segs.contains(&seg) {
             WriteKind::Ckpt
+        } else if kind == WriteKind::Commit && self.copy_segs.contains(&seg) {
+            WriteKind::Copy
         } else {
             kind
         }
@@ -2501,6 +2868,7 @@ impl<M: Machine> Runner<M> {
             .saturating_sub(SEG_BASE)
             .div_ceil(seg_len);
         self.ck.forget_segs(first, last);
+        self.copy_segs.retain(|&seg| seg < first || seg >= last);
         if self.ckpt_segs.is_empty() {
             return;
         }
