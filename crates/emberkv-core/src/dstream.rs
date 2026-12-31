@@ -105,6 +105,10 @@ impl Shard {
     /// not submitted. Emits the one `Sync` as soon as no `Write` of them is in
     /// flight, so that it covers all of them (section 4.1).
     pub(crate) fn sync_copies(&mut self, out: &mut Vec<Action>) -> CopiesLeft {
+        // Nothing is left to submit or to sync again, and nothing is confirmed.
+        if !self.copies.syncing.is_empty() {
+            return CopiesLeft::Sync;
+        }
         for idx in 0..COPY_STREAMS.len() {
             if let Some(seg) = self.copies.open[idx] {
                 self.submit_copies(seg, out);
@@ -489,6 +493,20 @@ mod tests {
         assert_eq!(rig.req(dput(b"c", b"three", 0)), Response::Ok);
         start_ckpt(&mut rig);
         assert!(matches!(in_flight(&rig)[..], [IoPurpose::CkptWrite { .. }]));
+    }
+
+    #[test]
+    fn a_second_call_while_the_sync_is_in_flight_still_waits_for_it() {
+        let mut rig = rig();
+        append(&mut rig, Stream::D1, &spec(1, b"k", b"v")).expect("room");
+        start_ckpt(&mut rig);
+        while in_flight(&rig) != [IoPurpose::CopySync] {
+            assert!(rig.step());
+        }
+        let mut out = Vec::new();
+        assert_eq!(rig.shard.sync_copies(&mut out), CopiesLeft::Sync);
+        assert!(out.is_empty(), "one Sync is enough: {out:?}");
+        finish_ckpt(&mut rig);
     }
 
     // Acceptance 3: a segment written because it was full, whose `WriteDone` is out
