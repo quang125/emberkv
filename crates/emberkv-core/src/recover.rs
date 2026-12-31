@@ -1196,9 +1196,7 @@ impl Shard {
             ));
         }
         for (id, n) in (0..).zip(live) {
-            if let Some(meta) = self.segs.meta_mut(SegId(id)) {
-                meta.rec_live = n;
-            }
+            self.segs.set_live(SegId(id), n);
         }
         Ok(())
     }
@@ -1232,10 +1230,11 @@ impl Shard {
             meta.fill = meta.flushed;
         }
         let full = meta.flushed >= SEG_SIZE;
+        let fill = meta.fill;
         if !full {
-            meta.state = SegState::Open;
+            self.segs.unseal(seg);
         }
-        (meta.fill, full)
+        (fill, full)
     }
 
     /// The superblock of the new run is written: sync it.
