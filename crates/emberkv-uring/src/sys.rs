@@ -68,15 +68,29 @@ static INSTALLED: OnceLock<Result<(), i32>> = OnceLock::new();
 #[cfg(not(target_has_atomic = "8"))]
 compile_error!("the stop flag needs lock-free byte atomics");
 
-/// Signal handler: only sets the flag (an async-signal-safe, lock-free store).
-extern "C" fn on_stop_signal(_signal: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
+/// Signal handler: the first `SIGINT` or `SIGTERM` sets the stop flag so every
+/// shard shuts down gracefully; a second signal while the flag is already set
+/// exits the process immediately with a non-zero code (`128 + signal`). Both
+/// the lock-free atomic swap and `_exit` are async-signal-safe.
+extern "C" fn on_stop_signal(signal: libc::c_int) {
+    if STOP.swap(true, Ordering::SeqCst) {
+        let code = if (1..=127).contains(&signal) {
+            128 + signal
+        } else {
+            1
+        };
+        // SAFETY: `_exit` is async-signal-safe (POSIX.1-2001) and terminates
+        // the whole process immediately without running destructors or
+        // flushing stdio buffers.
+        unsafe { libc::_exit(code) };
+    }
 }
 
-/// Installs handlers for `SIGINT` and `SIGTERM`; either signal sets the
-/// returned flag instead of ending the process. Every call returns the same
-/// flag; the handlers are installed by the first call only. Fails if the
-/// kernel refuses a handler (then every call fails the same way).
+/// Installs handlers for `SIGINT` and `SIGTERM`: the first signal sets the
+/// returned flag so shards shut down cleanly, and a second signal while the
+/// flag is still set exits immediately with a non-zero code. Every call
+/// returns the same flag; the handlers are installed by the first call only.
+/// Fails if the kernel refuses a handler (then every call fails the same way).
 pub fn stop_flag() -> io::Result<&'static AtomicBool> {
     match INSTALLED.get_or_init(|| STOP_SIGNALS.iter().try_for_each(|&s| install(s))) {
         Ok(()) => Ok(&STOP),

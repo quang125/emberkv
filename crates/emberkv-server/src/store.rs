@@ -1539,4 +1539,664 @@ mod tests {
             "shard 1 received Shutdown on its own Fatal"
         );
     }
+
+    // --- T-8.4: multi-shard SIGTERM and second SIGTERM -----------------------
+
+    /// Sends `SIGTERM` to `pid` only.
+    fn send_sigterm(pid: u32) {
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -TERM {pid} failed");
+    }
+
+    /// Finds `n` consecutive free ports on `127.0.0.1`.
+    fn free_port_range(n: u16) -> u16 {
+        for _ in 0..500 {
+            let Ok(first) = TcpListener::bind("127.0.0.1:0") else {
+                continue;
+            };
+            let base = first.local_addr().expect("addr").port();
+            let Some(end) = base.checked_add(n) else {
+                continue;
+            };
+            let mut listeners = Vec::with_capacity(usize::from(n));
+            listeners.push(first);
+            let mut ok = true;
+            for port in (base + 1)..end {
+                match TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(l) => listeners.push(l),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                drop(listeners);
+                return base;
+            }
+        }
+        panic!("cannot find {n} consecutive free ports");
+    }
+
+    /// Writes `marker` atomically via rename so a polling parent never sees a
+    /// half-written file.
+    fn write_marker(dir: &Path, name: &str) {
+        let tmp = dir.join(format!("{name}.tmp"));
+        let dst = dir.join(name);
+        let _ = fs::write(&tmp, b"ok");
+        let _ = fs::rename(&tmp, &dst);
+    }
+
+    /// Waits for `cond` while `child` is still alive; fails early if `child`
+    /// exits before `cond` holds.
+    fn wait_while_alive(
+        child: &mut std::process::Child,
+        what: &str,
+        mut cond: impl FnMut() -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !cond() {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                let mut err = String::new();
+                if let Some(mut s) = child.stderr.take() {
+                    let _ = s.read_to_string(&mut err);
+                }
+                panic!("subprocess exited early with {status} while waiting for {what}: {err}");
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Reads the active superblock of `shard_id` in `dir`.
+    fn picked_superblock(dir: &Path, shard_id: u16) -> emberkv_core::superblock::Superblock {
+        let file = File::open(shard_path(dir, shard_id)).expect("open shard file");
+        let mut a = [0u8; SB_SIZE as usize];
+        let mut b = [0u8; SB_SIZE as usize];
+        file.read_exact_at(&mut a, 0).expect("read sb A");
+        file.read_exact_at(&mut b, SB_SIZE).expect("read sb B");
+        emberkv_core::superblock::pick_superblock(&a, &b).expect("valid superblock")
+    }
+
+    fn stat_value(stats: &str, name: &str) -> u64 {
+        stats
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once('=')?;
+                (k.trim() == name).then(|| v.trim().parse().ok()).flatten()
+            })
+            .unwrap_or_else(|| panic!("missing counter {name} in {stats}"))
+    }
+
+    fn connect_all_ready(
+        child: &mut std::process::Child,
+        port_base: u16,
+        nshards: u16,
+    ) -> emberkv_client::Client {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(mut client) = emberkv_client::Client::connect("127.0.0.1", port_base) {
+                if (0..nshards).all(|id| client.stats(id).is_ok()) {
+                    return client;
+                }
+            }
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                let mut err = String::new();
+                if let Some(mut s) = child.stderr.take() {
+                    let _ = s.read_to_string(&mut err);
+                }
+                panic!("subprocess exited early with {status} while connecting: {err}");
+            }
+            assert!(Instant::now() < deadline, "shards never became ready");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // T-8.4 acceptance 1: one SIGTERM delivers Event::Shutdown to every shard,
+    // and the process exits with code 0 only after the last shard emits Stopped.
+    #[test]
+    fn sigterm_delivers_shutdown_to_every_shard_and_exits_zero_after_last_stopped() {
+        use emberkv_core::api::{DiskView, Event, Phase, Response};
+        use emberkv_proto::{Opcode, Status};
+        use std::process::{Command, Stdio};
+
+        const ENV_DIR: &str = "EMBERKV_TEST_SIGTERM_ALL_DIR";
+
+        if let Ok(dir) = std::env::var(ENV_DIR) {
+            let dir = PathBuf::from(dir);
+            let (jobs, ports) = test_jobs(&dir, 4);
+
+            struct ShutdownProbe {
+                shard_id: u16,
+                phase: Phase,
+                dir: PathBuf,
+            }
+
+            impl Machine for ShutdownProbe {
+                fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>) {
+                    match ev {
+                        Event::Shutdown => {
+                            write_marker(&self.dir, &format!("shutdown-{}", self.shard_id));
+                            if self.shard_id < 3 {
+                                self.phase = Phase::Stopped;
+                                write_marker(&self.dir, &format!("stopped-{}", self.shard_id));
+                                out.push(Action::Stopped);
+                            } else {
+                                self.phase = Phase::Draining;
+                                out.push(Action::WakeAt {
+                                    mono_ns: now.mono_ns.saturating_add(5_000_000),
+                                });
+                            }
+                        }
+                        Event::Request { conn, req_id, .. } => {
+                            let resp = if self.phase == Phase::Draining {
+                                Response::ErrShuttingDown
+                            } else {
+                                Response::Ok
+                            };
+                            out.push(Action::Reply { conn, req_id, resp });
+                        }
+                        _ => {}
+                    }
+                }
+
+                fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
+                    if self.phase == Phase::Draining {
+                        if self.dir.join("release-3").exists() {
+                            self.phase = Phase::Stopped;
+                            write_marker(&self.dir, "stopped-3");
+                            out.push(Action::Stopped);
+                        } else {
+                            out.push(Action::WakeAt {
+                                mono_ns: now.mono_ns.saturating_add(5_000_000),
+                            });
+                        }
+                    }
+                }
+
+                fn check_invariants(&self, _: &dyn DiskView) -> Result<(), String> {
+                    Ok(())
+                }
+
+                fn phase(&self) -> Phase {
+                    self.phase
+                }
+            }
+
+            let stop = sys::stop_flag().expect("stop_flag");
+            let ports_text = ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let ports_tmp = dir.join("ports.tmp");
+            fs::write(&ports_tmp, ports_text).expect("write ports");
+            fs::rename(&ports_tmp, dir.join("ports.txt")).expect("publish ports");
+
+            let res = serve_shards(jobs, stop, |cfg, _now, _out| ShutdownProbe {
+                shard_id: cfg.shard_id,
+                phase: Phase::Ready,
+                dir: PathBuf::from(std::env::var(ENV_DIR).expect("env")),
+            });
+            assert!(res.is_ok(), "serve_shards failed: {res:?}");
+            return;
+        }
+
+        let tmp = TempDir::new("t84-sigterm-all");
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "store::tests::sigterm_delivers_shutdown_to_every_shard_and_exits_zero_after_last_stopped",
+            ])
+            .env(ENV_DIR, &tmp.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn subprocess");
+
+        let ports_path = tmp.0.join("ports.txt");
+        wait_while_alive(&mut child, "ports.txt", || ports_path.exists());
+        let ports: Vec<u16> = fs::read_to_string(&ports_path)
+            .expect("read ports")
+            .split_whitespace()
+            .map(|p| p.parse().expect("port"))
+            .collect();
+        assert_eq!(ports.len(), 4);
+
+        for &port in &ports {
+            assert_eq!(raw_call(port, Opcode::Get, b"ready").status, Status::Ok);
+        }
+
+        send_sigterm(child.id());
+
+        // Every shard receives Shutdown and shards 0..3 emit Stopped, while
+        // shard 3 remains in Draining.
+        wait_while_alive(&mut child, "all shutdown markers and stopped 0..3", || {
+            (0..4).all(|id| tmp.0.join(format!("shutdown-{id}")).exists())
+                && (0..3).all(|id| tmp.0.join(format!("stopped-{id}")).exists())
+        });
+        assert!(
+            !tmp.0.join("stopped-3").exists(),
+            "shard 3 stopped before release"
+        );
+        assert_eq!(
+            raw_call(ports[3], Opcode::Get, b"draining").status,
+            Status::ErrShuttingDown
+        );
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "process exited before the last shard emitted Stopped"
+        );
+
+        // Release shard 3: now the process must exit 0.
+        write_marker(&tmp.0, "release-3");
+        let output = child.wait_with_output().expect("wait");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(crate::EXIT_OK),
+            "expected exit 0 after last Stopped, stderr: {stderr}"
+        );
+        assert!(tmp.0.join("stopped-3").exists());
+    }
+
+    // T-8.4 acceptance 2: a second SIGTERM while shutting down exits at once
+    // with a non-zero code; at the next open, shards that had finished take
+    // the warm path (SSD cache keys survive, recover_replayed == 0, clean
+    // cleared to 0 per INV-20) and shards that had not finished take the crash
+    // recovery path (cache keys NOT_FOUND per INV-4, recover_replayed > 0,
+    // durable keys intact per INV-1).
+    #[test]
+    fn second_sigterm_exits_nonzero_and_reopen_splits_warm_and_recovery() {
+        use emberkv_client::{Class, Status};
+        use emberkv_core::api::{DiskView, Event, Phase, Response};
+        use emberkv_core::consts::{RAM_SEGS_MIN_SSD, VAL_MAX};
+        use std::process::{Command, Stdio};
+
+        const ENV_MODE: &str = "EMBERKV_TEST_SECOND_TERM_MODE";
+        const ENV_DIR: &str = "EMBERKV_TEST_SECOND_TERM_DIR";
+        const ENV_PORT: &str = "EMBERKV_TEST_SECOND_TERM_PORT";
+
+        if let Ok(mode) = std::env::var(ENV_MODE) {
+            let dir = PathBuf::from(std::env::var(ENV_DIR).expect("dir env"));
+            let port: u16 = std::env::var(ENV_PORT)
+                .expect("port env")
+                .parse()
+                .expect("port");
+            let store_dir = dir.join("store");
+            let args = StoreArgs {
+                dir: store_dir,
+                port,
+                ram_gb: f64::from(4 * RAM_SEGS_MIN_SSD) / 1024.0,
+                pin: false,
+                allow_buffered: true,
+                wall_scale: 1,
+                no_ttl_classes: false,
+                ckpt_d0_mb: None,
+                ckpt_interval_s: None,
+            };
+
+            if mode == "reopen" {
+                std::process::exit(run_store(&args));
+            }
+
+            assert_eq!(mode, "split");
+            let stop = sys::stop_flag().expect("stop_flag");
+            let shards = open_store(&args).expect("open_store");
+            let mut jobs = Vec::with_capacity(shards.len());
+            for (i, shard) in shards.into_iter().enumerate() {
+                let listener = TcpListener::bind(("127.0.0.1", port + i as u16)).expect("bind");
+                jobs.push(ShardJob {
+                    shard,
+                    listener,
+                    core: None,
+                    wall_scale: 1,
+                });
+            }
+
+            struct HalfStuckShutdown {
+                shard: Shard,
+                shard_id: u16,
+                dir: PathBuf,
+                hold_shutdown: bool,
+                holding: bool,
+            }
+
+            impl Machine for HalfStuckShutdown {
+                fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>) {
+                    if self.hold_shutdown {
+                        if matches!(ev, Event::Shutdown) {
+                            self.holding = true;
+                            write_marker(&self.dir, &format!("draining-{}", self.shard_id));
+                            out.push(Action::WakeAt {
+                                mono_ns: now.mono_ns.saturating_add(5_000_000),
+                            });
+                            return;
+                        }
+                        if self.holding {
+                            if let Event::Request { conn, req_id, .. } = ev {
+                                out.push(Action::Reply {
+                                    conn,
+                                    req_id,
+                                    resp: Response::ErrShuttingDown,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                    self.shard.handle(now, ev, out);
+                    if out.iter().any(|a| matches!(a, Action::Stopped)) {
+                        write_marker(&self.dir, &format!("stopped-{}", self.shard_id));
+                    }
+                }
+
+                fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
+                    if self.holding {
+                        out.push(Action::WakeAt {
+                            mono_ns: now.mono_ns.saturating_add(5_000_000),
+                        });
+                        return;
+                    }
+                    self.shard.tick(now, out);
+                    if out.iter().any(|a| matches!(a, Action::Stopped)) {
+                        write_marker(&self.dir, &format!("stopped-{}", self.shard_id));
+                    }
+                }
+
+                fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String> {
+                    self.shard.check_invariants(disk)
+                }
+
+                fn phase(&self) -> Phase {
+                    if self.holding {
+                        Phase::Draining
+                    } else {
+                        self.shard.phase()
+                    }
+                }
+            }
+
+            let res = serve_shards(jobs, stop, |cfg, now, out| {
+                let shard_id = cfg.shard_id;
+                let shard = Shard::open(cfg, now, out);
+                HalfStuckShutdown {
+                    shard,
+                    shard_id,
+                    dir: PathBuf::from(std::env::var(ENV_DIR).expect("dir env")),
+                    hold_shutdown: shard_id == 1 || shard_id == 3,
+                    holding: false,
+                }
+            });
+            assert!(res.is_ok(), "serve_shards failed: {res:?}");
+            return;
+        }
+
+        let tmp = TempDir::new("t84-second-sigterm");
+        let store_dir = tmp.0.join("store");
+        let source = rand_source(&tmp.0);
+        let fmt_args = FormatArgs {
+            dir: store_dir.clone(),
+            shards: 4,
+            shard_gb: 0.0625, // 64 segments per shard
+            max_keys: 1000,
+            force: false,
+        };
+        format_store_with(&fmt_args, &source, NOW).expect("format 4 shards");
+
+        let port_base = free_port_range(4);
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut child = Command::new(&exe)
+            .args([
+                "--exact",
+                "store::tests::second_sigterm_exits_nonzero_and_reopen_splits_warm_and_recovery",
+            ])
+            .env(ENV_MODE, "split")
+            .env(ENV_DIR, &tmp.0)
+            .env(ENV_PORT, port_base.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn split subprocess");
+
+        let mut client = connect_all_ready(&mut child, port_base, 4);
+
+        // Write durable keys across all 4 shards.
+        let mut durable_keys = Vec::new();
+        for i in 0..120u32 {
+            let key = format!("dur-{i:04}").into_bytes();
+            let val = format!("durable-value-{i:04}").into_bytes();
+            assert_eq!(
+                client.put(Class::Durable, &key, &val, 0).expect("put"),
+                Ok(())
+            );
+            durable_keys.push((key, val));
+        }
+        for id in 0..4u16 {
+            let stats = client.stats(id).expect("stats");
+            assert!(
+                stat_value(&stats, "put_durable") > 0,
+                "shard {id} got no durable keys"
+            );
+        }
+
+        // Heat cache keys and flush them to SSD on every shard.
+        let make_cache_val = |i: u32| {
+            let mut v = vec![(i & 0xFF) as u8; VAL_MAX];
+            v[..4].copy_from_slice(&i.to_le_bytes());
+            v
+        };
+        let mut heated = Vec::with_capacity(800);
+        for i in 0..800u32 {
+            let key = format!("cache-hot-{i:04}").into_bytes();
+            let val = make_cache_val(i);
+            assert_eq!(
+                client.put(Class::Cache, &key, &val, 0).expect("put"),
+                Ok(())
+            );
+            assert_eq!(
+                client.get(Class::Cache, &key).expect("get"),
+                Ok(Some(val.clone()))
+            );
+            heated.push((key, val));
+        }
+        let filler_val = vec![0x5Au8; VAL_MAX];
+        let mut filler_seq = 0u32;
+        let mut all_wrote_c = false;
+        for _ in 0..600 {
+            let mut pipe = client.pipeline();
+            for _ in 0..64 {
+                let k = format!("filler-{:03}", filler_seq % 256);
+                filler_seq += 1;
+                pipe.put(Class::Cache, k.as_bytes(), &filler_val, 0);
+            }
+            assert!(pipe
+                .finish()
+                .expect("filler batch")
+                .iter()
+                .all(|r| r.status == Status::Ok));
+            if (0..4u16).all(|id| {
+                stat_value(&client.stats(id).expect("stats"), "ssd_bytes_c") >= u64::from(SEG_SIZE)
+            }) {
+                all_wrote_c = true;
+                break;
+            }
+        }
+        assert!(all_wrote_c, "every shard must write at least one C segment");
+
+        // Confirm SSD-resident cache keys on every shard (each key probed once
+        // so freq goes 0 -> 1 and stays on SSD without RAM promotion).
+        let mut ssd_cache: [Vec<(Vec<u8>, Vec<u8>)>; 4] = Default::default();
+        for (key, val) in heated {
+            if ssd_cache.iter().all(|v| v.len() >= 4) {
+                break;
+            }
+            let before: [u64; 4] = std::array::from_fn(|id| {
+                stat_value(&client.stats(id as u16).expect("stats"), "hit_ssd_cache")
+            });
+            match client.get(Class::Cache, &key).expect("probe get") {
+                Ok(Some(got)) => {
+                    assert_eq!(got, val);
+                    for id in 0..4usize {
+                        let after =
+                            stat_value(&client.stats(id as u16).expect("stats"), "hit_ssd_cache");
+                        if after > before[id] {
+                            ssd_cache[id].push((key, val));
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(other) => panic!("unexpected probe status {other:?}"),
+            }
+        }
+        for (id, keys) in ssd_cache.iter().enumerate() {
+            assert!(
+                !keys.is_empty(),
+                "expected confirmed SSD cache keys on shard {id}"
+            );
+        }
+        drop(client);
+
+        // First SIGTERM: shards 0 & 2 finish clean shutdown; shards 1 & 3 stay
+        // in Draining.
+        send_sigterm(child.id());
+        wait_while_alive(
+            &mut child,
+            "shards 0,2 stopped and shards 1,3 draining",
+            || {
+                tmp.0.join("stopped-0").exists()
+                    && tmp.0.join("stopped-2").exists()
+                    && tmp.0.join("draining-1").exists()
+                    && tmp.0.join("draining-3").exists()
+            },
+        );
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "first SIGTERM exited while shards 1 and 3 were still shutting down"
+        );
+        for id in [0u16, 2] {
+            assert!(
+                picked_superblock(&store_dir, id).clean,
+                "finished shard {id} must have clean=1"
+            );
+        }
+        for id in [1u16, 3] {
+            assert!(
+                !picked_superblock(&store_dir, id).clean,
+                "unfinished shard {id} must still have clean=0"
+            );
+        }
+
+        // Second SIGTERM: must exit immediately with a non-zero exit code.
+        send_sigterm(child.id());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "second SIGTERM did not terminate the process"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            status.code().is_some_and(|c| c != 0),
+            "expected non-zero exit code after second SIGTERM, got {status:?}"
+        );
+
+        // Reopen with unmodified run_store and check warm vs recovery paths
+        // using STATS and observable data (not timing).
+        let reopen_port = free_port_range(4);
+        let mut reopened = Command::new(&exe)
+            .args([
+                "--exact",
+                "store::tests::second_sigterm_exits_nonzero_and_reopen_splits_warm_and_recovery",
+            ])
+            .env(ENV_MODE, "reopen")
+            .env(ENV_DIR, &tmp.0)
+            .env(ENV_PORT, reopen_port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn reopen subprocess");
+
+        let mut client = connect_all_ready(&mut reopened, reopen_port, 4);
+
+        // INV-20: every shard's active superblock has clean=0 once Ready.
+        for id in 0..4u16 {
+            assert!(
+                !picked_superblock(&store_dir, id).clean,
+                "shard {id} must have clean=0 after open (INV-20)"
+            );
+        }
+
+        // Shards 0 & 2 took the warm path: recover_replayed == 0 and SSD cache
+        // keys survive (read from SSD).
+        for id in [0usize, 2] {
+            let stats = client.stats(id as u16).expect("stats");
+            assert_eq!(
+                stat_value(&stats, "recover_replayed"),
+                0,
+                "warm shard {id} should replay 0 D0 records: {stats}"
+            );
+            let before_hits = stat_value(&stats, "hit_ssd_cache");
+            for (key, val) in &ssd_cache[id] {
+                assert_eq!(
+                    client.get(Class::Cache, key).expect("warm cache get"),
+                    Ok(Some(val.clone())),
+                    "warm shard {id} lost SSD cache key"
+                );
+            }
+            let after_hits = stat_value(&client.stats(id as u16).expect("stats"), "hit_ssd_cache");
+            assert!(
+                after_hits >= before_hits + ssd_cache[id].len() as u64,
+                "warm shard {id} expected SSD cache hits >= {}, got {}",
+                before_hits + ssd_cache[id].len() as u64,
+                after_hits
+            );
+        }
+
+        // Shards 1 & 3 took the crash recovery path: recover_replayed > 0 and
+        // every cache key is NOT_FOUND (INV-4).
+        for id in [1usize, 3] {
+            let stats = client.stats(id as u16).expect("stats");
+            assert!(
+                stat_value(&stats, "recover_replayed") > 0,
+                "recovery shard {id} should have replayed D0 records: {stats}"
+            );
+            for (key, _) in &ssd_cache[id] {
+                assert_eq!(
+                    client.get(Class::Cache, key).expect("recovery cache get"),
+                    Ok(None),
+                    "recovery shard {id} must drop cache keys (INV-4)"
+                );
+            }
+        }
+
+        // INV-1: every acknowledged durable key on every shard is intact.
+        for (key, val) in &durable_keys {
+            assert_eq!(
+                client.get(Class::Durable, key).expect("durable get"),
+                Ok(Some(val.clone()))
+            );
+        }
+
+        drop(client);
+        send_sigterm(reopened.id());
+        let output = reopened.wait_with_output().expect("wait reopen");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(crate::EXIT_OK),
+            "reopened server failed clean SIGTERM exit: {stderr}"
+        );
+    }
 }

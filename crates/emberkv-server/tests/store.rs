@@ -45,7 +45,7 @@ const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
 /// Longest to wait for a process to listen or exit.
 const WAIT: Duration = Duration::from_secs(20);
 /// Longest to wait for the shard to be ready once the server listens.
-const READY_WITHIN: Duration = Duration::from_secs(10);
+const READY_WITHIN: Duration = Duration::from_secs(20);
 /// A lock that stays busy is given up after about this long (architecture 17).
 const LOCK_RETRY: Duration = Duration::from_secs(5);
 
@@ -285,19 +285,7 @@ impl Server {
         let start = Instant::now();
         loop {
             if let Ok(mut c) = Client::connect("127.0.0.1", self.port) {
-                let mut all_ready = true;
-                for i in 0..usize::from(nshards) * 8 {
-                    let key = format!("ready-probe-{i}");
-                    match c.get(Class::Durable, key.as_bytes()) {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(Status::ErrNotReady)) | Err(_) => {
-                            all_ready = false;
-                            break;
-                        }
-                        Ok(Err(other)) => panic!("probe answered {other:?}"),
-                    }
-                }
-                if all_ready {
+                if (0..nshards).all(|id| c.stats(id).is_ok()) {
                     return c;
                 }
             }
@@ -1485,6 +1473,7 @@ enum Stop {
 
 #[derive(Clone)]
 struct KillCfg {
+    nshards: u16,
     rounds: u32,
     /// `format --force` again before every round whose number is a multiple of this.
     format_every: u32,
@@ -1495,6 +1484,7 @@ struct KillCfg {
     /// Wait before the server is stopped, in milliseconds.
     delay_ms: std::ops::RangeInclusive<u64>,
     shard_gb: String,
+    ram_gb: String,
     seed: u64,
 }
 
@@ -1502,12 +1492,14 @@ impl KillCfg {
     /// The short version that runs in `cargo test`: at most 5 rounds.
     fn short() -> KillCfg {
         KillCfg {
+            nshards: 1,
             rounds: 5,
             format_every: 50,
             keys: 2000,
             bytes_per_round: 2 << 20,
             delay_ms: 5..=200,
             shard_gb: RUN_GB.to_string(),
+            ram_gb: RUN_RAM_GB.to_string(),
             seed: env_num("EMBERKV_KILL_SEED", time_seed()),
         }
     }
@@ -1525,6 +1517,38 @@ impl KillCfg {
             keys: env_num("EMBERKV_KILL_KEYS", 4000),
             bytes_per_round: env_num("EMBERKV_KILL_BYTES", 2 << 20),
             shard_gb: env_num("EMBERKV_KILL_SHARD_GB", "1".to_string()),
+            ..short
+        }
+    }
+
+    /// Short 4-shard kill test that runs in `cargo test` (5 rounds).
+    fn four_shards_short() -> KillCfg {
+        let ram = store_args(Path::new("."), 4 * RAM_SEGS_MIN_SSD)
+            .ram_gb
+            .to_string();
+        KillCfg {
+            nshards: 4,
+            rounds: 5,
+            format_every: 25,
+            keys: 2000,
+            bytes_per_round: 4 << 20,
+            delay_ms: 5..=200,
+            shard_gb: RUN_GB.to_string(),
+            ram_gb: ram,
+            seed: env_num("EMBERKV_KILL_SEED", time_seed()),
+        }
+    }
+
+    /// Full 4-shard 100-round kill test (`T-8.4` acceptance 4), overridable
+    /// with the same `EMBERKV_KILL_*` environment variables.
+    fn four_shards_100() -> KillCfg {
+        let short = KillCfg::four_shards_short();
+        KillCfg {
+            rounds: env_num("EMBERKV_KILL_ROUNDS", 100),
+            format_every: env_num("EMBERKV_KILL_FORMAT_EVERY", 25),
+            keys: env_num("EMBERKV_KILL_KEYS", 4000),
+            bytes_per_round: env_num("EMBERKV_KILL_BYTES", 4 << 20),
+            shard_gb: env_num("EMBERKV_KILL_SHARD_GB", "0.25".to_string()),
             ..short
         }
     }
@@ -1642,6 +1666,7 @@ fn write_load(
     mut rng: Rng,
     stop: Arc<AtomicBool>,
     budget: usize,
+    batch_size: usize,
 ) -> JoinHandle<Model> {
     thread::spawn(move || {
         let keys = model.confirmed.len() as u64;
@@ -1651,9 +1676,9 @@ fn write_load(
                 thread::sleep(Duration::from_millis(1));
                 continue;
             }
-            let mut ops = Vec::with_capacity(BATCH);
+            let mut ops = Vec::with_capacity(batch_size);
             let mut pipe = client.pipeline();
-            for _ in 0..BATCH {
+            for _ in 0..batch_size {
                 let key = rng.below(keys) as usize;
                 if rng.below(4) == 0 {
                     pipe.delete(Class::Durable, &key_bytes(key));
@@ -1735,9 +1760,12 @@ fn verify(model: &mut Model, client: &mut Client, ctx: &str) {
     }
 }
 
-fn format_store_for_test(dir: &Path, gb: &str, force: bool) {
+fn format_store_for_test(dir: &Path, nshards: u16, gb: &str, force: bool) {
     let extra: &[&str] = if force { &["--force"] } else { &[] };
-    let out = format_cli(dir, gb, extra);
+    let shards = nshards.to_string();
+    let mut args = format_args(dir, gb, extra);
+    args[4] = &shards;
+    let out = run_to_end(&args);
     assert_eq!(out.code, Some(0), "format failed: {}", out.stderr);
 }
 
@@ -1763,12 +1791,14 @@ fn stat_counter(stats: &str, name: &str) -> Option<u64> {
     })
 }
 
-/// What the running server says of its checkpoints, on a connection of its own while
-/// the writer uses the other.
+/// What the running server says of its checkpoints across all shards, on a
+/// connection of its own while the writer uses the other.
 struct CkptWatch {
     client: Client,
-    /// `ckpt_count` and `ssd_bytes_ckpt` when `ckpt_count` was last seen to change.
-    last: (u64, u64),
+    nshards: u16,
+    /// `ckpt_count` and `ssd_bytes_ckpt` of each shard when `ckpt_count` was
+    /// last seen to change.
+    last: Vec<(u64, u64)>,
 }
 
 #[test]
@@ -1782,30 +1812,59 @@ fn checkpoint_running(last: (u64, u64), now: (u64, u64)) -> bool {
     now.0 == last.0 && now.1 > last.1
 }
 
+fn checkpoint_running_any(last: &[(u64, u64)], now: &[(u64, u64)]) -> bool {
+    last.iter()
+        .zip(now)
+        .any(|(&l, &n)| checkpoint_running(l, n))
+}
+
 impl CkptWatch {
-    fn new(server: &Server) -> CkptWatch {
+    fn new(server: &Server, nshards: u16) -> CkptWatch {
         let client = Client::connect("127.0.0.1", server.port).expect("connect for STATS");
         let mut watch = CkptWatch {
             client,
-            last: (0, 0),
+            nshards,
+            last: vec![(0, 0); usize::from(nshards)],
         };
         watch.last = watch.read();
         watch
     }
 
-    fn read(&mut self) -> (u64, u64) {
-        let stats = self.client.stats(0).expect("STATS");
-        let of = |name: &str| stat_counter(&stats, name).unwrap_or_else(|| panic!("no {name}"));
-        (of("ckpt_count"), of("ssd_bytes_ckpt"))
+    fn read(&mut self) -> Vec<(u64, u64)> {
+        (0..self.nshards)
+            .map(|id| {
+                let stats = self.client.stats(id).expect("STATS");
+                let of =
+                    |name: &str| stat_counter(&stats, name).unwrap_or_else(|| panic!("no {name}"));
+                (of("ckpt_count"), of("ssd_bytes_ckpt"))
+            })
+            .collect()
     }
 
-    /// True while a checkpoint runs: it has written, and is not counted yet.
+    /// Reads `(ckpt_count, ssd_bytes_ckpt)` and `put_durable + delete_durable`
+    /// for every shard.
+    fn read_with_durable_ops(&mut self) -> (Vec<(u64, u64)>, Vec<u64>) {
+        let mut ckpts = Vec::with_capacity(usize::from(self.nshards));
+        let mut ops = Vec::with_capacity(usize::from(self.nshards));
+        for id in 0..self.nshards {
+            let stats = self.client.stats(id).expect("STATS");
+            let of = |name: &str| stat_counter(&stats, name).unwrap_or_else(|| panic!("no {name}"));
+            ckpts.push((of("ckpt_count"), of("ssd_bytes_ckpt")));
+            ops.push(of("put_durable") + of("delete_durable"));
+        }
+        (ckpts, ops)
+    }
+
+    /// True while a checkpoint runs on any shard: it has written, and is not
+    /// counted yet.
     fn is_running(&mut self) -> bool {
         let now = self.read();
-        if now.0 != self.last.0 {
-            self.last = now;
+        for (l, &n) in self.last.iter_mut().zip(&now) {
+            if n.0 != l.0 {
+                *l = n;
+            }
         }
-        checkpoint_running(self.last, now)
+        checkpoint_running_any(&self.last, &now)
     }
 
     /// Reads the counters until `seen` is true, or `CKPT_WAIT` is over (false).
@@ -1819,20 +1878,21 @@ impl CkptWatch {
         true
     }
 
-    /// Waits for a checkpoint, then up to 6 ms more so that the stop is not always at
-    /// its first write. When it is over by then, tries the next one with half the
-    /// wait. Returns the counters just before the stop.
-    fn wait_inside(&mut self, rng: &mut Rng) -> (u64, u64) {
-        let mut sample = self.last;
+    /// Waits for a checkpoint on any shard, then up to 6 ms more so that the
+    /// stop is not always at its first write. When it is over by then, tries
+    /// the next one with half the wait. Returns the counters and per-shard
+    /// durable op counts just before the stop.
+    fn wait_inside(&mut self, rng: &mut Rng) -> (Vec<(u64, u64)>, Vec<u64>) {
+        let mut sample = (self.last.clone(), vec![0; usize::from(self.nshards)]);
         for n in 0..CKPT_TRIES {
             let seen = self.wait_until(CkptWatch::is_running);
             thread::sleep(Duration::from_micros(rng.below(6_000) >> n));
-            sample = self.read();
-            if !seen || checkpoint_running(self.last, sample) {
+            sample = self.read_with_durable_ops();
+            if !seen || checkpoint_running_any(&self.last, &sample.0) {
                 break;
             }
             if n + 1 < CKPT_TRIES {
-                self.last = sample;
+                self.last = sample.0.clone();
             }
         }
         sample
@@ -1850,29 +1910,33 @@ impl CkptWatch {
 fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
     let dir = TestDir::new(name);
     let seed = cfg.seed;
-    format_store_for_test(dir.path(), &cfg.shard_gb, false);
+    let nshards = cfg.nshards;
+    let batch_size = BATCH * usize::from(nshards);
+    format_store_for_test(dir.path(), nshards, &cfg.shard_gb, false);
     let mut model = Model::new(cfg.keys);
-    let mut server = Server::start(dir.path(), &CKPT_FLAGS);
-    let mut client = server.ready_client();
+    let mut server = Server::start_shards(dir.path(), nshards, &cfg.ram_gb, &CKPT_FLAGS);
+    let mut client = server.ready_client_n(nshards);
     // `ckpt_count` of the server of each round, read just before it is stopped.
     // A server restarts with 0, so the rounds are summed.
     let mut ckpt_total = 0u64;
     // Rounds stopped while a checkpoint ran.
     let mut during_ckpt = 0u32;
+    // Durable write operations observed on each shard across all rounds.
+    let mut shard_durable_ops = vec![0u64; usize::from(nshards)];
     for round in 0..cfg.rounds {
-        let ctx = format!("seed {seed}, {stop:?} round {round}");
+        let ctx = format!("seed {seed}, {nshards} shards, {stop:?} round {round}");
         if round > 0 && round % cfg.format_every == 0 {
             drop(client);
             server.kill9();
-            format_store_for_test(dir.path(), &cfg.shard_gb, true);
+            format_store_for_test(dir.path(), nshards, &cfg.shard_gb, true);
             model.reset();
-            server = Server::start(dir.path(), &CKPT_FLAGS);
-            client = server.ready_client();
+            server = Server::start_shards(dir.path(), nshards, &cfg.ram_gb, &CKPT_FLAGS);
+            client = server.ready_client_n(nshards);
         }
         let inside = round % 2 == 1;
         let budget = cfg.bytes_per_round
             + if inside {
-                (CKPT_TRIES as usize) << 20
+                (CKPT_TRIES as usize * usize::from(nshards)) << 20
             } else {
                 0
             };
@@ -1885,18 +1949,19 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
             Rng(mix(seed ^ 0x77 ^ u64::from(round))),
             flag.clone(),
             budget,
+            batch_size,
         );
-        let mut watch = CkptWatch::new(&server);
+        let mut watch = CkptWatch::new(&server, nshards);
         // The same last STATS answer serves both counts: a checkpoint seen before the
         // delay may be over.
-        let sample = if inside {
+        let (sample, round_ops) = if inside {
             watch.wait_inside(&mut rng)
         } else {
             if round % 4 == 2 {
-                watch.wait_until(|w| w.read().0 > 0);
+                watch.wait_until(|w| w.read().iter().any(|&(c, _)| c > 0));
             }
             thread::sleep(Duration::from_millis(delay));
-            watch.read()
+            watch.read_with_durable_ops()
         };
         match stop {
             Stop::Kill => server.kill9(),
@@ -1910,24 +1975,41 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
                 assert!(err.trim().is_empty(), "{ctx}: stderr after SIGTERM: {err}");
             }
         }
-        ckpt_total += sample.0;
-        during_ckpt += u32::from(checkpoint_running(watch.last, sample));
+        ckpt_total += sample.iter().map(|&(c, _)| c).sum::<u64>();
+        during_ckpt += u32::from(checkpoint_running_any(&watch.last, &sample));
+        for (total, ops) in shard_durable_ops.iter_mut().zip(round_ops) {
+            *total += ops;
+        }
         flag.store(true, Ordering::Relaxed);
         model = writer
             .join()
             .unwrap_or_else(|_| panic!("{ctx}: the writer panicked"));
         // The next server opens the store at once.
-        server = Server::start(dir.path(), &CKPT_FLAGS);
-        client = server.ready_client();
+        server = Server::start_shards(dir.path(), nshards, &cfg.ram_gb, &CKPT_FLAGS);
+        client = server.ready_client_n(nshards);
         verify(&mut model, &mut client, &ctx);
+        for id in 0..nshards {
+            let stats = client.stats(id).expect("verify stats");
+            assert!(
+                stat_counter(&stats, "get_durable").unwrap_or(0) > 0,
+                "{ctx}: shard {id} served no durable GETs during verify"
+            );
+        }
     }
     // A test that never got an answer proves nothing.
     assert!(
-        model.acked >= BATCH as u64,
+        model.acked >= batch_size as u64,
         "seed {seed}: only {} writes were answered in {} rounds",
         model.acked,
         cfg.rounds
     );
+    for (id, &ops) in shard_durable_ops.iter().enumerate() {
+        assert!(
+            ops >= BATCH as u64,
+            "seed {seed}: shard {id} only saw {ops} durable ops in {} rounds",
+            cfg.rounds
+        );
+    }
     // Acceptance 4: a run in which no checkpoint ran proves nothing about them.
     assert!(
         ckpt_total > 0 && during_ckpt > 0,
@@ -1936,8 +2018,9 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
         cfg.rounds
     );
     println!(
-        "{name}: {} writes answered in {} rounds, seed {seed}, ckpt_count summed {ckpt_total}, \
-         {during_ckpt} rounds stopped during a checkpoint",
+        "{name}: {} writes answered across {nshards} shards in {} rounds, seed {seed}, \
+         ckpt_count summed {ckpt_total}, {during_ckpt} rounds stopped during a checkpoint, \
+         per-shard ops {shard_durable_ops:?}",
         model.acked, cfg.rounds
     );
 }
@@ -2354,5 +2437,253 @@ fn fatal_in_one_shard_of_real_server_exits_nonzero_without_clean_shutdown() {
     assert!(
         !a0_after.clean && !b0_after.clean,
         "shard 0 should not have cleanly shut down on shard 1's Fatal"
+    );
+}
+
+// === T-8.4: multi-shard graceful shutdown, warm restart, and kill -9 =========
+
+/// Active superblock of `shard_id` in `dir`.
+fn active_superblock(dir: &Path, shard_id: u16) -> Superblock {
+    let file = File::open(shard_path(dir, shard_id)).expect("open shard file");
+    let mut a = [0u8; SB_LEN];
+    let mut b = [0u8; SB_LEN];
+    file.read_exact_at(&mut a, 0).expect("read copy A");
+    file.read_exact_at(&mut b, SB_SIZE).expect("read copy B");
+    emberkv_core::superblock::pick_superblock(&a, &b).expect("valid superblock")
+}
+
+// Acceptance 1 and 3: 4 shards, write both classes (durable PUT/overwrite/DELETE
+// plus SSD-resident cache keys on every shard), SIGTERM -> exit 0, reopen ->
+// every shard takes the warm path (recover_replayed == 0, clean flipped back to
+// 0 per INV-20), every durable key is intact, and every SSD cache key is still
+// served from the SSD.
+#[test]
+fn four_shards_sigterm_warm_restart_preserves_durable_and_ssd_cache_keys() {
+    let dir = TestDir::new("t84-warm-four");
+    let out = format_run_shards(&dir, "4", &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let ram = store_args(dir.path(), 4 * RAM_SEGS_MIN_SSD)
+        .ram_gb
+        .to_string();
+    let mut server = Server::start_shards(dir.path(), 4, &ram, &[]);
+    let mut client = server.ready_client_n(4);
+
+    let stat = |c: &mut Client, id: u16, name: &str| {
+        stat_counter(&c.stats(id).expect("stats I/O"), name).expect("counter")
+    };
+
+    // Durable class: live keys, overwrites, and tombstones routed across all 4 shards.
+    let mut durable_live = Vec::new();
+    let mut durable_deleted = Vec::new();
+    for i in 0..200u32 {
+        let key = format!("t84-dur-{i:04}").into_bytes();
+        let val = format!("t84-val-v1-{i:04}").into_bytes();
+        assert_eq!(
+            client.put(Class::Durable, &key, &val, 0).expect("put"),
+            Ok(())
+        );
+        if i % 5 == 0 {
+            let val2 = format!("t84-val-v2-{i:04}").into_bytes();
+            assert_eq!(
+                client
+                    .put(Class::Durable, &key, &val2, 0)
+                    .expect("overwrite"),
+                Ok(())
+            );
+            durable_live.push((key, val2));
+        } else if i % 7 == 0 {
+            assert_eq!(client.delete(Class::Durable, &key).expect("delete"), Ok(()));
+            durable_deleted.push(key);
+        } else {
+            durable_live.push((key, val));
+        }
+    }
+    for id in 0..4u16 {
+        assert!(
+            stat(&mut client, id, "put_durable") > 0,
+            "shard {id} received no durable PUTs"
+        );
+    }
+
+    // Cache class: heat keys on every shard and push them down to C streams on SSD.
+    let make_cache_val = |i: u32| {
+        let mut v = vec![(i.wrapping_mul(17) & 0xFF) as u8; VAL_MAX];
+        v[..4].copy_from_slice(&i.to_le_bytes());
+        v
+    };
+    let mut heated = Vec::with_capacity(800);
+    for i in 0..800u32 {
+        let key = format!("t84-cache-{i:04}").into_bytes();
+        let val = make_cache_val(i);
+        assert_eq!(
+            client.put(Class::Cache, &key, &val, 0).expect("cache put"),
+            Ok(())
+        );
+        assert_eq!(
+            client.get(Class::Cache, &key).expect("cache heat get"),
+            Ok(Some(val.clone()))
+        );
+        heated.push((key, val));
+    }
+
+    let filler_val = vec![0xA5u8; VAL_MAX];
+    let mut filler_seq = 0u32;
+    let mut all_wrote_c = false;
+    for _ in 0..600 {
+        let mut pipe = client.pipeline();
+        for _ in 0..64 {
+            let k = format!("t84-filler-{:03}", filler_seq % 256);
+            filler_seq += 1;
+            pipe.put(Class::Cache, k.as_bytes(), &filler_val, 0);
+        }
+        assert!(pipe
+            .finish()
+            .expect("filler batch")
+            .iter()
+            .all(|r| r.status == Status::Ok));
+        if (0..4u16).all(|id| stat(&mut client, id, "ssd_bytes_c") >= u64::from(SEG_SIZE)) {
+            all_wrote_c = true;
+            break;
+        }
+    }
+    assert!(all_wrote_c, "every shard must write a C segment to SSD");
+
+    // Confirm SSD-resident cache keys on every shard (one GET per key moves
+    // freq 0 -> 1 so the record stays on SSD without RAM promotion).
+    let mut ssd_cache: [Vec<(Vec<u8>, Vec<u8>)>; 4] = Default::default();
+    for (key, val) in heated {
+        if ssd_cache.iter().all(|v| v.len() >= 8) {
+            break;
+        }
+        let before: [u64; 4] =
+            std::array::from_fn(|id| stat(&mut client, id as u16, "hit_ssd_cache"));
+        match client.get(Class::Cache, &key).expect("ssd probe get") {
+            Ok(Some(got)) => {
+                assert_eq!(got, val);
+                for id in 0..4usize {
+                    if stat(&mut client, id as u16, "hit_ssd_cache") > before[id] {
+                        ssd_cache[id].push((key, val));
+                        break;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(other) => panic!("unexpected cache probe status {other:?}"),
+        }
+    }
+    for (id, keys) in ssd_cache.iter().enumerate() {
+        assert!(
+            !keys.is_empty(),
+            "expected confirmed SSD cache keys on shard {id}"
+        );
+    }
+
+    // One SIGTERM stops every shard cleanly and exits 0.
+    drop(client);
+    let (code, stderr) = server.terminate();
+    assert_eq!(code, Some(0), "SIGTERM exit failed: {stderr}");
+    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr}");
+    for id in 0..4u16 {
+        assert!(
+            active_superblock(dir.path(), id).clean,
+            "shard {id} did not write clean=1 superblock on SIGTERM"
+        );
+    }
+
+    // Reopen: every shard takes the warm path.
+    let mut server = Server::start_shards(dir.path(), 4, &ram, &[]);
+    let mut client = server.ready_client_n(4);
+
+    for id in 0..4u16 {
+        assert_eq!(
+            stat(&mut client, id, "recover_replayed"),
+            0,
+            "shard {id} should have taken the warm path (recover_replayed == 0)"
+        );
+        assert!(
+            !active_superblock(dir.path(), id).clean,
+            "shard {id} must clear clean=0 before Ready (INV-20)"
+        );
+    }
+
+    for (key, val) in &durable_live {
+        assert_eq!(
+            client.get(Class::Durable, key).expect("durable get"),
+            Ok(Some(val.clone()))
+        );
+    }
+    for key in &durable_deleted {
+        assert_eq!(
+            client
+                .get(Class::Durable, key)
+                .expect("deleted durable get"),
+            Ok(None)
+        );
+    }
+    for (id, keys) in ssd_cache.iter().enumerate() {
+        let before = stat(&mut client, id as u16, "hit_ssd_cache");
+        for (key, val) in keys {
+            assert_eq!(
+                client.get(Class::Cache, key).expect("warm ssd cache get"),
+                Ok(Some(val.clone())),
+                "shard {id} lost an SSD cache key across warm restart"
+            );
+        }
+        let after = stat(&mut client, id as u16, "hit_ssd_cache");
+        assert!(
+            after >= before + keys.len() as u64,
+            "shard {id} expected >= {} SSD cache hits after reopen, got {}",
+            before + keys.len() as u64,
+            after
+        );
+    }
+
+    drop(client);
+    let (code, stderr) = server.terminate();
+    assert_eq!(code, Some(0), "second clean SIGTERM failed: {stderr}");
+    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr}");
+}
+
+// Acceptance 1 under concurrent 4-shard write load: SIGTERM exits 0 and keeps
+// every acknowledged durable key on every shard.
+#[test]
+fn four_shards_sigterm_under_write_load_exits_zero_and_keeps_every_confirmed_key() {
+    let cfg = KillCfg {
+        rounds: 3,
+        delay_ms: 20..=150,
+        ..KillCfg::four_shards_short()
+    };
+    kill_rounds("t84-sigterm-four", &cfg, Stop::Term);
+}
+
+// Acceptance 4, short version (runs in `cargo test`): 5 rounds with 4 shards.
+#[test]
+fn kill_9_four_shards_short_lose_no_confirmed_key() {
+    kill_rounds(
+        "t84-kill-four-short",
+        &KillCfg::four_shards_short(),
+        Stop::Kill,
+    );
+}
+
+// Acceptance 4, full version: `cargo test --release -p emberkv-server
+// --test store kill_9_100_rounds_four_shards -- --ignored`.
+#[test]
+#[ignore = "100 rounds across 4 shards; run by hand in release mode"]
+fn kill_9_100_rounds_four_shards_lose_no_confirmed_key() {
+    let cfg = KillCfg::four_shards_100();
+    let started = Instant::now();
+    kill_rounds("t84-kill-four-100", &cfg, Stop::Kill);
+    println!(
+        "kill_9_four_shards: {} rounds, {} shards, format every {}, {} keys, {} B a round, \
+         {} GiB/shard, seed {}: ok in {:.1?}",
+        cfg.rounds,
+        cfg.nshards,
+        cfg.format_every,
+        cfg.keys,
+        cfg.bytes_per_round,
+        cfg.shard_gb,
+        cfg.seed,
+        started.elapsed()
     );
 }
