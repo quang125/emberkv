@@ -388,9 +388,19 @@ impl Drop for EmbeddedStore {
 }
 
 impl EmbeddedSession {
-    fn shard_of(&self, class: Class, key: &[u8]) -> usize {
+    /// Number of shards in the embedded store.
+    pub fn nshards(&self) -> u16 {
+        self.nshards
+    }
+
+    /// The shard id (`0..nshards`) that owns `key` of `class`.
+    pub fn shard_for(&self, class: Class, key: &[u8]) -> u16 {
         let h = KeyHash(key_hash(self.hash_seed, class.code(), key));
-        usize::from(h.shard(self.nshards))
+        h.shard(self.nshards)
+    }
+
+    fn shard_of(&self, class: Class, key: &[u8]) -> usize {
+        usize::from(self.shard_for(class, key))
     }
 
     fn call(&mut self, class: Class, key: &[u8], op: Op) -> Result<Response, String> {

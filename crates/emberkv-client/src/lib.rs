@@ -410,10 +410,21 @@ impl Client {
         })
     }
 
+    /// Number of shards in the connected store.
+    pub fn nshards(&self) -> u16 {
+        self.nshards
+    }
+
+    /// The shard id (`0..nshards`) that owns `key` of `class`, computed with
+    /// `KeyHash::shard` of `emberkv-hash`.
+    pub fn shard_for(&self, class: Class, key: &[u8]) -> u16 {
+        let h = KeyHash(key_hash(self.hash_seed, class.code(), key));
+        h.shard(self.nshards)
+    }
+
     /// The shard that owns `key` of `class`.
     fn shard_of(&self, class: Class, key: &[u8]) -> usize {
-        let h = KeyHash(key_hash(self.hash_seed, class.code(), key));
-        usize::from(h.shard(self.nshards))
+        usize::from(self.shard_for(class, key))
     }
 
     /// Sends one keyed request to its shard and waits for the answer.
@@ -1183,5 +1194,19 @@ mod tests {
             c.get(Class::Cache, b"after").unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[test]
+    fn client_exposes_nshards_and_shard_for_matching_key_hash() {
+        let seed = 0x1234_5678_9ABC_DEF0u64;
+        let f = serve(listener(), hello_payload(PROTO_VER, 0, 1, seed), Mode::Echo);
+        let c = Client::connect("127.0.0.1", f.port).expect("connect");
+        assert_eq!(c.nshards(), 1);
+        for class in [Class::Cache, Class::Durable] {
+            for k in [b"alpha".as_slice(), b"beta", b"0000000000000000"] {
+                let want = KeyHash(key_hash(seed, class.code(), k)).shard(1);
+                assert_eq!(c.shard_for(class, k), want);
+            }
+        }
     }
 }
