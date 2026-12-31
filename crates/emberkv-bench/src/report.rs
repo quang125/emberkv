@@ -43,6 +43,7 @@ pub struct RunReport {
     pub miss_cache: u64,
     pub hit_durable: u64,
     pub miss_durable: u64,
+    pub shard_ops: Vec<u64>,
     pub stats_before: StatsSnapshot,
     pub stats_after: StatsSnapshot,
 }
@@ -86,6 +87,18 @@ impl RunReport {
             "hit_rate_durable={}",
             format_hit_rate(self.hit_durable, self.miss_durable)
         );
+        if !self.shard_ops.is_empty() {
+            let _ = writeln!(s, "[per_shard]");
+            for (shard, &count) in self.shard_ops.iter().enumerate() {
+                let rate = if self.elapsed_s > 0.0 {
+                    count as f64 / self.elapsed_s
+                } else {
+                    0.0
+                };
+                let _ = writeln!(s, "shard_{shard}_ops={count}");
+                let _ = writeln!(s, "shard_{shard}_ops_per_s={rate:.0}");
+            }
+        }
         for (shard, text) in &self.stats_before {
             let _ = writeln!(s, "[stats_before:shard={shard}]");
             s.push_str(text);
@@ -132,6 +145,7 @@ mod tests {
             miss_cache: 50,
             hit_durable: 0,
             miss_durable: 0,
+            shard_ops: vec![300, 200],
             stats_before: vec![(0, "get_cache=1\nput_cache=2\n".into())],
             stats_after: vec![(0, "get_cache=251\nput_cache=252\n".into())],
         };
@@ -140,6 +154,9 @@ mod tests {
         assert!(text.contains("[result]\nops=500\nrequests=500\nelapsed_s=0.500000\nops_per_s=1000\np50_us=12.3\np99_us=45.6\np999_us=78.9\n"));
         assert!(text.contains(
             "hit_cache=150\nmiss_cache=50\nhit_rate_cache=0.7500\nhit_durable=0\nmiss_durable=0\nhit_rate_durable=na\n"
+        ));
+        assert!(text.contains(
+            "[per_shard]\nshard_0_ops=300\nshard_0_ops_per_s=600\nshard_1_ops=200\nshard_1_ops_per_s=400\n"
         ));
         assert!(text.contains("[stats_before:shard=0]\nget_cache=1\nput_cache=2\n"));
         assert!(text.contains("[stats_after:shard=0]\nget_cache=251\nput_cache=252\n"));

@@ -4,7 +4,8 @@
 //! `Client::connect` asks the base port for `nshards` and `hash_seed` with
 //! `HELLO`, then keeps one connection per shard (shard `i` listens on
 //! `port_base + i`). Every command hashes its key and goes to the shard the
-//! hash names. A [`Pipeline`] sends many requests before it reads any answer.
+//! hash names. A [`Pipeline`] starts sending to the participating shards in
+//! each round before it reads their answers, so the shards work concurrently.
 
 use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
@@ -25,9 +26,8 @@ pub use emberkv_proto::Status;
 /// Bytes read from a socket at a time.
 const READ_CHUNK: usize = 64 * 1024;
 
-/// Pipeline batches up to this size are written on the calling thread; larger
-/// batches write on a scoped thread while reading so full socket buffers on
-/// both sides cannot deadlock.
+/// Maximum bytes to try in a nonblocking write on the calling thread before
+/// handing the rest to a scoped writer.
 const DIRECT_WRITE_MAX: usize = 32 * 1024;
 
 /// CONN_PENDING_MAX in docs/formats.md section 1.
@@ -157,8 +157,15 @@ impl Conn {
         Ok(())
     }
 
-    /// Runs `f`; any error leaves the connection marked unusable, and a
-    /// marked connection runs nothing.
+    fn break_connection(&mut self) {
+        if !self.broken {
+            self.broken = true;
+            let _ = self.stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Runs `f` on a usable connection. Any error shuts down the socket and
+    /// makes the connection unusable.
     fn guarded<T>(&mut self, f: impl FnOnce(&mut Conn) -> io::Result<T>) -> io::Result<T> {
         if self.broken {
             return Err(io::Error::new(
@@ -168,7 +175,7 @@ impl Conn {
         }
         let out = f(self);
         if out.is_err() {
-            self.broken = true;
+            self.break_connection();
         }
         out
     }
@@ -231,61 +238,99 @@ impl Conn {
         })
     }
 
-    /// Writes `out` and reads responses until `waiting` is empty, matching
-    /// each reply by `req_id`. Batches larger than `DIRECT_WRITE_MAX` write
-    /// on a scoped thread concurrently with reading to prevent deadlock when
-    /// socket buffers fill on both sides.
-    fn send_and_recv(
+    /// Starts writing one group without waiting for space in the socket's
+    /// send buffer. The writer can finish while the caller reads replies.
+    fn start_group<'scope, 'env>(
         &mut self,
-        out: &[u8],
-        waiting: &mut BTreeMap<u32, usize>,
-        replies: &mut [Option<Reply>],
-    ) -> io::Result<()> {
-        self.send_and_recv_with(out, waiting, replies, spawn_pipeline_writer)
+        scope: &'scope thread::Scope<'scope, 'env>,
+        out: &'env [u8],
+        spawn_writer: WriterSpawner,
+    ) -> io::Result<Option<thread::ScopedJoinHandle<'scope, io::Result<()>>>> {
+        self.guarded(|conn| {
+            let prefix = &out[..out.len().min(DIRECT_WRITE_MAX)];
+            conn.stream.set_nonblocking(true)?;
+            let written = loop {
+                match conn.stream.write(prefix) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(0),
+                    result => break result,
+                }
+            };
+            let restore = conn.stream.set_nonblocking(false);
+            let remaining = &out[written?..];
+            restore?;
+            if remaining.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(spawn_writer(
+                    scope,
+                    conn.stream.try_clone()?,
+                    remaining,
+                )?))
+            }
+        })
     }
 
-    fn send_and_recv_with(
+    /// Matches every reply to its batch position and reports it as it arrives.
+    fn read_group(
         &mut self,
-        out: &[u8],
         waiting: &mut BTreeMap<u32, usize>,
         replies: &mut [Option<Reply>],
-        spawn_writer: WriterSpawner,
+        on_reply: &mut impl FnMut(usize),
     ) -> io::Result<()> {
-        let mut read_all = |c: &mut Conn| -> io::Result<()> {
-            while !waiting.is_empty() {
-                let resp = c.read_response()?;
-                let Some(pos) = waiting.remove(&resp.req_id) else {
-                    return Err(invalid_data(format!(
-                        "unexpected response id {}",
-                        resp.req_id
-                    )));
-                };
-                replies[pos] = Some(Reply {
-                    status: resp.status,
-                    payload: resp.payload,
-                });
-            }
-            c.finish_exchange()
-        };
-
-        if out.len() <= DIRECT_WRITE_MAX {
-            self.stream.write_all(out)?;
-            return read_all(self);
+        while !waiting.is_empty() {
+            let resp = self.read_response()?;
+            let Some(pos) = waiting.remove(&resp.req_id) else {
+                return Err(invalid_data(format!(
+                    "unexpected response id {}",
+                    resp.req_id
+                )));
+            };
+            replies[pos] = Some(Reply {
+                status: resp.status,
+                payload: resp.payload,
+            });
+            on_reply(pos);
         }
+        self.finish_exchange()
+    }
+}
 
-        let writer_stream = self.stream.try_clone()?;
-        thread::scope(|scope| {
-            let writer = spawn_writer(scope, writer_stream, out)?;
-            let read_res = read_all(self);
-            if read_res.is_err() {
-                let _ = self.stream.shutdown(Shutdown::Both);
-            }
-            let write_res = writer
+struct InFlightGroup<'a, 'scope> {
+    conn: &'a mut Conn,
+    waiting: &'a mut BTreeMap<u32, usize>,
+    writer: Option<thread::ScopedJoinHandle<'scope, io::Result<()>>>,
+    complete: bool,
+}
+
+impl InFlightGroup<'_, '_> {
+    fn drain(
+        mut self,
+        replies: &mut [Option<Reply>],
+        on_reply: &mut impl FnMut(usize),
+    ) -> io::Result<()> {
+        let read = self
+            .conn
+            .guarded(|conn| conn.read_group(self.waiting, replies, on_reply));
+        let write = match self.writer.take() {
+            Some(writer) => writer
                 .join()
-                .map_err(|_| io::Error::other("pipeline writer thread panicked"))?;
-            read_res?;
-            write_res
-        })
+                .map_err(|_| io::Error::other("pipeline writer thread panicked"))?,
+            None => Ok(()),
+        };
+        read?;
+        write?;
+        self.complete = true;
+        Ok(())
+    }
+}
+
+impl Drop for InFlightGroup<'_, '_> {
+    fn drop(&mut self) {
+        // If a callback unwinds, close before the scope joins blocked writers.
+        if !self.complete {
+            self.conn.break_connection();
+        }
     }
 }
 
@@ -425,10 +470,21 @@ impl Client {
         })
     }
 
+    /// Number of shards in the connected store.
+    pub fn nshards(&self) -> u16 {
+        self.nshards
+    }
+
+    /// The shard id (`0..nshards`) that owns `key` of `class`, computed with
+    /// `KeyHash::shard` of `emberkv-hash`.
+    pub fn shard_for(&self, class: Class, key: &[u8]) -> u16 {
+        let h = KeyHash(key_hash(self.hash_seed, class.code(), key));
+        h.shard(self.nshards)
+    }
+
     /// The shard that owns `key` of `class`.
     fn shard_of(&self, class: Class, key: &[u8]) -> usize {
-        let h = KeyHash(key_hash(self.hash_seed, class.code(), key));
-        usize::from(h.shard(self.nshards))
+        usize::from(self.shard_for(class, key))
     }
 
     /// Sends one keyed request to its shard and waits for the answer.
@@ -572,10 +628,28 @@ impl Pipeline<'_> {
         self.add(Opcode::Delete, class, key, &[], 0)
     }
 
-    /// Checks all participating shards before sending, then sends and drains
-    /// each group, matching replies by `req_id`. The replies come back in the
-    /// order the requests were added, whatever order the shards answered in.
+    /// Sends at most one group of 1024 requests per shard in each round.
+    /// Checks every participating connection before sending, starts the writes
+    /// to all participating shards, and drains the round before starting the
+    /// next one. Matches replies by `req_id` and returns them in queue order.
+    ///
+    /// If a preflight check fails, no request in that round is sent. If a
+    /// write fails while starting a round, groups after it in shard order
+    /// are not started. Requests in started groups may have reached the
+    /// server, including requests in the group whose write failed. A write
+    /// with a valid `OK` reply took effect, a write with a valid error status
+    /// had no effect, and a sent write without a valid reply has an unknown
+    /// outcome. All earlier rounds were drained. No later round is sent.
+    /// The returned I/O error does not include the partial results.
     pub fn finish(self) -> io::Result<Vec<Reply>> {
+        self.finish_with(|_| {})
+    }
+
+    /// [`Pipeline::finish`] that calls `on_reply` with the position of each
+    /// request as soon as its reply has been read. Within each round, replies
+    /// are read in shard order. The callback also sees replies drained from
+    /// healthy connections in a round that fails.
+    pub fn finish_with(self, mut on_reply: impl FnMut(usize)) -> io::Result<Vec<Reply>> {
         if self.oversized {
             return Err(invalid_input("a request is larger than one frame"));
         }
@@ -597,28 +671,57 @@ impl Pipeline<'_> {
             }
             batch.push((pos, q));
         }
-        for (shard, batch) in batches.iter().enumerate() {
-            if !batch.is_empty() {
-                client.conns[shard].guarded(Conn::ensure_idle)?;
-            }
-        }
+        let rounds = batches
+            .iter()
+            .map(|batch| batch.len().div_ceil(PIPELINE_BATCH_MAX))
+            .max()
+            .unwrap_or(0);
         let mut replies: Vec<Option<Reply>> = vec![None; queued.len()];
-        for (conn, batch) in client.conns.iter_mut().zip(batches) {
-            let mut out = Vec::new();
-            for (i, group) in batch.chunks(PIPELINE_BATCH_MAX).enumerate() {
-                out.clear();
+        for round in 0..rounds {
+            let start = round * PIPELINE_BATCH_MAX;
+            let end = start + PIPELINE_BATCH_MAX;
+            let mut groups = Vec::with_capacity(batches.len());
+            for (conn, batch) in client.conns.iter_mut().zip(&batches) {
+                let mut out = Vec::new();
                 let mut waiting = BTreeMap::new();
-                for &(pos, q) in group {
-                    out.extend_from_slice(&q.bytes);
-                    waiting.insert(q.req_id, pos);
-                }
-                conn.guarded(|conn| {
-                    if i != 0 {
-                        conn.ensure_idle()?;
+                if start < batch.len() {
+                    conn.guarded(Conn::ensure_idle)?;
+                    for &(pos, q) in &batch[start..end.min(batch.len())] {
+                        out.extend_from_slice(&q.bytes);
+                        waiting.insert(q.req_id, pos);
                     }
-                    conn.send_and_recv(&out, &mut waiting, &mut replies)
-                })?;
+                }
+                groups.push((out, waiting));
             }
+
+            thread::scope(|scope| {
+                let mut in_flight = Vec::new();
+                let mut failed = None;
+                for (conn, (out, waiting)) in client.conns.iter_mut().zip(&mut groups) {
+                    if waiting.is_empty() {
+                        continue;
+                    }
+                    match conn.start_group(scope, out, spawn_pipeline_writer) {
+                        Ok(writer) => in_flight.push(InFlightGroup {
+                            conn,
+                            waiting,
+                            writer,
+                            complete: false,
+                        }),
+                        Err(err) => {
+                            failed = Some(err);
+                            break;
+                        }
+                    }
+                }
+                // Drain every started connection that can still be used.
+                for group in in_flight {
+                    if let Err(err) = group.drain(&mut replies, &mut on_reply) {
+                        failed.get_or_insert(err);
+                    }
+                }
+                failed.map_or(Ok(()), Err)
+            })?;
         }
         replies
             .into_iter()
@@ -1129,6 +1232,93 @@ mod tests {
     }
 
     #[test]
+    fn both_shards_receive_their_first_group_before_any_reply() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (mut client, peer0) = review_pair();
+        let (mut second, peer1) = review_pair();
+        client.conns.append(&mut second.conns);
+        client.nshards = 2;
+        let keys: Vec<_> = (0..2)
+            .map(|shard| {
+                (0..=255)
+                    .map(|byte| [byte])
+                    .find(|key| client.shard_of(Class::Cache, key) == shard)
+                    .unwrap()
+            })
+            .collect();
+        let timeout = Duration::from_secs(15);
+        for conn in &client.conns {
+            conn.stream.set_read_timeout(Some(timeout)).unwrap();
+        }
+        // Each first group exceeds DIRECT_WRITE_MAX. Both peers withhold every
+        // reply until both groups have arrived in full.
+        let value = [0u8; 128];
+        let (tx0, rx0) = mpsc::channel();
+        let (tx1, rx1) = mpsc::channel();
+        let workers = [(peer0, tx0, rx1), (peer1, tx1, rx0)].map(|(mut peer, sent, other)| {
+            peer.set_read_timeout(Some(timeout)).unwrap();
+            let mut frame = [0; 17 + 128];
+            thread::spawn(move || {
+                let mut replies = Vec::new();
+                for id in 1..=PIPELINE_BATCH_MAX as u32 {
+                    peer.read_exact(&mut frame).unwrap();
+                    assert_eq!(u32::from_le_bytes(frame[8..12].try_into().unwrap()), id);
+                    replies.extend(review_reply(id));
+                }
+                sent.send(()).unwrap();
+                other.recv_timeout(timeout).unwrap();
+                peer.write_all(&replies).unwrap();
+                peer.read_exact(&mut frame).unwrap();
+                let id = u32::from_le_bytes(frame[8..12].try_into().unwrap());
+                assert_eq!(id, PIPELINE_BATCH_MAX as u32 + 1);
+                peer.write_all(&review_reply(id)).unwrap();
+            })
+        });
+        let mut batch = client.pipeline();
+        for _ in 0..=PIPELINE_BATCH_MAX {
+            for key in &keys {
+                batch.put(Class::Cache, key, &value, 0);
+            }
+        }
+        let mut seen = Vec::new();
+        let replies = batch.finish_with(|pos| seen.push(pos)).unwrap();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(replies.len(), 2 * (PIPELINE_BATCH_MAX + 1));
+        let first_round = 2 * PIPELINE_BATCH_MAX;
+        assert!(seen[..first_round].iter().all(|&pos| pos < first_round));
+        assert_eq!(seen[first_round..], [first_round, first_round + 1]);
+    }
+
+    #[test]
+    fn invalid_response_length_shuts_down_the_socket() {
+        for (batch, length) in [(false, 0u32), (true, u32::MAX)] {
+            let (mut client, mut peer) = review_pair();
+            peer.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            peer.write_all(&length.to_le_bytes()).unwrap();
+            let error = if batch {
+                let mut pipe = client.pipeline();
+                pipe.get(Class::Cache, b"k");
+                pipe.finish().unwrap_err()
+            } else {
+                client.get(Class::Cache, b"k").unwrap_err()
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            let mut request = [0; 17];
+            peer.read_exact(&mut request).unwrap();
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0, "peer must see EOF");
+            assert_eq!(
+                client.get(Class::Cache, b"k").unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+    }
+
+    #[test]
     fn review_unsolicited_next_id() {
         let (mut client, mut peer) = review_pair();
         let worker = thread::spawn(move || {
@@ -1308,18 +1498,27 @@ mod tests {
 
         let (mut c, _peer) = review_pair();
         let out = vec![0u8; DIRECT_WRITE_MAX + 1];
-        let mut waiting = BTreeMap::new();
-        waiting.insert(1, 0);
-        let mut replies = vec![None];
-        let err = c.conns[0]
-            .guarded(|conn| {
-                conn.send_and_recv_with(&out, &mut waiting, &mut replies, failing_spawn)
-            })
-            .expect_err("spawn failure must return io::Error");
+        let err =
+            thread::scope(|scope| c.conns[0].start_group(scope, &out, failing_spawn).map(drop))
+                .expect_err("spawn failure must return io::Error");
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(
             c.get(Class::Cache, b"after").unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[test]
+    fn client_exposes_nshards_and_shard_for_matching_key_hash() {
+        let seed = 0x1234_5678_9ABC_DEF0u64;
+        let f = serve(listener(), hello_payload(PROTO_VER, 0, 1, seed), Mode::Echo);
+        let c = Client::connect("127.0.0.1", f.port).expect("connect");
+        assert_eq!(c.nshards(), 1);
+        for class in [Class::Cache, Class::Durable] {
+            for k in [b"alpha".as_slice(), b"beta", b"0000000000000000"] {
+                let want = KeyHash(key_hash(seed, class.code(), k)).shard(1);
+                assert_eq!(c.shard_for(class, k), want);
+            }
+        }
     }
 }

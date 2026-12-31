@@ -26,6 +26,28 @@
 #                          TRACE_SSD_GB, TRACE_MAX_KEYS. Prints no verdict. A missing
 #                          TRACE_FILE or a denominator of 0 prints H2=INCONCLUSIVE reason=...
 #                          (H3=...) and exits with code 3.
+#   scripts/bench.sh h7    skewed-load scaling on multiple shards (docs/design.md section 6, H7;
+#                          docs/stages/stage-8.md, T-8.5): 8 shards, cache data fits entirely
+#                          in RAM, 95% GET, uniform and Zipf 0.99, each twice: in batches
+#                          (mix --pipeline H7_DEPTH * shards, so every shard count has the same
+#                          H7_THREADS * H7_DEPTH requests in flight per shard) and one request at
+#                          a time per thread (depth 1). Prints throughput, batch latency, the
+#                          Zipf/uniform ratio of both (which one is H7 is an open question, see
+#                          docs/reports/h7.md), per-shard throughput, the CPU use of the generator
+#                          and of every server thread, and limit=server or INCONCLUSIVE per run:
+#                          a run measures the server only if its busiest thread (Zipf) or every
+#                          thread (uniform) uses H7_SATURATED of a CPU. Server shards get one
+#                          logical CPU each of the first physical cores, the generator all logical
+#                          CPUs of the others, the same set for every shard count. If
+#                          physical_cores < 16, marks H7 as INCONCLUSIVE and also runs a 4-shard
+#                          configuration. If physical_cores >= 8, also runs a 1-shard uniform
+#                          configuration and prints the 8-shard / 1-shard uniform scaling ratio
+#                          (batched). Variables: H7_KEYS (default 100000), H7_KEY_SIZE (16),
+#                          H7_VALUE_SIZE (16), H7_SECONDS (15), H7_WARMUP_SECONDS (2),
+#                          H7_THREADS (32), H7_DEPTH (32, 1..127), H7_SATURATED (0.90),
+#                          H7_RAM_GB (1), H7_SHARD_GB (0.0625), H7_DIR (target/),
+#                          H7_READY_TIMEOUT_S (60), H7_ALLOW_BUFFERED (0), H7_OUT_DIR (unset),
+#                          BENCH_BIN_DIR (unset -> cargo build --release).
 #   scripts/bench.sh h8    time to Ready after kill -9 (docs/stages/stage-6.md, T-6.6): format a
 #                          store, fill it with durable 1 KiB values, then H8_ROUNDS times: run a
 #                          50% read / 50% overwrite Zipf 0.99 closed loop with 64 connections,
@@ -85,6 +107,29 @@ free_port() {
         fi
     done
     echo "no free port found" >&2
+    return 1
+}
+
+# $1 consecutive TCP ports (base .. base + $1 - 1) nothing accepts connections on right now.
+free_port_range() {
+    local n="$1"
+    local max_base=$((60000 - n))
+    local base offset busy
+    for base in $(shuf -i "20000-$max_base" -n 80); do
+        busy=0
+        for ((offset = 0; offset < n; offset++)); do
+            if (exec 3<>"/dev/tcp/127.0.0.1/$((base + offset))") 2>/dev/null; then
+                exec 3>&- 2>/dev/null || true
+                busy=1
+                break
+            fi
+        done
+        if ((busy == 0)); then
+            echo "$base"
+            return 0
+        fi
+    done
+    echo "no free range of $n consecutive ports found" >&2
     return 1
 }
 
@@ -610,6 +655,492 @@ bench_h8() {
     remove_data_dir
 }
 
+# --- h7: multi-shard skew and uniform scaling (T-8.5) -----------------------------
+
+# Populates PHYS_CPUS (one allowed online logical CPU per unique (socket, core))
+# and LOGICAL_CPUS (all allowed online logical CPUs), both in ascending order, and
+# CORE_CPUS (for each entry of PHYS_CPUS, every logical CPU of its core, comma separated).
+detect_cpus() {
+    local allowed_list
+    allowed_list="$(awk '/^Cpus_allowed_list:/ { print $2 }' /proc/self/status 2>/dev/null || true)"
+    PHYS_CPUS=()
+    LOGICAL_CPUS=()
+    CORE_CPUS=()
+
+    if command -v lscpu >/dev/null 2>&1; then
+        local topo
+        topo="$(lscpu -p=CPU,CORE,SOCKET,ONLINE 2>/dev/null || true)"
+        if [[ -n "$topo" ]]; then
+            local phys_out log_out
+            phys_out="$(LC_ALL=C awk -F, -v allowed="$allowed_list" '
+                BEGIN {
+                    has_allowed = (allowed != "")
+                    if (has_allowed) {
+                        n = split(allowed, parts, ",")
+                        for (i = 1; i <= n; i++) {
+                            if (index(parts[i], "-") > 0) {
+                                split(parts[i], r, "-")
+                                for (c = r[1] + 0; c <= r[2] + 0; c++) ok[c] = 1
+                            } else if (parts[i] != "") {
+                                ok[parts[i] + 0] = 1
+                            }
+                        }
+                    }
+                }
+                /^#/ || NF < 3 { next }
+                NF >= 4 && $4 != "" && $4 != "Y" && $4 != "y" && $4 != "1" { next }
+                {
+                    cpu = $1 + 0
+                    if (has_allowed && !(cpu in ok)) next
+                    key = $3 ":" $2
+                    if (!(key in seen)) {
+                        seen[key] = 1
+                        print cpu
+                    }
+                }
+            ' <<<"$topo" | sort -n)"
+            log_out="$(LC_ALL=C awk -F, -v allowed="$allowed_list" '
+                BEGIN {
+                    has_allowed = (allowed != "")
+                    if (has_allowed) {
+                        n = split(allowed, parts, ",")
+                        for (i = 1; i <= n; i++) {
+                            if (index(parts[i], "-") > 0) {
+                                split(parts[i], r, "-")
+                                for (c = r[1] + 0; c <= r[2] + 0; c++) ok[c] = 1
+                            } else if (parts[i] != "") {
+                                ok[parts[i] + 0] = 1
+                            }
+                        }
+                    }
+                }
+                /^#/ || NF < 1 { next }
+                NF >= 4 && $4 != "" && $4 != "Y" && $4 != "y" && $4 != "1" { next }
+                {
+                    cpu = $1 + 0
+                    if (has_allowed && !(cpu in ok)) next
+                    print cpu
+                }
+            ' <<<"$topo" | sort -n)"
+            if [[ -n "$phys_out" && -n "$log_out" ]]; then
+                mapfile -t PHYS_CPUS <<<"$phys_out"
+                mapfile -t LOGICAL_CPUS <<<"$log_out"
+                local p key cpu
+                for p in "${PHYS_CPUS[@]}"; do
+                    key="$(awk -F, -v c="$p" '!/^#/ && $1 == c { print $3 ":" $2 }' <<<"$topo")"
+                    local siblings=()
+                    for cpu in "${LOGICAL_CPUS[@]}"; do
+                        if [[ "$(awk -F, -v c="$cpu" '!/^#/ && $1 == c { print $3 ":" $2 }' <<<"$topo")" == "$key" ]]; then
+                            siblings+=("$cpu")
+                        fi
+                    done
+                    CORE_CPUS+=("$(join_csv "${siblings[@]}")")
+                done
+                return 0
+            fi
+        fi
+    fi
+
+    # Fallback when lscpu is unavailable: assume nproc logical/physical cores 0..N-1.
+    local n
+    n="$(nproc 2>/dev/null || echo 1)"
+    local i
+    for ((i = 0; i < n; i++)); do
+        PHYS_CPUS+=("$i")
+        LOGICAL_CPUS+=("$i")
+        CORE_CPUS+=("$i")
+    done
+}
+
+# Joins arguments with commas.
+join_csv() {
+    local IFS=,
+    echo "$*"
+}
+
+# Sums counter $1 across every shard block in a `stats --shard all` output text $2.
+sum_all_shards_counter() {
+    awk -F= -v name="$1" '$1 == name { sum += $2 } END { printf "%d", sum }' <<<"$2"
+}
+
+# "shard-N ticks" for every shard thread of the server this script started.
+h7_server_ticks() {
+    local t name stat
+    for t in /proc/"$SERVER_PID"/task/*; do
+        name="$(cat "$t/comm" 2>/dev/null)" || continue
+        [[ "$name" == shard-* ]] || continue
+        stat="$(cat "$t/stat" 2>/dev/null)" || continue
+        # Fields 14 and 15 (utime, stime), counted after the ")" of the name.
+        awk -v n="${name#shard-}" '{ sub(/^.*\) /, ""); print n, $12 + $13 }' <<<"$stat"
+    done | sort -n
+}
+
+# One measured run. $1 = label, $2 = name, $3 = zipf theta, $4 = pipeline depth,
+# $5 = shards. Uses port, gen_prefix, gen_pin_flags and gen_ncpus of the caller.
+# Sets H7_OPS, H7_RES (the generator output) and H7_LIMIT.
+h7_measure() {
+    local label="$1" name="$2" zipf="$3" depth="$4" shards="$5"
+    local out_flags=()
+    if [[ -n "$H7_OUT_DIR" ]]; then
+        mkdir -p "$H7_OUT_DIR"
+        out_flags=(--out "$H7_OUT_DIR/${label}-${name}.txt")
+    fi
+
+    local res_file="$DATA_DIR/gen-out" time_file="$DATA_DIR/gen-time" err_file="$DATA_DIR/gen-err"
+    local before after
+    before="$(h7_server_ticks)"
+    local t0 t1 TIMEFORMAT='%R %U %S'
+    t0="$(date +%s.%N)"
+    if ! { time "${gen_prefix[@]}" "$BENCH_BIN" mix --port "$port" --keys "$H7_KEYS" \
+        --key-size "$H7_KEY_SIZE" --value-size "$H7_VALUE_SIZE" --class cache \
+        --get-pct 95 --zipf "$zipf" --threads "$H7_THREADS" --seconds "$H7_SECONDS" \
+        --pipeline "$depth" --per-shard "${gen_pin_flags[@]}" "${out_flags[@]}" \
+        >"$res_file" 2>"$err_file"; } 2>"$time_file"; then
+        cat "$err_file" >&2
+        echo "h7: the generator failed in $label $name" >&2
+        exit 1
+    fi
+    t1="$(date +%s.%N)"
+    after="$(h7_server_ticks)"
+
+    H7_RES="$(cat "$res_file")"
+    H7_OPS="$(field ops_per_s "$H7_RES")"
+    if [[ ! "$H7_OPS" =~ ^[0-9]+$ ]] || ((H7_OPS == 0)); then
+        echo "h7: throughput for $label $name was 0 or invalid ($H7_OPS)" >&2
+        exit 1
+    fi
+    echo "${label}_${name}_ops_per_s=$H7_OPS depth=$depth p50_us=$(field p50_us "$H7_RES")" \
+        "p99_us=$(field p99_us "$H7_RES") p999_us=$(field p999_us "$H7_RES")"
+
+    # CPU use in CPUs: 1.00 is one logical CPU busy for the whole run.
+    local wall user sys gen_cores gen_util
+    read -r wall user sys < <(tail -n 1 "$time_file")
+    gen_cores="$(LC_ALL=C awk -v u="$user" -v s="$sys" -v w="$wall" 'BEGIN { printf "%.2f", (u + s) / w }')"
+    gen_util="$(LC_ALL=C awk -v c="$gen_cores" -v n="$gen_ncpus" 'BEGIN { printf "%.2f", c / n }')"
+
+    local hz elapsed cpus
+    hz="$(getconf CLK_TCK)"
+    elapsed="$(LC_ALL=C awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.3f", b - a }')"
+    cpus="$(LC_ALL=C awk -v hz="$hz" -v w="$elapsed" '
+        NR == FNR { was[$1] = $2; next }
+        { printf "%s %.2f\n", $1, ($2 - was[$1]) / hz / w }
+    ' <(echo "$before") <(echo "$after"))"
+    local shard cpu line="" min="" max=""
+    while read -r shard cpu; do
+        line+=" shard_${shard}=$cpu"
+        if [[ -z "$min" ]] || LC_ALL=C awk -v a="$cpu" -v b="$min" 'BEGIN { exit !(a < b) }'; then
+            min="$cpu"
+        fi
+        if [[ -z "$max" ]] || LC_ALL=C awk -v a="$cpu" -v b="$max" 'BEGIN { exit !(a > b) }'; then
+            max="$cpu"
+        fi
+    done <<<"$cpus"
+    echo "${label}_${name}_cpu gen=$gen_cores gen_cpus=$gen_ncpus gen_util=$gen_util server:$line"
+
+    # Skewed load saturates only the hot shard; uniform load must fill them all.
+    local busy="$min"
+    if [[ "$zipf" != "0" ]]; then
+        busy="$max"
+    fi
+    if LC_ALL=C awk -v b="$busy" -v t="$H7_SATURATED" 'BEGIN { exit !(b >= t) }'; then
+        H7_LIMIT="server"
+        echo "${label}_${name}_limit=server server_cpu=$busy"
+    else
+        local reason="server_and_generator_not_saturated"
+        if LC_ALL=C awk -v g="$gen_util" -v t="$H7_SATURATED" 'BEGIN { exit !(g >= t) }'; then
+            reason="generator_saturated"
+        fi
+        H7_LIMIT="INCONCLUSIVE"
+        echo "${label}_${name}_limit=INCONCLUSIVE reason=$reason server_cpu=$busy gen_util=$gen_util"
+    fi
+    if ((shards > 0)) && [[ "$zipf" != "0" ]]; then
+        h7_bottleneck "$label" "$name" "$shards" "$H7_RES"
+    fi
+}
+
+# Per-shard throughput of the run output $4 and the busiest shard.
+h7_bottleneck() {
+    local label="$1" name="$2" shards="$3" res="$4"
+    local i s_ops max_shard=0 max_ops=-1 sum_ops=0
+    for ((i = 0; i < shards; i++)); do
+        s_ops="$(field "shard_${i}_ops_per_s" "$res")"
+        echo "${label}_${name}_shard_${i}_ops_per_s=$s_ops"
+        if [[ "$s_ops" =~ ^[0-9]+$ ]]; then
+            sum_ops=$((sum_ops + s_ops))
+            if ((s_ops > max_ops)); then
+                max_ops="$s_ops"
+                max_shard="$i"
+            fi
+        fi
+    done
+    if ((sum_ops > 0)); then
+        local share_pct
+        share_pct="$(LC_ALL=C awk -v m="$max_ops" -v s="$sum_ops" 'BEGIN { printf "%.2f", 100 * m / s }')"
+        echo "${label}_${name}_bottleneck_shard=$max_shard bottleneck_ops_per_s=$max_ops bottleneck_share_pct=$share_pct"
+    fi
+}
+
+h7_ratio() {
+    LC_ALL=C awk -v a="$1" -v b="$2" 'BEGIN { printf "%.4f", a / b }'
+}
+
+# "server" only if both runs were limited by the server.
+h7_both_limits() {
+    if [[ "$1" == "server" && "$2" == "server" ]]; then
+        echo "server"
+    else
+        echo "INCONCLUSIVE"
+    fi
+}
+
+# Runs one shard-count configuration for H7.
+# Args: $1 = shards, $2 = label (e.g. "h7_8shards"), $3 = run_zipf (1 or 0).
+# Sets H7_LAST_UNIFORM, H7_LAST_ZIPF, H7_LAST_RATIO, H7_LAST_LIMIT (batched) and
+# H7_LAST_D1_UNIFORM, H7_LAST_D1_ZIPF, H7_LAST_D1_RATIO, H7_LAST_D1_LIMIT (depth 1).
+h7_run_config() {
+    local shards="$1" label="$2" run_zipf="$3"
+    local phys_count="${#PHYS_CPUS[@]}"
+    local logical_count="${#LOGICAL_CPUS[@]}"
+
+    local max_keys_per_shard
+    if ((shards == 1)); then
+        max_keys_per_shard=$((H7_KEYS + H7_KEYS / 4 + 1000))
+    else
+        max_keys_per_shard=$(((H7_KEYS * 3) / (2 * shards) + 1000))
+    fi
+
+    mkdir -p "$H7_DIR"
+    DATA_DIR="$(mktemp -d "$H7_DIR/bench-h7-s${shards}.XXXXXX")"
+    "$SERVER_BIN" format --dir "$DATA_DIR" --shards "$shards" \
+        --shard-gb "$H7_SHARD_GB" --max-keys "$max_keys_per_shard" >/dev/null
+
+    local port
+    port="$(free_port_range "$shards")"
+
+    local server_flags=()
+    if [[ "$H7_ALLOW_BUFFERED" == "1" ]]; then
+        server_flags+=(--allow-buffered)
+    fi
+
+    # The same generator CPUs for every shard count: the logical CPUs of the
+    # physical cores that the largest configuration leaves free.
+    local reserve=8
+    if ((phys_count < 8)); then
+        reserve=4
+    fi
+    local cores_separated="no" server_cpus="unpinned" gen_cpus="shared"
+    local gen_ncpus="$logical_count"
+    local server_prefix=() gen_prefix=() gen_pin_flags=()
+    local have_taskset=0
+    if command -v taskset >/dev/null 2>&1; then
+        have_taskset=1
+    fi
+
+    if ((phys_count > reserve && shards <= reserve)); then
+        cores_separated="yes"
+        server_cpus="$(join_csv "${PHYS_CPUS[@]:0:shards}")"
+        gen_cpus="$(join_csv "${CORE_CPUS[@]:reserve}")"
+        local gen_list=()
+        IFS=, read -r -a gen_list <<<"$gen_cpus"
+        gen_ncpus="${#gen_list[@]}"
+        if ((have_taskset == 1)); then
+            server_prefix=(taskset -c "$server_cpus")
+            gen_prefix=(taskset -c "$gen_cpus")
+        fi
+        server_flags+=(--pin)
+        gen_pin_flags=(--pin-cores "$gen_cpus")
+    elif ((logical_count >= shards)); then
+        server_cpus="$(join_csv "${LOGICAL_CPUS[@]:0:shards}")"
+        if ((have_taskset == 1)); then
+            server_prefix=(taskset -c "$server_cpus")
+        fi
+        server_flags+=(--pin)
+    fi
+
+    echo "h7_config=$label shards=$shards port=$port cores_separated=$cores_separated" \
+        "server_cores=$server_cpus gen_cores=$gen_cpus threads=$H7_THREADS" \
+        "keys=$H7_KEYS seconds=$H7_SECONDS depth=$((H7_DEPTH * shards))" \
+        "inflight_per_shard=$((H7_THREADS * H7_DEPTH))"
+
+    "${server_prefix[@]}" "$SERVER_BIN" run --dir "$DATA_DIR" --port "$port" \
+        --ram-gb "$H7_RAM_GB" "${server_flags[@]}" &
+    SERVER_PID=$!
+
+    # Wait until every shard answers STATS (all shards past Booting).
+    local tries=0 limit=$((H7_READY_TIMEOUT_S * 20))
+    until "$BENCH_BIN" stats --port "$port" --shard all >/dev/null 2>&1; do
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+            echo "h7: the server exited before all $shards shards became ready" >&2
+            exit 1
+        fi
+        tries=$((tries + 1))
+        if ((tries > limit)); then
+            echo "h7: not all $shards shards became ready within ${H7_READY_TIMEOUT_S}s" >&2
+            exit 1
+        fi
+        sleep 0.05
+    done
+
+    "${gen_prefix[@]}" "$BENCH_BIN" fill --port "$port" --keys "$H7_KEYS" \
+        --key-size "$H7_KEY_SIZE" --value-size "$H7_VALUE_SIZE" --class cache >/dev/null
+
+    if LC_ALL=C awk -v w="$H7_WARMUP_SECONDS" 'BEGIN { exit !(w > 0) }'; then
+        "${gen_prefix[@]}" "$BENCH_BIN" mix --port "$port" --keys "$H7_KEYS" \
+            --key-size "$H7_KEY_SIZE" --value-size "$H7_VALUE_SIZE" --class cache \
+            --get-pct 95 --zipf 0 --threads "$H7_THREADS" --seconds "$H7_WARMUP_SECONDS" \
+            --pipeline "$((H7_DEPTH * shards))" \
+            "${gen_pin_flags[@]}" >/dev/null
+    fi
+
+    local depth=$((H7_DEPTH * shards))
+    h7_measure "$label" uniform 0 "$depth" "$shards"
+    H7_LAST_UNIFORM="$H7_OPS"
+    local uni_limit="$H7_LIMIT"
+    H7_UNIFORM_LIMIT="$uni_limit"
+    H7_LAST_LIMIT="$uni_limit"
+
+    H7_LAST_ZIPF="" H7_LAST_RATIO="" H7_LAST_D1_UNIFORM="" H7_LAST_D1_ZIPF="" H7_LAST_D1_RATIO=""
+    H7_LAST_D1_LIMIT=""
+    if ((run_zipf == 1)); then
+        h7_measure "$label" zipf099 0.99 "$depth" "$shards"
+        H7_LAST_ZIPF="$H7_OPS"
+        H7_LAST_LIMIT="$(h7_both_limits "$uni_limit" "$H7_LIMIT")"
+        H7_LAST_RATIO="$(h7_ratio "$H7_LAST_ZIPF" "$H7_LAST_UNIFORM")"
+        echo "${label}_batched_ratio=$H7_LAST_RATIO limit=$H7_LAST_LIMIT"
+
+        h7_measure "$label" depth1_uniform 0 1 "$shards"
+        H7_LAST_D1_UNIFORM="$H7_OPS"
+        local d1_limit="$H7_LIMIT"
+        h7_measure "$label" depth1_zipf099 0.99 1 "$shards"
+        H7_LAST_D1_ZIPF="$H7_OPS"
+        H7_LAST_D1_LIMIT="$(h7_both_limits "$d1_limit" "$H7_LIMIT")"
+        H7_LAST_D1_RATIO="$(h7_ratio "$H7_LAST_D1_ZIPF" "$H7_LAST_D1_UNIFORM")"
+        echo "${label}_depth1_ratio=$H7_LAST_D1_RATIO limit=$H7_LAST_D1_LIMIT"
+    fi
+
+    local all_stats hit_ssd to_ssd drop_cold
+    all_stats="$("$BENCH_BIN" stats --port "$port" --shard all)"
+    hit_ssd="$(sum_all_shards_counter hit_ssd_cache "$all_stats")"
+    to_ssd="$(sum_all_shards_counter ram_to_ssd "$all_stats")"
+    drop_cold="$(sum_all_shards_counter ram_drop_cold "$all_stats")"
+    echo "${label}_in_ram_check hit_ssd_cache=$hit_ssd ram_to_ssd=$to_ssd ram_drop_cold=$drop_cold"
+
+    stop_server
+    remove_data_dir
+}
+
+bench_h7() {
+    H7_KEYS="${H7_KEYS:-100000}"
+    H7_KEY_SIZE="${H7_KEY_SIZE:-16}"
+    H7_VALUE_SIZE="${H7_VALUE_SIZE:-16}"
+    H7_SECONDS="${H7_SECONDS:-15}"
+    H7_WARMUP_SECONDS="${H7_WARMUP_SECONDS:-2}"
+    H7_THREADS="${H7_THREADS:-32}"
+    H7_DEPTH="${H7_DEPTH:-32}"
+    H7_SATURATED="${H7_SATURATED:-0.90}"
+    H7_RAM_GB="${H7_RAM_GB:-1}"
+    H7_SHARD_GB="${H7_SHARD_GB:-0.0625}"
+    H7_DIR="${H7_DIR:-$ROOT/target}"
+    H7_READY_TIMEOUT_S="${H7_READY_TIMEOUT_S:-60}"
+    H7_ALLOW_BUFFERED="${H7_ALLOW_BUFFERED:-0}"
+    H7_OUT_DIR="${H7_OUT_DIR:-}"
+
+    local var
+    for var in "$H7_KEYS" "$H7_KEY_SIZE" "$H7_THREADS" "$H7_READY_TIMEOUT_S"; do
+        if [[ ! "$var" =~ ^[1-9][0-9]*$ ]]; then
+            echo "h7: H7_KEYS, H7_KEY_SIZE, H7_THREADS and H7_READY_TIMEOUT_S must be positive integers" >&2
+            exit 2
+        fi
+    done
+    if [[ ! "$H7_DEPTH" =~ ^[1-9][0-9]*$ ]] || ((H7_DEPTH > 127)); then
+        echo "h7: H7_DEPTH must be 1..127 (8 shards times the depth is one batch of at most 1023)" >&2
+        exit 2
+    fi
+    if [[ ! "$H7_SATURATED" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        echo "h7: H7_SATURATED must be a number" >&2
+        exit 2
+    fi
+    if [[ ! "$H7_VALUE_SIZE" =~ ^[0-9]+$ ]]; then
+        echo "h7: H7_VALUE_SIZE must be a non-negative integer" >&2
+        exit 2
+    fi
+    for var in "$H7_SECONDS" "$H7_WARMUP_SECONDS" "$H7_RAM_GB" "$H7_SHARD_GB"; do
+        if [[ ! "$var" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "h7: H7_SECONDS, H7_WARMUP_SECONDS, H7_RAM_GB and H7_SHARD_GB must be numbers" >&2
+            exit 2
+        fi
+    done
+    if ! LC_ALL=C awk -v s="$H7_SECONDS" -v r="$H7_RAM_GB" -v g="$H7_SHARD_GB" \
+        'BEGIN { exit !(s > 0 && r >= 0.25 && g > 0) }'; then
+        echo "h7: need H7_SECONDS > 0, H7_RAM_GB >= 0.25 (32 MiB/shard for 8 shards), and H7_SHARD_GB > 0" >&2
+        exit 2
+    fi
+
+    detect_cpus
+    local phys_count="${#PHYS_CPUS[@]}"
+    local logical_count="${#LOGICAL_CPUS[@]}"
+    local platform="Linux"
+    if grep -qi microsoft /proc/version 2>/dev/null; then
+        platform="WSL2"
+    fi
+
+    echo "h7: physical_cores=$phys_count logical_cpus=$logical_count keys=$H7_KEYS" \
+        "key_size=$H7_KEY_SIZE value_size=$H7_VALUE_SIZE seconds=$H7_SECONDS" \
+        "warmup_s=$H7_WARMUP_SECONDS threads=$H7_THREADS depth_per_shard_per_thread=$H7_DEPTH" \
+        "inflight_per_shard=$((H7_THREADS * H7_DEPTH)) ram_gb=$H7_RAM_GB" \
+        "shard_gb=$H7_SHARD_GB platform=$platform"
+
+    local bin_dir="${BENCH_BIN_DIR:-$ROOT/target/release}"
+    if [[ -z "${BENCH_BIN_DIR:-}" ]]; then
+        cargo build --release -q -p emberkv-server -p emberkv-bench
+    fi
+    SERVER_BIN="$bin_dir/emberkv-server"
+    BENCH_BIN="$bin_dir/emberkv-bench"
+
+    h7_run_config 8 h7_8shards 1
+    local u8="$H7_LAST_UNIFORM" z8="$H7_LAST_ZIPF" r8="$H7_LAST_RATIO" l8="$H7_LAST_LIMIT"
+    local du8="$H7_LAST_D1_UNIFORM" dz8="$H7_LAST_D1_ZIPF" dr8="$H7_LAST_D1_RATIO" dl8="$H7_LAST_D1_LIMIT"
+    local scale_limit8="$H7_UNIFORM_LIMIT"
+
+    local u4="" z4="" r4="" l4="" dr4="" dl4=""
+    if ((phys_count < 16)); then
+        h7_run_config 4 h7_4shards 1
+        u4="$H7_LAST_UNIFORM" z4="$H7_LAST_ZIPF" r4="$H7_LAST_RATIO" l4="$H7_LAST_LIMIT"
+        dr4="$H7_LAST_D1_RATIO" dl4="$H7_LAST_D1_LIMIT"
+    fi
+
+    local u1="" scaling="" scale_limit=""
+    if ((phys_count >= 8)); then
+        h7_run_config 1 h7_1shard 0
+        u1="$H7_LAST_UNIFORM"
+        scaling="$(LC_ALL=C awk -v a="$u8" -v b="$u1" 'BEGIN { printf "%.2f", a / b }')"
+        scale_limit="$(h7_both_limits "$scale_limit8" "$H7_UNIFORM_LIMIT")"
+    fi
+
+    # Which of the two ratios is H7 is an open question (docs/reports/h7.md).
+    echo "H7_8SHARDS_BATCHED_UNIFORM_OPS_PER_S=$u8"
+    echo "H7_8SHARDS_BATCHED_ZIPF_OPS_PER_S=$z8"
+    echo "H7_BATCHED_RATIO=$r8 limit=$l8"
+    echo "H7_8SHARDS_DEPTH1_UNIFORM_OPS_PER_S=$du8"
+    echo "H7_8SHARDS_DEPTH1_ZIPF_OPS_PER_S=$dz8"
+    echo "H7_DEPTH1_RATIO=$dr8 limit=$dl8"
+    if ((phys_count < 16)); then
+        echo "H7_NOTE=INCONCLUSIVE reason=physical_cores_below_16 physical_cores=$phys_count"
+        echo "H7_4SHARDS_BATCHED_UNIFORM_OPS_PER_S=$u4"
+        echo "H7_4SHARDS_BATCHED_ZIPF_OPS_PER_S=$z4"
+        echo "H7_4SHARDS_BATCHED_RATIO=$r4 limit=$l4"
+        echo "H7_4SHARDS_DEPTH1_RATIO=$dr4 limit=$dl4"
+    else
+        echo "H7_NOTE=physical_cores=$phys_count"
+    fi
+    if ((phys_count >= 8)); then
+        echo "H7_1SHARD_BATCHED_UNIFORM_OPS_PER_S=$u1"
+        echo "H7_SCALING_8_VS_1=${scaling}x limit=$scale_limit"
+    else
+        echo "H7_SCALING_8_VS_1=SKIPPED reason=physical_cores_below_8 physical_cores=$phys_count"
+    fi
+}
+
 case "${1:-}" in
 h1)
     bench_h1
@@ -620,11 +1151,14 @@ cold)
 h2 | h3)
     bench_trace "$1"
     ;;
+h7)
+    bench_h7
+    ;;
 h8)
     bench_h8
     ;;
 *)
-    echo "usage: scripts/bench.sh h1|cold|h2|h3|h8" >&2
+    echo "usage: scripts/bench.sh h1|cold|h2|h3|h7|h8" >&2
     exit 2
     ;;
 esac

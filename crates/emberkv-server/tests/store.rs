@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1503,7 +1503,10 @@ fn force_refuses_when_the_file_is_replaced_and_locked_while_it_waits() {
 fn a_run_right_after_kill_9_under_write_load_opens_the_store_without_a_retry_by_the_caller() {
     let cfg = KillCfg {
         rounds: 3,
+        // Keep batches flowing through the delay after the first answer.
+        bytes_per_round: 4 << 20,
         delay_ms: 80..=120,
+        wait_for_first_batch: true,
         ..KillCfg::short()
     };
     kill_rounds("kill-then-run", &cfg, Stop::Kill);
@@ -1532,6 +1535,8 @@ struct KillCfg {
     bytes_per_round: usize,
     /// Wait before the server is stopped, in milliseconds.
     delay_ms: std::ops::RangeInclusive<u64>,
+    /// Require an answered batch before starting the stop conditions.
+    wait_for_first_batch: bool,
     shard_gb: String,
     ram_gb: String,
     seed: u64,
@@ -1547,6 +1552,7 @@ impl KillCfg {
             keys: 2000,
             bytes_per_round: 2 << 20,
             delay_ms: 5..=200,
+            wait_for_first_batch: false,
             shard_gb: RUN_GB.to_string(),
             ram_gb: RUN_RAM_GB.to_string(),
             seed: env_num("EMBERKV_KILL_SEED", time_seed()),
@@ -1582,6 +1588,7 @@ impl KillCfg {
             keys: 2000,
             bytes_per_round: 4 << 20,
             delay_ms: 5..=200,
+            wait_for_first_batch: false,
             shard_gb: RUN_GB.to_string(),
             ram_gb: ram,
             seed: env_num("EMBERKV_KILL_SEED", time_seed()),
@@ -1716,6 +1723,7 @@ fn write_load(
     stop: Arc<AtomicBool>,
     budget: usize,
     batch_size: usize,
+    mut first_batch: Option<(mpsc::Sender<Duration>, Instant)>,
 ) -> JoinHandle<Model> {
     thread::spawn(move || {
         let keys = model.confirmed.len() as u64;
@@ -1743,6 +1751,9 @@ fn write_load(
             }
             match pipe.finish() {
                 Ok(replies) => {
+                    let first = first_batch
+                        .take()
+                        .map(|(notify, started)| (notify, started.elapsed()));
                     for ((key, st), reply) in ops.into_iter().zip(replies) {
                         match reply.status {
                             Status::Ok => {
@@ -1753,6 +1764,9 @@ fn write_load(
                             Status::ErrShuttingDown => {}
                             other => panic!("a write was answered {other:?}"),
                         }
+                    }
+                    if let Some((notify, took)) = first {
+                        let _ = notify.send(took);
                     }
                 }
                 Err(_) => {
@@ -1992,6 +2006,8 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
         let mut rng = Rng(mix(seed ^ u64::from(round)));
         let delay = rng.below(cfg.delay_ms.end() - cfg.delay_ms.start() + 1) + cfg.delay_ms.start();
         let flag = Arc::new(AtomicBool::new(false));
+        let (notify, first_batch) = cfg.wait_for_first_batch.then(mpsc::channel).unzip();
+        let started = Instant::now();
         let writer = write_load(
             client,
             model,
@@ -1999,7 +2015,23 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
             flag.clone(),
             budget,
             batch_size,
+            notify.map(|notify| (notify, started)),
         );
+        if let Some(first_batch) = first_batch {
+            let took = first_batch
+                .recv_timeout(WAIT.saturating_sub(started.elapsed()))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "{ctx}: no first write batch answer within {WAIT:?} (waited {:?}, {e})",
+                        started.elapsed()
+                    );
+                });
+            assert!(
+                took <= WAIT,
+                "{ctx}: first write batch took {took:?}, limit {WAIT:?}"
+            );
+            println!("{ctx}: first write batch answered in {took:?}");
+        }
         let mut watch = CkptWatch::new(&server, nshards);
         // The same last STATS answer serves both counts: a checkpoint seen before the
         // delay may be over.
