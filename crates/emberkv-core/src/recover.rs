@@ -1280,13 +1280,14 @@ fn rest_of_block_is_zero(rest: &[u8], at: u32) -> bool {
     rest.iter().take(to_block_end).all(|&b| b == 0)
 }
 
-/// The image of a segment.
+/// Whether the read of the whole record of `slot` stays inside its segment.
 fn slot_read_fits(slot: Slot) -> bool {
     let addr = slot.addr();
     let (offset, len) = cold_range(addr, slot.span());
     offset + u64::from(len) <= ssd_offset(addr.seg(), SEG_SIZE)
 }
 
+/// The image of a segment.
 fn image_of(segs: &SegTab, seg: SegId) -> Option<&[u8]> {
     segs.meta(seg)?.image.as_ref().map(SegImage::bytes)
 }
