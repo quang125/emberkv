@@ -10,7 +10,9 @@ fails with a non-zero exit code and the reason.
 Tests: `crates/emberkv-bench/src/` (unit tests) and
 `crates/emberkv-bench/tests/scripts_review.rs` (the scripts against the stand-ins
 in `tests/fakes/`). Each was seen to fail with its fix taken out, except the
-positive controls.
+positive controls. Not shown that way: the refusal of `--record` with an
+embedded prefill (tested only with the fix in), and the locale settings and the
+computation of `behind_s` (no test of their own).
 
 ## BLOCKER
 
