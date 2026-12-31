@@ -43,7 +43,7 @@ The stage-7 scenarios (`cleaner` and `all`) are not added yet.
 Three simulation and build workflows run the same scripts as local development (decision D-29):
 
 - **CI** (`.github/workflows/ci.yml`): runs `scripts/check.sh` and `scripts/sim.sh quick` on every push and pull request.
-- **Nightly** (`.github/workflows/nightly.yml`): runs once a night on `main` with 2,000 seeds per scenario from a fresh seed range that no earlier night has used, across six shard scenarios (`durable-basic`, `cache-ram`, `cold-read`, `cache-ssd`, `burst`, `burst-fast`), plus `scripts/mutants.sh all`. (`ckpt` is the default for `sim.sh quick` and is not yet in the nightly matrix.)
+- **Nightly** (`.github/workflows/nightly.yml`): runs once a night on `main` with 2,000 seeds per scenario from a fresh seed range that no earlier night has used, across seven shard scenarios (`durable-basic`, `cache-ram`, `cold-read`, `cache-ssd`, `burst`, `burst-fast`, `ckpt`), plus `scripts/mutants.sh all`.
 - **Full simulation** (`.github/workflows/sim-full.yml`): started manually when closing a stage to split a large seed range across up to 20 runners.
 
 The kill tests cover process crashes only. Power loss is covered by the simulation until there is a machine to pull the plug on.
