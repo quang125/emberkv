@@ -15,8 +15,13 @@ emberkv puts both kinds in one process, with one index and one pool of RAM and S
 | RAM is full | Moves to the SSD if it is worth it, otherwise dropped | Only the RAM copy is dropped |
 | SSD is full | The oldest cache segment is dropped | The write is refused with an error |
 | After a crash | Empty | Every acknowledged write is there |
+| After a clean shutdown | Keeps what was already on the SSD | Keeps everything |
 
 The client chooses the class per command.
+
+## Current limit: no durable space reclamation yet
+
+The durable-class cleaner (stage 7) is not built yet. Cache space on the SSD is reclaimed by expiry and eviction, but overwritten and deleted durable records are not reclaimed yet. Until stage 7 is built, a store of durable data fills up and then refuses durable writes with `ERR_FULL`.
 
 ## Target workload
 
