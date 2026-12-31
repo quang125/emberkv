@@ -4,7 +4,8 @@
 //! `Client::connect` asks the base port for `nshards` and `hash_seed` with
 //! `HELLO`, then keeps one connection per shard (shard `i` listens on
 //! `port_base + i`). Every command hashes its key and goes to the shard the
-//! hash names. A [`Pipeline`] sends many requests before it reads any answer.
+//! hash names. A [`Pipeline`] sends many requests before it reads any answer, so
+//! the shards of one batch work at the same time.
 
 use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
@@ -227,21 +228,27 @@ impl Conn {
     /// each reply by `req_id`. Batches larger than `DIRECT_WRITE_MAX` write
     /// on a scoped thread concurrently with reading to prevent deadlock when
     /// socket buffers fill on both sides.
-    fn send_and_recv(
-        &mut self,
-        out: &[u8],
-        waiting: &mut BTreeMap<u32, usize>,
-        replies: &mut [Option<Reply>],
-    ) -> io::Result<()> {
-        self.send_and_recv_with(out, waiting, replies, spawn_pipeline_writer)
-    }
-
+    #[cfg(test)]
     fn send_and_recv_with(
         &mut self,
         out: &[u8],
         waiting: &mut BTreeMap<u32, usize>,
         replies: &mut [Option<Reply>],
         spawn_writer: WriterSpawner,
+    ) -> io::Result<()> {
+        self.exchange(out, waiting, replies, spawn_writer, &mut |_| {})
+    }
+
+    /// [`Conn::send_and_recv_with`] that also calls `on_reply` with the batch
+    /// position of each reply as soon as it has been read. `out` is empty when
+    /// the requests are on the wire already.
+    fn exchange(
+        &mut self,
+        out: &[u8],
+        waiting: &mut BTreeMap<u32, usize>,
+        replies: &mut [Option<Reply>],
+        spawn_writer: WriterSpawner,
+        on_reply: &mut dyn FnMut(usize),
     ) -> io::Result<()> {
         let mut read_all = |c: &mut Conn| -> io::Result<()> {
             while !waiting.is_empty() {
@@ -256,6 +263,7 @@ impl Conn {
                     status: resp.status,
                     payload: resp.payload,
                 });
+                on_reply(pos);
             }
             c.finish_exchange()
         };
@@ -572,7 +580,19 @@ impl Pipeline<'_> {
     /// Sends the whole batch, then reads every answer and matches it to its
     /// request by `req_id`. The replies come back in the order the requests
     /// were added, whatever order the shards answered in.
+    ///
+    /// The requests of every shard are written before any answer is read, so
+    /// the shards work at the same time (a shard whose share is larger than
+    /// 32 KiB is written when its turn to be read comes). After an error, any
+    /// request of the batch may or may not have been applied.
     pub fn finish(self) -> io::Result<Vec<Reply>> {
+        self.finish_with(|_| {})
+    }
+
+    /// [`Pipeline::finish`] that calls `on_reply` with the position of each
+    /// request as soon as its reply has been read. Replies are read shard by
+    /// shard, in the order of the shard ids.
+    pub fn finish_with(self, mut on_reply: impl FnMut(usize)) -> io::Result<Vec<Reply>> {
         if self.oversized {
             return Err(invalid_input("a request is larger than one frame"));
         }
@@ -596,11 +616,42 @@ impl Pipeline<'_> {
             }
         }
         let mut replies: Vec<Option<Reply>> = vec![None; queued.len()];
-        for (shard, (out, mut waiting)) in batches.into_iter().enumerate() {
-            if waiting.is_empty() {
+        let mut failed: Option<io::Error> = None;
+        let mut written = vec![false; batches.len()];
+        for (shard, (out, waiting)) in batches.iter().enumerate() {
+            if waiting.is_empty() || out.len() > DIRECT_WRITE_MAX {
                 continue;
             }
-            client.conns[shard].guarded(|c| c.send_and_recv(&out, &mut waiting, &mut replies))?;
+            match client.conns[shard].guarded(|c| c.stream.write_all(out)) {
+                Ok(()) => written[shard] = true,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        // After a failure, the shards already written are still read, so that
+        // the healthy ones stay usable; nothing more is sent.
+        for (shard, (out, mut waiting)) in batches.into_iter().enumerate() {
+            if waiting.is_empty() || (failed.is_some() && !written[shard]) {
+                continue;
+            }
+            let out: &[u8] = if written[shard] { &[] } else { &out };
+            let read = client.conns[shard].guarded(|c| {
+                c.exchange(
+                    out,
+                    &mut waiting,
+                    &mut replies,
+                    spawn_pipeline_writer,
+                    &mut on_reply,
+                )
+            });
+            if let Err(e) = read {
+                failed.get_or_insert(e);
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         replies
             .into_iter()
