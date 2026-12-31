@@ -159,7 +159,8 @@ fn check_ready_superblock(shard: &Shard, disk: &dyn DiskView) -> Result<(), Stri
         .into_iter()
         .filter(|&offset| disk.is_stable(offset, len))
         .filter_map(|offset| decode_superblock(&disk.read_at(offset, len)).ok())
-        .max_by_key(|sb| sb.sb_seq);
+        // On a tie copy A wins, as in `pick_superblock`.
+        .reduce(|a, b| if b.sb_seq > a.sb_seq { b } else { a });
     if !newest.as_ref().is_some_and(is_current) {
         return Err(format!(
             "INV-20: newest valid stable superblock is missing, clean or from another epoch (Ready epoch {})",
@@ -1861,6 +1862,25 @@ mod durable_tests {
         rig.disk.poke(offset, &bytes);
         assert_both(&rig, "INV-20");
         rig.disk.unsynced.extend([0, 1]);
+        assert_both(&rig, "INV-20");
+    }
+
+    #[test]
+    fn ready_checks_the_copy_recovery_selects_on_a_sequence_tie() {
+        let mut rig = D0Rig::new();
+        let mut sb = rig.shard.sb.clone().unwrap();
+        let mut dirty = [0; SB_SIZE as usize];
+        encode_superblock(&sb, &mut dirty);
+        sb.clean = true;
+        let mut clean = [0; SB_SIZE as usize];
+        encode_superblock(&sb, &mut clean);
+        rig.disk.poke(0, &clean);
+        rig.disk.poke(SB_SIZE, &dirty);
+        assert!(
+            crate::superblock::pick_superblock(&clean, &dirty)
+                .unwrap()
+                .clean
+        );
         assert_both(&rig, "INV-20");
     }
 
