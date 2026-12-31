@@ -24,6 +24,12 @@ const CKPT_SEG0: u64 = 24;
 /// Ids of the fake checkpoint's I/O: far from the toy's.
 const IO_BASE: u64 = 1 << 40;
 
+#[test]
+fn a_crash_can_preserve_the_clean_shutdown_image() {
+    let sc = scenario("ckpt").unwrap();
+    run_seed(&sc, 45).unwrap();
+}
+
 /// What a wrapped store does wrong, if anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Quirk {

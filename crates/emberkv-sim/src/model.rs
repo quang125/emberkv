@@ -141,7 +141,7 @@ struct PutRec {
     value_len: usize,
     value_crc: u32,
     deadline: Option<u32>,
-    /// Number of crashes before this PUT arrived.
+    /// Number of cold crashes before this PUT arrived.
     epoch: u64,
 }
 
@@ -174,6 +174,8 @@ struct Request {
 enum Restart {
     /// Section 6.2: the last restart was a crash.
     Crash,
+    /// Section 6.2: the stable disk after a crash permits a warm start.
+    WarmCrash,
     /// Section 6.3: the last restart was a clean shutdown (also before any restart).
     Clean,
 }
@@ -392,7 +394,7 @@ pub struct Model {
     cfg: ModelConfig,
     /// Arrival rank of the next request.
     next_order: u64,
-    /// Number of crashes so far.
+    /// Number of cold crashes so far.
     crashes: u64,
     restart: Restart,
     /// Requests waiting for a reply, by `req_no`.
@@ -602,6 +604,12 @@ impl Model {
         self.restart = Restart::Crash;
     }
 
+    /// D-36: a crash can leave a warm-start image on the stable disk.
+    pub(crate) fn on_warm_crash(&mut self) {
+        self.stop_waiting();
+        self.restart = Restart::WarmCrash;
+    }
+
     /// Clean shutdown and reopen: writes in flight become unknown and no reply
     /// is awaited any more (`docs/sim.md` section 6.3).
     pub fn on_clean_restart(&mut self) {
@@ -707,9 +715,12 @@ impl Model {
             },
             // Section 6.2: the table of 6.1, with INV-1 for a state older than
             // every candidate.
-            (When::Observe(Restart::Crash), Class::Durable) => {
+            (When::Observe(Restart::Crash | Restart::WarmCrash), Class::Durable) => {
                 self.judge_table(class, key, resp, now, Rule::new(all, Scope::Candidates, INV_1, false))
             }
+            (When::Observe(Restart::WarmCrash), Class::Cache) => self
+                .judge_table(class, key, resp, now, Rule::new(all, Scope::Candidates, INV_4, true))
+                .map_err(|v| violation(INV_4, format!("after a warm crash ({}: {})", v.inv, v.detail))),
             // Section 6.3: exactly the state of the model, the result of a
             // candidate. Any other result is INV-1.
             (When::Observe(Restart::Clean), Class::Durable) => self
@@ -818,7 +829,7 @@ impl Model {
                 put.req_no
             )
         };
-        // Row 2: a cache PUT from before the latest crash.
+        // Row 2: a cache PUT from before the latest cold crash.
         if put.class == Class::Cache && put.epoch < self.crashes {
             return Err(violation(
                 INV_4,
@@ -1285,6 +1296,26 @@ mod tests {
         assert_eq!(inv(s.get(Cache, K1, val(1))), "INV-4");
         // A value signed for another key is still INV-2 (first row of the table).
         assert_eq!(inv(s.get(Cache, K1, val(2))), "INV-2");
+    }
+
+    #[test]
+    fn warm_crash_only_accepts_cache_values_allowed_by_the_model() {
+        let mut s = Sim::new();
+        s.put_ok(Cache, K1, 1);
+        s.put_ok(Cache, K1, 2);
+        s.put_ok(Cache, K2, 3);
+        let delete = s.del(Cache, K2);
+        assert_eq!(s.reply(delete, Response::Ok), Ok(()));
+
+        s.m.on_warm_crash();
+        assert_eq!(inv(s.observe(Cache, K1, val(1))), "INV-4");
+        assert_eq!(inv(s.observe(Cache, K1, val(3))), "INV-4");
+        assert_eq!(inv(s.observe(Cache, K2, val(3))), "INV-4");
+        assert_eq!(s.observe(Cache, K1, val(2)), Ok(()));
+        assert_eq!(s.observe(Cache, K2, Response::NotFound), Ok(()));
+
+        s.m.on_crash();
+        assert_eq!(inv(s.observe(Cache, K1, val(2))), "INV-4");
     }
 
     // Table order: a pre-crash cache PUT that got an error code is INV-4, not INV-6.
