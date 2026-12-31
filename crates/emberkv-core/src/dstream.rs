@@ -166,6 +166,11 @@ impl Shard {
         self.copies.sources.insert(new.raw(), source);
     }
 
+    /// True while a `Write` of `seg`, or a `Sync` that covers it, is in flight.
+    pub(crate) fn copy_in_flight(&self, seg: SegId) -> bool {
+        self.copies.writing.contains_key(&seg) || self.copies.syncing.iter().any(|&(s, _)| s == seg)
+    }
+
     /// Closes the open segment of stream `idx` when no record fits in it any more,
     /// so that its image does not wait for the next record.
     fn close_if_full(&mut self, idx: usize, out: &mut Vec<Action>) {

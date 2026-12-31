@@ -348,7 +348,11 @@ impl Shard {
             has_closed_cache,
             dest_open_unused: DestOpenUnused { d1, d2 },
         };
-        select_segment_where(&self.segs, &input, |seg| self.ckpt_replay != Some(seg))
+        // Nor is a D1 or D2 segment with I/O of its own in flight: it stays
+        // `Sealed` until the disk has answered (INV-15).
+        select_segment_where(&self.segs, &input, |seg| {
+            self.ckpt_replay != Some(seg) && !self.copy_in_flight(seg)
+        })
     }
 }
 
@@ -1909,6 +1913,38 @@ mod shard_tests {
             let low_water = rig.shard.segs.low_water();
             rig.leave_free(low_water);
             assert_eq!(rig.shard.cleaner_select(), Some(seg));
+        }
+
+        #[test]
+        fn a_segment_of_copies_with_a_write_in_flight_is_no_candidate() {
+            let (mut rig, _) = abc();
+            let mut out = Vec::new();
+            while rig.shard.copies.writing.is_empty() {
+                let spec = RecordSpec {
+                    lsn: 1,
+                    epoch: rig.shard.epoch,
+                    expire_at: 0,
+                    class: Class::Durable,
+                    tombstone: false,
+                    home: None,
+                    key: b"copy",
+                    value: &[1; VAL_MAX],
+                };
+                assert!(rig
+                    .shard
+                    .append_copy(Stream::D1, &spec, rig.now, &mut out)
+                    .is_some());
+            }
+            rig.take_actions(out);
+            let full = *rig.shard.copies.writing.keys().next().expect("one");
+            let low_water = rig.shard.segs.low_water();
+            rig.leave_free(low_water);
+            let meta = rig.shard.segs.meta(full).expect("in use");
+            assert!(is_candidate(meta, rig.shard.ckpt_lsn));
+            assert_eq!(rig.shard.cleaner_select(), None);
+            // Once the `WriteDone` is in, the segment is read and swept.
+            rig.settle();
+            assert_eq!(state(&rig, full), SegState::PendingFree);
         }
 
         // Acceptance 7: one read brings a `total_len` of 0 for a live record.
