@@ -10,6 +10,7 @@
 - [Testing by simulation](testing.md)
 - [Bugs worth reading about](bugs.md)
 - [Measurements](measurements.md)
+- [Commands and client](usage.md)
 
 # The agent team
 
