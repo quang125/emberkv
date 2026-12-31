@@ -10,6 +10,7 @@ export LC_ALL
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ENV_SCRIPT="$ROOT/scripts/bench-env.sh"
 RUN_SCRIPT="$ROOT/scripts/bench-run.sh"
+H6_SCRIPT="$ROOT/scripts/bench-h6.sh"
 
 mkdir -p "$ROOT/target"
 TMP="$(mktemp -d "$ROOT/target/bench-scripts-test.XXXXXX")"
@@ -363,7 +364,7 @@ assert_no_destructive_invoked() {
 }
 
 echo "=== syntax checks ==="
-for s in "$ENV_SCRIPT" "$RUN_SCRIPT" "$ROOT/scripts/tests/bench-scripts.sh"; do
+for s in "$ENV_SCRIPT" "$RUN_SCRIPT" "$H6_SCRIPT" "$ROOT/scripts/tests/bench-scripts.sh"; do
     if bash -n "$s"; then
         pass "bash -n $(basename "$s")"
     else
@@ -371,7 +372,7 @@ for s in "$ENV_SCRIPT" "$RUN_SCRIPT" "$ROOT/scripts/tests/bench-scripts.sh"; do
     fi
 done
 if command -v shellcheck >/dev/null 2>&1; then
-    for s in "$ENV_SCRIPT" "$RUN_SCRIPT" "$ROOT/scripts/tests/bench-scripts.sh"; do
+    for s in "$ENV_SCRIPT" "$RUN_SCRIPT" "$H6_SCRIPT" "$ROOT/scripts/tests/bench-scripts.sh"; do
         if shellcheck "$s"; then
             pass "shellcheck $(basename "$s")"
         else
@@ -1378,6 +1379,199 @@ err="$(
 )" || rc=$?
 [[ "$rc" != 0 ]] && assert_contains "cgroup_busy refused" "cgroup already contains processes" "$err" ||
     fail "cgroup_busy should fail"
+
+echo "=== bench-h6.sh tests (T-9.4) ==="
+# Unit tests for H6 math helpers in a clean subshell.
+assert_eq "h6 compute_half_rate normal" "4200.50" "$(bash -c 'source "$1"; compute_half_rate 8401' _ "$H6_SCRIPT")"
+assert_eq "h6 compute_half_rate floor" "1.00" "$(bash -c 'source "$1"; compute_half_rate 0.5' _ "$H6_SCRIPT")"
+if bash -c 'source "$1"; compute_half_rate 0' _ "$H6_SCRIPT" >/dev/null 2>&1; then
+    fail "h6 compute_half_rate 0 should fail"
+else
+    pass "h6 compute_half_rate 0 rejected"
+fi
+assert_eq "h6 compute_h6_ratio normal" "1.500" "$(bash -c 'source "$1"; compute_h6_ratio 300 200' _ "$H6_SCRIPT")"
+if bash -c 'source "$1"; compute_h6_ratio 300 0' _ "$H6_SCRIPT" >/dev/null 2>&1; then
+    fail "h6 compute_h6_ratio zero denom should fail"
+else
+    pass "h6 compute_h6_ratio zero denom rejected"
+fi
+
+# CLI validation & dry-run
+H6D="$TMP/h6_cli"
+mkdir -p "$H6D"
+for bad_case in \
+    "missing_workdir:" \
+    "runs_lt_3_no_smoke:--work-dir $H6D/w --runs 2" \
+    "buffered_no_smoke:--work-dir $H6D/w --allow-buffered" \
+    "unaligned_block:--work-dir $H6D/w --fsync-block-size 5000" \
+    "bad_plp:--work-dir $H6D/w --plp maybe"; do
+    label="${bad_case%%:*}"
+    rest="${bad_case#*:}"
+    # shellcheck disable=SC2086
+    if "$H6_SCRIPT" $rest >/dev/null 2>&1; then
+        fail "h6 cli[$label] should exit 2"
+    else
+        assert_eq "h6 cli[$label] exit 2" "2" "$?"
+    fi
+done
+
+H6_DRY="$("$H6_SCRIPT" --work-dir "$H6D/work" --out-dir "$H6D/out" --plp yes)"
+assert_contains "h6 dry-run banner" "# dry-run: no commands will be executed" "$H6_DRY"
+assert_contains "h6 dry-run has fsync-floor both" "fsync-floor --file" "$H6_DRY"
+assert_contains "h6 dry-run has level 1" "--conns 1 --mode closed" "$H6_DRY"
+assert_contains "h6 dry-run has level 2" "--conns 64 --mode closed" "$H6_DRY"
+assert_contains "h6 dry-run has level 3 open" "--conns 64 --mode open" "$H6_DRY"
+if [[ -e "$H6D/work" || -e "$H6D/out" ]]; then
+    fail "h6 dry-run must not create directories"
+else
+    pass "h6 dry-run creates no directories"
+fi
+
+# Summarize synthetic bare-metal runs (verify H6 uses fallocate p99, not overwrite p99).
+H6S="$TMP/h6_summarize"
+mkdir -p "$H6S"
+cat >"$H6S/env.json" <<'EOF'
+{"virtualization": {"is_wsl": false, "is_vm": false}}
+EOF
+for r in 1 2 3; do
+    fa_p99=$((190 + r * 10))      # 200, 210, 220 -> median 210
+    ow_p99=$((90 + r * 10))       # 100, 110, 120 -> median 110
+    half_p99=$((300 + r * 15))    # 315, 330, 345 -> median 330 -> H6 = 330/210 = 1.571
+    cat >"$H6S/fsync-floor-run-$r.txt" <<EOF
+[params]
+command=fsync-floor
+mode=both
+iters=100000
+block_size=4096
+[result]
+mode=both
+iters=100000
+block_size=4096
+o_direct=true
+overwrite_p50_us=80.0
+overwrite_p99_us=${ow_p99}.0
+overwrite_p999_us=150.0
+fallocate_p50_us=150.0
+fallocate_p99_us=${fa_p99}.0
+fallocate_p999_us=280.0
+EOF
+    cat >"$H6S/put-c1-run-$r.txt" <<EOF
+[params]
+conns=1
+[result]
+ops_per_s=4500
+p50_us=200.0
+p99_us=260.0
+p999_us=310.0
+EOF
+    cat >"$H6S/put-c64-run-$r.txt" <<EOF
+[params]
+conns=64
+[result]
+ops_per_s=120000
+p50_us=450.0
+p99_us=600.0
+p999_us=800.0
+EOF
+    cat >"$H6S/put-half-run-$r.txt" <<EOF
+[params]
+conns=64
+mode=open
+rate=60000.00
+[result]
+ops_per_s=60000
+p50_us=240.0
+p99_us=${half_p99}.0
+p999_us=410.0
+EOF
+done
+
+H6_SUM_OUT="$("$H6_SCRIPT" --summarize "$H6S" --plp yes)"
+assert_contains "h6 summarize validity bare_metal_ready" "validity=bare_metal_ready" "$H6_SUM_OUT"
+assert_contains "h6 summarize uses fallocate ratio" "H6_ratio=1.571" "$H6_SUM_OUT"
+assert_contains "h6 summarize prints overwrite ref ratio" "H6_ratio_vs_overwrite=3.000" "$H6_SUM_OUT"
+assert_contains "h6 summarize records plp" "plp=yes" "$H6_SUM_OUT"
+python3 - "$H6S/h6-summary.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["runs"] == 3, d
+assert d["validity"] == "bare_metal_ready", d
+assert d["plp"] == "yes", d
+assert d["o_direct"] is True, d
+assert abs(d["h6_ratio"] - 1.571) < 1e-6, d
+assert abs(d["h6_ratio_vs_overwrite"] - 3.0) < 1e-6, d
+assert d["fsync_floor"]["fallocate"]["p99_us_median"] == 210, d
+assert d["fsync_floor"]["fallocate"]["p99_us_range"] == 20, d
+assert d["durable_put"]["half_max_open"]["p99_us_median"] == 330, d
+PY
+pass "h6 summarize JSON schema and median/range/ratio math"
+
+# WSL env.json forces diagnostic_only validity.
+cat >"$H6S/env.json" <<'EOF'
+{"virtualization": {"is_wsl": true, "is_vm": true}}
+EOF
+H6_WSL_OUT="$("$H6_SCRIPT" --summarize "$H6S" --plp unknown)"
+assert_contains "h6 summarize flags WSL as diagnostic_only" "validity=diagnostic_only" "$H6_WSL_OUT"
+assert_contains "h6 summarize records wsl_guest reason" "wsl_guest" "$H6_WSL_OUT"
+
+# Stubbed end-to-end --execute with embedded transport verifies half-rate handoff.
+H6E="$TMP/h6_stub_exec"
+mkdir -p "$H6E/bin" "$H6E/work" "$H6E/out"
+cat >"$H6E/bin/emberkv-server" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'server %s\n' "$*" >>"$(dirname "$0")/../invoked.log"
+STUB
+cat >"$H6E/bin/emberkv-bench" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'bench %s\n' "$*" >>"$(dirname "$0")/../invoked.log"
+sub="$1"; shift
+out_file="" conns="" mode="" rate="" iters="" block_size=""
+while (($# > 0)); do
+    case "$1" in
+    --out) out_file="$2"; shift 2 ;;
+    --conns) conns="$2"; shift 2 ;;
+    --mode) mode="$2"; shift 2 ;;
+    --rate) rate="$2"; shift 2 ;;
+    --iters) iters="$2"; shift 2 ;;
+    --block-size) block_size="$2"; shift 2 ;;
+    --allow-buffered|--embedded|--no-prefill|--keep-file) shift ;;
+    *) shift 2 ;;
+    esac
+done
+if [[ "$sub" == fsync-floor ]]; then
+    body=$'[params]\ncommand=fsync-floor\n[result]\nmode=both\niters='"$iters"$'\nblock_size='"$block_size"$'\no_direct=true\noverwrite_p50_us=90.0\noverwrite_p99_us=120.0\noverwrite_p999_us=150.0\nfallocate_p50_us=160.0\nfallocate_p99_us=200.0\nfallocate_p999_us=250.0'
+    [[ -n "$out_file" ]] && printf '%s\n' "$body" >"$out_file"
+    printf '%s\n' "$body"
+elif [[ "$sub" == mix ]]; then
+    if [[ "$mode" == open ]]; then
+        ops="$rate"; p99="300.0"
+    elif [[ "$conns" == 1 ]]; then
+        ops="4000"; p99="220.0"
+    else
+        ops="40000"; p99="520.0"
+    fi
+    body=$'[params]\nconns='"$conns"$'\nmode='"$mode"$'\nrate='"$rate"$'\n[result]\nops_per_s='"$ops"$'\np50_us=180.0\np99_us='"$p99"$'\np999_us=400.0'
+    [[ -n "$out_file" ]] && printf '%s\n' "$body" >"$out_file"
+    printf 'ops_per_s=%s\np50_us=180.0\np99_us=%s\np999_us=400.0\n' "$ops" "$p99"
+fi
+STUB
+chmod +x "$H6E/bin/emberkv-server" "$H6E/bin/emberkv-bench"
+
+H6_EXEC_OUT="$("$H6_SCRIPT" \
+    --work-dir "$H6E/work" \
+    --out-dir "$H6E/out" \
+    --bin-dir "$H6E/bin" \
+    --transport embedded \
+    --runs 3 \
+    --warmup-seconds 0 \
+    --seconds 1 \
+    --plp no \
+    --execute)"
+assert_contains "h6 stub exec computes H6_ratio 1.500" "H6_ratio=1.500" "$H6_EXEC_OUT"
+assert_contains "h6 stub exec passes half max rate 20000.00" "--mode open --zipf 0 --rate 20000.00" "$(cat "$H6E/invoked.log")"
+assert_contains "h6 stub exec records plp=no" "plp=no" "$H6_EXEC_OUT"
 
 echo "=== results: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 ((FAIL_COUNT == 0))

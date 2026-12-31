@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod embedded;
+pub mod fsync_floor;
 pub mod hist;
 pub mod report;
 pub mod trace;
@@ -28,12 +29,12 @@ use emberkv_client::Client;
 use emberkv_hash::{Class, KEY_MAX, VAL_MAX};
 use emberkv_proto::Status;
 
-// Keep the workspace edges fixed by docs/architecture.md section 3 until
-// `fsync-floor` (T-9.4) uses `AlignedBuf` directly.
-use emberkv_buf as _;
 use emberkv_proto as _;
 
 use crate::embedded::{EmbeddedCfg, EmbeddedSession, EmbeddedStore, DEFAULT_RAM_GB_PER_SHARD};
+use crate::fsync_floor::{
+    run_fsync_floor, FloorMode, FsyncFloorCfg, DEFAULT_BLOCK_SIZE, DEFAULT_ITERS,
+};
 use crate::hist::Histogram;
 use crate::report::{collect_tcp_stats, format_hit_rate, RunReport, StatsSnapshot};
 use crate::trace::{replay_trace, TraceCfg, DEFAULT_MAX_SECONDS, DEFAULT_SPEED};
@@ -66,7 +67,10 @@ pub const USAGE: &str = "usage:
                      [--mode closed|open] [--rate <ops/s>]
                      [--seed <u64>] [--out <path>]
   emberkv-bench trace --file <path> --port <base port> [--host <host>]
-                      [--speed <factor, default 1.0>] [--max-seconds <s, default 86400; 0=all>]";
+                      [--speed <factor, default 1.0>] [--max-seconds <s, default 86400; 0=all>]
+  emberkv-bench fsync-floor --file <path> [--mode both|fallocate|overwrite, default both]
+                            [--iters <n, default 100000>] [--block-size <bytes, default 4096>]
+                            [--allow-buffered] [--keep-file] [--out <path>]";
 
 /// Default host.
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -184,6 +188,11 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError> {
                     ("err_full", s.err_full.to_string()),
                 ],
             )
+        }
+        "fsync-floor" => {
+            let cfg = parse_fsync_floor_cfg(rest)?;
+            let r = run_fsync_floor(&cfg)?;
+            write_lines(out, &r.lines())
         }
         other => usage(format!("unknown command `{other}`")),
     }
@@ -493,6 +502,37 @@ fn parse_trace_cfg(args: &[String]) -> Result<TraceCfg, BenchError> {
         speed,
         max_seconds,
     })
+}
+
+fn parse_fsync_floor_cfg(args: &[String]) -> Result<FsyncFloorCfg, BenchError> {
+    let flags = Flags::parse(
+        args,
+        &["file", "mode", "iters", "block-size", "out"],
+        &["allow-buffered", "keep-file"],
+    )?;
+    let file_text = flags
+        .text("file")
+        .ok_or_else(|| BenchError::Usage("missing --file".into()))?;
+    if file_text.is_empty() {
+        return usage("--file must not be empty");
+    }
+    let mode = match flags.text("mode") {
+        Some(m) => FloorMode::parse(m).map_err(BenchError::Usage)?,
+        None => FloorMode::Both,
+    };
+    let iters: u64 = flags.optional("iters")?.unwrap_or(DEFAULT_ITERS);
+    let block_size: usize = flags.optional("block-size")?.unwrap_or(DEFAULT_BLOCK_SIZE);
+    let cfg = FsyncFloorCfg {
+        file: PathBuf::from(file_text),
+        mode,
+        iters,
+        block_size,
+        allow_buffered: flags.flag("allow-buffered"),
+        keep_file: flags.flag("keep-file"),
+        out_path: flags.text("out").map(PathBuf::from),
+    };
+    crate::fsync_floor::validate_cfg(&cfg)?;
+    Ok(cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -2837,5 +2877,72 @@ mod tests {
         assert!(execute_run(&spec).is_ok(), "control: nothing is damaged");
         let err = execute_run_with(&spec, &|s| erase_all(&spec, s)).expect_err("must fail");
         assert!(err.to_string().contains("cache GET miss"), "{err:?}");
+    }
+
+    #[test]
+    fn fsync_floor_cli_parses_defaults_and_rejects_bad_flags() {
+        let cfg = parse_fsync_floor_cfg(&args(&["--file", "probe.bin"])).expect("defaults");
+        assert_eq!(cfg.file, PathBuf::from("probe.bin"));
+        assert_eq!(cfg.mode, FloorMode::Both);
+        assert_eq!(cfg.iters, DEFAULT_ITERS);
+        assert_eq!(cfg.block_size, DEFAULT_BLOCK_SIZE);
+        assert!(!cfg.allow_buffered);
+        assert!(!cfg.keep_file);
+        assert!(cfg.out_path.is_none());
+
+        for bad in [
+            vec![],
+            vec!["--file", ""],
+            vec!["--file", "x", "--mode", "bogus"],
+            vec!["--file", "x", "--iters", "0"],
+            vec!["--file", "x", "--block-size", "100"],
+            vec!["--file", "x", "--unknown", "1"],
+        ] {
+            let err = parse_fsync_floor_cfg(&args(&bad)).expect_err("must reject");
+            assert!(matches!(err, BenchError::Usage(_)), "{bad:?} -> {err:?}");
+        }
+    }
+
+    #[test]
+    fn run_dispatches_fsync_floor_and_prints_percentiles() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("emberkv-bench-run-floor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join("probe.bin");
+        let file_s = file.to_string_lossy().into_owned();
+
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "fsync-floor",
+                "--file",
+                &file_s,
+                "--mode",
+                "both",
+                "--iters",
+                "8",
+                "--allow-buffered",
+            ]),
+            &mut out,
+        )
+        .expect("run fsync-floor");
+        let text = String::from_utf8(out).expect("utf8");
+        for key in [
+            "mode=both",
+            "iters=8",
+            "block_size=4096",
+            "overwrite_p50_us=",
+            "overwrite_p99_us=",
+            "overwrite_p999_us=",
+            "fallocate_p50_us=",
+            "fallocate_p99_us=",
+            "fallocate_p999_us=",
+        ] {
+            assert!(text.contains(key), "missing {key} in:\n{text}");
+        }
+        assert!(!file.exists(), "temp probe file should be removed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
