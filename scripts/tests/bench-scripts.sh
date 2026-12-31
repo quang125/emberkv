@@ -60,7 +60,7 @@ assert_not_contains() {
 make_stub_env() {
     local sub="$1"
     local d="$TMP/$sub"
-    mkdir -p "$d/proc/self/ns" "$d/proc/1/ns" "$d/proc/1/fd" "$d/sys/dev/block" "$d/sys/fs/cgroup" "$d/mnt"
+    mkdir -p "$d/proc/self/ns" "$d/proc/1/ns" "$d/proc/1/fd" "$d/proc/1/map_files" "$d/sys/dev/block" "$d/sys/fs/cgroup" "$d/mnt"
     mkdir -p "$d/bin" "$d/proc/sys/kernel" "$d/sys/block/nvme0n1/device" \
         "$d/sys/block/nvme0n1/holders" "$d/sys/block/nvme0n1/nvme0n1p1/holders" \
         "$d/sys/devices/system/cpu/cpu0/cpufreq" "$d/dev" "$d/cg" "$d/log"
@@ -128,6 +128,20 @@ EOF
 set -eu
 dir="$(cd -- "${0%/*}/.." && pwd)"
 cmd="${0##*/}"
+# A signature probe changes nothing: it is logged apart from destructive calls.
+if [[ "$cmd" == wipefs && " $* " == *" --no-act "* ]]; then
+    printf '%s\n' "$*" >>"$dir/log/probe.log"
+    if [[ "${STUB_PROBE_FAIL:-0}" == 1 ]]; then
+        echo "wipefs: error: probing failed" >&2
+        exit 1
+    fi
+    if [[ -f "$dir/log/signatures" ]]; then /usr/bin/cat "$dir/log/signatures"; fi
+    if [[ -f "$dir/log/disk_has_ext4" ]]; then
+        uuid="$(/usr/bin/cat "$dir/log/disk_has_ext4")"
+        printf 'ext4 0x438 %s\n' "${uuid:-0000-old}"
+    fi
+    exit 0
+fi
 printf '%s %s\n' "$cmd" "$*" >>"$dir/log/invoked.log"
 if [[ "${STUB_LOG_ENV:-0}" == 1 ]]; then
     /usr/bin/env >"$dir/log/${cmd}.env"
@@ -140,6 +154,13 @@ case "$cmd" in
             fi
         done
         printf '0\n' >"$dir/cg/memory.swap.max"
+        : >"$dir/cg/cgroup.procs"
+        for arg in "$@"; do
+            if [[ "$arg" == --unit=* ]]; then
+                printf '0::/%s.scope\n' "${arg#--unit=}" >"$dir/proc/self/cgroup"
+                ln -sfn "$dir/cg" "$dir/sys/fs/cgroup/${arg#--unit=}.scope"
+            fi
+        done
         while [[ "$1" != -- ]]; do shift; done
         shift
         exec "$@" ;;
@@ -147,24 +168,39 @@ case "$cmd" in
         point="${!#}"
         point="${point//\\/\\134}"
         point="${point// /\\040}"
-        printf '99 1 259:0 / %s rw - ext4 /dev/nvme0n1 rw\n' "$point" >>"$dir/proc/self/mountinfo" ;;
+        printf '99 1 %s / %s rw - ext4 /dev/nvme0n1 rw\n' "${STUB_MOUNT_DEV:-259:0}" "$point" >>"$dir/proc/self/mountinfo"
+        if [[ -n "${STUB_SIGNAL_IN_MOUNT:-}" ]]; then
+            kill "-$STUB_SIGNAL_IN_MOUNT" "$PPID"
+        fi ;;
     umount)
         if [[ "${STUB_UMOUNT_FAIL:-0}" == 1 ]]; then
             echo "umount: target is busy" >&2
             exit 1
         fi
+        # Like the real one, fail while a recorded process still uses the mount.
+        if [[ -f "$dir/log/holders" ]]; then
+            while read -r holder; do
+                if [[ -r "/proc/$holder/stat" ]] && ! grep -q ') [ZX] ' "/proc/$holder/stat"; then
+                    echo "umount: target is busy" >&2
+                    exit 1
+                fi
+            done <"$dir/log/holders"
+        fi
         sed -i '/^99 /d' "$dir/proc/self/mountinfo" ;;
     wipefs)
-        rm -f "$dir/log/disk_has_ext4" ;;
+        rm -f "$dir/log/disk_has_ext4" "$dir/log/signatures" ;;
     mkfs.ext4)
         if [[ -e "$dir/log/disk_has_ext4" && " $* " != *" -F "* ]]; then
             echo "mke2fs: contains a ext4 file system; refusing without -F" >&2
             exit 1
         fi
-        : >"$dir/log/disk_has_ext4" ;;
+        printf 'uuid-%s\n' "$RANDOM" >"$dir/log/disk_has_ext4" ;;
     blkdiscard)
         if [[ "${STUB_NON_RZAT:-0}" != 1 ]]; then
-            rm -f "$dir/log/disk_has_ext4"
+            rm -f "$dir/log/disk_has_ext4" "$dir/log/signatures"
+        fi
+        if [[ -n "${STUB_SIGNATURE_AFTER_DISCARD:-}" ]]; then
+            printf '%s\n' "$STUB_SIGNATURE_AFTER_DISCARD" >"$dir/log/signatures"
         fi
         if [[ "${STUB_RETARGET_AFTER_DISCARD:-0}" == 1 ]]; then
             ln -sfn ./nvme1n1 "$dir/dev/by-id"
@@ -197,8 +233,15 @@ fi
 STUB
     chmod +x "$d/bin/sync"
 
+    ln -s /usr/bin/setsid "$d/bin/setsid"
+    ln -s /usr/bin/sleep "$d/bin/sleep"
+
     cat >"$d/bin/python3" <<'STUB'
 #!/bin/bash
+if [[ "$*" == *"signature-read-check"* ]]; then
+    [[ "${STUB_READ_FAIL:-0}" == 1 ]] && exit 1
+    exit 0
+fi
 if [[ "$*" == *"O_EXCL"* ]]; then
     [[ "${STUB_OEXCL_BUSY:-0}" == 1 ]] && exit 1
     exit 0
@@ -226,19 +269,25 @@ case "${1:-} ${2:-}" in
             *) exit 1 ;;
         esac ;;
     '-Lc %Hd:%Ld %F:%Hr:%Lr')
-        if [[ "$arg" == */proc/*/fd/* && -L "$arg" ]]; then
-            arg="$(/usr/bin/readlink -- "$arg")"
-        fi
-        case "$arg" in
-            /dev/sda2) echo '0:9 block special file:8:2' ;;
-            /dev/nvme0n1|*/dev/nvme0n1) echo '0:9 block special file:259:0' ;;
-            /dev/nvme0n1p1|*/dev/nvme0n1p1) echo '0:9 block special file:259:1' ;;
-            /dev/dm-0|*/dev/dm-0) echo '0:9 block special file:253:0' ;;
-            */swapfile|*/loopfile) echo '259:1 regular file:0:0' ;;
-            */char_same_id) echo '0:9 character special file:259:0' ;;
-            */benign*) echo '8:1 regular file:0:0' ;;
-            *) exit 1 ;;
-        esac ;;
+        shift 2
+        if [[ "${1:-}" == -- ]]; then shift; fi
+        rc=0
+        for arg in "$@"; do
+            if [[ ( "$arg" == */proc/*/fd/* || "$arg" == */proc/*/map_files/* ) && -L "$arg" ]]; then
+                arg="$(/usr/bin/readlink -- "$arg")"
+            fi
+            case "$arg" in
+                /dev/sda2) echo '0:9 block special file:8:2' ;;
+                /dev/nvme0n1|*/dev/nvme0n1) echo '0:9 block special file:259:0' ;;
+                /dev/nvme0n1p1|*/dev/nvme0n1p1) echo '0:9 block special file:259:1' ;;
+                /dev/dm-0|*/dev/dm-0) echo '0:9 block special file:253:0' ;;
+                */swapfile|*/loopfile) echo '259:1 regular file:0:0' ;;
+                */char_same_id) echo '0:9 character special file:259:0' ;;
+                */benign*) echo '8:1 regular file:0:0' ;;
+                *) rc=1 ;;
+            esac
+        done
+        exit "$rc" ;;
     '-Lc %d:%i')
         case "$arg" in
             */proc/*/fd/*) echo '17:100' ;;
@@ -800,7 +849,7 @@ assert_eq "e2e cleanup restores memory.max" "max" "$(cat "$EX/cg/memory.max")"
 assert_eq "e2e cleanup restores memory.swap.max" "max" "$(cat "$EX/cg/memory.swap.max")"
 assert_not_contains "e2e cleanup unmounts prepared mount" "$EX/mnt" "$(cat "$EX/proc/self/mountinfo")"
 assert_contains "e2e wipe ran blkdiscard" "blkdiscard -- $EX/proc/" "$(cat "$EX/log/invoked.log")"
-assert_contains "e2e wipe ran mkfs.ext4" "mkfs.ext4 -- $EX/proc/" "$(cat "$EX/log/invoked.log")"
+assert_contains "e2e wipe ran mkfs.ext4" "mkfs.ext4 -E lazy_itable_init=0,lazy_journal_init=0 -- $EX/proc/" "$(cat "$EX/log/invoked.log")"
 assert_contains "e2e wipe ran mount" "mount -i -c -t ext4 -o noatime -- $EX/proc/" "$(cat "$EX/log/invoked.log")"
 assert_contains "e2e umount between runs" "umount -i -c -- $EX/mnt" "$(cat "$EX/log/invoked.log")"
 [[ ! -e "$EX/log/path-spoof" ]] && pass "wipe tools ignore PATH" || fail "wipe tools ignore PATH"
@@ -1590,6 +1639,281 @@ for idx in 1 2 3; do
     assert_eq "bench_run_index warmup file $idx lines" "3" "$(grep -cx "warm:$idx" "$RI/out/warm-run-${idx}.txt" 2>/dev/null || echo 0)"
     assert_eq "bench_run_index measure file $idx" "meas:$idx" "$(cat "$RI/out/meas-run-${idx}.txt" 2>/dev/null || true)"
 done
+
+echo "=== review T-9.2-3 tests ==="
+
+# One wipe run on a clean fake disk; extra arguments override the defaults.
+# SIG_WRAP restores the default SIGINT action however the suite was started.
+SIG_WRAP=(python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])')
+wipe_args() {
+    local d="$1"
+    WIPE_ARGS=(--name t --drive "$d/dev/nvme0n1" --mem-limit 1G --cgroup-mode dir --cgroup-dir "$d/cg"
+        --runs 3 --wipe "$d/dev/nvme0n1" --i-know-this-erases "$d/dev/nvme0n1" --mount-point "$d/mnt"
+        --out-dir "$d/out" --load-cmd true --warmup-cmd "echo ops_per_s=100"
+        --measure-cmd "echo ops_per_s=100" --execute)
+}
+wipe_run() {
+    local d="$1"
+    shift
+    wipe_args "$d"
+    rc=0
+    err="$(PATH="$d/bin:$PATH" "${SIG_WRAP[@]}" "$d/bench-run" "${WIPE_ARGS[@]}" "$@" 2>&1)" || rc=$?
+}
+assert_refused() {
+    local name="$1" needle="$2" d="$3"
+    [[ "$rc" != 0 ]] && pass "$name exits non-zero" || fail "$name exits non-zero"
+    assert_contains "$name message" "$needle" "$err"
+    assert_no_destructive_invoked "$name" "$d"
+}
+
+# Blocker 1: on-disk signatures are probed before anything destructive.
+for mode in blkdiscard mkfs both; do
+    d="$(make_clean_wipe_env "sig_$mode")"
+    printf 'zfs_member 0x3f000 1234567\n' >"$d/log/signatures"
+    wipe_run "$d" --prepare-mode "$mode"
+    assert_refused "signature_refused_$mode" "carries on-disk signatures: zfs_member" "$d"
+    assert_contains "signature_refused_$mode probes the opened device" "-- $d/proc/" "$(cat "$d/log/probe.log" 2>/dev/null || true)"
+done
+
+d="$(make_clean_wipe_env sig_wrong_name)"
+printf 'linux_raid_member 0x1000 aa-bb\n' >"$d/log/signatures"
+wipe_run "$d" --erase-signature ext4
+assert_refused erase_signature_wrong_name "does not match the signatures found: linux_raid_member" "$d"
+
+d="$(make_clean_wipe_env sig_partial)"
+printf 'gpt 0x200\ngpt 0x3fffe00\nPMBR 0x1fe\n' >"$d/log/signatures"
+wipe_run "$d" --erase-signature gpt
+assert_refused erase_signature_partial_list "does not match the signatures found: PMBR,gpt" "$d"
+wipe_run "$d" --erase-signature gpt,PMBR
+assert_eq "erase_signature naming every type wipes" "0" "$rc"
+assert_contains "erase_signature ran blkdiscard" "blkdiscard -- " "$(cat "$d/log/invoked.log" 2>/dev/null || true)"
+
+d="$(make_clean_wipe_env sig_blind)"
+wipe_run "$d" --erase-signature ext4
+assert_refused erase_signature_on_blank_disk "but no signature was found" "$d"
+
+d="$(make_clean_wipe_env sig_probe_fail)"
+STUB_PROBE_FAIL=1 wipe_run "$d"
+assert_refused signature_probe_failure "signature probe failed" "$d"
+STUB_READ_FAIL=1 wipe_run "$d"
+assert_refused signature_unreadable_device "cannot read both ends" "$d"
+printf 'something unexpected here\n' >"$d/log/signatures"
+wipe_run "$d"
+assert_refused signature_probe_garbage "unexpected output" "$d"
+rm -f "$d/log/signatures" "$d/bin/wipefs"
+wipe_run "$d"
+assert_refused signature_probe_missing "signature probe failed" "$d"
+
+d="$(make_clean_wipe_env sig_appears)"
+STUB_SIGNATURE_AFTER_DISCARD='LVM2_member 0x218 abc-def' wipe_run "$d"
+[[ "$rc" != 0 ]] && pass "signature after discard exits non-zero" || fail "signature after discard exits non-zero"
+assert_contains "signature after discard message" "unexpected LVM2_member signature" "$err"
+assert_not_contains "signature after discard skips wipefs -a" "wipefs -a" "$(cat "$d/log/invoked.log")"
+assert_not_contains "signature after discard skips mkfs" "mkfs.ext4" "$(cat "$d/log/invoked.log")"
+
+d="$(make_clean_wipe_env sig_between_runs)"
+wipe_run "$d" --prepare-mode mkfs \
+    --load-cmd "printf 'ext4 0x438 foreign-uuid\n' >'$d/log/signatures'"
+[[ "$rc" != 0 ]] && pass "foreign file system between runs exits non-zero" || fail "foreign file system between runs exits non-zero"
+assert_contains "foreign file system between runs message" "unexpected ext4 signature" "$err"
+assert_eq "foreign file system between runs is not erased" "1" "$(grep -c '^mkfs\.ext4 ' "$d/log/invoked.log")"
+
+d="$(make_clean_wipe_env sig_second_campaign)"
+wipe_run "$d" --prepare-mode mkfs
+assert_eq "first mkfs campaign succeeds" "0" "$rc"
+wipe_run "$d" --prepare-mode mkfs
+[[ "$rc" != 0 ]] && assert_contains "second campaign asks for the signature" "add --erase-signature ext4" "$err" ||
+    fail "second campaign without --erase-signature should be refused"
+wipe_run "$d" --prepare-mode mkfs --erase-signature ext4
+assert_eq "second mkfs campaign succeeds with --erase-signature ext4" "0" "$rc"
+
+rc=0
+err="$("$RUN_SCRIPT" "${BASE_ARGS[@]}" --erase-signature ext4 2>&1)" || rc=$?
+assert_eq "erase_signature without --wipe is a usage error" "2" "$rc"
+
+head -c 4096 /dev/zero >"$TMP/readable-device"
+: >"$TMP/empty-device"
+if /usr/bin/python3 -I -S -c "$READ_CHECK_PY" "$TMP/readable-device" &&
+    ! /usr/bin/python3 -I -S -c "$READ_CHECK_PY" "$TMP/empty-device"; then
+    pass "read check accepts a readable device and rejects an empty one"
+else
+    fail "read check accepts a readable device and rejects an empty one"
+fi
+
+# Blocker 2: the whole workload stops before cleanup; a signal in mount unmounts.
+pid_running() {
+    local line
+    { IFS= read -r line <"/proc/$1/stat"; } 2>/dev/null || return 1
+    [[ "${line##*) }" != [ZX]' '* ]]
+}
+# Check that the recorded workload processes are gone, then stop any left over.
+assert_holders_stopped() {
+    local name="$1" d="$2" pid left=0 count=0
+    while read -r pid; do
+        count=$((count + 1))
+        if pid_running "$pid"; then
+            left=1
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+    done <"$d/log/holders"
+    ((count > 0 && !left)) && pass "$name stops every workload process" || fail "$name stops every workload process"
+}
+assert_machine_restored() {
+    local name="$1" d="$2"
+    assert_not_contains "$name unmounts" "$d/mnt" "$(cat "$d/proc/self/mountinfo")"
+    assert_eq "$name restores memory.max" "max" "$(cat "$d/cg/memory.max")"
+}
+signal_run() {
+    local d="$1" sig="$2" bg_pid waited=0
+    shift 2
+    wipe_args "$d"
+    PATH="$d/bin:$PATH" "${SIG_WRAP[@]}" "$d/bench-run" "${WIPE_ARGS[@]}" "$@" >"$d/log/out" 2>&1 &
+    bg_pid=$!
+    while [[ ! -e "$d/log/started" ]] && ((waited < 100)); do
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    kill "-$sig" "$bg_pid" 2>/dev/null || true
+    rc=0
+    wait "$bg_pid" || rc=$?
+}
+grandchild_load() {
+    printf '%s' "sleep 20 & echo \$! >'$1/log/holders'; touch '$1/log/started'; wait"
+}
+escapee_load() {
+    printf '%s' "setsid sleep 20 >/dev/null 2>&1 & echo \$! >'$1/log/holders'; cat '$1/log/holders' >>'$1/cg/cgroup.procs'; touch '$1/log/started'; wait"
+}
+
+for sig in TERM INT HUP; do
+    d="$(make_clean_wipe_env "grandchild_$sig")"
+    signal_run "$d" "$sig" --load-cmd "$(grandchild_load "$d")"
+    [[ "$rc" != 0 ]] && pass "grandchild_$sig exits non-zero" || fail "grandchild_$sig exits non-zero"
+    assert_holders_stopped "grandchild_$sig" "$d"
+    assert_machine_restored "grandchild_$sig" "$d"
+done
+
+d="$(make_clean_wipe_env grandchild_systemd)"
+signal_run "$d" TERM --cgroup-mode systemd --load-cmd "$(grandchild_load "$d")"
+assert_eq "grandchild_systemd exit status" "143" "$rc"
+assert_holders_stopped grandchild_systemd "$d"
+assert_not_contains "grandchild_systemd unmounts" "$d/mnt" "$(cat "$d/proc/self/mountinfo")"
+
+for cg_mode in dir systemd; do
+    d="$(make_clean_wipe_env "escapee_$cg_mode")"
+    signal_run "$d" TERM --cgroup-mode "$cg_mode" --load-cmd "$(escapee_load "$d")"
+    assert_eq "escapee_$cg_mode exit status" "143" "$rc"
+    assert_holders_stopped "escapee_$cg_mode (left the process group)" "$d"
+    assert_not_contains "escapee_$cg_mode unmounts" "$d/mnt" "$(cat "$d/proc/self/mountinfo")"
+done
+
+d="$(make_clean_wipe_env ignores_term)"
+sed -i 's/^readonly STOP_TERM_TENTHS=100$/readonly STOP_TERM_TENTHS=5/' "$d/bench-run"
+signal_run "$d" TERM --load-cmd "trap '' TERM; $(grandchild_load "$d")"
+assert_holders_stopped "ignores_term (needs SIGKILL)" "$d"
+assert_machine_restored ignores_term "$d"
+
+d="$(make_clean_wipe_env leftover_after_run)"
+wipe_run "$d" --load-cmd "sleep 20 >/dev/null 2>&1 & echo \$! >>'$d/log/holders'"
+assert_eq "leftover background process does not break the next run" "0" "$rc"
+assert_holders_stopped leftover_after_run "$d"
+
+d="$(make_clean_wipe_env unstoppable)"
+sed -i -e 's/^readonly STOP_TERM_TENTHS=100$/readonly STOP_TERM_TENTHS=3/' \
+    -e 's/^readonly STOP_KILL_TENTHS=100$/readonly STOP_KILL_TENTHS=3/' "$d/bench-run"
+# PID 1 is never signalled, so it stands for a process that will not stop.
+wipe_run "$d" --load-cmd "echo 1 >>'$d/cg/cgroup.procs'"
+[[ "$rc" != 0 ]] && pass "unstoppable workload exits non-zero" || fail "unstoppable workload exits non-zero"
+assert_contains "unstoppable workload message" "cannot confirm that the workload stopped" "$err"
+assert_eq "unstoppable workload prevents the next run" "1" "$(grep -c '^blkdiscard ' "$d/log/invoked.log")"
+
+for sig in TERM INT; do
+    d="$(make_clean_wipe_env "signal_in_mount_$sig")"
+    STUB_SIGNAL_IN_MOUNT="$sig" wipe_run "$d" --load-cmd "touch '$d/log/loaded'"
+    [[ "$rc" != 0 ]] && pass "signal_in_mount_$sig exits non-zero" || fail "signal_in_mount_$sig exits non-zero"
+    assert_contains "signal_in_mount_$sig mounted first" "mount -i -c " "$(cat "$d/log/invoked.log")"
+    assert_machine_restored "signal_in_mount_$sig" "$d"
+    [[ ! -e "$d/log/loaded" ]] && pass "signal_in_mount_$sig runs no load" || fail "signal_in_mount_$sig runs no load"
+done
+
+d="$(make_clean_wipe_env signal_in_mount_foreign)"
+STUB_SIGNAL_IN_MOUNT=TERM STUB_MOUNT_DEV=8:9 wipe_run "$d"
+assert_contains "unrecognized mount is reported" "not recognized as the new mount" "$err"
+assert_not_contains "unrecognized mount is not unmounted" "umount " "$(cat "$d/log/invoked.log")"
+
+# Should fix 3: zombies, mappings without a descriptor.
+d="$(make_clean_wipe_env zombie)"
+mkdir -p "$d/proc/99/fd" "$d/proc/99/task/99"
+printf '99 (defunct) Z 1 1 1 0 -1 4194304 0 0\n' >"$d/proc/99/task/99/stat"
+chmod 000 "$d/proc/99/fd"
+wipe_run "$d" --prepare-mode blkdiscard
+assert_eq "zombie process does not block a wipe" "0" "$rc"
+rm -f "$d/log/invoked.log" "$d/log/disk_has_ext4"
+mkdir -p "$d/proc/99/task/100/ns"
+ln "$d/proc/self/ns/mnt" "$d/proc/99/task/100/ns/mnt"
+printf '100 (worker) S 1 1 1 0 -1 4194304 0 0\n' >"$d/proc/99/task/100/stat"
+wipe_run "$d" --prepare-mode blkdiscard
+assert_refused zombie_leader_with_live_thread "cannot inspect open file descriptors" "$d"
+chmod 700 "$d/proc/99/fd"
+
+d="$(make_clean_wipe_env mapped_device)"
+mkdir -p "$d/proc/79/fd" "$d/proc/79/map_files"
+ln -s "$d/dev/nvme0n1" "$d/proc/79/map_files/7f0000000000-7f0000001000"
+wipe_run "$d"
+assert_refused mmap_without_descriptor "maps a device in the wipe tree" "$d"
+rm "$d/proc/79/map_files/7f0000000000-7f0000001000"
+chmod 000 "$d/proc/79/map_files"
+wipe_run "$d"
+assert_refused unreadable_map_files "cannot inspect open file descriptors or mappings (map_files)" "$d"
+chmod 700 "$d/proc/79/map_files"
+rmdir "$d/proc/79/map_files"
+wipe_run "$d"
+assert_refused missing_map_files "cannot inspect open file descriptors or mappings (map_files)" "$d"
+
+# Should fix 4: mkfs leaves nothing to initialise in the background.
+d="$(make_clean_wipe_env lazy_init)"
+wipe_run "$d" --mkfs-opts "-b 4096"
+assert_contains "mkfs disables lazy initialisation" \
+    "mkfs.ext4 -E lazy_itable_init=0,lazy_journal_init=0 -b 4096 -- " "$(cat "$d/log/invoked.log")"
+assert_contains "dry run shows the mkfs default" "mkfs.ext4 -E lazy_itable_init=0\\,lazy_journal_init=0" \
+    "$("$RUN_SCRIPT" "${BASE_ARGS[@]}" --wipe /dev/nvme0n1 --mount-point /mnt)"
+
+# Should fix 5: results of two invocations never mix; --name is not a path.
+d="$(make_clean_wipe_env stale_results)"
+wipe_run "$d" --runs 4
+assert_eq "first campaign with 4 runs succeeds" "0" "$rc"
+wipe_run "$d" --erase-signature ext4 --measure-cmd "echo ops_per_s=200"
+assert_eq "second campaign with 3 runs succeeds" "0" "$rc"
+[[ ! -e "$d/out/run-4-metrics" && ! -e "$d/out/run-4-measure.log" ]] &&
+    pass "no result of the earlier run 4 is left beside the new ones" ||
+    fail "no result of the earlier run 4 is left beside the new ones"
+old_metrics=("$d/out"/previous.*/run-4-metrics "$d/out"/previous.*/summary.json)
+[[ -f "${old_metrics[0]}" && -f "${old_metrics[1]}" ]] && pass "earlier results are kept" || fail "earlier results are kept"
+for name in a/b .. .; do
+    rc=0
+    "$RUN_SCRIPT" "${BASE_ARGS[@]}" --name "$name" >/dev/null 2>&1 || rc=$?
+    assert_eq "--name $name is a usage error" "2" "$rc"
+done
+
+# Should fix 6: --device finds a mount made through /proc/<pid>/fd/<n>.
+d="$(make_stub_env env_device_procfd)"
+out="$(PATH="$d/bin:$PATH" BENCH_PROC_ROOT="$d/proc" BENCH_SYS_ROOT="$d/sys" \
+    STUB_FINDMNT_MAJMIN='259:0 ext4 rw,noatime,data=writeback,nobarrier,errors=remount-ro' \
+    "$ENV_SCRIPT" --device /dev/nvme0n1)"
+assert_contains "bench_env --device reports the file system" '"filesystem": "ext4"' "$out"
+assert_contains "bench_env keeps durability mount flags" '"mount_options": "rw,noatime,data=writeback,nobarrier"' "$out"
+
+# Notes: metadata output, duplicate names, help text, leading zeros.
+printf 'old\n' >"$d/meta.json"
+ln "$d/meta.json" "$d/meta.link"
+PATH="$d/bin:$PATH" BENCH_PROC_ROOT="$d/proc" BENCH_SYS_ROOT="$d/sys" "$ENV_SCRIPT" --out "$d/meta.json"
+assert_eq "bench_env --out replaces the file instead of truncating it" "old" "$(cat "$d/meta.link")"
+assert_contains "bench_env --out writes the new file" '"schema_version": 1' "$(cat "$d/meta.json")"
+rc=0
+PATH="$d/bin:$PATH" BENCH_PROC_ROOT="$d/proc" BENCH_SYS_ROOT="$d/sys" \
+    "$ENV_SCRIPT" 'db=echo 1.0' 'db=echo 2.0' >/dev/null 2>&1 || rc=$?
+assert_eq "bench_env rejects a system named twice" "2" "$rc"
+assert_not_contains "help claims no latency percentiles" "p999_us" "$("$RUN_SCRIPT" --help)"
+assert_eq "byte stats read leading zeros as decimal" "9 8 10 2" "$(compute_byte_stats 08 09 10)"
 
 echo "=== results: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 ((FAIL_COUNT == 0))

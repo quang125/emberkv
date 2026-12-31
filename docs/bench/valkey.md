@@ -108,6 +108,10 @@ maxmemory-policy allkeys-lru
 
 ## Load tool and commands wrapped in `scripts/bench-run.sh`
 
+The commands below wipe the disk. `bench-run.sh` refuses a disk that carries an
+on-disk signature, including the `ext4` left by the previous campaign: see
+"On-disk signatures" in [README.md](README.md) for `--erase-signature`.
+
 - **Built-in tool:** `valkey-benchmark` (shipped with Valkey `9.2.2`).
 - **Keyspace population and key-size parity (CRITICAL):**
   - Do **NOT** populate Valkey with `valkey-benchmark -t set -n <keys> -r

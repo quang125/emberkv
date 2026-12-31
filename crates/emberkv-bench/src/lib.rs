@@ -3082,7 +3082,7 @@ mod tests {
     #[test]
     fn mix_warmup_seconds_is_excluded_from_results_latency_and_stats_delta() {
         let fake = Arc::new(Fake::default());
-        fake.delay_first_ms.store(120, Ordering::SeqCst);
+        fake.delay_first_ms.store(1000, Ordering::SeqCst);
         let port = start_fake(&fake).to_string();
         let out_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
@@ -3102,7 +3102,7 @@ mod tests {
                 "--get-pct",
                 "50",
                 "--warmup-seconds",
-                "0.25",
+                "1.2",
                 "--seconds",
                 "0.2",
                 "--conns",
@@ -3120,10 +3120,10 @@ mod tests {
         let _ = std::fs::remove_file(&out_path);
 
         assert!(
-            took >= Duration::from_millis(400),
-            "expected warmup + measure >= 400ms, got {took:?}"
+            took >= Duration::from_millis(1400),
+            "expected warmup + measure >= 1400ms, got {took:?}"
         );
-        assert!(text.contains("warmup_seconds=0.25\n"), "{text}");
+        assert!(text.contains("warmup_seconds=1.2\n"), "{text}");
 
         let before_g = parse_stat_section(&text, "[stats_before:shard=0]\n", "get_cache");
         let before_p = parse_stat_section(&text, "[stats_before:shard=0]\n", "put_cache");
@@ -3143,11 +3143,11 @@ mod tests {
         assert_eq!(after_g - before_g, hit_c + miss_c);
         assert_eq!((after_g - before_g) + (after_p - before_p), ops);
 
-        // The 120ms stall occurred on the very first request (during warm-up)
-        // and must not pollute measured latency.
+        // The 1 s stall hit the very first request (during warm-up) and must not
+        // pollute measured latency. The limit leaves room for a loaded machine.
         let parsed: BTreeMap<String, f64> = lines(&stdout).into_iter().collect();
         assert!(
-            parsed["p999_us"] < 80_000.0,
+            parsed["p999_us"] < 900_000.0,
             "warm-up stall leaked into measured p999_us: {}",
             parsed["p999_us"]
         );

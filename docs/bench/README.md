@@ -114,8 +114,8 @@ runbook:
    --i-know-this-erases <dev> --prepare-mode both --fs ext4
    --mount-opts noatime --mount-point <dir>` (a run without `--wipe` is
    diagnostic only). `--wipe` requires a whole unpartitioned block device with
-   no active mounts, holders, swap, or open file descriptors, and an existing
-   empty mount point. After `--load-cmd`, `bench-run.sh` repeats `--warmup-cmd`
+   no active mounts, holders, swap, open file descriptors or memory mappings,
+   and an existing empty mount point. After `--load-cmd`, `bench-run.sh` repeats `--warmup-cmd`
    up to `--warmup-max-windows` (default `20`) until `STABLE_WINDOW_COUNT=3`
    consecutive windows have relative spread
    `((max - min) / mean) * 100 <= STABLE_SPREAD_PCT` (`5%`), then runs
@@ -135,6 +135,21 @@ runbook:
      windows then check SSD/thermal repeatability only, and any writes during
      the in-process warm-up phase inside `--measure-cmd` are noted when
      interpreting device `bytes_written`.
+
+   **On-disk signatures.** Before anything destructive, `bench-run.sh` probes
+   the opened disk (`wipefs --no-act`) and refuses if it finds any signature
+   (file system, partition table, RAID, LVM, LUKS, ZFS, swap), or if the probe
+   fails. A disk used by an earlier campaign with `--prepare-mode mkfs` or
+   `both` still carries `ext4`. Only after checking that this is the scratch
+   disk and that its data may be destroyed, add `--erase-signature <types>`,
+   naming every type exactly as the refusal prints it (for example
+   `--erase-signature ext4` or `--erase-signature gpt,PMBR`). The option is
+   refused if the disk does not carry exactly those types. Data written to a
+   raw disk without a signature cannot be detected.
+
+   `mkfs.ext4` always runs with `-E lazy_itable_init=0,lazy_journal_init=0`,
+   so that no file system initialisation writes to the disk during a
+   measurement (preparation takes longer).
 5. **Device-level bytes written (T-9.2 item 4).** `scripts/bench-run.sh` runs
    `sync -f "$MOUNT_POINT"` (or `sync`) before and after `--measure-cmd` and
    computes `bytes_written = (after - before) * 512` from field 7 of
@@ -151,7 +166,9 @@ runbook:
 6. **At least 3 runs, report median and range (T-9.2 item 5).** Pass
    `--runs 3` (minimum and default) or higher. `scripts/bench-run.sh` writes
    median, min, max, and range for `ops_per_s` and `bytes_written` to
-   `<out-dir>/summary.json`.
+   `<out-dir>/summary.json`. Logs, metrics and `summary.json` of an earlier
+   invocation in the same `--out-dir` are moved to `<out-dir>/previous.*`.
+   `--name` must not contain `/`.
 7. **Output contract and per-run filenames for `scripts/bench-run.sh`.**
    - `--warmup-cmd` and `--measure-cmd` must print `ops_per_s=<n>` (or a single
      numeric line `<n>`) on stdout. `--measure-cmd` should also print
@@ -190,6 +207,9 @@ runbook:
      fallback (`t=0; while kill -0 "$pid" 2>/dev/null && [ "$t" -lt 600 ]; do sleep 0.05; t=$((t+1)); done`;
      never `pkill` or `killall`) so `bench-run.sh` can cleanly unmount the
      filesystem before the next run.
+   - Whatever is still running when a run ends, fails or is interrupted is
+     stopped by `bench-run.sh` (process group and cgroup: `SIGTERM`, then
+     `SIGKILL` after 10 s). This is a safety net, not a clean server shutdown.
 9. **Durability parity (T-9.3 item 4).** For durable-class comparisons, every
    write must be acknowledged only after `fsync`/`fdatasync` (or `O_SYNC`
    equivalent on the durable write path), with batching / group commit enabled

@@ -450,7 +450,8 @@ public_mount_flags() {
     IFS=, read -r -a entries <<<"$flags"
     for flag in "${entries[@]}"; do
         case "$flag" in
-            rw|ro|noatime|relatime|strictatime|nodiratime|lazytime|sync|async|dirsync|discard|nodiscard|nosuid|suid|nodev|dev|noexec|exec|acl|noacl)
+            rw|ro|noatime|relatime|strictatime|nodiratime|lazytime|sync|async|dirsync|discard|nodiscard|nosuid|suid|nodev|dev|noexec|exec|acl|noacl|\
+            data=ordered|data=writeback|data=journal|nobarrier|barrier=0|barrier=1|noinit_itable)
                 output+="${output:+,}$flag" ;;
         esac
     done
@@ -523,6 +524,18 @@ collect_target() {
         if command -v findmnt >/dev/null 2>&1; then
             local fm_line=""
             fm_line="$(findmnt -rn -S "$TARGET_DEVICE" -o FSTYPE,OPTIONS 2>/dev/null | head -n1 || true)"
+            if [[ -z "$fm_line" && -n "$TGT_DEVICE" ]]; then
+                # bench-run.sh mounts /proc/<pid>/fd/<n>, so -S cannot match
+                # the device name; match its major:minor number instead.
+                local name="${TARGET_DEVICE##*/}" dev_file="" majmin=""
+                dev_file="$SYS_ROOT/block/$TGT_DEVICE/dev"
+                [[ "$name" == "$TGT_DEVICE" ]] || dev_file="$SYS_ROOT/block/$TGT_DEVICE/$name/dev"
+                majmin="$(read_first_line "$dev_file")"
+                if [[ "$majmin" =~ ^[1-9][0-9]*:[0-9]+$ ]]; then
+                    fm_line="$(findmnt -rn -o MAJ:MIN,FSTYPE,OPTIONS 2>/dev/null |
+                        awk -v id="$majmin" '$1 == id && !found { print $2, $3; found = 1 }' || true)"
+                fi
+            fi
             if [[ -n "$fm_line" ]]; then
                 read -r TGT_FS TGT_MOUNT_OPTS <<<"$fm_line"
                 TGT_MOUNT_OPTS="$(public_mount_flags "$TGT_MOUNT_OPTS")"
@@ -599,6 +612,13 @@ collect_systems() {
         name="${spec%%=*}"
         cmd="${spec#*=}"
         rc=0
+        local seen
+        for seen in "${SYS_NAMES[@]+"${SYS_NAMES[@]}"}"; do
+            if [[ "$seen" == "$name" ]]; then
+                echo "bench-env: usage error: system named twice: $name" >&2
+                exit 2
+            fi
+        done
         out="$(bash -c "$cmd" 2>/dev/null)" || rc=$?
         first_line="$(printf '%s\n' "$out" | awk 'NF { print; exit }')"
         first_line="$(trim "$first_line")"
@@ -707,7 +727,16 @@ main() {
         local out_dir
         out_dir="$(dirname -- "$OUT_FILE")"
         mkdir -p -- "$out_dir"
-        render_json >"$OUT_FILE"
+        if [[ -e "$OUT_FILE" && ! -f "$OUT_FILE" ]]; then
+            render_json >"$OUT_FILE"
+        else
+            # A failure never leaves a truncated file behind.
+            local tmp
+            tmp="$(mktemp -- "$out_dir/.bench-env.XXXXXX")"
+            render_json >"$tmp"
+            chmod "$(printf '%o' $((0666 & ~8#$(umask))))" -- "$tmp"
+            mv -fT -- "$tmp" "$OUT_FILE"
+        fi
     else
         render_json
     fi

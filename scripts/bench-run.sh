@@ -43,6 +43,24 @@ readonly MIN_RUNS=3
 # Linux /sys/block/<drive>/stat field 7 ("sectors written") is always counted
 # in 512-byte sectors regardless of logical or physical sector size.
 readonly SECTOR_BYTES=512
+# How long a workload may take to stop after SIGTERM and then after SIGKILL.
+readonly STOP_TERM_TENTHS=100
+readonly STOP_KILL_TENTHS=100
+# ext4 otherwise zeroes inode tables and the journal from a kernel thread after
+# mount, and those writes would be counted as writes of the system measured.
+readonly MKFS_NO_LAZY=lazy_itable_init=0,lazy_journal_init=0
+# libblkid stops quietly at a read error, so both ends of the device (where the
+# signatures live) must be readable before an empty probe result counts.
+readonly READ_CHECK_PY='# signature-read-check
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+size = os.lseek(fd, 0, os.SEEK_END)
+count = min(size, 1 << 20)
+if count <= 0:
+    sys.exit(1)
+for offset in (0, size - count):
+    if len(os.pread(fd, count, offset)) != count:
+        sys.exit(1)'
 readonly MAX_SIGNED=9223372036854775807
 
 readonly SAFE_BIN=/usr/bin SAFE_SBIN=/usr/sbin
@@ -59,6 +77,7 @@ RUNS="$MIN_RUNS"
 DRY_RUN=1
 WIPE_DEV=""
 CONFIRM_WIPE=""
+ERASE_SIGNATURE=""
 PREPARE_MODE="both"
 FS_TYPE="ext4"
 MKFS_OPTS=""
@@ -77,8 +96,17 @@ ORIG_CGROUP_MEM_MAX=""
 CHANGED_CGROUP_MEM_MAX=0
 ORIG_CGROUP_SWAP_MAX=""
 CHANGED_CGROUP_SWAP_MAX=0
-ACTIVE_CHILD_PID=""
 MAIN_PID="$$"
+INITIAL_SIGNATURES=""
+OWN_EXT4_UUID=""
+MOUNT_PENDING=0
+# The workload of the current run: the leader of its process group, its cgroup.
+WORKLOAD_PGID=""
+WORKLOAD_LAUNCHING=0
+WORKLOAD_CGROUP=""
+WORKLOAD_CGROUP_FILE=""
+WORKLOAD_UNIT=""
+WORKLOAD_MEMBERS=()
 
 usage() {
     cat <<EOF
@@ -92,23 +120,27 @@ Required options:
   --mem-limit <size>              cgroup v2 memory limit (e.g. 8G, 512M, 8589934592)
   --load-cmd <cmd>                Data load command (run inside cgroup v2; BENCH_RUN_INDEX=1..N)
   --warmup-cmd <cmd>              One warm-up window command; prints ops_per_s=<n> or <n>
-  --measure-cmd <cmd>             Measurement command; prints ops_per_s=<n> (and optional p50/p99/p999_us)
+  --measure-cmd <cmd>             Measurement command; prints ops_per_s=<n>
 
 Protocol options:
   --runs <n>                      Number of runs, integer >= $MIN_RUNS (default: $MIN_RUNS)
   --cgroup-mode <systemd|dir>     cgroup v2 enforcement (default: systemd)
   --cgroup-dir <path>             Existing cgroup v2 directory (required for --cgroup-mode dir)
   --warmup-max-windows <n>        Fail if warm-up does not stabilize in <n> windows (default: 20)
-  --out-dir <dir>                 Output directory for logs and summary.json (default: ./bench-results/<name>)
+  --out-dir <dir>                 Output directory for logs and summary.json (default: ./bench-results/<name>);
+                                  results of an earlier run there are moved to <dir>/previous.*
 
 Execution & safety options:
   --dry-run                       Print planned commands only (DEFAULT)
   --execute                       Actually execute the protocol
   --wipe <device>                 Wipe whole block device before each run (otherwise diagnostic only)
   --i-know-this-erases <device>   Must match the --wipe argument exactly
+  --erase-signature <type,...>    Also needed to wipe a device that carries on-disk signatures:
+                                  name every type found, as the refusal prints them (e.g. ext4)
   --prepare-mode <blkdiscard|mkfs|both>  Prepare step when wiping (default: both)
   --fs <fstype>                   Filesystem for mkfs (ext4)
   --mkfs-opts <opts>              Supported ext4 options: -q, -b, -i, -I, -m
+                                  (mkfs.ext4 always runs with -E $MKFS_NO_LAZY)
   --mount-opts <opts>             Allowed flags: noatime, relatime, strictatime, nodiratime,
                                   discard, nodiscard, sync, async (default: noatime)
   --mount-point <dir>             Mount point (required when prepare-mode is mkfs or both with --wipe, must already exist)
@@ -300,10 +332,12 @@ compute_byte_stats() {
         return 1
     fi
     local v ordered count min max lo hi mid
+    local normal=()
     for v in "$@"; do
-        [[ "$v" =~ ^[0-9]+$ ]] || return 1
+        [[ "$v" =~ ^0*([0-9]+)$ ]] || return 1
+        normal+=("${BASH_REMATCH[1]}")
     done
-    ordered="$(printf '%s\n' "$@" | sort -n)" || return 1
+    ordered="$(printf '%s\n' "${normal[@]}" | sort -n)" || return 1
     local values=()
     mapfile -t values <<<"$ordered"
     count="${#values[@]}"
@@ -595,50 +629,92 @@ check_wipe_identity() {
     [[ "$diskseq" == "$WIPE_DISKSEQ" ]] || wipe_refusal "disk sequence number changed"
 }
 
-# Check open file descriptors across /proc/*/fd and probe O_EXCL on the wipe
-# device to catch both non-O_EXCL userspace openers (e.g. dd, fio, QEMU, raw
-# database engines) and kernel/O_EXCL holders. If any live process's /proc/<pid>/fd
-# directory or descriptor cannot be read (e.g. entries of other users), refuse.
+# True when every thread of the process is a zombie or dead: nothing is open.
+process_has_exited() {
+    local task line found=0
+    for task in "$1"/task/[1-9]*; do
+        [[ -d "$task" ]] || continue
+        line="$(clean_exec "$SAFE_BIN/cat" -- "$task/stat" 2>/dev/null)" || return 1
+        [[ "$line" == *') '* && "${line##*) }" == [ZX]' '* ]] || return 1
+        found=1
+    done
+    ((found))
+}
+
+# Refuse if one stat result of an open file or mapping is in the wipe tree.
+check_file_use() {
+    local info="$1" pid="$2" kind="$3" name="$4" fs_dev ftype rdev use="holds an open file on"
+    [[ "$info" =~ ^([0-9]+:[0-9]+)\ (.+):([0-9]+:[0-9]+)$ ]] ||
+        wipe_refusal "cannot identify open file descriptor or mapping $name of pid $pid"
+    fs_dev="${BASH_REMATCH[1]}"
+    ftype="${BASH_REMATCH[2]}"
+    rdev="${BASH_REMATCH[3]}"
+    [[ "$kind" == fd ]] || use="maps a file on"
+    if [[ $'\n'$WIPE_IDS$'\n' == *$'\n'"$fs_dev"$'\n'* ]]; then
+        wipe_refusal "pid $pid $use a device in the wipe tree ($kind $name)"
+    fi
+    if [[ "$ftype" == "block special file" && $'\n'$WIPE_IDS$'\n' == *$'\n'"$rdev"$'\n'* ]]; then
+        use="holds"
+        [[ "$kind" == fd ]] || use="maps"
+        wipe_refusal "pid $pid $use a device in the wipe tree open ($kind $name)"
+    fi
+}
+
+# Inspect /proc/<pid>/fd or /proc/<pid>/map_files. One stat per batch; when a
+# batch is incomplete, one stat per entry tells a vanished entry from a hidden one.
+check_process_files() {
+    local proc_dir="$1" pid="$2" kind="$3" names name path out i j
+    local paths=() batch=() results=()
+    if ! names="$(clean_exec "$SAFE_BIN/ls" -1A -- "$proc_dir/$kind" 2>/dev/null)"; then
+        [[ -d "$proc_dir" ]] || return 0
+        process_has_exited "$proc_dir" && return 0
+        wipe_refusal "cannot inspect open file descriptors or mappings ($kind) of pid $pid"
+    fi
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        [[ "$pid" != "$$" || "$kind" != fd || "$name" != "$WIPE_FD" ]] || continue
+        paths+=("$proc_dir/$kind/$name")
+    done <<<"$names"
+    for ((i = 0; i < ${#paths[@]}; i += 500)); do
+        batch=("${paths[@]:i:500}")
+        results=()
+        if out="$(clean_exec "$SAFE_BIN/stat" -Lc '%Hd:%Ld %F:%Hr:%Lr' -- "${batch[@]}" 2>/dev/null)"; then
+            mapfile -t results <<<"$out"
+        fi
+        if ((${#results[@]} == ${#batch[@]})); then
+            for ((j = 0; j < ${#batch[@]}; j++)); do
+                check_file_use "${results[j]}" "$pid" "$kind" "${batch[j]##*/}"
+            done
+            continue
+        fi
+        for path in "${batch[@]}"; do
+            if ! out="$(clean_exec "$SAFE_BIN/stat" -Lc '%Hd:%Ld %F:%Hr:%Lr' -- "$path" 2>/dev/null)"; then
+                if [[ ! -L "$path" || ! -d "$proc_dir" ]]; then
+                    continue
+                fi
+                wipe_refusal "cannot inspect open file descriptor or mapping $path"
+            fi
+            check_file_use "$out" "$pid" "$kind" "${path##*/}"
+        done
+    done
+}
+
+# Check open file descriptors and memory mappings of every process, and probe
+# O_EXCL on the wipe device, to catch non-O_EXCL userspace users (dd, fio, QEMU,
+# raw database engines, mmap with the descriptor closed) and kernel holders.
+# A live process that cannot be inspected means refuse.
 # Note: O_EXCL cannot be held open across separate blkdiscard/wipefs/mkfs/mount
 # invocations (each tool needs O_EXCL itself), so a holder can still appear after
 # this check and before a destructive tool opens the device.
 check_open_fds() {
-    local proc_dir pid fds fd_num fd_path info fs_dev ftype rdev
+    local proc_dir pid
     [[ -d "$PROC_ROOT/1/fd" ]] || wipe_refusal "cannot inspect open file descriptors of pid 1"
     for proc_dir in "$PROC_ROOT"/[1-9]*; do
         [[ -d "$proc_dir" ]] || continue
         pid="${proc_dir##*/}"
         [[ "$pid" =~ ^[0-9]+$ ]] || continue
-        if ! fds="$(clean_exec "$SAFE_BIN/ls" -1A -- "$proc_dir/fd" 2>/dev/null)"; then
-            if [[ ! -d "$proc_dir" ]]; then
-                continue
-            fi
-            wipe_refusal "cannot inspect open file descriptors of pid $pid"
-        fi
-        while IFS= read -r fd_num; do
-            [[ -n "$fd_num" ]] || continue
-            if [[ "$pid" == "$$" && "$fd_num" == "$WIPE_FD" ]]; then
-                continue
-            fi
-            fd_path="$proc_dir/fd/$fd_num"
-            if ! info="$(clean_exec "$SAFE_BIN/stat" -Lc '%Hd:%Ld %F:%Hr:%Lr' -- "$fd_path" 2>/dev/null)"; then
-                if [[ ! -L "$fd_path" || ! -d "$proc_dir" ]]; then
-                    continue
-                fi
-                wipe_refusal "cannot inspect open file descriptor $fd_path"
-            fi
-            [[ "$info" =~ ^([0-9]+:[0-9]+)\ (.+):([0-9]+:[0-9]+)$ ]] ||
-                wipe_refusal "cannot identify open file descriptor $fd_path"
-            fs_dev="${BASH_REMATCH[1]}"
-            ftype="${BASH_REMATCH[2]}"
-            rdev="${BASH_REMATCH[3]}"
-            if [[ $'\n'$WIPE_IDS$'\n' == *$'\n'"$fs_dev"$'\n'* ]]; then
-                wipe_refusal "pid $pid holds an open file on a device in the wipe tree (fd $fd_num)"
-            fi
-            if [[ "$ftype" == "block special file" && $'\n'$WIPE_IDS$'\n' == *$'\n'"$rdev"$'\n'* ]]; then
-                wipe_refusal "pid $pid holds a device in the wipe tree open (fd $fd_num)"
-            fi
-        done <<<"$fds"
+        check_process_files "$proc_dir" "$pid" fd
+        check_process_files "$proc_dir" "$pid" map_files
     done
 }
 
@@ -672,6 +748,66 @@ check_wipe_safety() {
     [[ -z "$WIPE_HOLDER" ]] || wipe_refusal "a device in the wipe tree has active holder $WIPE_HOLDER"
     [[ -z "$WIPE_PARTITION" ]] || wipe_refusal "whole disk contains partition $WIPE_PARTITION"
     check_wipe_identity
+}
+
+# Set SIGNATURES to one "TYPE OFFSET [UUID]" line per on-disk signature of the
+# opened device. Any doubt about the probe refuses. Never call in a subshell.
+probe_signatures() {
+    local out line
+    clean_exec "$SAFE_BIN/python3" -I -S -c "$READ_CHECK_PY" "$WIPE_FD_PATH" </dev/null >/dev/null 2>&1 ||
+        wipe_refusal "signature probe failed: cannot read both ends of the device"
+    out="$(clean_exec "$SAFE_SBIN/wipefs" --no-act --noheadings --output TYPE,OFFSET,UUID -- "$WIPE_FD_PATH" </dev/null 2>&1)" ||
+        wipe_refusal "signature probe failed: ${out:-wipefs error}"
+    SIGNATURES=""
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        [[ "$line" =~ ^[A-Za-z0-9_.+-]+[[:space:]]+0x[0-9a-f]+([[:space:]]+[0-9A-Za-z-]+)?[[:space:]]*$ ]] ||
+            wipe_refusal "signature probe failed: unexpected output: $line"
+        SIGNATURES+="$line"$'\n'
+    done <<<"$out"
+}
+
+# First probe of the invocation: the device must be blank, or
+# --erase-signature must name exactly the signature types that were found.
+authorize_signatures() {
+    local found wanted
+    probe_signatures
+    found="$(awk 'NF { print $1 }' <<<"$SIGNATURES" | sort -u | paste -sd, -)"
+    wanted="$(tr ',' '\n' <<<"$ERASE_SIGNATURE" | awk 'NF' | sort -u | paste -sd, -)"
+    if [[ -z "$found" ]]; then
+        [[ -z "$wanted" ]] ||
+            wipe_refusal "--erase-signature $ERASE_SIGNATURE was given but no signature was found"
+    else
+        [[ -n "$wanted" ]] ||
+            wipe_refusal "the device carries on-disk signatures: $found (if its data may be destroyed, add --erase-signature $found)"
+        [[ "$wanted" == "$found" ]] ||
+            wipe_refusal "--erase-signature $ERASE_SIGNATURE does not match the signatures found: $found"
+    fi
+    INITIAL_SIGNATURES="$SIGNATURES"
+}
+
+# Before each destructive step: only the signatures authorized at the start, or
+# the file system this invocation created itself, may be on the device.
+check_signatures() {
+    local line type uuid
+    probe_signatures
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        [[ $'\n'"$INITIAL_SIGNATURES" != *$'\n'"$line"$'\n'* ]] || continue
+        read -r type _ uuid <<<"$line"
+        [[ "$type" == ext4 && -n "$OWN_EXT4_UUID" && "$uuid" == "$OWN_EXT4_UUID" ]] ||
+            wipe_refusal "unexpected $type signature appeared on the device"
+    done <<<"$SIGNATURES"
+}
+
+# Remember the file system just created, so that the next run may erase it.
+record_own_filesystem() {
+    local type uuid extra
+    probe_signatures
+    read -r type _ uuid extra <<<"$SIGNATURES"
+    [[ "$type" == ext4 && -n "$uuid" && -z "$extra" && "${SIGNATURES%$'\n'}" != *$'\n'* ]] ||
+        wipe_refusal "cannot identify the file system created by mkfs.ext4"
+    OWN_EXT4_UUID="$uuid"
 }
 
 open_wipe_device() {
@@ -726,6 +862,7 @@ open_wipe_device() {
     if [[ -n "$MOUNT_PATH" ]]; then
         check_mount_point_empty
     fi
+    authorize_signatures
 }
 
 # Resolve --drive to a whole-disk kernel name under $SYS_ROOT/block for non-wipe runs.
@@ -829,13 +966,13 @@ run_in_cgroup() {
     local script="$1" run_idx="$2"
     local args=("$run_idx" "$OUT_DIR" "$SYS_ROOT" "$PROC_ROOT" "$DRIVE_NAME"
         "$LOAD_CMD" "$WARMUP_CMD" "$MEASURE_CMD" "$WARMUP_MAX_WINDOWS" "$MEM_LIMIT_BYTES"
-        "$CGROUP_DIR" "$SAFE_BIN" "${MOUNT_PATH:-}")
+        "$CGROUP_DIR" "$SAFE_BIN" "${MOUNT_PATH:-}" "$WORKLOAD_UNIT")
     if [[ "$CGROUP_MODE" == systemd ]]; then
-        exec "$SAFE_BIN/systemd-run" --scope -p "MemoryMax=$MEM_LIMIT_BYTES" -p "MemorySwapMax=0" -- \
-            /bin/bash -peuo pipefail -c "$script" bench-run-worker "${args[@]}"
+        exec "$SAFE_BIN/setsid" "$SAFE_BIN/systemd-run" --scope -p "MemoryMax=$MEM_LIMIT_BYTES" -p "MemorySwapMax=0" \
+            "--unit=$WORKLOAD_UNIT" -- /bin/bash -peuo pipefail -c "$script" bench-run-worker "${args[@]}"
     else
         printf '%s\n' "$BASHPID" >"$CGROUP_DIR/cgroup.procs" || die "cannot enter cgroup"
-        exec /bin/bash -peuo pipefail -c "$script" bench-run-worker "${args[@]}"
+        exec "$SAFE_BIN/setsid" /bin/bash -peuo pipefail -c "$script" bench-run-worker "${args[@]}"
     fi
 }
 
@@ -862,10 +999,12 @@ verify_worker_cgroup() {
     IFS= read -r membership <"$PROC_ROOT/self/cgroup" || die "cannot read cgroup membership"
     [[ "$membership" == 0::/* && "$membership" != 0::/ ]] || die "worker did not enter a cgroup v2 leaf"
     rel="${membership#0::}"
+    WORKER_CGROUP_REL="$rel"
     [[ "$rel" != *"/../"* && "$rel" != *"/.." && "$rel" != *"/./"* && "$rel" != *"/." ]] ||
         die "invalid cgroup path: $rel"
     root="$SYS_ROOT/fs/cgroup$rel"
     [[ -z "$CGROUP_DIR" || "$root" -ef "$CGROUP_DIR" ]] || die "worker joined the wrong cgroup"
+    [[ -n "$CGROUP_DIR" || "${root##*/}" == "$WORKLOAD_UNIT.scope" ]] || die "worker joined the wrong cgroup"
     IFS= read -r limit <"$root/memory.max" || die "cannot read effective cgroup memory.max"
     IFS= read -r swap <"$root/memory.swap.max" || die "cannot read effective cgroup memory.swap.max"
     [[ "$limit" == "$MEM_LIMIT_BYTES" && "$swap" == 0 ]] || die "cgroup memory or swap limit did not take effect"
@@ -911,6 +1050,8 @@ run_workload() {
     local i="$1"
     export BENCH_RUN_INDEX="$i"
     verify_worker_cgroup
+    # The controller stops whatever is left in this cgroup.
+    printf '%s\n' "$SYS_ROOT/fs/cgroup${WORKER_CGROUP_REL}" >"$OUT_DIR/run-${i}-cgroup"
 
     echo "==> load"
     run_worker_cmd "$LOAD_CMD" >"$OUT_DIR/run-${i}-load.log" 2>&1
@@ -963,7 +1104,7 @@ run_workload() {
 print_cgroup_cmd() {
     local cmd="$1"
     if [[ "$CGROUP_MODE" == "systemd" ]]; then
-        printf 'systemd-run --scope -p MemoryMax=%s -p MemorySwapMax=0 -- bash -c %q' "$MEM_LIMIT_BYTES" "$cmd"
+        printf 'systemd-run --scope -p MemoryMax=%s -p MemorySwapMax=0 --unit=bench-run-<pid>-<run> -- bash -c %q' "$MEM_LIMIT_BYTES" "$cmd"
     else
         printf 'echo %s > %q/memory.max && echo 0 > %q/memory.swap.max && (echo $BASHPID > %q/cgroup.procs && exec bash -c %q)' \
             "$MEM_LIMIT_BYTES" "$CGROUP_DIR" "$CGROUP_DIR" "$CGROUP_DIR" "$cmd"
@@ -980,33 +1121,62 @@ run_prepare() {
     fi
 
     if [[ "$PREPARE_MODE" != mkfs ]]; then
+        check_signatures
         echo "==> $(format_cmd blkdiscard -- "$WIPE_PATH")"
         clean_exec "$SAFE_SBIN/blkdiscard" -- "$WIPE_FD_PATH" </dev/null
         PREPARED_THIS_RUN=1
     fi
     if [[ "$PREPARE_MODE" != blkdiscard ]]; then
-        if ((PREPARED_THIS_RUN)); then
+        if ((PREPARED_THIS_RUN)) || [[ -n "$INITIAL_SIGNATURES" ]]; then
             check_wipe_safety
             [[ -z "$MOUNT_AT_POINT" ]] || wipe_refusal "mount point is already mounted"
+            check_signatures
             echo "==> $(format_cmd wipefs -a --lock=nonblock -- "$WIPE_PATH")"
             clean_exec "$SAFE_SBIN/wipefs" -a --lock=nonblock -- "$WIPE_FD_PATH" </dev/null
         fi
         check_wipe_safety
         [[ -z "$MOUNT_AT_POINT" ]] || wipe_refusal "mount point is already mounted"
-        echo "==> $(format_cmd mkfs.ext4 "${MKFS_ARGS[@]}" -- "$WIPE_PATH")"
-        clean_exec "$SAFE_SBIN/mkfs.ext4" "${MKFS_ARGS[@]}" -- "$WIPE_FD_PATH" </dev/null
+        check_signatures
+        local mkfs_args=(-E "$MKFS_NO_LAZY" "${MKFS_ARGS[@]}")
+        echo "==> $(format_cmd mkfs.ext4 "${mkfs_args[@]}" -- "$WIPE_PATH")"
+        clean_exec "$SAFE_SBIN/mkfs.ext4" "${mkfs_args[@]}" -- "$WIPE_FD_PATH" </dev/null
         PREPARED_THIS_RUN=1
+        record_own_filesystem
 
         check_wipe_safety
         [[ "$(canonical_path "$MOUNT_POINT")" == "$MOUNT_PATH" ]] || wipe_refusal "mount point changed"
         [[ -z "$MOUNT_AT_POINT" ]] || wipe_refusal "mount point is already mounted"
         check_mount_point_empty
         echo "==> $(format_cmd mount -t ext4 -o "$MOUNT_OPTS" -- "$WIPE_PATH" "$MOUNT_PATH")"
+        # From here until the mount is recorded, cleanup looks for it itself.
+        MOUNT_PENDING=1
         clean_exec "$SAFE_BIN/mount" -i -c -t ext4 -o "$MOUNT_OPTS" -- "$WIPE_FD_PATH" "$MOUNT_PATH"
         local snapshot
         snapshot="$(clean_exec "$SAFE_BIN/cat" -- "$PROC_ROOT/self/mountinfo")" ||
             wipe_refusal "cannot verify new mount"
         PREPARED_MOUNT_ID="$(mount_id_at_point "$snapshot")" || wipe_refusal "cannot verify new mount"
+        MOUNT_PENDING=0
+    fi
+}
+
+# A signal or failure arrived between mount and recording it. Adopt a mount of
+# the wiped device at the mount point; leave anything else alone and say so.
+recover_pending_mount() {
+    local snapshot target path found=0
+    MOUNT_PENDING=0
+    if ! snapshot="$(clean_exec "$SAFE_BIN/cat" -- "$PROC_ROOT/self/mountinfo")"; then
+        echo "bench-run: error: cannot tell whether $MOUNT_PATH is mounted" >&2
+        return 1
+    fi
+    while IFS=' ' read -r _ _ _ _ target _; do
+        path="$(decode_proc_path "$target")"
+        [[ "${path%.}" != "$MOUNT_PATH" ]] || found=1
+    done <<<"$snapshot"
+    ((found)) || return 0
+    if ! PREPARED_MOUNT_ID="$(mount_id_at_point "$snapshot")"; then
+        PREPARED_MOUNT_ID=""
+        echo "bench-run: error: leaving $MOUNT_PATH mounted: not recognized as the new mount" >&2
+        return 1
     fi
 }
 
@@ -1051,12 +1221,90 @@ unmount_prepared() {
     PREPARED_MOUNT_ID=""
 }
 
+# In systemd mode the worker reports the scope. Only ever signal the scope that
+# this invocation created, whatever the report file says.
+find_workload_cgroup() {
+    local path
+    [[ -z "$WORKLOAD_CGROUP" && -f "$WORKLOAD_CGROUP_FILE" ]] || return 0
+    IFS= read -r path <"$WORKLOAD_CGROUP_FILE" || return 0
+    if [[ "$path" == "$SYS_ROOT/fs/cgroup/"* && "$path" != *"/../"* && "${path##*/}" == "$WORKLOAD_UNIT.scope" ]]; then
+        WORKLOAD_CGROUP="$path"
+    fi
+}
+
+process_is_running() {
+    local line
+    { IFS= read -r line <"/proc/$1/stat"; } 2>/dev/null || return 1
+    [[ "${line##*) }" != [ZX]' '* ]]
+}
+
+# True only when the process group and the cgroup are both known to be empty.
+workload_stopped() {
+    local pid
+    WORKLOAD_MEMBERS=()
+    if [[ -n "$WORKLOAD_CGROUP" && -d "$WORKLOAD_CGROUP" ]]; then
+        { mapfile -t WORKLOAD_MEMBERS <"$WORKLOAD_CGROUP/cgroup.procs"; } 2>/dev/null ||
+            [[ ! -d "$WORKLOAD_CGROUP" ]] || return 1
+    fi
+    ! kill -0 -- "-$WORKLOAD_PGID" 2>/dev/null || return 1
+    ! kill -0 "$WORKLOAD_PGID" 2>/dev/null || return 1
+    for pid in "${WORKLOAD_MEMBERS[@]}"; do
+        ! process_is_running "$pid" || return 1
+    done
+}
+
+# The leader's own PID covers the moment before setsid has made its group.
+signal_workload() {
+    local sig="$1" pid
+    kill "-$sig" -- "-$WORKLOAD_PGID" 2>/dev/null || true
+    kill "-$sig" "$WORKLOAD_PGID" 2>/dev/null || true
+    for pid in "${WORKLOAD_MEMBERS[@]}"; do
+        [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != 1 && "$pid" != "$$" && "$pid" != "$BASHPID" ]] || continue
+        kill "-$sig" "$pid" 2>/dev/null || true
+    done
+}
+
+wait_workload() {
+    local tenths
+    for ((tenths = 0; tenths < $1; tenths++)); do
+        ! workload_stopped || return 0
+        "$SAFE_BIN/sleep" 0.1
+    done
+    workload_stopped
+}
+
+# Stop every process of the current run: its process group, and the members of
+# its cgroup (which also catches processes that left the group).
+stop_workload() {
+    [[ -n "$WORKLOAD_PGID" ]] || return 0
+    find_workload_cgroup
+    if ! workload_stopped; then
+        echo "bench-run: stopping workload processes that are still running" >&2
+        signal_workload TERM
+        if ! wait_workload "$STOP_TERM_TENTHS"; then
+            if [[ -n "$WORKLOAD_CGROUP" && -w "$WORKLOAD_CGROUP/cgroup.kill" ]]; then
+                printf '1\n' >"$WORKLOAD_CGROUP/cgroup.kill" 2>/dev/null || true
+            fi
+            signal_workload KILL
+            if ! wait_workload "$STOP_KILL_TENTHS"; then
+                echo "bench-run: error: cannot confirm that the workload stopped (process group $WORKLOAD_PGID)" >&2
+                return 1
+            fi
+        fi
+    fi
+    WORKLOAD_PGID=""
+    WORKLOAD_CGROUP=""
+}
+
 cleanup_state() {
     local failed=0
-    if [[ -n "${ACTIVE_CHILD_PID:-}" ]]; then
-        kill -TERM "$ACTIVE_CHILD_PID" 2>/dev/null || true
-        wait "$ACTIVE_CHILD_PID" 2>/dev/null || true
-        ACTIVE_CHILD_PID=""
+    if ((WORKLOAD_LAUNCHING)); then
+        WORKLOAD_PGID="${!:-}"
+        WORKLOAD_LAUNCHING=0
+    fi
+    stop_workload || failed=1
+    if ((MOUNT_PENDING)) && [[ -z "$PREPARED_MOUNT_ID" ]]; then
+        recover_pending_mount || failed=1
     fi
     if [[ -n "${PREPARED_MOUNT_ID:-}" ]]; then
         unmount_prepared || failed=1
@@ -1087,11 +1335,17 @@ cleanup_trap() {
     local sig="${1:-EXIT}"
     [[ "$BASHPID" == "$MAIN_PID" ]] || return 0
     set +e
-    trap - EXIT INT TERM
+    trap - EXIT
+    # A second signal, or a closed output pipe, must not cut the cleanup short.
+    trap '' INT TERM HUP PIPE
     if [[ "$sig" == INT ]]; then
         rc=130
     elif [[ "$sig" == TERM ]]; then
         rc=143
+    elif [[ "$sig" == HUP ]]; then
+        rc=129
+    elif [[ "$sig" == PIPE ]]; then
+        rc=141
     fi
     if ! cleanup_state; then
         ((rc != 0)) || rc=1
@@ -1110,17 +1364,18 @@ print_dry_run_plan() {
             if ((i > 1)) && [[ -n "$MOUNT_POINT" ]] && [[ "$PREPARE_MODE" == "mkfs" || "$PREPARE_MODE" == "both" ]]; then
                 echo "umount -- $(printf '%q' "$MOUNT_POINT")"
             fi
-            echo "# safety check: confirmation, whole disk without partitions, no mounts, swap, open FDs, or holders"
+            echo "# safety check: confirmation, whole disk without partitions, no mounts, swap, open FDs, mappings, or holders"
+            echo "# safety check: signature probe (wipefs --no-act) before every destructive step${ERASE_SIGNATURE:+; authorized to erase: $ERASE_SIGNATURE}"
             if [[ "$PREPARE_MODE" == "blkdiscard" || "$PREPARE_MODE" == "both" ]]; then
                 echo "blkdiscard -- $(printf '%q' "$WIPE_DEV")"
             fi
             if [[ "$PREPARE_MODE" == "mkfs" || "$PREPARE_MODE" == "both" ]]; then
-                if [[ "$PREPARE_MODE" == "both" ]] || ((i > 1)); then
+                if [[ "$PREPARE_MODE" == "both" || -n "$ERASE_SIGNATURE" ]] || ((i > 1)); then
                     echo "wipefs -a --lock=nonblock -- $(printf '%q' "$WIPE_DEV")"
                 fi
                 local extra=()
                 IFS=$'\t ' read -r -a extra <<<"$MKFS_OPTS"
-                echo "$(format_cmd "mkfs.$FS_TYPE" "${extra[@]}" -- "$WIPE_DEV")"
+                echo "$(format_cmd "mkfs.$FS_TYPE" -E "$MKFS_NO_LAZY" "${extra[@]}" -- "$WIPE_DEV")"
                 echo "$(format_cmd mount -i -c -t "$FS_TYPE" -o "$MOUNT_OPTS" -- "$WIPE_DEV" "$MOUNT_POINT")"
             fi
         fi
@@ -1188,6 +1443,11 @@ parse_args() {
         --i-know-this-erases)
             (($# >= 2)) || die_usage "--i-know-this-erases requires a value"
             CONFIRM_WIPE="$2"; shift 2 ;;
+        --erase-signature)
+            (($# >= 2)) || die_usage "--erase-signature requires a value"
+            [[ "$2" =~ ^[A-Za-z0-9_.+-]+(,[A-Za-z0-9_.+-]+)*$ ]] ||
+                die_usage "invalid --erase-signature: $2"
+            ERASE_SIGNATURE="$2"; shift 2 ;;
         --prepare-mode)
             (($# >= 2)) || die_usage "--prepare-mode requires a value"
             PREPARE_MODE="$2"; shift 2 ;;
@@ -1211,6 +1471,9 @@ parse_args() {
     done
 
     [[ -n "$RUN_NAME" ]] || die_usage "--name is required"
+    [[ "$RUN_NAME" != */* && "$RUN_NAME" != . && "$RUN_NAME" != .. ]] ||
+        die_usage "--name must not be a path: $RUN_NAME"
+    [[ -z "$ERASE_SIGNATURE" || -n "$WIPE_DEV" ]] || die_usage "--erase-signature needs --wipe"
     [[ -n "$DRIVE" ]] || die_usage "--drive is required"
     [[ -n "$MEM_LIMIT" ]] || die_usage "--mem-limit is required"
     [[ -n "$LOAD_CMD" ]] || die_usage "--load-cmd is required"
@@ -1324,11 +1587,28 @@ write_summary_json() {
     mv -fT -- "$out" "$OUT_DIR/summary.json"
 }
 
+# Results of an earlier invocation must not mix with this one; nothing is deleted.
+archive_previous_results() {
+    local path dir found=() old=()
+    shopt -s nullglob
+    found=("$OUT_DIR"/run-[1-9]*-*)
+    shopt -u nullglob
+    for path in "${found[@]}" "$OUT_DIR/summary.json"; do
+        [[ ! -e "$path" && ! -L "$path" ]] || old+=("$path")
+    done
+    ((${#old[@]})) || return 0
+    dir="$(mktemp -d -- "$OUT_DIR/previous.XXXXXX")" || die "cannot create a directory for earlier results"
+    mv -- "${old[@]}" "$dir/" || die "cannot move earlier results to $dir"
+    echo "==> moved results of an earlier run to $dir"
+}
+
 execute_runs() {
     MAIN_PID="$BASHPID"
     trap 'cleanup_trap EXIT' EXIT
     trap 'cleanup_trap INT' INT
     trap 'cleanup_trap TERM' TERM
+    trap 'cleanup_trap HUP' HUP
+    trap 'cleanup_trap PIPE' PIPE
 
     check_cgroup
     if [[ -n "$WIPE_DEV" ]]; then
@@ -1338,6 +1618,7 @@ execute_runs() {
     fi
     read_sectors_written "$DRIVE_NAME" >/dev/null || die "cannot validate drive stat for $DRIVE_NAME"
     mkdir -p -- "$OUT_DIR"
+    archive_previous_results
     write_summary_json "incomplete" "run did not finish" "" "" "" "" "" "" "" "" "" "" ""
 
     local ops_values=()
@@ -1352,11 +1633,11 @@ export LC_ALL=C
 OUT_DIR="$2" SYS_ROOT="$3" PROC_ROOT="$4" DRIVE_NAME="$5"
 LOAD_CMD="$6" WARMUP_CMD="$7" MEASURE_CMD="$8" WARMUP_MAX_WINDOWS="$9"
 MEM_LIMIT_BYTES="${10}" CGROUP_DIR="${11}" SAFE_BIN="${12}" MOUNT_PATH="${13}"
+WORKLOAD_UNIT="${14}"
 WORKER_CHILD=""
 worker_stop() {
     if [[ -n "$WORKER_CHILD" ]]; then
         kill -TERM "$WORKER_CHILD" 2>/dev/null || true
-        wait "$WORKER_CHILD" 2>/dev/null || true
     fi
     exit 143
 }
@@ -1374,15 +1655,22 @@ WORKER
         local error_file="$OUT_DIR/run-${i}-counter-error"
         local metrics_file="$OUT_DIR/run-${i}-metrics"
         rm -f -- "$error_file" "$metrics_file"
+        WORKLOAD_UNIT="bench-run-$MAIN_PID-$i"
+        WORKLOAD_CGROUP=""
+        [[ "$CGROUP_MODE" != dir ]] || WORKLOAD_CGROUP="$CGROUP_DIR"
+        WORKLOAD_CGROUP_FILE="$OUT_DIR/run-${i}-cgroup"
+        rm -f -- "$WORKLOAD_CGROUP_FILE"
         # Keep the wipe descriptor in the controller, outside arbitrary workload commands.
+        WORKLOAD_LAUNCHING=1
         (
             if [[ -n "$WIPE_DEV" ]]; then exec {WIPE_FD}<&-; fi
             run_in_cgroup "$worker" "$i"
         ) &
-        ACTIVE_CHILD_PID=$!
+        WORKLOAD_PGID=$!
+        WORKLOAD_LAUNCHING=0
         run_rc=0
-        wait "$ACTIVE_CHILD_PID" || run_rc=$?
-        ACTIVE_CHILD_PID=""
+        wait "$WORKLOAD_PGID" || run_rc=$?
+        stop_workload || die "run $i: workload processes are still running"
         if ((run_rc != 0)); then
             if [[ -f "$error_file" ]]; then
                 read -r w sec_before sec_after <"$error_file" || die "cannot read counter error"
