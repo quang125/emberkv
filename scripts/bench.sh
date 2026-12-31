@@ -26,6 +26,20 @@
 #                          TRACE_SSD_GB, TRACE_MAX_KEYS. Prints no verdict. A missing
 #                          TRACE_FILE or a denominator of 0 prints H2=INCONCLUSIVE reason=...
 #                          (H3=...) and exits with code 3.
+#   scripts/bench.sh h4    durable write amplification (docs/design.md section 6, H4;
+#                          docs/stages/stage-7.md, T-7.6): load durable keys to 75% of SSD
+#                          capacity, then overwrite 3x SSD capacity for Zipf 0.99 and uniform
+#                          workloads, each on a fresh temporary store. Prints both ratios from
+#                          counter differences over the overwrite phase only:
+#                            data_waf  = (ssd_bytes_d0 + ssd_bytes_d1 + ssd_bytes_d2) / client_bytes_durable
+#                            total_waf = (ssd_bytes_d0 + ssd_bytes_d1 + ssd_bytes_d2 + ssd_bytes_ckpt) / client_bytes_durable
+#                          Checks required disk space before starting. Detects ERR_FULL and
+#                          prints H4=INCONCLUSIVE reason=ERR_FULL (exit 3) without printing a
+#                          ratio as if complete. Variables: H4_SHARD_GB (default 8), H4_RAM_GB
+#                          (1), H4_FILL_PCT (75), H4_OVERWRITE_MULT (3), H4_KEY_SIZE (16),
+#                          H4_VALUE_SIZE (1024), H4_CONNS (16), H4_SEED (1), H4_DIR (target/),
+#                          H4_READY_TIMEOUT_S (120), H4_ALLOW_BUFFERED (0), H4_CKPT_D0_MB,
+#                          H4_CKPT_INTERVAL_S, BENCH_BIN_DIR.
 #   scripts/bench.sh h7    skewed-load scaling on multiple shards (docs/design.md section 6, H7;
 #                          docs/stages/stage-8.md, T-8.5): 8 shards, cache data fits entirely
 #                          in RAM, 95% GET, run twice (uniform and Zipf 0.99), printing
@@ -1001,6 +1015,303 @@ bench_h7() {
     fi
 }
 
+# --- h4: durable write amplification at 75% SSD fill (T-7.6) ----------------------
+
+# Non-negative delta of counter $1 between STATS files $2 and $3, or "absent"
+# when the server does not report that counter yet.
+delta_or_absent() {
+    local name="$1" before_file="$2" after_file="$3"
+    local before after
+    before="$(counter "$name" "$before_file")"
+    after="$(counter "$name" "$after_file")"
+    if [[ -z "$before" || -z "$after" ]]; then
+        echo "absent"
+        return 0
+    fi
+    if [[ ! "$before" =~ ^[0-9]+$ || ! "$after" =~ ^[0-9]+$ ]]; then
+        echo "h4: invalid counter $name in STATS ($before -> $after)" >&2
+        return 1
+    fi
+    if ((after < before)); then
+        echo "h4: counter $name decreased ($before -> $after)" >&2
+        return 1
+    fi
+    echo $((after - before))
+}
+
+# Runs one H4 workload ($1 = label, $2 = zipf theta) on a fresh temporary store.
+# Sets H4_RUN_STATUS ("COMPLETE", "ERR_FULL", or "ZERO_CLIENT"),
+# H4_LAST_DATA_WAF, and H4_LAST_TOTAL_WAF.
+h4_run_workload() {
+    local label="$1" zipf="$2"
+    H4_RUN_STATUS=""
+    H4_LAST_DATA_WAF=""
+    H4_LAST_TOTAL_WAF=""
+
+    mkdir -p "$H4_DIR"
+    DATA_DIR="$(mktemp -d "$H4_DIR/bench-h4-${label}.XXXXXX")"
+    "$SERVER_BIN" format --dir "$DATA_DIR" --shards 1 --shard-gb "$H4_SHARD_GB" \
+        --max-keys "$H4_MAX_KEYS" >/dev/null
+
+    local port
+    port="$(free_port)"
+    local server_log="$DATA_DIR/server.log"
+    "$SERVER_BIN" run --dir "$DATA_DIR" --port "$port" --ram-gb "$H4_RAM_GB" \
+        "${H4_SERVER_FLAGS[@]}" >"$server_log" 2>&1 &
+    SERVER_PID=$!
+
+    local tries=0 limit=$((H4_READY_TIMEOUT_S * 20))
+    until "$BENCH_BIN" stats --port "$port" >/dev/null 2>&1; do
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+            echo "h4 ($label): the server exited before becoming ready" >&2
+            cat "$server_log" >&2 || true
+            exit 1
+        fi
+        tries=$((tries + 1))
+        if ((tries > limit)); then
+            echo "h4 ($label): the server was not ready after ${H4_READY_TIMEOUT_S}s" >&2
+            exit 1
+        fi
+        sleep 0.05
+    done
+
+    # Phase 1: fill durable keys to H4_FILL_PCT% of SSD capacity.
+    local fill_err="$DATA_DIR/fill.err"
+    local fill_rc=0
+    "$BENCH_BIN" fill --port "$port" --keys "$H4_FILL_KEYS" \
+        --key-size "$H4_KEY_SIZE" --value-size "$H4_VALUE_SIZE" \
+        --class durable >/dev/null 2>"$fill_err" || fill_rc=$?
+
+    local stats_before="$DATA_DIR/stats-before"
+    local fill_full_ssd=0
+    if kill -0 "$SERVER_PID" 2>/dev/null && "$BENCH_BIN" stats --port "$port" >"$stats_before" 2>/dev/null; then
+        fill_full_ssd="$(counter full_ssd "$stats_before")"
+        fill_full_ssd="${fill_full_ssd:-0}"
+    fi
+
+    if ((fill_rc != 0)); then
+        if grep -qi 'ErrFull' "$fill_err" || ((fill_full_ssd > 0)); then
+            echo "h4_run=$label status=INCOMPLETE reason=ERR_FULL phase=fill full_ssd=$fill_full_ssd"
+            H4_RUN_STATUS="ERR_FULL"
+            stop_server
+            remove_data_dir
+            return 0
+        fi
+        echo "h4 ($label): fill failed (exit $fill_rc)" >&2
+        cat "$fill_err" >&2 || true
+        exit 1
+    fi
+    if ((fill_full_ssd > 0)); then
+        echo "h4_run=$label status=INCOMPLETE reason=ERR_FULL phase=fill full_ssd=$fill_full_ssd"
+        H4_RUN_STATUS="ERR_FULL"
+        stop_server
+        remove_data_dir
+        return 0
+    fi
+
+    # Phase 2: overwrite H4_OVERWRITE_MULT * SSD capacity (stats baseline is right here).
+    local mix_out="$DATA_DIR/mix.out"
+    local mix_err="$DATA_DIR/mix.err"
+    local mix_rc=0
+    "$BENCH_BIN" mix --port "$port" --keys "$H4_FILL_KEYS" \
+        --key-size "$H4_KEY_SIZE" --value-size "$H4_VALUE_SIZE" \
+        --class durable --get-pct 0 --zipf "$zipf" \
+        --conns "$H4_CONNS" --ops "$H4_OVERWRITE_OPS" \
+        --seed "$H4_SEED" >"$mix_out" 2>"$mix_err" || mix_rc=$?
+
+    local stats_after="$DATA_DIR/stats-after"
+    if ! kill -0 "$SERVER_PID" 2>/dev/null || ! "$BENCH_BIN" stats --port "$port" >"$stats_after" 2>/dev/null; then
+        echo "h4 ($label): server stopped or refused STATS after overwrite (mix_rc=$mix_rc)" >&2
+        cat "$mix_err" >&2 || true
+        cat "$server_log" >&2 || true
+        exit 1
+    fi
+
+    local d_full_ssd
+    d_full_ssd="$(delta full_ssd "$stats_before" "$stats_after")"
+    if ((mix_rc != 0)); then
+        if grep -qi 'ErrFull' "$mix_err" || ((d_full_ssd > 0)); then
+            echo "h4_run=$label status=INCOMPLETE reason=ERR_FULL phase=overwrite full_ssd_delta=$d_full_ssd"
+            H4_RUN_STATUS="ERR_FULL"
+            stop_server
+            remove_data_dir
+            return 0
+        fi
+        echo "h4 ($label): overwrite failed (exit $mix_rc)" >&2
+        cat "$mix_err" >&2 || true
+        exit 1
+    fi
+    if ((d_full_ssd > 0)); then
+        echo "h4_run=$label status=INCOMPLETE reason=ERR_FULL phase=overwrite full_ssd_delta=$d_full_ssd"
+        H4_RUN_STATUS="ERR_FULL"
+        stop_server
+        remove_data_dir
+        return 0
+    fi
+
+    local d_client d_d0 d_d1 d_d2 d_ckpt d_corrupt d_err_read d_clean_segs
+    d_client="$(delta client_bytes_durable "$stats_before" "$stats_after")"
+    d_d0="$(delta ssd_bytes_d0 "$stats_before" "$stats_after")"
+    d_d1="$(delta_or_absent ssd_bytes_d1 "$stats_before" "$stats_after")"
+    d_d2="$(delta_or_absent ssd_bytes_d2 "$stats_before" "$stats_after")"
+    d_ckpt="$(delta ssd_bytes_ckpt "$stats_before" "$stats_after")"
+    d_corrupt="$(delta err_corrupt "$stats_before" "$stats_after")"
+    d_err_read="$(delta err_read "$stats_before" "$stats_after")"
+    d_clean_segs="$(delta_or_absent clean_segs "$stats_before" "$stats_after")"
+
+    local d1_num="$d_d1" d2_num="$d_d2"
+    if [[ "$d_d1" == "absent" ]]; then
+        d1_num=0
+        H4_CLEANER_COUNTERS_ABSENT=1
+    fi
+    if [[ "$d_d2" == "absent" ]]; then
+        d2_num=0
+        H4_CLEANER_COUNTERS_ABSENT=1
+    fi
+
+    if ((d_client == 0)); then
+        echo "h4_run=$label status=INCOMPLETE reason=client_bytes_durable_delta_is_0"
+        H4_RUN_STATUS="ZERO_CLIENT"
+        stop_server
+        remove_data_dir
+        return 0
+    fi
+
+    H4_LAST_DATA_WAF="$(LC_ALL=C awk -v d0="$d_d0" -v d1="$d1_num" -v d2="$d2_num" -v c="$d_client" \
+        'BEGIN { printf "%.4f", (d0 + d1 + d2) / c }')"
+    H4_LAST_TOTAL_WAF="$(LC_ALL=C awk -v d0="$d_d0" -v d1="$d1_num" -v d2="$d2_num" -v ck="$d_ckpt" -v c="$d_client" \
+        'BEGIN { printf "%.4f", (d0 + d1 + d2 + ck) / c }')"
+    H4_RUN_STATUS="COMPLETE"
+
+    echo "h4_run=$label status=COMPLETE"
+    echo "${label}_data_waf=$H4_LAST_DATA_WAF"
+    echo "${label}_total_waf=$H4_LAST_TOTAL_WAF"
+    echo "${label}_ssd_bytes_d0=$d_d0 ssd_bytes_d1=$d_d1 ssd_bytes_d2=$d_d2 ssd_bytes_ckpt=$d_ckpt" \
+        "client_bytes_durable=$d_client full_ssd=$d_full_ssd err_corrupt=$d_corrupt" \
+        "err_read=$d_err_read clean_segs=$d_clean_segs"
+
+    stop_server
+    remove_data_dir
+}
+
+bench_h4() {
+    H4_SHARD_GB="${H4_SHARD_GB:-8}"
+    H4_RAM_GB="${H4_RAM_GB:-1}"
+    H4_FILL_PCT="${H4_FILL_PCT:-75}"
+    H4_OVERWRITE_MULT="${H4_OVERWRITE_MULT:-3}"
+    H4_KEY_SIZE="${H4_KEY_SIZE:-16}"
+    H4_VALUE_SIZE="${H4_VALUE_SIZE:-1024}"
+    H4_CONNS="${H4_CONNS:-16}"
+    H4_SEED="${H4_SEED:-1}"
+    H4_DIR="${H4_DIR:-$ROOT/target}"
+    H4_READY_TIMEOUT_S="${H4_READY_TIMEOUT_S:-120}"
+    H4_ALLOW_BUFFERED="${H4_ALLOW_BUFFERED:-0}"
+
+    local var
+    for var in "$H4_KEY_SIZE" "$H4_CONNS" "$H4_READY_TIMEOUT_S"; do
+        if [[ ! "$var" =~ ^[1-9][0-9]*$ ]]; then
+            echo "h4: H4_KEY_SIZE, H4_CONNS and H4_READY_TIMEOUT_S must be positive integers" >&2
+            exit 2
+        fi
+    done
+    if [[ ! "$H4_VALUE_SIZE" =~ ^[0-9]+$ || ! "$H4_SEED" =~ ^[0-9]+$ ]]; then
+        echo "h4: H4_VALUE_SIZE and H4_SEED must be non-negative integers" >&2
+        exit 2
+    fi
+    for var in "$H4_SHARD_GB" "$H4_RAM_GB" "$H4_FILL_PCT" "$H4_OVERWRITE_MULT"; do
+        if [[ ! "$var" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "h4: H4_SHARD_GB, H4_RAM_GB, H4_FILL_PCT and H4_OVERWRITE_MULT must be positive numbers" >&2
+            exit 2
+        fi
+    done
+    if ! LC_ALL=C awk -v sg="$H4_SHARD_GB" -v rg="$H4_RAM_GB" -v fp="$H4_FILL_PCT" -v om="$H4_OVERWRITE_MULT" \
+        'BEGIN { exit !(sg > 0 && rg > 0 && fp > 0 && fp < 100 && om > 0) }'; then
+        echo "h4: need H4_SHARD_GB > 0, H4_RAM_GB > 0, 0 < H4_FILL_PCT < 100, and H4_OVERWRITE_MULT > 0" >&2
+        exit 2
+    fi
+
+    H4_SERVER_FLAGS=()
+    if [[ "$H4_ALLOW_BUFFERED" == "1" ]]; then
+        H4_SERVER_FLAGS+=(--allow-buffered)
+    fi
+    if [[ -n "${H4_CKPT_D0_MB:-}" ]]; then
+        H4_SERVER_FLAGS+=(--ckpt-d0-mb "$H4_CKPT_D0_MB")
+    fi
+    if [[ -n "${H4_CKPT_INTERVAL_S:-}" ]]; then
+        H4_SERVER_FLAGS+=(--ckpt-interval-s "$H4_CKPT_INTERVAL_S")
+    fi
+
+    # Geometry: 1 MiB segments, 32-byte record header, 8-byte record alignment.
+    local ssd_segs ssd_bytes rec_bytes need_bytes
+    ssd_segs="$(LC_ALL=C awk -v g="$H4_SHARD_GB" 'BEGIN { printf "%d", int(g * 1073741824 / 1048576) }')"
+    if ((ssd_segs < 32)); then
+        echo "h4: H4_SHARD_GB=$H4_SHARD_GB yields only $ssd_segs segments (need at least 32)" >&2
+        exit 2
+    fi
+    ssd_bytes=$((ssd_segs * 1048576))
+    rec_bytes=$((((32 + H4_KEY_SIZE + H4_VALUE_SIZE + 7) / 8) * 8))
+    H4_FILL_KEYS="$(LC_ALL=C awk -v b="$ssd_bytes" -v pct="$H4_FILL_PCT" -v r="$rec_bytes" \
+        'BEGIN { printf "%d", int((b * pct / 100.0) / r) }')"
+    if ((H4_FILL_KEYS < 1)); then
+        echo "h4: store is too small for one key" >&2
+        exit 2
+    fi
+    H4_MAX_KEYS=$((H4_FILL_KEYS + H4_FILL_KEYS / 10 + 1000))
+    H4_OVERWRITE_OPS="$(LC_ALL=C awk -v b="$ssd_bytes" -v mult="$H4_OVERWRITE_MULT" -v r="$rec_bytes" \
+        'BEGIN { v = (b * mult) / r; n = int(v); if (v > n) n++; printf "%d", n }')"
+    # One active shard file (1 MiB superblock area + ssd_bytes) plus 1 GiB headroom.
+    need_bytes=$((ssd_bytes + 1048576 + 1073741824))
+
+    mkdir -p "$H4_DIR"
+    local free_bytes
+    free_bytes="$(df -PB1 "$H4_DIR" | awk 'NR == 2 { print $4 }')"
+    local platform="Linux"
+    if grep -qi microsoft /proc/version 2>/dev/null; then
+        platform="WSL2"
+    fi
+    echo "h4: shard_gb=$H4_SHARD_GB ssd_segs=$ssd_segs ram_gb=$H4_RAM_GB fill_pct=$H4_FILL_PCT" \
+        "overwrite_mult=$H4_OVERWRITE_MULT fill_keys=$H4_FILL_KEYS overwrite_ops=$H4_OVERWRITE_OPS" \
+        "key_size=$H4_KEY_SIZE value_size=$H4_VALUE_SIZE rec_bytes=$rec_bytes conns=$H4_CONNS" \
+        "seed=$H4_SEED need_bytes=$need_bytes free_bytes=$free_bytes platform=$platform"
+
+    if [[ ! "$free_bytes" =~ ^[0-9]+$ ]] || ((free_bytes < need_bytes)); then
+        echo "H4=INCONCLUSIVE reason=disk_too_small need_bytes=$need_bytes free_bytes=$free_bytes dir=$H4_DIR"
+        exit 3
+    fi
+
+    local bin_dir="${BENCH_BIN_DIR:-$ROOT/target/release}"
+    if [[ -z "${BENCH_BIN_DIR:-}" ]]; then
+        cargo build --release -q -p emberkv-server -p emberkv-bench
+    fi
+    SERVER_BIN="$bin_dir/emberkv-server"
+    BENCH_BIN="$bin_dir/emberkv-bench"
+
+    H4_CLEANER_COUNTERS_ABSENT=0
+    h4_run_workload zipf099 0.99
+    local zipf_status="$H4_RUN_STATUS" zipf_data="$H4_LAST_DATA_WAF" zipf_total="$H4_LAST_TOTAL_WAF"
+
+    h4_run_workload uniform 0
+    local uni_status="$H4_RUN_STATUS" uni_data="$H4_LAST_DATA_WAF" uni_total="$H4_LAST_TOTAL_WAF"
+
+    if [[ "$zipf_status" == "ERR_FULL" || "$uni_status" == "ERR_FULL" ]]; then
+        echo "H4=INCONCLUSIVE reason=ERR_FULL zipf099=$zipf_status uniform=$uni_status"
+        exit 3
+    fi
+    if [[ "$zipf_status" != "COMPLETE" || "$uni_status" != "COMPLETE" ]]; then
+        echo "H4=INCONCLUSIVE reason=incomplete_overwrite zipf099=$zipf_status uniform=$uni_status"
+        exit 3
+    fi
+
+    echo "H4_ZIPF099_DATA_WAF=$zipf_data"
+    echo "H4_ZIPF099_TOTAL_WAF=$zipf_total"
+    echo "H4_UNIFORM_DATA_WAF=$uni_data"
+    echo "H4_UNIFORM_TOTAL_WAF=$uni_total"
+    echo "H4=$zipf_total"
+    if ((H4_CLEANER_COUNTERS_ABSENT != 0)); then
+        echo "H4_NOTE=cleaner_counters_absent"
+    fi
+}
+
 case "${1:-}" in
 h1)
     bench_h1
@@ -1011,6 +1322,9 @@ cold)
 h2 | h3)
     bench_trace "$1"
     ;;
+h4)
+    bench_h4
+    ;;
 h7)
     bench_h7
     ;;
@@ -1018,7 +1332,7 @@ h8)
     bench_h8
     ;;
 *)
-    echo "usage: scripts/bench.sh h1|cold|h2|h3|h7|h8" >&2
+    echo "usage: scripts/bench.sh h1|cold|h2|h3|h4|h7|h8" >&2
     exit 2
     ;;
 esac

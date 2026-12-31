@@ -11,6 +11,7 @@
 
 pub mod embedded;
 pub mod hist;
+pub mod record;
 pub mod report;
 pub mod trace;
 pub mod workload;
@@ -19,7 +20,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,6 +36,9 @@ use emberkv_proto as _;
 
 use crate::embedded::{EmbeddedCfg, EmbeddedSession, EmbeddedStore, DEFAULT_RAM_GB_PER_SHARD};
 use crate::hist::Histogram;
+use crate::record::{
+    classify_value, versioned_value, RecordTable, VerifyOutcome, MIN_RECORD_VALUE_SIZE,
+};
 use crate::report::{collect_tcp_stats, format_hit_rate, RunReport, StatsSnapshot};
 use crate::trace::{replay_trace, TraceCfg, DEFAULT_MAX_SECONDS, DEFAULT_SPEED};
 use crate::workload::{
@@ -48,15 +52,16 @@ pub const EXIT_FAILURE: i32 = 1;
 
 /// How to run the program, printed on a bad command line.
 pub const USAGE: &str = "usage:
-  emberkv-bench fill --port <base port> [--host <host>] --keys <n> --key-size <bytes> --value-size <bytes> [--class cache|durable]
+  emberkv-bench fill --port <base port> [--host <host>] --keys <n> --key-size <bytes> --value-size <bytes> [--class cache|durable] [--record <path>] [--record-seed <u64>]
   emberkv-bench stats --port <base port> [--host <host>] [--shard <id|all>]
   emberkv-bench mix  (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
-                     --keys <n> --get-pct <0..100> --seconds <s> (--conns <c> | --threads <t>) --zipf <theta>
+                     --keys <n> --get-pct <0..100> (--seconds <s> | --ops <n>) (--conns <c> | --threads <t>) --zipf <theta>
                      [--key-size <bytes, default 16>] [--value-size <bytes, default 16>]
                      [--class cache|durable | --durable-pct <0..100>]
-                     [--ttl <0|none|s|min..max|t:w,...>]
+                     [--cache-keys <n>] [--ttl <0|none|s|min..max|t:w,...>]
                      [--mode closed|open] [--rate <ops/s>]
                      [--pin-cores <c1,c2,...|a-b>] [--per-shard]
+                     [--record <path>] [--allow-err-full]
                      [--seed <u64>] [--out <path>]
   emberkv-bench ycsb --workload <a|b|c|d|f>
                      (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
@@ -68,7 +73,9 @@ pub const USAGE: &str = "usage:
                      [--pin-cores <c1,c2,...|a-b>] [--per-shard]
                      [--seed <u64>] [--out <path>]
   emberkv-bench trace --file <path> --port <base port> [--host <host>]
-                      [--speed <factor, default 1.0>] [--max-seconds <s, default 86400; 0=all>]";
+                      [--speed <factor, default 1.0>] [--max-seconds <s, default 86400; 0=all>]
+  emberkv-bench verify --port <base port> [--host <host>] --record <path>
+                       [--sample <n, default 0 (all)>] [--seed <u64>] [--batch <n, default 256>]";
 
 /// Default host.
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -79,13 +86,19 @@ const DEFAULT_VALUE_SIZE: usize = 16;
 /// connection allows (`docs/protocol.md` section 5), so client and server
 /// never wait for each other.
 const FILL_BATCH: usize = 512;
+/// Default pipelined GET batch size for `verify`.
+const VERIFY_BATCH_DEFAULT: usize = 256;
+/// Periodic checkpoint interval (keys) while `fill --record` runs.
+const RECORD_FILL_SAVE_EVERY: u64 = 100_000;
 
 /// Flags shared by `mix` and `ycsb` (value flags).
 const RUN_VALUE_FLAGS: &[&str] = &[
     "host",
     "port",
     "keys",
+    "cache-keys",
     "seconds",
+    "ops",
     "conns",
     "threads",
     "zipf",
@@ -97,6 +110,7 @@ const RUN_VALUE_FLAGS: &[&str] = &[
     "mode",
     "rate",
     "pin-cores",
+    "record",
     "seed",
     "out",
     "ram-gb",
@@ -107,7 +121,13 @@ const RUN_VALUE_FLAGS: &[&str] = &[
 ];
 
 /// Boolean flags shared by `mix` and `ycsb`.
-const RUN_BOOL_FLAGS: &[&str] = &["embedded", "ram-only", "no-prefill", "per-shard"];
+const RUN_BOOL_FLAGS: &[&str] = &[
+    "embedded",
+    "ram-only",
+    "no-prefill",
+    "per-shard",
+    "allow-err-full",
+];
 
 /// Why a run did not complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +243,34 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError> {
                 ],
             )
         }
+        "verify" => {
+            let cfg = VerifyCfg::parse(rest)?;
+            let s = verify(&cfg)?;
+            write_lines(
+                out,
+                &[
+                    ("checked", s.checked.to_string()),
+                    ("ok", s.ok.to_string()),
+                    ("lost", s.lost.to_string()),
+                    ("old", s.old.to_string()),
+                    ("wrong", s.wrong.to_string()),
+                    ("corrupt", s.corrupt.to_string()),
+                    ("errors", s.errors.to_string()),
+                ],
+            )?;
+            if s.has_failures() {
+                let detail = if s.samples.is_empty() {
+                    String::new()
+                } else {
+                    format!("; first: {}", s.samples.join("; "))
+                };
+                return failed(format!(
+                    "verify found failures: lost={} old={} wrong={} corrupt={} errors={}{detail}",
+                    s.lost, s.old, s.wrong, s.corrupt, s.errors
+                ));
+            }
+            Ok(())
+        }
         other => usage(format!("unknown command `{other}`")),
     }
 }
@@ -260,6 +308,10 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
         for (shard, rate) in r.shard_ops_per_s.iter().enumerate() {
             summary.push((format!("shard_{shard}_ops_per_s"), format!("{rate:.0}")));
         }
+    }
+    if spec.allow_err_full {
+        summary.push(("err_full".to_string(), r.err_full.to_string()));
+        summary.push(("err_corrupt".to_string(), r.err_corrupt.to_string()));
     }
     for (name, value) in &summary {
         if let Err(e) = writeln!(out, "{name}={value}") {
@@ -614,31 +666,153 @@ struct FillCfg {
     key_size: usize,
     value_size: usize,
     class: Class,
+    record: Option<PathBuf>,
+    record_seed: u64,
 }
 
 impl FillCfg {
     fn parse(args: &[String]) -> Result<FillCfg, BenchError> {
         let flags = Flags::parse(
             args,
-            &["host", "port", "keys", "key-size", "value-size", "class"],
+            &[
+                "host",
+                "port",
+                "keys",
+                "key-size",
+                "value-size",
+                "class",
+                "record",
+                "record-seed",
+            ],
             &[],
         )?;
+        let record = flags.text("record").map(PathBuf::from);
+        let record_seed: u64 = flags.optional("record-seed")?.unwrap_or(SEED);
         let cfg = FillCfg {
             target: Target::from(&flags)?,
             keys: flags.require("keys")?,
             key_size: flags.require("key-size")?,
             value_size: flags.require("value-size")?,
             class: class_of(&flags)?,
+            record,
+            record_seed,
         };
         check_sizes(cfg.keys, cfg.key_size, cfg.value_size)?;
+        if cfg.record.is_some() {
+            if cfg.class != Class::Durable {
+                return usage("--record in fill requires --class durable");
+            }
+            if cfg.value_size < MIN_RECORD_VALUE_SIZE {
+                return usage(format!(
+                    "--record requires --value-size >= {MIN_RECORD_VALUE_SIZE}"
+                ));
+            }
+        }
         Ok(cfg)
     }
 }
 
 /// PUTs keys `0..keys` in batches; returns how many were stored. Any reply
-/// that is not `OK` fails the run.
+/// that is not `OK` fails the run. When `--record <path>` is given, writes
+/// versioned values and persists confirmed keys atomically so an interrupted
+/// fill can resume without losing progress.
 fn fill(cfg: &FillCfg) -> Result<u64, BenchError> {
     let mut client = cfg.target.connect()?;
+    if let Some(path) = &cfg.record {
+        let rec = if path.exists() {
+            let loaded = RecordTable::load(path).map_err(BenchError::Failed)?;
+            if loaded.keys() != cfg.keys
+                || loaded.key_size() != cfg.key_size
+                || loaded.value_size() != cfg.value_size
+            {
+                return failed(format!(
+                    "existing record {} has (keys={}, key_size={}, value_size={}), \
+                     expected ({}, {}, {})",
+                    path.display(),
+                    loaded.keys(),
+                    loaded.key_size(),
+                    loaded.value_size(),
+                    cfg.keys,
+                    cfg.key_size,
+                    cfg.value_size
+                ));
+            }
+            loaded
+        } else {
+            RecordTable::new(cfg.keys, cfg.key_size, cfg.value_size, cfg.record_seed)
+                .map_err(BenchError::Failed)?
+        };
+        let stop = emberkv_uring::sys::stop_flag().ok();
+        let seed = rec.seed();
+        let mut since_save = 0u64;
+        let mut pending: Vec<u64> = Vec::with_capacity(FILL_BATCH);
+        let mut i = 0u64;
+        let mut fill_err: Option<BenchError> = None;
+
+        while i < cfg.keys {
+            if stop.is_some_and(|f| f.load(Ordering::Acquire)) {
+                fill_err = Some(BenchError::Failed("fill interrupted by signal".into()));
+                break;
+            }
+            pending.clear();
+            while i < cfg.keys && pending.len() < FILL_BATCH {
+                if rec.state(i).0 == 0 {
+                    pending.push(i);
+                }
+                i += 1;
+            }
+            if pending.is_empty() {
+                break;
+            }
+            let mut pipe = client.pipeline();
+            for &k in &pending {
+                let _ = rec.begin_put(k).map_err(BenchError::Failed)?;
+                pipe.put(
+                    cfg.class,
+                    &key_for(k, cfg.key_size),
+                    &versioned_value(seed, k, 1, cfg.value_size),
+                    0,
+                );
+            }
+            let replies = match pipe.finish() {
+                Ok(r) => r,
+                Err(e) => {
+                    fill_err = Some(BenchError::Failed(format!(
+                        "batch at key {}: {e}",
+                        pending[0]
+                    )));
+                    break;
+                }
+            };
+            for (&k, r) in pending.iter().zip(&replies) {
+                if r.status != Status::Ok {
+                    rec.abort_put_rejected(k, 0);
+                    if fill_err.is_none() {
+                        fill_err = Some(BenchError::Failed(format!(
+                            "PUT of key {k} answered {:?}",
+                            r.status
+                        )));
+                    }
+                } else {
+                    rec.commit_put(k, 1);
+                    since_save += 1;
+                }
+            }
+            if fill_err.is_some() {
+                break;
+            }
+            if since_save >= RECORD_FILL_SAVE_EVERY {
+                rec.save_atomic(path).map_err(BenchError::Failed)?;
+                since_save = 0;
+            }
+        }
+        rec.save_atomic(path).map_err(BenchError::Failed)?;
+        if let Some(err) = fill_err {
+            return Err(err);
+        }
+        return Ok(rec.confirmed_key_count());
+    }
+
     let mut next = 0u64;
     while next < cfg.keys {
         let end = cfg.keys.min(next + FILL_BATCH as u64);
@@ -666,6 +840,174 @@ fn fill(cfg: &FillCfg) -> Result<u64, BenchError> {
 }
 
 // ---------------------------------------------------------------------------
+// verify
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifyCfg {
+    target: Target,
+    record: PathBuf,
+    sample: u64,
+    seed: u64,
+    batch: usize,
+}
+
+impl VerifyCfg {
+    fn parse(args: &[String]) -> Result<VerifyCfg, BenchError> {
+        let flags = Flags::parse(
+            args,
+            &["host", "port", "record", "sample", "seed", "batch"],
+            &[],
+        )?;
+        let record_text = flags
+            .text("record")
+            .ok_or_else(|| BenchError::Usage("missing --record".into()))?;
+        if record_text.is_empty() {
+            return usage("--record must not be empty");
+        }
+        let sample: u64 = flags.optional("sample")?.unwrap_or(0);
+        let seed: u64 = flags.optional("seed")?.unwrap_or(SEED);
+        let batch: usize = flags.optional("batch")?.unwrap_or(VERIFY_BATCH_DEFAULT);
+        if batch == 0 || batch > FILL_BATCH {
+            return usage(format!("--batch must be 1..={FILL_BATCH}"));
+        }
+        Ok(VerifyCfg {
+            target: Target::from(&flags)?,
+            record: PathBuf::from(record_text),
+            sample,
+            seed,
+            batch,
+        })
+    }
+}
+
+/// Summary of verifying sampled durable keys against a [`RecordTable`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct VerifySummary {
+    checked: u64,
+    ok: u64,
+    lost: u64,
+    old: u64,
+    wrong: u64,
+    corrupt: u64,
+    errors: u64,
+    samples: Vec<String>,
+}
+
+impl VerifySummary {
+    fn has_failures(&self) -> bool {
+        self.lost > 0 || self.old > 0 || self.wrong > 0 || self.corrupt > 0 || self.errors > 0
+    }
+
+    fn note(&mut self, msg: String) {
+        if self.samples.len() < 5 {
+            self.samples.push(msg);
+        }
+    }
+}
+
+fn verify(cfg: &VerifyCfg) -> Result<VerifySummary, BenchError> {
+    let rec = RecordTable::load(&cfg.record).map_err(BenchError::Failed)?;
+    let confirmed_total = rec.confirmed_key_count();
+    if confirmed_total == 0 {
+        return failed(format!(
+            "record {} has 0 confirmed keys to verify",
+            cfg.record.display()
+        ));
+    }
+    let mut client = cfg.target.connect()?;
+    let mut summary = VerifySummary::default();
+    let mut batch_items: Vec<(u64, u32, u32)> = Vec::with_capacity(cfg.batch);
+    let key_size = rec.key_size();
+    let value_size = rec.value_size();
+    let seed = rec.seed();
+
+    let flush_batch = |client: &mut Client,
+                       items: &mut Vec<(u64, u32, u32)>,
+                       summary: &mut VerifySummary|
+     -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut pipe = client.pipeline();
+        for &(key_id, _, _) in items.iter() {
+            pipe.get(Class::Durable, &key_for(key_id, key_size));
+        }
+        let replies = pipe
+            .finish()
+            .map_err(|e| format!("verify batch at key {}: {e}", items[0].0))?;
+        for (&(key_id, confirmed, attempted), reply) in items.iter().zip(&replies) {
+            summary.checked += 1;
+            match reply.status {
+                Status::Ok => {
+                    match classify_value(
+                        seed,
+                        key_id,
+                        value_size,
+                        confirmed,
+                        attempted,
+                        Some(&reply.payload),
+                    ) {
+                        VerifyOutcome::Ok => summary.ok += 1,
+                        VerifyOutcome::Lost => {
+                            summary.lost += 1;
+                            summary.note(format!("key={key_id} kind=lost confirmed={confirmed}"));
+                        }
+                        VerifyOutcome::Old { got_ver, confirmed } => {
+                            summary.old += 1;
+                            summary.note(format!(
+                                "key={key_id} kind=old got_ver={got_ver} confirmed={confirmed}"
+                            ));
+                        }
+                        VerifyOutcome::Wrong { got_ver } => {
+                            summary.wrong += 1;
+                            summary.note(format!(
+                                "key={key_id} kind=wrong got_ver={got_ver:?} confirmed={confirmed} attempted={attempted} len={}",
+                                reply.payload.len()
+                            ));
+                        }
+                    }
+                }
+                Status::NotFound => {
+                    match classify_value(seed, key_id, value_size, confirmed, attempted, None) {
+                        VerifyOutcome::Ok => summary.ok += 1,
+                        VerifyOutcome::Lost => {
+                            summary.lost += 1;
+                            summary.note(format!("key={key_id} kind=lost confirmed={confirmed}"));
+                        }
+                        VerifyOutcome::Old { .. } | VerifyOutcome::Wrong { .. } => {
+                            summary.wrong += 1;
+                        }
+                    }
+                }
+                Status::ErrCorrupt => {
+                    summary.corrupt += 1;
+                    summary.note(format!("key={key_id} kind=corrupt status=ErrCorrupt"));
+                }
+                other => {
+                    summary.errors += 1;
+                    summary.note(format!("key={key_id} kind=error status={other:?}"));
+                }
+            }
+        }
+        items.clear();
+        Ok(())
+    };
+
+    rec.for_each_sampled_confirmed(cfg.sample, cfg.seed, |key_id, confirmed, attempted| {
+        batch_items.push((key_id, confirmed, attempted));
+        if batch_items.len() >= cfg.batch {
+            flush_batch(&mut client, &mut batch_items, &mut summary)?;
+        }
+        Ok(())
+    })
+    .map_err(BenchError::Failed)?;
+
+    flush_batch(&mut client, &mut batch_items, &mut summary).map_err(BenchError::Failed)?;
+    Ok(summary)
+}
+
+// ---------------------------------------------------------------------------
 // mix and ycsb
 // ---------------------------------------------------------------------------
 
@@ -676,10 +1018,12 @@ struct RunSpec {
     workload: Option<Workload>,
     target: TargetCfg,
     keys: u64,
+    cache_keys: u64,
     get_pct: u8,
     durable_pct: u8,
     ttl: TtlDist,
-    seconds: f64,
+    seconds: Option<f64>,
+    ops: Option<u64>,
     conns: usize,
     mode: Mode,
     zipf: f64,
@@ -688,6 +1032,8 @@ struct RunSpec {
     pin_cores: Vec<usize>,
     pin_cores_spec: Option<String>,
     per_shard: bool,
+    record: Option<PathBuf>,
+    allow_err_full: bool,
     seed: u64,
     out_path: Option<PathBuf>,
 }
@@ -728,9 +1074,23 @@ impl RunSpec {
         let key_size: usize = flags.optional("key-size")?.unwrap_or(DEFAULT_KEY_SIZE);
         let value_size: usize = flags.optional("value-size")?.unwrap_or(DEFAULT_VALUE_SIZE);
         check_sizes(keys, key_size, value_size)?;
-        let seconds: f64 = flags.require("seconds")?;
-        if !(seconds.is_finite() && seconds > 0.0 && seconds <= 1e6) {
-            return usage("--seconds must be a positive number");
+        let cache_keys: u64 = flags.optional("cache-keys")?.unwrap_or(keys);
+        check_sizes(cache_keys, key_size, value_size)?;
+        let seconds: Option<f64> = flags.optional("seconds")?;
+        let ops: Option<u64> = flags.optional("ops")?;
+        match (seconds, ops) {
+            (Some(_), Some(_)) => return usage("--seconds and --ops cannot be used together"),
+            (None, None) => return usage("missing --seconds (or --ops)"),
+            (Some(s), None) => {
+                if !(s.is_finite() && s > 0.0 && s <= 1e6) {
+                    return usage("--seconds must be a positive number");
+                }
+            }
+            (None, Some(n)) => {
+                if n == 0 {
+                    return usage("--ops must be at least 1");
+                }
+            }
         }
         let conns = threads_of(flags)?;
         if !(zipf.is_finite() && zipf >= 0.0) {
@@ -742,11 +1102,31 @@ impl RunSpec {
             None => TtlDist::None,
         };
         let mode = mode_of(flags)?;
+        if ops.is_some() && matches!(mode, Mode::Open { .. }) {
+            return usage("--ops cannot be used with --mode open");
+        }
         let (pin_cores, pin_cores_spec) = match flags.text("pin-cores") {
             Some(raw) => (parse_core_list(raw)?, Some(raw.to_string())),
             None => (Vec::new(), None),
         };
         let per_shard = flags.flag("per-shard");
+        let allow_err_full = flags.flag("allow-err-full");
+        let record = flags.text("record").map(PathBuf::from);
+        if record.is_some() {
+            if durable_pct == 0 {
+                return usage(
+                    "--record requires durable operations (--class durable or --durable-pct > 0)",
+                );
+            }
+            if value_size < MIN_RECORD_VALUE_SIZE {
+                return usage(format!(
+                    "--record requires --value-size >= {MIN_RECORD_VALUE_SIZE}"
+                ));
+            }
+            if workload == Some(Workload::D) {
+                return usage("--record cannot be used with YCSB workload D");
+            }
+        }
         let seed: u64 = flags.optional("seed")?.unwrap_or(SEED);
         let out_path = flags.text("out").map(PathBuf::from);
         let target = TargetCfg::from_flags(flags, keys, durable_pct)?;
@@ -755,10 +1135,12 @@ impl RunSpec {
             workload,
             target,
             keys,
+            cache_keys,
             get_pct,
             durable_pct,
             ttl,
             seconds,
+            ops,
             conns,
             mode,
             zipf,
@@ -767,6 +1149,8 @@ impl RunSpec {
             pin_cores,
             pin_cores_spec,
             per_shard,
+            record,
+            allow_err_full,
             seed,
             out_path,
         })
@@ -798,10 +1182,18 @@ impl RunSpec {
             }
         }
         p.push(("keys".into(), self.keys.to_string()));
+        if self.cache_keys != self.keys {
+            p.push(("cache_keys".into(), self.cache_keys.to_string()));
+        }
         p.push(("get_pct".into(), self.get_pct.to_string()));
         p.push(("durable_pct".into(), self.durable_pct.to_string()));
         p.push(("ttl".into(), self.ttl.to_string()));
-        p.push(("seconds".into(), format!("{}", self.seconds)));
+        if let Some(s) = self.seconds {
+            p.push(("seconds".into(), format!("{s}")));
+        }
+        if let Some(n) = self.ops {
+            p.push(("ops".into(), n.to_string()));
+        }
         p.push(("conns".into(), self.conns.to_string()));
         p.push(("threads".into(), self.conns.to_string()));
         if let Some(cores) = &self.pin_cores_spec {
@@ -870,6 +1262,8 @@ struct WorkerResult {
     miss_cache: u64,
     hit_durable: u64,
     miss_durable: u64,
+    err_full: u64,
+    err_corrupt: u64,
     shard_ops: Vec<u64>,
     elapsed: Duration,
     errors: Vec<String>,
@@ -889,6 +1283,8 @@ struct MixResult {
     miss_cache: u64,
     hit_durable: u64,
     miss_durable: u64,
+    err_full: u64,
+    err_corrupt: u64,
     shard_ops: Vec<u64>,
     shard_ops_per_s: Vec<f64>,
     stats_before: StatsSnapshot,
@@ -1047,21 +1443,79 @@ fn execute_run_with(
         Vec::new()
     };
 
+    let record = match &spec.record {
+        None => None,
+        Some(path) => {
+            let rec = if path.exists() {
+                let loaded = RecordTable::load(path).map_err(BenchError::Failed)?;
+                if loaded.keys() != spec.keys
+                    || loaded.key_size() != spec.key_size
+                    || loaded.value_size() != spec.value_size
+                {
+                    return failed(format!(
+                        "existing record {} has (keys={}, key_size={}, value_size={}), \
+                         expected ({}, {}, {})",
+                        path.display(),
+                        loaded.keys(),
+                        loaded.key_size(),
+                        loaded.value_size(),
+                        spec.keys,
+                        spec.key_size,
+                        spec.value_size
+                    ));
+                }
+                loaded
+            } else {
+                RecordTable::new(spec.keys, spec.key_size, spec.value_size, spec.seed)
+                    .map_err(BenchError::Failed)?
+            };
+            Some(rec)
+        }
+    };
+    let stop_flag = if spec.record.is_some() {
+        emberkv_uring::sys::stop_flag().ok()
+    } else {
+        None
+    };
+
     let nshards = usize::from(sessions[0].nshards());
     let zipf = Zipf::new(spec.keys, spec.zipf);
+    let cache_zipf = if spec.cache_keys == spec.keys {
+        None
+    } else {
+        Some(Zipf::new(spec.cache_keys, spec.zipf))
+    };
     let next_key = AtomicU64::new(spec.keys);
+    let remaining_ops = spec.ops.map(AtomicU64::new);
     let start_line = Barrier::new(spec.conns);
-    let duration = Duration::from_secs_f64(spec.seconds);
+    let duration = spec.seconds.map(Duration::from_secs_f64);
     let results: Vec<WorkerResult> = thread::scope(|scope| {
         let handles: Vec<_> = sessions
             .drain(..)
             .enumerate()
             .map(|(n, session)| {
-                let (zipf, next_key, start_line) = (&zipf, &next_key, &start_line);
+                let (zipf, cache_zipf, next_key, remaining_ops, start_line, record) = (
+                    &zipf,
+                    cache_zipf.as_ref().unwrap_or(&zipf),
+                    &next_key,
+                    remaining_ops.as_ref(),
+                    &start_line,
+                    record.as_ref(),
+                );
                 scope.spawn(move || {
-                    worker(
-                        spec, session, n as u64, zipf, next_key, start_line, duration,
-                    )
+                    worker(WorkerCtx {
+                        spec,
+                        session,
+                        n: n as u64,
+                        zipf,
+                        cache_zipf,
+                        next_key,
+                        remaining_ops,
+                        start_line,
+                        duration,
+                        record,
+                        stop_flag,
+                    })
                 })
             })
             .collect();
@@ -1070,6 +1524,12 @@ fn execute_run_with(
             .map(|h| h.join().expect("worker thread panicked"))
             .collect()
     });
+
+    // Always persist confirmed writes and any in-flight flags before checking
+    // worker errors (e.g. a server killed with kill -9 mid-run).
+    if let (Some(path), Some(rec)) = (&spec.record, &record) {
+        rec.save_atomic(path).map_err(BenchError::Failed)?;
+    }
 
     let mut hist = Histogram::new();
     let mut errors = Vec::new();
@@ -1080,6 +1540,8 @@ fn execute_run_with(
     let mut miss_cache = 0u64;
     let mut hit_durable = 0u64;
     let mut miss_durable = 0u64;
+    let mut err_full = 0u64;
+    let mut err_corrupt = 0u64;
     let mut shard_ops = vec![0u64; nshards];
     for r in &results {
         hist.merge(&r.hist);
@@ -1089,6 +1551,8 @@ fn execute_run_with(
         miss_cache += r.miss_cache;
         hit_durable += r.hit_durable;
         miss_durable += r.miss_durable;
+        err_full += r.err_full;
+        err_corrupt += r.err_corrupt;
         for (dst, &src) in shard_ops.iter_mut().zip(&r.shard_ops) {
             *dst += src;
         }
@@ -1130,7 +1594,7 @@ fn execute_run_with(
         )?;
     }
     let elapsed_s = match spec.mode {
-        Mode::Open { .. } => elapsed.as_secs_f64().max(spec.seconds),
+        Mode::Open { .. } => elapsed.as_secs_f64().max(spec.seconds.unwrap_or(0.0)),
         Mode::Closed => elapsed.as_secs_f64(),
     };
     let (p50_us, p99_us, p999_us) = latency_percentiles_us(&hist);
@@ -1160,6 +1624,8 @@ fn execute_run_with(
         miss_cache,
         hit_durable,
         miss_durable,
+        err_full,
+        err_corrupt,
         shard_ops,
         shard_ops_per_s,
         stats_before,
@@ -1173,6 +1639,7 @@ fn do_get(
     key_id: u64,
     key: &[u8],
     value_size: usize,
+    err_corrupt: &mut u64,
 ) -> Result<bool, String> {
     match session.get(class, key) {
         Ok(Ok(Some(v))) if v != value_for(key_id, value_size) => {
@@ -1180,6 +1647,10 @@ fn do_get(
         }
         Ok(Ok(Some(_))) => Ok(true),
         Ok(Ok(None)) => Ok(false),
+        Ok(Err(Status::ErrCorrupt)) => {
+            *err_corrupt += 1;
+            Err(format!("GET of key {key_id} answered ErrCorrupt"))
+        }
         Ok(Err(status)) => Err(format!("GET of key {key_id} answered {status:?}")),
         Err(e) => Err(format!("GET of key {key_id}: {e}")),
     }
@@ -1187,29 +1658,152 @@ fn do_get(
 
 fn do_put(
     session: &mut Session,
+    spec: &RunSpec,
     class: Class,
     key_id: u64,
     key: &[u8],
-    value_size: usize,
     ttl_s: u32,
+    err_full: &mut u64,
 ) -> Result<(), String> {
-    match session.put(class, key, &value_for(key_id, value_size), ttl_s) {
+    match session.put(class, key, &value_for(key_id, spec.value_size), ttl_s) {
         Ok(Ok(())) => Ok(()),
+        Ok(Err(Status::ErrFull)) if spec.allow_err_full => {
+            *err_full += 1;
+            Ok(())
+        }
         Ok(Err(status)) => Err(format!("PUT of key {key_id} answered {status:?}")),
         Err(e) => Err(format!("PUT of key {key_id}: {e}")),
     }
 }
 
-fn worker(
-    spec: &RunSpec,
-    mut session: Session,
+fn do_recorded_get(
+    session: &mut Session,
+    rec: &RecordTable,
+    key_id: u64,
+    key: &[u8],
+    err_corrupt: &mut u64,
+) -> Result<bool, String> {
+    let _guard = rec.lock_key(key_id);
+    let (confirmed, attempted) = rec.state(key_id);
+    match session.get(Class::Durable, key) {
+        Ok(Ok(opt)) => {
+            match classify_value(
+                rec.seed(),
+                key_id,
+                rec.value_size(),
+                confirmed,
+                attempted,
+                opt.as_deref(),
+            ) {
+                VerifyOutcome::Ok => Ok(opt.is_some()),
+                VerifyOutcome::Lost => Err(format!(
+                    "durable GET of key {key_id} lost confirmed version {confirmed}"
+                )),
+                VerifyOutcome::Old { got_ver, confirmed } => Err(format!(
+                    "durable GET of key {key_id} returned old version {got_ver} < confirmed {confirmed}"
+                )),
+                VerifyOutcome::Wrong { got_ver } => Err(format!(
+                    "durable GET of key {key_id} returned wrong value (got_ver={got_ver:?})"
+                )),
+            }
+        }
+        Ok(Err(Status::ErrCorrupt)) => {
+            *err_corrupt += 1;
+            Err(format!("durable GET of key {key_id} answered ErrCorrupt"))
+        }
+        Ok(Err(status)) => Err(format!("durable GET of key {key_id} answered {status:?}")),
+        Err(e) => Err(format!("durable GET of key {key_id}: {e}")),
+    }
+}
+
+fn do_recorded_put(
+    session: &mut Session,
+    rec: &RecordTable,
+    key_id: u64,
+    key: &[u8],
+    allow_err_full: bool,
+    err_full: &mut u64,
+    err_corrupt: &mut u64,
+) -> Result<(), String> {
+    let _guard = rec.lock_key(key_id);
+    let (confirmed, attempted) = rec.state(key_id);
+    if attempted > confirmed {
+        // Resolve an uncertain write from an earlier crashed run before picking
+        // the next version so version numbers never collide.
+        match session.get(Class::Durable, key) {
+            Ok(Ok(Some(bytes))) => {
+                let want =
+                    versioned_value(rec.seed(), key_id, u64::from(attempted), rec.value_size());
+                rec.resolve_in_flight(key_id, bytes == want);
+            }
+            Ok(Ok(None)) => rec.resolve_in_flight(key_id, false),
+            Ok(Err(Status::ErrCorrupt)) => {
+                *err_corrupt += 1;
+                return Err(format!(
+                    "durable GET (in-flight resolve) of key {key_id} answered ErrCorrupt"
+                ));
+            }
+            Ok(Err(status)) => {
+                return Err(format!(
+                    "durable GET (in-flight resolve) of key {key_id} answered {status:?}"
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "durable GET (in-flight resolve) of key {key_id}: {e}"
+                ))
+            }
+        }
+    }
+    let (prev_confirmed, next_ver) = rec.begin_put(key_id)?;
+    let val = versioned_value(rec.seed(), key_id, u64::from(next_ver), rec.value_size());
+    // Durable records tracked for soak verification never expire (ttl_s = 0).
+    match session.put(Class::Durable, key, &val, 0) {
+        Ok(Ok(())) => {
+            rec.commit_put(key_id, next_ver);
+            Ok(())
+        }
+        Ok(Err(Status::ErrFull)) if allow_err_full => {
+            rec.abort_put_rejected(key_id, prev_confirmed);
+            *err_full += 1;
+            Ok(())
+        }
+        Ok(Err(status)) => {
+            rec.abort_put_rejected(key_id, prev_confirmed);
+            Err(format!("PUT of key {key_id} answered {status:?}"))
+        }
+        Err(e) => {
+            // Keep the in_flight bit set so post-crash verify accepts either
+            // `prev_confirmed` or `next_ver`.
+            Err(format!("PUT of key {key_id}: {e}"))
+        }
+    }
+}
+
+/// Atomically claims one op from `remaining`; returns `false` when exhausted.
+fn claim_op(remaining: &AtomicU64) -> bool {
+    remaining
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1))
+        .is_ok()
+}
+
+struct WorkerCtx<'a> {
+    spec: &'a RunSpec,
+    session: Session,
     n: u64,
-    zipf: &Zipf,
-    next_key: &AtomicU64,
-    start_line: &Barrier,
-    duration: Duration,
-) -> WorkerResult {
-    let mut rng = Rng(spec.seed ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    zipf: &'a Zipf,
+    cache_zipf: &'a Zipf,
+    next_key: &'a AtomicU64,
+    remaining_ops: Option<&'a AtomicU64>,
+    start_line: &'a Barrier,
+    duration: Option<Duration>,
+    record: Option<&'a RecordTable>,
+    stop_flag: Option<&'a AtomicBool>,
+}
+
+fn worker(mut ctx: WorkerCtx<'_>) -> WorkerResult {
+    let spec = ctx.spec;
+    let mut rng = Rng(spec.seed ^ ctx.n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut hist = Histogram::new();
     let mut errors = Vec::new();
     let mut ops = 0u64;
@@ -1218,7 +1812,9 @@ fn worker(
     let mut miss_cache = 0u64;
     let mut hit_durable = 0u64;
     let mut miss_durable = 0u64;
-    let mut shard_ops = vec![0u64; usize::from(session.nshards())];
+    let mut err_full = 0u64;
+    let mut err_corrupt = 0u64;
+    let mut shard_ops = vec![0u64; usize::from(ctx.session.nshards())];
     let conns = spec.conns as u64;
     let is_latest = spec.workload == Some(Workload::D);
     let is_rmw = spec.workload == Some(Workload::F);
@@ -1231,15 +1827,15 @@ fn worker(
     };
 
     let pin_err = if !spec.pin_cores.is_empty() {
-        let core = spec.pin_cores[(n as usize) % spec.pin_cores.len()];
+        let core = spec.pin_cores[(ctx.n as usize) % spec.pin_cores.len()];
         emberkv_uring::sys::pin_current_thread(core)
             .err()
-            .map(|e| format!("worker {n}: cannot pin to core {core}: {e}"))
+            .map(|e| format!("worker {}: cannot pin to core {core}: {e}", ctx.n))
     } else {
         None
     };
 
-    start_line.wait();
+    ctx.start_line.wait();
     if let Some(msg) = pin_err {
         errors.push(msg);
         return WorkerResult {
@@ -1250,6 +1846,8 @@ fn worker(
             miss_cache,
             hit_durable,
             miss_durable,
+            err_full,
+            err_corrupt,
             shard_ops,
             elapsed: Duration::ZERO,
             errors,
@@ -1260,15 +1858,26 @@ fn worker(
     let mut step = 0u64;
 
     loop {
+        if ctx.stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            break;
+        }
+        if let Some(rem) = ctx.remaining_ops {
+            if !claim_op(rem) {
+                break;
+            }
+        }
         let measure_from = match spec.mode {
             Mode::Closed => last,
             Mode::Open { rate } => {
-                let offset = match Duration::try_from_secs_f64((n + step * conns) as f64 / rate) {
+                let offset = match Duration::try_from_secs_f64((ctx.n + step * conns) as f64 / rate)
+                {
                     Ok(d) => d,
                     Err(_) => break,
                 };
-                if offset >= duration && !(n == 0 && step == 0) {
-                    break;
+                if let Some(dur) = ctx.duration {
+                    if offset >= dur && !(ctx.n == 0 && step == 0) {
+                        break;
+                    }
                 }
                 let scheduled = begin + offset;
                 let now = Instant::now();
@@ -1281,20 +1890,29 @@ fn worker(
 
         let class = choose_class(spec.durable_pct, &mut rng);
         let is_get = rng.below(100) < u64::from(spec.get_pct);
+        let use_record = class == Class::Durable && ctx.record.is_some();
         let (shard, outcome) = if is_latest {
             if is_get {
-                let total = next_key.load(Ordering::Relaxed);
-                let rank = zipf.sample(&mut rng);
+                let total = ctx.next_key.load(Ordering::Relaxed);
+                let rank = ctx.zipf.sample(&mut rng);
                 let key_id = total.saturating_sub(1).saturating_sub(rank);
                 let key = key_for(key_id, spec.key_size);
-                let shard = usize::from(session.shard_for(class, &key));
+                let shard = usize::from(ctx.session.shard_for(class, &key));
                 requests += 1;
-                let res = do_get(&mut session, class, key_id, &key, spec.value_size).map(|hit| {
+                let res = do_get(
+                    &mut ctx.session,
+                    class,
+                    key_id,
+                    &key,
+                    spec.value_size,
+                    &mut err_corrupt,
+                )
+                .map(|hit| {
                     record_get(class, hit);
                 });
                 (shard, res)
             } else {
-                let key_id = next_key.fetch_add(1, Ordering::Relaxed);
+                let key_id = ctx.next_key.fetch_add(1, Ordering::Relaxed);
                 if (spec.key_size as u32) < digits(key_id) {
                     (
                         0,
@@ -1305,37 +1923,123 @@ fn worker(
                     )
                 } else {
                     let key = key_for(key_id, spec.key_size);
-                    let shard = usize::from(session.shard_for(class, &key));
+                    let shard = usize::from(ctx.session.shard_for(class, &key));
                     let ttl_s = spec.ttl.sample(&mut rng);
                     requests += 1;
-                    let res = do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s);
+                    let res = do_put(
+                        &mut ctx.session,
+                        spec,
+                        class,
+                        key_id,
+                        &key,
+                        ttl_s,
+                        &mut err_full,
+                    );
                     (shard, res)
                 }
             }
         } else {
-            let key_id = zipf.sample(&mut rng);
+            let key_id = match class {
+                Class::Durable => ctx.zipf.sample(&mut rng),
+                Class::Cache => ctx.cache_zipf.sample(&mut rng),
+            };
             let key = key_for(key_id, spec.key_size);
-            let shard = usize::from(session.shard_for(class, &key));
+            let shard = usize::from(ctx.session.shard_for(class, &key));
             let res = if is_get {
                 requests += 1;
-                do_get(&mut session, class, key_id, &key, spec.value_size).map(|hit| {
-                    record_get(class, hit);
-                })
+                if use_record {
+                    do_recorded_get(
+                        &mut ctx.session,
+                        ctx.record.expect("record"),
+                        key_id,
+                        &key,
+                        &mut err_corrupt,
+                    )
+                    .map(|hit| record_get(class, hit))
+                } else {
+                    do_get(
+                        &mut ctx.session,
+                        class,
+                        key_id,
+                        &key,
+                        spec.value_size,
+                        &mut err_corrupt,
+                    )
+                    .map(|hit| record_get(class, hit))
+                }
             } else if is_rmw {
                 requests += 1;
-                match do_get(&mut session, class, key_id, &key, spec.value_size) {
+                let get_res = if use_record {
+                    do_recorded_get(
+                        &mut ctx.session,
+                        ctx.record.expect("record"),
+                        key_id,
+                        &key,
+                        &mut err_corrupt,
+                    )
+                } else {
+                    do_get(
+                        &mut ctx.session,
+                        class,
+                        key_id,
+                        &key,
+                        spec.value_size,
+                        &mut err_corrupt,
+                    )
+                };
+                match get_res {
                     Ok(hit) => {
                         record_get(class, hit);
-                        let ttl_s = spec.ttl.sample(&mut rng);
                         requests += 1;
-                        do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s)
+                        if use_record {
+                            do_recorded_put(
+                                &mut ctx.session,
+                                ctx.record.expect("record"),
+                                key_id,
+                                &key,
+                                spec.allow_err_full,
+                                &mut err_full,
+                                &mut err_corrupt,
+                            )
+                        } else {
+                            let ttl_s = spec.ttl.sample(&mut rng);
+                            do_put(
+                                &mut ctx.session,
+                                spec,
+                                class,
+                                key_id,
+                                &key,
+                                ttl_s,
+                                &mut err_full,
+                            )
+                        }
                     }
                     Err(e) => Err(e),
                 }
             } else {
-                let ttl_s = spec.ttl.sample(&mut rng);
                 requests += 1;
-                do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s)
+                if use_record {
+                    do_recorded_put(
+                        &mut ctx.session,
+                        ctx.record.expect("record"),
+                        key_id,
+                        &key,
+                        spec.allow_err_full,
+                        &mut err_full,
+                        &mut err_corrupt,
+                    )
+                } else {
+                    let ttl_s = spec.ttl.sample(&mut rng);
+                    do_put(
+                        &mut ctx.session,
+                        spec,
+                        class,
+                        key_id,
+                        &key,
+                        ttl_s,
+                        &mut err_full,
+                    )
+                }
             };
             (shard, res)
         };
@@ -1356,8 +2060,10 @@ fn worker(
         }
         last = now;
         step += 1;
-        if matches!(spec.mode, Mode::Closed) && now - begin >= duration {
-            break;
+        if let Some(dur) = ctx.duration {
+            if matches!(spec.mode, Mode::Closed) && now - begin >= dur {
+                break;
+            }
         }
     }
 
@@ -1369,6 +2075,8 @@ fn worker(
         miss_cache,
         hit_durable,
         miss_durable,
+        err_full,
+        err_corrupt,
         shard_ops,
         elapsed: last - begin,
         errors,
@@ -1394,6 +2102,9 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         store: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+        /// When set, `Class::Cache` uses this map so durable and cache classes
+        /// keep separate namespaces (matching `docs/design.md` section 2).
+        cache_store: Option<Mutex<BTreeMap<Vec<u8>, Vec<u8>>>>,
         gets: AtomicU64,
         puts: AtomicU64,
         get_cache: AtomicU64,
@@ -1408,6 +2119,8 @@ mod tests {
         delay_first_ms: AtomicU64,
         /// Every PUT answers this instead of `OK`, when set.
         put_status: Mutex<Option<Status>>,
+        /// Keys that answer `ErrCorrupt` on GET.
+        corrupt_keys: Mutex<Vec<Vec<u8>>>,
         /// Every GET hit returns this value instead of the stored one.
         wrong_value: Mutex<Option<Vec<u8>>>,
         /// Largest request count between two reads that found a whole batch.
@@ -1468,16 +2181,24 @@ mod tests {
                                             fake.get_durable.fetch_add(1, Ordering::SeqCst)
                                         }
                                     };
-                                    match fake.store.lock().expect("lock").get(&req.key) {
-                                        Some(v) => {
-                                            resp.payload = fake
-                                                .wrong_value
-                                                .lock()
-                                                .expect("lock")
-                                                .clone()
-                                                .unwrap_or_else(|| v.clone());
+                                    if fake.corrupt_keys.lock().expect("lock").contains(&req.key) {
+                                        resp.status = Status::ErrCorrupt;
+                                    } else {
+                                        let map = match (req.class, &fake.cache_store) {
+                                            (Class::Cache, Some(cs)) => cs,
+                                            _ => &fake.store,
+                                        };
+                                        match map.lock().expect("lock").get(&req.key) {
+                                            Some(v) => {
+                                                resp.payload = fake
+                                                    .wrong_value
+                                                    .lock()
+                                                    .expect("lock")
+                                                    .clone()
+                                                    .unwrap_or_else(|| v.clone());
+                                            }
+                                            None => resp.status = Status::NotFound,
                                         }
-                                        None => resp.status = Status::NotFound,
                                     }
                                 }
                                 Opcode::Put => {
@@ -1494,7 +2215,11 @@ mod tests {
                                     if let Some(st) = *fake.put_status.lock().expect("lock") {
                                         resp.status = st;
                                     } else {
-                                        fake.store.lock().expect("lock").insert(req.key, req.value);
+                                        let map = match (req.class, &fake.cache_store) {
+                                            (Class::Cache, Some(cs)) => cs,
+                                            _ => &fake.store,
+                                        };
+                                        map.lock().expect("lock").insert(req.key, req.value);
                                     }
                                 }
                                 Opcode::Delete => {}
@@ -3432,5 +4157,319 @@ mod tests {
             &mut Vec::new(),
         );
         assert!(matches!(bad, Err(BenchError::Usage(_))), "{bad:?}");
+    }
+
+    // ----- T-7.6: --ops, --record, --cache-keys, --allow-err-full, verify -----
+
+    #[test]
+    fn mix_ops_executes_exact_operation_count_and_rejects_bad_combos() {
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "100",
+                "--get-pct",
+                "0",
+                "--class",
+                "durable",
+                "--ops",
+                "250",
+                "--conns",
+                "4",
+                "--zipf",
+                "0.99",
+                "--key-size",
+                "16",
+                "--value-size",
+                "32",
+            ]),
+            &mut out,
+        )
+        .expect("mix --ops");
+        assert_eq!(fake.put_durable.load(Ordering::SeqCst), 250);
+        assert_eq!(fake.get_durable.load(Ordering::SeqCst), 0);
+
+        // --ops and --seconds together is a usage error.
+        let both = run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "10",
+                "--get-pct",
+                "0",
+                "--ops",
+                "5",
+                "--seconds",
+                "1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ]),
+            &mut Vec::new(),
+        );
+        assert!(matches!(both, Err(BenchError::Usage(_))));
+
+        // --ops with --mode open is a usage error.
+        let open_ops = run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "10",
+                "--get-pct",
+                "0",
+                "--ops",
+                "5",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--mode",
+                "open",
+                "--rate",
+                "100",
+            ]),
+            &mut Vec::new(),
+        );
+        assert!(matches!(open_ops, Err(BenchError::Usage(_))));
+    }
+
+    #[test]
+    fn fill_and_mix_with_record_and_verify_reports_lost_old_wrong_separately() {
+        let dir =
+            std::env::temp_dir().join(format!("emberkv-bench-verify-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let rec_path = dir.join("durable.rec");
+        let rec_str = rec_path.to_str().expect("utf8").to_string();
+
+        let fake = Arc::new(Fake {
+            cache_store: Some(Mutex::new(BTreeMap::new())),
+            ..Fake::default()
+        });
+        let port = start_fake(&fake).to_string();
+
+        // 1. Fill 40 durable keys with --record.
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "fill",
+                "--port",
+                &port,
+                "--keys",
+                "40",
+                "--key-size",
+                "16",
+                "--value-size",
+                "64",
+                "--class",
+                "durable",
+                "--record",
+                &rec_str,
+                "--record-seed",
+                "77",
+            ]),
+            &mut out,
+        )
+        .expect("recorded fill");
+        assert_eq!(lines(&out), [("filled".to_string(), 40.0)]);
+
+        // Re-running fill skips already-confirmed keys (0 extra PUTs).
+        let puts_after_fill = fake.put_durable.load(Ordering::SeqCst);
+        let mut out2 = Vec::new();
+        run(
+            &args(&[
+                "fill",
+                "--port",
+                &port,
+                "--keys",
+                "40",
+                "--key-size",
+                "16",
+                "--value-size",
+                "64",
+                "--class",
+                "durable",
+                "--record",
+                &rec_str,
+            ]),
+            &mut out2,
+        )
+        .expect("resumed fill");
+        assert_eq!(fake.put_durable.load(Ordering::SeqCst), puts_after_fill);
+
+        // Save v1 of key 5 before overwrites so we can simulate an OLD value later.
+        let key5 = key_for(5, 16);
+        let key5_v1 = fake
+            .store
+            .lock()
+            .expect("lock")
+            .get(&key5)
+            .expect("key 5 present")
+            .clone();
+
+        // 2. Run mixed durable + cache overwrites updating the record.
+        let mut mix_out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "40",
+                "--cache-keys",
+                "80",
+                "--get-pct",
+                "20",
+                "--durable-pct",
+                "70",
+                "--ttl",
+                "1200",
+                "--ops",
+                "400",
+                "--conns",
+                "4",
+                "--zipf",
+                "0",
+                "--key-size",
+                "16",
+                "--value-size",
+                "64",
+                "--record",
+                &rec_str,
+                "--allow-err-full",
+                "--seed",
+                "11",
+            ]),
+            &mut mix_out,
+        )
+        .expect("recorded mix");
+        let mix_map: BTreeMap<String, f64> = lines(&mix_out).into_iter().collect();
+        assert_eq!(mix_map.get("err_full"), Some(&0.0));
+        assert_eq!(mix_map.get("err_corrupt"), Some(&0.0));
+
+        // 3. Clean verify passes (both full and sampled).
+        let mut v_ok = Vec::new();
+        run(
+            &args(&["verify", "--port", &port, "--record", &rec_str]),
+            &mut v_ok,
+        )
+        .expect("clean verify");
+        let v_map: BTreeMap<String, f64> = lines(&v_ok).into_iter().collect();
+        assert_eq!(v_map["checked"], 40.0);
+        assert_eq!(v_map["ok"], 40.0);
+        assert_eq!(v_map["lost"], 0.0);
+        assert_eq!(v_map["old"], 0.0);
+        assert_eq!(v_map["wrong"], 0.0);
+
+        let mut v_sample = Vec::new();
+        run(
+            &args(&[
+                "verify", "--port", &port, "--record", &rec_str, "--sample", "15", "--seed", "9",
+            ]),
+            &mut v_sample,
+        )
+        .expect("sampled verify");
+        let vs_map: BTreeMap<String, f64> = lines(&v_sample).into_iter().collect();
+        assert_eq!(vs_map["checked"], 15.0);
+        assert_eq!(vs_map["ok"], 15.0);
+
+        // 4. Tamper with the store:
+        //    - key 1: deleted -> LOST
+        //    - key 5: ensure confirmed >= 2, then revert to v1 -> OLD
+        //    - key 10: corrupt payload byte -> WRONG
+        //    - key 11: copy key 12's value -> WRONG
+        //    - key 13: server returns ErrCorrupt -> CORRUPT
+        let rec_loaded = RecordTable::load(&rec_path).expect("load rec");
+        // Guarantee key 5 has confirmed >= 2 by bumping it if uniform missed it.
+        if rec_loaded.state(5).0 < 2 {
+            let _g = rec_loaded.lock_key(5);
+            let (_, v2) = rec_loaded.begin_put(5).expect("begin");
+            rec_loaded.commit_put(5, v2);
+            rec_loaded.save_atomic(&rec_path).expect("save");
+        }
+        {
+            let mut store = fake.store.lock().expect("lock");
+            store.remove(&key_for(1, 16));
+            store.insert(key5, key5_v1);
+            store.get_mut(&key_for(10, 16)).expect("k10")[20] ^= 0xAA;
+            let k12_val = store.get(&key_for(12, 16)).expect("k12").clone();
+            store.insert(key_for(11, 16), k12_val);
+        }
+        fake.corrupt_keys
+            .lock()
+            .expect("lock")
+            .push(key_for(13, 16));
+
+        let mut v_bad = Vec::new();
+        let err = run(
+            &args(&["verify", "--port", &port, "--record", &rec_str]),
+            &mut v_bad,
+        )
+        .expect_err("tampered verify must fail");
+        assert!(matches!(err, BenchError::Failed(_)), "{err:?}");
+        let bad_map: BTreeMap<String, f64> = lines(&v_bad).into_iter().collect();
+        assert_eq!(bad_map["checked"], 40.0);
+        assert_eq!(bad_map["ok"], 35.0);
+        assert_eq!(bad_map["lost"], 1.0);
+        assert_eq!(bad_map["old"], 1.0);
+        assert_eq!(bad_map["wrong"], 2.0);
+        assert_eq!(bad_map["corrupt"], 1.0);
+        assert_eq!(bad_map["errors"], 0.0);
+
+        // 5. --allow-err-full lets mix keep running and does not advance confirmed versions.
+        let before_total = RecordTable::load(&rec_path)
+            .expect("load")
+            .total_confirmed();
+        *fake.put_status.lock().expect("lock") = Some(Status::ErrFull);
+        let mut full_out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "40",
+                "--get-pct",
+                "0",
+                "--class",
+                "durable",
+                "--ops",
+                "10",
+                "--conns",
+                "2",
+                "--zipf",
+                "0",
+                "--key-size",
+                "16",
+                "--value-size",
+                "64",
+                "--record",
+                &rec_str,
+                "--allow-err-full",
+            ]),
+            &mut full_out,
+        )
+        .expect("allow-err-full must not crash mix");
+        let full_map: BTreeMap<String, f64> = lines(&full_out).into_iter().collect();
+        assert_eq!(full_map["err_full"], 10.0);
+        let after_rec = RecordTable::load(&rec_path).expect("load after");
+        assert_eq!(after_rec.total_confirmed(), before_total);
+        // No in-flight bit left behind after rejected ErrFull.
+        for k in 0..40 {
+            let (c, a) = after_rec.state(k);
+            assert_eq!(c, a, "key {k} must not stay in_flight after ErrFull");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
