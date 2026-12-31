@@ -575,12 +575,14 @@ fn fatal_on_a_clean_reopen_is_inv_19() {
         ckpt: Some(modes()),
         ..base()
     };
-    let f = run(&sc, 0, Quirk::FatalAfterClean, None).expect_err("clean reopen must succeed");
+    let (mut r, _) = runner(&sc, 0, Quirk::FatalAfterClean, None);
+    let f = r.run().expect_err("clean reopen must succeed");
     assert_eq!(f.violation.inv, "INV-19");
     assert!(f
         .violation
         .detail
         .contains("cannot load shutdown checkpoint"));
+    assert_eq!(r.stats().clean_reopens, 0);
 }
 
 // Without a shutdown the same machine is correct: the failure above comes from the shutdown.
@@ -904,16 +906,55 @@ struct CkptLoad {
     ssd_data_bytes: u64,
     narrow_overflow_buckets: u64,
     verify_reads: u64,
+    /// Starts that kept cache segments, which only a warm start does.
+    warm_starts: u64,
+    /// Of those, the ones that crashed within `WARM_EVENTS` events after `Ready`.
+    warm_crashes: u64,
 }
+
+const WARM_EVENTS: u32 = 30;
 
 /// Sample the real shard at structural checks, including those just before a crash.
 struct CkptProbe {
     shard: Shard,
     load: Rc<Cell<CkptLoad>>,
     narrow: bool,
+    /// Events since `Ready`; `None` before it.
+    ready_for: Option<u32>,
+    warm: bool,
+    stopped: bool,
+}
+
+/// A crash drops the machine without `Stopped`.
+impl Drop for CkptProbe {
+    fn drop(&mut self) {
+        if self.warm && !self.stopped && self.ready_for.is_some_and(|n| n <= WARM_EVENTS) {
+            let mut load = self.load.get();
+            load.warm_crashes += 1;
+            self.load.set(load);
+        }
+    }
 }
 
 impl CkptProbe {
+    fn note_start(&mut self, out: &[Action]) {
+        self.stopped |= out.iter().any(|a| matches!(a, Action::Stopped));
+        if let Some(n) = &mut self.ready_for {
+            *n = n.saturating_add(1);
+        } else if self.shard.phase() == Phase::Ready {
+            self.ready_for = Some(0);
+            let segs = self.shard.segtab();
+            self.warm = segs
+                .ssd_ids_in_use()
+                .into_iter()
+                .filter_map(|id| segs.meta(id))
+                .any(|m| matches!(m.stream, Stream::C(_)) && m.rec_live > 0 && m.flushed > 0);
+            let mut load = self.load.get();
+            load.warm_starts += u64::from(self.warm);
+            self.load.set(load);
+        }
+    }
+
     fn sample_load(&self) {
         let segs = self.shard.segtab();
         let data_bytes: u64 = segs
@@ -943,10 +984,12 @@ impl CkptProbe {
 impl Machine for CkptProbe {
     fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>) {
         self.shard.handle(now, ev, out);
+        self.note_start(out);
     }
 
     fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
         self.shard.tick(now, out);
+        self.note_start(out);
     }
 
     fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String> {
@@ -991,6 +1034,9 @@ fn ckpt_rates() -> CkptRates {
             shard: Shard::open(cfg.clone(), now, out),
             load: Rc::clone(&load),
             narrow: cfg.nbuckets == narrow_buckets,
+            ready_for: None,
+            warm: false,
+            stopped: false,
         });
         r.run()
             .unwrap_or_else(|f| panic!("seed {seed}, step {}: {:?}", f.step, f.violation));
@@ -1043,6 +1089,7 @@ fn ckpt_covers_shutdown_and_every_checkpoint_point() {
     assert!(load.ssd_data_bytes > 32 * u64::from(SEG_SIZE), "{load:?}");
     assert!(load.narrow_overflow_buckets >= 64, "{load:?}");
     assert!(load.verify_reads > 0, "{load:?}");
+    assert!(load.warm_starts > 0 && load.warm_crashes > 0, "{load:?}");
 }
 
 #[test]

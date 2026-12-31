@@ -987,6 +987,9 @@ fn ckpt() -> Scenario {
             warm_crash_pct: 30,
             warm_crash_window: 30,
         }),
+        // Above `io_lat_max_ns`: a slow read outlasts every ordinary one.
+        slow_lat_min_ns: 7_000_000,
+        slow_lat_max_ns: 12_000_000,
         ..base
     }
 }
@@ -1594,6 +1597,7 @@ mod tests {
         assert_eq!((s.durable_pct, s.delete_pct, s.ttl_min_s), (25, 10, 600));
         assert!(s.ttl_spread && s.trim_noop.num > 0);
         assert!(s.read_flip.num > 0 && s.read_err.num > 0 && s.read_slow.num > 0);
+        assert!(s.slow_lat_min_ns > s.io_lat_max_ns);
         let c = s.ckpt.expect("checkpoint modes");
         assert_eq!(
             (c.d0_bytes, c.max_interval_s, c.pages_per_tick),

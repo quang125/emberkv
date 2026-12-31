@@ -151,13 +151,14 @@ pub struct RunStats {
     pub checkpoints_multi: u32,
     /// Graceful shutdowns that ended in `Stopped`.
     pub shutdowns: u32,
-    /// Times the machine was opened after a graceful shutdown.
+    /// Times the machine was `Ready` again after a graceful shutdown, from a warm or a cold start.
     pub clean_reopens: u32,
     /// Crashes by `CkptPoint`, indexed by `CkptPoint::index`.
     pub crash_at: [u32; CKPT_POINTS],
     /// Crashes while the machine was `Stopping`.
     pub crash_in_stopping: u32,
-    /// Crashes within `warm_crash_window` steps after a clean reopen was `Ready`.
+    /// Crashes within `warm_crash_window` steps after a clean reopen was `Ready`. Whether that
+    /// start was warm is not visible here; `stage6_runner.rs` counts it on the real shard.
     pub crash_after_warm: u32,
     /// Cache keys found (a value, not `NOT_FOUND`) by the observation after a clean reopen.
     pub cache_found_after_clean: u32,
@@ -1169,7 +1170,6 @@ impl<M: Machine> Runner<M> {
         if reopen {
             self.stats.reopens += 1;
             if std::mem::take(&mut self.clean_next) {
-                self.stats.clean_reopens += 1;
                 self.clean_open = true;
                 self.warm_pending = true;
             }
@@ -1718,6 +1718,7 @@ impl<M: Machine> Runner<M> {
         if !std::mem::take(&mut self.warm_pending) {
             return;
         }
+        self.stats.clean_reopens += 1;
         let Some(c) = self.sc.ckpt else {
             return;
         };
