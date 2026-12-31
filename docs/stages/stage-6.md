@@ -1,6 +1,6 @@
 # Stage 6: Checkpoint, fast recovery, graceful shutdown
 
-Spec status: contracts written; decisions D-31 to D-35 taken.
+Spec status: APPROVED (contracts written; decisions D-31 to D-35 taken).
 
 ## Goal
 

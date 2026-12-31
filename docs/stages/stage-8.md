@@ -1,6 +1,6 @@
 # Stage 8: Multiple shards
 
-Spec status: DRAFT. When the stage opens, the agent adds "Files touched" and "Contract" for each task.
+Spec status: PARTIAL (T-8.1 to T-8.4 implemented and reviewed; T-8.5 still DRAFT).
 
 ## Goal
 
@@ -27,7 +27,7 @@ One process runs several shards, each with its own thread, file and port. The cl
 pub fn parse_args(args: &[String]) -> Result<Command, UsageError>;
 pub fn execute(cmd: &Command) -> i32;
 
-// store.rs
+// store.rs (shard_path and OpenedShard live in emberkv_uring::store and are re-exported here)
 pub fn shard_path(dir: &Path, shard_id: u16) -> PathBuf;
 pub fn format_store(args: &FormatArgs) -> Result<(), String>;
 pub struct OpenedShard { pub file: File, pub cfg: ShardConfig, pub hello: Hello }
@@ -45,8 +45,8 @@ pub fn run_store(args: &StoreArgs) -> i32;
   - **`run --dir`, in order:**
     1. List and sort the `shard-*.dat` names; the number of files is `n`. An empty directory is reported as needing `format`. For each file, use `lock_and_read` as in T-4.6, within one 5-second limit shared by all locks and the port. The lock is taken on the very file that goes to the `Driver`; the first 8 192 bytes are read through another `std::fs::File` whose device and inode were compared with the locked file.
     2. Pick the copy with `pick_superblock` and check **each file** as in T-4.6 (including `seg_size`, `block` and the file length). The name must be `shard_path(dir, i)`, `shard_id == i` and `nshards == n`. Compare the full 16 bytes of `store_id` and the `hash_seed` with those of the first shard. On an error, release every lock, give the reason on stderr, return code 1, and open no port and start no shard thread.
-    3. Divide `floor(ram_gb × GiB / SEG_SIZE)` by `n`, dropping the remainder. If a shard would get fewer than `RAM_SEGS_MIN_SSD` segments, report an error, code 1. Build `ShardConfig` and `Hello` from the superblock of each shard as in T-4.6, with the same `ram_segs`. Return all `n` elements, each holding its lock through its `File`. Every `ShardConfig` field that stage 5 added (for example `no_ttl_classes`) is set to the value T-4.6 gives it.
-    4. A store of one shard runs on as in T-4.6. Until T-8.2, a valid store of several shards cannot be served: report that it is not supported yet and return code 2 **after** the whole store is checked, before any port is opened. `--pin` is still a usage error.
+    3. Divide `floor(ram_gb * GiB / SEG_SIZE)` by `n`, dropping the remainder. If a shard would get fewer than `RAM_SEGS_MIN_SSD` segments, report an error, code 1. Build `ShardConfig` and `Hello` from the superblock of each shard as in T-4.6, with the same `ram_segs`. Return all `n` elements, each holding its lock through its `File`. Every `ShardConfig` field added in stages 5 and 6 (`no_ttl_classes`, `ckpt_d0_bytes`, `ckpt_max_interval_s`) is populated from `StoreArgs`.
+    4. All `n` shards are served (one thread per shard) and `--pin` is implemented by T-8.2.
 - **Acceptance:**
   1. `format --shards 4` creates four files `shard-000.dat` to `shard-003.dat`, with the same `store_id`, the same `hash_seed`, the same `nshards`, and different `shard_id`.
   2. `run` reads the superblock of each file with `std::fs` before spawning the shard threads, and refuses to start when: a file is missing; two files differ in `store_id` or `hash_seed`; the `shard_id` in a superblock does not match the file name; `nshards` does not match the number of files; `seg_size` or `block` is wrong.
