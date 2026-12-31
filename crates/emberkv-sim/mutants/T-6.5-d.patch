@@ -1,0 +1,16 @@
+# scenario: ckpt
+# seeds: 1000
+# expect: INV-19
+diff --git a/crates/emberkv-core/src/ckpt.rs b/crates/emberkv-core/src/ckpt.rs
+index 19922b8..c6f8f07 100644
+--- a/crates/emberkv-core/src/ckpt.rs
++++ b/crates/emberkv-core/src/ckpt.rs
+@@ -449,6 +449,8 @@ impl Shard {
+             ..old.clone()
+         };
+         run.new_sb = Some(sb.clone());
++        let old = std::mem::take(&mut self.ckpt.live);
++        self.release_ckpt_segs(&old, out);
+         self.write_superblock(&sb, out);
+     }
+ 

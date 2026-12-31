@@ -330,3 +330,13 @@ D-1 to D-19 were settled when the initial documentation package was written (202
 - **Choice:** B. `recover_ckpt_us`, `recover_replay_us` and `recover_total_us`, after `recover_verify_reads`, in microseconds of `mono_ns`. The core gets the time from events, so it stays deterministic.
 - **Cost:** Three more counters.
 - **Affects:** `architecture.md` section 19; `stages/stage-6.md` T-6.3, T-6.6.
+
+## D-36: A crash after the clean superblock reached the disk
+
+- **Status:** APPROVED (by the coordinator, under the human's delegation)
+- **Date:** 2026-12-31
+- **Context:** In seed 45 a crash in `Stopping` leaves the submitted clean superblock on disk. A crash in `Booting` before the dirty superblock is stable can leave the same state. The disk in either case is indistinguishable from a completed shutdown.
+- **Options:** (A) Treat every crash as cold, which would require a mark the disk cannot provide. (B) Let the disk decide.
+- **Choice:** B. When the stable disk state after a crash meets D-32, a warm start is allowed and cache keys may be found with values the model allows. In every other crash the cache must be empty.
+- **Safety:** The clean superblock is submitted only after the checkpoint and all data are fsynced, and no request is accepted after that point.
+- **Affects:** `sim.md` section 6.2; `architecture.md` section 13.4.

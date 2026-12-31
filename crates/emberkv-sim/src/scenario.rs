@@ -20,7 +20,7 @@ use crate::workload::{COLLIDE_HASH_SEED, COLLIDE_NBUCKETS, COLLIDE_SETS, COLLIDE
 const WIDE_MIX: u64 = 0x5749_4445_4E42_4B54;
 
 /// Scenario used when the command line names none (`docs/sim.md` section 7).
-pub const DEFAULT_SCENARIO: &str = "cache-ssd";
+pub const DEFAULT_SCENARIO: &str = "ckpt";
 
 /// The machine a scenario runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -869,7 +869,7 @@ const CACHE_SSD_HOT_KEYS_MIN: u32 = 3000;
 /// seeds), durable commands at 3% so D0 does not crowd out the C streams, banded TTLs
 /// from 1 s to 2 days, large clock jumps, read faults, and crashes.
 ///
-/// It is the `DEFAULT_SCENARIO` from part B of T-5.5. The values were tuned with the
+/// It was the default scenario in stage 5. The values were tuned with the
 /// measuring test in `tests/stage5_runner.rs`; the measured rates are in the comment above
 /// `SEEDS` there.
 fn cache_ssd() -> Scenario {
@@ -940,6 +940,60 @@ fn cache_ssd() -> Scenario {
     }
 }
 
+/// Frequent checkpoints under write traffic, plus interrupted shutdowns and warm reopens.
+fn ckpt() -> Scenario {
+    let base = cache_ssd();
+    Scenario {
+        name: "ckpt",
+        steps: 100_000,
+        keys_min: 8192,
+        keys_per_class: 8192,
+        collide_tags: false,
+        durable_pct: 25,
+        put_pct: 60,
+        delete_pct: 10,
+        ttl_min_s: 600,
+        disk_bytes: SEG_BASE + 128 * u64::from(SEG_SIZE),
+        machine: MachineKind::ShardFile {
+            ram_segs: 32,
+            nbuckets: 1024,
+            ssd_segs: 128,
+        },
+        hot: None,
+        durable: Some(DurableModes {
+            crashes_min: 1,
+            crashes_max: 4,
+            // The crash modes of this stage target checkpoints and warm starts.
+            reopen_crash: Chance::NEVER,
+            straddle: Chance::NEVER,
+            small_ssd_pct: 0,
+            inflight_pct: 0,
+            inflight_cache_pct: 0,
+            ..base.durable.expect("cache-ssd has the durable modes")
+        }),
+        ckpt: Some(CkptModes {
+            d0_bytes: 48 * 1024,
+            max_interval_s: 1,
+            pages_per_tick: 1,
+            wide_pct: 30,
+            // Leave pages to copy after the first WriteDone and its tick.
+            wide_nbuckets: 20_480,
+            aim_pct: 80,
+            // A previous reopen can spend over 16,384 steps observing keys.
+            aim_wait: 26_000,
+            shutdowns_min: 1,
+            shutdowns_max: 2,
+            shutdown_crash_pct: 45,
+            warm_crash_pct: 30,
+            warm_crash_window: 30,
+        }),
+        // Above `io_lat_max_ns`: a slow read outlasts every ordinary one.
+        slow_lat_min_ns: 7_000_000,
+        slow_lat_max_ns: 12_000_000,
+        ..base
+    }
+}
+
 /// Every scenario, in the order `scenario_names` lists them.
 const SCENARIOS: &[fn() -> Scenario] = &[
     toy,
@@ -954,6 +1008,7 @@ const SCENARIOS: &[fn() -> Scenario] = &[
     burst,
     burst_fast,
     cache_ssd,
+    ckpt,
 ];
 
 /// The scenario called `name`, if there is one.
@@ -974,7 +1029,7 @@ mod tests {
     // Acceptance 8.
     #[test]
     fn lookup_by_name() {
-        assert_eq!(DEFAULT_SCENARIO, "cache-ssd");
+        assert_eq!(DEFAULT_SCENARIO, "ckpt");
         let toy = scenario("toy").expect("toy exists");
         assert_eq!(toy.name, "toy");
         assert_eq!(scenario("khong-co"), None);
@@ -996,6 +1051,7 @@ mod tests {
                 "burst",
                 "burst-fast",
                 "cache-ssd",
+                "ckpt",
             ]
         );
     }
@@ -1073,7 +1129,9 @@ mod tests {
                 "{name}"
             );
             if let Some(cfg) = s.shard_config() {
-                assert_eq!(cfg.nbuckets, COLLIDE_NBUCKETS, "{name}");
+                if s.collide_tags {
+                    assert_eq!(cfg.nbuckets, COLLIDE_NBUCKETS, "{name}");
+                }
                 assert_eq!(cfg.hash_seed, COLLIDE_HASH_SEED, "{name}");
                 assert!(cfg.nshards == 1 && cfg.shard_id == 0, "{name}");
                 assert_eq!(
@@ -1234,8 +1292,7 @@ mod tests {
         assert_eq!((d.double_cmds_min, d.double_cmds_max), (1, 8));
         assert!(d.reopen_crash.num > 0 && d.reopen_window > 0);
         assert!(s.trim_noop.num > 0);
-        // No other scenario has the modes; the cache scenario and the toy store never
-        // turn `Trim` into a no-op.
+        // Shard scenarios with durable crashes also exercise lost Trims.
         for name in scenario_names() {
             let other = scenario(name).expect("exists");
             if ![
@@ -1244,6 +1301,7 @@ mod tests {
                 "burst",
                 "burst-fast",
                 "cache-ssd",
+                "ckpt",
             ]
             .contains(&name)
             {
@@ -1304,7 +1362,7 @@ mod tests {
         assert!(s.checks_durable_puts());
         // Every other scenario without read faults injects none and has no slow read.
         for name in scenario_names() {
-            if !["cold-read", "cache-ssd"].contains(&name) {
+            if !["cold-read", "cache-ssd", "ckpt"].contains(&name) {
                 let o = scenario(name).expect("exists");
                 assert!(!o.injects_read_faults(), "{name}");
                 assert_eq!(o.read_slow, Chance::NEVER, "{name}");
@@ -1366,7 +1424,6 @@ mod tests {
     fn cache_ssd_parameters() {
         let s = scenario("cache-ssd").expect("cache-ssd exists");
         assert_eq!(s.name, "cache-ssd");
-        assert_eq!(DEFAULT_SCENARIO, "cache-ssd");
         assert_eq!(
             s.machine,
             MachineKind::ShardFile {
@@ -1435,11 +1492,13 @@ mod tests {
         assert_eq!(s.trim_noop, Chance { num: 1, den: 2 });
         assert_eq!(s.crash, Chance::NEVER);
         assert!(s.checks_durable_puts());
-        // Only `cache-ssd` enables `ttl_spread`.
+        // The SSD cache and checkpoint workloads spread TTLs across the C streams.
         for name in scenario_names() {
-            if name != "cache-ssd" {
-                assert!(!scenario(name).expect("exists").ttl_spread, "{name}");
-            }
+            assert_eq!(
+                scenario(name).expect("exists").ttl_spread,
+                ["cache-ssd", "ckpt"].contains(&name),
+                "{name}"
+            );
         }
     }
 
@@ -1519,6 +1578,35 @@ mod tests {
             }
             MachineKind::Toy => 0,
         }
+    }
+
+    #[test]
+    fn ckpt_parameters() {
+        let s = scenario("ckpt").expect("ckpt exists");
+        assert_eq!(
+            s.machine,
+            MachineKind::ShardFile {
+                ram_segs: 32,
+                nbuckets: 1024,
+                ssd_segs: 128,
+            }
+        );
+        assert_eq!(s.disk_bytes, SEG_BASE + 128 * u64::from(SEG_SIZE));
+        assert_eq!((s.keys_min, s.keys_per_class), (8192, 8192));
+        assert!(!s.collide_tags);
+        assert_eq!((s.durable_pct, s.delete_pct, s.ttl_min_s), (25, 10, 600));
+        assert!(s.ttl_spread && s.trim_noop.num > 0);
+        assert!(s.read_flip.num > 0 && s.read_err.num > 0 && s.read_slow.num > 0);
+        assert!(s.slow_lat_min_ns > s.io_lat_max_ns);
+        let c = s.ckpt.expect("checkpoint modes");
+        assert_eq!(
+            (c.d0_bytes, c.max_interval_s, c.pages_per_tick),
+            (48 * 1024, 1, 1)
+        );
+        assert_eq!(c.wide_nbuckets, 20_480);
+        assert_eq!((c.shutdowns_min, c.shutdowns_max), (1, 2));
+        let d = s.durable.expect("planned crashes");
+        assert_eq!((d.crashes_min, d.crashes_max), (1, 4));
     }
 
     // T-6.5 part A: without `ckpt` the shard keeps the default checkpoint parameters and a

@@ -1488,12 +1488,14 @@ mod tests {
     fn the_replay_point_of_a_new_store_is_the_start_of_its_log() {
         for clean in [true, false] {
             let mut rig = rig_of(1);
-            if !clean {
+            if clean {
+                rig.event(Event::Shutdown);
+            } else {
                 rig.send(dput(b"k", b"v", 0));
+                let mut out = Vec::new();
+                assert!(rig.shard.start_ckpt(false, rig.now, &mut out));
+                rig.take_actions(out);
             }
-            let mut out = Vec::new();
-            assert!(rig.shard.start_ckpt(clean, rig.now, &mut out));
-            rig.take_actions(out);
             finish(&mut rig);
             let s = in_effect(&rig).state;
             let from = (s.replay_seg, s.replay_off, s.replay_chain_seq);

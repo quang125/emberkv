@@ -1,0 +1,19 @@
+# scenario: ckpt
+# seeds: 1000
+# expect: INV-7, INV-4, INV-19
+diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recover.rs
+index 4dec394..656b4ee 100644
+--- a/crates/emberkv-core/src/recover.rs
++++ b/crates/emberkv-core/src/recover.rs
+@@ -619,11 +619,6 @@ impl Shard {
+         if let Err(reason) = self.validate_checkpoint_slots(&mut replay) {
+             return self.fail(reason, out);
+         }
+-        if !replay.warm {
+-            // Before the first record is replayed: no cache key survives a crash
+-            // (INV-4), and the segments of these slots may have been used again.
+-            self.drop_cache_slots();
+-        }
+         self.begin_replay(replay, now, out);
+     }
+ 

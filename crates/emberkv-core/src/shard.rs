@@ -606,11 +606,20 @@ pub(crate) mod testkit {
         }
 
         pub fn with(cfg: ShardConfig, ssd_segs: u32) -> D0Rig {
+            use crate::consts::SB_SIZE;
+            use crate::superblock::{encode_superblock, superblock_offset};
+
             let now = at(1000);
+            let shard = Shard::ready_with_d0(cfg, ssd_segs, EPOCH, now);
+            let sb = shard.sb.as_ref().expect("ready superblock");
+            let mut bytes = [0; SB_SIZE as usize];
+            encode_superblock(sb, &mut bytes);
+            let mut disk = MemDisk::default();
+            disk.poke(superblock_offset(sb.sb_seq), &bytes);
             D0Rig {
-                shard: Shard::ready_with_d0(cfg, ssd_segs, EPOCH, now),
+                shard,
                 now,
-                disk: MemDisk::default(),
+                disk,
                 io: VecDeque::new(),
                 replies: Vec::new(),
                 others: Vec::new(),
