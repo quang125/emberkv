@@ -23,7 +23,7 @@ The table records no hashes. Look up the commit of a task with `git log --onelin
 | T-6.2 | DONE | PASS at review 1 of part B; test added; findings 4 and 5 go with T-6.3; merged together with T-6.3, part B |
 | T-6.3 | DONE | part A: BLOCK at review 1, fixed; part B: BLOCK at review 1, fixed (a blank first read, two weak tests) |
 | T-6.4 | DONE | BLOCK at review 1 (old tests, unchecked fields of a valid-looking disk image), fixed; the coordinator read the diff of the core |
-| T-6.5 | DOING | part A merged: BLOCK at reviews 1 and 2, fixed; part B after T-6.4. `aims_missed` must stay low there |
+| T-6.5 | DONE | part A: BLOCK at reviews 1 and 2, fixed; part B: PASS at review 2 after fixes (the oracle allowed a warm start in every mode) |
 | T-6.6 | DOING | part A merged |
 
 ## Open bugs
@@ -51,4 +51,4 @@ The agent writes here when the documents are missing something or contradict eac
 | Kind | Next number |
 |---|---|
 | BUG | 4 |
-| D | 36 |
+| D | 37 |
