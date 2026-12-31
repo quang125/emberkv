@@ -111,6 +111,10 @@ Example JSON skeleton (ALL keys `TO VERIFY` against `meta/CacheLib`
 
 ## Load tool and commands wrapped in `scripts/bench-run.sh`
 
+The commands below wipe the disk. `bench-run.sh` refuses a disk that carries an
+on-disk signature, including the `ext4` left by the previous campaign: see
+"On-disk signatures" in [README.md](README.md) for `--erase-signature`.
+
 - **Load tool:** `cachebench` (built from `meta/CacheLib` at `v2026.12.14.00`).
 - **CLI flags to verify (`TO VERIFY`):** Check `cachebench --help` at
   `v2026.12.14.00` for exact flags (such as `--json_test_config`,

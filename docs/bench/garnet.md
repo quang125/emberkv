@@ -102,6 +102,10 @@ Every non-default parameter and its reason (T-9.2 item 6):
 
 ## Load tool and commands wrapped in `scripts/bench-run.sh`
 
+The commands below wipe the disk. `bench-run.sh` refuses a disk that carries an
+on-disk signature, including the `ext4` left by the previous campaign: see
+"On-disk signatures" in [README.md](README.md) for `--erase-signature`.
+
 - **Load tool:** `Resp.benchmark` (from `microsoft/garnet`, `TO VERIFY` build
   and CLI flags) or an external Zipf-capable RESP benchmark client.
   - Note from `docs/bench/research.md`: `valkey-benchmark` has **no Zipf
@@ -269,7 +273,7 @@ scripts/bench-run.sh \
    and Tsavorite epoch concurrency (`TO VERIFY` single-core vs multi-core
    parity).
 7. **Server lifecycle on failed runs:** If `--load-cmd` or `--warmup-cmd`
-   aborts before `--measure-cmd`, an operator must ensure the background
-   `GarnetServer` or `emberkv-server` process is stopped by its saved PID
-   before retrying (otherwise `bench-run.sh` safely refuses to wipe/unmount
-   while a process holds open FDs on `$MOUNT`).
+   aborts before `--measure-cmd`, `bench-run.sh` stops the background
+   `GarnetServer` or `emberkv-server` process (process group and cgroup) before
+   it unmounts `$MOUNT`. If it reports that it cannot confirm the workload
+   stopped, stop the process by its saved PID before retrying.

@@ -87,6 +87,10 @@ verify peak `memory.peak` in the cgroup during a dry/diagnostic test.
 
 ## Load tool and commands wrapped in `scripts/bench-run.sh`
 
+The commands below wipe the disk. `bench-run.sh` refuses a disk that carries an
+on-disk signature, including the `ext4` left by the previous campaign: see
+"On-disk signatures" in [README.md](README.md) for `--erase-signature`.
+
 - **Load tool:** `db_bench` built from `meta/rocksdb` at `v11.14.0`.
 - **Flags to verify before running (`TO VERIFY`):** Check `db_bench --help` and
   `tools/db_bench_tool.cc` at `v11.14.0` for exact names and semantics of
