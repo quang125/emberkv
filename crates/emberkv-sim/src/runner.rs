@@ -1381,7 +1381,10 @@ impl<M: Machine> Runner<M> {
         self.machine = None;
         self.queue.clear();
         self.wakes.clear();
-        if disk_permits_warm_start(&self.disk) {
+        // D-36 covers a crash before the store is `Ready` or while it stops. In any other mode
+        // the dirty superblock must be durable (INV-20), so a warm start is a bug to report.
+        let may_be_warm = matches!(self.mode, Mode::Stopping | Mode::Opening { .. });
+        if may_be_warm && disk_permits_warm_start(&self.disk) {
             self.checker.on_warm_crash();
         } else {
             self.checker.on_crash();
@@ -2680,7 +2683,7 @@ fn warm_checkpoint_tail(disk: &SimDisk, sb: &Superblock, store_id: u64) -> Optio
                         chain_seq: u64::from_le_bytes(body[56..64].try_into().unwrap()),
                     });
                 }
-                5 if len == 0 && next.is_none() => return tail,
+                5 if len == 0 => return tail,
                 _ => return None,
             }
             bytes = bytes.get(ENTRY_HEADER + len.next_multiple_of(8)..)?;
@@ -2731,9 +2734,14 @@ fn d0_has_replay_record(disk: &SimDisk, sb: &Superblock, store_id: u64, tail: Re
                 && rec.epoch >= sb.epoch
         })
     };
-    if accepts(&image, tail.off)
-        || (!tail.off.is_multiple_of(BLOCK) && accepts(&image, tail.off.next_multiple_of(BLOCK)))
-    {
+    if accepts(&image, tail.off) {
+        return true;
+    }
+    // With no record before the replay point, recovery looks no further.
+    if tail.off == SEG_HDR {
+        return false;
+    }
+    if !tail.off.is_multiple_of(BLOCK) && accepts(&image, tail.off.next_multiple_of(BLOCK)) {
         return true;
     }
     header
