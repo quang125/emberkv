@@ -20,7 +20,7 @@ use crate::workload::{COLLIDE_HASH_SEED, COLLIDE_NBUCKETS, COLLIDE_SETS, COLLIDE
 const WIDE_MIX: u64 = 0x5749_4445_4E42_4B54;
 
 /// Scenario used when the command line names none (`docs/sim.md` section 7).
-pub const DEFAULT_SCENARIO: &str = "cache-ssd";
+pub const DEFAULT_SCENARIO: &str = "ckpt";
 
 /// The machine a scenario runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1026,7 +1026,7 @@ mod tests {
     // Acceptance 8.
     #[test]
     fn lookup_by_name() {
-        assert_eq!(DEFAULT_SCENARIO, "cache-ssd");
+        assert_eq!(DEFAULT_SCENARIO, "ckpt");
         let toy = scenario("toy").expect("toy exists");
         assert_eq!(toy.name, "toy");
         assert_eq!(scenario("khong-co"), None);
@@ -1419,7 +1419,6 @@ mod tests {
     fn cache_ssd_parameters() {
         let s = scenario("cache-ssd").expect("cache-ssd exists");
         assert_eq!(s.name, "cache-ssd");
-        assert_eq!(DEFAULT_SCENARIO, "cache-ssd");
         assert_eq!(
             s.machine,
             MachineKind::ShardFile {
