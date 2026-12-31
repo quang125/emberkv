@@ -107,7 +107,7 @@ fn acc6_durable_totals_match_scan_after_reopen() {
     }
     let replies = h.take_replies();
     assert!(
-        replies.iter().any(|(_, _, r)| matches!(r, Response::Ok)),
+        replies.len() == 180 && replies.iter().all(|(_, _, r)| matches!(r, Response::Ok)),
         "expected durable PUT replies"
     );
     h.machine
