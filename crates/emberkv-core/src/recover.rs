@@ -1126,7 +1126,7 @@ impl Shard {
 
     /// Puts the segments of the checkpoint's table back that the replay does not
     /// know better (section 13.5): the D0 segments before the replay segment, by
-    /// `seg_seq`, and on the warm path the cache segments. Every other one stays
+    /// `seg_seq`, the D1 and D2 segments, and on the warm path the cache segments. Every other one stays
     /// free. An error when a segment has another use already.
     fn restore_table(&mut self, r: &Replay) -> Result<(), String> {
         // When the replay segment was opened is asked of the table too, not of its
@@ -1143,6 +1143,9 @@ impl Shard {
                 Stream::D0 if opened(e) && replay_seq.is_none_or(|seq| e.seg_seq < seq) => {
                     r.start.ckpt_lsn
                 }
+                // Copies of the cleaner. What the last run wrote after `fill` counts for
+                // nothing, so an open one is not appended to again.
+                Stream::D1 | Stream::D2 if e.state != SegState::Reserved => r.start.ckpt_lsn,
                 Stream::C(_) if r.warm => 0,
                 _ => continue,
             };
@@ -1171,7 +1174,9 @@ impl Shard {
             let addr = slot.addr();
             let known = segs.meta(addr.seg()).is_some_and(|m| {
                 let stream = match slot.class() {
-                    Class::Durable => m.stream == Stream::D0,
+                    Class::Durable => {
+                        matches!(m.stream, Stream::D0 | Stream::D1 | Stream::D2)
+                    }
                     Class::Cache => matches!(m.stream, Stream::C(_)),
                 };
                 stream && m.state != SegState::Reserved && addr.offset() < m.fill

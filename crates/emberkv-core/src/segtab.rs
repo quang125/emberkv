@@ -758,7 +758,29 @@ impl SegTab {
             Stream::C(_) | Stream::Ckpt => meta.flushed,
             _ => meta.durable,
         };
-        if meta.state != SegState::Sealed || on_disk < meta.fill || meta.image.is_none() {
+        meta.state == SegState::Sealed && on_disk >= meta.fill && self.take_image(seg)
+    }
+
+    /// `drop_image` for a D1 or D2 segment whose bytes are all submitted, durable or
+    /// not: they are synced only by the next checkpoint. As for a cache segment, the
+    /// caller answers for the `WriteDone`s. The segment may be `PendingFree`: it can
+    /// be swept from its image while its last `Write` is in flight.
+    pub(crate) fn drop_written_image(&mut self, seg: SegId) -> bool {
+        let written = self.meta(seg).is_some_and(|m| {
+            matches!(m.stream, Stream::D1 | Stream::D2)
+                && matches!(m.state, SegState::Sealed | SegState::PendingFree)
+                && m.flushed >= m.fill
+        });
+        written && self.take_image(seg)
+    }
+
+    /// Takes the image of an SSD segment out of the budget. `false`, with nothing
+    /// changed, without one.
+    fn take_image(&mut self, seg: SegId) -> bool {
+        let Some(meta) = self.meta_mut(seg) else {
+            return false;
+        };
+        if meta.image.is_none() {
             return false;
         }
         // The images of CKPT segments are outside the RAM budget (section 8.1).

@@ -5,6 +5,7 @@
 //! | Step | In flight | Leaves the step by |
 //! |---|---|---|
 //! | idle (`run` is `None`) | nothing | a trigger in `ckpt_tick` |
+//! | `Copies` | `Write`s of D1 and D2, then their `Sync` | its `SyncDone`; not entered when D1 and D2 are synced |
 //! | `Fill` | nothing | the open CKPT segment is full, or holds the end entry |
 //! | `Wait` | one CKPT `Write` | its `WriteDone`; back to `Fill` on the next segment |
 //! | `LastWrite` | the last CKPT `Write` | its `WriteDone`, which emits the CKPT `Sync` |
@@ -12,7 +13,7 @@
 //! | `SbWrite` | the superblock `Write` | its `WriteDone`, which emits the superblock `Sync` |
 //! | `SbSync` | the superblock `Sync` | its `SyncDone`: the checkpoint takes effect |
 //!
-//! At most one I/O of the checkpoint is in flight. Until the last `SyncDone`
+//! After `Copies`, at most one I/O of the checkpoint is in flight. Until the last `SyncDone`
 //! nothing of the checkpoint in effect changes: its segments stay in use and the
 //! superblock on disk points at them (INV-19). A `Sync` covers only the writes
 //! that were complete when it was emitted (section 4.1), so each `Sync` waits for
@@ -39,6 +40,7 @@ use crate::ckpt_format::{
     CkptState, SegEntry,
 };
 use crate::consts::{SB_SIZE, SEG_HDR, SEG_SIZE, SLOTS_PER_BUCKET};
+use crate::dstream::CopiesLeft;
 use crate::index::{slot_word, word_slot, PAGE_WORDS};
 use crate::io::IoPurpose;
 use crate::segtab::{ssd_offset, SegImage, SegTab};
@@ -57,6 +59,7 @@ const _: () = assert!(PAGE_WORDS.is_multiple_of(BUCKET_WORDS));
 /// Where the checkpoint being written stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CkptStep {
+    Copies,
     Fill,
     Wait,
     LastWrite,
@@ -71,8 +74,8 @@ pub(crate) struct CkptRun {
     pub(crate) step: CkptStep,
     /// The one of a clean shutdown: `clean = 1`, `has_cache = 1`.
     pub(crate) clean: bool,
-    /// Fixed at the start: `ckpt_lsn`, `replay_*`, `epoch`. The rest is set when
-    /// the entry is written.
+    /// Fixed at the end of step `Copies`: `ckpt_lsn`, `replay_*`, `epoch`. The rest is
+    /// set when the entry is written.
     state: CkptState,
     /// Next main page to export; `main_pages()` when all are.
     next_page: u32,
@@ -82,7 +85,7 @@ pub(crate) struct CkptRun {
     staged: VecDeque<Vec<u8>>,
     /// Segments taken so far, in chain order; the last one may still be `Reserved`.
     pub(crate) segs: Vec<SegId>,
-    /// `Checkpointer::d0_bytes` when it started.
+    /// `Checkpointer::d0_bytes` when `ckpt_lsn` was fixed.
     d0_bytes_at_start: u64,
     /// The superblock that points at this checkpoint, from step `SbWrite` on.
     new_sb: Option<Superblock>,
@@ -148,22 +151,61 @@ impl Shard {
             .set_index_size(self.index.main_pages(), self.index.overflow_slots());
     }
 
-    /// Starts a checkpoint (section 12.3, step 2); false (and counted as
-    /// cancelled) when no segment can be had.
+    /// Starts a checkpoint (section 12.3, step 1), and goes on to step 2 at once when
+    /// everything in D1 and D2 is synced. False (and counted as cancelled) when no
+    /// segment can be had.
     pub(crate) fn start_ckpt(&mut self, clean: bool, now: Time, out: &mut Vec<Action>) -> bool {
         debug_assert!(self.ckpt.run.is_none(), "one checkpoint at a time");
         self.note_index_size();
         self.ckpt.retry_above = None;
+        let copies = self.sync_copies(out);
+        if self.phase == Phase::Stopped {
+            return false;
+        }
+        let Some(run) = self.new_ckpt_run(clean, out) else {
+            return false;
+        };
+        self.ckpt.run = Some(run);
+        copies != CopiesLeft::Nothing || self.begin_ckpt_copy(now, out)
+    }
+
+    /// Goes on with step 1 after a completion of D1 or D2. When it is over, step 2
+    /// fixes `ckpt_lsn` and the replay point: commits went on in the meantime.
+    pub(crate) fn ckpt_copies_step(&mut self, now: Time, out: &mut Vec<Action>) {
+        if !self.ckpt_at(CkptStep::Copies) || self.sync_copies(out) != CopiesLeft::Nothing {
+            return;
+        }
+        let clean = self.ckpt.run.take().is_some_and(|run| run.clean);
+        self.ckpt.run = self.new_ckpt_run(clean, out);
+        if self.ckpt.run.is_some() {
+            self.begin_ckpt_copy(now, out);
+        }
+    }
+
+    /// Takes and opens the first segment of the checkpoint. False when it cannot be
+    /// had, which cancels the checkpoint.
+    fn begin_ckpt_copy(&mut self, now: Time, out: &mut Vec<Action>) -> bool {
+        self.note_index_size();
+        if self.reserve_ckpt_seg().is_none() || !self.open_ckpt_seg(now) {
+            self.cancel_ckpt(out);
+            return false;
+        }
+        true
+    }
+
+    /// A checkpoint of this moment, with no segment yet (section 12.3, step 2).
+    /// `None`, and the shard is stopped, when there is no replay point.
+    fn new_ckpt_run(&mut self, clean: bool, out: &mut Vec<Action>) -> Option<CkptRun> {
         let ckpt_lsn = self.install.mark();
         let Some((replay_seg, replay_off, replay_chain_seq)) = self.replay_from() else {
             // Not reached: a shard with a file has a log, and no segment of it
             // that is not all installed is ever freed. A checkpoint with a wrong
             // replay point would lose records.
             self.fail("a checkpoint finds no replay point", out);
-            return false;
+            return None;
         };
-        self.ckpt.run = Some(CkptRun {
-            step: CkptStep::Fill,
+        Some(CkptRun {
+            step: CkptStep::Copies,
             clean,
             state: CkptState {
                 ckpt_lsn,
@@ -185,12 +227,7 @@ impl Shard {
             segs: Vec::new(),
             d0_bytes_at_start: self.ckpt.d0_bytes,
             new_sb: None,
-        });
-        if self.reserve_ckpt_seg().is_none() || !self.open_ckpt_seg(now) {
-            self.cancel_ckpt(out);
-            return false;
-        }
-        true
+        })
     }
 
     /// The replay point: segment, offset, `chain_seq` of the segment. It is the

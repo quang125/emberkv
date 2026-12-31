@@ -11,6 +11,7 @@ pub mod commit;
 pub mod consts;
 pub mod cstream;
 mod drain;
+mod dstream;
 pub mod index;
 pub mod io;
 pub mod ops;

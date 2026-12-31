@@ -51,6 +51,10 @@ pub enum IoPurpose {
         seg_seq: u64,
         reread: bool,
     },
+    /// A `Write` of the D1 or D2 segment `seg`, in its use `seg_seq`.
+    CopyWrite { seg: SegId, seg_seq: u64 },
+    /// The `Sync` of D1 and D2 in step 1 of a checkpoint.
+    CopySync,
     /// The one `Write` of the CKPT segment `seg`, in its use `seg_seq`.
     CkptWrite { seg: SegId, seg_seq: u64 },
     /// The `Sync` after the last `CkptWrite` of a checkpoint. It is never the

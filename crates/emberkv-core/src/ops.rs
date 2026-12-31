@@ -2279,6 +2279,8 @@ mod tests {
                 "client_bytes_cache",
                 "client_bytes_durable",
                 "ssd_bytes_d0",
+                "ssd_bytes_d1",
+                "ssd_bytes_d2",
                 "ssd_bytes_c",
                 "ssd_bytes_ckpt",
                 "segs_opened",

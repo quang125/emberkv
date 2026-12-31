@@ -787,16 +787,17 @@ fn no_older_scenario_has_ckpt_modes() {
 /// Digests of seeds 0 to 2 of every older scenario that passes, recorded before part A.
 /// Taken again after T-6.2 and T-6.3 for the scenarios that read STATS or have stores of 24
 /// segments; `stage4_runner.rs` says why and has the same values for the seeds in both tables.
+/// And after T-7.1, which adds two lines to STATS and changes nothing else.
 const GOLDEN: [(&str, u64, u32); 21] = [
     ("toy", 0, 0xdbab_b10c),
     ("toy", 1, 0x928d_8397),
     ("toy", 2, 0xad3f_9053),
-    ("cache-ram", 0, 0x7d43_21b6),
-    ("cache-ram", 1, 0x2079_ba4d),
-    ("cache-ram", 2, 0x2ee0_62a0),
-    ("durable-basic", 0, 0x4725_0faa),
-    ("durable-basic", 1, 0x319e_3a35),
-    ("durable-basic", 2, 0xb0d4_54a6),
+    ("cache-ram", 0, 0x8e81_5212),
+    ("cache-ram", 1, 0x237d_88cf),
+    ("cache-ram", 2, 0x979b_81a9),
+    ("durable-basic", 0, 0xfef3_6e78),
+    ("durable-basic", 1, 0x88ef_52c8),
+    ("durable-basic", 2, 0x48ad_a113),
     ("cold-read", 0, 0x10b5_f4b1),
     ("cold-read", 1, 0x2530_f4a9),
     ("cold-read", 2, 0x0347_5cca),

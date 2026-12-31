@@ -13,7 +13,7 @@
 //! - INV-11: along the D0 chain, from `Shard::d0_base` on, LSNs go up by 1 and
 //!   epochs never go down, up to the last LSN given out; `durable_lsn < next_lsn`; the segment after the
 //!   open one is `Reserved`, and no segment of the chain is free;
-//! - INV-15: the RAM segments in use and the images of D0 and C segments, counted
+//! - INV-15: the RAM segments in use and the images of D0, D1, D2 and C segments, counted
 //!   from the segment table, are each in exactly one place (open, closing, being
 //!   written, queued, walked or parked), match the counter, and do not exceed
 //!   `ram_segs`;
@@ -22,7 +22,8 @@
 //! - INV-17: every record up to `durable_lsn`, and no less than what `durable`
 //!   says of each segment, is synced; every record past it has a durable write
 //!   still waiting for its reply;
-//! - INV-18: a durable slot is backed by a synced original on disk;
+//! - INV-18: a durable slot is backed by a synced original on disk; what counts as
+//!   durable of a D1 or D2 segment is synced;
 //! - INV-24: slots remembered by pending operations still belong to their
 //!   key lock.
 //!
@@ -38,6 +39,7 @@ use crate::consts::{
     BLOCK, KEY_MAX, KEY_MIN, NONE_U32, REC_ALIGN, REC_HDR, SEG_HDR, SEG_SIZE, VAL_MAX,
 };
 use crate::cstream::C_STREAMS;
+use crate::dstream::COPY_STREAMS;
 use crate::io::IoPurpose;
 use crate::ops::{key_hash_of, lock_key, Pending, Verify, WriteDur};
 use crate::record::{decode, decode_seg_header, encoded_len, RecordCrc, RecordRef};
@@ -132,6 +134,7 @@ fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String>
     }
     check_ram_budget(shard)?;
     check_reserves(shard)?;
+    check_copies_synced(shard, disk)?;
     if let Some(d0) = &shard.d0 {
         check_waiting_writes(shard, d0)?;
         check_install_mark(shard, d0)?;
@@ -473,6 +476,30 @@ fn check_synced(seg: SegId, meta: &SegMeta, disk: &dyn DiskView) -> Result<(), S
     Ok(())
 }
 
+/// INV-18, the part of the cleaner's copies: what a D1 or D2 segment counts as
+/// durable is synced. Step 1 of a checkpoint, and with it the reuse of the
+/// originals, relies on `durable`.
+fn check_copies_synced(shard: &Shard, disk: &dyn DiskView) -> Result<(), String> {
+    for seg in shard.segs.ssd_ids_in_use() {
+        let Some(meta) = shard.segs.meta(seg) else {
+            continue;
+        };
+        if !matches!(meta.stream, Stream::D1 | Stream::D2) {
+            continue;
+        }
+        let durable = meta.durable;
+        let synced = durable == 0 || disk.is_stable(ssd_offset(seg, 0), durable as usize);
+        if durable > meta.flushed || !synced {
+            return Err(format!(
+                "INV-18: {:?} segment {}: its first {durable} bytes count as durable, {} were \
+                 submitted, synced: {synced}",
+                meta.stream, seg.0, meta.flushed
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The LSNs of a D0 segment with no image, which is not walked: its records
 /// are not changed any more, and the ones a slot points at are checked through
 /// the slot. Its first LSN follows the last one of the segment before, and it
@@ -575,8 +602,8 @@ fn check_records(
 /// INV-15, counted as `docs/architecture.md` section 8.1 says: the RAM
 /// segments really in use are the RAM entries of the segment table and the
 /// images of SSD segments (CKPT excepted), and each one is in exactly one place
-/// (the open `RAM_NEW`, `RAM_HOT`, D0 or C segments, the D0 segments closing, the
-/// C segments being written, a queue of sealed segments, the segment eviction is
+/// (the open `RAM_NEW`, `RAM_HOT`, D0, D1, D2 or C segments, the D0 segments closing,
+/// the closed D1, D2 and C segments being written, a queue of sealed segments, the segment eviction is
 /// walking, or a parked one). Their
 /// number is the counter `ram_used` and is at most `ram_segs`. An id in a
 /// queue whose segment is free (freed twice), a segment in two places, and a
@@ -725,6 +752,22 @@ fn ram_places(shard: &Shard) -> Vec<(SegId, &'static str, Want)> {
     );
     for &seg in &shard.cstreams.writing {
         v.push((seg, "the C segments being written", C_WRITING));
+    }
+    const COPY_OPEN: [Want; COPY_STREAMS.len()] = [
+        (SegState::Open, &[Stream::D1]),
+        (SegState::Open, &[Stream::D2]),
+    ];
+    for (&open, want) in shard.copies.open.iter().zip(COPY_OPEN) {
+        if let Some(seg) = open {
+            v.push((seg, "an open D1 or D2 segment", want));
+        }
+    }
+    // An open one may have a `Write` in flight too.
+    for &seg in shard.copies.writing.keys() {
+        if !shard.copies.open.contains(&Some(seg)) {
+            let want: Want = (SegState::Sealed, &COPY_STREAMS);
+            v.push((seg, "the D1 and D2 segments being written", want));
+        }
     }
     v
 }
