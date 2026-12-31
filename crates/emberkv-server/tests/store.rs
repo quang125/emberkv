@@ -39,6 +39,10 @@ use emberkv_proto::{
 use emberkv_server::store::{open_store, shard_path};
 use emberkv_server::StoreArgs;
 
+#[path = "support/lock.rs"]
+mod test_lock;
+use test_lock::assert_lock_released;
+
 const SERVER: &str = env!("CARGO_BIN_EXE_emberkv-server");
 const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
 
@@ -666,9 +670,6 @@ fn refusal(dir: &TestDir, ram_segs: u32) -> String {
 fn an_unchanged_store_opens_with_its_own_config_and_hello() {
     let dir = run_store_dir("open-ok");
     let (sb, _) = superblocks(&dir);
-    // A child forked by another test while the file is open holds the lock too
-    // until its `exec`, so nothing may be spawned meanwhile.
-    let _no_spawn = spawn_lock();
     let [opened]: [_; 1] = open_store(&store_args(dir.path(), RAM_SEGS_MIN_SSD))
         .expect("opens")
         .try_into()
@@ -696,9 +697,12 @@ fn an_unchanged_store_opens_with_its_own_config_and_hello() {
     );
     // The lock goes with the file: nothing else gets it until this is dropped.
     let other = File::open(dir.file()).expect("open");
-    assert!(other.try_lock().is_err(), "the file is not locked");
+    assert!(
+        matches!(other.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "the file is not locked"
+    );
     drop(opened);
-    assert!(other.try_lock().is_ok(), "the lock outlived its file");
+    assert_lock_released(&dir.file());
 }
 
 #[test]
@@ -969,6 +973,55 @@ fn run_refuses_a_bad_store_with_a_reason_and_exit_code_1() {
     assert!(out.stderr.contains("format"), "{}", out.stderr);
 }
 
+#[test]
+fn run_and_force_format_refuse_nonregular_shard_paths() {
+    use std::os::unix::fs::{symlink, FileTypeExt};
+
+    let dir = TestDir::new("nonregular-shard");
+    let path = dir.file();
+    let d = dir.path().to_str().unwrap();
+    let port = free_port().to_string();
+    let run = [
+        "run",
+        "--dir",
+        d,
+        "--port",
+        &port,
+        "--ram-gb",
+        RUN_RAM_GB,
+        "--allow-buffered",
+    ];
+    let format = format_args(dir.path(), SMALL_GB, &["--force"]);
+    let format_without_force = format_args(dir.path(), SMALL_GB, &[]);
+    for dangling in [false, true] {
+        if dangling {
+            symlink(dir.path().join("missing"), &path).unwrap();
+        } else {
+            assert!(Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success());
+        }
+        for args in [&run[..], &format[..], &format_without_force[..]] {
+            let mut child = ChildGuard(Some(spawn_piped(args)));
+            let (code, stderr) = wait_child_exit(&mut child);
+            assert_eq!(code, Some(1), "{stderr}");
+            assert!(
+                stderr.contains("shard-000.dat") && stderr.contains("not a regular file"),
+                "{stderr}"
+            );
+            let kind = path.symlink_metadata().unwrap().file_type();
+            assert!(if dangling {
+                kind.is_symlink()
+            } else {
+                kind.is_fifo()
+            });
+        }
+        fs::remove_file(&path).unwrap();
+    }
+}
+
 /// Acceptance 6: at `--wall-scale 60` a cache record with `ttl_s = 120` expires
 /// after 2 real seconds. It is read after 1 real second and is `NOT_FOUND` by 3
 /// real seconds. Nothing here depends on an exact sleep: the early read is
@@ -1111,7 +1164,6 @@ fn format_four_shards() {
 fn open_locks_every_shard() {
     let dir = four_shards("open-four");
     let (first, _) = superblocks(&dir);
-    let _no_spawn = spawn_lock();
     let opened = open_store(&store_args(dir.path(), 128)).expect("opens");
     assert_eq!(opened.len(), 4);
     for (id, shard) in (0u16..4).zip(&opened) {
@@ -1132,10 +1184,7 @@ fn open_locks_every_shard() {
     }
     drop(opened);
     for id in 0..4 {
-        File::open(shard_path(dir.path(), id))
-            .unwrap()
-            .try_lock()
-            .unwrap();
+        assert_lock_released(&shard_path(dir.path(), id));
     }
 }
 
@@ -2272,13 +2321,9 @@ fn run_rejects_port_overflow_and_busy_shard_port_before_starting_shards() {
         out.stderr
     );
     // All shard locks were released on error.
-    let _no_spawn = spawn_lock();
-    assert_eq!(
-        open_store(&store_args(dir.path(), 4 * RAM_SEGS_MIN_SSD))
-            .expect("locks released")
-            .len(),
-        4
-    );
+    for id in 0..4 {
+        assert_lock_released(&shard_path(dir.path(), id));
+    }
 }
 
 // Acceptance 2: `--pin` pins shard `i` to the `i`-th allowed core, and refuses
@@ -2820,10 +2865,7 @@ fn sigterm_during_lock_wait_exits_zero_without_booting_or_mutating_superblocks()
         "shard 1 superblocks changed"
     );
     for id in 0..2u16 {
-        File::open(shard_path(dir.path(), id))
-            .expect("open shard")
-            .try_lock()
-            .expect("lock must be released after exit");
+        assert_lock_released(&shard_path(dir.path(), id));
     }
 }
 
@@ -2904,10 +2946,7 @@ fn sigterm_during_port_wait_exits_zero_without_booting_or_mutating_superblocks()
         "shard 1 superblocks changed"
     );
     for id in 0..2u16 {
-        File::open(shard_path(dir.path(), id))
-            .expect("open shard")
-            .try_lock()
-            .expect("lock must be released after exit");
+        assert_lock_released(&shard_path(dir.path(), id));
     }
     TcpListener::bind(("127.0.0.1", base)).expect("shard 0 port must be released");
 }

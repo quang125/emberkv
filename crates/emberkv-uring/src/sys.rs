@@ -7,7 +7,7 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -71,7 +71,7 @@ compile_error!("the stop flag needs lock-free byte atomics");
 /// Signal handler: the first `SIGINT` or `SIGTERM` sets the stop flag so every
 /// shard shuts down gracefully; a second signal while the flag is already set
 /// exits the process immediately with a non-zero code (`128 + signal`). Both
-/// the lock-free atomic swap and `_exit` are async-signal-safe.
+/// the lock-free atomic swap and the exit path are async-signal-safe.
 extern "C" fn on_stop_signal(signal: libc::c_int) {
     if STOP.swap(true, Ordering::SeqCst) {
         let code = if (1..=127).contains(&signal) {
@@ -79,11 +79,121 @@ extern "C" fn on_stop_signal(signal: libc::c_int) {
         } else {
             1
         };
-        // SAFETY: `_exit` is async-signal-safe (POSIX.1-2001) and terminates
-        // the whole process immediately without running destructors or
-        // flushing stdio buffers.
-        unsafe { libc::_exit(code) };
+        exit_immediately(code, b"emberkv: second stop signal, exiting immediately\n");
     }
+}
+
+/// Makes one best-effort stderr write without taking Rust's stderr lock or
+/// waiting for the destination to accept the message. Safe in a signal handler.
+pub fn try_write_stderr(message: &[u8]) {
+    let stderr = libc::STDERR_FILENO;
+    let mut info = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: statx reads a NUL-terminated path and fills the live output
+    // buffer. AT_EMPTY_PATH queries stderr itself, without remote sync.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            stderr,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_TYPE,
+            info.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return;
+    }
+    // SAFETY: statx succeeded and filled info.
+    let info = unsafe { info.assume_init() };
+    if info.stx_mask & libc::STATX_TYPE == 0 {
+        return;
+    }
+    match libc::mode_t::from(info.stx_mode) & libc::S_IFMT {
+        libc::S_IFSOCK => {
+            // SAFETY: send reads only the live slice and retains no pointer.
+            unsafe {
+                libc::send(
+                    stderr,
+                    message.as_ptr().cast(),
+                    message.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                );
+            }
+        }
+        libc::S_IFIFO => write_nonblocking_stderr(message, libc::O_RDWR),
+        libc::S_IFCHR => {
+            // SAFETY: isatty only queries this descriptor.
+            if unsafe { libc::isatty(stderr) } == 1 {
+                write_terminal_stderr(message);
+            }
+        }
+        libc::S_IFREG => {
+            let iov = libc::iovec {
+                iov_base: message.as_ptr().cast_mut().cast(),
+                iov_len: message.len(),
+            };
+            // SAFETY: Linux pwritev2 reads the live iovec and byte slice
+            // synchronously. Both offset halves are -1 to use stderr's
+            // current offset. The raw syscall has no libc fallback.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pwritev2,
+                    stderr,
+                    &iov as *const libc::iovec,
+                    1,
+                    -1i64,
+                    -1i64,
+                    libc::RWF_NOWAIT,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn write_nonblocking_stderr(message: &[u8], access: libc::c_int) {
+    // Reopen so setting O_NONBLOCK does not change the inherited descriptor.
+    // O_RDWR for a pipe also prevents SIGPIPE if the original reader leaves.
+    // SAFETY: open reads a NUL-terminated path and takes no mode argument here.
+    let fd = unsafe {
+        libc::open(
+            c"/proc/self/fd/2".as_ptr(),
+            access | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: write borrows the byte slice synchronously. We own and close fd.
+    unsafe {
+        libc::write(fd, message.as_ptr().cast(), message.len());
+        libc::close(fd);
+    }
+}
+
+fn write_terminal_stderr(message: &[u8]) {
+    let mut block = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    let mut previous = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: the signal-mask calls use live buffers and keep no pointers.
+    // SIGTTOU must be blocked so a background process can try the write even
+    // when its terminal has TOSTOP set.
+    unsafe {
+        if libc::sigemptyset(block.as_mut_ptr()) != 0
+            || libc::sigaddset(block.as_mut_ptr(), libc::SIGTTOU) != 0
+            || libc::pthread_sigmask(libc::SIG_BLOCK, block.as_ptr(), previous.as_mut_ptr()) != 0
+        {
+            return;
+        }
+        write_nonblocking_stderr(message, libc::O_WRONLY);
+        libc::pthread_sigmask(libc::SIG_SETMASK, previous.as_ptr(), std::ptr::null_mut());
+    }
+}
+
+/// Tries to report a fatal error and exits without flushing stdio or unwinding.
+pub fn exit_immediately(code: i32, message: &[u8]) -> ! {
+    try_write_stderr(message);
+    // SAFETY: _exit is async-signal-safe and terminates the whole process.
+    unsafe { libc::_exit(code) }
 }
 
 /// Installs handlers for `SIGINT` and `SIGTERM`: the first signal sets the
@@ -115,8 +225,7 @@ fn install(signal: libc::c_int) -> Result<(), i32> {
     }
     // SAFETY: `action` is a fully initialised `sigaction` that the call only
     // reads; a null old-action pointer is allowed. The handler it installs
-    // touches nothing but a lock-free atomic, so it is async-signal-safe, and
-    // it is a `static` function, valid for the life of the process.
+    // uses only signal-safe operations and is valid for the life of the process.
     let rc = unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
     if rc != 0 {
         return Err(last_errno());
@@ -124,18 +233,60 @@ fn install(signal: libc::c_int) -> Result<(), i32> {
     Ok(())
 }
 
-/// Opens the file of a shard with `O_RDWR | O_DIRECT | O_CLOEXEC`. A file
-/// system without `O_DIRECT` refuses with `EINVAL`: then the file is opened
-/// without that flag if `allow_buffered`, else the error names `O_DIRECT`.
+/// Pins the inode without invoking its device or FIFO open operation.
+pub fn open_regular_path(path: &Path) -> io::Result<File> {
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path);
+    let file = match opened {
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) =>
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file (dangling symlink)",
+            ));
+        }
+        result => result?,
+    };
+    check_regular(&file)?;
+    Ok(file)
+}
+
+fn check_regular(file: &File) -> io::Result<()> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(())
+}
+
+/// Opens the same pinned inode for a buffered, read-only access.
+pub fn open_regular_read(path: &Path) -> io::Result<File> {
+    let inode = open_regular_path(path)?;
+    reopen_regular(&inode, false, 0)
+}
+
+fn reopen_regular(inode: &File, write: bool, flags: i32) -> io::Result<File> {
+    // The O_PATH handle stays live, so this never follows a replaced name.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(flags | libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", inode.as_raw_fd()))?;
+    check_regular(&file)?;
+    Ok(file)
+}
+
+/// Opens a regular shard file for reading and writing with `O_DIRECT`. If
+/// the filesystem refuses with EINVAL, retries without it when allowed.
 pub fn open_shard_file(path: &Path, allow_buffered: bool) -> io::Result<File> {
-    open_direct_or(allow_buffered, |flags| {
-        // std always adds O_CLOEXEC.
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(flags)
-            .open(path)
-    })
+    let inode = open_regular_path(path)?;
+    open_direct_or(allow_buffered, |flags| reopen_regular(&inode, true, flags))
 }
 
 /// The decision of [`open_shard_file`]; `open` gets the flags to add.

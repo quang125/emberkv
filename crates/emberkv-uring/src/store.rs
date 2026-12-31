@@ -105,16 +105,15 @@ pub fn in_use(path: &Path) -> String {
 /// returning `Ok(None)` when `path` no longer names the same inode as `file`.
 pub fn read_if_same(file: &File, path: &Path) -> Result<Option<[u8; SB_PAIR_LEN]>, String> {
     let mut head = [0; SB_PAIR_LEN];
-    let reader = File::open(path);
-    let same = match &reader {
-        Ok(r) => same_file(file, r),
-        Err(_) => false,
+    let mut reader = match sys::open_regular_read(path) {
+        Ok(reader) if same_file(file, &reader) => reader,
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+            return Err(format!("cannot open {}: {e}", path.display()));
+        }
+        _ => return Ok(None),
     };
-    if !same {
-        return Ok(None);
-    }
     reader
-        .and_then(|mut r| r.read_exact(&mut head))
+        .read_exact(&mut head)
         .map(|()| Some(head))
         .map_err(|e| format!("cannot read the superblocks of {}: {e}", path.display()))
 }
@@ -439,6 +438,22 @@ mod tests {
             read_if_same(&file, &second).expect("different inode"),
             None,
             "read superblocks from a different inode than the locked file"
+        );
+    }
+
+    #[test]
+    fn read_if_same_refuses_a_nonregular_replacement() {
+        let tmp = TempDir::new("nonregular-replacement");
+        let path = shard_path(&tmp.0, 0);
+        fs::write(&path, [0; SB_PAIR_LEN]).unwrap();
+        let file = File::open(&path).unwrap();
+        file.try_lock().unwrap();
+        fs::rename(&path, tmp.0.join("old-shard")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let err = read_if_same(&file, &path).unwrap_err();
+        assert!(
+            err.contains("shard-000.dat") && err.contains("not a regular file"),
+            "{err}"
         );
     }
 

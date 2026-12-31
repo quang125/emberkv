@@ -2,12 +2,14 @@
 //! locks and checks them, then serves each shard on a thread of its own
 //! (`docs/architecture.md` sections 16 and 17, `docs/formats.md` section 8).
 
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 use std::thread;
 use std::time::Instant;
 
@@ -126,6 +128,14 @@ fn format_store_with(args: &FormatArgs, random: &Path, now: Time) -> Result<(), 
     lock_until(&directory, deadline, dir)?;
     let old = list_shard_files(dir)?;
     if !old.is_empty() && !args.force {
+        for path in &old {
+            match sys::open_regular_path(path) {
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                    return Err(format!("cannot open {}: {e}", path.display()));
+                }
+                _ => {}
+            }
+        }
         return Err(format!(
             "{} already holds a store; use --force to replace it",
             dir.display()
@@ -188,7 +198,7 @@ fn format_new_file(
     if let Err(e) = built {
         // Best effort: remove the names before dropping the lock.
         let _ = fs::remove_file(temp_path);
-        if File::open(final_path).is_ok_and(|f| same_file(&file, &f)) {
+        if sys::open_regular_path(final_path).is_ok_and(|f| same_file(&file, &f)) {
             let _ = fs::remove_file(final_path);
         }
         return Err(format!("{}: {e}", final_path.display()));
@@ -199,16 +209,13 @@ fn format_new_file(
 /// Locks and checks `(dev, ino)` of every file in `paths` (retrying until
 /// `deadline`), then removes them all and closes all handles.
 fn lock_and_remove(paths: &[PathBuf], deadline: Instant) -> Result<(), String> {
-    let mut to_remove: Vec<(&PathBuf, Option<File>)> = Vec::new();
+    let mut to_remove = Vec::new();
     for path in paths {
         if let Some(entry) = lock_same_file(path, deadline)? {
             to_remove.push((path, entry));
         }
     }
-    for (path, file) in &to_remove {
-        if file.is_none() && !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-            continue;
-        }
+    for (path, _) in &to_remove {
         match fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -221,21 +228,12 @@ fn lock_and_remove(paths: &[PathBuf], deadline: Instant) -> Result<(), String> {
 }
 
 /// Opens `path`, takes its exclusive lock, and verifies that the locked inode
-/// is still the one `path` names now. Returns:
-/// - `Ok(Some(Some(file)))`: locked and verified.
-/// - `Ok(Some(None))`: dangling symlink (no inode to lock).
-/// - `Ok(None)`: file no longer exists.
-fn lock_same_file(path: &Path, deadline: Instant) -> Result<Option<Option<File>>, String> {
+/// is still the one `path` names now. Returns `Ok(None)` if the file is gone.
+fn lock_same_file(path: &Path, deadline: Instant) -> Result<Option<File>, String> {
     loop {
-        let file = match File::open(path) {
+        let file = match sys::open_regular_read(path) {
             Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-                    Ok(Some(None))
-                } else {
-                    Ok(None)
-                };
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
         };
         let retry = |why: String| {
@@ -256,9 +254,15 @@ fn lock_same_file(path: &Path, deadline: Instant) -> Result<Option<Option<File>>
                 return Err(format!("cannot lock {}: {e}", path.display()));
             }
         }
-        let same = File::open(path).is_ok_and(|r| same_file(&file, &r));
+        let same = match sys::open_regular_path(path) {
+            Ok(r) => same_file(&file, &r),
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                return Err(format!("cannot open {}: {e}", path.display()));
+            }
+            Err(_) => false,
+        };
         if same {
-            return Ok(Some(Some(file)));
+            return Ok(Some(file));
         }
         drop(file);
         retry(in_use(path))?;
@@ -281,10 +285,12 @@ fn remove_stale_temps(dir: &Path) {
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
             continue;
         }
-        let Ok(file) = File::open(&path) else {
+        let Ok(file) = sys::open_regular_read(&path) else {
             continue;
         };
-        if file.try_lock().is_ok() && File::open(&path).is_ok_and(|r| same_file(&file, &r)) {
+        if file.try_lock().is_ok()
+            && sys::open_regular_path(&path).is_ok_and(|r| same_file(&file, &r))
+        {
             let _ = fs::remove_file(&path);
         }
         drop(file);
@@ -630,6 +636,7 @@ fn serve_shards_with_spawn<M: Machine>(
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
+    install_shard_panic_hook();
     let mut threads = Vec::with_capacity(jobs.len());
     let mut pending = jobs.into_iter();
     while let Some(job) = pending.next() {
@@ -637,7 +644,7 @@ fn serve_shards_with_spawn<M: Machine>(
         let spawned = spawn(
             id,
             Box::new(move || {
-                let _guard = EndProcessOnPanic;
+                SHARD_THREAD.set(Some(id));
                 serve_shard(job, stop, open);
             }),
         );
@@ -694,24 +701,27 @@ fn serve_shard<M: Machine>(
 /// [`crate::EXIT_FAILURE`]. The other shards get no graceful shutdown: for
 /// them this is a crash, which recovery handles.
 fn end_process(id: u16, reason: &str) -> ! {
-    // Not `eprintln`: a closed stderr must not turn the exit into a panic.
-    // Format first so the error reaches stderr in a single write.
     let msg = format!("emberkv-server: shard {id}: {reason}\n");
-    let _ = io::stderr().write_all(msg.as_bytes());
-    std::process::exit(crate::EXIT_FAILURE)
+    sys::exit_immediately(crate::EXIT_FAILURE, msg.as_bytes())
 }
 
-/// Ends the process when the thread that holds it panics. Without this, one
-/// shard would be gone while the others go on serving. The panic itself has
-/// been reported on stderr by then.
-struct EndProcessOnPanic;
+thread_local! {
+    static SHARD_THREAD: Cell<Option<u16>> = const { Cell::new(None) };
+}
 
-impl Drop for EndProcessOnPanic {
-    fn drop(&mut self) {
-        if thread::panicking() {
-            std::process::exit(crate::EXIT_FAILURE);
-        }
-    }
+/// End the process on a shard panic before the default hook can block on
+/// stderr or unwinding can release the shard's buffers.
+fn install_shard_panic_hook() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Ok(Some(id)) = SHARD_THREAD.try_with(Cell::get) {
+                end_process(id, &info.to_string());
+            }
+            previous(info);
+        }));
+    });
 }
 
 /// Listens on `127.0.0.1:port`, trying again while the port is busy, and
@@ -743,10 +753,16 @@ fn bind_until(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/lock.rs"]
+mod test_lock;
+
+#[cfg(test)]
 mod tests {
+    use super::test_lock::assert_lock_released;
     use super::*;
     use emberkv_core::consts::SB_SIZE;
     use emberkv_core::superblock::decode_superblock;
+    use std::io::Write;
     use std::time::Duration;
 
     // `shard_path` and `read_if_same` tests live in `emberkv_uring::store`.
@@ -2280,6 +2296,152 @@ mod tests {
 
     // --- Stage-8 review fixes: stop during retries, panic guard, spawn seam ---
 
+    #[test]
+    fn fatal_shard_exits_with_full_stderr_pipe() {
+        const ENV_CHILD: &str = "EMBERKV_TEST_FULL_STDERR_FATAL";
+        if std::env::var_os(ENV_CHILD).is_some() {
+            end_process(1, "injected fatal error");
+        }
+        exercise_exit_with_stderr(
+            "store::tests::fatal_shard_exits_with_full_stderr_pipe",
+            ENV_CHILD,
+            crate::EXIT_FAILURE,
+            "shard 1: injected fatal error",
+            |_, _| {},
+        );
+    }
+
+    #[test]
+    fn panicking_shard_exits_with_full_stderr_pipe() {
+        const ENV_CHILD: &str = "EMBERKV_TEST_FULL_STDERR_PANIC";
+        if std::env::var_os(ENV_CHILD).is_some() {
+            install_shard_panic_hook();
+            thread::spawn(|| {
+                SHARD_THREAD.set(Some(1));
+                panic!("injected shard panic");
+            })
+            .join()
+            .unwrap();
+            return;
+        }
+        exercise_exit_with_stderr(
+            "store::tests::panicking_shard_exits_with_full_stderr_pipe",
+            ENV_CHILD,
+            crate::EXIT_FAILURE,
+            "injected shard panic",
+            |_, _| {},
+        );
+    }
+
+    #[test]
+    fn second_signal_exits_with_full_stderr_pipe() {
+        const ENV_CHILD: &str = "EMBERKV_TEST_FULL_STDERR_SIGNAL";
+        if let Some(dir) = std::env::var_os(ENV_CHILD) {
+            let dir = PathBuf::from(dir);
+            let stop = sys::stop_flag().unwrap();
+            write_marker(&dir, "signal-ready");
+            while !stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            write_marker(&dir, "signal-stopping");
+            loop {
+                thread::park();
+            }
+        }
+        exercise_exit_with_stderr(
+            "store::tests::second_signal_exits_with_full_stderr_pipe",
+            ENV_CHILD,
+            143,
+            "second stop signal",
+            |child, dir| {
+                wait_while_alive(child, "signal handlers", || {
+                    dir.join("signal-ready").exists()
+                });
+                send_sigterm(child.id());
+                wait_while_alive(child, "first signal", || {
+                    dir.join("signal-stopping").exists()
+                });
+                send_sigterm(child.id());
+            },
+        );
+    }
+
+    fn fill_stderr_pipe(writer: &io::PipeWriter) {
+        use std::process::{Command, Stdio};
+        // Reopen stdout nonblocking in dd, keeping our writer blocking.
+        // One-byte writes ensure the pipe is completely full at EAGAIN.
+        let fill = Command::new("dd")
+            .args([
+                "if=/dev/zero",
+                "of=/proc/self/fd/1",
+                "oflag=nonblock",
+                "bs=1",
+                "status=none",
+            ])
+            .env("LC_ALL", "C")
+            .stdout(Stdio::from(writer.try_clone().unwrap()))
+            .stderr(Stdio::piped())
+            .output()
+            .expect("fill stderr pipe");
+        assert!(
+            !fill.status.success()
+                && String::from_utf8_lossy(&fill.stderr)
+                    .contains("Resource temporarily unavailable")
+        );
+    }
+
+    fn exercise_exit_with_stderr(
+        test_name: &str,
+        env_child: &str,
+        expected_code: i32,
+        diagnostic: &str,
+        trigger: impl Fn(&mut std::process::Child, &Path),
+    ) {
+        use std::process::{Child, Command, Stdio};
+
+        struct KillOnDrop(Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if matches!(self.0.try_wait(), Ok(None)) {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+        }
+
+        for full in [true, false] {
+            let dir = TempDir::new(&format!("{env_child}-{full}"));
+            let (mut reader, writer) = io::pipe().expect("stderr pipe");
+            if full {
+                fill_stderr_pipe(&writer);
+            }
+            let mut child = KillOnDrop(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", test_name, "--nocapture"])
+                    .env(env_child, &dir.0)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::from(writer))
+                    .spawn()
+                    .expect("spawn subprocess"),
+            );
+            trigger(&mut child.0, &dir.0);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let code = loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    break status.code();
+                }
+                assert!(Instant::now() < deadline, "{test_name} blocked on stderr");
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(code, Some(expected_code));
+            if !full {
+                let mut stderr = String::new();
+                reader.read_to_string(&mut stderr).unwrap();
+                assert!(stderr.contains(diagnostic), "{stderr}");
+            }
+        }
+    }
+
     fn read_sb_pair(dir: &Path, shard_id: u16) -> Vec<u8> {
         let mut buf = vec![0u8; 2 * SB_SIZE as usize];
         File::open(shard_path(dir, shard_id))
@@ -2403,17 +2565,12 @@ mod tests {
         assert_eq!(read_sb_pair(&store_dir, 0), sb0_before);
         assert_eq!(read_sb_pair(&store_dir, 1), sb1_before);
         for id in 0..2u16 {
-            File::open(shard_path(&store_dir, id))
-                .expect("open")
-                .try_lock()
-                .expect("lock released");
+            assert_lock_released(&shard_path(&store_dir, id));
         }
     }
 
-    // Finding 2(a): when one shard thread panics while another shard is
-    // serving, EndProcessOnPanic ends the whole process with a non-zero exit
-    // code. Disabling EndProcessOnPanic leaves shard 0 serving and the main
-    // thread blocked in `threads[0].join()`, causing this test to fail.
+    // A panic on one shard thread must end the process even while another shard
+    // is serving and the main thread is blocked joining it.
     #[test]
     fn panic_in_one_shard_ends_process_nonzero_while_other_shard_serves() {
         use emberkv_core::api::{DiskView, Event, Op, Phase, Response};
@@ -2544,7 +2701,7 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "subprocess stayed alive after shard 1 panicked (EndProcessOnPanic did not fire)"
+                "subprocess stayed alive after shard 1 panicked"
             );
             thread::sleep(Duration::from_millis(5));
         };
@@ -2671,12 +2828,9 @@ mod tests {
         assert_eq!(STOPPED.load(Ordering::SeqCst), 2);
         assert!(stop.load(Ordering::Acquire));
 
-        // All locks and ports (started and unstarted) are released upon return.
+        // Check the locks and ports of both started and unstarted shards.
         for id in 0..3u16 {
-            File::open(shard_path(&store_dir, id))
-                .expect("open shard")
-                .try_lock()
-                .unwrap_or_else(|e| panic!("shard {id} lock still held: {e}"));
+            assert_lock_released(&shard_path(&store_dir, id));
         }
         for (id, &port) in ports.iter().enumerate() {
             TcpListener::bind(("127.0.0.1", port))
