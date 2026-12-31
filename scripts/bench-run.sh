@@ -90,7 +90,7 @@ Required options:
   --name <label>                  Configuration name
   --drive <device>                Whole block device for /sys/block/<drive>/stat
   --mem-limit <size>              cgroup v2 memory limit (e.g. 8G, 512M, 8589934592)
-  --load-cmd <cmd>                Data load command (run inside cgroup v2)
+  --load-cmd <cmd>                Data load command (run inside cgroup v2; BENCH_RUN_INDEX=1..N)
   --warmup-cmd <cmd>              One warm-up window command; prints ops_per_s=<n> or <n>
   --measure-cmd <cmd>             Measurement command; prints ops_per_s=<n> (and optional p50/p99/p999_us)
 
@@ -909,6 +909,7 @@ run_worker_cmd() {
 
 run_workload() {
     local i="$1"
+    export BENCH_RUN_INDEX="$i"
     verify_worker_cgroup
 
     echo "==> load"

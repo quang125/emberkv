@@ -109,6 +109,34 @@ Example JSON skeleton (ALL keys `TO VERIFY` against `meta/CacheLib`
 }
 ```
 
+## Warm-up parity for chronological trace replay
+
+**Never warm a trace-replay cache with unrelated synthetic `emberkv-bench mix`
+keys:** synthetic keys with `ttl_s=0` remain immortal in the live cache and
+pollute RAM, hash-index slots, SSD segments, hit ratio, and `bytes_written`.
+Likewise, `cachebench` starts with an empty DRAM cache in every process, so
+running a separate-process `--warmup-cmd` for CacheLib discards DRAM before
+`--measure-cmd`.
+
+To keep the Stage 5 trace replay strictly fair across both systems:
+
+1. **Both systems start from a clean empty cache** and replay the **exact same
+   filtered chronological trace** inside `--measure-cmd` (either full-trace
+   cold-start over a long trace where the warm-up prefix is a small fraction,
+   or with the exact same trace warm-up prefix excluded from reported hit ratio
+   and `bytes_written`; `TO VERIFY` whether `cachebench` supports an in-run
+   warm-up prefix exclusion or periodic progress stats file such as
+   `--progress_stats_file`).
+2. Because `scripts/bench-run.sh` requires 3 stable `--warmup-cmd` windows
+   before `--measure-cmd`, use a **non-mutating no-op probe** (`echo
+   ops_per_s=1`) as `--warmup-cmd` for chronological trace replay on **both**
+   CacheLib and emberkv so neither cache is polluted or asymmetrically warmed
+   before the trace starts, and record this explicitly in the campaign notes.
+3. For **synthetic embedded cache throughput runs** (not chronological trace
+   replay), use `emberkv-bench mix|ycsb --embedded --dir ... --class cache
+   --warmup-seconds <inproc_warmup_sec>` and `cachebench`'s in-process warm-up
+   phase (`TO VERIFY` at `v2026.12.14.00`).
+
 ## Load tool and commands wrapped in `scripts/bench-run.sh`
 
 - **Load tool:** `cachebench` (built from `meta/CacheLib` at `v2026.12.14.00`).
@@ -116,18 +144,13 @@ Example JSON skeleton (ALL keys `TO VERIFY` against `meta/CacheLib`
   `v2026.12.14.00` for exact flags (such as `--json_test_config`,
   `--progress_stats_file`, `--progress`) and stdout format for throughput
   (`ops_per_s`), hit ratio, and RAM usage.
-- **Warm-up and single-process caveat (`TO VERIFY`):** `cachebench` runs setup
-  and workload execution inside one process and does not keep DRAM cache state
-  across separate CLI invocations. For chronological trace replay (T-9.5 item
-  2), confirm whether `cachebench` supports warm-up / steady-state windowing
-  or whether a split trace (warm-up prefix vs measured suffix) or single-run
-  replay wrapper is required.
 
 ### CacheLib command (wrapped in `scripts/bench-run.sh`)
 
 The command below defaults to `--dry-run`; pass `--execute` to run. All
 `cachebench` flags and parsers marked `TO VERIFY` must be checked against
-`cachebench --help` at `v2026.12.14.00`.
+`cachebench --help` at `v2026.12.14.00`. Per-run outputs use
+`$BENCH_RUN_INDEX` exported by `scripts/bench-run.sh`.
 
 ```bash
 CACHEBENCH="$BENCH_ROOT/CacheLib/<TO_VERIFY_BIN_PATH>/cachebench"
@@ -139,16 +162,17 @@ CFG="$OUT/cachebench-config.json"
 LOAD_CMD="mkdir -p $MOUNT/cachelib $OUT && \
   cp /path/to/verified-cachebench.json $CFG"
 
-# TO VERIFY: cachebench does not persist DRAM across processes; verify whether
-# warm-up windows use a short calibration config or an in-tool warmup phase,
-# and verify exact awk parser for ops_per_s and hit ratio.
-WARMUP_CMD="$CACHEBENCH --json_test_config=<TO_VERIFY_WARMUP_CFG> | \
-  awk '<TO_VERIFY_PARSE_OPS_PER_S>'"
+# Chronological trace replay starts from a clean empty cache on both systems
+# (no mutating separate-process warm-up; see "Warm-up parity" above).
+WARMUP_CMD="echo ops_per_s=1"
 
-MEASURE_CMD="$CACHEBENCH --json_test_config=$CFG | \
-  tee $OUT/cachelib-raw.out | awk '<TO_VERIFY_PARSE_OPS_AND_HIT_RATIO>'"
+MEASURE_CMD="set -o pipefail; \
+  $CACHEBENCH --json_test_config=$CFG \
+    --progress_stats_file=$OUT/cachelib-progress-run-\$BENCH_RUN_INDEX.out | \
+  tee $OUT/cachelib-raw-run-\$BENCH_RUN_INDEX.out | \
+  awk '<TO_VERIFY_PARSE_OPS_AND_HIT_RATIO>'"
 
-scripts/bench-run.sh \
+./scripts/bench-run.sh \
   --name cachelib-trace \
   --drive /dev/<nvme_dev> \
   --mem-limit 2G \
@@ -168,18 +192,31 @@ scripts/bench-run.sh \
 ### Paired emberkv commands
 
 Checked against `crates/emberkv-server/src/lib.rs`,
-`crates/emberkv-bench/src/lib.rs`, `src/trace.rs`, and `scripts/bench.sh`:
+`crates/emberkv-bench/src/lib.rs`, `src/trace.rs`,
+`crates/emberkv-core/src/stats.rs`, and `scripts/bench.sh`:
+
+**Sizing and cgroup notes:**
+- Size `--shard-gb` to match CacheLib's `nvmCacheSizeMB` (e.g., `8` GiB for
+  `8192` MiB). Add `--force` to `emberkv-server format` for non-wipe
+  diagnostic re-runs.
+- Size `--ram-gb` below `--mem-limit` after subtracting the hash index
+  (`~13 * max_keys` bytes outside `--ram-gb`), `emberkv-bench trace` RSS
+  (since `bench-run.sh` runs the TCP client inside the same cgroup; keep the
+  client outside the server's cgroup if client RSS is material), and runtime
+  overhead (`256-512` MiB).
 
 1. **Stage 5 trace replay (T-9.5 item 2):** `emberkv-bench trace` is currently
    **TCP-only** (`--port`, optional `--host`; no `--embedded` flag) and prints
    `total=`, `sent=`, `skipped=`, `skipped_pct=`, `err_full=` (not
    `ops_per_s=`). Wrap it with `emberkv-server run --dir ... --wall-scale <k>`
-   and emit `ops_per_s` from `sent / elapsed_s` while capturing `STATS` before
-   and after (as `scripts/bench.sh h2`/`h3` does):
+   starting from a clean empty cache (matching CacheLib), fail fast if
+   `stats-before` or `trace` fails while still stopping the server cleanly, and
+   record pre-shutdown sectors before `kill -TERM`:
 
    ```bash
    EMBER_SRV=./target/release/emberkv-server
    EMBER_BENCH=./target/release/emberkv-bench
+   DEV_NAME="<nvme_dev>"
    MOUNT=/mnt/bench-ssd
    OUT=./bench-results/emberkv-trace
    PID_FILE="$OUT/emberkv-trace.pid"
@@ -193,42 +230,61 @@ Checked against `crates/emberkv-server/src/lib.rs`,
        --shard-gb <ssd_gb> --max-keys <max_keys> && \
      $EMBER_SRV run --dir $MOUNT/emberkv --port $PORT \
        --ram-gb <ram_gb> --wall-scale $SPEED \
-       </dev/null >$OUT/emberkv-server.log 2>&1 & \
-     echo \$! > $PID_FILE && \
+       </dev/null >$OUT/emberkv-server-run-\$BENCH_RUN_INDEX.log 2>&1 & \
+     pid=\$!; echo \$pid > $PID_FILE; \
+     ready=0; \
      for _ in \$(seq 1 500); do \
-       $EMBER_BENCH stats --port $PORT >/dev/null 2>&1 && break; \
+       kill -0 \"\$pid\" 2>/dev/null || break; \
+       $EMBER_BENCH stats --port $PORT >/dev/null 2>&1 && { ready=1; break; }; \
        sleep 0.05; \
-     done"
+     done; \
+     [ \"\$ready\" -eq 1 ]"
 
-   # Short warm-up probe on the running server (or use a warm-up trace prefix).
-   WARMUP_CMD="$EMBER_BENCH mix --port $PORT --keys <warm_keys> --get-pct 90 \
-     --seconds <warmup_sec> --conns 1 --zipf 0.99 --class cache"
+   # Non-mutating probe so the server starts trace replay with an empty cache,
+   # matching CacheLib (never warm with synthetic immortal mix keys).
+   WARMUP_CMD="echo ops_per_s=1"
 
-   MEASURE_CMD="rc=0; \
-     $EMBER_BENCH stats --port $PORT > $OUT/stats-before.txt && \
-     t0=\$(date +%s.%N); \
-     $EMBER_BENCH trace --file $TRACE_FILE --port $PORT \
-       --speed $SPEED --max-seconds $MAX_SEC > $OUT/trace-summary.txt || rc=\$?; \
-     t1=\$(date +%s.%N); \
-     $EMBER_BENCH stats --port $PORT > $OUT/stats-after.txt || true; \
+   MEASURE_CMD="rc=0; t0=''; t1=''; \
+     if $EMBER_BENCH stats --port $PORT \
+       > $OUT/stats-before-run-\$BENCH_RUN_INDEX.txt; then \
+       t0=\$(date +%s.%N); \
+       $EMBER_BENCH trace --file $TRACE_FILE --port $PORT \
+         --speed $SPEED --max-seconds $MAX_SEC \
+         > $OUT/trace-summary-run-\$BENCH_RUN_INDEX.txt || rc=\$?; \
+       t1=\$(date +%s.%N); \
+       if ! $EMBER_BENCH stats --port $PORT \
+         > $OUT/stats-after-run-\$BENCH_RUN_INDEX.txt; then \
+         [ \"\$rc\" -eq 0 ] && rc=1; \
+       fi; \
+     else \
+       rc=1; \
+     fi; \
+     sync -f $MOUNT 2>/dev/null || true; \
+     awk '{print \$7}' /sys/block/$DEV_NAME/stat \
+       > $OUT/emberkv-sectors-before-stop-run-\$BENCH_RUN_INDEX.txt 2>/dev/null || true; \
      if [ -f $PID_FILE ]; then \
        pid=\$(cat $PID_FILE); \
        kill -TERM \"\$pid\" 2>/dev/null || true; \
-       while kill -0 \"\$pid\" 2>/dev/null; do sleep 0.05; done; \
+       t=0; while kill -0 \"\$pid\" 2>/dev/null && [ \"\$t\" -lt 600 ]; do \
+         sleep 0.05; t=\$((t+1)); \
+       done; \
+       if kill -0 \"\$pid\" 2>/dev/null; then kill -KILL \"\$pid\" 2>/dev/null || true; fi; \
        rm -f $PID_FILE; \
      fi; \
-     sent=\$(awk -F= '\$1==\"sent\"{print \$2}' $OUT/trace-summary.txt); \
-     awk -v s=\"\${sent:-0}\" -v a=\"\$t0\" -v b=\"\$t1\" \
-       'BEGIN{dt=b-a; if(dt<=0) dt=1e-6; printf \"ops_per_s=%.0f\\n\", s/dt}'; \
+     if [ \"\$rc\" -eq 0 ]; then \
+       sent=\$(awk -F= '\$1==\"sent\"{print \$2}' $OUT/trace-summary-run-\$BENCH_RUN_INDEX.txt); \
+       awk -v s=\"\${sent:-0}\" -v a=\"\$t0\" -v b=\"\$t1\" \
+         'BEGIN{dt=b-a; if(dt<=0) dt=1e-6; printf \"ops_per_s=%.0f\\n\", s/dt}'; \
+     fi; \
      exit \$rc"
 
-   scripts/bench-run.sh \
+   ./scripts/bench-run.sh \
      --name emberkv-trace \
-     --drive /dev/<nvme_dev> \
+     --drive "/dev/$DEV_NAME" \
      --mem-limit 2G \
      --runs 3 \
-     --wipe /dev/<nvme_dev> \
-     --i-know-this-erases /dev/<nvme_dev> \
+     --wipe "/dev/$DEV_NAME" \
+     --i-know-this-erases "/dev/$DEV_NAME" \
      --prepare-mode both \
      --fs ext4 \
      --mount-opts noatime \
@@ -239,11 +295,35 @@ Checked against `crates/emberkv-server/src/lib.rs`,
      --measure-cmd "$MEASURE_CMD"
    ```
 
+   **Extracting the three T-9.5 item 2 metrics from per-run files:**
+   - **Hit ratio (emberkv):** Using counter names from
+     `crates/emberkv-core/src/stats.rs` (`get_cache`, `hit_ram_cache`,
+     `hit_ssd_cache`, `miss_cache`) in `stats-before-run-<i>.txt` and
+     `stats-after-run-<i>.txt` (note: `emberkv-bench stats` reads shard 0 only,
+     which is complete while `--shards 1`):
+     ```text
+     delta(x) = after[x] - before[x]
+     hit_ratio = (delta(hit_ram_cache) + delta(hit_ssd_cache)) / delta(get_cache)
+     ```
+     Cross-check that
+     `delta(hit_ram_cache) + delta(hit_ssd_cache) + delta(miss_cache) == delta(get_cache)`.
+   - **Device bytes written:** Take `bytes_written` from
+     `<out-dir>/summary.json` (and cross-check against
+     `emberkv-sectors-before-stop-run-<i>.txt` to confirm shutdown flush bytes
+     are separated).
+   - **RAM used:** Record cgroup v2 `memory.peak` (and `memory.current` at end
+     of replay, when using `--cgroup-mode dir`) for BOTH CacheLib and emberkv
+     for apples-to-apples total RSS + page-cache comparison; for emberkv also
+     record store-reported RAM `ram_segs_used * 1048576 + index_bytes` from
+     `stats-after-run-<i>.txt`.
+
 2. **Synthetic cache-only embedded comparison:** When comparing throughput in
    embedded mode without TCP, use `emberkv-bench mix --embedded --dir
-   $MOUNT/emberkv --class cache ...` or `emberkv-bench ycsb --embedded --dir
-   $MOUNT/emberkv --class cache ...` (both emit `ops_per_s=`, `p50_us=`,
-   `p99_us=`, `p999_us=` directly and record `hit_rate_cache` in `--out`).
+   $MOUNT/emberkv --class cache --warmup-seconds <inproc_warmup_sec> ...` or
+   `emberkv-bench ycsb --embedded --dir $MOUNT/emberkv --class cache
+   --warmup-seconds <inproc_warmup_sec> ...` (both emit `ops_per_s=`,
+   `p50_us=`, `p99_us=`, `p999_us=` directly and record `hit_rate_cache` in
+   `--out $OUT/emberkv-report-run-\$BENCH_RUN_INDEX.txt`).
 
 ## Points where the workload is not equivalent
 
@@ -256,27 +336,37 @@ Checked against `crates/emberkv-server/src/lib.rs`,
    bytes written, and RAM used (the three metrics required by T-9.5 item 2)
    are not distorted by TCP framing, but throughput and latency on trace replay
    are NOT directly comparable unless both run embedded.
-3. **Trace schema and skipped records:** `emberkv-bench trace` consumes Twitter
-   cache-trace CSV (`timestamp,anonymized_key,key_size,value_size,client_id,operation,ttl`),
+3. **Trace schema, key size, and skipped records:** `emberkv-bench trace`
+   consumes Twitter cache-trace CSV
+   (`timestamp,anonymized_key,key_size,value_size,client_id,operation,ttl`),
    maps `get`/`gets`, `set`, and `delete`, and skips unsupported ops (`add`,
    `replace`, `cas`, etc.), malformed lines, keys > 255 bytes, and `set` values
-   > 8192 bytes. Before running T-9.5 item 2, filter the trace identically for
-   both systems (`TO VERIFY` `cachebench` input format) so both engines receive
-   the exact same operation sequence.
+   > 8192 bytes. Importantly, `crates/emberkv-bench/src/trace.rs` parses and
+   **ignores** the CSV `key_size` column (`let _key_size`), sending
+   `key_str.as_bytes()` directly as the key while using `value_size` for the
+   value length. Before running T-9.5 item 2, filter the trace identically for
+   both systems AND match key-size handling identically when preparing traces
+   for `cachebench` (`TO VERIFY` `cachebench` input format) so both engines
+   receive the exact same operation sequence and key/value byte sizes.
 4. **Accelerated virtual time and TTLs:** `emberkv-server --wall-scale <k>` and
    `emberkv-bench trace --speed <k>` speed up both replay pacing and wall-clock
    TTL expiry by factor `k`. Verify how `cachebench` handles trace timestamps
    and TTL expiration when replaying faster than real time (`TO VERIFY`).
 5. **Warm-up and steady-state windows:** A real trace is non-stationary, and
    `cachebench` starts a fresh DRAM cache on every process launch. Measure the
-   same trace slice on both systems and record whether warm-up is a trace
-   prefix or excluded from hit-ratio / write-byte totals.
-6. **Flash architecture:** Navy splits small items into an on-flash hash table
+   exact same trace slice from a clean empty cache on both systems and record
+   whether an in-trace warm-up prefix is excluded from hit-ratio / write-byte
+   totals.
+6. **Shutdown flushes inside `--measure-cmd`:** Stopping `emberkv-server` at
+   the end of `--measure-cmd` can include shutdown writes in `summary.json`'s
+   `bytes_written`; compare against `emberkv-sectors-before-stop-run-<i>.txt`
+   and subtract any shutdown flush bytes.
+7. **Flash architecture:** Navy splits small items into an on-flash hash table
    (BigHash) and larger items into a block cache with admission/reinsertion
    policies. emberkv writes all admitted cache items into 8 TTL-banded 1 MiB
    append-only segments (`C0..C7`) and drops expired segments whole without
    copying.
-7. **Raw device vs filesystem:** Navy is often deployed on a raw block device
+8. **Raw device vs filesystem:** Navy is often deployed on a raw block device
    (`--prepare-mode blkdiscard`), while emberkv uses one preallocated file per
    shard on ext4 (`--prepare-mode both`). Run both on ext4 for apples-to-apples
    filesystem parity, or document any raw-device run separately.

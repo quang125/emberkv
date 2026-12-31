@@ -53,6 +53,7 @@ pub const USAGE: &str = "usage:
   emberkv-bench stats --port <base port> [--host <host>]     (prints the STATS text of shard 0)
   emberkv-bench mix  (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
                      --keys <n> --get-pct <0..100> --seconds <s> --conns <c> --zipf <theta>
+                     [--warmup-seconds <s, default 0>]
                      [--key-size <bytes, default 16>] [--value-size <bytes, default 16>]
                      [--class cache|durable | --durable-pct <0..100>]
                      [--ttl <0|none|s|min..max|t:w,...>]
@@ -61,6 +62,7 @@ pub const USAGE: &str = "usage:
   emberkv-bench ycsb --workload <a|b|c|d|f>
                      (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
                      --keys <n> --seconds <s> --conns <c> [--zipf <theta, default 0.99>]
+                     [--warmup-seconds <s, default 0>]
                      [--key-size <bytes, default 16>] [--value-size <bytes, default 16>]
                      [--class cache|durable | --durable-pct <0..100>]
                      [--ttl <0|none|s|min..max|t:w,...>]
@@ -87,6 +89,7 @@ const RUN_VALUE_FLAGS: &[&str] = &[
     "host",
     "port",
     "keys",
+    "warmup-seconds",
     "seconds",
     "conns",
     "zipf",
@@ -105,6 +108,11 @@ const RUN_VALUE_FLAGS: &[&str] = &[
     "hash-seed",
     "dir",
 ];
+
+/// Seed salt XORed with `spec.seed` during the optional in-process warm-up
+/// phase so warm-up draws from the same distribution without replaying the
+/// exact sequence of the measured window.
+const WARMUP_SEED_SALT: u64 = 0x5741_524D_5550_5345;
 
 /// Boolean flags shared by `mix` and `ycsb`.
 const RUN_BOOL_FLAGS: &[&str] = &["embedded", "ram-only", "no-prefill"];
@@ -611,6 +619,7 @@ struct RunSpec {
     get_pct: u8,
     durable_pct: u8,
     ttl: TtlDist,
+    warmup_seconds: f64,
     seconds: f64,
     conns: usize,
     mode: Mode,
@@ -657,6 +666,10 @@ impl RunSpec {
         let key_size: usize = flags.optional("key-size")?.unwrap_or(DEFAULT_KEY_SIZE);
         let value_size: usize = flags.optional("value-size")?.unwrap_or(DEFAULT_VALUE_SIZE);
         check_sizes(keys, key_size, value_size)?;
+        let warmup_seconds: f64 = flags.optional("warmup-seconds")?.unwrap_or(0.0);
+        if !(warmup_seconds.is_finite() && (0.0..=1e6).contains(&warmup_seconds)) {
+            return usage("--warmup-seconds must be 0 or a positive number");
+        }
         let seconds: f64 = flags.require("seconds")?;
         if !(seconds.is_finite() && seconds > 0.0 && seconds <= 1e6) {
             return usage("--seconds must be a positive number");
@@ -685,6 +698,7 @@ impl RunSpec {
             get_pct,
             durable_pct,
             ttl,
+            warmup_seconds,
             seconds,
             conns,
             mode,
@@ -725,6 +739,7 @@ impl RunSpec {
         p.push(("get_pct".into(), self.get_pct.to_string()));
         p.push(("durable_pct".into(), self.durable_pct.to_string()));
         p.push(("ttl".into(), self.ttl.to_string()));
+        p.push(("warmup_seconds".into(), format!("{}", self.warmup_seconds)));
         p.push(("seconds".into(), format!("{}", self.seconds)));
         p.push(("conns".into(), self.conns.to_string()));
         p.push(("mode".into(), self.mode.name().into()));
@@ -929,6 +944,33 @@ fn execute_run_with(
         }
     };
 
+    let zipf = Zipf::new(spec.keys, spec.zipf);
+    let next_key = AtomicU64::new(spec.keys);
+
+    if spec.warmup_seconds > 0.0 {
+        let warmup_results = run_phase(
+            spec,
+            &mut sessions,
+            spec.seed ^ WARMUP_SEED_SALT,
+            &zipf,
+            &next_key,
+            Duration::from_secs_f64(spec.warmup_seconds),
+        );
+        let warmup_errors: Vec<String> =
+            warmup_results.into_iter().flat_map(|r| r.errors).collect();
+        if !warmup_errors.is_empty() {
+            if let Some(store) = embedded_store.as_mut() {
+                let _ = store.shutdown();
+            }
+            let shown: Vec<&str> = warmup_errors.iter().take(5).map(String::as_str).collect();
+            return failed(format!(
+                "{} error(s) during warm-up, first: {}",
+                warmup_errors.len(),
+                shown.join("; ")
+            ));
+        }
+    }
+
     let stats_before = if want_stats {
         match (&mut stats_client, &embedded_store) {
             (Some(c), _) => collect_tcp_stats(c).map_err(BenchError::Failed)?,
@@ -939,28 +981,8 @@ fn execute_run_with(
         Vec::new()
     };
 
-    let zipf = Zipf::new(spec.keys, spec.zipf);
-    let next_key = AtomicU64::new(spec.keys);
-    let start_line = Barrier::new(spec.conns);
     let duration = Duration::from_secs_f64(spec.seconds);
-    let results: Vec<WorkerResult> = thread::scope(|scope| {
-        let handles: Vec<_> = sessions
-            .drain(..)
-            .enumerate()
-            .map(|(n, session)| {
-                let (zipf, next_key, start_line) = (&zipf, &next_key, &start_line);
-                scope.spawn(move || {
-                    worker(
-                        spec, session, n as u64, zipf, next_key, start_line, duration,
-                    )
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("worker thread panicked"))
-            .collect()
-    });
+    let results = run_phase(spec, &mut sessions, spec.seed, &zipf, &next_key, duration);
 
     let mut hist = Histogram::new();
     let mut errors = Vec::new();
@@ -1075,16 +1097,47 @@ fn do_put(
     }
 }
 
+fn run_phase(
+    spec: &RunSpec,
+    sessions: &mut [Session],
+    seed: u64,
+    zipf: &Zipf,
+    next_key: &AtomicU64,
+    duration: Duration,
+) -> Vec<WorkerResult> {
+    let start_line = Barrier::new(sessions.len());
+    thread::scope(|scope| {
+        let handles: Vec<_> = sessions
+            .iter_mut()
+            .enumerate()
+            .map(|(n, session)| {
+                let start_line = &start_line;
+                scope.spawn(move || {
+                    worker(
+                        spec, session, n as u64, seed, zipf, next_key, start_line, duration,
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("worker thread panicked"))
+            .collect()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn worker(
     spec: &RunSpec,
-    mut session: Session,
+    session: &mut Session,
     n: u64,
+    seed: u64,
     zipf: &Zipf,
     next_key: &AtomicU64,
     start_line: &Barrier,
     duration: Duration,
 ) -> WorkerResult {
-    let mut rng = Rng(spec.seed ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut rng = Rng(seed ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut hist = Histogram::new();
     let mut errors = Vec::new();
     let mut ops = 0u64;
@@ -1138,7 +1191,7 @@ fn worker(
                 let key_id = total.saturating_sub(1).saturating_sub(rank);
                 let key = key_for(key_id, spec.key_size);
                 requests += 1;
-                do_get(&mut session, class, key_id, &key, spec.value_size).map(|hit| {
+                do_get(session, class, key_id, &key, spec.value_size).map(|hit| {
                     record_get(class, hit);
                 })
             } else {
@@ -1152,7 +1205,7 @@ fn worker(
                     let key = key_for(key_id, spec.key_size);
                     let ttl_s = spec.ttl.sample(&mut rng);
                     requests += 1;
-                    do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s)
+                    do_put(session, class, key_id, &key, spec.value_size, ttl_s)
                 }
             }
         } else {
@@ -1160,24 +1213,24 @@ fn worker(
             let key = key_for(key_id, spec.key_size);
             if is_get {
                 requests += 1;
-                do_get(&mut session, class, key_id, &key, spec.value_size).map(|hit| {
+                do_get(session, class, key_id, &key, spec.value_size).map(|hit| {
                     record_get(class, hit);
                 })
             } else if is_rmw {
                 requests += 1;
-                match do_get(&mut session, class, key_id, &key, spec.value_size) {
+                match do_get(session, class, key_id, &key, spec.value_size) {
                     Ok(hit) => {
                         record_get(class, hit);
                         let ttl_s = spec.ttl.sample(&mut rng);
                         requests += 1;
-                        do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s)
+                        do_put(session, class, key_id, &key, spec.value_size, ttl_s)
                     }
                     Err(e) => Err(e),
                 }
             } else {
                 let ttl_s = spec.ttl.sample(&mut rng);
                 requests += 1;
-                do_put(&mut session, class, key_id, &key, spec.value_size, ttl_s)
+                do_put(session, class, key_id, &key, spec.value_size, ttl_s)
             }
         };
 
@@ -2944,5 +2997,377 @@ mod tests {
         }
         assert!(!file.exists(), "temp probe file should be removed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----- Finding 3 (T-9.3 review): in-process warm-up -----
+
+    fn parse_stat_section(report: &str, header: &str, name: &str) -> u64 {
+        let after_header = report
+            .split(header)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing section {header} in:\n{report}"));
+        let section = after_header.split("\n[").next().unwrap_or(after_header);
+        let prefix = format!("{name}=");
+        section
+            .lines()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing {name} in {header}:\n{section}"))
+            .parse()
+            .expect("u64 counter")
+    }
+
+    #[test]
+    fn warmup_seconds_cli_parses_defaults_and_rejects_bad_values() {
+        let mix_base = [
+            "--port",
+            "7000",
+            "--keys",
+            "10",
+            "--get-pct",
+            "50",
+            "--seconds",
+            "1",
+            "--conns",
+            "1",
+            "--zipf",
+            "0",
+        ];
+        assert_eq!(
+            RunSpec::parse_mix(&args(&mix_base))
+                .expect("default")
+                .warmup_seconds,
+            0.0
+        );
+        let mut with_warm = args(&mix_base);
+        with_warm.extend(args(&["--warmup-seconds", "1.5"]));
+        assert_eq!(
+            RunSpec::parse_mix(&with_warm)
+                .expect("mix warmup")
+                .warmup_seconds,
+            1.5
+        );
+
+        let ycsb_with_warm = args(&[
+            "--workload",
+            "a",
+            "--port",
+            "7000",
+            "--keys",
+            "10",
+            "--warmup-seconds",
+            "2.25",
+            "--seconds",
+            "1",
+            "--conns",
+            "1",
+        ]);
+        assert_eq!(
+            RunSpec::parse_ycsb(&ycsb_with_warm)
+                .expect("ycsb warmup")
+                .warmup_seconds,
+            2.25
+        );
+
+        for bad in ["-1", "-0.1", "nan", "inf", "1000001", "nope"] {
+            let mut a = args(&["mix"]);
+            a.extend(args(&mix_base));
+            a.extend(args(&["--warmup-seconds", bad]));
+            assert!(
+                matches!(run(&a, &mut Vec::new()), Err(BenchError::Usage(_))),
+                "expected Usage for --warmup-seconds {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn mix_warmup_seconds_is_excluded_from_results_latency_and_stats_delta() {
+        let fake = Arc::new(Fake::default());
+        fake.delay_first_ms.store(120, Ordering::SeqCst);
+        let port = start_fake(&fake).to_string();
+        let out_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!(
+                "emberkv-bench-warmup-tcp-{}.txt",
+                std::process::id()
+            ));
+        let mut stdout = Vec::new();
+        let t0 = Instant::now();
+        run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "100",
+                "--get-pct",
+                "50",
+                "--warmup-seconds",
+                "0.25",
+                "--seconds",
+                "0.2",
+                "--conns",
+                "1",
+                "--zipf",
+                "0.99",
+                "--out",
+                out_path.to_str().unwrap(),
+            ]),
+            &mut stdout,
+        )
+        .expect("mix with warmup");
+        let took = t0.elapsed();
+        let text = std::fs::read_to_string(&out_path).expect("read report");
+        let _ = std::fs::remove_file(&out_path);
+
+        assert!(
+            took >= Duration::from_millis(400),
+            "expected warmup + measure >= 400ms, got {took:?}"
+        );
+        assert!(text.contains("warmup_seconds=0.25\n"), "{text}");
+
+        let before_g = parse_stat_section(&text, "[stats_before:shard=0]\n", "get_cache");
+        let before_p = parse_stat_section(&text, "[stats_before:shard=0]\n", "put_cache");
+        let after_g = parse_stat_section(&text, "[stats_after:shard=0]\n", "get_cache");
+        let after_p = parse_stat_section(&text, "[stats_after:shard=0]\n", "put_cache");
+        assert!(
+            before_g > 0 && before_p > 0,
+            "warm-up should have run before stats_before: g={before_g} p={before_p}"
+        );
+
+        let ops = parse_stat_section(&text, "[result]\n", "ops");
+        let requests = parse_stat_section(&text, "[result]\n", "requests");
+        let hit_c = parse_stat_section(&text, "[result]\n", "hit_cache");
+        let miss_c = parse_stat_section(&text, "[result]\n", "miss_cache");
+        assert!(ops > 0);
+        assert_eq!(ops, requests);
+        assert_eq!(after_g - before_g, hit_c + miss_c);
+        assert_eq!((after_g - before_g) + (after_p - before_p), ops);
+
+        // The 120ms stall occurred on the very first request (during warm-up)
+        // and must not pollute measured latency.
+        let parsed: BTreeMap<String, f64> = lines(&stdout).into_iter().collect();
+        assert!(
+            parsed["p999_us"] < 80_000.0,
+            "warm-up stall leaked into measured p999_us: {}",
+            parsed["p999_us"]
+        );
+    }
+
+    #[test]
+    fn mix_embedded_ram_warmup_excludes_warmup_from_results_and_stats_delta() {
+        let out_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!(
+                "emberkv-bench-warmup-ram-{}.txt",
+                std::process::id()
+            ));
+        let mut stdout = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--embedded",
+                "--ram-only",
+                "--ram-gb",
+                "0.032",
+                "--keys",
+                "200",
+                "--get-pct",
+                "80",
+                "--warmup-seconds",
+                "0.15",
+                "--seconds",
+                "0.15",
+                "--conns",
+                "2",
+                "--zipf",
+                "0.99",
+                "--out",
+                out_path.to_str().unwrap(),
+            ]),
+            &mut stdout,
+        )
+        .expect("embedded ram mix with warmup");
+        let text = std::fs::read_to_string(&out_path).expect("read report");
+        let _ = std::fs::remove_file(&out_path);
+
+        let before_g = parse_stat_section(&text, "[stats_before:shard=0]\n", "get_cache");
+        let before_p = parse_stat_section(&text, "[stats_before:shard=0]\n", "put_cache");
+        let after_g = parse_stat_section(&text, "[stats_after:shard=0]\n", "get_cache");
+        let after_p = parse_stat_section(&text, "[stats_after:shard=0]\n", "put_cache");
+        let ops = parse_stat_section(&text, "[result]\n", "ops");
+        let hit_c = parse_stat_section(&text, "[result]\n", "hit_cache");
+        let miss_c = parse_stat_section(&text, "[result]\n", "miss_cache");
+
+        assert!(
+            before_g > 0,
+            "warm-up GETs must appear in stats_before (prefill only does PUTs)"
+        );
+        assert!(ops > 0);
+        assert_eq!(after_g - before_g, hit_c + miss_c);
+        assert_eq!((after_g - before_g) + (after_p - before_p), ops);
+    }
+
+    #[test]
+    fn mix_embedded_dir_warmup_promotes_durable_keys_and_excludes_warmup_counters() {
+        use emberkv_core::api::{Action, IoBuf};
+        use emberkv_core::consts::{SEG_BASE, SEG_SIZE};
+        use emberkv_core::superblock::{format, FormatConfig};
+        use emberkv_core::types::Time;
+        use std::fs::{self, OpenOptions};
+        use std::os::unix::fs::FileExt;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("emberkv-bench-warmup-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        let out_path = dir.join("report.txt");
+
+        let shard_path = emberkv_uring::store::shard_path(&dir, 0);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&shard_path)
+            .expect("create shard file");
+        let len = SEG_BASE + 64u64 * u64::from(SEG_SIZE);
+        emberkv_uring::sys::allocate(&file, len).expect("allocate");
+        let fcfg = FormatConfig {
+            shard_id: 0,
+            nshards: 1,
+            ssd_segs: 64,
+            nbuckets: 512,
+        };
+        let mut actions = Vec::new();
+        format(
+            &fcfg,
+            [0u8; 16],
+            0xCAFE_BEEF,
+            Time {
+                mono_ns: 0,
+                wall_s: 1_700_000_000,
+            },
+            &mut actions,
+        );
+        for action in actions {
+            match action {
+                Action::Write {
+                    offset,
+                    buf: IoBuf::Owned(buf),
+                    ..
+                } => file.write_all_at(buf.as_slice(), offset).expect("write sb"),
+                Action::Sync { .. } => file.sync_all().expect("sync sb"),
+                other => panic!("unexpected format action: {other:?}"),
+            }
+        }
+        file.sync_all().expect("final sync");
+        drop(file);
+
+        // Step 1: populate durable keys in one process and close cleanly.
+        run(
+            &args(&[
+                "mix",
+                "--embedded",
+                "--dir",
+                dir.to_str().unwrap(),
+                "--keys",
+                "50",
+                "--get-pct",
+                "100",
+                "--class",
+                "durable",
+                "--seconds",
+                "0.05",
+                "--conns",
+                "1",
+                "--zipf",
+                "0.99",
+            ]),
+            &mut Vec::new(),
+        )
+        .expect("prefill durable dir");
+
+        // Step 2: reopen with --no-prefill (cold RAM) and warm in-process before measuring.
+        run(
+            &args(&[
+                "mix",
+                "--embedded",
+                "--dir",
+                dir.to_str().unwrap(),
+                "--no-prefill",
+                "--keys",
+                "50",
+                "--get-pct",
+                "100",
+                "--class",
+                "durable",
+                "--warmup-seconds",
+                "0.2",
+                "--seconds",
+                "0.15",
+                "--conns",
+                "2",
+                "--zipf",
+                "0.99",
+                "--out",
+                out_path.to_str().unwrap(),
+            ]),
+            &mut Vec::new(),
+        )
+        .expect("embedded dir warmup + measure");
+
+        let text = fs::read_to_string(&out_path).expect("read report");
+        let _ = fs::remove_dir_all(&dir);
+
+        let before_g = parse_stat_section(&text, "[stats_before:shard=0]\n", "get_durable");
+        let after_g = parse_stat_section(&text, "[stats_after:shard=0]\n", "get_durable");
+        let before_ram_hit =
+            parse_stat_section(&text, "[stats_before:shard=0]\n", "hit_ram_durable");
+        let after_ram_hit = parse_stat_section(&text, "[stats_after:shard=0]\n", "hit_ram_durable");
+        let ops = parse_stat_section(&text, "[result]\n", "ops");
+        let hit_d = parse_stat_section(&text, "[result]\n", "hit_durable");
+        let miss_d = parse_stat_section(&text, "[result]\n", "miss_durable");
+
+        assert!(before_g > 0, "warm-up must run before stats_before");
+        assert!(ops > 0);
+        assert_eq!(miss_d, 0);
+        assert_eq!(after_g - before_g, ops);
+        assert_eq!(hit_d, ops);
+        assert!(
+            after_ram_hit > before_ram_hit,
+            "in-process warm-up must keep promoted durable keys hot in RAM during measure"
+        );
+    }
+
+    #[test]
+    fn mix_warmup_error_fails_run_without_measuring() {
+        let fake = Arc::new(Fake::default());
+        *fake.put_status.lock().expect("lock") = Some(Status::ErrFull);
+        let port = start_fake(&fake).to_string();
+        let err = run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "10",
+                "--get-pct",
+                "0",
+                "--warmup-seconds",
+                "0.1",
+                "--seconds",
+                "0.1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ]),
+            &mut Vec::new(),
+        )
+        .expect_err("warmup ErrFull");
+        assert!(
+            matches!(err, BenchError::Failed(ref m) if m.contains("warm-up")),
+            "{err:?}"
+        );
     }
 }

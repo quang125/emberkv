@@ -1573,5 +1573,23 @@ assert_contains "h6 stub exec computes H6_ratio 1.500" "H6_ratio=1.500" "$H6_EXE
 assert_contains "h6 stub exec passes half max rate 20000.00" "--mode open --zipf 0 --rate 20000.00" "$(cat "$H6E/invoked.log")"
 assert_contains "h6 stub exec records plp=no" "plp=no" "$H6_EXEC_OUT"
 
+echo "=== review T-9.3 tests (BENCH_RUN_INDEX) ==="
+RI="$(make_clean_wipe_env run_index_env)"
+rc=0
+PATH="$RI/bin:$PATH" "$RI/bench-run" \
+    --name runidx --drive "$RI/dev/nvme0n1" --mem-limit 1G \
+    --cgroup-mode dir --cgroup-dir "$RI/cg" --runs 3 \
+    --out-dir "$RI/out" \
+    --load-cmd "printf 'load:%s\n' \"\$BENCH_RUN_INDEX\" >'$RI/out/load-run-'\"\$BENCH_RUN_INDEX\".txt" \
+    --warmup-cmd "printf 'warm:%s\n' \"\$BENCH_RUN_INDEX\" >>'$RI/out/warm-run-'\"\$BENCH_RUN_INDEX\".txt; echo ops_per_s=100" \
+    --measure-cmd "printf 'meas:%s\n' \"\$BENCH_RUN_INDEX\" >'$RI/out/meas-run-'\"\$BENCH_RUN_INDEX\".txt; echo ops_per_s=100" \
+    --execute >/dev/null 2>&1 || rc=$?
+assert_eq "bench_run_index exits 0" "0" "$rc"
+for idx in 1 2 3; do
+    assert_eq "bench_run_index load file $idx" "load:$idx" "$(cat "$RI/out/load-run-${idx}.txt" 2>/dev/null || true)"
+    assert_eq "bench_run_index warmup file $idx lines" "3" "$(grep -cx "warm:$idx" "$RI/out/warm-run-${idx}.txt" 2>/dev/null || echo 0)"
+    assert_eq "bench_run_index measure file $idx" "meas:$idx" "$(cat "$RI/out/meas-run-${idx}.txt" 2>/dev/null || true)"
+done
+
 echo "=== results: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 ((FAIL_COUNT == 0))

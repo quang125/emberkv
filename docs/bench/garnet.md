@@ -81,8 +81,9 @@ Therefore:
   concurrent writes from multiple connections are batched into shared `O_SYNC`
   commits (group commit) or flushed one request at a time, and check whether
   any `--aof-commit-freq` flag interacts with `--aof-commit-wait`.
-- **Cache-class comparison:** Run with AOF disabled (default: omit `--aof` and
-  `--aof-commit-wait`).
+- **Cache-class comparison:** Run with AOF disabled (omit `--aof`,
+  `--aof-commit-wait`, and `--device-type FileStream`) and configure SSD
+  capacity / log compaction flags explicitly (see Configuration below).
 
 ## Configuration
 
@@ -97,8 +98,31 @@ Every non-default parameter and its reason (T-9.2 item 6):
 | `--storage-tier` | enabled (`true`) | `TO VERIFY` | Enable SSD hybrid-log tiering for datasets larger than RAM. `TO VERIFY` exact flag name in `GarnetServer --help` at `v2.2.15`. |
 | `--logdir`, `--checkpointdir` | `$MOUNT/garnet` | `TO VERIFY` | Place hybrid log, AOF, and checkpoints on the wiped benchmark SSD. `TO VERIFY` exact flag names at `v2.2.15`. |
 | `--memory`, `--index`, `--page`, `--aof-memory` | sized inside `--mem-limit` | `TO VERIFY` | `docs/bench/research.md` marks Garnet's RAM caps as unanswered. `TO VERIFY` exact flag names, power-of-two constraints, and unmanaged + .NET GC heap overhead so Garnet stays under cgroup v2 `MemoryMax` with `MemorySwapMax=0`. |
+| `--segment`, `--compaction-type`, `--compaction-freq`, `--compaction-max-segments` (or disk cap) | matched to emberkv `--shard-gb` (especially for cache-class runs) | `TO VERIFY` | Bound on-SSD hybrid-log growth and configure log eviction/compaction when `--storage-tier` runs without AOF so Garnet's SSD footprint matches emberkv's fixed `--shard-gb`. `TO VERIFY` exact flag names and defaults in `GarnetServer --help` at `v2.2.15`. |
 | `--minthreads` / `--maxthreads` | matched to core budget | `TO VERIFY` | Control worker concurrency against emberkv. `TO VERIFY` exact threading flags in `GarnetServer --help` at `v2.2.15`. |
 | Background checkpointing | disabled or matched | `TO VERIFY` | Avoid unrecorded checkpoint storms during short measure windows (or match emberkv's periodic index checkpoint). `TO VERIFY` exact flags in `v2.2.15`. |
+
+**Sizing and cgroup notes:**
+
+- **Client RSS inside cgroup (`scripts/bench-run.sh`):** Because
+  `scripts/bench-run.sh` runs `--load-cmd`, `--warmup-cmd`, and `--measure-cmd`
+  inside one `MemoryMax` cgroup, running the TCP benchmark client inside
+  `bench-run.sh` charges client RSS (`.NET` `Resp.benchmark` CLR heap, or
+  `emberkv-bench`'s `8 * keys` bytes `Zipf` CDF when `theta > 0`) against the
+  server's `MemoryMax`. For large key counts where client RSS is material,
+  either run the server inside its own capped cgroup with the TCP load
+  generator outside (matching `scripts/bench-h6.sh`), or subtract client RSS
+  from server RAM budgets identically on both sides and confirm
+  `memory.peak < MemoryMax`.
+- **emberkv sizing:** Set
+  `ssd_gb >= ceil((keys * (key_bytes + val_bytes + 64)) / 0.75 / 1073741824)`
+  (keeping live durable data `< 75%` of SSD capacity per `docs/design.md`
+  section 5) and
+  `ram_gb = (mem_limit_bytes - 13 * keys - client_rss_bytes - overhead_bytes) / 1073741824`
+  (where `13 * keys` accounts for the hash index outside `--ram-gb` and
+  `client_rss_bytes` includes `8 * keys` for `Zipf` if `emberkv-bench` runs
+  inside the same cgroup). Pass `--force` to `emberkv-server format` when
+  running non-wipe diagnostic re-runs.
 
 ## Load tool and commands wrapped in `scripts/bench-run.sh`
 
@@ -117,13 +141,17 @@ Every non-default parameter and its reason (T-9.2 item 6):
 The command below defaults to `--dry-run`; pass `--execute` to run. Start
 `GarnetServer` inside `--load-cmd` so it runs inside the same cgroup v2 as
 warm-up and measurement, and stop it cleanly by PID at the end of
-`--measure-cmd` (never `pkill` or `killall`). Every flag marked `TO VERIFY`
-must be checked against `GarnetServer --help` and the load tool's `--help` at
-`v2.2.15`.
+`--measure-cmd` (never `pkill` or `killall`, and never `wait` on a non-child
+PID). Per-run outputs use `$BENCH_RUN_INDEX` exported by `scripts/bench-run.sh`.
+Because stopping the server inside `--measure-cmd` can include shutdown flushes
+in `bench-run.sh`'s `bytes_written`, `MEASURE_CMD` snapshots
+`/sys/block/<nvme_dev>/stat` field 7 immediately before `kill -TERM` so
+shutdown-flush bytes can be separated and verified.
 
 ```bash
 GARNET_BIN="$BENCH_ROOT/garnet/bin/GarnetServer"
 RESP_BENCH="<TO_VERIFY_RESP_BENCH_BIN>"
+DEV_NAME="<nvme_dev>"
 MOUNT=/mnt/bench-ssd
 OUT=./bench-results/garnet-durable-ycsb-a
 PID_FILE="$OUT/garnet-bench.pid"
@@ -136,39 +164,52 @@ SERVER_CMD="$GARNET_BIN --bind 127.0.0.1 --port $PORT \
   --memory <TO_VERIFY_MEM> --index <TO_VERIFY_INDEX> \
   --aof --aof-commit-wait --device-type FileStream"
 
-# Start GarnetServer inside the cgroup, wait for readiness, then load keys.
+# Start GarnetServer inside the cgroup, fail if readiness times out or server
+# exits early, then load keys.
 LOAD_CMD="mkdir -p $MOUNT/garnet $OUT && \
-  $SERVER_CMD </dev/null >$OUT/garnet-server.log 2>&1 & \
-  echo \$! > $PID_FILE && \
+  $SERVER_CMD </dev/null >$OUT/garnet-server-run-\$BENCH_RUN_INDEX.log 2>&1 & \
+  pid=\$!; echo \$pid > $PID_FILE; \
+  ready=0; \
   for _ in \$(seq 1 200); do \
-    (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break; \
+    kill -0 \"\$pid\" 2>/dev/null || break; \
+    (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && { ready=1; break; }; \
     sleep 0.05; \
-  done && \
+  done; \
+  [ \"\$ready\" -eq 1 ] && \
   $RESP_BENCH <TO_VERIFY_LOAD_FLAGS_PORT_${PORT}_KEYS_SIZES>"
 
-WARMUP_CMD="$RESP_BENCH <TO_VERIFY_YCSB_A_ZIPF_099_WARMUP_FLAGS> | \
+WARMUP_CMD="set -o pipefail; \
+  $RESP_BENCH <TO_VERIFY_YCSB_A_ZIPF_099_WARMUP_FLAGS> | \
   awk '<TO_VERIFY_PARSE_OPS_PER_S>'"
 
-# Run measure window, then stop GarnetServer cleanly by saved PID so
-# scripts/bench-run.sh can unmount $MOUNT before the next run.
-MEASURE_CMD="rc=0; \
+# Run measure window, snapshot sectors written before shutdown, then stop
+# GarnetServer cleanly by saved PID (with timeout fallback) so bench-run.sh
+# can unmount $MOUNT before the next run.
+MEASURE_CMD="set -o pipefail; rc=0; \
   $RESP_BENCH <TO_VERIFY_YCSB_A_ZIPF_099_MEASURE_FLAGS> | \
-    tee $OUT/garnet-raw.out | awk '<TO_VERIFY_PARSE_OPS_AND_LAT>' || rc=\$?; \
+    tee $OUT/garnet-raw-run-\$BENCH_RUN_INDEX.out | \
+    awk '<TO_VERIFY_PARSE_OPS_AND_LAT>' || rc=\$?; \
+  sync -f $MOUNT 2>/dev/null || true; \
+  awk '{print \$7}' /sys/block/$DEV_NAME/stat \
+    > $OUT/garnet-sectors-before-stop-run-\$BENCH_RUN_INDEX.txt 2>/dev/null || true; \
   if [ -f $PID_FILE ]; then \
     pid=\$(cat $PID_FILE); \
     kill -TERM \"\$pid\" 2>/dev/null || true; \
-    while kill -0 \"\$pid\" 2>/dev/null; do sleep 0.05; done; \
+    t=0; while kill -0 \"\$pid\" 2>/dev/null && [ \"\$t\" -lt 600 ]; do \
+      sleep 0.05; t=\$((t+1)); \
+    done; \
+    if kill -0 \"\$pid\" 2>/dev/null; then kill -KILL \"\$pid\" 2>/dev/null || true; fi; \
     rm -f $PID_FILE; \
   fi; \
   exit \$rc"
 
-scripts/bench-run.sh \
+./scripts/bench-run.sh \
   --name garnet-durable-ycsb-a \
-  --drive /dev/<nvme_dev> \
+  --drive "/dev/$DEV_NAME" \
   --mem-limit 8G \
   --runs 3 \
-  --wipe /dev/<nvme_dev> \
-  --i-know-this-erases /dev/<nvme_dev> \
+  --wipe "/dev/$DEV_NAME" \
+  --i-know-this-erases "/dev/$DEV_NAME" \
   --prepare-mode both \
   --fs ext4 \
   --mount-opts noatime \
@@ -179,17 +220,26 @@ scripts/bench-run.sh \
   --measure-cmd "$MEASURE_CMD"
 ```
 
-For cache-class runs, omit `--aof --aof-commit-wait --device-type FileStream`
-from `SERVER_CMD`.
+**Cache-class runs:** Omit `--aof --aof-commit-wait --device-type FileStream`
+from `SERVER_CMD` and add Garnet's SSD hybrid-log cap and compaction settings
+(`--segment`, `--compaction-type`, `--compaction-freq`,
+`--compaction-max-segments` or equivalent disk cap, `TO VERIFY` in
+`GarnetServer --help` at `v2.2.15`) so Garnet bounds on-SSD storage similarly
+to emberkv's fixed `--shard-gb`. On the paired emberkv command below, replace
+`--class durable` with `--class cache` in `LOAD_CMD`, `WARMUP_CMD`, and
+`MEASURE_CMD`.
 
 ### Paired emberkv command (TCP server)
 
 All `emberkv-server` and `emberkv-bench` flags below are checked against
-`crates/emberkv-server/src/lib.rs` and `crates/emberkv-bench/src/lib.rs`:
+`crates/emberkv-server/src/lib.rs` and `crates/emberkv-bench/src/lib.rs`.
+Add `--force` to `emberkv-server format` if running non-wipe diagnostic
+re-runs.
 
 ```bash
 EMBER_SRV=./target/release/emberkv-server
 EMBER_BENCH=./target/release/emberkv-bench
+DEV_NAME="<nvme_dev>"
 MOUNT=/mnt/bench-ssd
 OUT=./bench-results/emberkv-tcp-durable-ycsb-a
 PID_FILE="$OUT/emberkv-bench.pid"
@@ -199,12 +249,15 @@ LOAD_CMD="mkdir -p $OUT && \
   $EMBER_SRV format --dir $MOUNT/emberkv --shards 1 \
     --shard-gb <ssd_gb> --max-keys <keys> && \
   $EMBER_SRV run --dir $MOUNT/emberkv --port $PORT --ram-gb <ram_gb> \
-    </dev/null >$OUT/emberkv-server.log 2>&1 & \
-  echo \$! > $PID_FILE && \
+    </dev/null >$OUT/emberkv-server-run-\$BENCH_RUN_INDEX.log 2>&1 & \
+  pid=\$!; echo \$pid > $PID_FILE; \
+  ready=0; \
   for _ in \$(seq 1 500); do \
-    $EMBER_BENCH stats --port $PORT >/dev/null 2>&1 && break; \
+    kill -0 \"\$pid\" 2>/dev/null || break; \
+    $EMBER_BENCH stats --port $PORT >/dev/null 2>&1 && { ready=1; break; }; \
     sleep 0.05; \
-  done && \
+  done; \
+  [ \"\$ready\" -eq 1 ] && \
   $EMBER_BENCH fill --port $PORT --keys <keys> --key-size <key_bytes> \
     --value-size <val_bytes> --class durable"
 
@@ -216,22 +269,28 @@ MEASURE_CMD="rc=0; \
   $EMBER_BENCH ycsb --workload a --port $PORT --keys <keys> \
     --key-size <key_bytes> --value-size <val_bytes> --class durable \
     --zipf 0.99 --seconds <measure_sec> --conns <conns> \
-    --out $OUT/emberkv-report.txt || rc=\$?; \
+    --out $OUT/emberkv-report-run-\$BENCH_RUN_INDEX.txt || rc=\$?; \
+  sync -f $MOUNT 2>/dev/null || true; \
+  awk '{print \$7}' /sys/block/$DEV_NAME/stat \
+    > $OUT/emberkv-sectors-before-stop-run-\$BENCH_RUN_INDEX.txt 2>/dev/null || true; \
   if [ -f $PID_FILE ]; then \
     pid=\$(cat $PID_FILE); \
     kill -TERM \"\$pid\" 2>/dev/null || true; \
-    while kill -0 \"\$pid\" 2>/dev/null; do sleep 0.05; done; \
+    t=0; while kill -0 \"\$pid\" 2>/dev/null && [ \"\$t\" -lt 600 ]; do \
+      sleep 0.05; t=\$((t+1)); \
+    done; \
+    if kill -0 \"\$pid\" 2>/dev/null; then kill -KILL \"\$pid\" 2>/dev/null || true; fi; \
     rm -f $PID_FILE; \
   fi; \
   exit \$rc"
 
-scripts/bench-run.sh \
+./scripts/bench-run.sh \
   --name emberkv-tcp-durable-ycsb-a \
-  --drive /dev/<nvme_dev> \
+  --drive "/dev/$DEV_NAME" \
   --mem-limit 8G \
   --runs 3 \
-  --wipe /dev/<nvme_dev> \
-  --i-know-this-erases /dev/<nvme_dev> \
+  --wipe "/dev/$DEV_NAME" \
+  --i-know-this-erases "/dev/$DEV_NAME" \
   --prepare-mode both \
   --fs ext4 \
   --mount-opts noatime \
@@ -251,24 +310,30 @@ scripts/bench-run.sh \
    overhead, page-cache interaction, and batching behavior (`TO VERIFY`) than
    both Garnet's native Linux device and emberkv's `io_uring` + `O_DIRECT`
    group commit.
-2. **Wire protocol and client routing:** Garnet uses RESP over TCP; emberkv
+2. **Shutdown flushes inside `--measure-cmd`:** Because `scripts/bench-run.sh`
+   reads `/sys/block/<drive>/stat` around `--measure-cmd` and the server is
+   stopped at the end of `--measure-cmd`, any shutdown checkpoint or AOF flush
+   is counted in `summary.json`'s `bytes_written`. Compare against
+   `*-sectors-before-stop-run-*.txt` and subtract shutdown flush bytes when
+   reporting steady-state write amplification (especially on read-only YCSB C).
+3. **Wire protocol and client routing:** Garnet uses RESP over TCP; emberkv
    uses its binary protocol (`docs/protocol.md`) with shard-routed connections.
    `emberkv-bench ycsb` uses pipeline depth 1 per connection; match the RESP
    client's concurrency and pipeline depth (`1`) explicitly.
-3. **Key distribution (Zipf 0.99):** Verify whether `Resp.benchmark` or the
+4. **Key distribution (Zipf 0.99):** Verify whether `Resp.benchmark` or the
    chosen RESP client implements exact Zipf `1 / (rank + 1)^0.99` matching
    `emberkv-bench` (`TO VERIFY`).
-4. **Single-class vs two-class store:** Garnet stores all keys in one Tsavorite
+5. **Single-class vs two-class store:** Garnet stores all keys in one Tsavorite
    hybrid log rather than separate cache and durable classes with shared hot
    RAM and TTL-banded cache segments dropped whole on expiry.
-5. **Runtime and memory management:** Garnet runs on the .NET CLR (GC heap plus
+6. **Runtime and memory management:** Garnet runs on the .NET CLR (GC heap plus
    unmanaged Tsavorite log/index memory); emberkv is native Rust with fixed
    segment and index accounting.
-6. **Threading / sharding:** `emberkv-server` currently runs 1 shard thread
+7. **Threading / sharding:** `emberkv-server` currently runs 1 shard thread
    (`--shards 1` until Stage 8), whereas Garnet uses .NET thread-pool workers
    and Tsavorite epoch concurrency (`TO VERIFY` single-core vs multi-core
    parity).
-7. **Server lifecycle on failed runs:** If `--load-cmd` or `--warmup-cmd`
+8. **Server lifecycle on failed runs:** If `--load-cmd` or `--warmup-cmd`
    aborts before `--measure-cmd`, an operator must ensure the background
    `GarnetServer` or `emberkv-server` process is stopped by its saved PID
    before retrying (otherwise `bench-run.sh` safely refuses to wipe/unmount
