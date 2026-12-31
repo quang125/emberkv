@@ -361,7 +361,7 @@ fn has_room(segtab: &SegTab, seg: SegId, total_len: u32) -> Option<bool> {
 
 /// A copy of the blocks of `seg` not submitted yet, with their first offset and
 /// their end: `[flushed, round_up(fill, BLOCK))`.
-fn unsubmitted_blocks(segtab: &SegTab, seg: SegId) -> Option<(u32, u32, AlignedBuf)> {
+pub(crate) fn unsubmitted_blocks(segtab: &SegTab, seg: SegId) -> Option<(u32, u32, AlignedBuf)> {
     let meta = segtab.meta(seg)?;
     let start = meta.flushed;
     let end = meta.fill.checked_next_multiple_of(BLOCK)?;

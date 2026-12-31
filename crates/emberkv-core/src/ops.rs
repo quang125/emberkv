@@ -1595,16 +1595,12 @@ impl Shard {
 
     /// A slot now points at a record of `seg`.
     pub(crate) fn raise_live(&mut self, seg: SegId) {
-        if let Some(meta) = self.segs.meta_mut(seg) {
-            meta.rec_live = meta.rec_live.saturating_add(1);
-        }
+        self.segs.raise_live(seg);
     }
 
     /// A slot no longer points at a record of `seg`.
     pub(crate) fn lower_live(&mut self, seg: SegId) {
-        if let Some(meta) = self.segs.meta_mut(seg) {
-            meta.rec_live = meta.rec_live.saturating_sub(1);
-        }
+        self.segs.lower_live(seg);
     }
 }
 
@@ -2279,6 +2275,8 @@ mod tests {
                 "client_bytes_cache",
                 "client_bytes_durable",
                 "ssd_bytes_d0",
+                "ssd_bytes_d1",
+                "ssd_bytes_d2",
                 "ssd_bytes_c",
                 "ssd_bytes_ckpt",
                 "segs_opened",
@@ -2286,6 +2284,7 @@ mod tests {
                 "segs_free",
                 "ram_segs_used",
                 "full_ssd",
+                "segs_pending",
                 "ram_drop_cold",
                 "ram_drop_expired",
                 "ram_drop_short_ttl",
@@ -2295,6 +2294,10 @@ mod tests {
                 "cseg_freed_expired",
                 "cseg_freed_evicted",
                 "cseg_reinsert_bytes",
+                "clean_segs",
+                "clean_read_bytes",
+                "clean_copy_bytes",
+                "clean_quarantined",
                 "commits",
                 "commit_records",
                 "commit_pad_bytes",

@@ -60,6 +60,10 @@ stats_fields! {
     client_bytes_durable,
     /// Bytes submitted for writing to D0, headers and padding included.
     ssd_bytes_d0,
+    /// Bytes submitted for writing to D1, headers and padding included.
+    ssd_bytes_d1,
+    /// Bytes submitted for writing to D2, headers and padding included.
+    ssd_bytes_d2,
     /// Bytes submitted for writing to the cache streams, padding included.
     ssd_bytes_c,
     /// Bytes submitted for writing for checkpoints and superblocks.
@@ -74,6 +78,8 @@ stats_fields! {
     ram_segs_used,
     /// Durable commands refused with `ERR_FULL` for lack of SSD segments.
     full_ssd,
+    /// Current value: `PendingFree` segments.
+    segs_pending,
     /// Cache records that left RAM because they were cold.
     ram_drop_cold,
     /// Cache records that left RAM because they had expired.
@@ -92,6 +98,14 @@ stats_fields! {
     cseg_freed_evicted,
     /// Bytes of records copied to another cache segment when theirs was evicted.
     cseg_reinsert_bytes,
+    /// Segments the cleaner has swept.
+    clean_segs,
+    /// Bytes the cleaner has read from the SSD.
+    clean_read_bytes,
+    /// Bytes of records the cleaner has copied.
+    clean_copy_bytes,
+    /// Segments the cleaner has quarantined.
+    clean_quarantined,
     /// D0 commits submitted.
     commits,
     /// Records in those commits.
@@ -151,9 +165,9 @@ impl Stats {
 mod tests {
     use super::*;
 
-    /// Names of the table in `docs/architecture.md` section 19 up to T-6.3,
+    /// Names of the table in `docs/architecture.md` section 19 up to T-7.3,
     /// in table order, written out by hand.
-    const NAMES: [&str; 50] = [
+    const NAMES: [&str; 57] = [
         "get_cache",
         "get_durable",
         "put_cache",
@@ -169,6 +183,8 @@ mod tests {
         "client_bytes_cache",
         "client_bytes_durable",
         "ssd_bytes_d0",
+        "ssd_bytes_d1",
+        "ssd_bytes_d2",
         "ssd_bytes_c",
         "ssd_bytes_ckpt",
         "segs_opened",
@@ -176,6 +192,7 @@ mod tests {
         "segs_free",
         "ram_segs_used",
         "full_ssd",
+        "segs_pending",
         "ram_drop_cold",
         "ram_drop_expired",
         "ram_drop_short_ttl",
@@ -185,6 +202,10 @@ mod tests {
         "cseg_freed_expired",
         "cseg_freed_evicted",
         "cseg_reinsert_bytes",
+        "clean_segs",
+        "clean_read_bytes",
+        "clean_copy_bytes",
+        "clean_quarantined",
         "commits",
         "commit_records",
         "commit_pad_bytes",
@@ -230,41 +251,48 @@ mod tests {
             client_bytes_cache: 13,
             client_bytes_durable: 14,
             ssd_bytes_d0: 15,
-            ssd_bytes_c: 16,
-            ssd_bytes_ckpt: 17,
-            segs_opened: 18,
-            segs_freed: 19,
-            segs_free: 20,
-            ram_segs_used: 21,
-            full_ssd: 22,
-            ram_drop_cold: 23,
-            ram_drop_expired: 24,
-            ram_drop_short_ttl: 25,
-            ram_drop_no_space: 26,
-            ram_to_hot: 27,
-            ram_to_ssd: 28,
-            cseg_freed_expired: 29,
-            cseg_freed_evicted: 30,
-            cseg_reinsert_bytes: 31,
-            commits: 32,
-            commit_records: 33,
-            commit_pad_bytes: 34,
-            ssd_reads_get: 35,
-            ssd_reads_verify: 36,
-            ssd_reads_bg: 37,
-            read_retries: 38,
-            err_corrupt: 39,
-            err_read: 40,
-            index_used_slots: 41,
-            index_overflow_buckets: 42,
-            index_bytes: 43,
-            ckpt_count: 44,
-            ckpt_aborted: 45,
-            recover_replayed: 46,
-            recover_verify_reads: 47,
-            recover_ckpt_us: 48,
-            recover_replay_us: 49,
-            recover_total_us: 50,
+            ssd_bytes_d1: 16,
+            ssd_bytes_d2: 17,
+            ssd_bytes_c: 18,
+            ssd_bytes_ckpt: 19,
+            segs_opened: 20,
+            segs_freed: 21,
+            segs_free: 22,
+            ram_segs_used: 23,
+            full_ssd: 24,
+            segs_pending: 25,
+            ram_drop_cold: 26,
+            ram_drop_expired: 27,
+            ram_drop_short_ttl: 28,
+            ram_drop_no_space: 29,
+            ram_to_hot: 30,
+            ram_to_ssd: 31,
+            cseg_freed_expired: 32,
+            cseg_freed_evicted: 33,
+            cseg_reinsert_bytes: 34,
+            clean_segs: 35,
+            clean_read_bytes: 36,
+            clean_copy_bytes: 37,
+            clean_quarantined: 38,
+            commits: 39,
+            commit_records: 40,
+            commit_pad_bytes: 41,
+            ssd_reads_get: 42,
+            ssd_reads_verify: 43,
+            ssd_reads_bg: 44,
+            read_retries: 45,
+            err_corrupt: 46,
+            err_read: 47,
+            index_used_slots: 48,
+            index_overflow_buckets: 49,
+            index_bytes: 50,
+            ckpt_count: 51,
+            ckpt_aborted: 52,
+            recover_replayed: 53,
+            recover_verify_reads: 54,
+            recover_ckpt_us: 55,
+            recover_replay_us: 56,
+            recover_total_us: 57,
         };
         let text = s.render();
         assert!(text.ends_with('\n'));

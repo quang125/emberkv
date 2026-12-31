@@ -14,10 +14,12 @@ use emberkv_buf::AlignedBuf;
 use crate::api::{Action, DiskView, Event, IoError, IoId, Machine, Phase, Response, ShardConfig};
 use crate::check;
 use crate::ckpt::Checkpointer;
+use crate::cleaner::Cleaner;
 use crate::commit::{D0Log, InstallMark};
 use crate::consts::{RAM_SEGS_MIN, RAM_SEGS_MIN_SSD, RAM_SEG_BASE, SEG_ID_BITS};
 use crate::cstream::CacheStreams;
 use crate::drain::Drain;
+use crate::dstream::CopyStreams;
 use crate::index::Index;
 use crate::io::{IoPurpose, IoTable};
 use crate::ops::{Ghost, KeyLocks, OpId, OpTable};
@@ -87,6 +89,9 @@ pub struct Shard {
     pub(crate) ckpt: Checkpointer,
     /// `ckpt_lsn` of the checkpoint in effect; 0 while there is none.
     pub(crate) ckpt_lsn: Lsn,
+    /// The segment that holds the replay point of the checkpoint in effect, or
+    /// of the replay that opened the store. INV-11: it stays in the D0 chain.
+    pub(crate) ckpt_replay: Option<SegId>,
     /// Install mark and uninstalled D0 LSNs (`docs/architecture.md` section 12.2).
     pub(crate) install: InstallMark,
     /// The first segment of the D0 chain.
@@ -103,6 +108,10 @@ pub struct Shard {
     pub(crate) d0_unsubmitted: u64,
     pub(crate) ghost: Ghost,
     pub(crate) cstreams: CacheStreams,
+    /// D1 and D2, the streams of the cleaner.
+    pub(crate) copies: CopyStreams,
+    /// The sweep in progress.
+    pub(crate) cleaner: Cleaner,
     pub(crate) stats: Stats,
     /// Scratch buffer for copying a record between segments.
     pub(crate) copy_buf: Vec<u8>,
@@ -170,6 +179,7 @@ impl Shard {
             sb: None,
             ckpt: Checkpointer::default(),
             ckpt_lsn: 0,
+            ckpt_replay: None,
             install: InstallMark::new(0),
             d0_first: SegId(0),
             d0_base: (SegId(0), 0),
@@ -178,6 +188,8 @@ impl Shard {
             d0_unsubmitted: 0,
             ghost: Ghost::new(),
             cstreams: CacheStreams::default(),
+            copies: CopyStreams::default(),
+            cleaner: Cleaner::default(),
             stats: Stats::default(),
             copy_buf: Vec::new(),
             urgent_evict_failed: None,
@@ -294,6 +306,9 @@ impl Shard {
                 seg_seq,
                 reread,
             } => self.cache_read_done(seg, seg_seq, reread, result, out),
+            IoPurpose::CleanRead { seg, seg_seq } => {
+                self.clean_read_done(seg, seg_seq, result, out);
+            }
             _ => self.fail(&format!("{purpose:?} completed as a read"), out),
         }
     }
@@ -339,6 +354,14 @@ impl Shard {
             }
             (Done::Write, IoPurpose::CkptWrite { seg, seg_seq }, _) => {
                 self.ckpt_write_done(seg, seg_seq, now, out);
+            }
+            (Done::Write, IoPurpose::CopyWrite { seg, seg_seq }, _) => {
+                self.copy_write_done(seg, seg_seq);
+                self.ckpt_copies_step(now, out);
+            }
+            (Done::Sync, IoPurpose::CopySync, _) => {
+                self.copies_synced();
+                self.ckpt_copies_step(now, out);
             }
             // The `Sync` of a checkpoint never touches the D0 log, even when it
             // happened to cover the writes of the commit in flight.
@@ -434,6 +457,7 @@ impl Shard {
     pub(crate) fn refresh_gauges(&mut self) {
         self.stats.segs_free = u64::from(self.segs.ssd_free());
         self.stats.ram_segs_used = u64::from(self.segs.ram_used());
+        self.stats.segs_pending = u64::from(self.segs.pending_free_count());
         self.stats.index_used_slots = self.index.used_slots();
         self.stats.index_overflow_buckets = u64::from(self.index.overflow_buckets());
         self.stats.index_bytes = self.index.memory_bytes();
@@ -470,11 +494,12 @@ pub(crate) mod testkit {
     use super::*;
     use crate::api::{IoBuf, Op};
     use crate::consts::{
-        BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, RAM_SEGS_MIN_SSD, SEG_BASE,
-        SEG_SIZE, VAL_MAX,
+        BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, RAM_SEGS_MIN_SSD, SB_SIZE,
+        SEG_BASE, SEG_SIZE, VAL_MAX,
     };
     use crate::ops::{key_hash_of, lock_key};
     use crate::segtab::SegState;
+    use crate::superblock::{encode_superblock, superblock_offset};
     use crate::types::{Class, Stream};
 
     /// Hash seed of the test configurations.
@@ -518,6 +543,8 @@ pub(crate) mod testkit {
     pub enum Kind {
         Superblock,
         D0,
+        /// D1 or D2.
+        Copy,
         Cache,
         Ckpt,
     }
@@ -661,6 +688,7 @@ pub(crate) mod testkit {
                         // in it: it never counts as synced.
                         let kind = match self.shard.io.purpose(io) {
                             Some(IoPurpose::CommitSync) => Kind::D0,
+                            Some(IoPurpose::CopySync) => Kind::Copy,
                             Some(IoPurpose::CkptSync) => Kind::Ckpt,
                             Some(IoPurpose::SbSync) => Kind::Superblock,
                             other => panic!("a Sync for {other:?}"),
@@ -721,6 +749,7 @@ pub(crate) mod testkit {
             match self.shard.segs.meta(seg).map(|m| m.stream) {
                 Some(Stream::C(_)) => Kind::Cache,
                 Some(Stream::Ckpt) => Kind::Ckpt,
+                Some(Stream::D1 | Stream::D2) => Kind::Copy,
                 _ => Kind::D0,
             }
         }
@@ -815,6 +844,13 @@ pub(crate) mod testkit {
         pub fn event(&mut self, ev: Event) {
             let mut out = Vec::new();
             Machine::handle(&mut self.shard, self.now, ev, &mut out);
+            self.take_actions(out);
+        }
+
+        /// Step 1 of `tick` alone.
+        pub fn tick_commit(&mut self) {
+            let mut out = Vec::new();
+            self.shard.pump_commit(&mut out);
             self.take_actions(out);
         }
 
@@ -913,6 +949,27 @@ pub(crate) mod testkit {
                 .into_iter()
                 .map(|(_, id, resp)| (id, resp))
                 .collect()
+        }
+
+        /// Loses power and opens the store again: a block written and not synced
+        /// reads as 0 from now on.
+        pub fn crash_and_reopen(&mut self) {
+            for b in std::mem::take(&mut self.disk.unsynced) {
+                self.disk.blocks.remove(&b);
+            }
+            // The one in effect: `ready_with_d0` has written none.
+            let sb = self.shard.sb.as_ref().expect("a superblock");
+            let mut bytes = [0; SB_SIZE as usize];
+            encode_superblock(sb, &mut bytes);
+            self.disk.poke(superblock_offset(sb.sb_seq), &bytes);
+            self.io.clear();
+            self.replies.clear();
+            self.submitted.clear();
+            let mut out = Vec::new();
+            self.shard = Shard::open(self.shard.cfg.clone(), self.now, &mut out);
+            self.take_actions(out);
+            self.settle();
+            assert_eq!(self.shard.phase(), Phase::Ready, "{:?}", self.others);
         }
 
         /// Sends `op`, runs everything to the end and returns its one reply.

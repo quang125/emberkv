@@ -41,7 +41,7 @@ pub const C_STREAMS: usize = 8;
 /// when `ShardConfig::no_ttl_classes` is set.
 pub(crate) const C_NO_EXPIRY: u8 = 7;
 /// Length of the shortest record: a segment with less room than this is full.
-const REC_MIN: u32 = (REC_HDR + KEY_MIN as u32).next_multiple_of(REC_ALIGN);
+pub(crate) const REC_MIN: u32 = (REC_HDR + KEY_MIN as u32).next_multiple_of(REC_ALIGN);
 /// Most bytes of records copied out of one evicted segment.
 pub(crate) const REINSERT_MAX_BYTES: u32 = SEG_SIZE * REINSERT_MAX_PCT / 100;
 

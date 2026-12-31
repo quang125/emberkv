@@ -60,15 +60,22 @@ fn cold_read_is_not_the_default_scenario_any_more() {
 // Taken again with T-6.3, which adds the STATS lines `recover_ckpt_us`,
 // `recover_replay_us` and `recover_total_us`. Without these three lines STATS gives the
 // digests of T-6.2 for all six.
+//
+// Taken again with T-7.1, which adds the STATS lines `ssd_bytes_d1` and `ssd_bytes_d2`.
+// Without these two lines STATS gives the digests of T-6.3: nothing else changes.
+//
+// Taken again with T-7.3, which adds the STATS lines `segs_pending`, `clean_segs`,
+// `clean_read_bytes`, `clean_copy_bytes` and `clean_quarantined`. Without these five
+// lines STATS gives the digests of T-7.1: nothing else changes.
 #[test]
 fn the_digests_of_the_older_scenarios_do_not_change() {
     let golden: [(&str, u64, u32, u64, u64); 6] = [
-        ("durable-basic", 0, 0x4725_0faa, 7360, 7003),
-        ("durable-basic", 1, 0x319e_3a35, 1462, 1104),
-        ("durable-basic", 42, 0xd40e_8964, 1273, 1116),
-        ("cache-ram", 0, 0x7d43_21b6, 0, 0),
-        ("cache-ram", 1, 0x2079_ba4d, 0, 0),
-        ("cache-ram", 42, 0xec96_18b1, 0, 0),
+        ("durable-basic", 0, 0x871a_2d3d, 7360, 7003),
+        ("durable-basic", 1, 0x2f5b_e2d7, 1462, 1104),
+        ("durable-basic", 42, 0x8154_ff0d, 1273, 1116),
+        ("cache-ram", 0, 0x4172_1797, 0, 0),
+        ("cache-ram", 1, 0x2a61_260c, 0, 0),
+        ("cache-ram", 42, 0x120a_27d9, 0, 0),
     ];
     for (name, seed, digest, puts, after_reopen) in golden {
         let sc = scenario(name).expect("exists");

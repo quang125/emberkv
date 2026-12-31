@@ -13,7 +13,7 @@
 //! - INV-11: along the D0 chain, from `Shard::d0_base` on, LSNs go up by 1 and
 //!   epochs never go down, up to the last LSN given out; `durable_lsn < next_lsn`; the segment after the
 //!   open one is `Reserved`, and no segment of the chain is free;
-//! - INV-15: the RAM segments in use and the images of D0 and C segments, counted
+//! - INV-15: the RAM segments in use and the images of D0, D1, D2 and C segments, counted
 //!   from the segment table, are each in exactly one place (open, closing, being
 //!   written, queued, walked or parked), match the counter, and do not exceed
 //!   `ram_segs`;
@@ -22,7 +22,8 @@
 //! - INV-17: every record up to `durable_lsn`, and no less than what `durable`
 //!   says of each segment, is synced; every record past it has a durable write
 //!   still waiting for its reply;
-//! - INV-18: a durable slot is backed by a synced original on disk;
+//! - INV-18: a durable slot is backed by a synced original on disk; what counts as
+//!   durable of a D1 or D2 segment is synced;
 //! - INV-24: slots remembered by pending operations still belong to their
 //!   key lock.
 //!
@@ -38,6 +39,7 @@ use crate::consts::{
     BLOCK, KEY_MAX, KEY_MIN, NONE_U32, REC_ALIGN, REC_HDR, SB_SIZE, SEG_HDR, SEG_SIZE, VAL_MAX,
 };
 use crate::cstream::C_STREAMS;
+use crate::dstream::COPY_STREAMS;
 use crate::io::IoPurpose;
 use crate::ops::{key_hash_of, lock_key, Pending, Verify, WriteDur};
 use crate::record::{decode, decode_seg_header, encoded_len, RecordCrc, RecordRef};
@@ -136,13 +138,15 @@ fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String>
     }
     check_ram_budget(shard)?;
     check_reserves(shard)?;
+    check_copies_synced(shard, disk)?;
     if let Some(d0) = &shard.d0 {
         check_waiting_writes(shard, d0)?;
         check_install_mark(shard, d0)?;
         check_chain(shard, d0, disk, depth)?;
     }
     check_slots(shard, disk, depth)?;
-    check_ram_places(shard)
+    check_ram_places(shard)?;
+    check_durable_totals(shard)
 }
 
 /// INV-20: Ready requires a durable dirty superblock for this epoch.
@@ -193,6 +197,19 @@ fn check_pending_slots(shard: &Shard) -> Result<(), String> {
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// INV-12: the durable-class totals kept by `SegTab` match a full scan over
+/// all D0, D1, D2 segments in state `Sealed` with `bad == false`.
+fn check_durable_totals(shard: &Shard) -> Result<(), String> {
+    let (want_total, want_live) = shard.segs.scan_durable_totals();
+    let (got_total, got_live) = shard.segs.durable_totals();
+    if (got_total, got_live) != (want_total, want_live) {
+        return Err(format!(
+            "INV-12: durable totals ({got_total}, {got_live}) do not match scan ({want_total}, {want_live})"
+        ));
     }
     Ok(())
 }
@@ -378,6 +395,7 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
     let (base, base_lsn) = shard.d0_base;
     let mut last: Option<(Lsn, u32)> = None;
     let mut chain_seq: Option<u64> = None;
+    let mut from_replay = false;
     while seg != reserved {
         let fail = |why: String| format!("INV-11: D0 segment {}: {why}", seg.0);
         if !chain.insert(seg) {
@@ -386,8 +404,16 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
         let Some(meta) = shard.segs.meta(seg) else {
             return Err(fail("it is in the chain and free".to_string()));
         };
+        // A swept segment stays in the chain until it is given back. Only one the
+        // checkpoint in effect covers can have been swept (INV-12), and none from
+        // its replay segment on (INV-11).
+        from_replay |= shard.ckpt_replay == Some(seg);
+        let swept =
+            !from_replay && meta.state == SegState::PendingFree && meta.last_lsn <= shard.ckpt_lsn;
         let want = if d0.open_seg() == Some(seg) {
             SegState::Open
+        } else if swept {
+            SegState::PendingFree
         } else {
             SegState::Sealed
         };
@@ -401,7 +427,7 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
         // then its header comes from the disk and its records are not walked.
         let cold = meta.image.is_none()
             && !shard.cfg.ram_only
-            && want == SegState::Sealed
+            && want != SegState::Open
             && meta.durable >= meta.fill;
         let on_disk;
         let image = match meta.image.as_ref() {
@@ -498,6 +524,30 @@ fn check_synced(seg: SegId, meta: &SegMeta, disk: &dyn DiskView) -> Result<(), S
             "INV-17: D0 segment {}: its first {durable} bytes are not all synced",
             seg.0
         ));
+    }
+    Ok(())
+}
+
+/// INV-18, the part of the cleaner's copies: what a D1 or D2 segment counts as
+/// durable is synced. Step 1 of a checkpoint, and with it the reuse of the
+/// originals, relies on `durable`.
+fn check_copies_synced(shard: &Shard, disk: &dyn DiskView) -> Result<(), String> {
+    for seg in shard.segs.ssd_ids_in_use() {
+        let Some(meta) = shard.segs.meta(seg) else {
+            continue;
+        };
+        if !matches!(meta.stream, Stream::D1 | Stream::D2) {
+            continue;
+        }
+        let durable = meta.durable;
+        let synced = durable == 0 || disk.is_stable(ssd_offset(seg, 0), durable as usize);
+        if durable > meta.flushed || !synced {
+            return Err(format!(
+                "INV-18: {:?} segment {}: its first {durable} bytes count as durable, {} were \
+                 submitted, synced: {synced}",
+                meta.stream, seg.0, meta.flushed
+            ));
+        }
     }
     Ok(())
 }
@@ -604,8 +654,8 @@ fn check_records(
 /// INV-15, counted as `docs/architecture.md` section 8.1 says: the RAM
 /// segments really in use are the RAM entries of the segment table and the
 /// images of SSD segments (CKPT excepted), and each one is in exactly one place
-/// (the open `RAM_NEW`, `RAM_HOT`, D0 or C segments, the D0 segments closing, the
-/// C segments being written, a queue of sealed segments, the segment eviction is
+/// (the open `RAM_NEW`, `RAM_HOT`, D0, D1, D2 or C segments, the D0 segments closing,
+/// the closed D1, D2 and C segments being written, a queue of sealed segments, the segment eviction is
 /// walking, or a parked one). Their
 /// number is the counter `ram_used` and is at most `ram_segs`. An id in a
 /// queue whose segment is free (freed twice), a segment in two places, and a
@@ -755,6 +805,22 @@ fn ram_places(shard: &Shard) -> Vec<(SegId, &'static str, Want)> {
     for &seg in &shard.cstreams.writing {
         v.push((seg, "the C segments being written", C_WRITING));
     }
+    const COPY_OPEN: [Want; COPY_STREAMS.len()] = [
+        (SegState::Open, &[Stream::D1]),
+        (SegState::Open, &[Stream::D2]),
+    ];
+    for (&open, want) in shard.copies.open.iter().zip(COPY_OPEN) {
+        if let Some(seg) = open {
+            v.push((seg, "an open D1 or D2 segment", want));
+        }
+    }
+    // An open one may have a `Write` in flight too.
+    for &seg in shard.copies.writing.keys() {
+        if !shard.copies.open.contains(&Some(seg)) {
+            let want: Want = (SegState::Sealed, &COPY_STREAMS);
+            v.push((seg, "the D1 and D2 segments being written", want));
+        }
+    }
     v
 }
 
@@ -866,7 +932,11 @@ fn check_durable_slot(
         }
         (slot.addr(), found.total_len)
     };
-    let offset = ssd_offset(addr.seg(), addr.offset());
+    // A copy of the cleaner that no sync has confirmed, written or not: the
+    // fsynced copy that INV-18 asks for is then the record it was copied from,
+    // which is checked in its place.
+    let at = unsynced_source(shard, addr).unwrap_or(addr);
+    let offset = ssd_offset(at.seg(), at.offset());
     if !disk.is_stable(offset, total_len as usize) {
         return Err(inv18("its record is not synced"));
     }
@@ -902,6 +972,24 @@ fn check_durable_slot(
     Ok(())
 }
 
+/// The record that the unsynced D1 or D2 record at `addr` was copied from, when
+/// it lies in a durable segment in use. Whether that segment still holds it, and
+/// synced, the caller reads from the disk.
+fn unsynced_source(shard: &Shard, addr: Addr) -> Option<Addr> {
+    let meta = shard.segs.meta(addr.seg())?;
+    if !matches!(meta.stream, Stream::D1 | Stream::D2) || addr.offset() < meta.durable {
+        return None;
+    }
+    let source = *shard.copies.sources.get(&addr.raw())?;
+    let of = shard.segs.meta(source.seg())?;
+    let held = matches!(of.stream, Stream::D0 | Stream::D1 | Stream::D2)
+        && matches!(
+            of.state,
+            SegState::Open | SegState::Sealed | SegState::PendingFree
+        );
+    held.then_some(source)
+}
+
 /// INV-7 for one slot, found in primary bucket `bucket`. Returns the record it
 /// points at.
 fn check_slot<'a>(
@@ -918,6 +1006,12 @@ fn check_slot<'a>(
     };
     if matches!(meta.state, SegState::Free | SegState::Reserved) {
         return Err(fail(format!("its segment is {:?}", meta.state)));
+    }
+    if meta.state == SegState::PendingFree {
+        return Err(format!(
+            "INV-12: {}: it points into a PendingFree segment",
+            describe(bucket, slot)
+        ));
     }
     let Some(image) = meta.image.as_ref() else {
         // Only a sealed segment of a shard with a file can have lost its image.
@@ -1918,6 +2012,18 @@ mod durable_tests {
         assert_both(&rig, "INV-11");
         restamp(&mut rig, b"b", 2, EPOCH + 1);
         assert_both(&rig, "INV-11");
+    }
+
+    #[test]
+    fn a_skewed_durable_total_is_inv_12() {
+        let mut rig = rig_chain();
+        rig.shard.check_invariants(&rig.disk).expect("ok");
+        rig.shard.segs.skew_durable_totals_for_test(1, 0);
+        assert_both(&rig, "INV-12");
+
+        let mut rig = rig_chain();
+        rig.shard.segs.skew_durable_totals_for_test(0, 1);
+        assert_both(&rig, "INV-12");
     }
 
     #[test]
