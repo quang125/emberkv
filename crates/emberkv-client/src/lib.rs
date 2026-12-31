@@ -6,12 +6,14 @@
 //! `port_base + i`). Every command hashes its key and goes to the shard the
 //! hash names. A [`Pipeline`] sends many requests before it reads any answer.
 
+use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::thread;
 
-use emberkv_hash::{key_hash, KeyHash};
+use emberkv_hash::{key_hash, KeyHash, KEY_MAX, VAL_MAX};
 use emberkv_proto::{
     encode_request, parse_response, Hello, Opcode, Parsed, RequestFrame, ResponseFrame,
     FRAME_REQ_MAX, FRAME_REQ_MIN, PROTO_VER,
@@ -51,7 +53,31 @@ struct Conn {
     /// Bytes received and not yet cut into responses.
     rbuf: Vec<u8>,
     next_req_id: u32,
+    /// True after at least one request/batch has completed on this connection,
+    /// enabling the idle-socket unsolicited-bytes check before the next send.
+    idle_after_request: bool,
     broken: bool,
+}
+
+type WriterSpawner =
+    for<'scope, 'env> fn(
+        &'scope thread::Scope<'scope, 'env>,
+        TcpStream,
+        &'env [u8],
+    ) -> io::Result<thread::ScopedJoinHandle<'scope, io::Result<()>>>;
+
+fn spawn_pipeline_writer<'scope, 'env>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    mut writer_stream: TcpStream,
+    out: &'env [u8],
+) -> io::Result<thread::ScopedJoinHandle<'scope, io::Result<()>>> {
+    thread::Builder::new().spawn_scoped(scope, move || {
+        let res = writer_stream.write_all(out);
+        if res.is_err() {
+            let _ = writer_stream.shutdown(Shutdown::Both);
+        }
+        res
+    })
 }
 
 impl Conn {
@@ -61,6 +87,7 @@ impl Conn {
             stream,
             rbuf: Vec::new(),
             next_req_id: 1,
+            idle_after_request: false,
             broken: false,
         })
     }
@@ -69,6 +96,57 @@ impl Conn {
         let id = self.next_req_id;
         self.next_req_id = self.next_req_id.wrapping_add(1);
         id
+    }
+
+    /// Rejects any unsolicited bytes already buffered in `rbuf` or waiting in
+    /// the socket receive buffer before a new request is sent (INV-22).
+    fn ensure_idle(&mut self) -> io::Result<()> {
+        if !self.rbuf.is_empty() {
+            return Err(invalid_data(
+                "unsolicited bytes buffered on idle connection",
+            ));
+        }
+        if !self.idle_after_request {
+            return Ok(());
+        }
+        self.stream.set_nonblocking(true)?;
+        let mut byte = [0u8; 1];
+        let peek = loop {
+            match self.stream.peek(&mut byte) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => break other,
+            }
+        };
+        let restore = self.stream.set_nonblocking(false);
+        match peek {
+            Ok(0) => restore,
+            Ok(_) => Err(invalid_data(
+                "unsolicited bytes received while connection was idle",
+            )),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => restore,
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Validates that no leftover bytes remain when a request or batch ends,
+    /// enables idle peeking, and jumps `next_req_id` so a peer cannot predict
+    /// the id a later batch will use (INV-22).
+    fn finish_exchange(&mut self) -> io::Result<()> {
+        if !self.rbuf.is_empty() {
+            return Err(invalid_data(
+                "unsolicited trailing bytes left after response",
+            ));
+        }
+        self.idle_after_request = true;
+        let prev_next = self.next_req_id;
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(prev_next);
+        let mut next = hasher.finish() as u32;
+        if next == prev_next || next == prev_next.wrapping_sub(1) {
+            next = next.wrapping_add(2);
+        }
+        self.next_req_id = next;
+        Ok(())
     }
 
     /// Runs `f`; any error leaves the connection marked unusable, and a
@@ -126,6 +204,7 @@ impl Conn {
     /// Sends one request and waits for its answer.
     fn call(&mut self, req: &RequestFrame) -> io::Result<Reply> {
         self.guarded(|c| {
+            c.ensure_idle()?;
             let mut out = Vec::new();
             encode_request(req, &mut out);
             c.stream.write_all(&out)?;
@@ -136,6 +215,7 @@ impl Conn {
                     resp.req_id, req.req_id
                 )));
             }
+            c.finish_exchange()?;
             Ok(Reply {
                 status: resp.status,
                 payload: resp.payload,
@@ -153,6 +233,16 @@ impl Conn {
         waiting: &mut BTreeMap<u32, usize>,
         replies: &mut [Option<Reply>],
     ) -> io::Result<()> {
+        self.send_and_recv_with(out, waiting, replies, spawn_pipeline_writer)
+    }
+
+    fn send_and_recv_with(
+        &mut self,
+        out: &[u8],
+        waiting: &mut BTreeMap<u32, usize>,
+        replies: &mut [Option<Reply>],
+        spawn_writer: WriterSpawner,
+    ) -> io::Result<()> {
         let mut read_all = |c: &mut Conn| -> io::Result<()> {
             while !waiting.is_empty() {
                 let resp = c.read_response()?;
@@ -167,7 +257,7 @@ impl Conn {
                     payload: resp.payload,
                 });
             }
-            Ok(())
+            c.finish_exchange()
         };
 
         if out.len() <= DIRECT_WRITE_MAX {
@@ -175,15 +265,9 @@ impl Conn {
             return read_all(self);
         }
 
-        let mut writer_stream = self.stream.try_clone()?;
+        let writer_stream = self.stream.try_clone()?;
         thread::scope(|scope| {
-            let writer = scope.spawn(move || {
-                let res = writer_stream.write_all(out);
-                if res.is_err() {
-                    let _ = writer_stream.shutdown(Shutdown::Both);
-                }
-                res
-            });
+            let writer = spawn_writer(scope, writer_stream, out)?;
             let read_res = read_all(self);
             if read_res.is_err() {
                 let _ = self.stream.shutdown(Shutdown::Both);
@@ -197,7 +281,8 @@ impl Conn {
     }
 }
 
-/// Sends `HELLO` on `conn` and validates status, payload shape, and `PROTO_VER`.
+/// Sends `HELLO` on `conn` and validates status, payload shape, reserved
+/// bytes, `PROTO_VER`, `KEY_MAX`, and `VAL_MAX`.
 fn handshake(conn: &mut Conn) -> io::Result<Hello> {
     let id = conn.take_req_id();
     let reply = conn.call(&request(Opcode::Hello, Class::Cache, id, 0, &[], &[]))?;
@@ -216,6 +301,18 @@ fn handshake(conn: &mut Conn) -> io::Result<Hello> {
                 hello.proto_ver
             ),
         ));
+    }
+    if usize::from(hello.key_max) != KEY_MAX {
+        return Err(invalid_data(format!(
+            "server reports key_max {}, this client requires {KEY_MAX}",
+            hello.key_max
+        )));
+    }
+    if usize::try_from(hello.val_max) != Ok(VAL_MAX) {
+        return Err(invalid_data(format!(
+            "server reports val_max {}, this client requires {VAL_MAX}",
+            hello.val_max
+        )));
     }
     Ok(hello)
 }
@@ -258,9 +355,10 @@ impl Client {
     /// Connects to `host:port_base`, learns `nshards` and `hash_seed` with
     /// `HELLO`, and when `nshards > 1` opens a connection to every other shard
     /// and verifies its `HELLO` matches. A `proto_ver` other than `PROTO_VER`,
-    /// a `HELLO` that is not `OK`, `nshards == 0`, a port above 65535, a
-    /// `shard_id` that does not match its port, or shards that disagree on
-    /// `nshards` or `hash_seed` is an error.
+    /// a `key_max` or `val_max` mismatch, non-zero reserved bytes, a `HELLO`
+    /// that is not `OK`, `nshards == 0`, a port above 65535, a `shard_id` that
+    /// does not match its port, or shards that disagree on `nshards` or
+    /// `hash_seed` is an error.
     pub fn connect(host: &str, port_base: u16) -> io::Result<Client> {
         let mut first = Conn::new(TcpStream::connect((host, port_base))?)?;
         let hello = handshake(&mut first)?;
@@ -482,11 +580,8 @@ impl Pipeline<'_> {
             }
         }
         for (shard, (_, waiting)) in batches.iter().enumerate() {
-            if !waiting.is_empty() && client.conns[shard].broken {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "connection failed earlier and must not be reused",
-                ));
+            if !waiting.is_empty() {
+                client.conns[shard].guarded(Conn::ensure_idle)?;
             }
         }
         let mut replies: Vec<Option<Reply>> = vec![None; queued.len()];
@@ -850,6 +945,243 @@ mod tests {
         assert_eq!(
             target.seen.lock().expect("lock").last().map(|r| r.opcode),
             Some(Opcode::Put)
+        );
+    }
+
+    #[test]
+    fn review_hello_constants() {
+        let mut accepted = Vec::new();
+        for offset in [16, 18, 20] {
+            let mut hello = hello_payload(PROTO_VER, 0, 1, 0);
+            hello[offset] ^= 1;
+            let fake = serve(listener(), hello, Mode::Echo);
+            if Client::connect("127.0.0.1", fake.port).is_ok() {
+                accepted.push(offset);
+            }
+        }
+        assert!(accepted.is_empty(), "accepted invalid offsets {accepted:?}");
+    }
+
+    fn review_pair() -> (Client, TcpStream) {
+        let l = listener();
+        let stream = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .unwrap();
+        let peer = l.accept().unwrap().0;
+        let client = Client {
+            hash_seed: 0,
+            nshards: 1,
+            conns: vec![Conn::new(stream).unwrap()],
+        };
+        (client, peer)
+    }
+
+    fn review_reply(id: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        encode_response(
+            &ResponseFrame {
+                req_id: id,
+                status: Status::Ok,
+                payload: b"first".to_vec(),
+            },
+            &mut bytes,
+        );
+        bytes
+    }
+
+    #[test]
+    fn review_unsolicited_next_id() {
+        let (mut client, mut peer) = review_pair();
+        let worker = thread::spawn(move || {
+            let mut buf = Vec::new();
+            for i in 0..2 {
+                while !matches!(parse_request(&buf), Parsed::Frame { .. }) {
+                    let mut byte = [0];
+                    if peer.read_exact(&mut byte).is_err() {
+                        return;
+                    }
+                    buf.push(byte[0]);
+                }
+                buf.clear();
+                if i == 0 {
+                    // Both answers precede the second GET. The peer never answers it.
+                    peer.write_all(&[review_reply(1), review_reply(2)].concat())
+                        .unwrap();
+                }
+            }
+        });
+        let mut batch = client.pipeline();
+        batch.get(Class::Cache, b"first");
+        let first = batch.finish();
+        let buffered = client.conns[0].rbuf.len();
+        let second = client.get(Class::Cache, b"second");
+        drop(client);
+        worker.join().unwrap();
+        assert!(
+            second.is_err(),
+            "first={first:?}, buffered={buffered}, second={second:?}"
+        );
+    }
+
+    #[test]
+    fn review_pipeline_faults() {
+        for fault in ["duplicate", "truncated", "missing", "fatal"] {
+            let (mut c, mut peer) = review_pair();
+            peer.write_all(&review_reply(1)).unwrap();
+            match fault {
+                "duplicate" => peer.write_all(&review_reply(1)).unwrap(),
+                "truncated" => {
+                    peer.write_all(&review_reply(2)[..6]).unwrap();
+                    peer.shutdown(Shutdown::Write).unwrap();
+                }
+                "fatal" => peer.write_all(&[0; 4]).unwrap(),
+                _ => {}
+            }
+            let mut p = c.pipeline();
+            p.get(Class::Cache, b"a");
+            p.get(Class::Cache, b"b");
+            let kind = p.finish().unwrap_err().kind();
+            match fault {
+                "missing" => assert!(matches!(
+                    kind,
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                )),
+                "truncated" => assert_eq!(kind, io::ErrorKind::UnexpectedEof),
+                _ => assert_eq!(kind, io::ErrorKind::InvalidData),
+            }
+            assert_eq!(
+                c.get(Class::Cache, b"c").unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        }
+    }
+
+    #[test]
+    fn review_status_and_duplicate_queue() {
+        let (f, mut c) = one_shard(Mode::Fixed(Status::ErrWrongShard));
+        let mut p = c.pipeline();
+        p.get(Class::Cache, b"a");
+        p.get(Class::Cache, b"b");
+        p.queued[1].req_id = p.queued[0].req_id;
+        assert_eq!(p.finish().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let mut p = c.pipeline();
+        p.get(Class::Cache, b"c");
+        assert_eq!(p.finish().unwrap()[0].status, Status::ErrWrongShard);
+        assert_eq!(
+            c.get(Class::Cache, b"d").unwrap(),
+            Err(Status::ErrWrongShard)
+        );
+        assert_eq!(f.seen.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn review_timeout_unblocks_large_writer() {
+        let (mut c, _idle_peer) = review_pair();
+        let mut p = c.pipeline();
+        let value = vec![0; emberkv_hash::VAL_MAX];
+        for _ in 0..2048 {
+            p.put(Class::Durable, b"k", &value, 0);
+        }
+        let kind = p.finish().unwrap_err().kind();
+        assert!(matches!(
+            kind,
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(
+            c.get(Class::Cache, b"k").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn unsolicited_frame_after_batch_end_errors_and_poisons() {
+        // Case 1: frame arrives while idle between two single calls.
+        let (mut c, mut peer) = review_pair();
+        let req_id = c.conns[0].next_req_id;
+        peer.write_all(&review_reply(req_id)).unwrap();
+        assert_eq!(
+            c.get(Class::Cache, b"first").unwrap(),
+            Ok(Some(b"first".to_vec()))
+        );
+        // Peer sends an unsolicited reply using the id a sequential client would pick next.
+        let next_guess = req_id.wrapping_add(1);
+        peer.write_all(&review_reply(next_guess)).unwrap();
+        let err = c.get(Class::Cache, b"second").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            c.get(Class::Cache, b"third").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        // Case 2: even if a frame races past the idle peek, next_req_id moved off the guess.
+        let (mut c, mut peer) = review_pair();
+        let req_id = c.conns[0].next_req_id;
+        peer.write_all(&review_reply(req_id)).unwrap();
+        assert_eq!(
+            c.get(Class::Cache, b"first").unwrap(),
+            Ok(Some(b"first".to_vec()))
+        );
+        assert_ne!(c.conns[0].next_req_id, req_id);
+        assert_ne!(c.conns[0].next_req_id, req_id.wrapping_add(1));
+
+        // Case 3: trailing bytes already in rbuf at end of a single call poison the connection.
+        let (mut c, mut peer) = review_pair();
+        let req_id = c.conns[0].next_req_id;
+        peer.write_all(&[review_reply(req_id), review_reply(req_id + 1)].concat())
+            .unwrap();
+        assert_eq!(
+            c.get(Class::Cache, b"first").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            c.get(Class::Cache, b"second").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        // Case 4: unsolicited frame waiting before a pipeline batch fails upfront without writing.
+        let (mut c, mut peer) = review_pair();
+        let req_id = c.conns[0].next_req_id;
+        peer.write_all(&review_reply(req_id)).unwrap();
+        assert!(c.get(Class::Cache, b"first").is_ok());
+        peer.write_all(&review_reply(c.conns[0].next_req_id))
+            .unwrap();
+        let mut p = c.pipeline();
+        p.get(Class::Cache, b"second");
+        assert_eq!(p.finish().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            c.get(Class::Cache, b"third").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn pipeline_writer_spawn_failure_returns_io_error_and_poisons() {
+        fn failing_spawn<'scope, 'env>(
+            _scope: &'scope thread::Scope<'scope, 'env>,
+            _writer_stream: TcpStream,
+            _out: &'env [u8],
+        ) -> io::Result<thread::ScopedJoinHandle<'scope, io::Result<()>>> {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "injected writer thread spawn failure",
+            ))
+        }
+
+        let (mut c, _peer) = review_pair();
+        let out = vec![0u8; DIRECT_WRITE_MAX + 1];
+        let mut waiting = BTreeMap::new();
+        waiting.insert(1, 0);
+        let mut replies = vec![None];
+        let err = c.conns[0]
+            .guarded(|conn| {
+                conn.send_and_recv_with(&out, &mut waiting, &mut replies, failing_spawn)
+            })
+            .expect_err("spawn failure must return io::Error");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            c.get(Class::Cache, b"after").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
         );
     }
 }

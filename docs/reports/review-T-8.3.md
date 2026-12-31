@@ -58,3 +58,13 @@ Each change was isolated to client lib.rs, tested and restored. Entries 12–13 
 
 - Real multi-shard integration awaits T-8.2 per the draft contract. STATE lists stage 4 as open.
 - No workspace check.sh, simulator, io_uring or stage gates were run. The client tests use loopback TCP. Reconnect was reviewed by code path. No live topology change, thread exhaustion or full u32 ID cycle was exercised.
+
+## Resolution
+
+Fixes by gemini-helium-high, diff read by the coordinator. All five findings are fixed in the commit that adds this section.
+
+1. BLOCKER, unrequested frames: a connection with leftover or idle-time bytes fails with `InvalidData` and is not used again, and the next request id is no longer predictable. Cost: one `peek` and two mode changes before each request or batch.
+2. `HELLO`: non-zero reserved bytes and a `key_max` or `val_max` other than ours are refused.
+3. Routing tests assert which shard was refused.
+4. The fake cluster closes its streams when dropped.
+5. A writer thread that cannot start is an `io::Error`, not a panic. Tested with an injected spawner, not with real thread exhaustion.

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -107,12 +107,24 @@ enum ShardMode {
     CloseAfter(usize),
 }
 
+struct StreamGuard {
+    streams: Arc<Mutex<BTreeMap<usize, TcpStream>>>,
+    id: usize,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.streams.lock().expect("streams lock").remove(&self.id);
+    }
+}
+
 struct FakeShard {
     hello_count: Arc<AtomicUsize>,
     wrong_shard_count: Arc<AtomicUsize>,
     routed_count: Arc<AtomicUsize>,
     store: Arc<Mutex<BTreeMap<Vec<u8>, Vec<u8>>>>,
     stop: Arc<AtomicBool>,
+    active_streams: Arc<Mutex<BTreeMap<usize, TcpStream>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -146,11 +158,13 @@ impl FakeCluster {
             let routed_count = Arc::new(AtomicUsize::new(0));
             let store = Arc::new(Mutex::new(BTreeMap::new()));
             let stop = Arc::new(AtomicBool::new(false));
+            let active_streams = Arc::new(Mutex::new(BTreeMap::new()));
             let hc = Arc::clone(&hello_count);
             let wc = Arc::clone(&wrong_shard_count);
             let rc = Arc::clone(&routed_count);
             let st = Arc::clone(&store);
             let sf = Arc::clone(&stop);
+            let streams = Arc::clone(&active_streams);
             listener.set_nonblocking(false).expect("blocking");
             let handle = thread::spawn(move || {
                 serve_shard(
@@ -165,6 +179,7 @@ impl FakeCluster {
                     rc,
                     st,
                     sf,
+                    streams,
                 );
             });
             shards.push(FakeShard {
@@ -173,6 +188,7 @@ impl FakeCluster {
                 routed_count,
                 store,
                 stop,
+                active_streams,
                 handle: Some(handle),
             });
         }
@@ -184,11 +200,15 @@ impl Drop for FakeCluster {
     fn drop(&mut self) {
         for s in &mut self.shards {
             s.stop.store(true, Ordering::SeqCst);
+            for stream in s.active_streams.lock().expect("streams lock").values() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
         }
         // Wake each blocking accept if it has not seen a connection yet.
         for i in 0..self.shards.len() {
             let port = self.base + u16::try_from(i).expect("idx fits u16");
-            let _ = TcpStream::connect(("127.0.0.1", port));
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
         }
         for s in &mut self.shards {
             if let Some(h) = s.handle.take() {
@@ -211,27 +231,46 @@ fn serve_shard(
     routed_count: Arc<AtomicUsize>,
     store: Arc<Mutex<BTreeMap<Vec<u8>, Vec<u8>>>>,
     stop: Arc<AtomicBool>,
+    active_streams: Arc<Mutex<BTreeMap<usize, TcpStream>>>,
 ) {
     let mut workers = Vec::new();
+    let mut next_id = 0usize;
     for stream in listener.incoming() {
         if stop.load(Ordering::SeqCst) {
             break;
         }
         let Ok(mut s) = stream else { break };
         let _ = s.set_nodelay(true);
+        let stream_guard = s.try_clone().ok().map(|dup| {
+            let id = next_id;
+            next_id += 1;
+            active_streams.lock().expect("streams lock").insert(id, dup);
+            StreamGuard {
+                streams: Arc::clone(&active_streams),
+                id,
+            }
+        });
         let hello = hello.clone();
         let hc = Arc::clone(&hello_count);
         let wc = Arc::clone(&wrong_shard_count);
         let rc = Arc::clone(&routed_count);
         let st = Arc::clone(&store);
+        let worker_stop = Arc::clone(&stop);
         let h = thread::spawn(move || {
+            let _stream_guard = stream_guard;
             let mut buf = Vec::new();
             let mut chunk = [0u8; 64 * 1024];
             let mut out = Vec::new();
             let mut held: Vec<ResponseFrame> = Vec::new();
             let mut cmds_seen = 0usize;
             loop {
+                if worker_stop.load(Ordering::SeqCst) {
+                    return;
+                }
                 while let Parsed::Frame { frame, consumed } = parse_request(&buf) {
+                    if worker_stop.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let req = frame.expect("well-formed request");
                     let mut resp = ResponseFrame {
                         status: Status::Ok,
@@ -333,6 +372,9 @@ fn serve_shard(
         });
         workers.push(h);
     }
+    for stream in active_streams.lock().expect("streams lock").values() {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
     for w in workers {
         let _ = w.join();
     }
@@ -412,6 +454,7 @@ fn connect_refuses_disagreeing_hash_seed() {
         .err()
         .expect("must refuse disagreeing hash_seed");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    assert!(err.to_string().contains("shard 2"), "{err}");
     assert!(err.to_string().contains("hash_seed"), "{err}");
 }
 
@@ -430,7 +473,7 @@ fn connect_refuses_mismatched_shard_id() {
         .err()
         .expect("must refuse mismatched shard_id");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
-    assert!(err.to_string().contains("shard"), "{err}");
+    assert!(err.to_string().contains("shard 1"), "{err}");
 
     // Base port claims to be shard 1.
     let hellos = vec![HelloSpec::normal(1, 2, seed), HelloSpec::normal(1, 2, seed)];
@@ -440,6 +483,8 @@ fn connect_refuses_mismatched_shard_id() {
         .err()
         .expect("must refuse base shard_id != 0");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    assert!(err.to_string().contains("base port"), "{err}");
+    assert!(err.to_string().contains("shard 1"), "{err}");
 }
 
 #[test]
@@ -860,4 +905,47 @@ fn pipeline_broken_shard_refuses_batch_without_touching_healthy_shards() {
 
     // Shard 0 alone still works accurately.
     assert_eq!(client.get(Class::Cache, &k0).expect("k0"), Ok(Some(k0)));
+}
+
+#[test]
+fn fake_cluster_drop_unblocks_blocked_worker() {
+    let cluster = FakeCluster::start(1, 0x1234, ShardMode::Normal { echo_miss: true });
+    let mut s = TcpStream::connect(("127.0.0.1", cluster.base)).expect("connect");
+    let mut out = Vec::new();
+    let val = vec![0xAB; VAL_MAX];
+    for i in 0..2048u32 {
+        encode_request(
+            &RequestFrame {
+                opcode: Opcode::Put,
+                class: Class::Cache,
+                req_id: i + 1,
+                ttl_s: 0,
+                key: b"k".to_vec(),
+                value: val.clone(),
+            },
+            &mut out,
+        );
+    }
+    // Fill the server's send buffer by writing while never reading.
+    s.set_nonblocking(true).expect("nonblocking");
+    let mut written = 0usize;
+    while written < out.len() {
+        match s.write(&out[written..]) {
+            Ok(0) => break,
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+    // Give the worker a moment to block inside write_all while `s` is never read.
+    thread::sleep(Duration::from_millis(100));
+    let (tx, rx) = mpsc::channel();
+    let dropper = thread::spawn(move || {
+        drop(cluster);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("FakeCluster::drop hung while worker was blocked writing");
+    dropper.join().expect("dropper joined");
+    drop(s);
 }
