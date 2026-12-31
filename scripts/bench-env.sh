@@ -527,7 +527,11 @@ collect_target() {
             if [[ -z "$fm_line" && -n "$TGT_DEVICE" ]]; then
                 # bench-run.sh mounts /proc/<pid>/fd/<n>, so -S cannot match
                 # the device name; match its major:minor number instead.
-                local name="${TARGET_DEVICE##*/}" dev_file="" majmin=""
+                # A by-id or by-path link must be followed to the kernel name.
+                local name="" dev_file="" majmin=""
+                name="$(readlink -e -- "$TARGET_DEVICE" 2>/dev/null || true)"
+                name="${name:-$TARGET_DEVICE}"
+                name="${name##*/}"
                 dev_file="$SYS_ROOT/block/$TGT_DEVICE/dev"
                 [[ "$name" == "$TGT_DEVICE" ]] || dev_file="$SYS_ROOT/block/$TGT_DEVICE/$name/dev"
                 majmin="$(read_first_line "$dev_file")"

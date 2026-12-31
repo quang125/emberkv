@@ -67,6 +67,233 @@ readonly SAFE_BIN=/usr/bin SAFE_SBIN=/usr/sbin
 readonly LIVE_PROC_ROOT=/proc LIVE_SYS_ROOT=/sys
 readonly PROC_ROOT="$LIVE_PROC_ROOT" SYS_ROOT="$LIVE_SYS_ROOT"
 
+# --- Stopping the workload: who may be signalled, and why it is one of ours ---
+#
+# This script runs as root and sends no signal at all. Each run has a supervisor
+# (below) that the script asks to stop by closing a pipe; the pipe also closes if
+# the script itself dies. Only the supervisor signals, and only:
+#   1. the members of the workload's cgroup, first. Each is opened as a pidfd,
+#      its start time (/proc/<pid>/stat) and its membership are checked again,
+#      and the signal goes through the pidfd, so it cannot reach a process that
+#      later got the same id;
+#   2. the worker and its process group. The worker is the supervisor's child and
+#      stays unreaped until after the last signal, so the kernel cannot give its
+#      id, which is also the group and session id, to anybody else.
+# Zombies count as stopped. What remains: a process that left both the group and
+# the cgroup is reported (the supervisor is a subreaper, so it sees it) and left
+# running, never hunted; whatever somebody else moves into the benchmark cgroup
+# is treated as workload; SIGKILL of the supervisor itself runs no cleanup.
+readonly SUPERVISOR_PY='# workload-supervisor
+import ctypes, os, select, signal, sys, time
+
+join, report, prefix, unit, status = sys.argv[1:6]
+term_tenths, kill_tenths, controller = (int(a) for a in sys.argv[6:9])
+command = sys.argv[9:]
+me = os.getpid()
+worker = 0
+
+
+def say(text):
+    try:
+        print("bench-run: " + text, file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
+def finish(state, code):
+    with open(status, "w") as out:
+        out.write(state + "\n")
+    os._exit(code)
+
+
+def stat(pid):
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as source:
+            fields = source.read().rsplit(b")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return fields[0].decode(), int(fields[1]), int(fields[2]), fields[19]
+
+
+def running(pid):
+    info = stat(pid)
+    return info is not None and info[0] not in "ZX"
+
+
+def processes():
+    return [int(name) for name in os.listdir("/proc") if name.isdigit()]
+
+
+def cgroup():
+    if join:
+        return join
+    try:
+        with open(report) as source:
+            path = source.readline().rstrip("\n")
+    except FileNotFoundError:
+        return ""
+    # Only the scope that this invocation created, whatever the file says.
+    if path.startswith(prefix) and "/../" not in path and os.path.basename(path) == unit + ".scope":
+        return path
+    return ""
+
+
+def members():
+    directory = cgroup()
+    if not directory or not os.path.isdir(directory):
+        return []
+    try:
+        with open(directory + "/cgroup.procs") as source:
+            return [int(line) for line in source.read().split()]
+    except OSError:
+        if os.path.isdir(directory):
+            raise
+        return []
+
+
+def alive():
+    found = set(members())
+    found.add(worker)
+    for pid in processes():
+        info = stat(pid)
+        if info is not None and info[2] == worker:
+            found.add(pid)
+    return [pid for pid in found if pid > 0 and pid != me and running(pid)]
+
+
+def signal_member(pid, number):
+    if pid <= 1 or pid in (me, controller):
+        return
+    before = stat(pid)
+    if before is None:
+        return
+    try:
+        handle = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        after = stat(pid)
+        if after is not None and after[3] == before[3] and pid in members():
+            signal.pidfd_send_signal(handle, number)
+    except ProcessLookupError:
+        pass
+    finally:
+        os.close(handle)
+
+
+def signal_all(number):
+    directory = cgroup()
+    if number == signal.SIGKILL and directory and os.path.exists(directory + "/cgroup.kill"):
+        try:
+            with open(directory + "/cgroup.kill", "w") as out:
+                out.write("1\n")
+        except OSError:
+            pass
+    for pid in members():
+        signal_member(pid, number)
+    # Safe: the worker is not reaped yet.
+    for send in (os.killpg, os.kill):
+        try:
+            send(worker, number)
+        except ProcessLookupError:
+            pass
+
+
+# Reap adopted orphans as they exit, so that the workload sees them go. The
+# worker is only looked at, never reaped here.
+def reap_orphans():
+    while True:
+        try:
+            info = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return
+        if info is None or info.si_pid == worker:
+            return
+        os.waitpid(info.si_pid, 0)
+
+
+def stopped_within(tenths):
+    for _ in range(tenths):
+        reap_orphans()
+        if not alive():
+            return True
+        time.sleep(0.1)
+    return not alive()
+
+
+quiet = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGPIPE)
+for number in quiet:
+    signal.signal(number, signal.SIG_IGN)
+libc = ctypes.CDLL(None, use_errno=True)
+if (libc.prctl(36, 1, 0, 0, 0) != 0 or not hasattr(os, "pidfd_open")
+        or not hasattr(signal, "pidfd_send_signal")):
+    say("error: the workload supervisor needs child subreapers and pidfds")
+    finish("stopped", 126)
+os.setsid()
+wake_read, wake_write = os.pipe()
+os.set_blocking(wake_write, False)
+signal.signal(signal.SIGCHLD, lambda number, frame: None)
+signal.set_wakeup_fd(wake_write, warn_on_full_buffer=False)
+try:
+    worker = os.fork()
+except OSError as error:
+    say("error: cannot start the workload: %s" % error)
+    finish("stopped", 126)
+if worker == 0:
+    try:
+        signal.set_wakeup_fd(-1)
+        for number in quiet + (signal.SIGCHLD, signal.SIGXFSZ):
+            signal.signal(number, signal.SIG_DFL)
+        os.setsid()
+        os.dup2(os.open("/dev/null", os.O_RDONLY), 0)
+        if join:
+            with open(join + "/cgroup.procs", "w") as out:
+                out.write("%d\n" % os.getpid())
+        os.execv(command[0], command)
+    except BaseException as error:
+        say("error: cannot start the workload: %s" % error)
+    os._exit(126)
+
+try:
+    # Run until the worker ends or the controller asks to stop (or is gone).
+    while True:
+        reap_orphans()
+        if not running(worker):
+            break
+        ready = select.select([0, wake_read], [], [])[0]
+        if wake_read in ready:
+            os.read(wake_read, 4096)
+        if 0 in ready:
+            break
+    if alive():
+        say("stopping workload processes that are still running")
+        signal_all(signal.SIGTERM)
+        if not stopped_within(term_tenths):
+            signal_all(signal.SIGKILL)
+            if not stopped_within(kill_tenths):
+                say("error: cannot confirm that the workload stopped (process group %d)" % worker)
+                finish("unconfirmed", 125)
+    reap_orphans()
+    escaped = []
+    for pid in processes():
+        info = stat(pid)
+        if pid != worker and info is not None and info[1] == me and info[0] not in "ZX":
+            escaped.append(pid)
+    for pid in escaped:
+        say("error: process %d is still running outside the workload process group "
+            "and cgroup; it was not signalled" % pid)
+    code = os.waitstatus_to_exitcode(os.waitpid(worker, 0)[1])
+except Exception as error:
+    say("error: cannot confirm that the workload stopped: %s" % error)
+    try:
+        # The worker is still unreaped, so its group id is still ours.
+        os.killpg(worker, signal.SIGKILL)
+    except OSError:
+        pass
+    finish("unconfirmed", 125)
+finish("escaped" if escaped else "stopped", code if code >= 0 else 128 - code)
+'
+
 # --- Defaults for CLI arguments ---
 RUN_NAME=""
 DRIVE=""
@@ -100,13 +327,15 @@ MAIN_PID="$$"
 INITIAL_SIGNATURES=""
 OWN_EXT4_UUID=""
 MOUNT_PENDING=0
-# The workload of the current run: the leader of its process group, its cgroup.
-WORKLOAD_PGID=""
+# The supervisor of the current run and the pipe that asks it to stop.
+SUPERVISOR_PID=""
+CONTROL_FD=""
+CONTROL_READ_FD=""
+PREVIOUS_BACKGROUND=""
 WORKLOAD_LAUNCHING=0
-WORKLOAD_CGROUP=""
 WORKLOAD_CGROUP_FILE=""
+WORKLOAD_STATUS_FILE=""
 WORKLOAD_UNIT=""
-WORKLOAD_MEMBERS=()
 
 usage() {
     cat <<EOF
@@ -265,18 +494,22 @@ read_sectors_written() {
         echo "bench-run: error: cannot read $stat_file" >&2
         return 1
     fi
-    local val
-    val="$(awk '
-        NR != 1 || NF < 11 { exit 1 }
-        {
-            for (i = 1; i <= NF; i++) if ($i !~ /^[0-9]+$/) exit 1
-            sectors = $7
-        }
-        END { if (sectors == "") exit 1; print sectors }
-    ' "$stat_file")" || {
+    local val="" field
+    local lines=() fields=()
+    mapfile -t lines <"$stat_file" || lines=()
+    if ((${#lines[@]} == 1)); then
+        IFS=$' \t' read -r -a fields <<<"${lines[0]}"
+        if ((${#fields[@]} >= 11)); then
+            val="${fields[6]}"
+            for field in "${fields[@]}"; do
+                [[ "$field" =~ ^[0-9]+$ ]] || val=""
+            done
+        fi
+    fi
+    if [[ -z "$val" ]]; then
         echo "bench-run: error: malformed stat file $stat_file" >&2
         return 1
-    }
+    fi
     if [[ ! "$val" =~ ^[0-9]+$ ]]; then
         echo "bench-run: error: non-integer sectors_written in $stat_file: $val" >&2
         return 1
@@ -750,10 +983,11 @@ check_wipe_safety() {
     check_wipe_identity
 }
 
-# Set SIGNATURES to one "TYPE OFFSET [UUID]" line per on-disk signature of the
-# opened device. Any doubt about the probe refuses. Never call in a subshell.
+# Set SIGNATURES to one "TYPE OFFSET UUID" line ("-" for no UUID) per on-disk
+# signature of the opened device; wipefs pads its columns, so the text is never
+# compared as printed. Any doubt about the probe refuses. Never call in a subshell.
 probe_signatures() {
-    local out line
+    local out line type offset uuid extra
     clean_exec "$SAFE_BIN/python3" -I -S -c "$READ_CHECK_PY" "$WIPE_FD_PATH" </dev/null >/dev/null 2>&1 ||
         wipe_refusal "signature probe failed: cannot read both ends of the device"
     out="$(clean_exec "$SAFE_SBIN/wipefs" --no-act --noheadings --output TYPE,OFFSET,UUID -- "$WIPE_FD_PATH" </dev/null 2>&1)" ||
@@ -761,19 +995,58 @@ probe_signatures() {
     SIGNATURES=""
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
-        [[ "$line" =~ ^[A-Za-z0-9_.+-]+[[:space:]]+0x[0-9a-f]+([[:space:]]+[0-9A-Za-z-]+)?[[:space:]]*$ ]] ||
+        type="" offset="" uuid="" extra=""
+        IFS=$' \t' read -r type offset uuid extra <<<"$line"
+        [[ "$type" =~ ^[A-Za-z0-9_.+-]+$ && "$offset" =~ ^0x[0-9a-f]+$ &&
+           "$uuid" =~ ^[0-9A-Za-z-]*$ && -z "$extra" ]] ||
             wipe_refusal "signature probe failed: unexpected output: $line"
-        SIGNATURES+="$line"$'\n'
+        SIGNATURES+="$type $offset ${uuid:--}"$'\n'
     done <<<"$out"
+}
+
+# Set NAME_LIST to the distinct arguments, comma separated, in C order. Builtins
+# only: nothing found on PATH may take part in a decision about wiping.
+set_name_list() {
+    local name other placed
+    local sorted=() next=()
+    for name in "$@"; do
+        [[ -n "$name" ]] || continue
+        next=()
+        placed=0
+        for other in "${sorted[@]}"; do
+            if ((!placed)) && [[ "$name" == "$other" ]]; then
+                placed=1
+            elif ((!placed)) && [[ "$name" < "$other" ]]; then
+                next+=("$name")
+                placed=1
+            fi
+            next+=("$other")
+        done
+        ((placed)) || next+=("$name")
+        sorted=("${next[@]}")
+    done
+    local IFS=,
+    NAME_LIST="${sorted[*]}"
 }
 
 # First probe of the invocation: the device must be blank, or
 # --erase-signature must name exactly the signature types that were found.
 authorize_signatures() {
-    local found wanted
+    local found wanted line type
+    local types=() names=()
     probe_signatures
-    found="$(awk 'NF { print $1 }' <<<"$SIGNATURES" | sort -u | paste -sd, -)"
-    wanted="$(tr ',' '\n' <<<"$ERASE_SIGNATURE" | awk 'NF' | sort -u | paste -sd, -)"
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        IFS=$' \t' read -r type _ <<<"$line"
+        types+=("$type")
+    done <<<"$SIGNATURES"
+    set_name_list "${types[@]}"
+    found="$NAME_LIST"
+    IFS=, read -r -a names <<<"$ERASE_SIGNATURE"
+    set_name_list "${names[@]}"
+    wanted="$NAME_LIST"
+    [[ -z "$SIGNATURES" || -n "$found" ]] ||
+        wipe_refusal "signature probe failed: cannot name the signatures found"
     if [[ -z "$found" ]]; then
         [[ -z "$wanted" ]] ||
             wipe_refusal "--erase-signature $ERASE_SIGNATURE was given but no signature was found"
@@ -805,7 +1078,7 @@ record_own_filesystem() {
     local type uuid extra
     probe_signatures
     read -r type _ uuid extra <<<"$SIGNATURES"
-    [[ "$type" == ext4 && -n "$uuid" && -z "$extra" && "${SIGNATURES%$'\n'}" != *$'\n'* ]] ||
+    [[ "$type" == ext4 && -n "$uuid" && "$uuid" != - && -z "$extra" && "${SIGNATURES%$'\n'}" != *$'\n'* ]] ||
         wipe_refusal "cannot identify the file system created by mkfs.ext4"
     OWN_EXT4_UUID="$uuid"
 }
@@ -962,18 +1235,56 @@ prepare_cgroup_dir_for_run() {
 
 # Hold one cgroup for load, all warm-up windows, and measurement. Destroying
 # the scope between phases can reparent the cache charges before measurement.
+# Becomes the supervisor, which starts the worker in the cgroup.
 run_in_cgroup() {
-    local script="$1" run_idx="$2"
+    local script="$1" run_idx="$2" join=""
     local args=("$run_idx" "$OUT_DIR" "$SYS_ROOT" "$PROC_ROOT" "$DRIVE_NAME"
         "$LOAD_CMD" "$WARMUP_CMD" "$MEASURE_CMD" "$WARMUP_MAX_WINDOWS" "$MEM_LIMIT_BYTES"
         "$CGROUP_DIR" "$SAFE_BIN" "${MOUNT_PATH:-}" "$WORKLOAD_UNIT")
+    local command=(/bin/bash -peuo pipefail -c "$script" bench-run-worker "${args[@]}")
     if [[ "$CGROUP_MODE" == systemd ]]; then
-        exec "$SAFE_BIN/setsid" "$SAFE_BIN/systemd-run" --scope -p "MemoryMax=$MEM_LIMIT_BYTES" -p "MemorySwapMax=0" \
-            "--unit=$WORKLOAD_UNIT" -- /bin/bash -peuo pipefail -c "$script" bench-run-worker "${args[@]}"
+        command=("$SAFE_BIN/systemd-run" --scope -p "MemoryMax=$MEM_LIMIT_BYTES" -p "MemorySwapMax=0"
+            "--unit=$WORKLOAD_UNIT" -- "${command[@]}")
     else
-        printf '%s\n' "$BASHPID" >"$CGROUP_DIR/cgroup.procs" || die "cannot enter cgroup"
-        exec "$SAFE_BIN/setsid" /bin/bash -peuo pipefail -c "$script" bench-run-worker "${args[@]}"
+        join="$CGROUP_DIR"
     fi
+    exec "$SAFE_BIN/python3" -I -S -c "$SUPERVISOR_PY" "$join" "$WORKLOAD_CGROUP_FILE" \
+        "$SYS_ROOT/fs/cgroup/" "$WORKLOAD_UNIT" "$WORKLOAD_STATUS_FILE" \
+        "$STOP_TERM_TENTHS" "$STOP_KILL_TENTHS" "$MAIN_PID" "${command[@]}"
+}
+
+# Keep the wipe descriptor in the controller, outside arbitrary workload commands.
+launch_supervisor() {
+    (
+        trap '' INT TERM HUP PIPE
+        exec {CONTROL_FD}>&-
+        if [[ -n "$WIPE_DEV" ]]; then exec {WIPE_FD}<&-; fi
+        run_in_cgroup "$1" "$2"
+    ) <&"$CONTROL_READ_FD" &
+}
+
+# "$!" names the supervisor only if a fork really happened for it.
+adopt_supervisor() {
+    [[ -n "${!:-}" && "${!:-}" != "$PREVIOUS_BACKGROUND" ]] || return 1
+    SUPERVISOR_PID="$!"
+    WORKLOAD_LAUNCHING=0
+}
+
+start_workload() {
+    local fifo="$OUT_DIR/.control.$MAIN_PID" both
+    "$SAFE_BIN/rm" -f -- "$fifo" "$WORKLOAD_STATUS_FILE" "$WORKLOAD_CGROUP_FILE"
+    [[ ! -e "$WORKLOAD_STATUS_FILE" ]] || die "cannot remove $WORKLOAD_STATUS_FILE"
+    "$SAFE_BIN/mkfifo" -m 600 -- "$fifo" || die "cannot create the control pipe in $OUT_DIR"
+    exec {both}<>"$fifo"
+    exec {CONTROL_READ_FD}<"$fifo"
+    exec {CONTROL_FD}>"$fifo"
+    exec {both}>&-
+    "$SAFE_BIN/rm" -f -- "$fifo"
+    PREVIOUS_BACKGROUND="${!:-}"
+    WORKLOAD_LAUNCHING=1
+    launch_supervisor "$1" "$2"
+    adopt_supervisor || die "could not start the workload supervisor"
+    exec {CONTROL_READ_FD}<&-
 }
 
 check_cgroup() {
@@ -1038,12 +1349,7 @@ flush_drive_writes() {
 }
 
 run_worker_cmd() {
-    /bin/bash -c "$1" &
-    WORKER_CHILD=$!
-    local rc=0
-    wait "$WORKER_CHILD" || rc=$?
-    WORKER_CHILD=""
-    return "$rc"
+    /bin/bash -c "$1"
 }
 
 run_workload() {
@@ -1220,87 +1526,46 @@ unmount_prepared() {
     PREPARED_MOUNT_ID=""
 }
 
-# In systemd mode the worker reports the scope. Only ever signal the scope that
-# this invocation created, whatever the report file says.
-find_workload_cgroup() {
-    local path
-    [[ -z "$WORKLOAD_CGROUP" && -f "$WORKLOAD_CGROUP_FILE" ]] || return 0
-    IFS= read -r path <"$WORKLOAD_CGROUP_FILE" || return 0
-    if [[ "$path" == "$SYS_ROOT/fs/cgroup/"* && "$path" != *"/../"* && "${path##*/}" == "$WORKLOAD_UNIT.scope" ]]; then
-        WORKLOAD_CGROUP="$path"
-    fi
-}
-
-process_is_running() {
+supervisor_is_running() {
     local line
-    { IFS= read -r line <"/proc/$1/stat"; } 2>/dev/null || return 1
+    { IFS= read -r line <"/proc/$SUPERVISOR_PID/stat"; } 2>/dev/null || return 1
     [[ "${line##*) }" != [ZX]' '* ]]
 }
 
-# True only when the process group and the cgroup are both known to be empty.
-workload_stopped() {
-    local pid
-    WORKLOAD_MEMBERS=()
-    if [[ -n "$WORKLOAD_CGROUP" && -d "$WORKLOAD_CGROUP" ]]; then
-        { mapfile -t WORKLOAD_MEMBERS <"$WORKLOAD_CGROUP/cgroup.procs"; } 2>/dev/null ||
-            [[ ! -d "$WORKLOAD_CGROUP" ]] || return 1
+# Ask the supervisor to stop the workload and require its confirmation. Its own
+# limits bound the wait; this one only covers a supervisor that hangs.
+stop_workload() {
+    local tenths state=""
+    if ((WORKLOAD_LAUNCHING)); then
+        adopt_supervisor || true
+        WORKLOAD_LAUNCHING=0
     fi
-    ! kill -0 -- "-$WORKLOAD_PGID" 2>/dev/null || return 1
-    ! kill -0 "$WORKLOAD_PGID" 2>/dev/null || return 1
-    for pid in "${WORKLOAD_MEMBERS[@]}"; do
-        ! process_is_running "$pid" || return 1
-    done
-}
-
-# The leader's own PID covers the moment before setsid has made its group.
-signal_workload() {
-    local sig="$1" pid
-    kill "-$sig" -- "-$WORKLOAD_PGID" 2>/dev/null || true
-    kill "-$sig" "$WORKLOAD_PGID" 2>/dev/null || true
-    for pid in "${WORKLOAD_MEMBERS[@]}"; do
-        [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != 1 && "$pid" != "$$" && "$pid" != "$BASHPID" ]] || continue
-        kill "-$sig" "$pid" 2>/dev/null || true
-    done
-}
-
-wait_workload() {
-    local tenths
-    for ((tenths = 0; tenths < $1; tenths++)); do
-        ! workload_stopped || return 0
+    if [[ -n "$CONTROL_FD" ]]; then
+        exec {CONTROL_FD}>&-
+        CONTROL_FD=""
+    fi
+    [[ -n "$SUPERVISOR_PID" ]] || return 0
+    for ((tenths = 0; tenths < 2 * (STOP_TERM_TENTHS + STOP_KILL_TENTHS) + 100; tenths++)); do
+        [[ ! -s "$WORKLOAD_STATUS_FILE" ]] || break
+        supervisor_is_running || break
         "$SAFE_BIN/sleep" 0.1
     done
-    workload_stopped
-}
-
-# Stop every process of the current run: its process group, and the members of
-# its cgroup (which also catches processes that left the group).
-stop_workload() {
-    [[ -n "$WORKLOAD_PGID" ]] || return 0
-    find_workload_cgroup
-    if ! workload_stopped; then
-        echo "bench-run: stopping workload processes that are still running" >&2
-        signal_workload TERM
-        if ! wait_workload "$STOP_TERM_TENTHS"; then
-            if [[ -n "$WORKLOAD_CGROUP" && -w "$WORKLOAD_CGROUP/cgroup.kill" ]]; then
-                printf '1\n' >"$WORKLOAD_CGROUP/cgroup.kill" 2>/dev/null || true
-            fi
-            signal_workload KILL
-            if ! wait_workload "$STOP_KILL_TENTHS"; then
-                echo "bench-run: error: cannot confirm that the workload stopped (process group $WORKLOAD_PGID)" >&2
-                return 1
-            fi
-        fi
+    if [[ -s "$WORKLOAD_STATUS_FILE" ]]; then
+        IFS= read -r state <"$WORKLOAD_STATUS_FILE" || state=""
     fi
-    WORKLOAD_PGID=""
-    WORKLOAD_CGROUP=""
+    SUPERVISOR_PID=""
+    case "$state" in
+        stopped) return 0 ;;
+        escaped)
+            echo "bench-run: error: processes of the workload were left running" >&2 ;;
+        *)
+            echo "bench-run: error: the supervisor did not confirm that the workload stopped" >&2 ;;
+    esac
+    return 1
 }
 
 cleanup_state() {
     local failed=0
-    if ((WORKLOAD_LAUNCHING)); then
-        WORKLOAD_PGID="${!:-}"
-        WORKLOAD_LAUNCHING=0
-    fi
     stop_workload || failed=1
     if ((MOUNT_PENDING)) && [[ -z "$PREPARED_MOUNT_ID" ]]; then
         recover_pending_mount || failed=1
@@ -1633,14 +1898,6 @@ OUT_DIR="$2" SYS_ROOT="$3" PROC_ROOT="$4" DRIVE_NAME="$5"
 LOAD_CMD="$6" WARMUP_CMD="$7" MEASURE_CMD="$8" WARMUP_MAX_WINDOWS="$9"
 MEM_LIMIT_BYTES="${10}" CGROUP_DIR="${11}" SAFE_BIN="${12}" MOUNT_PATH="${13}"
 WORKLOAD_UNIT="${14}"
-WORKER_CHILD=""
-worker_stop() {
-    if [[ -n "$WORKER_CHILD" ]]; then
-        kill -TERM "$WORKER_CHILD" 2>/dev/null || true
-    fi
-    exit 143
-}
-trap worker_stop INT TERM
 run_workload "$1"
 WORKER
     )"
@@ -1655,21 +1912,12 @@ WORKER
         local metrics_file="$OUT_DIR/run-${i}-metrics"
         rm -f -- "$error_file" "$metrics_file"
         WORKLOAD_UNIT="bench-run-$MAIN_PID-$i"
-        WORKLOAD_CGROUP=""
-        [[ "$CGROUP_MODE" != dir ]] || WORKLOAD_CGROUP="$CGROUP_DIR"
         WORKLOAD_CGROUP_FILE="$OUT_DIR/run-${i}-cgroup"
-        rm -f -- "$WORKLOAD_CGROUP_FILE"
-        # Keep the wipe descriptor in the controller, outside arbitrary workload commands.
-        WORKLOAD_LAUNCHING=1
-        (
-            if [[ -n "$WIPE_DEV" ]]; then exec {WIPE_FD}<&-; fi
-            run_in_cgroup "$worker" "$i"
-        ) &
-        WORKLOAD_PGID=$!
-        WORKLOAD_LAUNCHING=0
+        WORKLOAD_STATUS_FILE="$OUT_DIR/run-${i}-stopped"
+        start_workload "$worker" "$i"
         run_rc=0
-        wait "$WORKLOAD_PGID" || run_rc=$?
-        stop_workload || die "run $i: workload processes are still running"
+        wait "$SUPERVISOR_PID" || run_rc=$?
+        stop_workload || die "run $i: the workload was not completely stopped"
         if ((run_rc != 0)); then
             if [[ -f "$error_file" ]]; then
                 read -r w sec_before sec_after <"$error_file" || die "cannot read counter error"

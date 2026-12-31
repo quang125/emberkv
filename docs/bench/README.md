@@ -112,6 +112,8 @@ tiering, Aerospike) are not included in this set.
      Whatever is still running when a run ends, fails or is interrupted is
      stopped by `bench-run.sh` (process group and cgroup: `SIGTERM`, then
      `SIGKILL` after 10 s). This is a safety net, not a clean server shutdown.
+     A process that left both the group and the cgroup is reported, not
+     signalled, and the run fails.
 9. **Durability parity (T-9.3 item 4).** For durable-class comparisons, every
    write must be acknowledged only after `fsync`/`fdatasync` (or `O_SYNC`
    equivalent on the durable write path), with batching / group commit enabled
