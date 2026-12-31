@@ -1,0 +1,31 @@
+#!/bin/bash
+# Stands in for emberkv-server in the script tests (tests/scripts_review.rs).
+# /bin/bash and not env: soak.sh knows its servers by their process name.
+set -eu
+cmd="$1"
+shift
+dir="" shards=1
+while (($#)); do
+    case "$1" in
+    --dir) dir="$2" ;;
+    --shards) shards="$2" ;;
+    esac
+    shift
+done
+if [[ "$cmd" == format ]]; then
+    if [[ -e "$dir/shard-000.dat" ]]; then
+        echo "a store already exists" >&2
+        exit 1
+    fi
+    mkdir -p "$dir"
+    : >"$dir/shard-000.dat"
+    echo "$shards" >"$FAKE_DIR/shards"
+    exit 0
+fi
+# A new server has seen no load.
+rm -f "$FAKE_DIR/loaded" "$FAKE_DIR/late"
+trap 'exit 0' TERM INT
+while true; do
+    sleep 0.05 >/dev/null 2>&1 &
+    wait $!
+done

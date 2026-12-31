@@ -4,6 +4,13 @@
 #
 # Subcommands:
 #   scripts/soak.sh run [--dir <dir>]
+#       A slice, a fill or the verification that fails (lost, old or wrong value,
+#       connection error, dead server) ends the run as failed: the CSV gets a
+#       "#FAILED" line, "check" fails on it, and the run cannot be resumed.
+#       Elapsed time is the time the load generator measured, not the slice asked
+#       for. Ctrl-C, TERM or "stop" interrupts the run; it can be resumed (the
+#       CSV marks the server restart with "#RESTART"). A load generator that is
+#       killed leaves its record marked stale, and the run then fails.
 #       Run (or resume) the mixed phase (default 24 h: 40% SSD durable live data,
 #       cache filling the rest), followed by kill -9, restart, verification of a
 #       sample of 1 000 000 durable keys against the client's record, and a
@@ -23,6 +30,8 @@
 #         --rss-base-s <S>        hour-2 RSS baseline time in seconds (default 7200)
 #         --full-ssd-window-s <S> trailing steady-state window in seconds (default 43200)
 #         --verify <file>         also check verify output (lost=0 old=0 wrong=0 ...)
+#         --max-gap-s <S>         largest time between two samples of a phase
+#                                 (default 3600)
 #         --min-verify-keys <N>   minimum checked keys in --verify (default 1000000)
 #   scripts/soak.sh status [--dir <dir>]
 #       Print the saved progress of <dir>.
@@ -61,12 +70,16 @@ CSV_HEADER="timestamp_utc,phase,elapsed_s,alive,fatal,rss_kb,segs_free,segs_pend
 ACTIVE_BENCH_PID=""
 OWN_PID_FILE=""
 
-cleanup_exit() {
+stop_active_bench() {
     if [[ -n "$ACTIVE_BENCH_PID" ]] && kill -0 "$ACTIVE_BENCH_PID" 2>/dev/null; then
         kill -TERM "$ACTIVE_BENCH_PID" 2>/dev/null || true
         wait "$ACTIVE_BENCH_PID" 2>/dev/null || true
     fi
     ACTIVE_BENCH_PID=""
+}
+
+cleanup_exit() {
+    stop_active_bench
     if [[ -n "$OWN_PID_FILE" ]] && [[ -f "$OWN_PID_FILE" ]]; then
         local recorded
         recorded="$(cat "$OWN_PID_FILE" 2>/dev/null || true)"
@@ -76,9 +89,16 @@ cleanup_exit() {
     fi
 }
 
+# The load generator and the servers run in their own sessions (setsid), so a
+# signal from the terminal reaches only this script, which then sends the
+# generator one TERM: it saves its record and exits. (A second signal would
+# make it exit without saving.)
 on_signal() {
     local sig="$1"
-    trap - EXIT INT TERM HUP
+    trap '' INT TERM HUP
+    trap - EXIT
+    stop_active_bench
+    sample_and_stop_server
     cleanup_exit
     echo "soak: interrupted by SIG$sig; progress saved in $SOAK_DIR" >&2
     exit 143
@@ -94,6 +114,58 @@ free_port() {
     done
     echo "soak: no free TCP port found" >&2
     return 1
+}
+
+# One last sample of the running phase, so that what the server counted since
+# the previous one (full_ssd) is not lost with it, then stops the server.
+sample_and_stop_server() {
+    case "${PHASE:-}" in
+    mixed_running)
+        if is_soak_server "$MIXED_SERVER_PID"; then
+            sample_server mixed "$MIXED_ELAPSED_S" "$MIXED_SERVER_PID" "$MIXED_PORT" \
+                "$SOAK_DIR/mixed-server.log" 0
+        fi
+        ;;
+    durable_running)
+        if is_soak_server "$DURABLE_SERVER_PID"; then
+            sample_server durable "$DURABLE_ELAPSED_S" "$DURABLE_SERVER_PID" "$DURABLE_PORT" \
+                "$SOAK_DIR/durable-server.log" 0
+        fi
+        ;;
+    esac
+    stop_pid_graceful "${MIXED_SERVER_PID:-}"
+    stop_pid_graceful "${DURABLE_SERVER_PID:-}"
+}
+
+# Ends the run as failed, for good: "check" sees the CSV line, and a resume is
+# refused. $1 = reason (one line).
+fail_run() {
+    local reason="$1" elapsed="$MIXED_ELAPSED_S"
+    if [[ "$PHASE" == durable* ]]; then
+        elapsed="$DURABLE_ELAPSED_S"
+    fi
+    reason="$(tr '\n,' '  ' <<<"$reason")"
+    echo "#FAILED phase=$PHASE elapsed_s=$elapsed reason=$reason" >>"$CSV_FILE"
+    stop_active_bench
+    stop_pid_graceful "${MIXED_SERVER_PID:-}"
+    stop_pid_graceful "${DURABLE_SERVER_PID:-}"
+    MIXED_SERVER_PID=""
+    DURABLE_SERVER_PID=""
+    PHASE="failed"
+    save_state
+    echo "SOAK=FAILED reason=$reason" >&2
+    exit 1
+}
+
+# Runs a command of the load generator in the background and waits for it, so
+# that a signal to this script can stop it. Returns its exit code.
+run_bench() {
+    local rc=0
+    setsid "$BENCH_BIN" "$@" &
+    ACTIVE_BENCH_PID=$!
+    wait "$ACTIVE_BENCH_PID" || rc=$?
+    ACTIVE_BENCH_PID=""
+    return "$rc"
 }
 
 counter() {
@@ -138,6 +210,8 @@ DURABLE_FILL_KEYS='$DURABLE_FILL_KEYS'
 DURABLE_MAX_KEYS='$DURABLE_MAX_KEYS'
 MIXED_ELAPSED_S='$MIXED_ELAPSED_S'
 DURABLE_ELAPSED_S='$DURABLE_ELAPSED_S'
+MIXED_ELAPSED_MS='$MIXED_ELAPSED_MS'
+DURABLE_ELAPSED_MS='$DURABLE_ELAPSED_MS'
 MIXED_SERVER_PID='$MIXED_SERVER_PID'
 MIXED_PORT='$MIXED_PORT'
 DURABLE_SERVER_PID='$DURABLE_SERVER_PID'
@@ -216,7 +290,7 @@ start_server_for_dir() {
     if [[ "$SOAK_ALLOW_BUFFERED" == "1" ]]; then
         flags+=(--allow-buffered)
     fi
-    nohup "$SERVER_BIN" run --dir "$store_dir" --port "$port" --ram-gb "$SOAK_RAM_GB" \
+    nohup setsid "$SERVER_BIN" run --dir "$store_dir" --port "$port" --ram-gb "$SOAK_RAM_GB" \
         "${flags[@]}" >>"$log_file" 2>&1 </dev/null &
     STARTED_PID=$!
     STARTED_PORT="$port"
@@ -244,6 +318,10 @@ ensure_server_running() {
         fi
     fi
 
+    # A new server has new counters: tell "check" if this phase has samples.
+    if [[ "$PHASE" == "${which}_running" ]]; then
+        echo "#RESTART phase=$which" >>"$CSV_FILE"
+    fi
     start_server_for_dir "$store_dir" "$log_file"
     if [[ "$which" == "mixed" ]]; then
         MIXED_SERVER_PID="$STARTED_PID"
@@ -281,20 +359,20 @@ sample_server() {
             full_ssd="$(counter full_ssd "$tmp_stats")"
             full_ssd="${full_ssd:-absent}"
             err_corrupt="$(counter err_corrupt "$tmp_stats")"
-            err_corrupt="${err_corrupt:-0}"
+            err_corrupt="${err_corrupt:-absent}"
             if [[ "$client_corrupt" =~ ^[0-9]+$ && "$err_corrupt" =~ ^[0-9]+$ ]]; then
                 err_corrupt=$((err_corrupt + client_corrupt))
             fi
             err_read="$(counter err_read "$tmp_stats")"
-            err_read="${err_read:-0}"
+            err_read="${err_read:-absent}"
             ssd_bytes_c="$(counter ssd_bytes_c "$tmp_stats")"
-            ssd_bytes_c="${ssd_bytes_c:-0}"
+            ssd_bytes_c="${ssd_bytes_c:-absent}"
             cseg_exp="$(counter cseg_freed_expired "$tmp_stats")"
-            cseg_exp="${cseg_exp:-0}"
+            cseg_exp="${cseg_exp:-absent}"
             cseg_evict="$(counter cseg_freed_evicted "$tmp_stats")"
-            cseg_evict="${cseg_evict:-0}"
+            cseg_evict="${cseg_evict:-absent}"
             ckpt_count="$(counter ckpt_count "$tmp_stats")"
-            ckpt_count="${ckpt_count:-0}"
+            ckpt_count="${ckpt_count:-absent}"
 
             # Direct counter if a future stage adds one; otherwise conservative
             # lower bound: floor(ssd_bytes_c / 1 MiB) - freed cache segments.
@@ -305,7 +383,8 @@ sample_server() {
             fi
             if [[ "$direct_cseg" =~ ^[0-9]+$ ]]; then
                 cache_segs="$direct_cseg"
-            else
+            elif [[ "$ssd_bytes_c" =~ ^[0-9]+$ && "$cseg_exp" =~ ^[0-9]+$ &&
+                "$cseg_evict" =~ ^[0-9]+$ ]]; then
                 local written=$((ssd_bytes_c / 1048576))
                 local freed=$((cseg_exp + cseg_evict))
                 if ((written > freed)); then
@@ -321,6 +400,54 @@ sample_server() {
     echo "$ts,$phase,$elapsed,$alive,$fatal,$rss_kb,$segs_free,$segs_pending,$full_ssd,$cache_segs,$err_corrupt,$err_read,$ssd_bytes_c,$cseg_exp,$cseg_evict,$ckpt_count" >>"$CSV_FILE"
     LAST_SAMPLE_ALIVE="$alive"
     LAST_SAMPLE_FATAL="$fatal"
+}
+
+# One slice of load. $1 = phase, $2 = milliseconds the phase still needs; the
+# rest are arguments of "emberkv-bench mix". Sets SLICE_MS (the time the
+# generator measured, 0 if it gave no result), SLICE_CORRUPT, and SLICE_FAILURE
+# (empty if the slice is good).
+run_slice() {
+    local phase="$1" left_ms="$2"
+    shift 2
+    local slice="$SOAK_SAMPLE_S"
+    if ((left_ms < slice * 1000)); then
+        slice=$(((left_ms + 999) / 1000))
+    fi
+    local report="$SOAK_DIR/.slice.report.$$" err="$SOAK_DIR/.slice.err.$$" rc=0
+    rm -f "$report"
+    run_bench mix "$@" --seconds "$slice" --out "$report" >/dev/null 2>"$err" || rc=$?
+
+    SLICE_MS=0
+    SLICE_CORRUPT=0
+    SLICE_FAILURE=""
+    local elapsed corrupt missed
+    if ((rc != 0)); then
+        SLICE_FAILURE="$phase slice failed (exit $rc): $(grep -v 'GET misses' "$err" | tail -n 1)"
+        if grep -qi 'ErrCorrupt' "$err"; then
+            SLICE_CORRUPT=1
+        fi
+    elif [[ ! -f "$report" ]]; then
+        SLICE_FAILURE="$phase slice wrote no report"
+    else
+        # Only [result]: the STATS sections use some of the same names.
+        awk '/^\[/ { on = ($0 == "[result]") } on' "$report" >"$report.result"
+        elapsed="$(counter elapsed_s "$report.result")"
+        corrupt="$(counter err_corrupt "$report.result")"
+        missed="$(counter miss_durable "$report.result")"
+        if [[ ! "$elapsed" =~ ^[0-9]+(\.[0-9]+)?$ || ! "$corrupt" =~ ^[0-9]+$ || ! "$missed" =~ ^[0-9]+$ ]]; then
+            SLICE_FAILURE="$phase slice report lacks elapsed_s, err_corrupt or miss_durable"
+        else
+            SLICE_MS="$(LC_ALL=C awk -v s="$elapsed" 'BEGIN { printf "%d", s * 1000 }')"
+            SLICE_CORRUPT="$corrupt"
+            if ((SLICE_MS < slice * 900)); then
+                SLICE_FAILURE="$phase slice ran ${elapsed}s of ${slice}s"
+            elif [[ "$phase" == "durable" ]] && ((missed != 0)); then
+                # No record here: every key was filled, so a miss is a lost key.
+                SLICE_FAILURE="durable slice lost keys (miss_durable=$missed)"
+            fi
+        fi
+    fi
+    rm -f "$report" "$report.result" "$err"
 }
 
 soak_run() {
@@ -367,6 +494,12 @@ soak_run() {
         # Resume existing run without destroying any files or counters.
         # shellcheck disable=SC1090
         source "$STATE_FILE"
+        MIXED_ELAPSED_MS="${MIXED_ELAPSED_MS:-$((MIXED_ELAPSED_S * 1000))}"
+        DURABLE_ELAPSED_MS="${DURABLE_ELAPSED_MS:-$((DURABLE_ELAPSED_S * 1000))}"
+        if [[ "$PHASE" == "failed" ]]; then
+            echo "soak: the run in $SOAK_DIR failed (see #FAILED in $CSV_FILE); it cannot be resumed, use a new SOAK_DIR" >&2
+            exit 1
+        fi
         if [[ "$PHASE" == "done" ]]; then
             echo "soak: run in $SOAK_DIR is already complete; refusing to destroy existing run (use a new SOAK_DIR or 'scripts/soak.sh check $SOAK_DIR')" >&2
             exit 1
@@ -450,6 +583,8 @@ soak_run() {
         PHASE="mixed_init"
         MIXED_ELAPSED_S=0
         DURABLE_ELAPSED_S=0
+        MIXED_ELAPSED_MS=0
+        DURABLE_ELAPSED_MS=0
         MIXED_SERVER_PID=""
         MIXED_PORT=""
         DURABLE_SERVER_PID=""
@@ -469,7 +604,7 @@ soak_run() {
 
     # --- Phase 1a: format mixed store ---
     if [[ "$PHASE" == "mixed_init" ]]; then
-        if [[ ! -f "$SOAK_DIR/mixed-store/shard-0.ekv" ]]; then
+        if [[ ! -f "$SOAK_DIR/mixed-store/shard-000.dat" ]]; then
             "$SERVER_BIN" format --dir "$SOAK_DIR/mixed-store" --shards 1 \
                 --shard-gb "$SOAK_SHARD_GB" --max-keys "$MIXED_MAX_KEYS" >/dev/null
         fi
@@ -481,30 +616,22 @@ soak_run() {
     # --- Phase 1b: load 40% durable (recorded) and warm cache to SSD ---
     if [[ "$PHASE" == "mixed_fill" ]]; then
         ensure_server_running mixed
-        "$BENCH_BIN" fill --port "$MIXED_PORT" --keys "$MIXED_DURABLE_KEYS" \
+        run_bench fill --port "$MIXED_PORT" --keys "$MIXED_DURABLE_KEYS" \
             --key-size "$SOAK_KEY_SIZE" --value-size "$SOAK_VALUE_SIZE" \
-            --class durable --record "$RECORD_FILE" --record-seed "$SOAK_SEED" >/dev/null &
-        ACTIVE_BENCH_PID=$!
-        wait "$ACTIVE_BENCH_PID"
-        ACTIVE_BENCH_PID=""
+            --class durable --record "$RECORD_FILE" --record-seed "$SOAK_SEED" >/dev/null ||
+            fail_run "the recorded durable fill failed"
 
         # Load cache keys and run a brief GET pass so freq >= 1 records spill
         # from RAM into SSD cache streams before elapsed_s=0.
-        "$BENCH_BIN" fill --port "$MIXED_PORT" --keys "$MIXED_CACHE_KEYS" \
+        run_bench fill --port "$MIXED_PORT" --keys "$MIXED_CACHE_KEYS" \
             --key-size "$SOAK_KEY_SIZE" --value-size "$SOAK_VALUE_SIZE" \
-            --class cache >/dev/null &
-        ACTIVE_BENCH_PID=$!
-        wait "$ACTIVE_BENCH_PID"
-        ACTIVE_BENCH_PID=""
+            --class cache >/dev/null || fail_run "the cache fill failed"
 
-        "$BENCH_BIN" mix --port "$MIXED_PORT" --keys "$MIXED_CACHE_KEYS" \
+        run_bench mix --port "$MIXED_PORT" --keys "$MIXED_CACHE_KEYS" \
             --key-size "$SOAK_KEY_SIZE" --value-size "$SOAK_VALUE_SIZE" \
             --class cache --get-pct 80 --ops "$MIXED_CACHE_KEYS" \
             --conns "$SOAK_CONNS" --zipf 0 --allow-err-full \
-            --seed "$SOAK_SEED" >/dev/null &
-        ACTIVE_BENCH_PID=$!
-        wait "$ACTIVE_BENCH_PID"
-        ACTIVE_BENCH_PID=""
+            --seed "$SOAK_SEED" >/dev/null || fail_run "the cache warm-up failed"
 
         sample_server mixed 0 "$MIXED_SERVER_PID" "$MIXED_PORT" "$SOAK_DIR/mixed-server.log" 0
         PHASE="mixed_running"
@@ -514,53 +641,30 @@ soak_run() {
     # --- Phase 1c: mixed workload sampled every SOAK_SAMPLE_S seconds ---
     if [[ "$PHASE" == "mixed_running" ]]; then
         ensure_server_running mixed
-        while ((MIXED_ELAPSED_S < MIXED_TARGET_S)); do
-            local remaining=$((MIXED_TARGET_S - MIXED_ELAPSED_S))
-            local slice="$SOAK_SAMPLE_S"
-            if ((remaining < slice)); then
-                slice="$remaining"
-            fi
-
-            local slice_out="$SOAK_DIR/.slice.out.$$"
-            local slice_err="$SOAK_DIR/.slice.err.$$"
-            local slice_rc=0
-            "$BENCH_BIN" mix --port "$MIXED_PORT" \
+        while ((MIXED_ELAPSED_MS < MIXED_TARGET_S * 1000)); do
+            run_slice mixed "$((MIXED_TARGET_S * 1000 - MIXED_ELAPSED_MS))" \
+                --port "$MIXED_PORT" \
                 --keys "$MIXED_DURABLE_KEYS" --cache-keys "$MIXED_CACHE_KEYS" \
                 --key-size "$SOAK_KEY_SIZE" --value-size "$SOAK_VALUE_SIZE" \
                 --durable-pct "$SOAK_MIXED_OP_DURABLE_PCT" \
                 --get-pct "$SOAK_MIXED_GET_PCT" \
                 --ttl "$SOAK_CACHE_TTL" \
-                --seconds "$slice" --conns "$SOAK_CONNS" --zipf 0.99 \
+                --conns "$SOAK_CONNS" --zipf 0.99 \
                 --record "$RECORD_FILE" --allow-err-full \
-                --seed $((SOAK_SEED + MIXED_ELAPSED_S)) \
-                >"$slice_out" 2>"$slice_err" &
-            ACTIVE_BENCH_PID=$!
-            wait "$ACTIVE_BENCH_PID" || slice_rc=$?
-            ACTIVE_BENCH_PID=""
+                --seed $((SOAK_SEED + MIXED_ELAPSED_S))
 
-            local client_corrupt=0
-            if [[ -f "$slice_out" ]]; then
-                local c
-                c="$(awk -F= '$1 == "err_corrupt" { print $2 }' "$slice_out")"
-                if [[ "$c" =~ ^[0-9]+$ ]]; then
-                    client_corrupt="$c"
-                fi
-            fi
-            if ((slice_rc != 0)) && grep -qi 'ErrCorrupt' "$slice_err" 2>/dev/null; then
-                client_corrupt=$((client_corrupt + 1))
-            fi
-            rm -f "$slice_out" "$slice_err"
-
-            MIXED_ELAPSED_S=$((MIXED_ELAPSED_S + slice))
+            MIXED_ELAPSED_MS=$((MIXED_ELAPSED_MS + SLICE_MS))
+            MIXED_ELAPSED_S=$((MIXED_ELAPSED_MS / 1000))
             sample_server mixed "$MIXED_ELAPSED_S" "$MIXED_SERVER_PID" "$MIXED_PORT" \
-                "$SOAK_DIR/mixed-server.log" "$client_corrupt"
+                "$SOAK_DIR/mixed-server.log" "$SLICE_CORRUPT"
             save_state
 
+            if [[ -n "$SLICE_FAILURE" ]]; then
+                fail_run "$SLICE_FAILURE"
+            fi
             if ((LAST_SAMPLE_ALIVE == 0 || LAST_SAMPLE_FATAL != 0)); then
-                echo "soak: mixed server unhealthy (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL) at elapsed_s=$MIXED_ELAPSED_S" >&2
                 MIXED_FATAL_ABORT=1
-                save_state
-                break
+                fail_run "mixed server unhealthy (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL)"
             fi
         done
         PHASE="mixed_verify"
@@ -574,16 +678,21 @@ soak_run() {
         MIXED_PORT=""
         save_state
 
-        start_server_for_dir "$SOAK_DIR/mixed-store" "$SOAK_DIR/mixed-server.log"
+        start_server_for_dir "$SOAK_DIR/mixed-store" "$SOAK_DIR/mixed-server.log" ||
+            fail_run "the server did not come back after kill -9"
         MIXED_SERVER_PID="$STARTED_PID"
         MIXED_PORT="$STARTED_PORT"
         save_state
 
         local verify_rc=0
-        "$BENCH_BIN" verify --port "$MIXED_PORT" --record "$RECORD_FILE" \
+        run_bench verify --port "$MIXED_PORT" --record "$RECORD_FILE" \
             --sample "$SOAK_VERIFY_KEYS" --seed "$SOAK_SEED" \
             >"$VERIFY_FILE" 2>"$SOAK_DIR/verify.err" || verify_rc=$?
         echo "verify_exit_code=$verify_rc" >>"$VERIFY_FILE"
+
+        if ((verify_rc != 0)); then
+            fail_run "verify after kill -9 failed (exit $verify_rc): $(tail -n 1 "$SOAK_DIR/verify.err")"
+        fi
 
         stop_pid_graceful "$MIXED_SERVER_PID"
         MIXED_SERVER_PID=""
@@ -594,22 +703,17 @@ soak_run() {
 
     # --- Phase 3a: fresh store, 75% durable fill ---
     if [[ "$PHASE" == "durable_init" ]]; then
-        if [[ ! -f "$SOAK_DIR/durable-store/shard-0.ekv" ]]; then
+        if [[ ! -f "$SOAK_DIR/durable-store/shard-000.dat" ]]; then
             "$SERVER_BIN" format --dir "$SOAK_DIR/durable-store" --shards 1 \
                 --shard-gb "$SOAK_SHARD_GB" --max-keys "$DURABLE_MAX_KEYS" >/dev/null
         fi
         ensure_server_running durable
-        local dfill_rc=0
-        "$BENCH_BIN" fill --port "$DURABLE_PORT" --keys "$DURABLE_FILL_KEYS" \
+        run_bench fill --port "$DURABLE_PORT" --keys "$DURABLE_FILL_KEYS" \
             --key-size "$SOAK_KEY_SIZE" --value-size "$SOAK_VALUE_SIZE" \
-            --class durable >/dev/null 2>"$SOAK_DIR/durable-fill.err" &
-        ACTIVE_BENCH_PID=$!
-        wait "$ACTIVE_BENCH_PID" || dfill_rc=$?
-        ACTIVE_BENCH_PID=""
-        if ((dfill_rc != 0)) && ! grep -qi 'ErrFull' "$SOAK_DIR/durable-fill.err" 2>/dev/null; then
-            echo "soak: durable-only fill failed (exit $dfill_rc)" >&2
-            cat "$SOAK_DIR/durable-fill.err" >&2 || true
-            exit 1
+            --class durable >"$SOAK_DIR/durable-fill.out" 2>"$SOAK_DIR/durable-fill.err" ||
+            fail_run "durable-only fill failed: $(tail -n 1 "$SOAK_DIR/durable-fill.err")"
+        if [[ "$(counter filled "$SOAK_DIR/durable-fill.out")" != "$DURABLE_FILL_KEYS" ]]; then
+            fail_run "durable-only fill did not store $DURABLE_FILL_KEYS keys"
         fi
         sample_server durable 0 "$DURABLE_SERVER_PID" "$DURABLE_PORT" "$SOAK_DIR/durable-server.log" 0
         PHASE="durable_running"
@@ -619,51 +723,28 @@ soak_run() {
     # --- Phase 3b: durable-only workload sampled every SOAK_SAMPLE_S seconds ---
     if [[ "$PHASE" == "durable_running" ]]; then
         ensure_server_running durable
-        while ((DURABLE_ELAPSED_S < DURABLE_TARGET_S)); do
-            local remaining=$((DURABLE_TARGET_S - DURABLE_ELAPSED_S))
-            local slice="$SOAK_SAMPLE_S"
-            if ((remaining < slice)); then
-                slice="$remaining"
-            fi
-
-            local slice_out="$SOAK_DIR/.dslice.out.$$"
-            local slice_err="$SOAK_DIR/.dslice.err.$$"
-            local slice_rc=0
-            "$BENCH_BIN" mix --port "$DURABLE_PORT" \
+        while ((DURABLE_ELAPSED_MS < DURABLE_TARGET_S * 1000)); do
+            run_slice durable "$((DURABLE_TARGET_S * 1000 - DURABLE_ELAPSED_MS))" \
+                --port "$DURABLE_PORT" \
                 --keys "$DURABLE_FILL_KEYS" \
                 --key-size "$SOAK_KEY_SIZE" --value-size "$SOAK_VALUE_SIZE" \
                 --class durable --get-pct 50 \
-                --seconds "$slice" --conns "$SOAK_CONNS" --zipf 0.99 \
+                --conns "$SOAK_CONNS" --zipf 0.99 \
                 --allow-err-full \
-                --seed $((SOAK_SEED + 1000000 + DURABLE_ELAPSED_S)) \
-                >"$slice_out" 2>"$slice_err" &
-            ACTIVE_BENCH_PID=$!
-            wait "$ACTIVE_BENCH_PID" || slice_rc=$?
-            ACTIVE_BENCH_PID=""
+                --seed $((SOAK_SEED + 1000000 + DURABLE_ELAPSED_S))
 
-            local client_corrupt=0
-            if [[ -f "$slice_out" ]]; then
-                local c
-                c="$(awk -F= '$1 == "err_corrupt" { print $2 }' "$slice_out")"
-                if [[ "$c" =~ ^[0-9]+$ ]]; then
-                    client_corrupt="$c"
-                fi
-            fi
-            if ((slice_rc != 0)) && grep -qi 'ErrCorrupt' "$slice_err" 2>/dev/null; then
-                client_corrupt=$((client_corrupt + 1))
-            fi
-            rm -f "$slice_out" "$slice_err"
-
-            DURABLE_ELAPSED_S=$((DURABLE_ELAPSED_S + slice))
+            DURABLE_ELAPSED_MS=$((DURABLE_ELAPSED_MS + SLICE_MS))
+            DURABLE_ELAPSED_S=$((DURABLE_ELAPSED_MS / 1000))
             sample_server durable "$DURABLE_ELAPSED_S" "$DURABLE_SERVER_PID" "$DURABLE_PORT" \
-                "$SOAK_DIR/durable-server.log" "$client_corrupt"
+                "$SOAK_DIR/durable-server.log" "$SLICE_CORRUPT"
             save_state
 
+            if [[ -n "$SLICE_FAILURE" ]]; then
+                fail_run "$SLICE_FAILURE"
+            fi
             if ((LAST_SAMPLE_ALIVE == 0 || LAST_SAMPLE_FATAL != 0)); then
-                echo "soak: durable server unhealthy (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL) at elapsed_s=$DURABLE_ELAPSED_S" >&2
                 DURABLE_FATAL_ABORT=1
-                save_state
-                break
+                fail_run "durable server unhealthy (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL)"
             fi
         done
 
@@ -692,6 +773,7 @@ soak_check() {
     local rss_base_s=""
     local full_ssd_window_s=""
     local verify_file=""
+    local max_gap_s="3600"
     local min_verify_keys="1000000"
     local custom_mixed_hours=0
 
@@ -727,6 +809,10 @@ soak_check() {
             shift
             verify_file="${1:?--verify needs a value}"
             ;;
+        --max-gap-s)
+            shift
+            max_gap_s="${1:?--max-gap-s needs a value}"
+            ;;
         --min-verify-keys)
             shift
             min_verify_keys="${1:?--min-verify-keys needs a value}"
@@ -739,8 +825,12 @@ soak_check() {
         shift
     done
 
-    local csv_path="$target"
+    local csv_path="$target" need_verify=0 run_phase=""
     if [[ -d "$target" ]]; then
+        need_verify=1
+        if [[ -f "$target/state.env" ]]; then
+            run_phase="$(awk -F"'" '$1 == "PHASE=" { print $2 }' "$target/state.env")"
+        fi
         csv_path="$target/soak.csv"
         if [[ -z "$verify_file" && -f "$target/verify.txt" ]]; then
             verify_file="$target/verify.txt"
@@ -779,6 +869,9 @@ soak_check() {
         -v rss_base_s="$rss_base_s" \
         -v window_s="$full_ssd_window_s" \
         -v verify_file="$verify_file" \
+        -v max_gap_s="$max_gap_s" \
+        -v need_verify="$need_verify" \
+        -v run_phase="$run_phase" \
         -v min_verify_keys="$min_verify_keys" '
     function is_uint(s) {
         return (s ~ /^[0-9]+$/)
@@ -800,6 +893,17 @@ soak_check() {
         next
     }
     NF == 0 { next }
+    /^#FAILED/ {
+        failed_lines++
+        if (first_failed == "") first_failed = substr($0, 9)
+        next
+    }
+    /^#RESTART/ {
+        restarts++
+        if ($0 ~ /phase=mixed/) m_restart[m_n + 1] = 1
+        else d_restart[d_n + 1] = 1
+        next
+    }
     {
         rows++
         p = $(col["phase"])
@@ -851,6 +955,24 @@ soak_check() {
         if (rows == 0 || bad_rows > 0) {
             add_fail("csv_format", "rows=" rows " bad_rows=" bad_rows)
         }
+        if (failed_lines > 0) {
+            add_fail("run_failed", first_failed)
+        }
+        if (run_phase != "" && run_phase != "done") {
+            add_fail("run_incomplete", "phase=" run_phase)
+        }
+        if (need_verify == 1 && verify_file == "") {
+            add_fail("verify_missing", "no verify.txt in the run directory")
+        }
+        for (i = 2; i <= m_n; i++) {
+            if (m_e[i] - m_e[i - 1] > max_gap) max_gap = m_e[i] - m_e[i - 1]
+        }
+        for (i = 2; i <= d_n; i++) {
+            if (d_e[i] - d_e[i - 1] > max_gap) max_gap = d_e[i] - d_e[i - 1]
+        }
+        if ((m_n > 0 && m_e[1] > max_gap_s + 0) || max_gap > max_gap_s + 0) {
+            add_fail("samples_gap", "largest_gap_s=" max_gap + 0 " limit_s=" max_gap_s)
+        }
         if (dead_samples > 0) {
             add_fail("server_alive", "dead_samples=" dead_samples " first=" first_dead)
         }
@@ -874,13 +996,17 @@ soak_check() {
             for (i = 1; i <= m_n; i++) {
                 if (rss_base < 0 && m_e[i] >= rss_base_s && is_uint(m_rss[i]) && (m_rss[i] + 0) > 0) {
                     rss_base = m_rss[i] + 0
+                    rss_base_e = m_e[i]
                 }
                 if (is_uint(m_rss[i]) && (m_rss[i] + 0) > 0) {
                     rss_end = m_rss[i] + 0
+                    rss_end_e = m_e[i]
                 }
             }
-            if (rss_base <= 0 || rss_end <= 0) {
-                add_fail("rss_baseline_missing", "rss_base=" rss_base " rss_end=" rss_end " base_s=" rss_base_s)
+            # The baseline is the sample near base_s, and the end a later one.
+            if (rss_base <= 0 || rss_end <= 0 || rss_end_e <= rss_base_e ||
+                rss_base_e > rss_base_s * 1.5 + 60) {
+                add_fail("rss_baseline_missing", "rss_base=" rss_base " rss_end=" rss_end " base_s=" rss_base_s " sample_s=" rss_base_e)
             } else {
                 rss_ratio = sprintf("%.4f", rss_end / rss_base)
                 if (rss_end * 100 > rss_base * 105) {
@@ -892,11 +1018,14 @@ soak_check() {
             prev_fs = -1
             for (i = 1; i <= m_n; i++) {
                 if (m_e[i] < win_start) continue
+                win_n++
+                # A restarted server counts from 0 again.
+                if (i in m_restart) prev_fs = 0
                 if (is_uint(m_fs[i])) {
                     v = m_fs[i] + 0
                     if (m_win_first_fs < 0) m_win_first_fs = v
                     if (v > m_win_max_fs) m_win_max_fs = v
-                    if (prev_fs >= 0 && v > prev_fs) m_win_inc++
+                    if (prev_fs >= 0 && (v > prev_fs || (v < prev_fs && v > 0))) m_win_inc++
                     prev_fs = v
                 } else {
                     m_win_inc++
@@ -908,6 +1037,9 @@ soak_check() {
                 } else {
                     if (m_empty_cs_at == "") m_empty_cs_at = m_e[i] "s(non-numeric)"
                 }
+            }
+            if (win_n < 2) {
+                add_fail("mixed_samples_insufficient", "samples_in_window=" win_n + 0 " required>=2")
             }
             if (m_win_first_fs < 0 || m_win_max_fs > m_win_first_fs || m_win_inc > 0) {
                 add_fail("mixed_full_ssd_increased", "window_start_s=" win_start " first=" m_win_first_fs " max=" m_win_max_fs " increases=" m_win_inc)
@@ -926,11 +1058,12 @@ soak_check() {
             }
             prev_df = -1
             for (i = 1; i <= d_n; i++) {
+                if (i in d_restart) prev_df = 0
                 if (is_uint(d_fs[i])) {
                     v = d_fs[i] + 0
                     if (d_first_fs < 0) d_first_fs = v
                     if (v > d_max_fs) d_max_fs = v
-                    if (prev_df >= 0 && v > prev_df) d_inc++
+                    if (prev_df >= 0 && (v > prev_df || (v < prev_df && v > 0))) d_inc++
                     prev_df = v
                 } else {
                     d_inc++
@@ -953,6 +1086,7 @@ soak_check() {
                 else if (kv[1] == "wrong") v_wrong = kv[2] + 0
                 else if (kv[1] == "corrupt") v_corrupt = kv[2] + 0
                 else if (kv[1] == "errors") v_errors = kv[2] + 0
+                else if (kv[1] == "verify_exit_code" && kv[2] + 0 != 0) add_fail("verify_exit_code", "code=" kv[2])
             }
             close(verify_file)
             if (v_checked < 0) {
@@ -970,6 +1104,7 @@ soak_check() {
         printf "mixed_samples=%d mixed_elapsed_s=%d rss_base_kb=%d rss_end_kb=%d rss_ratio=%s\n", m_n + 0, m_max_e + 0, rss_base, rss_end, rss_ratio
         printf "mixed_full_ssd_window_delta=%d mixed_min_cache_segs=%d\n", (m_win_first_fs >= 0 && m_win_max_fs >= 0 ? m_win_max_fs - m_win_first_fs : -1), m_min_cs
         printf "durable_samples=%d durable_elapsed_s=%d durable_full_ssd_delta=%d\n", d_n + 0, d_max_e + 0, (d_first_fs >= 0 && d_max_fs >= 0 ? d_max_fs - d_first_fs : -1)
+        printf "restarts=%d verify=%s\n", restarts + 0, (verify_file != "" ? "checked" : "NOT_CHECKED")
         printf "dead_samples=%d fatal_samples=%d max_err_corrupt=%d\n", dead_samples + 0, fatal_samples + 0, max_err_corrupt + 0
 
         if (nfail > 0) {
@@ -1033,8 +1168,23 @@ soak_stop() {
         exit 1
     fi
     STATE_FILE="$dir/state.env"
+    # Interrupt a running soak.sh first: stopping the servers under it would
+    # make its load fail, and the run with it.
+    local runner=""
+    if [[ -f "$dir/soak.pid" ]]; then
+        runner="$(cat "$dir/soak.pid" 2>/dev/null || true)"
+    fi
+    if [[ "$runner" =~ ^[0-9]+$ ]] &&
+        tr '\0' '\n' <"/proc/$runner/cmdline" 2>/dev/null | grep -q 'soak\.sh$'; then
+        kill -TERM "$runner" 2>/dev/null || true
+        while kill -0 "$runner" 2>/dev/null; do
+            sleep 0.05
+        done
+    fi
     # shellcheck disable=SC1090
     source "$STATE_FILE"
+    MIXED_ELAPSED_MS="${MIXED_ELAPSED_MS:-0}"
+    DURABLE_ELAPSED_MS="${DURABLE_ELAPSED_MS:-0}"
     stop_pid_graceful "${MIXED_SERVER_PID:-}"
     stop_pid_graceful "${DURABLE_SERVER_PID:-}"
     MIXED_SERVER_PID=""

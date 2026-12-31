@@ -25,7 +25,9 @@
 #                          TRACE_SECONDS (default 86400, trace time replayed), TRACE_RAM_GB,
 #                          TRACE_SSD_GB, TRACE_MAX_KEYS. Prints no verdict. A missing
 #                          TRACE_FILE or a denominator of 0 prints H2=INCONCLUSIVE reason=...
-#                          (H3=...) and exits with code 3.
+#                          (H3=...) and exits with code 3; so do err_corrupt, err_read or
+#                          err_full, a trace that covers under 95% of TRACE_SECONDS, and a
+#                          replay that ends late by over 5% of it.
 #   scripts/bench.sh h4    durable write amplification (docs/design.md section 6, H4;
 #                          docs/stages/stage-7.md, T-7.6): load durable keys to 75% of SSD
 #                          capacity, then overwrite 3x SSD capacity for Zipf 0.99 and uniform
@@ -39,7 +41,11 @@
 #                          (1), H4_FILL_PCT (75), H4_OVERWRITE_MULT (3), H4_KEY_SIZE (16),
 #                          H4_VALUE_SIZE (1024), H4_CONNS (16), H4_SEED (1), H4_DIR (target/),
 #                          H4_READY_TIMEOUT_S (120), H4_ALLOW_BUFFERED (0), H4_CKPT_D0_MB,
-#                          H4_CKPT_INTERVAL_S, BENCH_BIN_DIR.
+#                          H4_CKPT_INTERVAL_S, H4_SETTLE_S (2), H4_SETTLE_TIMEOUT_S (300),
+#                          BENCH_BIN_DIR. STATS are taken once the SSD write counters have
+#                          stood still for 3 x H4_SETTLE_S. A missing counter, err_corrupt,
+#                          err_read or a server that never gets quiet prints
+#                          H4=INCONCLUSIVE and exits with code 3.
 #   scripts/bench.sh h7    skewed-load scaling on multiple shards (docs/design.md section 6, H7;
 #                          docs/stages/stage-8.md, T-8.5): 8 shards, cache data fits entirely
 #                          in RAM, 95% GET, uniform and Zipf 0.99, each twice: in batches
@@ -54,7 +60,9 @@
 #                          logical CPU each of the first physical cores, the generator all logical
 #                          CPUs of the others, the same set for every shard count. If
 #                          physical_cores < 16, marks H7 as INCONCLUSIVE and also runs a 4-shard
-#                          configuration. If physical_cores >= 8, also runs a 1-shard uniform
+#                          configuration. Any miss, SSD hit, spill or eviction, or a shard that
+#                          does not report those counters, prints H7=INCONCLUSIVE and exits
+#                          with code 3. If physical_cores >= 8, also runs a 1-shard uniform
 #                          configuration and prints the 8-shard / 1-shard uniform scaling ratio
 #                          (batched). Variables: H7_KEYS (default 100000), H7_KEY_SIZE (16),
 #                          H7_VALUE_SIZE (16), H7_SECONDS (15), H7_WARMUP_SECONDS (2),
@@ -78,8 +86,10 @@
 #                          300: sizes the store, which holds the data plus every overwrite of every
 #                          round), H8_CKPT_D0_MB and H8_CKPT_INTERVAL_S (passed to the server only
 #                          when set), H8_READY_TIMEOUT_S (600). Prints no verdict. A disk that is
-#                          too small, or no checkpoint during the load, prints
-#                          H8=INCONCLUSIVE reason=... and exits with code 3.
+#                          too small, or a run without a completed checkpoint under load,
+#                          prints H8=INCONCLUSIVE reason=... and exits with code 3. So does any
+#                          round whose load was not running at the kill or had failed, that
+#                          wrote nothing, or whose recovery replayed nothing. BENCH_BIN_DIR.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -160,11 +170,11 @@ delta() {
     before="$(counter "$name" "$before_file")"
     after="$(counter "$name" "$after_file")"
     if [[ ! "$before" =~ ^[0-9]+$ || ! "$after" =~ ^[0-9]+$ ]]; then
-        echo "cold: missing or invalid counter $name in STATS" >&2
+        echo "bench.sh: missing or invalid counter $name in STATS" >&2
         return 1
     fi
     if ((after < before)); then
-        echo "cold: counter $name decreased ($before -> $after)" >&2
+        echo "bench.sh: counter $name decreased ($before -> $after)" >&2
         return 1
     fi
     echo $((after - before))
@@ -215,7 +225,7 @@ bench_h1() {
         echo "h1: index_used_slots is $used, expected $keys; no H1 is printed" >&2
         exit 1
     fi
-    awk -v b="$bytes" -v u="$used" 'BEGIN { printf "H1=%.4f bytes per key\n", b / u }'
+    LC_ALL=C awk -v b="$bytes" -v u="$used" 'BEGIN { printf "H1=%.4f bytes per key\n", b / u }'
 }
 
 bench_cold() {
@@ -264,7 +274,7 @@ bench_cold() {
     # Short warmup to populate the hot area before taking the baseline STATS.
     "$bench" mix --port "$port" --keys "$keys" --key-size "$key_size" \
         --value-size "$value_size" --class durable --get-pct 100 \
-        --seconds "$warmup" --conns "$conns" --zipf 0.99 >/dev/null
+        --seconds "$warmup" --conns "$conns" --zipf 0.99 --seed 1000003 >/dev/null
 
     local stats_before="$DATA_DIR/stats-before"
     local stats_after="$DATA_DIR/stats-after"
@@ -387,6 +397,8 @@ trace_run() {
     RUN_SKIPPED_PCT="$(field skipped_pct "$summary")"
     RUN_TOTAL="$(field total "$summary")"
     RUN_SENT="$(field sent "$summary")"
+    RUN_SPAN="$(field replayed_s "$summary")"
+    RUN_BEHIND="$(field behind_s "$summary")"
 
     stop_server
     remove_data_dir
@@ -410,7 +422,24 @@ trace_report() {
     else
         h3="$(LC_ALL=C awk -v e="$RUN_EXPIRED" -v v="$RUN_EVICTED" 'BEGIN { printf "%.2f", 100 * e / (e + v) }')"
     fi
+    # What makes both numbers of this run worthless.
+    local why=""
+    if [[ ! "$RUN_SPAN" =~ ^[0-9]+$ || ! "$RUN_BEHIND" =~ ^[0-9]+$ || ! "$RUN_ERR_FULL" =~ ^[0-9]+$ ]]; then
+        why="trace_summary_lacks_replayed_s_behind_s_or_err_full"
+    elif ((RUN_CORRUPT != 0 || RUN_ERR_READ != 0 || RUN_ERR_FULL != 0)); then
+        why="errors_during_the_replay(err_corrupt=$RUN_CORRUPT,err_read=$RUN_ERR_READ,err_full=$RUN_ERR_FULL)"
+    elif ((RUN_SPAN * 100 < TRACE_SECONDS * 95)); then
+        why="trace_ended_early(replayed_s=$RUN_SPAN,asked=$TRACE_SECONDS)"
+    elif ((RUN_BEHIND * TRACE_SPEED * 100 > TRACE_SECONDS * 5)); then
+        why="replay_fell_behind_the_server_clock(behind_s=$RUN_BEHIND)"
+    fi
+    if [[ -n "$why" ]]; then
+        h2="INCONCLUSIVE reason=$why"
+        h3="INCONCLUSIVE reason=$why"
+        RUN_INCONCLUSIVE=1
+    fi
     echo "run=$label"
+    echo "replayed_s=$RUN_SPAN behind_s=$RUN_BEHIND"
     if [[ "$head" == "h2" ]]; then
         echo "H2=$h2"
         echo "H3=$h3"
@@ -447,9 +476,12 @@ bench_trace() {
         exit 2
     fi
 
-    cargo build --release -q -p emberkv-server -p emberkv-bench
-    SERVER_BIN="$ROOT/target/release/emberkv-server"
-    BENCH_BIN="$ROOT/target/release/emberkv-bench"
+    local bin_dir="${BENCH_BIN_DIR:-$ROOT/target/release}"
+    if [[ -z "${BENCH_BIN_DIR:-}" ]]; then
+        cargo build --release -q -p emberkv-server -p emberkv-bench
+    fi
+    SERVER_BIN="$bin_dir/emberkv-server"
+    BENCH_BIN="$bin_dir/emberkv-bench"
 
     local platform="Linux"
     if grep -qi microsoft /proc/version 2>/dev/null; then
@@ -481,6 +513,21 @@ counter_or_absent() {
     echo "${v:-absent}"
 }
 
+# Nanoseconds of a clock that never steps (CLOCK_BOOTTIME, 10 ms resolution).
+monotonic_ns() {
+    local up _
+    read -r up _ </proc/uptime
+    echo $((10#${up%.*} * 1000000000 + 10#${up#*.} * 10000000))
+}
+
+# True while process $1 runs (a zombie has ended).
+is_running() {
+    local stat
+    { read -r stat <"/proc/$1/stat"; } 2>/dev/null || return 1
+    stat="${stat##*) }"
+    [[ "${stat%% *}" != "Z" ]]
+}
+
 # Starts the server on DATA_DIR and waits until STATS is answered with something other
 # than ERR_NOT_READY (every request is refused with it while Booting). The STATS text of
 # that answer is left in $1. Sets H8_PORT and H8_READY_NS (nanoseconds from just before the
@@ -490,7 +537,7 @@ h8_start() {
     local t0 t1 tries=0 limit
     limit=$((H8_READY_TIMEOUT_S * 100))
     H8_PORT="$(free_port)"
-    t0="$(date +%s%N)"
+    t0="$(monotonic_ns)"
     "$SERVER_BIN" run --dir "$DATA_DIR" --port "$H8_PORT" --ram-gb "$H8_RAM_GB" \
         "${H8_SERVER_FLAGS[@]}" &
     SERVER_PID=$!
@@ -507,7 +554,7 @@ h8_start() {
         fi
         sleep 0.01
     done
-    t1="$(date +%s%N)"
+    t1="$(monotonic_ns)"
     H8_READY_NS=$((t1 - t0))
 }
 
@@ -591,9 +638,12 @@ bench_h8() {
         h8_inconclusive "disk_too_small need_bytes=$need_bytes free_bytes=$free_bytes dir=$parent"
     fi
 
-    cargo build --release -q -p emberkv-server -p emberkv-bench
-    SERVER_BIN="$ROOT/target/release/emberkv-server"
-    BENCH_BIN="$ROOT/target/release/emberkv-bench"
+    local bin_dir="${BENCH_BIN_DIR:-$ROOT/target/release}"
+    if [[ -z "${BENCH_BIN_DIR:-}" ]]; then
+        cargo build --release -q -p emberkv-server -p emberkv-bench
+    fi
+    SERVER_BIN="$bin_dir/emberkv-server"
+    BENCH_BIN="$bin_dir/emberkv-bench"
 
     DATA_DIR="$(mktemp -d "$parent/bench-h8.XXXXXX")"
     "$SERVER_BIN" format --dir "$DATA_DIR" --shards 1 --shard-gb "$shard_gb" \
@@ -605,17 +655,22 @@ bench_h8() {
         --value-size "$value_size" --class durable >/dev/null
 
     local load_s=$(((${H8_KILL_MAX_S%.*}) + 60))
-    local round delay secs times=() sum_d0=0 sum_ckpt=0 d0 ckpt
+    local round delay secs times=() sum_d0=0 sum_ckpt=0 sum_ckpts=0 d0 ckpt ckpts name d replayed
+    local load_err="$DATA_DIR/load.err"
     for ((round = 1; round <= rounds; round++)); do
         # The baseline of the load phase is the STATS of the server as it stands now.
         "$BENCH_BIN" stats --port "$H8_PORT" >"$before"
         "$BENCH_BIN" mix --port "$H8_PORT" --keys "$keys" --key-size "$key_size" \
             --value-size "$value_size" --class durable --get-pct 50 --zipf 0.99 \
-            --conns "$conns" --seconds "$load_s" >/dev/null 2>&1 &
+            --conns "$conns" --seconds "$load_s" >/dev/null 2>"$load_err" &
         LOAD_PID=$!
         delay="$(h8_delay "$round")"
         sleep "$delay"
         "$BENCH_BIN" stats --port "$H8_PORT" >"$pre"
+        if ! is_running "$LOAD_PID"; then
+            cat "$load_err" >&2
+            h8_inconclusive "round_${round}_load_not_running_at_the_kill"
+        fi
         # kill -9 of the server's own PID, then wait until it is gone.
         kill -KILL "$SERVER_PID"
         wait "$SERVER_PID" 2>/dev/null || true
@@ -625,13 +680,33 @@ bench_h8() {
         fi
         wait "$LOAD_PID" 2>/dev/null || true
         LOAD_PID=""
+        # The kill ends the connections; any other error came from the load.
+        if grep -Eq 'ErrFull|ErrCorrupt|wrong value|answered Err' "$load_err"; then
+            cat "$load_err" >&2
+            h8_inconclusive "round_${round}_load_failed_before_the_kill"
+        fi
+        for name in full_ssd err_corrupt err_read; do
+            d="$(delta "$name" "$before" "$pre")"
+            if ((d != 0)); then
+                h8_inconclusive "round_${round}_${name}=${d}_during_the_load"
+            fi
+        done
 
         d0="$(delta ssd_bytes_d0 "$before" "$pre")"
         ckpt="$(delta ssd_bytes_ckpt "$before" "$pre")"
+        ckpts="$(delta ckpt_count "$before" "$pre")"
+        if ((d0 == 0)); then
+            h8_inconclusive "round_${round}_no_new_writes_before_the_kill"
+        fi
+        sum_ckpts=$((sum_ckpts + ckpts))
         sum_d0=$((sum_d0 + d0))
         sum_ckpt=$((sum_ckpt + ckpt))
 
         h8_start "$ready"
+        replayed="$(counter recover_replayed "$ready")"
+        if [[ ! "$replayed" =~ ^[0-9]+$ ]] || ((replayed == 0)); then
+            h8_inconclusive "round_${round}_recover_replayed=${replayed:-absent}"
+        fi
         secs="$(LC_ALL=C awk -v ns="$H8_READY_NS" 'BEGIN { printf "%.3f", ns / 1e9 }')"
         times+=("$secs")
         local c_us r_us t_us rest
@@ -652,20 +727,17 @@ bench_h8() {
     done
 
     local sorted median max
-    sorted="$(printf '%s\n' "${times[@]}" | sort -n)"
+    sorted="$(printf '%s\n' "${times[@]}" | LC_ALL=C sort -n)"
     median="$(LC_ALL=C awk '{ v[NR] = $1 } END { if (NR % 2) printf "%.3f", v[(NR + 1) / 2]; else printf "%.3f", (v[NR / 2] + v[NR / 2 + 1]) / 2 }' <<<"$sorted")"
     max="$(tail -n 1 <<<"$sorted")"
+    # No median unless a checkpoint completed under load at least once.
+    if ((sum_ckpts == 0)); then
+        h8_inconclusive "no_checkpoint_completed_during_the_load"
+    fi
     echo "H8_MEDIAN_S=$median"
     echo "H8_MAX_S=$max"
-    if ((sum_d0 == 0)); then
-        echo "CKPT_PER_D0=absent"
-        h8_inconclusive "no_ssd_bytes_d0_during_the_load"
-    fi
     echo "CKPT_PER_D0=$(LC_ALL=C awk -v c="$sum_ckpt" -v d="$sum_d0" 'BEGIN { printf "%.4f", c / d }')"
-    echo "ssd_bytes_ckpt=$sum_ckpt ssd_bytes_d0=$sum_d0"
-    if ((sum_ckpt == 0)); then
-        h8_inconclusive "no_checkpoint_during_the_load"
-    fi
+    echo "ssd_bytes_ckpt=$sum_ckpt ssd_bytes_d0=$sum_d0 ckpt_count=$sum_ckpts"
     remove_data_dir
 }
 
@@ -773,8 +845,11 @@ join_csv() {
 }
 
 # Sums counter $1 across every shard block in a `stats --shard all` output text $2.
+# "absent" unless each of the $3 shards reports counter $1 in the text $2.
 sum_all_shards_counter() {
-    awk -F= -v name="$1" '$1 == name { sum += $2 } END { printf "%d", sum }' <<<"$2"
+    awk -F= -v name="$1" -v shards="$3" '
+        $1 == name && $2 ~ /^[0-9]+$/ { sum += $2; seen++ }
+        END { if (seen == shards) printf "%d", sum; else printf "absent" }' <<<"$2"
 }
 
 # "shard-N ticks" for every shard thread of the server this script started.
@@ -1020,7 +1095,6 @@ h7_run_config() {
         H7_LAST_ZIPF="$H7_OPS"
         H7_LAST_LIMIT="$(h7_both_limits "$uni_limit" "$H7_LIMIT")"
         H7_LAST_RATIO="$(h7_ratio "$H7_LAST_ZIPF" "$H7_LAST_UNIFORM")"
-        echo "${label}_batched_ratio=$H7_LAST_RATIO limit=$H7_LAST_LIMIT"
 
         h7_measure "$label" depth1_uniform 0 1 "$shards"
         H7_LAST_D1_UNIFORM="$H7_OPS"
@@ -1029,15 +1103,24 @@ h7_run_config() {
         H7_LAST_D1_ZIPF="$H7_OPS"
         H7_LAST_D1_LIMIT="$(h7_both_limits "$d1_limit" "$H7_LIMIT")"
         H7_LAST_D1_RATIO="$(h7_ratio "$H7_LAST_D1_ZIPF" "$H7_LAST_D1_UNIFORM")"
-        echo "${label}_depth1_ratio=$H7_LAST_D1_RATIO limit=$H7_LAST_D1_LIMIT"
     fi
 
-    local all_stats hit_ssd to_ssd drop_cold
+    local all_stats hit_ssd to_ssd drop_cold missed
     all_stats="$("$BENCH_BIN" stats --port "$port" --shard all)"
-    hit_ssd="$(sum_all_shards_counter hit_ssd_cache "$all_stats")"
-    to_ssd="$(sum_all_shards_counter ram_to_ssd "$all_stats")"
-    drop_cold="$(sum_all_shards_counter ram_drop_cold "$all_stats")"
-    echo "${label}_in_ram_check hit_ssd_cache=$hit_ssd ram_to_ssd=$to_ssd ram_drop_cold=$drop_cold"
+    hit_ssd="$(sum_all_shards_counter hit_ssd_cache "$all_stats" "$shards")"
+    to_ssd="$(sum_all_shards_counter ram_to_ssd "$all_stats" "$shards")"
+    drop_cold="$(sum_all_shards_counter ram_drop_cold "$all_stats" "$shards")"
+    missed="$(sum_all_shards_counter miss_cache "$all_stats" "$shards")"
+    local check="hit_ssd_cache=$hit_ssd ram_to_ssd=$to_ssd ram_drop_cold=$drop_cold miss_cache=$missed"
+    echo "${label}_in_ram_check $check"
+    if [[ "$hit_ssd $to_ssd $drop_cold $missed" != "0 0 0 0" ]]; then
+        echo "H7=INCONCLUSIVE reason=data_not_all_in_ram config=$label ${check// /,}"
+        exit 3
+    fi
+    if ((run_zipf == 1)); then
+        echo "${label}_batched_ratio=$H7_LAST_RATIO limit=$H7_LAST_LIMIT"
+        echo "${label}_depth1_ratio=$H7_LAST_D1_RATIO limit=$H7_LAST_D1_LIMIT"
+    fi
 
     stop_server
     remove_data_dir
@@ -1179,6 +1262,30 @@ delta_or_absent() {
     echo $((after - before))
 }
 
+# Waits until the SSD write counters of the server on port $1 stand still, so
+# that no checkpoint or cleaner write is half counted, and leaves the last STATS
+# in $2. Fails if STATS is not answered or the server keeps writing.
+h4_settle() {
+    local port="$1" out="$2" seen="" now same=0 tries=0
+    local limit
+    limit="$(LC_ALL=C awk -v t="$H4_SETTLE_TIMEOUT_S" -v s="$H4_SETTLE_S" 'BEGIN { printf "%d", t / s }')"
+    while ((same < 3)); do
+        "$BENCH_BIN" stats --port "$port" >"$out" 2>/dev/null || return 1
+        now="$(grep -E '^(ssd_bytes_(d0|d1|d2|ckpt)|ckpt_count)=' "$out" || true)"
+        if [[ "$now" == "$seen" ]]; then
+            same=$((same + 1))
+        else
+            same=0
+            seen="$now"
+        fi
+        tries=$((tries + 1))
+        if ((tries > limit)); then
+            return 1
+        fi
+        sleep "$H4_SETTLE_S"
+    done
+}
+
 # Runs one H4 workload ($1 = label, $2 = zipf theta) on a fresh temporary store.
 # Sets H4_RUN_STATUS ("COMPLETE", "ERR_FULL", or "ZERO_CLIENT"),
 # H4_LAST_DATA_WAF, and H4_LAST_TOTAL_WAF.
@@ -1223,14 +1330,17 @@ h4_run_workload() {
         --class durable >/dev/null 2>"$fill_err" || fill_rc=$?
 
     local stats_before="$DATA_DIR/stats-before"
-    local fill_full_ssd=0
-    if kill -0 "$SERVER_PID" 2>/dev/null && "$BENCH_BIN" stats --port "$port" >"$stats_before" 2>/dev/null; then
+    local fill_full_ssd="absent"
+    if h4_settle "$port" "$stats_before"; then
         fill_full_ssd="$(counter full_ssd "$stats_before")"
-        fill_full_ssd="${fill_full_ssd:-0}"
+        fill_full_ssd="${fill_full_ssd:-absent}"
+    elif ((fill_rc == 0)); then
+        echo "H4=INCONCLUSIVE reason=server_did_not_answer_or_never_became_quiet phase=fill"
+        exit 3
     fi
 
     if ((fill_rc != 0)); then
-        if grep -qi 'ErrFull' "$fill_err" || ((fill_full_ssd > 0)); then
+        if grep -qi 'ErrFull' "$fill_err" || [[ "$fill_full_ssd" =~ ^[1-9] ]]; then
             echo "h4_run=$label status=INCOMPLETE reason=ERR_FULL phase=fill full_ssd=$fill_full_ssd"
             H4_RUN_STATUS="ERR_FULL"
             stop_server
@@ -1240,6 +1350,10 @@ h4_run_workload() {
         echo "h4 ($label): fill failed (exit $fill_rc)" >&2
         cat "$fill_err" >&2 || true
         exit 1
+    fi
+    if [[ "$fill_full_ssd" == "absent" ]]; then
+        echo "H4=INCONCLUSIVE reason=missing_counter full_ssd"
+        exit 3
     fi
     if ((fill_full_ssd > 0)); then
         echo "h4_run=$label status=INCOMPLETE reason=ERR_FULL phase=fill full_ssd=$fill_full_ssd"
@@ -1260,11 +1374,12 @@ h4_run_workload() {
         --seed "$H4_SEED" >"$mix_out" 2>"$mix_err" || mix_rc=$?
 
     local stats_after="$DATA_DIR/stats-after"
-    if ! kill -0 "$SERVER_PID" 2>/dev/null || ! "$BENCH_BIN" stats --port "$port" >"$stats_after" 2>/dev/null; then
-        echo "h4 ($label): server stopped or refused STATS after overwrite (mix_rc=$mix_rc)" >&2
+    if ! h4_settle "$port" "$stats_after"; then
+        echo "H4=INCONCLUSIVE reason=server_stopped_or_never_became_quiet_after_the_overwrite mix_rc=$mix_rc"
+        echo "h4 ($label): server stopped, refused STATS or kept writing after overwrite (mix_rc=$mix_rc)" >&2
         cat "$mix_err" >&2 || true
         cat "$server_log" >&2 || true
-        exit 1
+        exit 3
     fi
 
     local d_full_ssd
@@ -1299,14 +1414,14 @@ h4_run_workload() {
     d_err_read="$(delta err_read "$stats_before" "$stats_after")"
     d_clean_segs="$(delta_or_absent clean_segs "$stats_before" "$stats_after")"
 
-    local d1_num="$d_d1" d2_num="$d_d2"
-    if [[ "$d_d1" == "absent" ]]; then
-        d1_num=0
-        H4_CLEANER_COUNTERS_ABSENT=1
+    # A counter the server does not report is unknown, not 0.
+    if [[ "$d_d1" == "absent" || "$d_d2" == "absent" ]]; then
+        echo "H4=INCONCLUSIVE reason=missing_counter ssd_bytes_d1=$d_d1 ssd_bytes_d2=$d_d2"
+        exit 3
     fi
-    if [[ "$d_d2" == "absent" ]]; then
-        d2_num=0
-        H4_CLEANER_COUNTERS_ABSENT=1
+    if ((d_corrupt != 0 || d_err_read != 0)); then
+        echo "H4=INCONCLUSIVE reason=errors_during_the_overwrite err_corrupt=$d_corrupt err_read=$d_err_read"
+        exit 3
     fi
 
     if ((d_client == 0)); then
@@ -1317,9 +1432,9 @@ h4_run_workload() {
         return 0
     fi
 
-    H4_LAST_DATA_WAF="$(LC_ALL=C awk -v d0="$d_d0" -v d1="$d1_num" -v d2="$d2_num" -v c="$d_client" \
+    H4_LAST_DATA_WAF="$(LC_ALL=C awk -v d0="$d_d0" -v d1="$d_d1" -v d2="$d_d2" -v c="$d_client" \
         'BEGIN { printf "%.4f", (d0 + d1 + d2) / c }')"
-    H4_LAST_TOTAL_WAF="$(LC_ALL=C awk -v d0="$d_d0" -v d1="$d1_num" -v d2="$d2_num" -v ck="$d_ckpt" -v c="$d_client" \
+    H4_LAST_TOTAL_WAF="$(LC_ALL=C awk -v d0="$d_d0" -v d1="$d_d1" -v d2="$d_d2" -v ck="$d_ckpt" -v c="$d_client" \
         'BEGIN { printf "%.4f", (d0 + d1 + d2 + ck) / c }')"
     H4_RUN_STATUS="COMPLETE"
 
@@ -1346,6 +1461,8 @@ bench_h4() {
     H4_DIR="${H4_DIR:-$ROOT/target}"
     H4_READY_TIMEOUT_S="${H4_READY_TIMEOUT_S:-120}"
     H4_ALLOW_BUFFERED="${H4_ALLOW_BUFFERED:-0}"
+    H4_SETTLE_S="${H4_SETTLE_S:-2}"
+    H4_SETTLE_TIMEOUT_S="${H4_SETTLE_TIMEOUT_S:-300}"
 
     local var
     for var in "$H4_KEY_SIZE" "$H4_CONNS" "$H4_READY_TIMEOUT_S"; do
@@ -1426,7 +1543,6 @@ bench_h4() {
     SERVER_BIN="$bin_dir/emberkv-server"
     BENCH_BIN="$bin_dir/emberkv-bench"
 
-    H4_CLEANER_COUNTERS_ABSENT=0
     h4_run_workload zipf099 0.99
     local zipf_status="$H4_RUN_STATUS" zipf_data="$H4_LAST_DATA_WAF" zipf_total="$H4_LAST_TOTAL_WAF"
 
@@ -1447,9 +1563,6 @@ bench_h4() {
     echo "H4_UNIFORM_DATA_WAF=$uni_data"
     echo "H4_UNIFORM_TOTAL_WAF=$uni_total"
     echo "H4=$zipf_total"
-    if ((H4_CLEANER_COUNTERS_ABSENT != 0)); then
-        echo "H4_NOTE=cleaner_counters_absent"
-    fi
 }
 
 case "${1:-}" in
