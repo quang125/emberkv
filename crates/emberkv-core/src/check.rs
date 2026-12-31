@@ -361,7 +361,17 @@ fn verify_reads_counted(shard: &Shard) -> usize {
 fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> Result<(), String> {
     let reserved = d0.reserved_seg();
     let mut chain: BTreeSet<SegId> = BTreeSet::new();
-    let mut seg = shard.d0_first;
+    // Once a checkpoint is in effect, D0 segments before its replay segment may
+    // have been given back: the chain is whole only from `d0_base` on.
+    let in_effect = shard
+        .sb
+        .as_ref()
+        .is_some_and(|sb| sb.ckpt_first_seg.is_some());
+    let mut seg = if in_effect {
+        shard.d0_base.0
+    } else {
+        shard.d0_first
+    };
     // Last LSN, lower bound on the last epoch, and `chain_seq` of the last segment.
     let (base, base_lsn) = shard.d0_base;
     let mut last: Option<(Lsn, u32)> = None;
@@ -374,8 +384,13 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
         let Some(meta) = shard.segs.meta(seg) else {
             return Err(fail("it is in the chain and free".to_string()));
         };
+        // A swept segment stays in the chain until it is given back. Only one the
+        // checkpoint in effect covers can have been swept (INV-12).
+        let swept = meta.state == SegState::PendingFree && meta.last_lsn <= shard.ckpt_lsn;
         let want = if d0.open_seg() == Some(seg) {
             SegState::Open
+        } else if swept {
+            SegState::PendingFree
         } else {
             SegState::Sealed
         };
@@ -389,7 +404,7 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
         // then its header comes from the disk and its records are not walked.
         let cold = meta.image.is_none()
             && !shard.cfg.ram_only
-            && want == SegState::Sealed
+            && want != SegState::Open
             && meta.durable >= meta.fill;
         let on_disk;
         let image = match meta.image.as_ref() {
@@ -462,14 +477,23 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
             d0.next_lsn()
         ));
     }
-    let stray = shard.segs.ssd_ids_in_use().into_iter().find(|&s| {
-        let is_d0 = shard.segs.meta(s).is_some_and(|m| m.stream == Stream::D0);
-        is_d0 && s != reserved && !chain.contains(&s)
-    });
-    match stray {
-        Some(s) => Err(format!("INV-11: D0 segment {} is not in the chain", s.0)),
-        None => Ok(()),
+    for s in shard.segs.ssd_ids_in_use() {
+        let Some(meta) = shard.segs.meta(s) else {
+            continue;
+        };
+        if meta.stream != Stream::D0 || s == reserved || chain.contains(&s) {
+            continue;
+        }
+        // Off the chain: only what lies before the replay point.
+        let before = in_effect
+            && matches!(meta.state, SegState::Sealed | SegState::PendingFree)
+            && meta.last_lsn <= shard.ckpt_lsn;
+        if !before {
+            return Err(format!("INV-11: D0 segment {} is not in the chain", s.0));
+        }
+        check_synced(s, meta, disk)?;
     }
+    Ok(())
 }
 
 /// INV-17: the bytes of a D0 segment that count as durable are synced.

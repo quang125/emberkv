@@ -1106,6 +1106,7 @@ impl Shard {
         if let Err(reason) = self.recount_live() {
             return self.fail(&reason, out);
         }
+        self.restore_pending(&r.table, &r.chain);
         self.ckpt.d0_bytes = self.replayed_bytes(&r);
         // Only the last segment has an image; it is closing when it is full.
         let open = self.d0.as_ref().and_then(|d0| d0.open_seg());

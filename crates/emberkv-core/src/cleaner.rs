@@ -294,8 +294,9 @@ impl Shard {
     /// The segment the cleaner would start to sweep now (sections 14.1 and 14.2):
     /// `None` when it has no reason to start, when no segment is a candidate, when
     /// the destination has no room for the best one, and while the shard is not
-    /// `Ready` or a checkpoint runs. Changes nothing but the size of the index
-    /// the reserves are computed from.
+    /// `Ready` or a checkpoint runs. Besides the size of the index the reserves
+    /// are computed from, it records for section 12.1 whether an attempt found
+    /// nothing.
     pub fn cleaner_select(&mut self) -> Option<SegId> {
         if self.phase != Phase::Ready {
             return None;
@@ -322,7 +323,12 @@ impl Shard {
             has_closed_cache,
             dest_open_unused: DestOpenUnused { d1, d2 },
         };
-        select_segment(&self.segs, &input)
+        let picked = select_segment(&self.segs, &input);
+        // With a checkpoint running the cleaner rests: that is no attempt.
+        if !input.ckpt_running {
+            self.ckpt.cleaner_stuck = picked.is_none();
+        }
+        picked
     }
 }
 

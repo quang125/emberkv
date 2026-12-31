@@ -17,6 +17,9 @@ pub mod index;
 pub mod io;
 pub mod ops;
 pub mod ram;
+mod reclaim;
+#[cfg(test)]
+mod reclaim_tests;
 pub mod record;
 pub mod recover;
 pub mod sched;

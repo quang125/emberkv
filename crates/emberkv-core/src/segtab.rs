@@ -201,6 +201,9 @@ pub struct SegTab {
     overflow_slots: u64,
     /// SSD segments the running checkpoint has taken.
     ckpt_held: u32,
+    /// The SSD segments in state `PendingFree`, kept by `mark_pending_free` and
+    /// `free_pending`: the only ways into and out of that state.
+    pending: BTreeSet<SegId>,
     /// RAM segments by `seg_id - RAM_SEG_BASE`; `None` is a free segment.
     ram: Vec<Option<SegMeta>>,
     /// Indexes of `ram` that are `None`.
@@ -242,6 +245,7 @@ impl SegTab {
             main_pages: 0,
             overflow_slots: 0,
             ckpt_held: 0,
+            pending: BTreeSet::new(),
             ram: (0..ram_segs).map(|_| None).collect(),
             ram_free_idx: (0..ram_segs).collect(),
             ram_used: 0,
@@ -498,11 +502,12 @@ impl SegTab {
     /// Number of SSD segments currently in state `PendingFree`.
     pub fn pending_free_count(&self) -> u32 {
         // At most ssd_segs, which is a u32.
-        self.ssd
-            .iter()
-            .flatten()
-            .filter(|m| m.state == SegState::PendingFree)
-            .count() as u32
+        self.pending.len() as u32
+    }
+
+    /// Ids of the SSD segments in state `PendingFree`, in increasing order.
+    pub(crate) fn pending_free_ids(&self) -> Vec<SegId> {
+        self.pending.iter().copied().collect()
     }
 
     /// Maintained `(rec_total, rec_live)` sums over D0, D1, D2 segments in
@@ -581,14 +586,19 @@ impl SegTab {
         if seg.is_ram_only() {
             return false;
         }
-        self.change(seg, |m| {
-            let ok = is_durable_stream(m.stream) && m.state == SegState::Sealed;
-            if ok {
-                m.state = SegState::PendingFree;
-            }
-            ok
-        })
-        .unwrap_or(false)
+        let moved = self
+            .change(seg, |m| {
+                let ok = is_durable_stream(m.stream) && m.state == SegState::Sealed;
+                if ok {
+                    m.state = SegState::PendingFree;
+                }
+                ok
+            })
+            .unwrap_or(false);
+        if moved {
+            self.pending.insert(seg);
+        }
+        moved
     }
 
     /// Return a `PendingFree` SSD segment (with no RAM image) to `Free`.
@@ -604,6 +614,7 @@ impl SegTab {
             return false;
         }
         self.ssd[seg.0 as usize] = None;
+        self.pending.remove(&seg);
         self.ssd_free.insert(seg);
         true
     }

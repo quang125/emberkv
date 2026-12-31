@@ -85,10 +85,21 @@ pub(crate) struct CkptRun {
     staged: VecDeque<Vec<u8>>,
     /// Segments taken so far, in chain order; the last one may still be `Reserved`.
     pub(crate) segs: Vec<SegId>,
+    /// The returned set (section 12.3, step 3): the segments that were
+    /// `PendingFree` when this checkpoint started. Free once it takes effect,
+    /// and not written in its table.
+    pub(crate) returned: Vec<SegId>,
     /// `Checkpointer::d0_bytes` when `ckpt_lsn` was fixed.
     d0_bytes_at_start: u64,
     /// The superblock that points at this checkpoint, from step `SbWrite` on.
     new_sb: Option<Superblock>,
+}
+
+impl CkptRun {
+    /// The segment a recovery from this checkpoint starts to replay in.
+    pub(crate) fn replay_seg(&self) -> SegId {
+        self.state.replay_seg
+    }
 }
 
 /// The checkpoint in effect and the one being written.
@@ -103,6 +114,9 @@ pub(crate) struct Checkpointer {
     pub(crate) last_ns: u64,
     /// After a cancel: the number of free segments it left.
     retry_above: Option<u32>,
+    /// "The cleaner cannot make progress" of section 12.1: its latest attempt
+    /// found nothing to sweep, or had to stop for lack of a segment.
+    pub(crate) cleaner_stuck: bool,
 }
 
 impl Shard {
@@ -124,23 +138,32 @@ impl Shard {
         self.ckpt.run.as_ref().is_some_and(|run| run.step == step)
     }
 
-    /// The first two conditions of section 12.1. Both need bytes in D0, so a shard
-    /// with cache commands only never gets here. After a cancel, a new attempt
-    /// must have a chance: more free segments than the last one left, or as many
-    /// as a checkpoint needs.
+    /// The conditions of section 12.1 but the clean shutdown. After a cancel, a
+    /// new attempt must have a chance (`ckpt_may_retry`).
     fn ckpt_due(&mut self, now: Time) -> bool {
-        if self.phase != Phase::Ready || self.ckpt.d0_bytes == 0 {
+        if self.phase != Phase::Ready {
             return false;
         }
+        // For `N`, and with it the levels of condition 4.
+        self.note_index_size();
+        (self.ckpt_periodic_due(now) || self.ckpt_space_short()) && self.ckpt_may_retry()
+    }
+
+    /// The first two conditions. Both need bytes in D0, so a shard with cache
+    /// commands only never gets here.
+    fn ckpt_periodic_due(&self, now: Time) -> bool {
         let elapsed = now.mono_ns.saturating_sub(self.ckpt.last_ns);
         let interval = u64::from(self.cfg.ckpt_max_interval_s) * NS_PER_S;
-        if self.ckpt.d0_bytes < self.cfg.ckpt_d0_bytes && elapsed < interval {
-            return false;
-        }
+        self.ckpt.d0_bytes > 0
+            && (self.ckpt.d0_bytes >= self.cfg.ckpt_d0_bytes || elapsed >= interval)
+    }
+
+    /// True unless the last checkpoint was cancelled and no more segments are
+    /// free than it left, nor as many as a checkpoint needs.
+    pub(crate) fn ckpt_may_retry(&self) -> bool {
         let Some(left) = self.ckpt.retry_above else {
             return true;
         };
-        self.note_index_size();
         let free = self.segs.ssd_free();
         free > left || free >= self.segs.ckpt_segs_needed()
     }
@@ -162,9 +185,12 @@ impl Shard {
         if self.phase == Phase::Stopped {
             return false;
         }
-        let Some(run) = self.new_ckpt_run(clean, out) else {
+        let Some(mut run) = self.new_ckpt_run(clean, out) else {
             return false;
         };
+        // Recorded here and not at step 3: a segment that turns `PendingFree`
+        // while the checkpoint runs, in step 1 too, is not returned by it.
+        run.returned = self.segs.pending_free_ids();
         self.ckpt.run = Some(run);
         copies != CopiesLeft::Nothing || self.begin_ckpt_copy(now, out)
     }
@@ -175,9 +201,12 @@ impl Shard {
         if !self.ckpt_at(CkptStep::Copies) || self.sync_copies(out) != CopiesLeft::Nothing {
             return;
         }
-        let clean = self.ckpt.run.take().is_some_and(|run| run.clean);
-        self.ckpt.run = self.new_ckpt_run(clean, out);
-        if self.ckpt.run.is_some() {
+        let Some(old) = self.ckpt.run.take() else {
+            return;
+        };
+        self.ckpt.run = self.new_ckpt_run(old.clean, out);
+        if let Some(run) = self.ckpt.run.as_mut() {
+            run.returned = old.returned;
             self.begin_ckpt_copy(now, out);
         }
     }
@@ -185,6 +214,7 @@ impl Shard {
     /// Takes and opens the first segment of the checkpoint. False when it cannot be
     /// had, which cancels the checkpoint.
     fn begin_ckpt_copy(&mut self, now: Time, out: &mut Vec<Action>) -> bool {
+        self.keep_returnable();
         self.note_index_size();
         if self.reserve_ckpt_seg().is_none() || !self.open_ckpt_seg(now) {
             self.cancel_ckpt(out);
@@ -225,6 +255,7 @@ impl Shard {
             tail_staged: false,
             staged: VecDeque::new(),
             segs: Vec::new(),
+            returned: Vec::new(),
             d0_bytes_at_start: self.ckpt.d0_bytes,
             new_sb: None,
         })
@@ -345,7 +376,8 @@ impl Shard {
 
     /// Stages the segment table, the state and the end entry, all of one moment.
     fn stage_tail(&mut self) {
-        let table = self.ckpt_table();
+        let returned = self.ckpt.run.as_ref().map_or(&[][..], |run| &run.returned);
+        let table = self.ckpt_table(returned);
         let Some(run) = self.ckpt.run.as_mut() else {
             return;
         };
@@ -360,12 +392,14 @@ impl Shard {
         run.tail_staged = true;
     }
 
-    /// The SSD segments in use, in increasing `seg_id`, but for the CKPT ones:
-    /// those are the chain in effect, free once this checkpoint takes effect, and
-    /// the chain of this checkpoint, found through its headers.
-    fn ckpt_table(&self) -> Vec<SegEntry> {
+    /// The SSD segments in use, in increasing `seg_id`, but for the CKPT ones
+    /// and the returned set: those are the chain in effect and `returned`, free
+    /// once this checkpoint takes effect, and the chain of this checkpoint, found
+    /// through its headers. `returned` is in increasing order.
+    fn ckpt_table(&self, returned: &[SegId]) -> Vec<SegEntry> {
         let in_use = self.segs.ssd_ids_in_use().into_iter();
         in_use
+            .filter(|seg| returned.binary_search(seg).is_err())
             .filter_map(|seg| Some((seg, self.segs.meta(seg)?)))
             .filter(|(_, m)| m.stream != Stream::Ckpt)
             .map(|(seg, m)| SegEntry {
@@ -512,7 +546,9 @@ impl Shard {
         let old = std::mem::replace(&mut self.ckpt.live, run.segs);
         self.segs.set_ckpt_held(0);
         self.stats.ckpt_count += 1;
-        self.release_ckpt_segs(&old, out);
+        self.release_at_effect(&old, &run.returned, run.state.replay_seg, out);
+        // The cleaner has not tried since.
+        self.ckpt.cleaner_stuck = false;
         // What was submitted since the start is not in the checkpoint for sure.
         self.ckpt.d0_bytes = self.ckpt.d0_bytes.saturating_sub(run.d0_bytes_at_start);
         self.ckpt.last_ns = now.mono_ns;
