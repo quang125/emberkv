@@ -67,12 +67,14 @@ fn cold_read_is_not_the_default_scenario_any_more() {
 // Taken again with T-7.3, which adds the STATS lines `segs_pending`, `clean_segs`,
 // `clean_read_bytes`, `clean_copy_bytes` and `clean_quarantined`. Without these five
 // lines STATS gives the digests of T-7.1: nothing else changes.
+// T-7.4 changes seeds 1 and 42 of `durable-basic`. Their 24-segment stores
+// reclaim space through checkpoints and accept more durable PUTs.
 #[test]
-fn the_digests_of_the_older_scenarios_do_not_change() {
+fn the_older_scenarios_match_their_recorded_digests_and_put_counts() {
     let golden: [(&str, u64, u32, u64, u64); 6] = [
         ("durable-basic", 0, 0x871a_2d3d, 7360, 7003),
-        ("durable-basic", 1, 0x2f5b_e2d7, 1462, 1104),
-        ("durable-basic", 42, 0x8154_ff0d, 1273, 1116),
+        ("durable-basic", 1, 0xb3a9_709b, 7869, 7511),
+        ("durable-basic", 42, 0x0113_1e7f, 2656, 2499),
         ("cache-ram", 0, 0x4172_1797, 0, 0),
         ("cache-ram", 1, 0x2a61_260c, 0, 0),
         ("cache-ram", 42, 0x120a_27d9, 0, 0),

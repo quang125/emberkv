@@ -384,13 +384,22 @@ fn verify_reads_counted(shard: &Shard) -> usize {
     waiting.sum()
 }
 
-/// INV-11 along the D0 chain, from its first segment to the reserved one, and
-/// the part of INV-17 about the disk. The LSNs count from `Shard::d0_base` on:
-/// the segments before it come from the table of a checkpoint, without them.
+/// INV-11 along the D0 chain from `Shard::d0_base` to the reserved segment,
+/// and the part of INV-17 about the disk for every D0 segment.
 fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> Result<(), String> {
     let reserved = d0.reserved_seg();
     let mut chain: BTreeSet<SegId> = BTreeSet::new();
-    let mut seg = shard.d0_first;
+    // Once a checkpoint is in effect, D0 segments before its replay segment may
+    // have been given back: the chain is whole only from `d0_base` on.
+    let in_effect = shard
+        .sb
+        .as_ref()
+        .is_some_and(|sb| sb.ckpt_first_seg.is_some());
+    let mut seg = if in_effect {
+        shard.d0_base.0
+    } else {
+        shard.d0_first
+    };
     // Last LSN, lower bound on the last epoch, and `chain_seq` of the last segment.
     let (base, base_lsn) = shard.d0_base;
     let mut last: Option<(Lsn, u32)> = None;
@@ -477,6 +486,15 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
             open.0
         ));
     }
+    if let Some(replay) = shard
+        .ckpt_replay
+        .filter(|s| *s != reserved && !chain.contains(s))
+    {
+        return Err(format!(
+            "INV-11: replay segment {} is not in the chain",
+            replay.0
+        ));
+    }
     match shard.segs.meta(reserved) {
         Some(m) if m.state == SegState::Reserved && m.stream == Stream::D0 => {}
         other => {
@@ -500,14 +518,29 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
             d0.next_lsn()
         ));
     }
-    let stray = shard.segs.ssd_ids_in_use().into_iter().find(|&s| {
-        let is_d0 = shard.segs.meta(s).is_some_and(|m| m.stream == Stream::D0);
-        is_d0 && s != reserved && !chain.contains(&s)
-    });
-    match stray {
-        Some(s) => Err(format!("INV-11: D0 segment {} is not in the chain", s.0)),
-        None => Ok(()),
+    let base_seq = shard
+        .segs
+        .meta(base)
+        .filter(|m| m.state != SegState::Reserved)
+        .map_or(shard.segs.next_seg_seq(), |m| m.seg_seq);
+    for s in shard.segs.ssd_ids_in_use() {
+        let Some(meta) = shard.segs.meta(s) else {
+            continue;
+        };
+        if meta.stream != Stream::D0 || s == reserved || chain.contains(&s) {
+            continue;
+        }
+        // Off the chain: only what lies before the replay point.
+        let before = in_effect
+            && matches!(meta.state, SegState::Sealed | SegState::PendingFree)
+            && meta.seg_seq < base_seq
+            && meta.last_lsn <= shard.ckpt_lsn;
+        if !before {
+            return Err(format!("INV-11: D0 segment {} is not in the chain", s.0));
+        }
+        check_synced(s, meta, disk)?;
     }
+    Ok(())
 }
 
 /// INV-17: the bytes of a D0 segment that count as durable are synced.

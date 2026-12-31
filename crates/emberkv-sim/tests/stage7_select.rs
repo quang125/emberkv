@@ -1,5 +1,5 @@
-//! T-7.2 acceptance 6 (reopen half): durable-class totals in `SegTab` match a
-//! full scan after reopening the store through crash recovery.
+//! Stage 7 recovery tests for durable-class totals and for reclaiming space
+//! after a full store accepts deletes.
 
 use emberkv_core::api::{Action, IoBuf, Op, Response, ShardConfig};
 use emberkv_core::consts::{
@@ -137,4 +137,83 @@ fn acc6_durable_totals_match_scan_after_reopen() {
     let (total, live) = h2.machine.segtab().durable_totals();
     assert!(total > 0, "expected sealed durable records after reopen");
     assert!(live <= total, "live {live} exceeded total {total}");
+}
+
+#[test]
+fn deleting_half_of_a_full_store_makes_the_refused_put_succeed() {
+    let open = |disk| {
+        Harness::new(
+            disk,
+            Clock {
+                mono_ns: 0,
+                wall_s: 1000,
+            },
+            |now, out| Shard::open(cfg(), now, out),
+        )
+    };
+    let mut h = open(new_disk());
+    h.run_until_idle();
+    let key = |i| format!("fill{i:04}").into_bytes();
+    let value = vec![b'v'; VAL_MAX];
+    let put = |i| Op::Put {
+        class: Class::Durable,
+        key: key(i),
+        value: value.clone(),
+        ttl_s: 0,
+    };
+    let get = |i| Op::Get {
+        class: Class::Durable,
+        key: key(i),
+    };
+    let req = |h: &mut Harness<Shard>, op| {
+        h.request(1, 1, op);
+        h.run_until_idle();
+        let replies = h.take_replies();
+        assert_eq!(replies.len(), 1);
+        replies.into_iter().next().unwrap().2
+    };
+    let n = (0..5000)
+        .find(|&i| match req(&mut h, put(i)) {
+            Response::Ok => false,
+            Response::ErrFull => true,
+            reply => panic!("unexpected PUT reply: {reply:?}"),
+        })
+        .expect("durable PUT reaches the reserve");
+    assert!(n > 0);
+    assert_eq!(h.machine.stats().full_ssd, 1);
+    assert_eq!(h.machine.stats().clean_segs, 0);
+    for _ in 0..3 {
+        assert_eq!(req(&mut h, put(n)), Response::ErrFull);
+    }
+    assert_eq!(req(&mut h, get(0)), Response::Value(value.clone()));
+    assert_eq!(req(&mut h, get(n - 1)), Response::Value(value.clone()));
+
+    let ckpts = h.machine.stats().ckpt_count;
+    for i in 0..n / 2 {
+        h.request(
+            1,
+            i + 1,
+            Op::Delete {
+                class: Class::Durable,
+                key: key(2 * i),
+            },
+        );
+    }
+    h.run_until_idle();
+    let replies = h.take_replies();
+    assert_eq!(replies.len(), (n / 2) as usize);
+    assert!(replies.iter().all(|(_, _, reply)| *reply == Response::Ok));
+    let stats = h.machine.stats();
+    assert!(stats.clean_segs > 0 && stats.clean_copy_bytes > 0);
+    assert!(stats.ckpt_count > ckpts);
+    assert!(h.machine.segtab().ssd_free() > h.machine.segtab().reserve_put());
+    assert_eq!(req(&mut h, put(n)), Response::Ok);
+    h.machine.check_invariants(&h.disk).unwrap();
+
+    let mut h = open(h.crash(&mut Rng::new(74), &LOSE_ALL));
+    h.run_until_idle();
+    assert_eq!(req(&mut h, get(0)), Response::NotFound);
+    assert_eq!(req(&mut h, get(1)), Response::Value(value.clone()));
+    assert_eq!(req(&mut h, get(n)), Response::Value(value));
+    h.machine.check_invariants(&h.disk).unwrap();
 }

@@ -471,8 +471,12 @@ fn a_checkpoint_that_finds_no_segment_is_given_up_until_there_are_enough() {
     c.ram_segs = 90;
     let mut h = open(c, 20);
     let mut stored = 0;
-    while run(&mut h, put(Class::Durable, b"k", &[7; VAL_MAX])) == Response::Ok {
+    // Distinct keys: the cleaner and the returned segments would give back the
+    // space of overwritten records, and the store would never stay full.
+    let name = |i: u64| format!("k{i:05}").into_bytes();
+    while run(&mut h, put(Class::Durable, &name(stored), &[7; VAL_MAX])) == Response::Ok {
         stored += 1;
+        assert!(stored < 1000, "the store never fills");
     }
     let free = h.machine.shard.segtab().ssd_free();
     assert!(stored > 200 && free == 14, "{stored} stored, {free} free");
@@ -487,7 +491,9 @@ fn a_checkpoint_that_finds_no_segment_is_given_up_until_there_are_enough() {
         class: Class::Durable,
         key: key.to_vec(),
     };
-    assert_eq!(run(&mut h, del(b"k")), Response::Ok);
+    // The newest key: its record is at the tail of the log, which is never swept.
+    let last = name(stored - 1);
+    assert_eq!(run(&mut h, del(&last)), Response::Ok);
     for i in 0..KEYS {
         quick(&mut h, put(Class::Cache, &i.to_le_bytes(), b""));
     }
@@ -512,7 +518,7 @@ fn a_checkpoint_that_finds_no_segment_is_given_up_until_there_are_enough() {
     assert_eq!(superblock(&h.disk), sb);
     assert_eq!(in_effect(&h.disk).ids(), chain);
     // It goes on, without a new attempt in every tick.
-    let (class, key) = (Class::Durable, b"k".to_vec());
+    let (class, key) = (Class::Durable, last);
     let get = Op::Get { class, key };
     for _ in 0..10 {
         assert_eq!(run(&mut h, get.clone()), Response::NotFound);

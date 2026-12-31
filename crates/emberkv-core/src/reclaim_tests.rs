@@ -1,0 +1,713 @@
+//! T-7.4: when a swept segment is free again, the checkpoint for lack of space,
+//! and what a full store still accepts.
+
+use std::collections::BTreeSet;
+
+use crate::api::{Action, Op, Response};
+use crate::ckpt::CkptStep;
+use crate::consts::{CKPT_FREE_DIV, CKPT_URGENT_DIV, CKPT_YIELD_DIV, SEG_SIZE, VAL_MAX};
+use crate::record::RecordSpec;
+use crate::segtab::{ssd_offset, SegState};
+use crate::shard::testkit::{cfg, ddel, dget, dput, D0Rig, EPOCH};
+use crate::types::{Class, SegId, Stream};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn start_ckpt(rig: &mut D0Rig) {
+    let mut out = Vec::new();
+    assert!(rig.shard.start_ckpt(false, rig.now, &mut out));
+    rig.take_actions(out);
+}
+
+/// Step 4 of `tick` alone: no other step runs.
+fn ckpt_tick(rig: &mut D0Rig) {
+    let mut out = Vec::new();
+    rig.shard.ckpt_tick(rig.now, &mut out);
+    rig.take_actions(out);
+}
+
+fn running(rig: &D0Rig) -> bool {
+    rig.shard.ckpt.run.is_some()
+}
+
+fn finish_ckpt(rig: &mut D0Rig) {
+    while running(rig) {
+        if !rig.step() {
+            rig.tick();
+        }
+    }
+}
+
+fn checkpoint(rig: &mut D0Rig) {
+    let count = rig.shard.stats().ckpt_count;
+    start_ckpt(rig);
+    finish_ckpt(rig);
+    assert_eq!(rig.shard.stats().ckpt_count, count + 1);
+}
+
+fn state(rig: &D0Rig, seg: SegId) -> Option<SegState> {
+    rig.shard.segs.meta(seg).map(|m| m.state)
+}
+
+fn trim_of(first: SegId, count: u32) -> (u64, u64) {
+    (ssd_offset(first, 0), u64::from(count) * u64::from(SEG_SIZE))
+}
+
+/// Carries the `Trim`s emitted so far out on the disk at once, which is the
+/// worst moment a disk can pick, and returns them.
+fn apply_trims(rig: &mut D0Rig) -> Vec<(u64, u64)> {
+    let mut trims = Vec::new();
+    for action in std::mem::take(&mut rig.others) {
+        if let Action::Trim { offset, len } = action {
+            rig.disk.poke(offset, &vec![0; len as usize]);
+            trims.push((offset, len));
+        }
+    }
+    trims
+}
+
+fn covers(trims: &[(u64, u64)], seg: SegId) -> bool {
+    let at = ssd_offset(seg, 0);
+    trims.iter().any(|&(off, len)| off <= at && at < off + len)
+}
+
+/// A sealed D1 segment with no record and no image.
+fn sealed_d1(rig: &mut D0Rig) -> SegId {
+    let seg = rig
+        .shard
+        .segs
+        .alloc_ssd(Stream::D1, rig.now)
+        .expect("a segment for D1");
+    rig.shard.segs.seal(seg);
+    let meta = rig.shard.segs.meta_mut(seg).expect("in use");
+    (meta.flushed, meta.durable) = (meta.fill, meta.fill);
+    assert!(rig.shard.segs.drop_written_image(seg));
+    seg
+}
+
+fn pending_d1(rig: &mut D0Rig) -> SegId {
+    let seg = sealed_d1(rig);
+    assert!(rig.shard.segs.mark_pending_free(seg));
+    seg
+}
+
+fn key(i: u32) -> Vec<u8> {
+    format!("fill{i:04}").into_bytes()
+}
+
+fn old_value(i: u32) -> Vec<u8> {
+    let mut v = vec![7u8; VAL_MAX];
+    v[..4].copy_from_slice(&i.to_le_bytes());
+    v
+}
+
+/// Keys and the value each has.
+type Values = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// A shard whose first D0 segment no slot points into any more, while the
+/// checkpoint in effect still does: it holds LSNs that the checkpoint covers,
+/// and every key in it was written again after that checkpoint. The first
+/// `kept` keys are not written again. Returns the rig, the segment and the
+/// value each key has.
+fn swept_first_segment(kept: u32, nbuckets: u32) -> (D0Rig, SegId, Values) {
+    let mut c = cfg(crate::consts::RAM_SEGS_MIN_SSD);
+    c.nbuckets = nbuckets;
+    let mut rig = D0Rig::with(c, 64);
+    rig.unchecked = true;
+    let mut n = 0;
+    while rig.shard.new_area.is_empty() {
+        assert_eq!(rig.req(dput(&key(n), &old_value(n), 0)), Response::Ok);
+        n += 1;
+    }
+    let seg = rig.shard.new_area.ids()[0];
+    checkpoint(&mut rig);
+    let mut want: Values = (0..kept).map(|i| (key(i), old_value(i))).collect();
+    for i in kept..n {
+        let value = format!("new{i}").into_bytes();
+        assert_eq!(rig.req(dput(&key(i), &value, 0)), Response::Ok);
+        want.push((key(i), value));
+    }
+    rig.go_cold(seg);
+    let meta = rig.shard.segs.meta(seg).expect("in use");
+    assert_eq!((meta.stream, meta.state), (Stream::D0, SegState::Sealed));
+    assert_eq!(meta.rec_live, kept);
+    assert!(meta.last_lsn <= rig.shard.ckpt_lsn);
+    rig.unchecked = false;
+    apply_trims(&mut rig);
+    rig.check();
+    (rig, seg, want)
+}
+
+fn assert_values(rig: &mut D0Rig, want: &[(Vec<u8>, Vec<u8>)]) {
+    for (k, v) in want {
+        let got = rig.req(dget(k));
+        assert_eq!(got, Response::Value(v.clone()), "{k:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance 1 and 3: not before the checkpoint is durable
+// ---------------------------------------------------------------------------
+
+/// A crash after every I/O of the checkpoint that returns a segment. The disk
+/// carries each `Trim` out at once. With `cache_kept`, the writes not synced
+/// survive the crash, as when only the process dies.
+fn crash_at_every_step(cache_kept: bool) {
+    for n in 0.. {
+        let (mut rig, seg, want) = swept_first_segment(0, 64);
+        assert!(rig.shard.segs.mark_pending_free(seg));
+        let old_chain = rig.shard.ckpt.live.clone();
+        assert!(!old_chain.is_empty());
+        start_ckpt(&mut rig);
+        rig.tick();
+        let mut steps = 0;
+        while steps < n && running(&rig) {
+            assert!(rig.step());
+            steps += 1;
+            let trims = apply_trims(&mut rig);
+            if running(&rig) {
+                assert_eq!(state(&rig, seg), Some(SegState::PendingFree));
+                assert_eq!(trims, [], "step {steps}");
+                for &old in &old_chain {
+                    assert_eq!(state(&rig, old), Some(SegState::Sealed));
+                }
+            } else {
+                assert_eq!(state(&rig, seg), None);
+                assert!(covers(&trims, seg), "{trims:?}");
+                assert!(old_chain.iter().all(|&old| covers(&trims, old)));
+            }
+        }
+        let done = !running(&rig);
+        if cache_kept {
+            rig.disk.unsynced.clear();
+        }
+        rig.crash_and_reopen();
+        apply_trims(&mut rig);
+        rig.check();
+        assert_values(&mut rig, &want);
+        if done {
+            assert_eq!(state(&rig, seg), None, "it stays free");
+            // Data, state, end; superblock: at least five steps were cut.
+            assert!(n >= 4, "{n}");
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_crash_at_any_step_before_a_segment_is_free_loses_nothing() {
+    crash_at_every_step(false);
+}
+
+#[test]
+fn a_crash_that_keeps_the_disk_cache_loses_nothing_either() {
+    crash_at_every_step(true);
+}
+
+#[test]
+fn a_pending_segment_is_not_handed_out() {
+    let mut rig = D0Rig::new();
+    let seg = pending_d1(&mut rig);
+    while let Some(other) = rig.shard.segs.reserve_ssd(Stream::Ckpt) {
+        assert_ne!(other, seg);
+        rig.shard.ckpt.live.push(other);
+    }
+    assert_eq!(rig.shard.segs.ssd_free(), 0);
+    assert_eq!(state(&rig, seg), Some(SegState::PendingFree));
+}
+
+// Acceptance 3: the returned set and the old CKPT segment, in one `Trim` where
+// their ids are consecutive.
+#[test]
+fn the_returned_set_and_the_old_chain_are_trimmed_in_runs() {
+    let mut rig = D0Rig::new();
+    checkpoint(&mut rig);
+    let old = rig.shard.ckpt.live.clone();
+    assert_eq!(old, [SegId(1)]);
+    let (a, b) = (pending_d1(&mut rig), pending_d1(&mut rig));
+    let kept = sealed_d1(&mut rig);
+    let c = pending_d1(&mut rig);
+    assert_eq!((a, b, kept, c), (SegId(2), SegId(3), SegId(4), SegId(5)));
+    apply_trims(&mut rig);
+    let freed = rig.shard.stats().segs_freed;
+    checkpoint(&mut rig);
+    let trims = apply_trims(&mut rig);
+    assert_eq!(trims, [trim_of(SegId(1), 3), trim_of(SegId(5), 1)]);
+    for seg in [SegId(1), a, b, c] {
+        assert_eq!(state(&rig, seg), None);
+    }
+    assert_eq!(state(&rig, kept), Some(SegState::Sealed));
+    assert_eq!(rig.shard.stats().segs_freed, freed + 4);
+    assert_eq!(rig.shard.segs.pending_free_count(), 0);
+}
+
+#[test]
+fn a_cancelled_checkpoint_returns_nothing() {
+    let mut rig = D0Rig::new();
+    let seg = pending_d1(&mut rig);
+    rig.leave_free(0);
+    let mut out = Vec::new();
+    assert!(!rig.shard.start_ckpt(false, rig.now, &mut out));
+    rig.take_actions(out);
+    assert_eq!(rig.shard.stats().ckpt_aborted, 1);
+    assert_eq!(apply_trims(&mut rig), []);
+    assert_eq!(state(&rig, seg), Some(SegState::PendingFree));
+}
+
+#[test]
+fn a_segment_with_an_image_waits_for_the_next_checkpoint() {
+    let mut rig = D0Rig::new();
+    // By hand, the image is in none of the places that hold one.
+    rig.unchecked = true;
+    let seg = rig
+        .shard
+        .segs
+        .alloc_ssd(Stream::D1, rig.now)
+        .expect("a segment");
+    rig.shard.segs.seal(seg);
+    assert!(rig.shard.segs.mark_pending_free(seg));
+    checkpoint(&mut rig);
+    assert_eq!(state(&rig, seg), Some(SegState::PendingFree));
+    assert!(!covers(&apply_trims(&mut rig), seg));
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance 2: PendingFree while a checkpoint runs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_segment_swept_during_a_checkpoint_waits_for_the_next_one() {
+    let (mut rig, seg, want) = swept_first_segment(0, 64);
+    start_ckpt(&mut rig);
+    assert!(rig.shard.segs.mark_pending_free(seg));
+    finish_ckpt(&mut rig);
+    assert!(!covers(&apply_trims(&mut rig), seg));
+    assert_eq!(state(&rig, seg), Some(SegState::PendingFree));
+    checkpoint(&mut rig);
+    assert!(covers(&apply_trims(&mut rig), seg));
+    assert_eq!(state(&rig, seg), None);
+    rig.check();
+    rig.crash_and_reopen();
+    apply_trims(&mut rig);
+    assert_values(&mut rig, &want);
+}
+
+// The same in step 1, while the copies are written: `ckpt_lsn` is not fixed yet,
+// and the checkpoint has still started.
+#[test]
+fn a_segment_swept_while_the_copies_are_synced_waits_too() {
+    let mut rig = D0Rig::new();
+    assert_eq!(rig.req(dput(b"a", b"one", 0)), Response::Ok);
+    let early = pending_d1(&mut rig);
+    let late = sealed_d1(&mut rig);
+    let value = [1u8; 64];
+    let spec = RecordSpec {
+        lsn: 1,
+        epoch: EPOCH,
+        expire_at: 0,
+        class: Class::Durable,
+        tombstone: false,
+        home: None,
+        key: b"copy",
+        value: &value,
+    };
+    let mut out = Vec::new();
+    assert!(rig
+        .shard
+        .append_copy(Stream::D1, &spec, rig.now, &mut out)
+        .is_some());
+    rig.take_actions(out);
+    start_ckpt(&mut rig);
+    let step = rig.shard.ckpt.run.as_ref().map(|r| r.step);
+    assert_eq!(step, Some(CkptStep::Copies));
+    assert!(rig.shard.segs.mark_pending_free(late));
+    finish_ckpt(&mut rig);
+    assert_eq!(state(&rig, early), None);
+    assert_eq!(state(&rig, late), Some(SegState::PendingFree));
+}
+
+// ---------------------------------------------------------------------------
+// The table's `PendingFree` entries at the opening (section 13.5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_pending_segment_of_the_table_is_pending_after_a_reopen() {
+    let (mut rig, seg, want) = swept_first_segment(0, 64);
+    start_ckpt(&mut rig);
+    assert!(rig.shard.segs.mark_pending_free(seg));
+    finish_ckpt(&mut rig);
+    rig.crash_and_reopen();
+    apply_trims(&mut rig);
+    assert_eq!(state(&rig, seg), Some(SegState::PendingFree));
+    assert_eq!(rig.shard.segs.meta(seg).unwrap().rec_live, 0);
+    assert_eq!(rig.shard.segs.pending_free_count(), 1);
+    rig.check();
+    checkpoint(&mut rig);
+    assert!(covers(&apply_trims(&mut rig), seg));
+    rig.crash_and_reopen();
+    apply_trims(&mut rig);
+    assert_values(&mut rig, &want);
+}
+
+// Swept after a page was copied: that page holds the old address. Were the
+// segment `PendingFree` after the reopen, the next checkpoint would free it and
+// the value would be gone.
+#[test]
+fn a_pending_segment_that_a_slot_still_names_is_sealed_after_a_reopen() {
+    let (mut rig, seg, want) = swept_first_segment(1, 128);
+    rig.shard.cfg.ckpt_pages_per_tick = 1;
+    start_ckpt(&mut rig);
+    ckpt_tick(&mut rig);
+    let step = rig.shard.ckpt.run.as_ref().map(|r| r.step);
+    assert_eq!(step, Some(CkptStep::Fill), "one of two pages is copied");
+    // A sweep would have moved the slot; the page in the checkpoint may not
+    // have seen that.
+    rig.unchecked = true;
+    assert!(rig.shard.segs.mark_pending_free(seg));
+    finish_ckpt(&mut rig);
+    rig.crash_and_reopen();
+    apply_trims(&mut rig);
+    rig.unchecked = false;
+    rig.check();
+    assert_eq!(state(&rig, seg), Some(SegState::Sealed));
+    assert_eq!(rig.shard.segs.meta(seg).unwrap().rec_live, 1);
+    assert_eq!(rig.shard.segs.pending_free_count(), 0);
+    checkpoint(&mut rig);
+    assert!(!covers(&apply_trims(&mut rig), seg));
+    rig.crash_and_reopen();
+    apply_trims(&mut rig);
+    assert_values(&mut rig, &want);
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance 4: the checkpoint for lack of space
+// ---------------------------------------------------------------------------
+
+/// The levels of condition 4 on the shard of `space`.
+struct Levels {
+    put: u32,
+    tight: u32,
+    margin: u32,
+}
+
+fn levels() -> Levels {
+    let mut rig = D0Rig::new();
+    rig.shard.note_index_size();
+    let put = rig.shard.segs.reserve_put();
+    let margin = rig.shard.segs.low_water() - put;
+    let tight = put + margin / CKPT_FREE_DIV;
+    Levels { put, tight, margin }
+}
+
+/// `pending` segments `PendingFree` and `free` free ones, no byte in D0.
+fn space(pending: u32, free: u32) -> D0Rig {
+    let mut rig = D0Rig::new();
+    for _ in 0..pending {
+        pending_d1(&mut rig);
+    }
+    rig.leave_free(free);
+    assert_eq!(rig.shard.ckpt.d0_bytes, 0);
+    rig
+}
+
+fn triggers(rig: &mut D0Rig) -> bool {
+    ckpt_tick(rig);
+    running(rig)
+}
+
+#[test]
+fn row_a_pending_as_many_as_the_margin() {
+    let l = levels();
+    assert!(triggers(&mut space(l.margin, l.tight + 1)));
+    assert!(!triggers(&mut space(l.margin - 1, l.tight + 1)));
+}
+
+#[test]
+fn row_b_half_the_margin_when_space_is_tight() {
+    let l = levels();
+    let half = l.margin / CKPT_YIELD_DIV;
+    assert!(triggers(&mut space(half, l.tight)));
+    assert!(!triggers(&mut space(half - 1, l.tight)));
+    assert!(!triggers(&mut space(half, l.tight + 1)));
+}
+
+#[test]
+fn row_c_a_quarter_of_the_margin_at_reserve_put() {
+    let l = levels();
+    let quarter = l.margin / CKPT_URGENT_DIV;
+    assert!(triggers(&mut space(quarter, l.put)));
+    assert!(!triggers(&mut space(quarter - 1, l.put)));
+    assert!(!triggers(&mut space(quarter, l.put + 1)));
+}
+
+#[test]
+fn row_d_one_pending_when_the_cleaner_is_stuck() {
+    let l = levels();
+    let stuck = |pending, free, stuck| {
+        let mut rig = space(pending, free);
+        rig.shard.ckpt.cleaner_stuck = stuck;
+        triggers(&mut rig)
+    };
+    assert!(stuck(1, l.tight, true));
+    assert!(!stuck(0, l.tight, true));
+    assert!(!stuck(1, l.tight + 1, true));
+    assert!(!stuck(1, l.tight, false));
+}
+
+#[test]
+fn row_d_a_segment_that_only_waits_for_its_lsn() {
+    let l = levels();
+    for (beyond, want) in [(1, true), (0, false)] {
+        let mut rig = D0Rig::new();
+        let seg = sealed_d1(&mut rig);
+        let lsn = rig.shard.ckpt_lsn + beyond;
+        rig.shard.segs.meta_mut(seg).expect("in use").last_lsn = lsn;
+        rig.leave_free(l.tight);
+        rig.shard.ckpt.cleaner_stuck = true;
+        assert_eq!(triggers(&mut rig), want, "{beyond} beyond ckpt_lsn");
+    }
+}
+
+// The cleaner says itself that it found nothing, and the checkpoint taking
+// effect withdraws that.
+#[test]
+fn an_attempt_that_finds_nothing_counts_as_stuck() {
+    let l = levels();
+    let mut rig = space(1, l.tight);
+    assert_eq!(rig.shard.cleaner_select(), None);
+    assert!(rig.shard.ckpt.cleaner_stuck);
+    // Step 4 of the next tick is asked for.
+    let mut out = Vec::new();
+    rig.shard.wake_background(rig.now, &mut out);
+    assert!(matches!(out[..], [Action::WakeAt { .. }]), "{out:?}");
+    assert!(triggers(&mut rig));
+    while rig.shard.ckpt.run.as_ref().map(|run| run.step) != Some(CkptStep::SbSync) {
+        if !rig.step() {
+            rig.tick();
+        }
+    }
+    // Inspect the effect before the next tick gives the cleaner another try.
+    let sync = rig.io.pop_front().expect("superblock sync");
+    let done = rig.complete(sync);
+    rig.event(done);
+    assert!(!running(&rig));
+    assert!(!rig.shard.ckpt.cleaner_stuck);
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance 5 to 7: a store with no room
+// ---------------------------------------------------------------------------
+
+fn full_live_store() -> (D0Rig, u32) {
+    let mut c = cfg(crate::consts::RAM_SEGS_MIN_SSD);
+    c.nbuckets = 512;
+    let mut rig = D0Rig::with(c, 24);
+    rig.unchecked = true;
+    let n = (0..10_000)
+        .find(|&i| match rig.req(dput(&key(i), &old_value(i), 0)) {
+            Response::Ok => false,
+            Response::ErrFull => true,
+            reply => panic!("unexpected PUT reply: {reply:?}"),
+        })
+        .expect("the store reaches the reserve");
+    rig.unchecked = false;
+    rig.check();
+    assert_eq!(rig.shard.stats().full_ssd, 1);
+    (rig, n)
+}
+
+#[test]
+fn a_put_is_refused_until_a_checkpoint_returns_segments() {
+    let (mut rig, n) = full_live_store();
+    let count = rig.shard.stats().ckpt_count;
+    let put = rig.shard.segs.reserve_put();
+    assert_eq!(rig.shard.segs.ssd_free_counted(), put);
+    let refused = rig.shard.stats().full_ssd;
+    let next = rig.next_lsn();
+    let before = rig.shard.stats().ssd_bytes_d0;
+    rig.send(dput(b"more", b"v", 0));
+    let replies = rig.take_replies();
+    assert!(
+        matches!(replies[..], [(_, Response::ErrFull)]),
+        "{replies:?}"
+    );
+    assert!(rig.io.is_empty(), "no record is appended: {:?}", rig.io);
+    assert_eq!(
+        (rig.next_lsn(), rig.shard.stats().full_ssd),
+        (next, refused + 1)
+    );
+    assert_eq!(rig.shard.stats().ssd_bytes_d0, before);
+    // The first two sealed segments contain the oldest PUTs, in key order.
+    // Returning both raises the free count even after the first CKPT takes a
+    // segment. Batch the tombstones so they fit in the open D0 tail.
+    let sources: Vec<_> = rig
+        .shard
+        .segs
+        .ssd_ids_in_use()
+        .into_iter()
+        .filter_map(|seg| {
+            let m = rig.shard.segs.meta(seg)?;
+            (m.stream == Stream::D0 && m.state == SegState::Sealed).then_some((seg, m.rec_total))
+        })
+        .take(2)
+        .collect();
+    assert_eq!(sources.len(), 2);
+    let records = sources.iter().map(|(_, records)| records).sum();
+    rig.unchecked = true;
+    for i in 0..records {
+        rig.send(ddel(&key(i)));
+    }
+    rig.unchecked = false;
+    rig.check();
+    for _ in 0..512 {
+        if !rig.step() {
+            rig.tick();
+        }
+        if rig.shard.segs.ssd_free() > put {
+            break;
+        }
+    }
+    let replies = rig.take_replies();
+    assert_eq!(replies.len(), records as usize);
+    assert!(replies.iter().all(|(_, reply)| *reply == Response::Ok));
+    assert!(rig.shard.stats().clean_segs >= 2);
+    assert!(rig.shard.stats().ckpt_count > count);
+    let trims: Vec<_> = rig
+        .others
+        .iter()
+        .filter_map(|action| match action {
+            Action::Trim { offset, len } => Some((*offset, *len)),
+            _ => None,
+        })
+        .collect();
+    assert!(sources.iter().all(|&(seg, _)| covers(&trims, seg)));
+    assert!(rig.shard.segs.ssd_free() > put);
+    assert_eq!(rig.req(dput(b"more", b"v", 0)), Response::Ok);
+    assert_eq!(rig.req(dget(&key(0))), Response::NotFound);
+    assert_eq!(
+        rig.req(dget(&key(n - 1))),
+        Response::Value(old_value(n - 1))
+    );
+}
+
+// Every durable segment holds live records only: nothing is left to sweep.
+#[test]
+fn a_store_full_of_live_data_still_reads_and_deletes() {
+    let (mut rig, n) = full_live_store();
+    rig.shard.note_index_size();
+    assert!(rig.shard.segs.ssd_free_counted() <= rig.shard.segs.reserve_put());
+    let next = rig.next_lsn();
+    for round in 1..=3 {
+        assert_eq!(rig.req(dput(b"more", b"v", 0)), Response::ErrFull);
+        assert_eq!(rig.next_lsn(), next, "round {round}");
+    }
+    assert_eq!(rig.shard.stats().full_ssd, 4);
+    assert_eq!(rig.req(dget(&key(0))), Response::Value(old_value(0)));
+    assert_eq!(
+        rig.req(dget(&key(n - 1))),
+        Response::Value(old_value(n - 1))
+    );
+    // Acceptance 7: DELETE has its own, lower level.
+    let delete = rig.shard.segs.reserve_delete();
+    assert!(rig.shard.segs.ssd_free_counted() > delete);
+    assert_eq!(rig.req(ddel(&key(0))), Response::Ok);
+    assert_eq!(rig.next_lsn(), next + 1);
+    assert_eq!(rig.req(dget(&key(0))), Response::NotFound);
+    rig.leave_free(delete);
+    assert_eq!(rig.req(ddel(&key(1))), Response::ErrFull);
+    assert_eq!(rig.next_lsn(), next + 1);
+    assert_eq!(rig.req(dget(&key(1))), Response::Value(old_value(1)));
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance 8: the reserve levels of section 7.2
+// ---------------------------------------------------------------------------
+
+#[test]
+fn each_level_gives_segments_to_the_streams_above_it() {
+    const STREAMS: [Stream; 5] = [
+        Stream::Ckpt,
+        Stream::D1,
+        Stream::D2,
+        Stream::D0,
+        Stream::C(0),
+    ];
+    let mut rig = D0Rig::new();
+    rig.shard.note_index_size();
+    let segs = &rig.shard.segs;
+    let levels = [
+        (segs.reserve_ckpt(), 1),
+        (segs.reserve_clean(), 3),
+        (segs.reserve_delete(), 4),
+        (segs.reserve_put(), 4),
+        (segs.reserve_cache(), 4),
+        (segs.low_water(), 5),
+    ];
+    assert!(levels.windows(2).all(|w| w[0].0 < w[1].0), "{levels:?}");
+    for (level, served) in levels {
+        // At the level, and one above it, where the next row begins.
+        for free in [level, level + 1] {
+            let mut rig = D0Rig::new();
+            rig.shard.note_index_size();
+            rig.leave_free(free);
+            let got: BTreeSet<usize> = (0..STREAMS.len())
+                .filter(|&i| {
+                    let taken = rig.shard.segs.reserve_ssd(STREAMS[i]);
+                    taken
+                        .inspect(|&s| rig.shard.segs.cancel_reserved(s))
+                        .is_some()
+                })
+                .collect();
+            let segs = &rig.shard.segs;
+            let above = |reserve: u32| usize::from(free > reserve);
+            let want = 1
+                + 2 * above(segs.reserve_ckpt())
+                + above(segs.reserve_clean())
+                + above(segs.reserve_cache());
+            assert_eq!(got, (0..want).collect(), "{free} free");
+            if free == level {
+                assert_eq!(got.len(), served, "{free} free");
+            }
+        }
+    }
+}
+
+// Which durable commands run at each level.
+#[test]
+fn each_level_refuses_the_commands_below_it() {
+    let mut probe = D0Rig::new();
+    probe.shard.note_index_size();
+    let segs = &probe.shard.segs;
+    let (delete, put) = (segs.reserve_delete(), segs.reserve_put());
+    let cases: [(u32, bool, Op); 4] = [
+        (delete, false, ddel(b"a")),
+        (delete + 1, true, ddel(b"a")),
+        (put, false, dput(b"a", b"two", 0)),
+        (put + 1, true, dput(b"a", b"two", 0)),
+    ];
+    for (free, runs, op) in cases {
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(b"a", b"one", 0)), Response::Ok);
+        rig.leave_free(free);
+        let want = if runs {
+            Response::Ok
+        } else {
+            Response::ErrFull
+        };
+        assert_eq!(rig.req(op), want, "{free} free");
+    }
+}
+
+// The last row: at `LOW_WATER` the cleaner starts, one segment above it does not.
+#[test]
+fn reclaiming_runs_from_low_water() {
+    let l = levels();
+    for (above, runs) in [(0, true), (1, false)] {
+        let mut rig = D0Rig::new();
+        let seg = sealed_d1(&mut rig);
+        rig.leave_free(l.put + l.margin + above);
+        assert_eq!(rig.shard.cleaner_select(), runs.then_some(seg));
+    }
+}

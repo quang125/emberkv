@@ -43,6 +43,7 @@ impl Shard {
     pub(crate) fn wake_background(&self, now: Time, out: &mut Vec<Action>) {
         let pending = self.ckpt_pending()
             || self.cleaner_pending()
+            || self.ckpt_space_pending()
             || (!self.cache_is_quiet()
                 && (self.eviction_pending() || self.cache_reclaim_pending()));
         if self.phase != Phase::Stopped && pending {

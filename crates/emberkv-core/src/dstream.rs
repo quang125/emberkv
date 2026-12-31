@@ -621,7 +621,12 @@ mod tests {
                 assert_eq!((m.free_at_alloc, m.reserve_at_alloc), (free, reserve));
                 free -= 1;
             }
-            rig.settle();
+            // Complete writes while measuring only D1/D2 allocation. These
+            // synthetic copies were appended without a source in D0.
+            while let Some(io) = rig.io.pop_front() {
+                let done = rig.complete(io);
+                rig.event(done);
+            }
         }
         assert_eq!(rig.shard.segs.ssd_free(), clean - RESERVE_CLEAN_SEGS);
         assert_eq!(rig.shard.segs.ssd_free(), rig.shard.segs.reserve_ckpt());

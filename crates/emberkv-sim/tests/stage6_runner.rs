@@ -812,7 +812,8 @@ fn no_older_scenario_has_ckpt_modes() {
 /// Taken again after T-6.2 and T-6.3 for the scenarios that read STATS or have stores of 24
 /// segments; `stage4_runner.rs` says why and has the same values for the seeds in both tables.
 /// And after T-7.1, which adds two lines to STATS and changes nothing else, and after
-/// T-7.3, which adds five.
+/// T-7.3, which adds five. T-7.4 enables space-triggered checkpoints in the
+/// 24-segment store of `durable-basic` seed 1.
 const GOLDEN: [(&str, u64, u32); 21] = [
     ("toy", 0, 0xdbab_b10c),
     ("toy", 1, 0x928d_8397),
@@ -821,7 +822,7 @@ const GOLDEN: [(&str, u64, u32); 21] = [
     ("cache-ram", 1, 0x2a61_260c),
     ("cache-ram", 2, 0x2097_04ff),
     ("durable-basic", 0, 0x871a_2d3d),
-    ("durable-basic", 1, 0x2f5b_e2d7),
+    ("durable-basic", 1, 0xb3a9_709b),
     ("durable-basic", 2, 0x0f25_d320),
     ("cold-read", 0, 0x10b5_f4b1),
     ("cold-read", 1, 0x2530_f4a9),
@@ -837,10 +838,10 @@ const GOLDEN: [(&str, u64, u32); 21] = [
     ("cache-ssd", 2, 0xb1b2_b231),
 ];
 
-// The older scenarios behave exactly as before part A: same digests, and none of the new
-// counters moves.
+// The older scenarios retain exact digest and counter checks. Only the small
+// store below reaches the space-triggered checkpoint condition in these seeds.
 #[test]
-fn the_digests_of_the_older_scenarios_are_unchanged() {
+fn the_older_scenarios_match_their_recorded_digests_and_checkpoint_counts() {
     for (name, seed, want) in GOLDEN {
         let sc = scenario(name).expect("exists");
         let (digest, _) = run_seed(&sc, seed).unwrap_or_else(|f| panic!("{name} {seed}: {f:?}"));
@@ -848,7 +849,7 @@ fn the_digests_of_the_older_scenarios_are_unchanged() {
         if let Some(mut r) = shard_runner(&sc, seed) {
             r.run().expect("passes");
             let st = r.stats();
-            let quiet = RunStats {
+            let expected = RunStats {
                 crashes: st.crashes,
                 crash_write_in_flight: st.crash_write_in_flight,
                 crash_cache_write_in_flight: st.crash_cache_write_in_flight,
@@ -866,9 +867,13 @@ fn the_digests_of_the_older_scenarios_are_unchanged() {
                 read_faults_booting: st.read_faults_booting,
                 read_faults_ready: st.read_faults_ready,
                 read_slows: st.read_slows,
+                checkpoints: match (name, seed) {
+                    ("durable-basic", 1) => 43,
+                    _ => 0,
+                },
                 ..RunStats::default()
             };
-            assert_eq!(st, quiet, "{name} seed {seed}");
+            assert_eq!(st, expected, "{name} seed {seed}");
         }
     }
 }

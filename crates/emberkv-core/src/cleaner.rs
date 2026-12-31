@@ -320,8 +320,9 @@ impl Shard {
     /// The segment the cleaner would start to sweep now (sections 14.1 and 14.2):
     /// `None` when it has no reason to start, when no segment is a candidate, when
     /// the destination has no room for the best one, and while the shard is not
-    /// `Ready` or a checkpoint runs. Changes nothing but the size of the index
-    /// the reserves are computed from.
+    /// `Ready` or a checkpoint runs. Besides the size of the index the reserves
+    /// are computed from, it records for section 12.1 whether an attempt found
+    /// nothing.
     pub fn cleaner_select(&mut self) -> Option<SegId> {
         if self.phase != Phase::Ready {
             return None;
@@ -348,11 +349,20 @@ impl Shard {
             has_closed_cache,
             dest_open_unused: DestOpenUnused { d1, d2 },
         };
-        // Nor is a D1 or D2 segment with I/O of its own in flight: it stays
-        // `Sealed` until the disk has answered (INV-15).
-        select_segment_where(&self.segs, &input, |seg| {
-            self.ckpt_replay != Some(seg) && !self.copy_in_flight(seg)
-        })
+        let picked = select_segment_where(&self.segs, &input, |seg| self.cleaner_allows(seg));
+        // With a checkpoint running the cleaner rests: that is no attempt.
+        if !input.ckpt_running {
+            self.ckpt.cleaner_stuck = picked.is_none();
+        }
+        picked
+    }
+
+    /// Eligibility rules that depend on the shard, in addition to `SegMeta`.
+    pub(crate) fn cleaner_allows(&self, seg: SegId) -> bool {
+        self.ckpt_replay != Some(seg)
+            && !self.d0_closing.contains(&seg)
+            && !self.copy_in_flight(seg)
+            && !self.cleaner.read_failed.contains(&seg)
     }
 }
 
@@ -362,6 +372,8 @@ pub(crate) struct Cleaner {
     pub(crate) sweep: Option<Sweep>,
     /// A sweep has just ended: the next `tick` may have another to start.
     pub(crate) again: bool,
+    /// Sealed segments whose read failed twice during this open.
+    read_failed: BTreeSet<SegId>,
 }
 
 /// One sweep in progress (`docs/architecture.md` sections 7.4 and 14.3). The
@@ -584,8 +596,11 @@ impl Shard {
                 self.stats.read_retries += 1;
                 self.load_sweep(seg, seg_seq, true, walk, out);
             }
-            // Not swept in this round; the segment stays as it is.
-            None => self.stats.err_read += 1,
+            None => {
+                self.stats.err_read += 1;
+                self.cleaner.read_failed.insert(seg);
+                self.cleaner.again = true;
+            }
         }
     }
 
@@ -613,6 +628,7 @@ impl Shard {
         let crc = self.segs.record_crc().clone();
         let bytes = buf.as_slice();
         let mut waits = false;
+        self.ckpt.cleaner_stuck = false;
 
         // The records met for the first time.
         while !waits && walk.next < SEG_SIZE {
@@ -634,6 +650,7 @@ impl Shard {
                     budget -= 1;
                     let handled = self.sweep_record(seg, at, &rec, dest, now, out);
                     if handled == Handled::NoRoom {
+                        self.ckpt.cleaner_stuck = true;
                         waits = true;
                         continue;
                     }
@@ -664,6 +681,7 @@ impl Shard {
                     }
                     Handled::Locked => {}
                     Handled::NoRoom => {
+                        self.ckpt.cleaner_stuck = true;
                         waits = true;
                         break;
                     }
@@ -1741,6 +1759,7 @@ mod shard_tests {
         #[test]
         fn a_sweep_without_room_at_the_destination_waits() {
             let (mut rig, seg) = abc();
+            assert_eq!(rig.req(ddel(b"a")), Response::Ok);
             rig.shard.note_index_size();
             let reserve = rig.shard.segs.reserve_ckpt();
             let held = rig.shard.ckpt.live.len();
@@ -1749,13 +1768,23 @@ mod shard_tests {
             rig.tick();
             assert_eq!(state(&rig, seg), SegState::Sealed);
             assert_eq!(rig.shard.stats.clean_copy_bytes, 0);
-            gets(&mut rig, &abc_values());
+            let sweep = rig.shard.cleaner.sweep.as_ref().expect("paused sweep");
+            assert!(matches!(&sweep.phase, SweepPhase::Working { walk, .. }
+                if walk.next > SEG_HDR));
+            assert!(rig.shard.ckpt.cleaner_stuck);
+            let want = [
+                ("a", Response::NotFound),
+                ("b", val("two")),
+                ("c", val("three")),
+            ];
+            gets(&mut rig, &want);
             for taken in rig.shard.ckpt.live.split_off(held) {
                 rig.shard.segs.cancel_reserved(taken);
             }
             rig.settle();
             assert_eq!(state(&rig, seg), SegState::PendingFree);
-            gets(&mut rig, &abc_values());
+            assert!(!rig.shard.ckpt.cleaner_stuck);
+            gets(&mut rig, &want);
         }
 
         /// Seals and writes the open segment of stream `idx` of the copies.
@@ -1803,6 +1832,7 @@ mod shard_tests {
                 let mut steps = 0;
                 let mut put_done = false;
                 let mut ckpts = 0;
+                let initial_count = rig.shard.stats().ckpt_count;
                 start(&mut rig, seg);
                 // One step: an I/O completion, else a few records of the sweep,
                 // else the checkpoint that makes the copies durable.
@@ -1828,11 +1858,17 @@ mod shard_tests {
                         break;
                     }
                     put_done |= rig.take_replies().iter().any(|r| r.1 == Response::Ok);
-                    // The old segment is never given back here.
-                    assert!(matches!(
-                        state(&rig, seg),
-                        SegState::Sealed | SegState::PendingFree
-                    ));
+                    let source = rig.shard.segs.meta(seg);
+                    if rig.shard.stats().ckpt_count == initial_count {
+                        assert!(source.is_some_and(|m| {
+                            matches!(m.state, SegState::Sealed | SegState::PendingFree)
+                        }));
+                    } else {
+                        assert!(
+                            source.is_none(),
+                            "the durable checkpoint returns the source"
+                        );
+                    }
                     steps += 1;
                 }
                 let done = steps < n;
@@ -1908,6 +1944,23 @@ mod shard_tests {
                 assert_eq!(rig.shard.cleaner_select(), None, "{reopened}");
                 rig.check();
             }
+            // Even a sealed replay segment with garbage occupies space. An
+            // actual free segment is needed to cross the PUT admission level.
+            let put = rig.shard.segs.reserve_put();
+            rig.leave_free(put);
+            let next = rig.next_lsn();
+            assert_eq!(rig.req(dput(b"more", b"v", 0)), Response::ErrFull);
+            assert_eq!(rig.next_lsn(), next);
+            let free = rig
+                .shard
+                .ckpt
+                .live
+                .pop()
+                .expect("a reserved fixture segment");
+            rig.shard.segs.cancel_reserved(free);
+            assert_eq!(rig.shard.segs.ssd_free(), put + 1);
+            assert_eq!(rig.req(dput(b"more", b"v", 0)), Response::Ok);
+            assert_eq!(rig.shard.ckpt_replay, Some(seg));
             // A later checkpoint has its replay point further on.
             checkpoint(&mut rig);
             let low_water = rig.shard.segs.low_water();
@@ -2076,6 +2129,50 @@ mod shard_tests {
                 assert!(!rig.shard.segs.meta(seg).expect("in use").bad);
                 gets(&mut rig, &abc_values());
             }
+        }
+
+        #[test]
+        fn a_segment_with_repeat_read_errors_does_not_starve_other_candidates() {
+            let (mut rig, first) = abc();
+            assert_eq!(rig.req(ddel(b"a")), Response::Ok);
+            let failed = rig.shard.d0.as_ref().unwrap().open_seg().unwrap();
+            ok(&mut rig, "unmoved", b"safe");
+            let before = slot(&rig, "unmoved");
+            rig.unchecked = true;
+            let value = vec![7; VAL_MAX];
+            for _ in 0..256 {
+                if state(&rig, failed) == SegState::Sealed {
+                    break;
+                }
+                ok(&mut rig, "repeated", &value);
+            }
+            assert_eq!(state(&rig, failed), SegState::Sealed);
+            checkpoint(&mut rig);
+            rig.go_cold(failed);
+            rig.unchecked = false;
+
+            // The second source has more garbage, and wins before the error.
+            let low_water = rig.shard.segs.low_water();
+            rig.leave_free(low_water);
+            rig.tick();
+            for _ in 0..2 {
+                let read = clean_read(&rig, failed).expect("read of the best candidate");
+                rig.read_done_at(read, Err(IoError::Os(5)));
+            }
+            rig.settle();
+            assert_eq!(state(&rig, failed), SegState::Sealed);
+            assert_eq!(state(&rig, first), SegState::PendingFree);
+            assert_eq!(slot(&rig, "unmoved"), before);
+            assert_eq!(rig.shard.stats.err_read, 1);
+            assert_eq!(rig.shard.stats.clean_quarantined, 0);
+            gets(&mut rig, &[("unmoved", val("safe")), ("b", val("two"))]);
+            assert!(clean_read(&rig, failed).is_none());
+            assert_eq!(rig.shard.cleaner_select(), None);
+
+            rig.crash_and_reopen();
+            let low_water = rig.shard.segs.low_water();
+            rig.leave_free(low_water);
+            assert_eq!(rig.shard.cleaner_select(), Some(failed));
         }
 
         // Acceptance 9: one `tick` with work for steps 1 to 3 and 5, then the
