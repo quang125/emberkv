@@ -2687,3 +2687,519 @@ fn kill_9_100_rounds_four_shards_lose_no_confirmed_key() {
         started.elapsed()
     );
 }
+
+// === Stage-8 review fixes: startup SIGTERM, multi-shard ckpt flags, 8-shard routing ===
+
+/// Kills and reaps the child if the test panics before waiting on it.
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            if matches!(c.try_wait(), Ok(None)) {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+}
+
+fn read_superblock_bytes(dir: &Path, shard_id: u16) -> Vec<u8> {
+    let mut buf = vec![0u8; 2 * SB_LEN];
+    File::open(shard_path(dir, shard_id))
+        .expect("open shard")
+        .read_exact_at(&mut buf, 0)
+        .expect("read superblock copies");
+    buf
+}
+
+fn send_sigterm_to(pid: u32) {
+    let status = {
+        let _lock = spawn_lock();
+        Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("run kill")
+    };
+    assert!(status.success(), "kill -TERM {pid} failed");
+}
+
+fn wait_child_exit(guard: &mut ChildGuard) -> (Option<i32>, String) {
+    let start = Instant::now();
+    let child = guard.0.as_mut().expect("child");
+    let code = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status.code();
+        }
+        assert!(start.elapsed() < WAIT, "server did not exit after SIGTERM");
+        thread::sleep(Duration::from_millis(5));
+    };
+    let mut stderr = String::new();
+    if let Some(mut s) = child.stderr.take() {
+        let _ = s.read_to_string(&mut stderr);
+    }
+    (code, stderr)
+}
+
+// Finding 1: SIGTERM during the lock retry loop ends the wait at once, exits
+// with code 0, boots no shard, and leaves every superblock unchanged.
+#[test]
+fn sigterm_during_lock_wait_exits_zero_without_booting_or_mutating_superblocks() {
+    let dir = TestDir::new("s8-sigterm-lock-wait");
+    let out = format_run_shards(&dir, "2", &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let sb0_before = read_superblock_bytes(dir.path(), 0);
+    let sb1_before = read_superblock_bytes(dir.path(), 1);
+
+    // Hold shard 1's lock; leave shard 0 unlocked so observing shard 0 become
+    // locked proves the server installed its signal handler and is waiting on
+    // shard 1's lock.
+    let lock1 = File::open(shard_path(dir.path(), 1)).expect("open shard 1");
+    lock1.try_lock().expect("lock shard 1");
+
+    let ram = store_args(dir.path(), 2 * RAM_SEGS_MIN_SSD)
+        .ram_gb
+        .to_string();
+    let port = free_port_range(2).to_string();
+    let child = spawn_piped(&[
+        "run",
+        "--dir",
+        dir.path().to_str().expect("utf-8"),
+        "--port",
+        &port,
+        "--ram-gb",
+        &ram,
+    ]);
+    let mut guard = ChildGuard(Some(child));
+
+    let start = Instant::now();
+    loop {
+        if let Some(status) = guard
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait")
+        {
+            let mut err = String::new();
+            if let Some(mut s) = guard.0.as_mut().expect("child").stderr.take() {
+                let _ = s.read_to_string(&mut err);
+            }
+            panic!("server exited before locking shard 0: {status}: {err}");
+        }
+        let probe = File::open(shard_path(dir.path(), 0)).expect("open shard 0");
+        match probe.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => break,
+            Ok(()) => drop(probe),
+            Err(fs::TryLockError::Error(e)) => panic!("try_lock shard 0: {e}"),
+        }
+        assert!(start.elapsed() < WAIT, "server never locked shard 0");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Send SIGTERM while shard 1's lock is still held: if SIGTERM were ignored
+    // the server would wait RETRY_FOR and exit 1 ("in use").
+    send_sigterm_to(guard.0.as_ref().expect("child").id());
+    let (code, stderr) = wait_child_exit(&mut guard);
+    drop(lock1);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "expected exit 0 on SIGTERM during lock wait: {stderr}"
+    );
+    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr}");
+    assert_eq!(
+        read_superblock_bytes(dir.path(), 0),
+        sb0_before,
+        "shard 0 superblocks changed"
+    );
+    assert_eq!(
+        read_superblock_bytes(dir.path(), 1),
+        sb1_before,
+        "shard 1 superblocks changed"
+    );
+    for id in 0..2u16 {
+        File::open(shard_path(dir.path(), id))
+            .expect("open shard")
+            .try_lock()
+            .expect("lock must be released after exit");
+    }
+}
+
+// Finding 1: SIGTERM during the port retry loop ends the wait at once, exits
+// with code 0, boots no shard, and leaves every superblock unchanged.
+#[test]
+fn sigterm_during_port_wait_exits_zero_without_booting_or_mutating_superblocks() {
+    let dir = TestDir::new("s8-sigterm-port-wait");
+    let out = format_run_shards(&dir, "2", &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let sb0_before = read_superblock_bytes(dir.path(), 0);
+    let sb1_before = read_superblock_bytes(dir.path(), 1);
+
+    let base = free_port_range(2);
+    // Hold shard 1's port; leave shard 0's port free so observing `base` become
+    // busy proves the server installed its signal handler, opened all shards,
+    // bound `base`, and is now retrying `base + 1`.
+    let busy_port1 = TcpListener::bind(("127.0.0.1", base + 1)).expect("hold port+1");
+
+    let ram = store_args(dir.path(), 2 * RAM_SEGS_MIN_SSD)
+        .ram_gb
+        .to_string();
+    let child = spawn_piped(&[
+        "run",
+        "--dir",
+        dir.path().to_str().expect("utf-8"),
+        "--port",
+        &base.to_string(),
+        "--ram-gb",
+        &ram,
+    ]);
+    let mut guard = ChildGuard(Some(child));
+
+    let start = Instant::now();
+    loop {
+        if let Some(status) = guard
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait")
+        {
+            let mut err = String::new();
+            if let Some(mut s) = guard.0.as_mut().expect("child").stderr.take() {
+                let _ = s.read_to_string(&mut err);
+            }
+            panic!("server exited before binding shard 0 port: {status}: {err}");
+        }
+        match TcpListener::bind(("127.0.0.1", base)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => break,
+            Ok(probe) => drop(probe),
+            Err(e) => panic!("probe bind {base}: {e}"),
+        }
+        assert!(start.elapsed() < WAIT, "server never bound shard 0 port");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Send SIGTERM while port+1 is still held: if SIGTERM were ignored the
+    // server would wait RETRY_FOR and exit 1 ("Address already in use").
+    send_sigterm_to(guard.0.as_ref().expect("child").id());
+    let (code, stderr) = wait_child_exit(&mut guard);
+    drop(busy_port1);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "expected exit 0 on SIGTERM during port wait: {stderr}"
+    );
+    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr}");
+    assert_eq!(
+        read_superblock_bytes(dir.path(), 0),
+        sb0_before,
+        "shard 0 superblocks changed"
+    );
+    assert_eq!(
+        read_superblock_bytes(dir.path(), 1),
+        sb1_before,
+        "shard 1 superblocks changed"
+    );
+    for id in 0..2u16 {
+        File::open(shard_path(dir.path(), id))
+            .expect("open shard")
+            .try_lock()
+            .expect("lock must be released after exit");
+    }
+    TcpListener::bind(("127.0.0.1", base)).expect("shard 0 port must be released");
+}
+
+// Finding 3: `--ckpt-d0-mb` and `--ckpt-interval-s` apply to every shard of a
+// multi-shard store, and default to the constants when omitted.
+#[test]
+fn ckpt_flags_reach_every_shard_in_a_multi_shard_store() {
+    let dir = four_shards("ckpt-flags-four");
+    let _no_spawn = spawn_lock();
+    let ram_segs = 4 * RAM_SEGS_MIN_SSD;
+
+    let mut args = store_args(dir.path(), ram_segs);
+    let shards = open_store(&args).expect("open default");
+    assert_eq!(shards.len(), 4);
+    for (id, shard) in (0u16..4).zip(&shards) {
+        assert_eq!(shard.cfg.shard_id, id);
+        assert_eq!(shard.cfg.ckpt_d0_bytes, CKPT_D0_BYTES);
+        assert_eq!(shard.cfg.ckpt_max_interval_s, CKPT_MAX_INTERVAL_S);
+        assert_eq!(shard.cfg.ckpt_pages_per_tick, CKPT_PAGES_PER_TICK);
+        assert!(!shard.cfg.no_ttl_classes);
+    }
+    drop(shards);
+
+    args.ckpt_d0_mb = Some(1);
+    args.ckpt_interval_s = Some(1);
+    let shards = open_store(&args).expect("open 1/1");
+    assert_eq!(shards.len(), 4);
+    for shard in &shards {
+        assert_eq!(shard.cfg.ckpt_d0_bytes, 1 << 20);
+        assert_eq!(shard.cfg.ckpt_max_interval_s, 1);
+    }
+    drop(shards);
+
+    args.ckpt_d0_mb = Some(3);
+    args.ckpt_interval_s = Some(600);
+    let shards = open_store(&args).expect("open 3/600");
+    assert_eq!(shards.len(), 4);
+    for shard in &shards {
+        assert_eq!(shard.cfg.ckpt_d0_bytes, 3 << 20);
+        assert_eq!(shard.cfg.ckpt_max_interval_s, 600);
+        assert_eq!(shard.cfg.ckpt_pages_per_tick, CKPT_PAGES_PER_TICK);
+        assert!(!shard.cfg.no_ttl_classes);
+    }
+    drop(shards);
+
+    // Each flag independently reaches every shard while the other stays default.
+    args.ckpt_d0_mb = Some(2);
+    args.ckpt_interval_s = None;
+    let shards = open_store(&args).expect("open d0 only");
+    for shard in &shards {
+        assert_eq!(shard.cfg.ckpt_d0_bytes, 2 << 20);
+        assert_eq!(shard.cfg.ckpt_max_interval_s, CKPT_MAX_INTERVAL_S);
+    }
+    drop(shards);
+
+    args.ckpt_d0_mb = None;
+    args.ckpt_interval_s = Some(45);
+    let shards = open_store(&args).expect("open interval only");
+    for shard in &shards {
+        assert_eq!(shard.cfg.ckpt_d0_bytes, CKPT_D0_BYTES);
+        assert_eq!(shard.cfg.ckpt_max_interval_s, 45);
+    }
+}
+
+/// Sends one framed request directly to `127.0.0.1:port` and returns the
+/// decoded response.
+fn raw_request(
+    port: u16,
+    opcode: Opcode,
+    class: Class,
+    key: &[u8],
+    value: &[u8],
+) -> emberkv_proto::ResponseFrame {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(WAIT))
+        .expect("set_read_timeout");
+    let mut out = Vec::new();
+    encode_request(
+        &RequestFrame {
+            opcode,
+            class,
+            req_id: 1,
+            ttl_s: 0,
+            key: key.to_vec(),
+            value: value.to_vec(),
+        },
+        &mut out,
+    );
+    stream.write_all(&out).expect("write request");
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Parsed::Frame { frame, .. } = parse_response(&buf) {
+            return frame;
+        }
+        let n = stream.read(&mut chunk).expect("read response");
+        assert!(n > 0, "connection closed before response");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+// Finding 4: real 8-shard server — a wrong-shard request is refused with
+// ERR_WRONG_SHARD and creates no slot, and keys routed by Client reach the
+// exact right shard.
+#[test]
+fn eight_shard_real_server_refuses_wrong_shard_without_slot_and_routes_client_keys() {
+    const N: u16 = 8;
+    let dir = TestDir::new("s8-real-8-shard-routing");
+    let out = format_run_shards(&dir, "8", &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let (sb0, _) = superblocks(&dir);
+    let ram = store_args(dir.path(), u32::from(N) * RAM_SEGS_MIN_SSD)
+        .ram_gb
+        .to_string();
+    let mut server = Server::start_shards(dir.path(), N, &ram, &[]);
+    let mut client = server.ready_client_n(N);
+
+    for id in 0..N {
+        let h = Hello::decode(&raw_hello(server.port + id)).expect("HELLO");
+        assert_eq!((h.shard_id, h.nshards, h.hash_seed), (id, N, sb0.hash_seed));
+    }
+
+    let stat = |c: &mut Client, id: u16, name: &str| {
+        stat_counter(&c.stats(id).expect("STATS"), name).expect("counter")
+    };
+
+    // Discover one key owned by each of the 8 shards for both classes by
+    // probing raw GET across all 8 shard ports.
+    let mut owned_keys: Vec<(Class, u16, Vec<u8>, Vec<u8>)> = Vec::new();
+    for class in [Class::Cache, Class::Durable] {
+        let mut found = [false; N as usize];
+        let mut i = 0u32;
+        while found.iter().any(|&ok| !ok) {
+            let key = format!("r8-{}-{i}", class.code()).into_bytes();
+            i += 1;
+            let mut owner = None;
+            for id in 0..N {
+                let resp = raw_request(server.port + id, Opcode::Get, class, &key, &[]);
+                match resp.status {
+                    Status::NotFound => {
+                        assert!(owner.is_none(), "two shards accepted key {key:?}");
+                        owner = Some(id);
+                    }
+                    Status::ErrWrongShard => {}
+                    other => panic!("unexpected probe status {other:?} on shard {id}"),
+                }
+            }
+            let owner = owner.expect("exactly one shard must own every key");
+            if !found[usize::from(owner)] {
+                found[usize::from(owner)] = true;
+                let val = format!("val-{}-{owner}", class.code()).into_bytes();
+                owned_keys.push((class, owner, key, val));
+            }
+        }
+    }
+
+    // Wrong-shard PUT and DELETE are refused and create no slot on any shard.
+    for &(class, owner, ref key, ref val) in &owned_keys {
+        let wrong = (owner + 1) % N;
+        let put_resp = raw_request(server.port + wrong, Opcode::Put, class, key, val);
+        assert_eq!(
+            put_resp.status,
+            Status::ErrWrongShard,
+            "wrong-shard PUT to shard {wrong} (owner {owner}) must be refused"
+        );
+        let del_resp = raw_request(server.port + wrong, Opcode::Delete, class, key, &[]);
+        assert_eq!(
+            del_resp.status,
+            Status::ErrWrongShard,
+            "wrong-shard DELETE to shard {wrong} (owner {owner}) must be refused"
+        );
+    }
+    for id in 0..N {
+        assert_eq!(
+            stat(&mut client, id, "index_used_slots"),
+            0,
+            "wrong-shard requests must create no slot on shard {id}"
+        );
+        assert_eq!(stat(&mut client, id, "put_cache"), 0);
+        assert_eq!(stat(&mut client, id, "put_durable"), 0);
+    }
+
+    // Client-routed PUT reaches the exact owner shard (verified by per-shard
+    // stats delta and a direct raw GET on that owner shard).
+    for &(class, owner, ref key, ref val) in &owned_keys {
+        let put_stat = match class {
+            Class::Cache => "put_cache",
+            Class::Durable => "put_durable",
+        };
+        let before_puts: [u64; N as usize] =
+            std::array::from_fn(|id| stat(&mut client, id as u16, put_stat));
+        let before_slots: [u64; N as usize] =
+            std::array::from_fn(|id| stat(&mut client, id as u16, "index_used_slots"));
+
+        assert_eq!(client.put(class, key, val, 0).expect("client put"), Ok(()));
+
+        for id in 0..N {
+            let delta = u64::from(id == owner);
+            assert_eq!(
+                stat(&mut client, id, put_stat),
+                before_puts[usize::from(id)] + delta,
+                "client PUT for owner {owner} hit wrong shard {id}"
+            );
+            assert_eq!(
+                stat(&mut client, id, "index_used_slots"),
+                before_slots[usize::from(id)] + delta,
+                "slot count mismatch on shard {id} after PUT for owner {owner}"
+            );
+        }
+
+        let direct = raw_request(server.port + owner, Opcode::Get, class, key, &[]);
+        assert_eq!(direct.status, Status::Ok);
+        assert_eq!(direct.payload, *val);
+        let wrong_get = raw_request(
+            server.port + ((owner + 1) % N),
+            Opcode::Get,
+            class,
+            key,
+            &[],
+        );
+        assert_eq!(wrong_get.status, Status::ErrWrongShard);
+        assert_eq!(
+            client.get(class, key).expect("client get"),
+            Ok(Some(val.clone()))
+        );
+    }
+
+    // Bulk pipelined PUTs and GETs across all 8 shards route with zero
+    // ErrWrongShard and reach every shard.
+    const BULK_CACHE: usize = 400;
+    const BULK_DURABLE: usize = 160;
+    let mut pipe = client.pipeline();
+    for i in 0..BULK_CACHE {
+        pipe.put(
+            Class::Cache,
+            format!("bulk-c-{i}").as_bytes(),
+            format!("vc-{i}").as_bytes(),
+            0,
+        );
+    }
+    for i in 0..BULK_DURABLE {
+        pipe.put(
+            Class::Durable,
+            format!("bulk-d-{i}").as_bytes(),
+            format!("vd-{i}").as_bytes(),
+            0,
+        );
+    }
+    let put_replies = pipe.finish().expect("bulk put pipeline");
+    assert_eq!(put_replies.len(), BULK_CACHE + BULK_DURABLE);
+    assert!(
+        put_replies.iter().all(|r| r.status == Status::Ok),
+        "pipelined PUTs hit unexpected status"
+    );
+
+    let mut pipe = client.pipeline();
+    for i in 0..BULK_CACHE {
+        pipe.get(Class::Cache, format!("bulk-c-{i}").as_bytes());
+    }
+    for i in 0..BULK_DURABLE {
+        pipe.get(Class::Durable, format!("bulk-d-{i}").as_bytes());
+    }
+    let get_replies = pipe.finish().expect("bulk get pipeline");
+    assert_eq!(get_replies.len(), BULK_CACHE + BULK_DURABLE);
+    for (i, reply) in get_replies[..BULK_CACHE].iter().enumerate() {
+        assert_eq!(reply.status, Status::Ok);
+        assert_eq!(reply.payload, format!("vc-{i}").as_bytes());
+    }
+    for (i, reply) in get_replies[BULK_CACHE..].iter().enumerate() {
+        assert_eq!(reply.status, Status::Ok);
+        assert_eq!(reply.payload, format!("vd-{i}").as_bytes());
+    }
+
+    let mut total_cache = 0u64;
+    let mut total_durable = 0u64;
+    for id in 0..N {
+        let pc = stat(&mut client, id, "put_cache");
+        let pd = stat(&mut client, id, "put_durable");
+        assert!(pc > 1, "shard {id} received too few cache keys ({pc})");
+        assert!(pd > 1, "shard {id} received too few durable keys ({pd})");
+        assert!(stat(&mut client, id, "get_cache") > 0);
+        assert!(stat(&mut client, id, "get_durable") > 0);
+        total_cache += pc;
+        total_durable += pd;
+    }
+    assert_eq!(total_cache, u64::from(N) + BULK_CACHE as u64);
+    assert_eq!(total_durable, u64::from(N) + BULK_DURABLE as u64);
+
+    drop(client);
+    let (code, stderr) = server.terminate();
+    assert_eq!(code, Some(0), "8-shard SIGTERM failed: {stderr}");
+    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr}");
+}

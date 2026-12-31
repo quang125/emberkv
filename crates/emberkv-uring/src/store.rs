@@ -145,6 +145,30 @@ pub fn open_store_until(
     no_ttl_classes: bool,
     deadline: Instant,
 ) -> Result<Vec<OpenedShard>, String> {
+    let shards = open_store_until_or_stop(
+        dir,
+        ram_gb,
+        allow_buffered,
+        no_ttl_classes,
+        deadline,
+        || false,
+    )?;
+    Ok(shards.expect("open_store_until never stops"))
+}
+
+/// Like [`open_store_until`], returning `Ok(None)` immediately (and releasing
+/// every lock taken so far) as soon as `should_stop()` becomes true.
+pub fn open_store_until_or_stop(
+    dir: &Path,
+    ram_gb: f64,
+    allow_buffered: bool,
+    no_ttl_classes: bool,
+    deadline: Instant,
+    mut should_stop: impl FnMut() -> bool,
+) -> Result<Option<Vec<OpenedShard>>, String> {
+    if should_stop() {
+        return Ok(None);
+    }
     let paths = list_shard_files(dir)?;
     if paths.is_empty() {
         return Err(format!(
@@ -162,7 +186,14 @@ pub fn open_store_until(
     let mut shards = Vec::with_capacity(paths.len());
     let mut identity = None;
     for (id, path) in (0..nshards).zip(paths) {
-        let (file, head) = lock_and_read(&path, allow_buffered, deadline)?;
+        if should_stop() {
+            return Ok(None);
+        }
+        let Some((file, head)) =
+            lock_and_read_or_stop(&path, allow_buffered, deadline, &mut should_stop)?
+        else {
+            return Ok(None);
+        };
         let sb = check_shard(&path, &file, &head, id, nshards)?;
         let (store_id, seed) = *identity.get_or_insert((sb.store_id, sb.hash_seed));
         if sb.store_id != store_id {
@@ -176,38 +207,51 @@ pub fn open_store_until(
         }
         shards.push(opened(file, &sb, ram_segs, no_ttl_classes));
     }
+    if should_stop() {
+        return Ok(None);
+    }
     if ram_segs < RAM_SEGS_MIN_SSD {
         return Err(format!(
             "--ram-gb {ram_gb} gives {ram_segs} RAM segments per shard, at least {RAM_SEGS_MIN_SSD} are needed"
         ));
     }
-    Ok(shards)
+    Ok(Some(shards))
 }
 
 /// Opens `path` for the driver, takes its lock, and reads the two superblocks
-/// through another, read-only `File`.
+/// through another, read-only `File`, returning `Ok(None)` immediately if
+/// `should_stop()` becomes true.
 ///
 /// The lock is taken on the very `File` that is returned. Once held, the file
 /// must still be the one at `path`: if `format --force` replaced it while this
 /// process waited, everything starts again, within the same `deadline`.
-fn lock_and_read(
+fn lock_and_read_or_stop(
     path: &Path,
     allow_buffered: bool,
     deadline: Instant,
-) -> Result<(File, [u8; SB_PAIR_LEN]), String> {
+    should_stop: &mut impl FnMut() -> bool,
+) -> Result<Option<(File, [u8; SB_PAIR_LEN])>, String> {
     loop {
-        let retry = |why: String| {
+        if should_stop() {
+            return Ok(None);
+        }
+        let mut retry = |why: String| -> Result<bool, String> {
+            if should_stop() {
+                return Ok(true);
+            }
             if Instant::now() >= deadline {
                 return Err(why);
             }
             thread::sleep(RETRY_STEP);
-            Ok(())
+            Ok(should_stop())
         };
         let file = match sys::open_shard_file(path, allow_buffered) {
             Ok(f) => f,
             // Between `format --force` removing the old file and creating the new one.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                retry(format!("cannot open {}: {e}", path.display()))?;
+                if retry(format!("cannot open {}: {e}", path.display()))? {
+                    return Ok(None);
+                }
                 continue;
             }
             Err(e) => return Err(format!("cannot open {}: {e}", path.display())),
@@ -215,7 +259,10 @@ fn lock_and_read(
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                retry(in_use(path))?;
+                drop(file);
+                if retry(in_use(path))? {
+                    return Ok(None);
+                }
                 continue;
             }
             Err(TryLockError::Error(e)) => {
@@ -223,13 +270,19 @@ fn lock_and_read(
             }
         }
         let Some(head) = read_if_same(&file, path)? else {
-            retry(format!(
+            drop(file);
+            if retry(format!(
                 "{} was replaced while it was opened",
                 path.display()
-            ))?;
+            ))? {
+                return Ok(None);
+            }
             continue;
         };
-        return Ok((file, head));
+        if should_stop() {
+            return Ok(None);
+        }
+        return Ok(Some((file, head)));
     }
 }
 
@@ -387,5 +440,62 @@ mod tests {
             None,
             "read superblocks from a different inode than the locked file"
         );
+    }
+
+    #[test]
+    fn open_store_until_or_stop_ends_lock_wait_when_stop_is_requested() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let tmp = TempDir::new("stop-lock-wait");
+        let path = shard_path(&tmp.0, 0);
+        fs::write(&path, vec![0u8; SB_PAIR_LEN]).expect("create shard file");
+        let holder = File::open(&path).expect("open holder");
+        holder.try_lock().expect("lock holder");
+
+        // Already stopped before entering the retry loop.
+        let got = open_store_until_or_stop(
+            &tmp.0,
+            1.0,
+            true,
+            false,
+            Instant::now() + Duration::from_secs(60),
+            || true,
+        )
+        .expect("stop is not an error");
+        assert!(got.is_none());
+
+        // Stop flips while waiting on the busy lock: must return Ok(None)
+        // without waiting for the long deadline.
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let dir = tmp.0.clone();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_bg = Arc::clone(&entered);
+        let handle = thread::spawn(move || {
+            open_store_until_or_stop(
+                &dir,
+                1.0,
+                true,
+                false,
+                Instant::now() + Duration::from_secs(60),
+                move || {
+                    entered_bg.store(true, Ordering::Release);
+                    stop_bg.load(Ordering::Acquire)
+                },
+            )
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < wait_deadline, "opener never entered loop");
+            thread::sleep(Duration::from_millis(1));
+        }
+        stop.store(true, Ordering::Release);
+        let result = handle
+            .join()
+            .expect("opener thread panicked")
+            .expect("stop during lock wait is not an error");
+        assert!(result.is_none());
+        drop(holder);
     }
 }
