@@ -37,6 +37,10 @@ pub(crate) struct CopyStreams {
     unsynced: BTreeSet<SegId>,
     /// What the `Sync` in flight confirms: segments, each with its `flushed`.
     syncing: Vec<(SegId, u32)>,
+    /// For every record moved to a copy that no sync has confirmed: the address
+    /// of the copy, and of the synced record it was copied from. The INV-18 check
+    /// verifies the latter on the disk.
+    pub(crate) sources: BTreeMap<u64, Addr>,
 }
 
 /// What step 1 of a checkpoint waits for.
@@ -59,10 +63,6 @@ impl Shard {
     ///
     /// The record keeps every field of `spec`. The slot, and `rec_live` of both
     /// segments, are left to the caller.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the sweep, which comes with T-7.3")
-    )]
     pub(crate) fn append_copy(
         &mut self,
         stream: Stream,
@@ -149,6 +149,21 @@ impl Shard {
                 meta.durable = flushed;
             }
         }
+        let segs = &self.segs;
+        self.copies.sources.retain(|&copy, _| {
+            let synced = Addr::from_raw(copy).and_then(|a| {
+                let meta = segs.meta(a.seg())?;
+                Some(a.offset() < meta.durable)
+            });
+            synced == Some(false)
+        });
+    }
+
+    /// The record at `old` now lives on as the copy at `new`. A copy of a copy
+    /// that is not synced keeps the source of the first one.
+    pub(crate) fn note_copy(&mut self, old: Addr, new: Addr) {
+        let source = self.copies.sources.get(&old.raw()).copied().unwrap_or(old);
+        self.copies.sources.insert(new.raw(), source);
     }
 
     /// Closes the open segment of stream `idx` when no record fits in it any more,
@@ -161,7 +176,7 @@ impl Shard {
     }
 
     /// Seals the open segment of stream `idx`, if any, and submits the rest of it.
-    fn close_copy_seg(&mut self, idx: usize, out: &mut Vec<Action>) {
+    pub(crate) fn close_copy_seg(&mut self, idx: usize, out: &mut Vec<Action>) {
         if let Some(seg) = self.copies.open[idx].take() {
             self.segs.seal(seg);
             self.submit_copies(seg, out);
@@ -223,7 +238,7 @@ mod tests {
     use crate::ops::{key_hash_of, probe_of};
     use crate::record::{decode_seg_header, walk_segment, WalkStop};
     use crate::shard::testkit::{cfg, dget, dput, D0Rig, Io, EPOCH, SEED};
-    use crate::types::{span_of, Class, Lsn, Slot};
+    use crate::types::{Class, Lsn, Slot};
 
     /// Records of an earlier run: a copy must not take the epoch of this one.
     const OLD_EPOCH: u32 = EPOCH - 3;
@@ -275,10 +290,7 @@ mod tests {
         let new = rig.shard.append_copy(stream, &spec, rig.now, &mut out);
         let new = new.expect("room");
         let probe = probe_of(key_hash_of(SEED, Class::Durable, key), Class::Durable);
-        let span = span_of(new.offset(), total_len);
-        assert!(rig.shard.index.replace(probe, old, new, span));
-        rig.shard.lower_live(old.seg());
-        rig.shard.raise_live(new.seg());
+        rig.shard.move_to_copy(probe, old, new, total_len);
         rig.take_actions(out);
         new
     }
@@ -533,9 +545,6 @@ mod tests {
     #[test]
     fn a_copy_is_read_from_its_image_until_the_disk_has_it() {
         let mut rig = rig();
-        // Until the checkpoint the slot points at a copy that is not synced: the
-        // INV-18 check knows only the record itself before T-7.5.
-        rig.unchecked = true;
         let at = copy(&mut rig, Stream::D1, b"a");
         assert_eq!(
             rig.shard.segs.meta(at.seg()).map(|m| m.stream),
@@ -622,7 +631,6 @@ mod tests {
     fn copied() -> (D0Rig, [Addr; 2]) {
         let mut rig = rig();
         assert_eq!(rig.req(dput(b"b", b"two", 0)), Response::Ok);
-        rig.unchecked = true;
         let at = [
             copy(&mut rig, Stream::D1, b"a"),
             copy(&mut rig, Stream::D2, b"b"),
@@ -631,7 +639,6 @@ mod tests {
     }
 
     fn assert_reopened(rig: &mut D0Rig, at: [Addr; 2], ckpt_lsn: Lsn) {
-        rig.unchecked = false;
         rig.check();
         assert_eq!(rig.shard.copies.open, [None, None]);
         for (at, stream) in at.into_iter().zip(COPY_STREAMS) {
@@ -694,7 +701,6 @@ mod tests {
                 assert!(rig.step());
             }
             rig.crash_and_reopen();
-            rig.unchecked = false;
             rig.check();
             assert!(COPY_STREAMS.iter().all(|&s| segs_of(&rig, s).is_empty()));
             assert_eq!(rig.req(dget(b"a")), Response::Value(b"one".to_vec()));

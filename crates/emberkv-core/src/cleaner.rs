@@ -1,9 +1,9 @@
-//! Durable-class cleaner segment selection (`docs/architecture.md` sections
-//! 7.2, 7.4, 14.1, and 14.2).
+//! Durable-class cleaner (`docs/architecture.md` sections 7.2, 7.4 and 14):
+//! segment selection and the sweep of one segment.
 //!
-//! The rules are pure functions over a `SegTab`; `Shard::cleaner_select` gathers
-//! their inputs from the shard. Nothing calls it from `tick` yet: the sweep comes
-//! with T-7.3.
+//! The selection rules are pure functions over a `SegTab`;
+//! `Shard::cleaner_select` gathers their inputs from the shard. The sweep runs
+//! in step 5 of `tick`.
 //!
 //! Score arithmetic uses exact integer cross-multiplication in `u128` (no
 //! floating point): for `0 < rec_live < rec_total`,
@@ -21,12 +21,19 @@
 //! per `docs/architecture.md` section 14.2; wall-clock time is not used.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
-use crate::api::Phase;
-use crate::consts::{DURABLE_GARBAGE_PCT, LOW_WATER_SLACK, SEG_SIZE};
-use crate::segtab::{SegMeta, SegState, SegTab};
+use emberkv_buf::AlignedBuf;
+
+use crate::api::{Action, IoError, Phase};
+use crate::consts::{BLOCK, DURABLE_GARBAGE_PCT, LOW_WATER_SLACK, REC_HDR, SEG_HDR, SEG_SIZE};
+use crate::index::Probe;
+use crate::io::IoPurpose;
+use crate::ops::{is_expired, key_hash_of, lock_key, probe_of};
+use crate::record::{decode, encoded_len, RecordCrc, RecordRef, RecordSpec};
+use crate::segtab::{ssd_offset, SegMeta, SegState, SegTab};
 use crate::shard::Shard;
-use crate::types::{Lsn, SegId, Stream};
+use crate::types::{span_of, Addr, Lsn, SegId, Stream, Time};
 
 /// Exact integer score for durable segment selection (`docs/architecture.md`
 /// section 14.2).
@@ -323,6 +330,497 @@ impl Shard {
             dest_open_unused: DestOpenUnused { d1, d2 },
         };
         select_segment(&self.segs, &input)
+    }
+}
+
+/// The cleaner of one shard: the segment being swept, if any.
+#[derive(Debug, Default)]
+pub(crate) struct Cleaner {
+    pub(crate) sweep: Option<Sweep>,
+    /// A sweep has just ended: the next `tick` may have another to start.
+    pub(crate) again: bool,
+}
+
+/// One sweep in progress (`docs/architecture.md` sections 7.4 and 14.3). The
+/// segment stays `Sealed` until the sweep is over.
+#[derive(Debug)]
+pub(crate) struct Sweep {
+    pub(crate) seg: SegId,
+    pub(crate) seg_seq: u64,
+    /// The segment has been read a second time: there is no third.
+    pub(crate) reread: bool,
+    pub(crate) phase: SweepPhase,
+}
+
+#[derive(Debug)]
+pub(crate) enum SweepPhase {
+    /// The `Read` of the segment is in flight; then the sweep goes on with `walk`.
+    Reading { walk: Walk },
+    /// The bytes of the segment are here.
+    Working { buf: AlignedBuf, walk: Walk },
+}
+
+/// How far a sweep has come.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Walk {
+    /// Offset the walk goes on at; `SEG_SIZE` once it is over.
+    pub(crate) next: u32,
+    /// The walk met an invalid region (section 7.4).
+    pub(crate) invalid: bool,
+    /// Offsets of records left for later: their lock was held, or a slot or a
+    /// `home` was found still pointing at them after the walk.
+    pub(crate) left: BTreeSet<u32>,
+}
+
+/// What the sweep did with one record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handled {
+    /// Nothing points at it any more.
+    Done,
+    /// Its key lock is held (section 6.3): untouched.
+    Locked,
+    /// No segment for the copy: untouched.
+    NoRoom,
+}
+
+/// What the walk finds at an offset.
+enum At<'a> {
+    Record(RecordRef<'a>),
+    /// Zeros to the end of the block.
+    Padding,
+    Invalid,
+}
+
+/// Where `total_len` lies in a record (`docs/formats.md` section 6).
+const TOTAL_LEN_AT: std::ops::Range<usize> = 4..8;
+
+/// Judges offset `at` by the tolerant rule of section 7.4: `total_len = 0` counts
+/// as padding only when the rest of its block is zero too.
+fn look<'a>(bytes: &'a [u8], at: u32, crc: &RecordCrc) -> At<'a> {
+    let rest = bytes.get(at as usize..).unwrap_or(&[]);
+    if rest.get(TOTAL_LEN_AT) == Some(&[0; 4]) {
+        let to_block_end = (BLOCK - at % BLOCK) as usize;
+        let block = rest.get(..to_block_end).unwrap_or(rest);
+        if block.iter().all(|&b| b == 0) {
+            At::Padding
+        } else {
+            At::Invalid
+        }
+    } else {
+        match decode(rest, SEG_SIZE.saturating_sub(at), crc) {
+            Ok(rec) => At::Record(rec),
+            Err(_) => At::Invalid,
+        }
+    }
+}
+
+impl Shard {
+    /// Step 5 of `tick` (section 15): starts a sweep when section 14.1 says so,
+    /// or goes on with the current one, at most `budget` records. Rests while a
+    /// checkpoint runs, so that no slot moves to a copy that step 1 of that
+    /// checkpoint has not synced, and no segment turns `PendingFree` under it.
+    pub(crate) fn clean_tick(&mut self, budget: u32, now: Time, out: &mut Vec<Action>) {
+        self.cleaner.again = false;
+        if self.phase != Phase::Ready || self.ckpt.run.is_some() {
+            return;
+        }
+        if self.cleaner.sweep.is_none() {
+            let Some(seg) = self.cleaner_select() else {
+                return;
+            };
+            self.start_sweep(seg, out);
+        }
+        let Some(mut sweep) = self.cleaner.sweep.take() else {
+            return;
+        };
+        match std::mem::replace(
+            &mut sweep.phase,
+            SweepPhase::Reading {
+                walk: Walk::default(),
+            },
+        ) {
+            SweepPhase::Reading { walk } => {
+                sweep.phase = SweepPhase::Reading { walk };
+                self.cleaner.sweep = Some(sweep);
+            }
+            SweepPhase::Working { buf, walk } => {
+                self.sweep_step(sweep, buf, walk, budget, now, out);
+            }
+        }
+    }
+
+    /// True when the next `tick` has sweeping to do without waiting for I/O.
+    pub(crate) fn cleaner_pending(&self) -> bool {
+        self.phase == Phase::Ready
+            && (self.cleaner.again
+                || self
+                    .cleaner
+                    .sweep
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.phase, SweepPhase::Working { .. })))
+    }
+
+    fn start_sweep(&mut self, seg: SegId, out: &mut Vec<Action>) {
+        // A D0 segment whose last commit is not over is not for the cleaner yet.
+        // Not reached: its `last_lsn` is covered by a checkpoint.
+        if self.d0_closing.contains(&seg) {
+            return;
+        }
+        let Some(seg_seq) = self.segs.meta(seg).map(|m| m.seg_seq) else {
+            return;
+        };
+        let walk = Walk {
+            next: SEG_HDR,
+            ..Walk::default()
+        };
+        self.load_sweep(seg, seg_seq, false, walk, out);
+    }
+
+    /// Gets the bytes of the segment: a copy of its image while it has one
+    /// (eviction or a `WriteDone` may drop the image during the sweep), else one
+    /// `Read` of the whole segment.
+    fn load_sweep(
+        &mut self,
+        seg: SegId,
+        seg_seq: u64,
+        reread: bool,
+        walk: Walk,
+        out: &mut Vec<Action>,
+    ) {
+        let image = self.segs.meta(seg).and_then(|m| m.image.as_ref());
+        let phase = match image {
+            Some(image) => {
+                let Some(mut buf) = AlignedBuf::zeroed(SEG_SIZE as usize) else {
+                    return; // No memory: a later tick selects the segment again.
+                };
+                let bytes = image.bytes();
+                let n = bytes.len().min(buf.len());
+                buf.as_mut_slice()[..n].copy_from_slice(&bytes[..n]);
+                self.zero_past_fill(seg, &mut buf);
+                SweepPhase::Working { buf, walk }
+            }
+            None => {
+                self.stats.ssd_reads_bg += 1;
+                let io = self.io.alloc(IoPurpose::CleanRead { seg, seg_seq });
+                out.push(Action::Read {
+                    io,
+                    offset: ssd_offset(seg, 0),
+                    len: SEG_SIZE,
+                });
+                SweepPhase::Reading { walk }
+            }
+        };
+        self.cleaner.sweep = Some(Sweep {
+            seg,
+            seg_seq,
+            reread,
+            phase,
+        });
+    }
+
+    /// What follows the records may be left of an earlier use (section 7.4).
+    fn zero_past_fill(&self, seg: SegId, buf: &mut AlignedBuf) {
+        let fill = self.segs.meta(seg).map_or(0, |m| m.fill);
+        if let Some(rest) = buf.as_mut_slice().get_mut(fill as usize..) {
+            rest.fill(0);
+        }
+    }
+
+    /// The `Read` of the sweep of `seg` in its use `seg_seq` is over. The work
+    /// itself runs in `tick`.
+    pub(crate) fn clean_read_done(
+        &mut self,
+        seg: SegId,
+        seg_seq: u64,
+        result: Result<AlignedBuf, IoError>,
+        out: &mut Vec<Action>,
+    ) {
+        let waiting = self.cleaner.sweep.take_if(|s| {
+            (s.seg, s.seg_seq) == (seg, seg_seq) && matches!(s.phase, SweepPhase::Reading { .. })
+        });
+        let Some(Sweep {
+            reread,
+            phase: SweepPhase::Reading { walk },
+            ..
+        }) = waiting
+        else {
+            return;
+        };
+        match result.ok().filter(|buf| buf.len() == SEG_SIZE as usize) {
+            Some(mut buf) => {
+                self.stats.clean_read_bytes += u64::from(SEG_SIZE);
+                self.zero_past_fill(seg, &mut buf);
+                self.cleaner.sweep = Some(Sweep {
+                    seg,
+                    seg_seq,
+                    reread,
+                    phase: SweepPhase::Working { buf, walk },
+                });
+            }
+            None if !reread => {
+                self.stats.read_retries += 1;
+                self.load_sweep(seg, seg_seq, true, walk, out);
+            }
+            // Not swept in this round; the segment stays as it is.
+            None => self.stats.err_read += 1,
+        }
+    }
+
+    /// Walks on, then handles the records left, then ends the sweep or leaves it
+    /// in place for the next `tick`.
+    fn sweep_step(
+        &mut self,
+        mut sweep: Sweep,
+        buf: AlignedBuf,
+        mut walk: Walk,
+        mut budget: u32,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
+        let seg = sweep.seg;
+        let Some(dest) = self
+            .segs
+            .meta(seg)
+            .filter(|m| m.seg_seq == sweep.seg_seq)
+            .and_then(|m| dest_stream(m.stream))
+        else {
+            return; // Not reached: only the sweep takes a durable segment away.
+        };
+        // Four bytes: `self` is changed while a record is held.
+        let crc = self.segs.record_crc().clone();
+        let bytes = buf.as_slice();
+        let mut waits = false;
+
+        // The records met for the first time.
+        while !waits && walk.next < SEG_SIZE {
+            let at = walk.next;
+            if at + REC_HDR > SEG_SIZE {
+                walk.next = SEG_SIZE;
+                break;
+            }
+            let next_block = (at / BLOCK + 1) * BLOCK;
+            match look(bytes, at, &crc) {
+                At::Padding => walk.next = next_block,
+                _ if budget == 0 => waits = true,
+                At::Invalid => {
+                    budget -= 1;
+                    walk.invalid = true;
+                    walk.next = next_block;
+                }
+                At::Record(rec) => {
+                    budget -= 1;
+                    let handled = self.sweep_record(seg, at, &rec, dest, now, out);
+                    if handled == Handled::NoRoom {
+                        waits = true;
+                        continue;
+                    }
+                    if handled == Handled::Locked {
+                        walk.left.insert(at);
+                    }
+                    walk.next = at + rec.total_len;
+                }
+            }
+        }
+
+        // The records left, and after an invalid region the references.
+        while !waits {
+            for at in walk.left.clone() {
+                if budget == 0 {
+                    waits = true;
+                    break;
+                }
+                budget -= 1;
+                let handled = match look(bytes, at, &crc) {
+                    At::Record(rec) => self.sweep_record(seg, at, &rec, dest, now, out),
+                    // Not reached: only offsets of valid records are kept.
+                    At::Padding | At::Invalid => Handled::Done,
+                };
+                match handled {
+                    Handled::Done => {
+                        walk.left.remove(&at);
+                    }
+                    Handled::Locked => {}
+                    Handled::NoRoom => {
+                        waits = true;
+                        break;
+                    }
+                }
+            }
+            if waits || !walk.left.is_empty() {
+                break;
+            }
+            // `rec_live` alone never frees a segment (INV-12). Above 0 after a
+            // walk that looked clean, it says that the read did not bring every
+            // record, so the references are looked for as well.
+            let live = self.segs.meta(seg).map_or(0, |m| m.rec_live);
+            if !walk.invalid && live == 0 {
+                return self.finish_sweep(seg);
+            }
+            let refs = self.references(seg);
+            if refs.is_empty() {
+                return self.finish_sweep(seg);
+            }
+            // Rescue by address what can be read at the address.
+            walk.left = refs
+                .into_iter()
+                .filter(|&at| self.is_rescuable(seg, at, bytes, &crc))
+                .collect();
+            if !walk.left.is_empty() {
+                continue;
+            }
+            // Every reference left points at an invalid record.
+            walk.invalid = true;
+            if !sweep.reread {
+                self.stats.read_retries += 1;
+                return self.load_sweep(seg, sweep.seg_seq, true, walk, out);
+            }
+            self.segs.set_bad(seg, true);
+            self.stats.clean_quarantined += 1;
+            self.stats.err_corrupt += 1;
+            return;
+        }
+        sweep.phase = SweepPhase::Working { buf, walk };
+        self.cleaner.sweep = Some(sweep);
+    }
+
+    /// Handles the record `rec` at offset `at` of the segment being swept
+    /// (section 14.3 steps 3 to 6). Whether it is live is asked of the index
+    /// now, so a record replaced or deleted since the read is dropped.
+    fn sweep_record(
+        &mut self,
+        seg: SegId,
+        at: u32,
+        rec: &RecordRef<'_>,
+        dest: Stream,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) -> Handled {
+        // A delete record is in no slot. The segment is covered by the
+        // checkpoint in effect, so no replay needs it either.
+        if rec.tombstone {
+            return Handled::Done;
+        }
+        let Some(addr) = Addr::new(seg, at) else {
+            return Handled::Done; // Not reached: a record starts within the segment.
+        };
+        let h = key_hash_of(self.cfg.hash_seed, rec.class, rec.key);
+        let probe = probe_of(h, rec.class);
+        let found = self.index.candidates(probe).iter().find_map(|s| {
+            if s.addr() == addr {
+                Some((s.addr(), false))
+            } else {
+                let home = self.segs.hot_header(s.addr())?.0;
+                (home == addr).then_some((s.addr(), true))
+            }
+        });
+        let Some((slot_addr, hot)) = found else {
+            return Handled::Done;
+        };
+        let lock = lock_key(h.bucket(self.cfg.nbuckets), h.tag(), rec.class);
+        if self.locks.is_held(lock) {
+            return Handled::Locked;
+        }
+        if is_expired(rec.expire_at, now.wall_s) {
+            self.unlink(probe, slot_addr);
+            return Handled::Done;
+        }
+        let spec = RecordSpec {
+            lsn: rec.lsn,
+            epoch: rec.epoch,
+            expire_at: rec.expire_at,
+            class: rec.class,
+            tombstone: false,
+            home: None,
+            key: rec.key,
+            value: rec.value,
+        };
+        let Some(new) = self.append_copy(dest, &spec, now, out) else {
+            return Handled::NoRoom;
+        };
+        let total_len = encoded_len(rec.key.len(), rec.value.len(), false);
+        if hot {
+            // The slot stays on the hot copy, whose `home` moves.
+            let moved = self.segs.set_home(slot_addr, new);
+            debug_assert!(moved, "a hot copy is in a mutable image");
+            self.note_copy(addr, new);
+            self.lower_live(seg);
+            self.raise_live(new.seg());
+        } else {
+            self.move_to_copy(probe, addr, new, total_len);
+        }
+        self.stats.clean_copy_bytes += u64::from(total_len);
+        Handled::Done
+    }
+
+    /// Repoints the slot at `old` to the copy `new` of its record.
+    pub(crate) fn move_to_copy(&mut self, probe: Probe, old: Addr, new: Addr, total_len: u32) {
+        let span = span_of(new.offset(), total_len);
+        if self.index.replace(probe, old, new, span) {
+            self.note_copy(old, new);
+            self.lower_live(old.seg());
+            self.raise_live(new.seg());
+        }
+    }
+
+    /// Offsets of the records of `seg` that a slot or the `home` of a hot copy
+    /// points at. Scans the whole index.
+    fn references(&self, seg: SegId) -> BTreeSet<u32> {
+        let mut refs = BTreeSet::new();
+        self.index.for_each_slot(|_, slot| {
+            let addr = slot.addr();
+            let at = match self.segs.hot_header(addr) {
+                Some((home, _)) => home,
+                None => addr,
+            };
+            if at.seg() == seg {
+                refs.insert(at.offset());
+            }
+        });
+        refs
+    }
+
+    /// True when the bytes at `at` are a valid record that `sweep_record` finds a
+    /// reference to, so that handling it takes the reference away.
+    fn is_rescuable(&self, seg: SegId, at: u32, bytes: &[u8], crc: &RecordCrc) -> bool {
+        let At::Record(rec) = look(bytes, at, crc) else {
+            return false;
+        };
+        let Some(addr) = Addr::new(seg, at) else {
+            return false;
+        };
+        let probe = probe_of(
+            key_hash_of(self.cfg.hash_seed, rec.class, rec.key),
+            rec.class,
+        );
+        let points = |s: Addr| {
+            s == addr
+                || self
+                    .segs
+                    .hot_header(s)
+                    .is_some_and(|(home, _)| home == addr)
+        };
+        !rec.tombstone
+            && self
+                .index
+                .candidates(probe)
+                .iter()
+                .any(|s| points(s.addr()))
+    }
+
+    /// No slot and no `home` points into `seg`: it leaves the queues of eviction
+    /// and becomes `PendingFree`. A D1 or D2 image whose `Write` is in flight
+    /// stays until the `WriteDone`.
+    fn finish_sweep(&mut self, seg: SegId) {
+        let meta = self.segs.meta(seg);
+        if meta.is_some_and(|m| m.stream == Stream::D0 && m.image.is_some()) {
+            self.forget_evictable(seg);
+            let dropped = self.segs.drop_image(seg);
+            debug_assert!(dropped, "a swept D0 segment is durable");
+        }
+        if self.segs.mark_pending_free(seg) {
+            self.stats.clean_segs += 1;
+            self.cleaner.again = true;
+        }
     }
 }
 
@@ -883,5 +1381,700 @@ mod shard_tests {
         assert_eq!(totals, rig.shard.segs.scan_durable_totals());
         let (total, live) = totals;
         assert!(live > 0 && live < total, "{totals:?}");
+    }
+
+    mod sweep {
+        use super::*;
+        use crate::api::{Event, IoError, Op, Response};
+        use crate::consts::{RAM_SEGS_MIN_SSD, REC_HDR, TICK_BUDGET, VAL_MAX};
+        use crate::ram::{Area, OwnedRec, Urgent};
+        use crate::segtab::cold_range;
+        use crate::shard::testkit::{at, cfg, ddel, dget, dput, D0Rig, Io, SEED};
+        use crate::types::{Class, Slot};
+
+        fn rig() -> D0Rig {
+            D0Rig::with(cfg(RAM_SEGS_MIN_SSD), 64)
+        }
+
+        fn ok(rig: &mut D0Rig, key: &str, value: &[u8]) {
+            assert_eq!(rig.req(dput(key.as_bytes(), value, 0)), Response::Ok);
+        }
+
+        fn val(text: &str) -> Response {
+            Response::Value(text.as_bytes().to_vec())
+        }
+
+        fn probe(key: &str) -> Probe {
+            probe_of(
+                key_hash_of(SEED, Class::Durable, key.as_bytes()),
+                Class::Durable,
+            )
+        }
+
+        fn slot(rig: &D0Rig, key: &str) -> Option<Slot> {
+            let slots: Vec<Slot> = rig.shard.index.candidates(probe(key)).iter().collect();
+            assert!(slots.len() <= 1, "{key}: {slots:?}");
+            slots.first().copied()
+        }
+
+        fn seg_of(rig: &D0Rig, key: &str) -> SegId {
+            slot(rig, key).expect("a slot").addr().seg()
+        }
+
+        fn state(rig: &D0Rig, seg: SegId) -> SegState {
+            rig.shard.segs.meta(seg).expect("in use").state
+        }
+
+        fn stream(rig: &D0Rig, seg: SegId) -> Stream {
+            rig.shard.segs.meta(seg).expect("in use").stream
+        }
+
+        fn checkpoint(rig: &mut D0Rig) {
+            let count = rig.shard.stats.ckpt_count;
+            let mut out = Vec::new();
+            assert!(rig.shard.start_ckpt(false, rig.now, &mut out));
+            rig.take_actions(out);
+            rig.settle();
+            assert_eq!(rig.shard.stats.ckpt_count, count + 1);
+        }
+
+        /// The first D0 segment, sealed and covered by a checkpoint. What
+        /// `before` wrote is at its start.
+        fn prepared(before: impl FnOnce(&mut D0Rig)) -> (D0Rig, SegId) {
+            let mut rig = rig();
+            rig.unchecked = true;
+            before(&mut rig);
+            let seg = rig.shard.d0_first;
+            rig.fill_first_segment();
+            checkpoint(&mut rig);
+            rig.unchecked = false;
+            rig.check();
+            (rig, seg)
+        }
+
+        fn abc() -> (D0Rig, SegId) {
+            prepared(|rig| {
+                ok(rig, "a", b"one");
+                ok(rig, "b", b"two");
+                ok(rig, "c", b"three");
+            })
+        }
+
+        /// Starts a sweep whatever section 14.1 says: a `Read` when the segment
+        /// has no image.
+        fn start(rig: &mut D0Rig, seg: SegId) {
+            let mut out = Vec::new();
+            rig.shard.start_sweep(seg, &mut out);
+            rig.take_actions(out);
+        }
+
+        fn step_of(rig: &mut D0Rig, budget: u32) {
+            let mut out = Vec::new();
+            rig.shard.clean_tick(budget, rig.now, &mut out);
+            rig.take_actions(out);
+        }
+
+        fn sweep(rig: &mut D0Rig, seg: SegId) {
+            start(rig, seg);
+            rig.settle();
+            assert_eq!(state(rig, seg), SegState::PendingFree);
+            assert!(rig.shard.cleaner.sweep.is_none());
+        }
+
+        /// The position of the cleaner's `Read` of `seg` among the I/O in flight.
+        fn clean_read(rig: &D0Rig, seg: SegId) -> Option<usize> {
+            rig.io.iter().position(|io| {
+                matches!(io, Io::Read { offset, len, .. }
+                    if *offset == ssd_offset(seg, 0) && *len == SEG_SIZE)
+            })
+        }
+
+        /// Completes every I/O except the cleaner's `Read` of `seg`.
+        fn settle_around(rig: &mut D0Rig, seg: SegId) {
+            rig.tick();
+            loop {
+                let read = clean_read(rig, seg);
+                let other = (0..rig.io.len()).find(|&i| Some(i) != read);
+                let Some(other) = other else { break };
+                assert!(rig.step_at(other));
+            }
+        }
+
+        fn gets(rig: &mut D0Rig, want: &[(&str, Response)]) {
+            for (key, resp) in want {
+                assert_eq!(rig.req(dget(key.as_bytes())), *resp, "{key}");
+            }
+        }
+
+        fn abc_values() -> [(&'static str, Response); 3] {
+            [("a", val("one")), ("b", val("two")), ("c", val("three"))]
+        }
+
+        // Acceptance 1 and 8 (D0 to D1).
+        #[test]
+        fn live_records_move_to_d1_and_the_segment_is_pending_free() {
+            let (mut rig, seg) = abc();
+            let total = rig.shard.segs.meta(seg).expect("in use").rec_total;
+            sweep(&mut rig, seg);
+            for key in ["a", "b", "c"] {
+                assert_eq!(stream(&rig, seg_of(&rig, key)), Stream::D1);
+            }
+            let s = &rig.shard.stats;
+            assert_eq!((s.clean_segs, s.segs_pending), (1, 1));
+            assert!(s.clean_copy_bytes > 0);
+            let d1 = rig.shard.copies.open[0].expect("open");
+            assert_eq!(rig.shard.segs.meta(d1).map(|m| m.rec_total), Some(total));
+            assert_eq!(rig.shard.segs.meta(seg).map(|m| m.rec_live), Some(0));
+            gets(&mut rig, &abc_values());
+            checkpoint(&mut rig);
+            rig.crash_and_reopen();
+            gets(&mut rig, &abc_values());
+        }
+
+        // Acceptance 2.
+        #[test]
+        fn the_home_of_a_hot_copy_moves_and_eviction_returns_to_it() {
+            let (mut rig, seg) = abc();
+            let old = slot(&rig, "a").expect("slot").addr();
+            let rec = rig.shard.segs.read(old).expect("image").expect("valid");
+            let owned = OwnedRec::copy(&rec, Some(old), Vec::new());
+            assert!(rig.shard.copy_to_hot(probe("a"), old, &owned, 0, rig.now));
+            let hot = slot(&rig, "a").expect("slot").addr();
+            assert_eq!(stream(&rig, hot.seg()), Stream::RamHot);
+            rig.check();
+
+            sweep(&mut rig, seg);
+            assert_eq!(slot(&rig, "a").expect("slot").addr(), hot);
+            // `read` checks the CRC.
+            let copy = rig.shard.segs.read(hot).expect("image").expect("valid");
+            let (home, total_len) = (copy.home.expect("hot"), copy.total_len);
+            assert_eq!(stream(&rig, home.seg()), Stream::D1);
+            gets(&mut rig, &[("a", val("one"))]);
+
+            // Evict the hot segment with a read counter of 0.
+            let full = rig.shard.open_hot.take().expect("open");
+            rig.shard.segs.seal(full);
+            rig.shard.hot_area.push_back(full);
+            rig.shard.index.set_freq(probe("a"), hot, 0);
+            let mut out = Vec::new();
+            rig.shard
+                .evict_urgent(Urgent::Queued(Area::Hot, full), rig.now, &mut out);
+            rig.take_actions(out);
+            let back = slot(&rig, "a").expect("slot");
+            assert_eq!(back.addr(), home);
+            assert_eq!(back.span(), span_of(home.offset(), total_len - 8));
+            gets(&mut rig, &abc_values());
+        }
+
+        // Acceptance 3.
+        #[test]
+        fn replaced_deleted_and_expired_records_are_not_copied() {
+            let (mut rig, seg) = prepared(|rig| {
+                ok(rig, "a", b"one");
+                ok(rig, "b", b"two");
+                assert_eq!(rig.req(dput(b"c", b"three", 50)), Response::Ok);
+                ok(rig, "d", b"four");
+                assert_eq!(rig.req(ddel(b"b")), Response::Ok);
+            });
+            ok(&mut rig, "a", b"new");
+            let total = rig.shard.segs.meta(seg).expect("in use").rec_total;
+            checkpoint(&mut rig);
+            rig.now = at(2000);
+            sweep(&mut rig, seg);
+            // Gone: the old "a", "b", its delete record and "c".
+            let d1 = rig.shard.copies.open[0].expect("open");
+            let copied = rig.shard.segs.meta(d1).expect("in use").rec_total;
+            assert_eq!(copied, total - 4);
+            assert!(slot(&rig, "b").is_none() && slot(&rig, "c").is_none());
+            let want = [
+                ("a", val("new")),
+                ("b", Response::NotFound),
+                ("c", Response::NotFound),
+                ("d", val("four")),
+            ];
+            gets(&mut rig, &want);
+            checkpoint(&mut rig);
+            rig.crash_and_reopen();
+            gets(&mut rig, &want);
+        }
+
+        // Acceptance 3 and 4: replaced between the read and the step that moves
+        // the slot.
+        #[test]
+        fn a_record_replaced_while_the_segment_is_read_is_left_alone() {
+            let (mut rig, seg) = abc();
+            rig.go_cold(seg);
+            start(&mut rig, seg);
+            rig.send(dput(b"a", b"new", 0));
+            rig.send(ddel(b"b"));
+            settle_around(&mut rig, seg);
+            assert_eq!(rig.take_replies().len(), 2);
+            let moved = slot(&rig, "a").expect("slot").addr();
+            rig.settle();
+            assert_eq!(state(&rig, seg), SegState::PendingFree);
+            assert_eq!(slot(&rig, "a").expect("slot").addr(), moved);
+            assert!(slot(&rig, "b").is_none());
+            let want = [("a", val("new")), ("b", Response::NotFound)];
+            gets(&mut rig, &want);
+            checkpoint(&mut rig);
+            rig.crash_and_reopen();
+            gets(&mut rig, &want);
+        }
+
+        // Acceptance 4 and 5.
+        #[test]
+        fn records_under_a_lock_wait_and_the_commands_keep_their_order() {
+            let (mut rig, seg) = abc();
+            rig.go_cold(seg);
+            start(&mut rig, seg);
+            // All three wait for a read of their cold record; a second PUT queues.
+            rig.send(dput(b"a", b"new", 0));
+            rig.send(dput(b"a", b"newer", 0));
+            rig.send(ddel(b"b"));
+            rig.send(dget(b"c"));
+            let before = ["a", "b", "c"].map(|k| slot(&rig, k));
+            let read = clean_read(&rig, seg).expect("the read of the sweep");
+            assert!(rig.step_at(read));
+            assert_eq!(["a", "b", "c"].map(|k| slot(&rig, k)), before);
+            let left = |rig: &D0Rig| match &rig.shard.cleaner.sweep {
+                Some(Sweep {
+                    phase: SweepPhase::Working { walk, .. },
+                    ..
+                }) => walk.left.len(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(left(&rig), 3);
+            for _ in 0..3 {
+                rig.tick();
+                assert_eq!(state(&rig, seg), SegState::Sealed);
+            }
+            rig.settle();
+            assert_eq!(state(&rig, seg), SegState::PendingFree);
+            let replies: Vec<Response> = rig.take_replies().into_iter().map(|r| r.1).collect();
+            assert_eq!(replies.len(), 4);
+            assert!(replies.contains(&val("three")));
+            let want = [
+                ("a", val("newer")),
+                ("b", Response::NotFound),
+                ("c", val("three")),
+            ];
+            gets(&mut rig, &want);
+            assert!(slot(&rig, "b").is_none());
+            checkpoint(&mut rig);
+            rig.crash_and_reopen();
+            gets(&mut rig, &want);
+        }
+
+        // Acceptance 6.
+        #[test]
+        fn a_step_handles_at_most_the_budget_and_goes_on_from_there() {
+            let (mut rig, seg) = prepared(|rig| {
+                for i in 0..600 {
+                    ok(rig, &format!("k{i}"), b"v");
+                }
+            });
+            let total = rig.shard.segs.meta(seg).expect("in use").rec_total;
+            start(&mut rig, seg);
+            let copied = |rig: &D0Rig| {
+                let d1 = rig.shard.copies.open[0].expect("open");
+                rig.shard.segs.meta(d1).expect("in use").rec_total
+            };
+            let mut ticks = 0;
+            while state(&rig, seg) == SegState::Sealed {
+                rig.tick();
+                ticks += 1;
+                if state(&rig, seg) == SegState::Sealed {
+                    assert_eq!(copied(&rig), ticks * TICK_BUDGET);
+                    assert!(rig.shard.cleaner_pending());
+                }
+            }
+            assert_eq!((copied(&rig), ticks), (total, total.div_ceil(TICK_BUDGET)));
+        }
+
+        #[test]
+        fn the_sweep_rests_while_a_checkpoint_runs_and_is_dropped_on_shutdown() {
+            let (mut rig, seg) = abc();
+            start(&mut rig, seg);
+            let mut out = Vec::new();
+            assert!(rig.shard.start_ckpt(false, rig.now, &mut out));
+            rig.take_actions(out);
+            step_of(&mut rig, TICK_BUDGET);
+            assert_eq!(rig.shard.stats.clean_copy_bytes, 0);
+            assert_eq!(state(&rig, seg), SegState::Sealed);
+            step_of(&mut rig, 0);
+            rig.event(Event::Shutdown);
+            assert!(rig.shard.cleaner.sweep.is_none());
+            rig.settle();
+            rig.crash_and_reopen();
+            gets(&mut rig, &abc_values());
+        }
+
+        // Section 14.3, last paragraph but two.
+        #[test]
+        fn a_sweep_without_room_at_the_destination_waits() {
+            let (mut rig, seg) = abc();
+            rig.shard.note_index_size();
+            let reserve = rig.shard.segs.reserve_ckpt();
+            let held = rig.shard.ckpt.live.len();
+            rig.leave_free(reserve);
+            start(&mut rig, seg);
+            rig.tick();
+            assert_eq!(state(&rig, seg), SegState::Sealed);
+            assert_eq!(rig.shard.stats.clean_copy_bytes, 0);
+            gets(&mut rig, &abc_values());
+            for taken in rig.shard.ckpt.live.split_off(held) {
+                rig.shard.segs.cancel_reserved(taken);
+            }
+            rig.settle();
+            assert_eq!(state(&rig, seg), SegState::PendingFree);
+            gets(&mut rig, &abc_values());
+        }
+
+        /// Seals and writes the open segment of stream `idx` of the copies.
+        fn close(rig: &mut D0Rig, idx: usize) -> SegId {
+            let seg = rig.shard.copies.open[idx].expect("open");
+            let mut out = Vec::new();
+            rig.shard.close_copy_seg(idx, &mut out);
+            rig.take_actions(out);
+            seg
+        }
+
+        // Acceptance 8, and copies of copies: D1 is swept written and not synced;
+        // the D0 original stays the durable one.
+        #[test]
+        fn d1_goes_to_d2_and_d2_stays_in_d2() {
+            let (mut rig, seg) = abc();
+            sweep(&mut rig, seg);
+            let d1 = close(&mut rig, 0);
+            rig.settle();
+            sweep(&mut rig, d1);
+            assert_eq!(stream(&rig, seg_of(&rig, "a")), Stream::D2);
+            checkpoint(&mut rig);
+            assert!(rig.shard.copies.sources.is_empty());
+
+            let d2 = close(&mut rig, 1);
+            rig.settle();
+            sweep(&mut rig, d2);
+            let at = seg_of(&rig, "a");
+            assert_ne!(at, d2);
+            assert_eq!(stream(&rig, at), Stream::D2);
+            gets(&mut rig, &abc_values());
+            checkpoint(&mut rig);
+            rig.crash_and_reopen();
+            gets(&mut rig, &abc_values());
+        }
+
+        /// A power loss after each of the first `n` steps of a sweep with a
+        /// command in the middle and of the checkpoint after it.
+        #[test]
+        fn a_crash_at_every_step_of_a_sweep_loses_nothing() {
+            let mut n = 0;
+            loop {
+                let (mut rig, seg) = abc();
+                rig.go_cold(seg);
+                let mut steps = 0;
+                let mut put_done = false;
+                let mut ckpts = 0;
+                start(&mut rig, seg);
+                // One step: an I/O completion, else a few records of the sweep,
+                // else the checkpoint that makes the copies durable.
+                while steps < n {
+                    if steps == 2 {
+                        rig.send(dput(b"a", b"new", 0));
+                        rig.tick_commit();
+                    }
+                    if let Some(io) = rig.io.pop_front() {
+                        let ev = rig.complete(io);
+                        rig.event(ev);
+                    } else if rig.shard.cleaner.sweep.is_some() {
+                        step_of(&mut rig, 16);
+                        rig.tick_commit();
+                    } else if ckpts == 0 {
+                        let mut out = Vec::new();
+                        assert!(rig.shard.start_ckpt(false, rig.now, &mut out));
+                        rig.take_actions(out);
+                        ckpts = 1;
+                    } else if rig.shard.ckpt.run.is_some() {
+                        rig.tick();
+                    } else {
+                        break;
+                    }
+                    put_done |= rig.take_replies().iter().any(|r| r.1 == Response::Ok);
+                    // The old segment is never given back here.
+                    assert!(matches!(
+                        state(&rig, seg),
+                        SegState::Sealed | SegState::PendingFree
+                    ));
+                    steps += 1;
+                }
+                let done = steps < n;
+                rig.crash_and_reopen();
+                let a = rig.req(dget(b"a"));
+                if put_done {
+                    assert_eq!(a, val("new"), "step {n}");
+                } else {
+                    assert!(a == val("one") || a == val("new"), "step {n}: {a:?}");
+                }
+                gets(&mut rig, &[("b", val("two")), ("c", val("three"))]);
+                if done {
+                    assert!(put_done && ckpts == 1);
+                    break;
+                }
+                n += 1;
+            }
+            assert!(n > 15, "{n} steps only");
+        }
+
+        // A delete record in a swept segment is dropped only once a checkpoint
+        // covers it; one newer than that keeps its segment out of the cleaner.
+        #[test]
+        fn delete_records_do_not_go_too_early() {
+            // Newer than the checkpoint, in a later segment than the value.
+            let (mut rig, seg) = abc();
+            assert_eq!(rig.req(ddel(b"a")), Response::Ok);
+            sweep(&mut rig, seg);
+            rig.crash_and_reopen();
+            gets(&mut rig, &[("a", Response::NotFound), ("b", val("two"))]);
+
+            // Newer than the checkpoint, in the segment itself.
+            let mut rig = rig_with_open_first();
+            checkpoint(&mut rig);
+            assert_eq!(rig.req(ddel(b"a")), Response::Ok);
+            let seg = rig.shard.d0_first;
+            rig.fill_first_segment();
+            let meta = rig.shard.segs.meta(seg).expect("in use");
+            assert!(!is_candidate(meta, rig.shard.ckpt_lsn));
+        }
+
+        fn rig_with_open_first() -> D0Rig {
+            let mut rig = rig();
+            ok(&mut rig, "a", b"one");
+            rig
+        }
+
+        // Acceptance 7: one read brings a `total_len` of 0 for a live record.
+        #[test]
+        fn a_total_len_flipped_to_zero_is_read_again_and_the_record_is_copied() {
+            let value = vec![b'x'; 2048 - REC_HDR as usize - 1];
+            let (mut rig, seg) = prepared(|rig| {
+                ok(rig, "a", &value);
+                ok(rig, "b", b"two");
+            });
+            let at = slot(&rig, "a").expect("slot").addr();
+            assert_eq!(
+                cold_range(at, slot(&rig, "a").expect("slot").span()).1,
+                BLOCK
+            );
+            rig.go_cold(seg);
+            start(&mut rig, seg);
+            let mut bad = rig.disk_buf(ssd_offset(seg, 0), SEG_SIZE);
+            let off = at.offset() as usize + 4;
+            assert_eq!(bad.as_slice()[off..off + 4], 2048u32.to_le_bytes());
+            bad.as_mut_slice()[off..off + 4].fill(0);
+            rig.read_done_at(0, Ok(bad));
+            // The others are moved, and the segment is read again.
+            assert_eq!(state(&rig, seg), SegState::Sealed);
+            assert_eq!(rig.shard.stats.read_retries, 1);
+            assert_eq!(stream(&rig, seg_of(&rig, "b")), Stream::D1);
+            assert_eq!(seg_of(&rig, "a"), seg);
+            rig.settle();
+            assert_eq!(state(&rig, seg), SegState::PendingFree);
+            assert_eq!(rig.shard.stats.clean_quarantined, 0);
+            gets(
+                &mut rig,
+                &[("a", Response::Value(value.clone())), ("b", val("two"))],
+            );
+        }
+
+        // Acceptance 7: a whole block read as zeros leaves no invalid region;
+        // `rec_live` sends the sweep to the references.
+        #[test]
+        fn a_block_read_as_zeros_does_not_hide_a_live_record() {
+            let (mut rig, seg) = abc();
+            let off = slot(&rig, "b").expect("slot").addr().offset();
+            rig.go_cold(seg);
+            start(&mut rig, seg);
+            let mut bad = rig.disk_buf(ssd_offset(seg, 0), SEG_SIZE);
+            let block = (off / BLOCK * BLOCK) as usize;
+            bad.as_mut_slice()[block..block + BLOCK as usize].fill(0);
+            rig.read_done_at(0, Ok(bad));
+            assert_eq!(state(&rig, seg), SegState::Sealed);
+            rig.settle();
+            assert_eq!(state(&rig, seg), SegState::PendingFree);
+            gets(&mut rig, &abc_values());
+        }
+
+        // Acceptance 7: the tear of a lost batch.
+        #[test]
+        fn a_torn_region_without_references_is_swept_over() {
+            let (mut rig, seg) = abc();
+            let off = slot(&rig, "b").expect("slot").addr().offset();
+            ok(&mut rig, "b", b"new");
+            rig.go_cold(seg);
+            let torn = ssd_offset(seg, off / BLOCK * BLOCK);
+            rig.disk.poke(torn, &[0xAB; BLOCK as usize]);
+            sweep(&mut rig, seg);
+            let s = &rig.shard.stats;
+            assert_eq!(
+                (s.read_retries, s.clean_quarantined, s.err_corrupt),
+                (0, 0, 0)
+            );
+            assert!(!rig.shard.segs.meta(seg).expect("in use").bad);
+            assert_eq!(rig.shard.segs.meta(seg).map(|m| m.rec_live), Some(0));
+            gets(
+                &mut rig,
+                &[("a", val("one")), ("b", val("new")), ("c", val("three"))],
+            );
+        }
+
+        // Acceptance 7: the record a slot points at is bad on the disk.
+        #[test]
+        fn a_referenced_bad_record_quarantines_the_segment() {
+            let (mut rig, seg) = abc();
+            let before = slot(&rig, "b").expect("slot");
+            rig.go_cold(seg);
+            rig.disk
+                .flip(ssd_offset(seg, before.addr().offset() + REC_HDR));
+            // The checks would blame the slot, which is left as it is.
+            rig.unchecked = true;
+            start(&mut rig, seg);
+            rig.settle();
+            let meta = rig.shard.segs.meta(seg).expect("in use");
+            assert_eq!((meta.state, meta.bad), (SegState::Sealed, true));
+            assert!(!is_candidate(meta, rig.shard.ckpt_lsn));
+            let s = &rig.shard.stats;
+            assert_eq!(
+                (
+                    s.read_retries,
+                    s.clean_quarantined,
+                    s.err_corrupt,
+                    s.clean_segs
+                ),
+                (1, 1, 1, 0)
+            );
+            assert!(rig.shard.cleaner.sweep.is_none());
+            assert_eq!(slot(&rig, "b"), Some(before));
+            assert_eq!(stream(&rig, seg_of(&rig, "a")), Stream::D1);
+            assert_eq!(stream(&rig, seg_of(&rig, "c")), Stream::D1);
+            gets(&mut rig, &[("a", val("one")), ("c", val("three"))]);
+        }
+
+        // Acceptance 7: errors of the read.
+        #[test]
+        fn a_read_that_fails_twice_leaves_the_segment_for_later() {
+            for failures in [1, 2] {
+                let (mut rig, seg) = abc();
+                rig.go_cold(seg);
+                start(&mut rig, seg);
+                for _ in 0..failures {
+                    rig.read_done_at(0, Err(IoError::Os(5)));
+                }
+                rig.settle();
+                let s = &rig.shard.stats;
+                assert_eq!((s.read_retries, s.err_read), (1, failures - 1));
+                let want = if failures == 1 {
+                    SegState::PendingFree
+                } else {
+                    SegState::Sealed
+                };
+                assert_eq!(state(&rig, seg), want);
+                assert!(!rig.shard.segs.meta(seg).expect("in use").bad);
+                gets(&mut rig, &abc_values());
+            }
+        }
+
+        // Acceptance 9: one `tick` with work for steps 1 to 3 and 5, then the
+        // same with a checkpoint due in place of the sweep.
+        #[test]
+        fn a_tick_does_its_jobs_in_the_order_of_section_15() {
+            for ckpt_due in [false, true] {
+                let (mut rig, seg) = abc();
+                // Garbage in the segment, or it is no candidate.
+                ok(&mut rig, "a", b"new");
+                rig.go_cold(seg);
+                rig.unchecked = true;
+                // A closed C segment that has expired, for step 3.
+                let cached = |rig: &mut D0Rig, class: u8, expire_at: u32, value: &[u8]| {
+                    let spec = RecordSpec {
+                        lsn: 0,
+                        epoch: rig.shard.epoch,
+                        expire_at,
+                        class: Class::Cache,
+                        tombstone: false,
+                        home: None,
+                        key: b"cache",
+                        value,
+                    };
+                    let mut out = Vec::new();
+                    let at = rig
+                        .shard
+                        .append_cache(class, &spec, rig.now, &mut out)
+                        .expect("room");
+                    rig.take_actions(out);
+                    at.seg()
+                };
+                let expiring = cached(&mut rig, 0, 1001, b"v");
+                let mut out = Vec::new();
+                rig.shard.flush_cache_seg(0, false, &mut out);
+                rig.take_actions(out);
+                rig.settle();
+                rig.now = at(1001);
+                // Records read once, so that eviction admits them to C.
+                let value = vec![7u8; VAL_MAX];
+                let mut i = 0;
+                while !rig.shard.eviction_pending() {
+                    let key = format!("warm{i}").into_bytes();
+                    let put = Op::Put {
+                        class: Class::Cache,
+                        key: key.clone(),
+                        value: value.clone(),
+                        ttl_s: 0,
+                    };
+                    rig.send(put);
+                    rig.send(Op::Get {
+                        class: Class::Cache,
+                        key,
+                    });
+                    rig.take_replies();
+                    i += 1;
+                }
+                // A D0 record not submitted yet, for step 1.
+                rig.send(dput(b"z", b"last", 0));
+                assert!(rig.io.is_empty());
+                if ckpt_due {
+                    rig.shard.cfg.ckpt_d0_bytes = 1;
+                }
+                // Condition 1 of section 14.1, for step 5.
+                rig.shard.note_index_size();
+                let low_water = rig.shard.segs.low_water();
+                rig.leave_free(low_water);
+                rig.tick();
+                let of: Vec<&str> = rig
+                    .io
+                    .iter()
+                    .map(|io| {
+                        let (Io::Write { io, .. } | Io::Sync { io, .. } | Io::Read { io, .. }) = io;
+                        match rig.shard.io.purpose(*io).expect("in flight") {
+                            IoPurpose::CommitWrite | IoPurpose::CommitSync => "commit",
+                            IoPurpose::CacheWrite { .. } => "evict",
+                            IoPurpose::CacheRead { seg, .. } if seg == expiring => "reclaim",
+                            IoPurpose::CkptWrite { .. } => "checkpoint",
+                            IoPurpose::CleanRead { .. } => "sweep",
+                            other => panic!("{other:?}"),
+                        }
+                    })
+                    .collect();
+                let mut order = of.clone();
+                order.dedup();
+                if ckpt_due {
+                    // The sweep rests; the checkpoint may still be copying pages.
+                    assert!(!order.contains(&"sweep"), "{of:?}");
+                    assert!(rig.shard.ckpt.run.is_some());
+                    assert_eq!(order[..3], ["commit", "evict", "reclaim"], "{of:?}");
+                } else {
+                    assert_eq!(order, ["commit", "evict", "reclaim", "sweep"], "{of:?}");
+                }
+            }
+        }
     }
 }

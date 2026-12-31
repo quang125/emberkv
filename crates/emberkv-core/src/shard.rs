@@ -14,6 +14,7 @@ use emberkv_buf::AlignedBuf;
 use crate::api::{Action, DiskView, Event, IoError, IoId, Machine, Phase, Response, ShardConfig};
 use crate::check;
 use crate::ckpt::Checkpointer;
+use crate::cleaner::Cleaner;
 use crate::commit::{D0Log, InstallMark};
 use crate::consts::{RAM_SEGS_MIN, RAM_SEGS_MIN_SSD, RAM_SEG_BASE, SEG_ID_BITS};
 use crate::cstream::CacheStreams;
@@ -106,6 +107,8 @@ pub struct Shard {
     pub(crate) cstreams: CacheStreams,
     /// D1 and D2, the streams of the cleaner.
     pub(crate) copies: CopyStreams,
+    /// The sweep in progress.
+    pub(crate) cleaner: Cleaner,
     pub(crate) stats: Stats,
     /// Scratch buffer for copying a record between segments.
     pub(crate) copy_buf: Vec<u8>,
@@ -182,6 +185,7 @@ impl Shard {
             ghost: Ghost::new(),
             cstreams: CacheStreams::default(),
             copies: CopyStreams::default(),
+            cleaner: Cleaner::default(),
             stats: Stats::default(),
             copy_buf: Vec::new(),
             urgent_evict_failed: None,
@@ -298,6 +302,9 @@ impl Shard {
                 seg_seq,
                 reread,
             } => self.cache_read_done(seg, seg_seq, reread, result, out),
+            IoPurpose::CleanRead { seg, seg_seq } => {
+                self.clean_read_done(seg, seg_seq, result, out);
+            }
             _ => self.fail(&format!("{purpose:?} completed as a read"), out),
         }
     }
@@ -446,6 +453,7 @@ impl Shard {
     pub(crate) fn refresh_gauges(&mut self) {
         self.stats.segs_free = u64::from(self.segs.ssd_free());
         self.stats.ram_segs_used = u64::from(self.segs.ram_used());
+        self.stats.segs_pending = u64::from(self.segs.pending_free_count());
         self.stats.index_used_slots = self.index.used_slots();
         self.stats.index_overflow_buckets = u64::from(self.index.overflow_buckets());
         self.stats.index_bytes = self.index.memory_bytes();
@@ -823,6 +831,13 @@ pub(crate) mod testkit {
         pub fn event(&mut self, ev: Event) {
             let mut out = Vec::new();
             Machine::handle(&mut self.shard, self.now, ev, &mut out);
+            self.take_actions(out);
+        }
+
+        /// Step 1 of `tick` alone.
+        pub fn tick_commit(&mut self) {
+            let mut out = Vec::new();
+            self.shard.pump_commit(&mut out);
             self.take_actions(out);
         }
 

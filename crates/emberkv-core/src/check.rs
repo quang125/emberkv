@@ -374,8 +374,13 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
         let Some(meta) = shard.segs.meta(seg) else {
             return Err(fail("it is in the chain and free".to_string()));
         };
+        // A swept segment stays in the chain until it is given back. Only one the
+        // checkpoint in effect covers can have been swept (INV-12).
+        let swept = meta.state == SegState::PendingFree && meta.last_lsn <= shard.ckpt_lsn;
         let want = if d0.open_seg() == Some(seg) {
             SegState::Open
+        } else if swept {
+            SegState::PendingFree
         } else {
             SegState::Sealed
         };
@@ -389,7 +394,7 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
         // then its header comes from the disk and its records are not walked.
         let cold = meta.image.is_none()
             && !shard.cfg.ram_only
-            && want == SegState::Sealed
+            && want != SegState::Open
             && meta.durable >= meta.fill;
         let on_disk;
         let image = match meta.image.as_ref() {
@@ -894,7 +899,11 @@ fn check_durable_slot(
         }
         (slot.addr(), found.total_len)
     };
-    let offset = ssd_offset(addr.seg(), addr.offset());
+    // A copy of the cleaner that no sync has confirmed, written or not: the
+    // fsynced copy that INV-18 asks for is then the record it was copied from,
+    // which is checked in its place.
+    let at = unsynced_source(shard, addr).unwrap_or(addr);
+    let offset = ssd_offset(at.seg(), at.offset());
     if !disk.is_stable(offset, total_len as usize) {
         return Err(inv18("its record is not synced"));
     }
@@ -930,6 +939,24 @@ fn check_durable_slot(
     Ok(())
 }
 
+/// The record that the unsynced D1 or D2 record at `addr` was copied from, when
+/// it lies in a durable segment in use. Whether that segment still holds it, and
+/// synced, the caller reads from the disk.
+fn unsynced_source(shard: &Shard, addr: Addr) -> Option<Addr> {
+    let meta = shard.segs.meta(addr.seg())?;
+    if !matches!(meta.stream, Stream::D1 | Stream::D2) || addr.offset() < meta.durable {
+        return None;
+    }
+    let source = *shard.copies.sources.get(&addr.raw())?;
+    let of = shard.segs.meta(source.seg())?;
+    let held = matches!(of.stream, Stream::D0 | Stream::D1 | Stream::D2)
+        && matches!(
+            of.state,
+            SegState::Open | SegState::Sealed | SegState::PendingFree
+        );
+    held.then_some(source)
+}
+
 /// INV-7 for one slot, found in primary bucket `bucket`. Returns the record it
 /// points at.
 fn check_slot<'a>(
@@ -946,6 +973,12 @@ fn check_slot<'a>(
     };
     if matches!(meta.state, SegState::Free | SegState::Reserved) {
         return Err(fail(format!("its segment is {:?}", meta.state)));
+    }
+    if meta.state == SegState::PendingFree {
+        return Err(format!(
+            "INV-12: {}: it points into a PendingFree segment",
+            describe(bucket, slot)
+        ));
     }
     let Some(image) = meta.image.as_ref() else {
         // Only a sealed segment of a shard with a file can have lost its image.

@@ -776,6 +776,26 @@ impl SegTab {
         hot_copy_head(rec)
     }
 
+    /// Points `home` of the hot copy at `addr` to `home`, CRC included. `false`,
+    /// with nothing changed, unless `addr` is a hot copy in a mutable image.
+    pub(crate) fn set_home(&mut self, addr: Addr, home: Addr) -> bool {
+        if self.hot_header(addr).is_none() {
+            return false;
+        }
+        let crc = self.crc.clone();
+        let Some(meta) = self.meta_mut(addr.seg()) else {
+            return false;
+        };
+        let Some(SegImage::Mutable(buf)) = meta.image.as_mut() else {
+            return false;
+        };
+        let Some(rec) = buf.as_mut_slice().get_mut(addr.offset() as usize..) else {
+            return false;
+        };
+        crate::record::set_home(rec, home, &crc);
+        true
+    }
+
     /// Entry of segment `seg` as it is right after opening: a zeroed image that
     /// starts with a valid header, the next `seg_seq`, `fill` at `SEG_HDR`, and
     /// the allocation fields of a RAM segment. Counts the image against

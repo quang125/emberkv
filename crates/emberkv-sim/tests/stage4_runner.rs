@@ -63,15 +63,19 @@ fn cold_read_is_not_the_default_scenario_any_more() {
 //
 // Taken again with T-7.1, which adds the STATS lines `ssd_bytes_d1` and `ssd_bytes_d2`.
 // Without these two lines STATS gives the digests of T-6.3: nothing else changes.
+//
+// Taken again with T-7.3, which adds the STATS lines `segs_pending`, `clean_segs`,
+// `clean_read_bytes`, `clean_copy_bytes` and `clean_quarantined`. Without these five
+// lines STATS gives the digests of T-7.1: nothing else changes.
 #[test]
 fn the_digests_of_the_older_scenarios_do_not_change() {
     let golden: [(&str, u64, u32, u64, u64); 6] = [
-        ("durable-basic", 0, 0xfef3_6e78, 7360, 7003),
-        ("durable-basic", 1, 0x88ef_52c8, 1462, 1104),
-        ("durable-basic", 42, 0xac17_7e06, 1273, 1116),
-        ("cache-ram", 0, 0x8e81_5212, 0, 0),
-        ("cache-ram", 1, 0x237d_88cf, 0, 0),
-        ("cache-ram", 42, 0x60a7_1f39, 0, 0),
+        ("durable-basic", 0, 0x871a_2d3d, 7360, 7003),
+        ("durable-basic", 1, 0x2f5b_e2d7, 1462, 1104),
+        ("durable-basic", 42, 0x8154_ff0d, 1273, 1116),
+        ("cache-ram", 0, 0x4172_1797, 0, 0),
+        ("cache-ram", 1, 0x2a61_260c, 0, 0),
+        ("cache-ram", 42, 0x120a_27d9, 0, 0),
     ];
     for (name, seed, digest, puts, after_reopen) in golden {
         let sc = scenario(name).expect("exists");

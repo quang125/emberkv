@@ -17,6 +17,9 @@ pub(crate) enum Drain {
 impl Shard {
     pub(crate) fn begin_draining(&mut self) {
         self.phase = Phase::Draining;
+        // What the sweep has copied stays; the rest of the segment waits for the
+        // next run. A late `ReadDone` of it finds no sweep and is ignored.
+        self.cleaner.sweep = None;
         self.drain = self.d0.as_ref().map(|_| Drain::Ops);
     }
 

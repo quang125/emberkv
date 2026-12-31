@@ -78,6 +78,8 @@ stats_fields! {
     ram_segs_used,
     /// Durable commands refused with `ERR_FULL` for lack of SSD segments.
     full_ssd,
+    /// Current value: `PendingFree` segments.
+    segs_pending,
     /// Cache records that left RAM because they were cold.
     ram_drop_cold,
     /// Cache records that left RAM because they had expired.
@@ -96,6 +98,14 @@ stats_fields! {
     cseg_freed_evicted,
     /// Bytes of records copied to another cache segment when theirs was evicted.
     cseg_reinsert_bytes,
+    /// Segments the cleaner has swept.
+    clean_segs,
+    /// Bytes the cleaner has read from the SSD.
+    clean_read_bytes,
+    /// Bytes of records the cleaner has copied.
+    clean_copy_bytes,
+    /// Segments the cleaner has quarantined.
+    clean_quarantined,
     /// D0 commits submitted.
     commits,
     /// Records in those commits.
@@ -155,9 +165,9 @@ impl Stats {
 mod tests {
     use super::*;
 
-    /// Names of the table in `docs/architecture.md` section 19 up to T-7.1,
+    /// Names of the table in `docs/architecture.md` section 19 up to T-7.3,
     /// in table order, written out by hand.
-    const NAMES: [&str; 52] = [
+    const NAMES: [&str; 57] = [
         "get_cache",
         "get_durable",
         "put_cache",
@@ -182,6 +192,7 @@ mod tests {
         "segs_free",
         "ram_segs_used",
         "full_ssd",
+        "segs_pending",
         "ram_drop_cold",
         "ram_drop_expired",
         "ram_drop_short_ttl",
@@ -191,6 +202,10 @@ mod tests {
         "cseg_freed_expired",
         "cseg_freed_evicted",
         "cseg_reinsert_bytes",
+        "clean_segs",
+        "clean_read_bytes",
+        "clean_copy_bytes",
+        "clean_quarantined",
         "commits",
         "commit_records",
         "commit_pad_bytes",
@@ -245,34 +260,39 @@ mod tests {
             segs_free: 22,
             ram_segs_used: 23,
             full_ssd: 24,
-            ram_drop_cold: 25,
-            ram_drop_expired: 26,
-            ram_drop_short_ttl: 27,
-            ram_drop_no_space: 28,
-            ram_to_hot: 29,
-            ram_to_ssd: 30,
-            cseg_freed_expired: 31,
-            cseg_freed_evicted: 32,
-            cseg_reinsert_bytes: 33,
-            commits: 34,
-            commit_records: 35,
-            commit_pad_bytes: 36,
-            ssd_reads_get: 37,
-            ssd_reads_verify: 38,
-            ssd_reads_bg: 39,
-            read_retries: 40,
-            err_corrupt: 41,
-            err_read: 42,
-            index_used_slots: 43,
-            index_overflow_buckets: 44,
-            index_bytes: 45,
-            ckpt_count: 46,
-            ckpt_aborted: 47,
-            recover_replayed: 48,
-            recover_verify_reads: 49,
-            recover_ckpt_us: 50,
-            recover_replay_us: 51,
-            recover_total_us: 52,
+            segs_pending: 25,
+            ram_drop_cold: 26,
+            ram_drop_expired: 27,
+            ram_drop_short_ttl: 28,
+            ram_drop_no_space: 29,
+            ram_to_hot: 30,
+            ram_to_ssd: 31,
+            cseg_freed_expired: 32,
+            cseg_freed_evicted: 33,
+            cseg_reinsert_bytes: 34,
+            clean_segs: 35,
+            clean_read_bytes: 36,
+            clean_copy_bytes: 37,
+            clean_quarantined: 38,
+            commits: 39,
+            commit_records: 40,
+            commit_pad_bytes: 41,
+            ssd_reads_get: 42,
+            ssd_reads_verify: 43,
+            ssd_reads_bg: 44,
+            read_retries: 45,
+            err_corrupt: 46,
+            err_read: 47,
+            index_used_slots: 48,
+            index_overflow_buckets: 49,
+            index_bytes: 50,
+            ckpt_count: 51,
+            ckpt_aborted: 52,
+            recover_replayed: 53,
+            recover_verify_reads: 54,
+            recover_ckpt_us: 55,
+            recover_replay_us: 56,
+            recover_total_us: 57,
         };
         let text = s.render();
         assert!(text.ends_with('\n'));
