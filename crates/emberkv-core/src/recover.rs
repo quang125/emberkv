@@ -239,21 +239,32 @@ impl Replay {
 
     /// Walks `image`, the replay segment, from its first record to the replay
     /// point. Passes over what is not valid, as in `docs/architecture.md` section
-    /// 7.4: the tear of an earlier crash stays in a segment for good.
+    /// 7.4: the tear of an earlier crash stays in a segment for good. It passes
+    /// over a valid record that is not of the log too: durable, with an LSN past
+    /// the one before and at most `ckpt_lsn`, and no lower epoch.
     fn walk_before(&self, image: &[u8]) -> Before {
         let mut before = Before::default();
         let mut at = SEG_HDR;
+        let (mut last_lsn, mut last_epoch) = (0, 0);
         while at < self.start.off {
             let rest = image.get(at as usize..).unwrap_or_default();
-            if let Ok(rec) = decode(rest, self.start.off - at, &self.crc) {
-                before.max_expire =
-                    merge_expire(before.max_expire, before.rec_total, rec.expire_at);
-                before.rec_total += 1;
-                at += rec.total_len;
-                continue;
-            }
-            if !rest_of_block_is_zero(rest, at) {
-                before.bad_at = before.bad_at.or(Some(at));
+            match decode(rest, self.start.off - at, &self.crc) {
+                Ok(rec)
+                    if rec.class == Class::Durable
+                        && rec.lsn > last_lsn
+                        && rec.lsn <= self.start.ckpt_lsn
+                        && rec.epoch >= last_epoch =>
+                {
+                    before.max_expire =
+                        merge_expire(before.max_expire, before.rec_total, rec.expire_at);
+                    before.rec_total += 1;
+                    (last_lsn, last_epoch) = (rec.lsn, rec.epoch);
+                    at += rec.total_len;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(_) if rest_of_block_is_zero(rest, at) => {}
+                Err(_) => before.bad_at = before.bad_at.or(Some(at)),
             }
             at = (at / BLOCK + 1) * BLOCK;
         }
@@ -829,6 +840,7 @@ impl Shard {
                     r.at += len;
                     r.want = next_lsn;
                     r.prev_epoch = epoch;
+                    r.max_epoch = r.max_epoch.max(epoch);
                 }
                 Seen::Damaged if !r.reread => {
                     let at = r.at;
@@ -1415,6 +1427,75 @@ mod tests {
         assert_eq!(replay(5).durable_after(&two, B + 80), None);
         assert_eq!(replay(5).durable_after(&two, SEG_SIZE), None);
         assert_eq!(replay(5).durable_after(&[], SEG_HDR), None);
+    }
+
+    // Section 13.5: only records of the log before the replay point are counted,
+    // not what a torn write of an earlier run left right behind one of them.
+    #[test]
+    fn a_stale_record_before_the_replay_point_is_not_counted() {
+        for (name, lsn, epoch) in [
+            ("an older run", 9, 1),
+            ("a number already passed", 1, 2),
+            ("a number past the checkpoint", 9, 2),
+        ] {
+            let image = image(&[
+                (SEG_HDR, 1, 2, 80),
+                (SEG_HDR + 80, lsn, epoch, 80),
+                (BLOCK, 2, 2, 80),
+            ]);
+            let mut r = replay(3);
+            r.start.off = BLOCK + 80;
+            r.start.ckpt_lsn = 2;
+            let before = r.walk_before(&image);
+            assert_eq!((before.rec_total, before.bad_at), (2, None), "{name}");
+        }
+    }
+
+    // Section 13.1: the epoch of a new run is above every epoch met in replay.
+    #[test]
+    fn the_new_epoch_is_above_every_accepted_record() {
+        use crate::shard::testkit::{at, cfg, MemDisk, SSD_SEGS};
+
+        let mut out = Vec::new();
+        let format = crate::superblock::FormatConfig {
+            shard_id: 0,
+            nshards: 1,
+            ssd_segs: SSD_SEGS,
+            nbuckets: 64,
+        };
+        crate::superblock::format(&format, STORE_ID, 0, at(1000), &mut out);
+        let mut disk = MemDisk::default();
+        for action in &out {
+            if let Action::Write {
+                offset,
+                buf: IoBuf::Owned(buf),
+                ..
+            } = action
+            {
+                disk.poke(*offset, buf.as_slice());
+            }
+        }
+        // The second record does not start a block, so only the walk meets it.
+        let mut log = image(&[(SEG_HDR, 1, 1, 80), (SEG_HDR + 80, 2, 5, 80)]);
+        let header = crate::record::SegHeader {
+            stream: Stream::D0,
+            seg_id: SegId(0),
+            created_s: 1000,
+            seg_seq: 1,
+            first_lsn: 1,
+            next_seg: Some(SegId(1)),
+            epoch: 1,
+            store_id: u64::from_le_bytes([7; 8]),
+            chain_seq: 1,
+        };
+        crate::record::encode_seg_header(&header, &mut log);
+        disk.poke(ssd_offset(SegId(0), 0), &log);
+
+        let mut config = cfg(crate::consts::RAM_SEGS_MIN_SSD);
+        config.ram_only = false;
+        let shard = reopen_on(&mut disk, config, at(1000), false);
+        assert_eq!(shard.stats().recover_replayed, 2);
+        assert_eq!(shard.epoch, 6);
     }
 
     /// Drives a `Shard::open` against `disk` until `Ready` or `Fatal`.
