@@ -231,6 +231,27 @@ resolve_whole_disk() {
     fi
 }
 
+# Resolve a non-zero major:minor device number (e.g. from findmnt -o MAJ:MIN)
+# via sysfs to its whole-disk kernel name.
+resolve_disk_by_majmin() {
+    local majmin="$1" entry="" name=""
+    [[ "$majmin" =~ ^[1-9][0-9]*:[0-9]+$ ]] || return 0
+    [[ -e "$SYS_ROOT/dev/block/$majmin" ]] || return 0
+    if command -v readlink >/dev/null 2>&1; then
+        entry="$(readlink -e -- "$SYS_ROOT/dev/block/$majmin" 2>/dev/null || true)"
+    fi
+    [[ -n "$entry" ]] || return 0
+    if [[ -e "$entry/partition" ]]; then
+        entry="${entry%/*}"
+    fi
+    name="${entry##*/}"
+    if [[ "$name" =~ ^[A-Za-z0-9_.!-]+$ && -d "$SYS_ROOT/block/$name" ]]; then
+        printf '%s' "$name"
+    elif [[ -n "$name" ]]; then
+        resolve_whole_disk "/dev/$name"
+    fi
+}
+
 collect_cpu() {
     local cpuinfo="$PROC_ROOT/cpuinfo"
     CPU_MODEL=""
@@ -479,14 +500,23 @@ collect_target() {
         fi
         # Strip bind-mount/btrfs subvolume suffix (e.g. /dev/sdd[/path] -> /dev/sdd).
         source_dev="${source_dev%%\[*}"
-        # Only treat source as a block device if it looks like /dev/*.
         if [[ "$source_dev" == /dev/* ]]; then
             TGT_DEVICE="$(resolve_whole_disk "$source_dev")"
         else
-            add_reason "target.device" "filesystem has no backing block device"
-            add_reason "target.ssd_model" "filesystem has no backing block device"
-            add_reason "target.ssd_firmware" "filesystem has no backing block device"
-            return 0
+            # Mounts created with `mount -c` on /proc/<pid>/fd/<n> record a non-/dev/
+            # SOURCE in mountinfo; resolve the backing block device via MAJ:MIN.
+            local majmin=""
+            if command -v findmnt >/dev/null 2>&1; then
+                majmin="$(findmnt -rn -T "$TARGET_PATH" -o MAJ:MIN 2>/dev/null | head -n1 || true)"
+                majmin="$(trim "$majmin")"
+            fi
+            TGT_DEVICE="$(resolve_disk_by_majmin "$majmin")"
+            if [[ -z "$TGT_DEVICE" ]]; then
+                add_reason "target.device" "filesystem has no backing block device"
+                add_reason "target.ssd_model" "filesystem has no backing block device"
+                add_reason "target.ssd_firmware" "filesystem has no backing block device"
+                return 0
+            fi
         fi
     else
         TGT_DEVICE="$(resolve_whole_disk "$TARGET_DEVICE")"

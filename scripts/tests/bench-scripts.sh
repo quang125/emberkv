@@ -59,7 +59,7 @@ assert_not_contains() {
 make_stub_env() {
     local sub="$1"
     local d="$TMP/$sub"
-    mkdir -p "$d/proc/self/ns" "$d/proc/1/ns" "$d/sys/dev/block" "$d/sys/fs/cgroup" "$d/mnt"
+    mkdir -p "$d/proc/self/ns" "$d/proc/1/ns" "$d/proc/1/fd" "$d/sys/dev/block" "$d/sys/fs/cgroup" "$d/mnt"
     mkdir -p "$d/bin" "$d/proc/sys/kernel" "$d/sys/block/nvme0n1/device" \
         "$d/sys/block/nvme0n1/holders" "$d/sys/block/nvme0n1/nvme0n1p1/holders" \
         "$d/sys/devices/system/cpu/cpu0/cpufreq" "$d/dev" "$d/cg" "$d/log"
@@ -121,13 +121,16 @@ EOF
 
     # Safe recording stubs for destructive/privileged commands.
     local cmd
-    for cmd in blkdiscard mkfs.ext4 mount umount sudo systemd-run; do
+    for cmd in blkdiscard wipefs mkfs.ext4 mount umount sudo systemd-run; do
         cat >"$d/bin/$cmd" <<'STUB'
 #!/bin/bash
 set -eu
 dir="$(cd -- "${0%/*}/.." && pwd)"
 cmd="${0##*/}"
 printf '%s %s\n' "$cmd" "$*" >>"$dir/log/invoked.log"
+if [[ "${STUB_LOG_ENV:-0}" == 1 ]]; then
+    /usr/bin/env >"$dir/log/${cmd}.env"
+fi
 case "$cmd" in
     systemd-run)
         for arg in "$@"; do
@@ -145,19 +148,63 @@ case "$cmd" in
         point="${point// /\\040}"
         printf '99 1 259:0 / %s rw - ext4 /dev/nvme0n1 rw\n' "$point" >>"$dir/proc/self/mountinfo" ;;
     umount)
+        if [[ "${STUB_UMOUNT_FAIL:-0}" == 1 ]]; then
+            echo "umount: target is busy" >&2
+            exit 1
+        fi
         sed -i '/^99 /d' "$dir/proc/self/mountinfo" ;;
+    wipefs)
+        rm -f "$dir/log/disk_has_ext4" ;;
+    mkfs.ext4)
+        if [[ -e "$dir/log/disk_has_ext4" && " $* " != *" -F "* ]]; then
+            echo "mke2fs: contains a ext4 file system; refusing without -F" >&2
+            exit 1
+        fi
+        : >"$dir/log/disk_has_ext4" ;;
     blkdiscard)
+        if [[ "${STUB_NON_RZAT:-0}" != 1 ]]; then
+            rm -f "$dir/log/disk_has_ext4"
+        fi
         if [[ "${STUB_RETARGET_AFTER_DISCARD:-0}" == 1 ]]; then
             ln -sfn ./nvme1n1 "$dir/dev/by-id"
         fi
         if [[ "${STUB_REPLACE_NODE_AFTER_DISCARD:-0}" == 1 ]]; then
             mv -- "$dir/dev/nvme0n1" "$dir/dev/previous-node"
             : >"$dir/dev/nvme0n1"
+        fi
+        if [[ "${STUB_DISKSEQ_AFTER_DISCARD:-0}" == 1 ]]; then
+            printf '101\n' >"$dir/sys/block/nvme0n1/diskseq"
         fi ;;
 esac
 STUB
         chmod +x "$d/bin/$cmd"
     done
+
+    cat >"$d/bin/sync" <<'STUB'
+#!/bin/bash
+set -eu
+dir="$(cd -- "${0%/*}/.." && pwd)"
+printf 'sync %s\n' "$*" >>"$dir/log/sync.log"
+if [[ -f "$dir/log/dirty_sectors" ]]; then
+    dirty="$(cat "$dir/log/dirty_sectors")"
+    if [[ "$dirty" =~ ^[0-9]+$ ]] && ((dirty > 0)); then
+        cur="$(awk '{ print $7 }' "$dir/sys/block/nvme0n1/stat")"
+        printf '0 0 0 0 0 0 %s 0 0 0 0\n' "$((cur + dirty))" >"$dir/sys/block/nvme0n1/stat"
+        printf '0\n' >"$dir/log/dirty_sectors"
+    fi
+fi
+STUB
+    chmod +x "$d/bin/sync"
+
+    cat >"$d/bin/python3" <<'STUB'
+#!/bin/bash
+if [[ "$*" == *"O_EXCL"* ]]; then
+    [[ "${STUB_OEXCL_BUSY:-0}" == 1 ]] && exit 1
+    exit 0
+fi
+exec /usr/bin/python3 "$@"
+STUB
+    chmod +x "$d/bin/python3"
 
     cat >"$d/bin/stat" <<'STUB'
 #!/bin/bash
@@ -178,12 +225,17 @@ case "${1:-} ${2:-}" in
             *) exit 1 ;;
         esac ;;
     '-Lc %Hd:%Ld %F:%Hr:%Lr')
+        if [[ "$arg" == */proc/*/fd/* && -L "$arg" ]]; then
+            arg="$(/usr/bin/readlink -- "$arg")"
+        fi
         case "$arg" in
             /dev/sda2) echo '0:9 block special file:8:2' ;;
-            /dev/nvme0n1) echo '0:9 block special file:259:0' ;;
-            /dev/nvme0n1p1) echo '0:9 block special file:259:1' ;;
-            /dev/dm-0) echo '0:9 block special file:253:0' ;;
+            /dev/nvme0n1|*/dev/nvme0n1) echo '0:9 block special file:259:0' ;;
+            /dev/nvme0n1p1|*/dev/nvme0n1p1) echo '0:9 block special file:259:1' ;;
+            /dev/dm-0|*/dev/dm-0) echo '0:9 block special file:253:0' ;;
             */swapfile|*/loopfile) echo '259:1 regular file:0:0' ;;
+            */char_same_id) echo '0:9 character special file:259:0' ;;
+            */benign*) echo '8:1 regular file:0:0' ;;
             *) exit 1 ;;
         esac ;;
     '-Lc %d:%i')
@@ -234,7 +286,9 @@ EOF
     cat >"$d/bin/findmnt" <<'EOF'
 #!/usr/bin/env bash
 args="$*"
-if [[ "$args" == *"-T "* ]]; then
+if [[ "$args" == *"-o MAJ:MIN"* ]]; then
+    printf '%s\n' "${STUB_FINDMNT_MAJMIN:-0:2}"
+elif [[ "$args" == *"-T "* ]]; then
     printf '%s\n' "${STUB_FINDMNT_TARGET:-tmpfs tmpfs rw,nosuid}"
 elif [[ "$args" == *"-S "* ]]; then
     exit 1
@@ -293,6 +347,10 @@ runnable.chmod(0o700)
 PYTEST
 
     printf '%s' "$d"
+}
+
+remove_stub_partitions() {
+    rm -rf "$1/sys/devices/nvme0n1/nvme0n1p1" "$1/sys/dev/block/259:1"
 }
 
 assert_no_destructive_invoked() {
@@ -606,7 +664,60 @@ run_refusal_test force_wipe "unsupported mkfs option" "${CONFIRMED[@]}" --mkfs-o
 run_refusal_test mount_option "unsupported mount options" "${CONFIRMED[@]}" --mount-opts bind
 STUB_CGROUP_TYPE=tmpfs run_refusal_test cgroup_v1 "cgroup v2 is required" "${CONFIRMED[@]}"
 
+# Finding 1 (Blocker 1): whole disk with any unmounted partition is refused in every wipe mode.
+for pmode in blkdiscard mkfs both; do
+    run_refusal_test "partitioned_whole_disk_$pmode" "partition" "${CONFIRMED[@]}" --prepare-mode "$pmode"
+done
+
+# Remove stub partition before tests that expect open_wipe_device to succeed and reach blkdiscard.
+remove_stub_partitions "$REF"
+
+# Finding 3 (Blocker 3): open file descriptors in /proc/*/fd and O_EXCL check.
+mkdir -p "$REF/proc/77/fd"
+ln -s "$REF/dev/nvme0n1" "$REF/proc/77/fd/3"
+run_refusal_test open_fd_whole_disk "holds a device in the wipe tree open" "${CONFIRMED[@]}"
+rm -rf "$REF/proc/77"
+
+mkdir -p "$REF/proc/78/fd"
+chmod 000 "$REF/proc/78/fd"
+run_refusal_test open_fd_unreadable_proc "cannot inspect open file descriptors" "${CONFIRMED[@]}"
+chmod 700 "$REF/proc/78/fd"
+rm -rf "$REF/proc/78"
+
+STUB_OEXCL_BUSY=1 run_refusal_test o_excl_busy "O_EXCL" "${CONFIRMED[@]}"
+
+# Finding 9b (Should Fix 9): non-empty mount point is refused.
+: >"$REF/mnt/existing-file"
+run_refusal_test non_empty_mount_point "mount point is not empty" "${CONFIRMED[@]}"
+rm -f "$REF/mnt/existing-file"
+
+# Finding 10c (Should Fix 10): additional safety refusal coverage.
+printf '2 1 0:40 / /btrfs-mnt rw - btrfs /dev/nvme0n1 rw\n' >>"$REF/proc/self/mountinfo"
+run_refusal_test btrfs_missing_sysfs "cannot read Btrfs mount membership" "${CONFIRMED[@]}"
+mkdir -p "$REF/sys/fs/btrfs/uuid1/devices"
+ln -s "$REF/sys/devices/nvme0n1" "$REF/sys/fs/btrfs/uuid1/devices/nvme0n1"
+run_refusal_test btrfs_mounted_member "mounted Btrfs filesystem" "${CONFIRMED[@]}"
+rm -rf "$REF/sys/fs/btrfs"
+reset_mountinfo
+
+printf '2 1 0:55 / /unknown-mnt rw - fuse.unknown src rw\n' >>"$REF/proc/self/mountinfo"
+run_refusal_test unknown_anon_mount "cannot establish backing devices for fuse.unknown" "${CONFIRMED[@]}"
+reset_mountinfo
+
 : >"$REF/dev/nvme1n1"
+run_refusal_test drive_wipe_mismatch "--drive and --wipe identify different devices" \
+    --drive "$REF/dev/nvme1n1" "${CONFIRMED[@]}"
+
+rm -f "$REF/proc/1/ns/mnt"
+: >"$REF/proc/1/ns/mnt"
+run_refusal_test pid1_ns_mismatch "same mount namespace as PID 1" "${CONFIRMED[@]}"
+rm -f "$REF/proc/1/ns/mnt"
+ln "$REF/proc/self/ns/mnt" "$REF/proc/1/ns/mnt"
+
+printf '3 1 8:2 / %s rw - ext4 /dev/sda2 rw\n' "$REF/mnt" >>"$REF/proc/self/mountinfo"
+run_refusal_test mount_point_already_mounted "mount point is already mounted" "${CONFIRMED[@]}"
+reset_mountinfo
+
 ln -s ./nvme0n1 "$REF/dev/by-id"
 ALIAS="$REF/dev/by-id"
 rc=0
@@ -623,19 +734,34 @@ err="$(PATH="$REF/bin:$PATH" STUB_REPLACE_NODE_AFTER_DISCARD=1 "$REF/bench-run" 
 [[ "$rc" != 0 ]] && assert_contains "replacement at same device number refused" "wipe device node changed" "$err" ||
     fail "device node replacement unexpectedly succeeded"
 assert_not_contains "no mkfs after node replacement" "mkfs.ext4" "$(cat "$REF/log/invoked.log")"
+rm -f "$REF/dev/previous-node"
+
+: >"$REF/log/invoked.log"
+printf '100\n' >"$REF/sys/block/nvme0n1/diskseq"
+rc=0
+err="$(PATH="$REF/bin:$PATH" STUB_DISKSEQ_AFTER_DISCARD=1 "$REF/bench-run" "${REF_ARGS[@]}" \
+    "${CONFIRMED[@]}" 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && assert_contains "diskseq change refused between tools" "disk sequence number changed" "$err" ||
+    fail "diskseq change unexpectedly succeeded"
+assert_not_contains "no mkfs after diskseq change" "mkfs.ext4" "$(cat "$REF/log/invoked.log")"
+assert_not_contains "no wipefs after diskseq change" "wipefs" "$(cat "$REF/log/invoked.log")"
+printf '100\n' >"$REF/sys/block/nvme0n1/diskseq"
 
 echo "=== bench-run.sh end-to-end execute with stubs ==="
 EX="$(make_stub_env 'exec ok [disk]')"
+remove_stub_partitions "$EX"
 ln -s nvme0n1 "$EX/dev/by-id [SSD]"
 mkdir -- "$EX/shadow"
-for tool in blkdiscard mkfs.ext4 mount umount; do
+for tool in blkdiscard wipefs mkfs.ext4 mount umount; do
     printf '#!/bin/bash\nprintf "unexpected PATH lookup\\n" >>%q\nexit 99\n' \
         "$EX/log/path-spoof" >"$EX/shadow/$tool"
     chmod +x "$EX/shadow/$tool"
 done
 # Fake cgroup v2 directory mode files
-: >"$EX/cg/memory.max"
-: >"$EX/cg/memory.swap.max"
+printf 'max\n' >"$EX/cg/memory.max"
+printf 'max\n' >"$EX/cg/memory.swap.max"
+printf '0\n' >"$EX/cg/memory.current"
+: >"$EX/cg/memory.reclaim"
 : >"$EX/cg/cgroup.procs"
 
 # Counter file for warmup ramp-up and per-run measurement values
@@ -645,8 +771,8 @@ printf '0\n' >"$EX/log/meas_idx"
 WARM_CMD="idx=\$(cat '$EX/log/warm_idx'); idx=\$((idx+1)); echo \$idx >'$EX/log/warm_idx'; vals=(0 100 140 180 198 200 202 100 101 102 100 100 100); echo ops_per_s=\${vals[\$idx]}"
 MEAS_CMD="idx=\$(cat '$EX/log/meas_idx'); idx=\$((idx+1)); echo \$idx >'$EX/log/meas_idx'; vals=(0 1200 1000 1100); svals=(0 1100 1300 1450); echo \"0 0 0 0 0 0 \${svals[\$idx]} 0 0 0 0\" >'$EX/sys/block/nvme0n1/stat'; echo ops_per_s=\${vals[\$idx]}"
 
-# Reset stat to 1000 before each load using load-cmd
-LOAD_CMD="echo '0 0 0 0 0 0 1000 0 0 0 0' >'$EX/sys/block/nvme0n1/stat'; echo loaded"
+# Reset stat to 1000 before each load using load-cmd; capture active cgroup settings during run
+LOAD_CMD="cat '$EX/cg/memory.max' >'$EX/log/during_mem_max'; cat '$EX/cg/memory.swap.max' >'$EX/log/during_swap_max'; echo '0 0 0 0 0 0 1000 0 0 0 0' >'$EX/sys/block/nvme0n1/stat'; echo loaded"
 
 EXEC_OUT="$(
     PATH="$EX/shadow:$EX/bin:$PATH" \
@@ -667,8 +793,11 @@ EXEC_OUT="$(
         --execute
 )"
 assert_contains "e2e stabilized at window 6" "warm-up stabilized at window 6" "$EXEC_OUT"
-assert_eq "e2e cgroup memory.max written" "2147483648" "$(cat "$EX/cg/memory.max")"
-assert_eq "e2e cgroup memory.swap.max written" "0" "$(cat "$EX/cg/memory.swap.max")"
+assert_eq "e2e cgroup memory.max written" "2147483648" "$(cat "$EX/log/during_mem_max")"
+assert_eq "e2e cgroup memory.swap.max written" "0" "$(cat "$EX/log/during_swap_max")"
+assert_eq "e2e cleanup restores memory.max" "max" "$(cat "$EX/cg/memory.max")"
+assert_eq "e2e cleanup restores memory.swap.max" "max" "$(cat "$EX/cg/memory.swap.max")"
+assert_not_contains "e2e cleanup unmounts prepared mount" "$EX/mnt" "$(cat "$EX/proc/self/mountinfo")"
 assert_contains "e2e wipe ran blkdiscard" "blkdiscard -- $EX/proc/" "$(cat "$EX/log/invoked.log")"
 assert_contains "e2e wipe ran mkfs.ext4" "mkfs.ext4 -- $EX/proc/" "$(cat "$EX/log/invoked.log")"
 assert_contains "e2e wipe ran mount" "mount -i -c -t ext4 -o noatime -- $EX/proc/" "$(cat "$EX/log/invoked.log")"
@@ -867,6 +996,388 @@ if [[ "$(extract_metric 'ops_per_s=100=unexpected' ops_per_s)" == 100 ]]; then
 else
     pass "an extra equals sign cannot hide an invalid throughput value"
 fi
+
+echo "=== review T-9.2 (Gemini) tests ==="
+
+# Helper to seed a clean unpartitioned cgroup-dir wipe environment.
+make_clean_wipe_env() {
+    local d
+    d="$(make_stub_env "$1")"
+    remove_stub_partitions "$d"
+    printf 'max\n' >"$d/cg/memory.max"
+    printf 'max\n' >"$d/cg/memory.swap.max"
+    printf '0\n' >"$d/cg/memory.current"
+    : >"$d/cg/memory.reclaim"
+    : >"$d/cg/cgroup.procs"
+    printf '%s' "$d"
+}
+
+# Finding 2 (Blocker 2): cleanup on failure, SIGTERM, SIGINT, only-changed settings, failed restore.
+C1="$(make_clean_wipe_env cleanup_fail)"
+printf '4294967296\n' >"$C1/cg/memory.max"
+printf '1048576\n' >"$C1/cg/memory.swap.max"
+rc=0
+PATH="$C1/bin:$PATH" "$C1/bench-run" \
+    --name cfail --drive "$C1/dev/nvme0n1" --mem-limit 1G \
+    --cgroup-mode dir --cgroup-dir "$C1/cg" --runs 3 \
+    --wipe "$C1/dev/nvme0n1" --i-know-this-erases "$C1/dev/nvme0n1" \
+    --mount-point "$C1/mnt" --out-dir "$C1/out" \
+    --load-cmd false --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+    --execute >/dev/null 2>&1 || rc=$?
+[[ "$rc" != 0 ]] && pass "cleanup_on_failure exits non-zero" || fail "cleanup_on_failure exits non-zero"
+assert_not_contains "cleanup_on_failure unmounts prepared mount" "$C1/mnt" "$(cat "$C1/proc/self/mountinfo")"
+assert_eq "cleanup_on_failure restores memory.max" "4294967296" "$(cat "$C1/cg/memory.max")"
+assert_eq "cleanup_on_failure restores memory.swap.max" "1048576" "$(cat "$C1/cg/memory.swap.max")"
+
+for sig in TERM INT; do
+    CS="$(make_clean_wipe_env "cleanup_sig_${sig}")"
+    printf '4294967296\n' >"$CS/cg/memory.max"
+    printf '2097152\n' >"$CS/cg/memory.swap.max"
+    PATH="$CS/bin:$PATH" python3 -c \
+        'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+        "$CS/bench-run" \
+        --name "csig_${sig}" --drive "$CS/dev/nvme0n1" --mem-limit 1G \
+        --cgroup-mode dir --cgroup-dir "$CS/cg" --runs 3 \
+        --wipe "$CS/dev/nvme0n1" --i-know-this-erases "$CS/dev/nvme0n1" \
+        --mount-point "$CS/mnt" --out-dir "$CS/out" \
+        --load-cmd "touch '$CS/log/started'; exec sleep 5" \
+        --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+        --execute >"$CS/log/out" 2>&1 &
+    bg_pid=$!
+    waited=0
+    while [[ ! -e "$CS/log/started" ]] && ((waited < 50)); do
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    kill "-$sig" "$bg_pid" 2>/dev/null || true
+    rc=0
+    wait "$bg_pid" || rc=$?
+    [[ "$rc" != 0 ]] && pass "cleanup_on_sig${sig,,} exits non-zero" || fail "cleanup_on_sig${sig,,} exits non-zero"
+    assert_not_contains "cleanup_on_sig${sig,,} unmounts prepared mount" "$CS/mnt" "$(cat "$CS/proc/self/mountinfo")"
+    assert_eq "cleanup_on_sig${sig,,} restores memory.max" "4294967296" "$(cat "$CS/cg/memory.max")"
+    assert_eq "cleanup_on_sig${sig,,} restores memory.swap.max" "2097152" "$(cat "$CS/cg/memory.swap.max")"
+done
+
+C2="$(make_clean_wipe_env cleanup_only_changed)"
+printf '1073741824\n' >"$C2/cg/memory.max"
+printf 'max\n' >"$C2/cg/memory.swap.max"
+rc=0
+err="$(
+    PATH="$C2/bin:$PATH" "$C2/bench-run" \
+        --name conly --drive "$C2/dev/nvme0n1" --mem-limit 1G \
+        --cgroup-mode dir --cgroup-dir "$C2/cg" --runs 3 \
+        --wipe "$C2/dev/nvme0n1" --i-know-this-erases "$C2/dev/nvme0n1" \
+        --prepare-mode blkdiscard --out-dir "$C2/out" \
+        --load-cmd true --warmup-cmd "echo ops_per_s=100" \
+        --measure-cmd "chmod 444 '$C2/cg/memory.max'; echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+chmod 644 "$C2/cg/memory.max"
+assert_eq "cleanup_only_changed_settings succeeds when unchanged setting is read-only" "0" "$rc"
+assert_eq "cleanup_only_changed_settings restores changed memory.swap.max" "max" "$(cat "$C2/cg/memory.swap.max")"
+
+C3="$(make_clean_wipe_env cleanup_fail_restore)"
+printf 'max\n' >"$C3/cg/memory.max"
+printf 'max\n' >"$C3/cg/memory.swap.max"
+rc=0
+err="$(
+    PATH="$C3/bin:$PATH" "$C3/bench-run" \
+        --name cfailrest --drive "$C3/dev/nvme0n1" --mem-limit 1G \
+        --cgroup-mode dir --cgroup-dir "$C3/cg" --runs 3 \
+        --wipe "$C3/dev/nvme0n1" --i-know-this-erases "$C3/dev/nvme0n1" \
+        --prepare-mode blkdiscard --out-dir "$C3/out" \
+        --load-cmd true --warmup-cmd "echo ops_per_s=100" \
+        --measure-cmd "chmod 444 '$C3/cg/memory.max'; echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+chmod 644 "$C3/cg/memory.max"
+[[ "$rc" != 0 ]] && assert_contains "cleanup_failed_cgroup_restore reports error and exits non-zero" "cannot restore" "$err" ||
+    fail "cleanup_failed_cgroup_restore should fail non-zero"
+assert_eq "cleanup_failed_cgroup_restore still restores swap" "max" "$(cat "$C3/cg/memory.swap.max")"
+
+C4="$(make_clean_wipe_env cleanup_fail_umount)"
+printf 'max\n' >"$C4/cg/memory.max"
+printf 'max\n' >"$C4/cg/memory.swap.max"
+rc=0
+err="$(
+    PATH="$C4/bin:$PATH" STUB_UMOUNT_FAIL=1 "$C4/bench-run" \
+        --name cfailumount --drive "$C4/dev/nvme0n1" --mem-limit 1G \
+        --cgroup-mode dir --cgroup-dir "$C4/cg" --runs 3 \
+        --wipe "$C4/dev/nvme0n1" --i-know-this-erases "$C4/dev/nvme0n1" \
+        --mount-point "$C4/mnt" --out-dir "$C4/out" \
+        --load-cmd true --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+[[ "$rc" != 0 ]] && assert_contains "cleanup_failed_umount reports error and exits non-zero" "unmount" "$err" ||
+    fail "cleanup_failed_umount should fail non-zero"
+assert_eq "cleanup_failed_umount still restores memory.max" "max" "$(cat "$C4/cg/memory.max")"
+
+# Finding 4 (Blocker 4): mkfs multi-run wipes old signature on Run 2+, refuses pre-existing fs on Run 1, non-RZAT both succeeds.
+M1="$(make_clean_wipe_env mkfs_multi)"
+rc=0
+err="$(
+    PATH="$M1/bin:$PATH" "$M1/bench-run" \
+        --name mkfs3 --drive "$M1/dev/nvme0n1" --mem-limit 1G \
+        --cgroup-mode dir --cgroup-dir "$M1/cg" --runs 3 \
+        --wipe "$M1/dev/nvme0n1" --i-know-this-erases "$M1/dev/nvme0n1" \
+        --prepare-mode mkfs --mount-point "$M1/mnt" --out-dir "$M1/out" \
+        --load-cmd true --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+assert_eq "mkfs_mode_multi_run succeeds across 3 runs" "0" "$rc"
+assert_eq "mkfs_mode_multi_run invokes wipefs twice (runs 2 and 3 only)" "2" "$(grep -c '^wipefs ' "$M1/log/invoked.log" || true)"
+assert_not_contains "mkfs_mode_multi_run never passes -F" " -F" "$(cat "$M1/log/invoked.log")"
+
+M2="$(make_clean_wipe_env mkfs_preexisting)"
+: >"$M2/log/disk_has_ext4"
+rc=0
+err="$(
+    PATH="$M2/bin:$PATH" "$M2/bench-run" \
+        --name mkfspre --drive "$M2/dev/nvme0n1" --mem-limit 1G \
+        --cgroup-mode dir --cgroup-dir "$M2/cg" --runs 3 \
+        --wipe "$M2/dev/nvme0n1" --i-know-this-erases "$M2/dev/nvme0n1" \
+        --prepare-mode mkfs --mount-point "$M2/mnt" --out-dir "$M2/out" \
+        --load-cmd true --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+[[ "$rc" != 0 ]] && pass "mkfs_mode_preexisting_fs_refused exits non-zero" || fail "mkfs_mode_preexisting_fs_refused exits non-zero"
+assert_not_contains "mkfs_mode_preexisting_fs_refused never invokes wipefs" "wipefs" "$(cat "$M2/log/invoked.log")"
+assert_not_contains "mkfs_mode_preexisting_fs_refused never passes -F" " -F" "$(cat "$M2/log/invoked.log")"
+
+M3="$(make_clean_wipe_env both_non_rzat)"
+rc=0
+err="$(
+    PATH="$M3/bin:$PATH" STUB_NON_RZAT=1 "$M3/bench-run" \
+        --name nonrzat --drive "$M3/dev/nvme0n1" --mem-limit 1G \
+        --cgroup-mode dir --cgroup-dir "$M3/cg" --runs 3 \
+        --wipe "$M3/dev/nvme0n1" --i-know-this-erases "$M3/dev/nvme0n1" \
+        --prepare-mode both --mount-point "$M3/mnt" --out-dir "$M3/out" \
+        --load-cmd true --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+assert_eq "both_mode_non_rzat_multi_run succeeds across 3 runs" "0" "$rc"
+assert_contains "both_mode_non_rzat_multi_run invokes wipefs" "wipefs -a --lock=nonblock -- $M3/proc/" "$(cat "$M3/log/invoked.log")"
+assert_not_contains "both_mode_non_rzat_multi_run never passes -F" " -F" "$(cat "$M3/log/invoked.log")"
+
+# Finding 5 (Should Fix 5): sync flushes dirty pages before sec_before and before sec_after.
+S5="$(make_clean_wipe_env sync_dirty)"
+printf '0\n' >"$S5/log/dirty_sectors"
+rc=0
+err="$(
+    PATH="$S5/bin:$PATH" "$S5/bench-run" \
+        --name syncflush --drive "$S5/dev/nvme0n1" --mem-limit 1G \
+        --cgroup-mode dir --cgroup-dir "$S5/cg" --runs 3 \
+        --wipe "$S5/dev/nvme0n1" --i-know-this-erases "$S5/dev/nvme0n1" \
+        --prepare-mode both --mount-point "$S5/mnt" --out-dir "$S5/out" \
+        --load-cmd "printf '0\n' >'$S5/log/dirty_sectors'" \
+        --warmup-cmd "printf '50\n' >'$S5/log/dirty_sectors'; echo ops_per_s=100" \
+        --measure-cmd "printf '200\n' >'$S5/log/dirty_sectors'; echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+assert_eq "sync_flushes_dirty_writes exits 0" "0" "$rc"
+assert_contains "sync_flushes_dirty_writes uses sync -f on mount point" "sync -f -- $S5/mnt" "$(cat "$S5/log/sync.log" 2>/dev/null || true)"
+if python3 - "$S5/out/summary.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+assert d["status"] == "ok", d
+assert d["bytes_written"]["runs"] == [102400, 102400, 102400], d["bytes_written"]
+PY
+then
+    pass "sync_flushes_dirty_writes measures exact flushed measure bytes (102400)"
+else
+    fail "sync_flushes_dirty_writes measures exact flushed measure bytes (102400)"
+fi
+
+# Finding 6 (Should Fix 6): mountinfo with empty mount source (double space) and binfmt_misc allowed.
+S6="$(make_clean_wipe_env mountinfo_valid)"
+cat >"$S6/proc/self/mountinfo" <<'EOF'
+1 0 8:1 / / rw - ext4 /dev/sda1 rw
+2 1 0:86 / /proc rw,nosuid,nodev,noexec,relatime - proc  rw
+3 1 0:30 / /proc/sys/fs/binfmt_misc rw,relatime - binfmt_misc binfmt_misc rw
+EOF
+rc=0
+err="$(
+    PATH="$S6/bin:$PATH" "$S6/bench-run" \
+        --name mvalid --drive "$S6/dev/nvme0n1" --mem-limit 1G \
+        --cgroup-mode dir --cgroup-dir "$S6/cg" --runs 3 \
+        --wipe "$S6/dev/nvme0n1" --i-know-this-erases "$S6/dev/nvme0n1" \
+        --prepare-mode blkdiscard --out-dir "$S6/out" \
+        --load-cmd true --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+assert_eq "mountinfo_empty_source_and_binfmt_misc succeeds" "0" "$rc"
+
+# Finding 7 (Should Fix 7): cgroup-mode dir reclaims clean page cache; verify_worker_cgroup checks ancestor limits.
+S7A="$(make_clean_wipe_env cg_reclaim)"
+printf '536870912\n' >"$S7A/cg/memory.current"
+rc=0
+err="$(
+    PATH="$S7A/bin:$PATH" "$S7A/bench-run" \
+        --name cgreclaim --drive "$S7A/dev/nvme0n1" --mem-limit 1G \
+        --cgroup-mode dir --cgroup-dir "$S7A/cg" --runs 3 \
+        --out-dir "$S7A/out" \
+        --load-cmd true --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+assert_eq "cgroup_dir_reclaim succeeds" "0" "$rc"
+assert_eq "cgroup_dir_reclaim writes memory.current to memory.reclaim" "536870912" "$(cat "$S7A/cg/memory.reclaim")"
+
+S7B="$(make_clean_wipe_env cg_ancestor)"
+mkdir -p "$S7B/sys/fs/cgroup/parent"
+printf '536870912\n' >"$S7B/sys/fs/cgroup/parent/memory.max"
+ln -s "$S7B/cg" "$S7B/sys/fs/cgroup/parent/worker"
+printf '0::/parent/worker\n' >"$S7B/proc/self/cgroup"
+rc=0
+err="$(
+    PATH="$S7B/bin:$PATH" "$S7B/bench-run" \
+        --name cganc --drive "$S7B/dev/nvme0n1" --mem-limit 1G \
+        --cgroup-mode dir --cgroup-dir "$S7B/cg" --runs 3 \
+        --out-dir "$S7B/out" \
+        --load-cmd true --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+[[ "$rc" != 0 ]] && assert_contains "cgroup_ancestor_tighter_limit refused" "tighter memory.max" "$err" ||
+    fail "cgroup_ancestor_tighter_limit should be refused"
+
+# Finding 8 (Should Fix 8): non-wipe --execute resolves symlink/partition --drive and validates stat before load.
+S8="$(make_stub_env nonwipe_drive)"
+ln -s nvme0n1 "$S8/dev/by-id-ssd"
+rc=0
+err="$(
+    PATH="$S8/bin:$PATH" "$S8/bench-run" \
+        --name nwsym --drive "$S8/dev/by-id-ssd" --mem-limit 1G --runs 3 --out-dir "$S8/out1" \
+        --load-cmd true --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+assert_eq "non_wipe_drive_symlink resolves and succeeds" "0" "$rc"
+
+rc=0
+err="$(
+    PATH="$S8/bin:$PATH" "$S8/bench-run" \
+        --name nwpart --drive "$S8/dev/nvme0n1p1" --mem-limit 1G --runs 3 --out-dir "$S8/out2" \
+        --load-cmd true --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+assert_eq "non_wipe_drive_partition resolves to whole disk and succeeds" "0" "$rc"
+
+rc=0
+err="$(
+    PATH="$S8/bin:$PATH" "$S8/bench-run" \
+        --name nwbad --drive "$S8/dev/no-such-drive" --mem-limit 1G --runs 3 --out-dir "$S8/out3" \
+        --load-cmd "touch '$S8/log/load-ran'" \
+        --warmup-cmd "touch '$S8/log/warm-ran'; echo ops_per_s=100" \
+        --measure-cmd "echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+[[ "$rc" != 0 ]] && pass "non_wipe_drive_invalid_fails_before_load exits non-zero" || fail "non_wipe_drive_invalid_fails_before_load exits non-zero"
+[[ ! -e "$S8/log/load-ran" && ! -e "$S8/log/warm-ran" ]] &&
+    pass "non_wipe_drive_invalid_fails_before_load skips load and warmup" ||
+    fail "non_wipe_drive_invalid_fails_before_load ran load or warmup"
+
+# Finding 9a (Should Fix 9): bench-env.sh --path resolves /proc/<pid>/fd/<n> mounts via MAJ:MIN.
+E9="$(make_stub_env env_procfd)"
+PATH="$E9/bin:$PATH" BENCH_PROC_ROOT="$E9/proc" BENCH_SYS_ROOT="$E9/sys" \
+    STUB_FINDMNT_TARGET='/proc/12345/fd/10 ext4 rw,noatime' \
+    STUB_FINDMNT_MAJMIN='259:0' \
+    "$ENV_SCRIPT" --path "$E9/mnt" >"$E9/out.json"
+if python3 - "$E9/out.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+assert d["target"]["device"] == "nvme0n1", d["target"]
+assert d["target"]["ssd_model"] == "StubSSD-990", d["target"]
+assert d["target"]["ssd_firmware"] == "FW1.2.3", d["target"]
+assert d["target"]["filesystem"] == "ext4", d["target"]
+assert d["target"]["mount_options"] == "rw,noatime", d["target"]
+PY
+then
+    pass "bench_env_proc_fd_mount resolves device, model, firmware"
+else
+    fail "bench_env_proc_fd_mount resolves device, model, firmware"
+fi
+
+# Finding 10a (Should Fix 10): direct unit tests for compute_byte_stats above 2^53.
+assert_eq "compute_byte_stats_gt_2p53 odd" \
+    "9007199254740994 9007199254740993 9007199254740995 2" \
+    "$(compute_byte_stats 9007199254740995 9007199254740993 9007199254740994)"
+assert_eq "compute_byte_stats_gt_2p53 even exact" \
+    "9007199254740996 9007199254740993 9007199254740999 6" \
+    "$(compute_byte_stats 9007199254740999 9007199254740993 9007199254740997 9007199254740995)"
+assert_eq "compute_byte_stats_gt_2p53 even half" \
+    "9007199254740993.5 9007199254740993 9007199254740994 1" \
+    "$(compute_byte_stats 9007199254740994 9007199254740993)"
+
+# Finding 10b (Should Fix 10): clean_exec actually clears inherited environment via exec -c.
+CLEAN_ENV_OUT="$(POISON_TEST_VAR=leaked_secret clean_exec /usr/bin/env)"
+assert_not_contains "clean_exec_clears_env unit" "POISON_TEST_VAR" "$CLEAN_ENV_OUT"
+
+CE="$(make_clean_wipe_env clean_exec_e2e)"
+python3 - "$RUN_SCRIPT" "$CE" <<'PYTEST'
+from pathlib import Path
+from shlex import quote
+import sys
+source, fixture = map(Path, sys.argv[1:])
+script = source.read_text()
+for old, new in {
+    "readonly SAFE_BIN=/usr/bin SAFE_SBIN=/usr/sbin":
+        f"readonly SAFE_BIN={quote(str(fixture / 'bin'))} SAFE_SBIN={quote(str(fixture / 'bin'))}",
+    "readonly LIVE_PROC_ROOT=/proc LIVE_SYS_ROOT=/sys":
+        f"readonly LIVE_PROC_ROOT={quote(str(fixture / 'proc'))} LIVE_SYS_ROOT={quote(str(fixture / 'sys'))}",
+}.items():
+    assert script.count(old) == 1, old
+    script = script.replace(old, new)
+runnable = fixture / "bench-run-cleanenv"
+runnable.write_text(script)
+runnable.chmod(0o700)
+PYTEST
+cat >"$CE/bin/blkdiscard" <<'STUB'
+#!/bin/bash
+set -eu
+dir="$(cd -- "${0%/*}/.." && pwd)"
+/usr/bin/env >"$dir/log/blkdiscard.env"
+STUB
+chmod +x "$CE/bin/blkdiscard"
+rc=0
+POISON_TEST_VAR=leaked_secret PATH="$CE/bin:$PATH" "$CE/bench-run-cleanenv" \
+    --name cleanenv --drive "$CE/dev/nvme0n1" --mem-limit 1G \
+    --cgroup-mode dir --cgroup-dir "$CE/cg" --runs 3 \
+    --wipe "$CE/dev/nvme0n1" --i-know-this-erases "$CE/dev/nvme0n1" \
+    --prepare-mode blkdiscard --out-dir "$CE/out" \
+    --load-cmd true --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+    --execute >/dev/null 2>&1 || rc=$?
+assert_eq "clean_exec_clears_env e2e exits 0" "0" "$rc"
+assert_not_contains "clean_exec_clears_env strips POISON_TEST_VAR" "POISON_TEST_VAR" "$(cat "$CE/log/blkdiscard.env" 2>/dev/null || true)"
+
+# Finding 10c (Should Fix 10): replaced mount before umount & STUB_CGROUP_BUSY=1.
+RMNT="$(make_clean_wipe_env replaced_mount)"
+rc=0
+err="$(
+    PATH="$RMNT/bin:$PATH" "$RMNT/bench-run" \
+        --name repmnt --drive "$RMNT/dev/nvme0n1" --mem-limit 1G \
+        --cgroup-mode dir --cgroup-dir "$RMNT/cg" --runs 3 \
+        --wipe "$RMNT/dev/nvme0n1" --i-know-this-erases "$RMNT/dev/nvme0n1" \
+        --mount-point "$RMNT/mnt" --out-dir "$RMNT/out" \
+        --load-cmd "sed -i 's/^99 /100 /' '$RMNT/proc/self/mountinfo'" \
+        --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+[[ "$rc" != 0 ]] && assert_contains "replaced_mount_before_umount refused" "prepared mount was replaced" "$err" ||
+    fail "replaced_mount_before_umount should fail"
+assert_not_contains "replaced_mount_before_umount never calls umount" "umount " "$(cat "$RMNT/log/invoked.log")"
+
+CBUSY="$(make_clean_wipe_env cg_busy)"
+rc=0
+err="$(
+    PATH="$CBUSY/bin:$PATH" STUB_CGROUP_BUSY=1 "$CBUSY/bench-run" \
+        --name cgbusy --drive "$CBUSY/dev/nvme0n1" --mem-limit 1G \
+        --cgroup-mode dir --cgroup-dir "$CBUSY/cg" --runs 3 \
+        --out-dir "$CBUSY/out" \
+        --load-cmd true --warmup-cmd "echo ops_per_s=100" --measure-cmd "echo ops_per_s=100" \
+        --execute 2>&1
+)" || rc=$?
+[[ "$rc" != 0 ]] && assert_contains "cgroup_busy refused" "cgroup already contains processes" "$err" ||
+    fail "cgroup_busy should fail"
 
 echo "=== results: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 ((FAIL_COUNT == 0))
