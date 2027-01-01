@@ -532,8 +532,8 @@ collect_target() {
                 name="$(readlink -e -- "$TARGET_DEVICE" 2>/dev/null || true)"
                 name="${name:-$TARGET_DEVICE}"
                 name="${name##*/}"
-                dev_file="$SYS_ROOT/block/$TGT_DEVICE/dev"
-                [[ "$name" == "$TGT_DEVICE" ]] || dev_file="$SYS_ROOT/block/$TGT_DEVICE/$name/dev"
+                dev_file="$SYS_ROOT/block/$name/dev"
+                [[ -r "$dev_file" ]] || dev_file="$SYS_ROOT/block/$TGT_DEVICE/$name/dev"
                 majmin="$(read_first_line "$dev_file")"
                 if [[ "$majmin" =~ ^[1-9][0-9]*:[0-9]+$ ]]; then
                     fm_line="$(findmnt -rn -o MAJ:MIN,FSTYPE,OPTIONS 2>/dev/null |

@@ -261,6 +261,12 @@ if [[ "$*" == *"O_EXCL"* ]]; then
     [[ "${STUB_OEXCL_BUSY:-0}" == 1 ]] && exit 1
     exit 0
 fi
+if [[ "$*" == *"workload-supervisor"* && -n "${STUB_EMPTY_CGROUP:-}" ]]; then
+    if [[ -s "$STUB_EMPTY_CGROUP" ]]; then
+        echo "stub supervisor: stale cgroup membership" >&2
+        exit 1
+    fi
+fi
 exec /usr/bin/python3 "$@"
 STUB
     chmod +x "$d/bin/python3"
@@ -318,8 +324,13 @@ STUB
 
     cat >"$d/bin/cat" <<'STUB'
 #!/bin/bash
-if [[ "${1:-}" == -- && "${2:-}" == */cgroup.procs ]]; then
-    if [[ "${STUB_CGROUP_BUSY:-0}" == 1 ]]; then echo 42; fi
+if [[ "${1:-}" == -- && "${2:-}" == "${0%/bin/cat}/cg/cgroup.procs" ]]; then
+    if [[ "${STUB_CGROUP_BUSY:-0}" == 1 ]]; then
+        echo 42
+    else
+        # The real kernel removes departed members between runs.
+        : >"$2"
+    fi
     exit 0
 fi
 exec /usr/bin/cat "$@"
@@ -403,6 +414,14 @@ for old, new in {
     "readonly LIVE_PROC_ROOT=/proc LIVE_SYS_ROOT=/sys":
         f"readonly LIVE_PROC_ROOT={quote(str(fixture / 'proc'))} LIVE_SYS_ROOT={quote(str(fixture / 'sys'))}",
     'exec -c "$@"': 'exec "$@"',
+    # A regular file cannot give the kernel guarantee that a listed PID is
+    # still ours. Confirm ancestry before sending a signal via a pidfd.
+    "            signal.pidfd_send_signal(handle, number)": """            ancestor = pid
+            while ancestor > 1 and ancestor != me:
+                info = stat(ancestor)
+                ancestor = info[1] if info is not None else 0
+            if ancestor == me:
+                signal.pidfd_send_signal(handle, number)""",
 }.items():
     assert script.count(old) == 1, old
     script = script.replace(old, new)
@@ -1762,9 +1781,12 @@ fi
 
 # Blocker 2: the whole workload stops before cleanup; a signal in mount unmounts.
 pid_running() {
-    local line
-    { IFS= read -r line <"/proc/$1/stat"; } 2>/dev/null || return 1
-    [[ "${line##*) }" != [ZX]' '* ]]
+    local task line
+    for task in /proc/"$1"/task/*/stat; do
+        { IFS= read -r line <"$task"; } 2>/dev/null || continue
+        [[ "${line##*) }" == [ZXx]' '* ]] || return 0
+    done
+    return 1
 }
 # Check that the recorded workload processes are gone, then stop any left over.
 assert_holders_stopped() {
@@ -2058,6 +2080,213 @@ out="$(PATH="$d/bin:$PATH" BENCH_PROC_ROOT="$d/proc" BENCH_SYS_ROOT="$d/sys" \
     STUB_FINDMNT_MAJMIN='259:0 ext4 rw,noatime' STUB_LSBLK_PKNAME='' \
     "$ENV_SCRIPT" --device "$d/dev/by-id-ssd")"
 assert_contains "bench_env --device follows a link" '"filesystem": "ext4"' "$out"
+
+echo "=== review T-9.2-5 tests ==="
+
+# Check the fake membership file before the next worker can overwrite it.
+d="$(make_clean_wipe_env cgroup_reset)"
+STUB_EMPTY_CGROUP="$d/cg/cgroup.procs" wipe_run "$d" --prepare-mode blkdiscard
+assert_eq "fake cgroup starts empty in all three runs" "0" "$rc"
+assert_not_contains "supervisor startup sees no stale PIDs" "stale cgroup membership" "$err"
+
+# A workload can reopen a leaked control FIFO as a writer. Unrelated inherited
+# fds must also be gone, even when the caller left them inheritable.
+d="$(make_clean_wipe_env workload_fds)"
+exec {extra_fd}<"$d/dev/nvme0n1"
+wipe_run "$d" --prepare-mode blkdiscard --load-cmd "ls -l /proc/self/fd >'$d/log/fds'"
+exec {extra_fd}<&-
+assert_eq "workload fd probe succeeds" "0" "$rc"
+assert_not_contains "workload cannot reopen the control FIFO" ".control." "$(cat "$d/log/fds")"
+assert_not_contains "workload inherits no device descriptor" "$d/dev/nvme0n1" "$(cat "$d/log/fds")"
+
+# Wait for the leader to become a zombie before announcing that the helper is
+# ready. The live thread has a bounded lifetime even if cleanup fails.
+cat >"$TMP/threaded.py" <<'PY'
+import ctypes, os, pathlib, sys, threading, time
+
+mode, ready, release = sys.argv[1:]
+if mode == "escaped":
+    os.setsid()
+
+def run():
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with open("/proc/self/stat", "rb") as source:
+            if source.read().rsplit(b")", 1)[1].split()[0] == b"Z":
+                pathlib.Path(ready).write_text("%d\n" % os.getpid())
+                break
+        time.sleep(0.01)
+    while time.monotonic() < deadline and not os.path.exists(release):
+        time.sleep(0.02)
+    os._exit(0)
+
+threading.Thread(target=run).start()
+ctypes.CDLL(None).pthread_exit(None)
+PY
+for mode in group escaped; do
+    d="$(make_clean_wipe_env "threaded_$mode")"
+    wipe_run "$d" --prepare-mode blkdiscard \
+        --load-cmd "rm -f '$d/log/ready'; python3 '$TMP/threaded.py' '$mode' '$d/log/ready' '$d/log/release' &
+            for ((tries = 0; tries < 100; tries++)); do
+                if [[ -s '$d/log/ready' ]]; then cat '$d/log/ready' >>'$d/log/pids'; exit 0; fi
+                sleep 0.02
+            done
+            exit 1"
+    if [[ "$mode" == group ]]; then
+        assert_eq "threaded workload is stopped successfully" "0" "$rc"
+        assert_contains "zombie leaders with live threads trigger shutdown" \
+            "stopping workload processes that are still running" "$err"
+        live=0
+        if [[ -s "$d/log/pids" ]]; then
+            while read -r pid; do
+                if pid_running "$pid"; then live=$((live + 1)); fi
+            done <"$d/log/pids"
+            assert_eq "no thread in the workload group survives" "0" "$live"
+        else
+            fail "the threaded workload recorded no PIDs"
+        fi
+    else
+        assert_eq "escaped live thread makes the run fail" "1" "$rc"
+        assert_contains "escaped live thread is reported" "outside the workload process group" "$err"
+    fi
+    touch "$d/log/release"
+done
+
+if python3 - "$RUN_SCRIPT" "$TMP" <<'PY'
+import ctypes, errno, io, os, pathlib, signal, subprocess, sys, time, traceback
+from unittest.mock import patch
+
+source = pathlib.Path(sys.argv[1]).read_text()
+directory = pathlib.Path(sys.argv[2])
+supervisor = source.split("readonly SUPERVISOR_PY='", 1)[1].split("\n'\n", 1)[0]
+args = ["", "", "", "", str(directory / "stopped"), "5", "5", str(os.getpid())]
+sys.argv[1:] = args
+scope = {}
+exec(supervisor.split("\nquiet =", 1)[0], scope)
+
+
+def read_proc():
+    with patch("builtins.open", side_effect=PermissionError()):
+        assert scope["stat"](2) is None
+    with patch("builtins.open", return_value=io.BytesIO(b"1 (truncated)")):
+        assert scope["stat"](2) is None
+    with patch("os.listdir", return_value=["42"]), patch("builtins.open", side_effect=PermissionError()):
+        assert scope["running"](42), "an unreadable task cannot be confirmed stopped"
+
+
+def open_pidfd():
+    for code in (errno.ENOENT, errno.EINVAL):
+        with patch.dict(scope, stat=lambda pid: ("S", 1, 1, b"100")), \
+                patch("os.pidfd_open", side_effect=OSError(code, os.strerror(code))):
+            scope["signal_member"](42, signal.SIGTERM)
+
+
+def reap_orphans():
+    assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
+    read_end, write_end = os.pipe()
+    worker = os.fork()
+    if worker == 0:
+        os.close(read_end)
+        orphan = os.fork()
+        if orphan == 0:
+            os._exit(0)
+        os.write(write_end, str(orphan).encode())
+        os._exit(0)
+    os.close(write_end)
+    with os.fdopen(read_end) as ready:
+        orphan = int(ready.read())
+    try:
+        for child in (worker, orphan):
+            os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+        scope["worker"] = worker
+        scope["reap_orphans"]()
+        assert not pathlib.Path("/proc", str(orphan)).exists(), "the orphan was not reaped"
+        assert os.waitid(os.P_PID, worker, os.WEXITED | os.WNOWAIT).si_pid == worker
+    finally:
+        for child in (worker, orphan):
+            try:
+                os.waitpid(child, 0)
+            except ChildProcessError:
+                pass
+
+
+def stop_threaded_worker():
+    ready = directory / "worker-ready"
+    release = directory / "worker-release"
+    with subprocess.Popen([sys.executable, "-I", "-S", "-c", supervisor, *args,
+                           sys.executable, str(directory / "threaded.py"), "group",
+                           str(ready), str(release)], stdin=subprocess.PIPE) as parent:
+        try:
+            deadline = time.monotonic() + 3
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready.exists(), "the worker leader did not exit"
+            parent.stdin.close()
+            try:
+                assert parent.wait(timeout=2) == 143
+            except subprocess.TimeoutExpired:
+                raise AssertionError("the supervisor did not stop the threaded worker") from None
+            assert (directory / "stopped").read_text() == "stopped\n"
+        finally:
+            release.touch()
+
+
+failed = False
+for check in (read_proc, open_pidfd, reap_orphans, stop_threaded_worker):
+    try:
+        check()
+    except Exception:
+        print("Failed " + check.__name__, file=sys.stderr, flush=True)
+        traceback.print_exc()
+        failed = True
+sys.exit(failed)
+PY
+then
+    pass "supervisor handles proc races, reaps orphans, and stops a threaded worker"
+else
+    fail "supervisor handles proc races, reaps orphans, and stops a threaded worker"
+fi
+
+d="$(make_clean_wipe_env reused_supervisor)"
+# Simulate the kernel assigning the previous background PID to a live job.
+sed -i '/^    ) <\&"\$CONTROL_READ_FD" \&$/a\    PREVIOUS_BACKGROUND="$!"' "$d/bench-run"
+wipe_run "$d" --prepare-mode blkdiscard
+assert_eq "a live supervisor with a reused PID is adopted" "0" "$rc"
+
+d="$(make_clean_wipe_env reaped_supervisor)"
+sed -i '/^me = os.getpid()$/a\os._exit(126)' "$d/bench-run"
+# Simulate an unrelated process appearing at the reaped supervisor PID.
+sed -i '/^stop_workload() {$/i\supervisor_is_running() { echo "polled a reaped supervisor" >\&2; return 1; }' "$d/bench-run"
+wipe_run "$d" --prepare-mode blkdiscard
+assert_contains "supervisor without a status fails closed" "did not confirm" "$err"
+assert_not_contains "a waited supervisor is never polled" "polled a reaped supervisor" "$err"
+
+for phase in warmup measure; do
+    d="$(make_clean_wipe_env "${phase}_stderr")"
+    wipe_run "$d" --prepare-mode blkdiscard --"${phase}"-cmd \
+        "rm -f '$d/log/ready'
+         setsid bash -c 'touch \"\$1\"; for ((i=0; i<100; i++)); do
+             if [[ -e \"\$2\" ]]; then break; fi; sleep 0.03
+         done; touch \"\$3\"' _ '$d/log/ready' '$d/log/release' '$d/log/finished' >/dev/null &
+         for ((i=0; i<100; i++)); do
+             if [[ -e '$d/log/ready' ]]; then echo ops_per_s=100; exit 0; fi; sleep 0.01
+         done
+         exit 1"
+    assert_contains "escaped $phase child is reported" "outside the workload process group" "$err"
+    [[ ! -e "$d/log/finished" ]] && pass "escaped $phase child does not hold caller stderr" ||
+        fail "escaped $phase child does not hold caller stderr"
+    touch "$d/log/release"
+done
+
+d="$(make_stub_env env_mapper_link)"
+mkdir -p "$d/sys/block/dm-0"
+printf '253:0\n' >"$d/sys/block/dm-0/dev"
+ln -s dm-0 "$d/dev/mapper-ssd"
+rm "$d/bin/readlink"
+out="$(PATH="$d/bin:$PATH" BENCH_PROC_ROOT="$d/proc" BENCH_SYS_ROOT="$d/sys" \
+    STUB_FINDMNT_MAJMIN='253:0 ext4 rw,noatime' STUB_LSBLK_PKNAME=nvme0n1 \
+    "$ENV_SCRIPT" --device "$d/dev/mapper-ssd")"
+assert_contains "bench_env finds the mount for a device-mapper link" '"filesystem": "ext4"' "$out"
 
 echo "=== results: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 ((FAIL_COUNT == 0))
