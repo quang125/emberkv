@@ -74,10 +74,16 @@ pub const USAGE: &str = "usage:
                      [--key-size <bytes, default 16>] [--value-size <bytes, default 16>]
                      [--class cache|durable | --durable-pct <0..100>]
                      [--cache-keys <n>] [--ttl <0|none|s|min..max|t:w,...>]
+                       ttl granularity: emberkv expires on whole wall-clock seconds, so an
+                       entry lives between ttl-1 and ttl seconds; --proto resp sends PX ms
+                       and keeps the full ttl. Do not compare hit_ratio across them with
+                       TTLs of a few seconds
                      [--mode closed|open] [--rate <ops/s>]
                      [--pin-cores <c1,c2,...|a-b>] [--per-shard]
                      [--record <path>] [--allow-err-full] [--allow-all-miss]
                      [--seed <u64>] [--out <path>]
+                       every run prints hit_ratio=<GET hits / GETs> (na without GETs); a miss
+                       is a cheap operation, so compare throughput only at similar ratios
                      [--pipeline <1..=1023, default 1>]
                        above 1 (TCP, closed loop only) each thread sends that many requests as one
                        batch; the latency of a request is from right before batch encoding until
@@ -94,6 +100,7 @@ pub const USAGE: &str = "usage:
                      [--key-size <bytes, default 16>] [--value-size <bytes, default 16>]
                      [--class cache|durable | --durable-pct <0..100>]
                      [--ttl <0|none|s|min..max|t:w,...>]
+                       emberkv expires on whole seconds: an entry lives ttl-1 to ttl seconds
                      [--mode closed|open] [--rate <ops/s>]
                      [--pin-cores <c1,c2,...|a-b>] [--per-shard]
                      [--seed <u64>] [--out <path>]
@@ -405,6 +412,11 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
     if r.over_max > 0 {
         summary.push(("latency_over_100s".to_string(), r.over_max.to_string()));
     }
+    // A miss costs less than a hit, so the ratio stands next to the throughput.
+    summary.push((
+        "hit_ratio".to_string(),
+        format_hit_rate(r.hit_cache + r.hit_durable, r.miss_cache + r.miss_durable),
+    ));
     if spec.per_shard {
         for (shard, rate) in r.shard_ops_per_s.iter().enumerate() {
             summary.push((format!("shard_{shard}_ops_per_s"), format!("{rate:.0}")));
@@ -3595,7 +3607,14 @@ mod tests {
             .lines()
             .map(|l| {
                 let (n, v) = l.split_once('=').expect("name=value");
-                (n.to_string(), v.parse().expect("number"))
+                (
+                    n.to_string(),
+                    if v == "na" {
+                        f64::NAN
+                    } else {
+                        v.parse().expect("number")
+                    },
+                )
             })
             .collect()
     }
@@ -3724,7 +3743,10 @@ mod tests {
         let mut out = Vec::new();
         run(&mix_args(&port, "50", &[]), &mut out).expect("mix");
         let names: Vec<String> = lines(&out).into_iter().map(|l| l.0).collect();
-        assert_eq!(names, ["ops_per_s", "p50_us", "p99_us", "p999_us"]);
+        assert_eq!(
+            names,
+            ["ops_per_s", "p50_us", "p99_us", "p999_us", "hit_ratio"]
+        );
         let l = lines(&out);
         assert!(l[0].1 > 100.0, "ops_per_s {}", l[0].1);
         assert!(
@@ -3925,7 +3947,10 @@ mod tests {
             )
             .expect("ycsb");
             let names: Vec<String> = lines(&out).into_iter().map(|l| l.0).collect();
-            assert_eq!(names, ["ops_per_s", "p50_us", "p99_us", "p999_us"]);
+            assert_eq!(
+                names,
+                ["ops_per_s", "p50_us", "p99_us", "p999_us", "hit_ratio"]
+            );
             let g = fake.gets.load(Ordering::SeqCst);
             let p = fake.puts.load(Ordering::SeqCst);
             let share = g as f64 / (g + p) as f64;
@@ -4422,7 +4447,10 @@ mod tests {
         )
         .expect("embedded ycsb");
         let names: Vec<String> = lines(&stdout).into_iter().map(|l| l.0).collect();
-        assert_eq!(names, ["ops_per_s", "p50_us", "p99_us", "p999_us"]);
+        assert_eq!(
+            names,
+            ["ops_per_s", "p50_us", "p99_us", "p999_us", "hit_ratio"]
+        );
         assert!(lines(&stdout)[0].1 > 0.0);
 
         let text = std::fs::read_to_string(&out_path).expect("read report");
@@ -4582,7 +4610,10 @@ mod tests {
         .expect("mix with out");
 
         let names: Vec<String> = lines(&stdout).into_iter().map(|l| l.0).collect();
-        assert_eq!(names, ["ops_per_s", "p50_us", "p99_us", "p999_us"]);
+        assert_eq!(
+            names,
+            ["ops_per_s", "p50_us", "p99_us", "p999_us", "hit_ratio"]
+        );
 
         let text = std::fs::read_to_string(&out_path).expect("read report");
         let _ = std::fs::remove_file(&out_path);
@@ -5302,6 +5333,7 @@ mod tests {
                 "p50_us",
                 "p99_us",
                 "p999_us",
+                "hit_ratio",
                 "shard_0_ops_per_s",
                 "shard_1_ops_per_s",
                 "shard_2_ops_per_s",
@@ -5321,7 +5353,7 @@ mod tests {
             );
             let handled = s.gets.load(Ordering::SeqCst) + s.puts.load(Ordering::SeqCst);
             assert!(handled > 0, "shard {i} handled 0 ops");
-            assert!(parsed[4 + i].1 > 0.0, "shard {i} ops_per_s was 0");
+            assert!(parsed[5 + i].1 > 0.0, "shard {i} ops_per_s was 0");
         }
     }
 
@@ -5454,7 +5486,7 @@ mod tests {
                 "7",
             ],
         );
-        assert_eq!(printed.len(), 8, "the same lines as one request at a time");
+        assert_eq!(printed.len(), 9, "the same lines as one request at a time");
         assert!(text.contains("pipeline=7\n"));
         let ops = report_value(&text, "ops");
         assert!(ops > 0);
@@ -8348,8 +8380,9 @@ mod tests {
         )
         .expect("resp mix pipeline 8");
         let parsed = lines(&out);
-        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed.len(), 5);
         assert_eq!(parsed[0].0, "ops_per_s");
+        assert_eq!(parsed[4], ("hit_ratio".to_string(), 1.0));
         assert!(parsed[0].1 > 0.0);
 
         // 4. mix with --class durable prints resp_class=durable durability=server_config.

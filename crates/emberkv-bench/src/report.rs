@@ -108,6 +108,14 @@ impl RunReport {
         let _ = writeln!(s, "err_full={}", self.err_full);
         let _ = writeln!(s, "err_corrupt={}", self.err_corrupt);
         let _ = writeln!(s, "latency_over_100s={}", self.latency_over_100s);
+        let _ = writeln!(
+            s,
+            "hit_ratio={}",
+            format_hit_rate(
+                self.hit_cache + self.hit_durable,
+                self.miss_cache + self.miss_durable
+            )
+        );
         let _ = writeln!(s, "hit_cache={}", self.hit_cache);
         let _ = writeln!(s, "miss_cache={}", self.miss_cache);
         let _ = writeln!(
@@ -250,7 +258,7 @@ mod tests {
         assert!(
             text.contains("[params]\ncommand=ycsb\nworkload=A\nkeys=1000\nclient_connections=4\n")
         );
-        assert!(text.contains("[result]\nops=500\nrequests=500\nelapsed_s=0.500000\nops_per_s=1000\np50_us=12.3\np99_us=45.6\np999_us=78.9\nerr_full=7\nerr_corrupt=0\nlatency_over_100s=0\n"));
+        assert!(text.contains("[result]\nops=500\nrequests=500\nelapsed_s=0.500000\nops_per_s=1000\np50_us=12.3\np99_us=45.6\np999_us=78.9\nerr_full=7\nerr_corrupt=0\nlatency_over_100s=0\nhit_ratio=0.7500\n"));
         assert!(text.contains(
             "hit_cache=150\nmiss_cache=50\nhit_rate_cache=0.7500\nhit_durable=0\nmiss_durable=0\nhit_rate_durable=na\n"
         ));
