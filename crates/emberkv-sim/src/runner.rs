@@ -33,17 +33,18 @@ use std::fmt;
 
 use emberkv_buf::AlignedBuf;
 use emberkv_core::api::{
-    Action, DiskView, Event, IoBuf, IoError, IoId, Machine, Op, Phase, Response,
+    Action, CleanView, DiskView, Event, IoBuf, IoError, IoId, Machine, Op, Phase, Response,
 };
 use emberkv_core::consts::{BLOCK, SB_SIZE, SEG_BASE, SEG_HDR, SEG_SIZE};
 use emberkv_core::record::{self, decode_seg_header, RecordCrc, SegHeader};
 use emberkv_core::shard::Shard;
-use emberkv_core::superblock::{decode_superblock, format, FormatConfig, Superblock};
+use emberkv_core::superblock::{decode_superblock_at, format, FormatConfig, Superblock};
 use emberkv_core::types::{Class, SegId, Stream, Time};
 use emberkv_hash::Crc32c;
 
 use crate::checker::Checker;
 use crate::disk::{CrashProfile, SimDisk, SyncToken, WriteToken};
+use crate::inv12::Inv12Watch;
 use crate::model::{Model, ModelConfig, Violation, INV_22, INV_IDS};
 use crate::queue::EventQueue;
 use crate::rng::Rng;
@@ -71,6 +72,8 @@ pub const OBSERVER_CONN: u64 = 0;
 const NS_PER_S: u64 = 1_000_000_000;
 const INV_10: &str = INV_IDS[9];
 const INV_13: &str = INV_IDS[12];
+const INV_12: &str = "INV-12";
+const INV_24: &str = "INV-24";
 const INV_19: &str = INV_IDS[18];
 /// First byte of the second superblock, and the size of each.
 const SB_COPIES: [u64; 2] = [0, SB_SIZE];
@@ -78,6 +81,8 @@ const SB_COPIES: [u64; 2] = [0, SB_SIZE];
 const SMALL_SSD_MIX: u64 = 0x5353_4453_4D41_4C4C;
 /// Mixed into the seed for the stream that decides on a seed of mostly durable commands.
 const HEAVY_MIX: u64 = 0x4845_4156_5944_5552;
+/// Mixed into the seed for the generator of `sb_fault`.
+const SB_MIX: u64 = 0x5b5b_0d38_c0de_4d38;
 /// Bytes of the store id.
 const STORE_ID_LEN: usize = 16;
 /// Percentages are out of this.
@@ -167,6 +172,252 @@ pub struct RunStats {
     /// Of those, the ones that struck away from their point, including plans
     /// that struck at the end of the run or were replaced by another crash.
     pub aims_missed: u32,
+    /// The sweep; all 0 in a scenario without `sweep`.
+    pub sweep: SweepHits,
+}
+
+/// Where a crash aimed at the cleaner strikes (`docs/architecture.md` section
+/// 14.3 and the wait for the next checkpoint). The runner derives the points from
+/// the machine's actions and `Machine::clean_view`; several can hold at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepPoint {
+    /// The read of a whole durable segment is in flight: nothing of it is swept.
+    ReadInFlight,
+    /// That read completed a moment ago: the walk begins.
+    ReadDone,
+    /// Bytes were appended to D1 or D2 a moment ago: copying, slots repointed.
+    Copying,
+    /// A `Write` of D1 or D2 is in flight.
+    CopyWrite,
+    /// A `Write` of D1 or D2 completed that no `Sync` has covered.
+    CopyUnsynced,
+    /// The `Sync` of the copies is in flight.
+    CopySync,
+    /// A segment became `PendingFree` a moment ago.
+    SweepEnd,
+    /// Segments wait in `PendingFree` and no checkpoint is under way.
+    SweptBeforeCkpt,
+    /// Segments wait in `PendingFree` while a checkpoint is under way.
+    CkptWithPending,
+}
+
+impl SweepPoint {
+    /// Every point, in order.
+    pub const ALL: [SweepPoint; SWEEP_POINTS] = [
+        SweepPoint::ReadInFlight,
+        SweepPoint::ReadDone,
+        SweepPoint::Copying,
+        SweepPoint::CopyWrite,
+        SweepPoint::CopyUnsynced,
+        SweepPoint::CopySync,
+        SweepPoint::SweepEnd,
+        SweepPoint::SweptBeforeCkpt,
+        SweepPoint::CkptWithPending,
+    ];
+
+    /// Index in `SweepHits::reached` and `SweepHits::crashed`.
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Name in the summary of the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            SweepPoint::ReadInFlight => "read-in-flight",
+            SweepPoint::ReadDone => "read-done",
+            SweepPoint::Copying => "copying",
+            SweepPoint::CopyWrite => "copy-write",
+            SweepPoint::CopyUnsynced => "copy-unsynced",
+            SweepPoint::CopySync => "copy-sync",
+            SweepPoint::SweepEnd => "sweep-end",
+            SweepPoint::SweptBeforeCkpt => "swept-before-ckpt",
+            SweepPoint::CkptWithPending => "ckpt-with-pending",
+        }
+    }
+}
+
+/// Number of `SweepPoint`s.
+pub const SWEEP_POINTS: usize = 9;
+/// Steps the points that last "a moment" hold, the step they start in included.
+const SWEEP_MOMENT_STEPS: u32 = 3;
+/// Numbers of a `SweepHits` as a list.
+pub const SWEEP_HITS_LEN: usize = 2 * SWEEP_POINTS + 8;
+
+/// How often a run, or several summed, came to each `SweepPoint` and crashed there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SweepHits {
+    /// Runs of a scenario with `sweep`.
+    pub seeds: u64,
+    /// Times each point began to hold.
+    pub reached: [u64; SWEEP_POINTS],
+    /// Crashes that struck while each point held.
+    pub crashed: [u64; SWEEP_POINTS],
+    /// Crashes aimed at a point.
+    pub aimed: u64,
+    /// Of those, the ones that struck away from their point.
+    pub missed: u64,
+    /// Crashes forced when the read of a sweep was submitted.
+    pub forced: u64,
+    /// Times `rec_live` of a segment was set to 0.
+    pub skews: u64,
+    /// Durable PUTs answered `ERR_FULL`.
+    pub full_puts: u64,
+    /// Segments the sweep was seen to finish (`PendingFree` grew).
+    pub swept: u64,
+    /// Swept segments seen to be given back (`PendingFree` shrank).
+    pub returned: u64,
+}
+
+impl SweepHits {
+    /// The numbers in a fixed order, for the worker protocol.
+    pub fn to_list(self) -> [u64; SWEEP_HITS_LEN] {
+        let mut out = [0; SWEEP_HITS_LEN];
+        let head = [
+            self.seeds,
+            self.aimed,
+            self.missed,
+            self.forced,
+            self.skews,
+            self.full_puts,
+            self.swept,
+            self.returned,
+        ];
+        let all = head.into_iter().chain(self.reached).chain(self.crashed);
+        for (to, from) in out.iter_mut().zip(all) {
+            *to = from;
+        }
+        out
+    }
+
+    /// The inverse of `to_list`.
+    pub fn from_list(list: [u64; SWEEP_HITS_LEN]) -> SweepHits {
+        let [seeds, aimed, missed, forced, skews, full_puts, swept, returned, ..] = list;
+        let mut hits = SweepHits {
+            seeds,
+            aimed,
+            missed,
+            forced,
+            skews,
+            full_puts,
+            swept,
+            returned,
+            ..SweepHits::default()
+        };
+        hits.reached.copy_from_slice(&list[8..8 + SWEEP_POINTS]);
+        hits.crashed.copy_from_slice(&list[8 + SWEEP_POINTS..]);
+        hits
+    }
+
+    /// Adds `other` to `self`.
+    pub fn add(&mut self, other: SweepHits) {
+        let (mut sum, more) = (self.to_list(), other.to_list());
+        for (to, from) in sum.iter_mut().zip(more) {
+            *to = to.saturating_add(from);
+        }
+        *self = SweepHits::from_list(sum);
+    }
+}
+
+/// The cleaner as the runner sees it.
+#[derive(Debug, Default)]
+struct SweepTrack {
+    /// Reads of whole durable segments in flight.
+    reads: Vec<IoId>,
+    /// `Write`s of D1 and D2 in flight.
+    writes: Vec<IoId>,
+    /// `Write`s of D1 and D2 that completed, and how many of them a `Sync`
+    /// covers: any `Sync` of the file makes them durable.
+    written: u64,
+    synced: u64,
+    /// `Sync`s in flight, each with `written` when it was submitted.
+    syncs: Vec<(IoId, u64)>,
+    /// `Machine::clean_view` of the last step.
+    view: CleanView,
+    /// False before the first view of this opening.
+    seen: bool,
+    /// Steps left of `ReadDone`, `Copying` and `SweepEnd`.
+    read_left: u32,
+    copied_left: u32,
+    ended_left: u32,
+    /// The points that held after the last step.
+    held: [bool; SWEEP_POINTS],
+    /// The durable segments, for INV-12.
+    watch: Inv12Watch,
+}
+
+impl SweepTrack {
+    /// `Inv12Watch::took_effect`.
+    fn took_effect(&mut self, view: &CleanView) -> bool {
+        self.watch.took_effect(view)
+    }
+
+    fn begin_step(&mut self) {
+        self.read_left = self.read_left.saturating_sub(1);
+        self.copied_left = self.copied_left.saturating_sub(1);
+        self.ended_left = self.ended_left.saturating_sub(1);
+    }
+
+    fn on_read_done(&mut self, io: IoId) {
+        if let Some(i) = self.reads.iter().position(|&r| r == io) {
+            self.reads.swap_remove(i);
+        }
+    }
+
+    fn on_write_done(&mut self, io: IoId) {
+        if let Some(i) = self.writes.iter().position(|&w| w == io) {
+            self.writes.swap_remove(i);
+            self.written += 1;
+        }
+    }
+
+    fn on_sync(&mut self, io: IoId) {
+        if self.written > self.synced {
+            self.syncs.push((io, self.written));
+        }
+    }
+
+    fn on_sync_done(&mut self, io: IoId) {
+        if let Some(i) = self.syncs.iter().position(|s| s.0 == io) {
+            self.synced = self.synced.max(self.syncs.remove(i).1);
+        }
+    }
+
+    /// Takes the view after a step. Returns the segments that became
+    /// `PendingFree` and those that left it, or how INV-12 was broken.
+    fn see(&mut self, view: CleanView) -> Result<(u64, u64), String> {
+        let (swept, returned) = self.watch.see(&view)?;
+        let mut moved = (0, 0);
+        if self.seen {
+            moved = (swept, returned);
+            if swept > 0 {
+                self.ended_left = SWEEP_MOMENT_STEPS;
+            }
+            if view.walking && !self.view.walking {
+                self.read_left = SWEEP_MOMENT_STEPS;
+            }
+            if view.copy_bytes > self.view.copy_bytes {
+                self.copied_left = SWEEP_MOMENT_STEPS;
+            }
+        }
+        (self.view, self.seen) = (view, true);
+        Ok(moved)
+    }
+
+    fn holds(&self, point: SweepPoint) -> bool {
+        let pending = self.view.durable.iter().any(|d| d.pending);
+        match point {
+            SweepPoint::ReadInFlight => !self.reads.is_empty(),
+            // Both are of a sweep that is not over.
+            SweepPoint::ReadDone => self.view.walking && self.read_left > 0,
+            SweepPoint::Copying => self.view.walking && self.copied_left > 0,
+            SweepPoint::CopyWrite => !self.writes.is_empty(),
+            SweepPoint::CopyUnsynced => self.written > self.synced,
+            SweepPoint::CopySync => self.view.copy_sync,
+            SweepPoint::SweepEnd => self.ended_left > 0,
+            SweepPoint::SweptBeforeCkpt => pending && !self.view.ckpt_running,
+            SweepPoint::CkptWithPending => pending && self.view.ckpt_running,
+        }
+    }
 }
 
 /// Counts of durable PUTs confirmed during one seed or summed over a run
@@ -177,6 +428,8 @@ pub struct RunCounts {
     pub durable_puts_ok: u64,
     /// Durable PUTs answered `OK` after the first reopen of the machine in the same seed.
     pub durable_puts_ok_after_reopen: u64,
+    /// The sweep; all 0 in a scenario without `sweep`.
+    pub sweep: SweepHits,
 }
 
 impl RunCounts {
@@ -186,6 +439,7 @@ impl RunCounts {
         self.durable_puts_ok_after_reopen = self
             .durable_puts_ok_after_reopen
             .saturating_add(other.durable_puts_ok_after_reopen);
+        self.sweep.add(other.sweep);
     }
 }
 
@@ -495,6 +749,8 @@ enum WriteKind {
     Cache,
     /// A write of the checkpoint stream.
     Ckpt,
+    /// A write of D1 or D2.
+    Copy,
 }
 
 /// The kind of a `Write` from its offset and bytes alone: an offset below `SEG_BASE` is
@@ -566,8 +822,10 @@ const STOP_CRASH_BITS: u64 = 12;
 /// The checkpoint as the runner sees it, from what happens outside `Mode::Opening`.
 #[derive(Debug, Default)]
 struct CkptTrack {
-    /// From the first CKPT `Write` to the `SyncDone` of the superblock.
+    /// From the first CKPT `Write` to the `SyncDone` of the second superblock copy.
     active: bool,
+    /// The first superblock copy of this checkpoint is durable (D-38).
+    mirroring: bool,
     /// I/O of the checkpoint in flight: `Write`s of kind `Ckpt` and `Superblock`.
     writes: Vec<(IoId, WriteKind)>,
     /// `Sync`s of the checkpoint in flight, with the kind of the `Write` whose
@@ -588,7 +846,7 @@ enum SyncEnd {
     Other,
     /// The CKPT `Sync`.
     Ckpt,
-    /// The superblock `Sync`: the checkpoint took effect; it wrote this many CKPT segments.
+    /// The second superblock `Sync`: the checkpoint took effect; it wrote this many CKPT segments.
     Effect { segs: usize },
 }
 
@@ -609,7 +867,7 @@ impl CkptTrack {
                 self.writes.push((io, kind));
             }
             WriteKind::Superblock => self.writes.push((io, kind)),
-            WriteKind::Commit | WriteKind::Cache => {}
+            WriteKind::Commit | WriteKind::Cache | WriteKind::Copy => {}
         }
     }
 
@@ -637,7 +895,12 @@ impl CkptTrack {
                 self.just_synced = true;
                 SyncEnd::Ckpt
             }
+            _ if !self.mirroring => {
+                self.mirroring = true;
+                SyncEnd::Other
+            }
             _ => {
+                self.mirroring = false;
                 self.active = false;
                 self.effect_left = AFTER_EFFECT_STEPS;
                 SyncEnd::Effect {
@@ -694,6 +957,8 @@ enum Aim {
     Free,
     /// Waiting for `target`, for at most `left` more steps.
     At { target: CkptPoint, left: u32 },
+    /// The same for a step of the cleaner.
+    Sweep { target: SweepPoint, left: u32 },
 }
 
 /// The disk content of a checked read range, in an aligned buffer.
@@ -761,6 +1026,12 @@ pub struct Runner<M: Machine> {
     /// Fate of every `Read` (T-4.4): split off after `fault_rng`, drawn only when the
     /// matching chance of the scenario is not 0, so the older scenarios keep their digests.
     read_rng: Rng,
+    /// Draws of `sb_fault`, apart from the other streams.
+    sb_rng: Rng,
+    /// The copy whose reads fail in this boot, until the machine writes it again.
+    sb_unreadable: Option<usize>,
+    /// This boot lost a superblock copy: it may not start warm (D-32).
+    sb_faulted: bool,
     /// Batch sizes (when `sc.batch_max > 1`): split off after `read_rng`, drawn
     /// only when batching is enabled, so all existing scenarios keep their digests.
     batch_rng: Rng,
@@ -838,6 +1109,12 @@ pub struct Runner<M: Machine> {
     /// Segments (indexes) whose last header write was one of the CKPT stream: a later
     /// write into one of them, from the middle of the segment, is a CKPT write too.
     ckpt_segs: BTreeSet<u64>,
+    /// The same for D1 and D2.
+    copy_segs: BTreeSet<u64>,
+    /// The cleaner as seen from outside; kept only with `sweep`.
+    sw: SweepTrack,
+    /// The read of a sweep was submitted and a crash is to come at once.
+    pre_sweep: bool,
     /// The `WriteDone` being handled belongs to the checkpoint: kind of its `Write`.
     cause: Option<WriteKind>,
     /// Actions of the batch being carried out that came from `handle`, not from `tick`.
@@ -917,6 +1194,9 @@ impl<M: Machine> Runner<M> {
             lat_rng,
             fault_rng,
             read_rng,
+            sb_rng: Rng::new(seed ^ SB_MIX),
+            sb_unreadable: None,
+            sb_faulted: false,
             batch_rng,
             read_blocks: BTreeSet::new(),
             reads_in_flight: Vec::new(),
@@ -953,6 +1233,9 @@ impl<M: Machine> Runner<M> {
             stats: RunStats::default(),
             ck: CkptTrack::default(),
             ckpt_segs: BTreeSet::new(),
+            copy_segs: BTreeSet::new(),
+            sw: SweepTrack::default(),
+            pre_sweep: false,
             cause: None,
             handle_n: 0,
             plan_aim: None,
@@ -1175,6 +1458,11 @@ impl<M: Machine> Runner<M> {
             }
         }
         self.mode = Mode::Opening { reopen };
+        self.sb_unreadable = None;
+        self.sb_faulted = false;
+        if reopen {
+            self.fault_superblock();
+        }
         let now = self.time();
         let mut out = std::mem::take(&mut self.out);
         let machine = (self.open)(now, &mut out);
@@ -1182,6 +1470,36 @@ impl<M: Machine> Runner<M> {
         self.out = out;
         self.execute(now)?;
         self.settle()
+    }
+
+    /// With the chance of `sb_fault`, loses one of the two superblock copies for this
+    /// boot: one bit of it is flipped on the disk, or its reads fail. Only after a
+    /// completed checkpoint, and only while the other copy is durable and valid: one
+    /// failure at a time.
+    fn fault_superblock(&mut self) {
+        let chance = self.sc.sb_fault;
+        if chance.num == 0 {
+            return;
+        }
+        let copies = [0, 1].map(|i| durable_copy(&self.disk, i).ok());
+        let newest = copies.iter().flatten().max_by_key(|sb| sb.sb_seq);
+        if newest.is_none_or(|sb| sb.ckpt_first_seg.is_none()) || !chance.hit(&mut self.sb_rng) {
+            return;
+        }
+        let lost = self.sb_rng.below(2) as usize;
+        // A copy that is already unreadable or torn cannot be lost once more.
+        if copies.iter().any(Option::is_none) {
+            return;
+        }
+        if self.sb_rng.chance(1, 2) {
+            self.sb_unreadable = Some(lost);
+        } else {
+            let mut bytes = self.disk.read_at(SB_COPIES[lost], SB_SIZE as usize);
+            let bit = self.sb_rng.below(SB_SIZE * 8);
+            flip_bit(&mut bytes, bit);
+            self.disk.poke(SB_COPIES[lost], &bytes);
+        }
+        self.sb_faulted = true;
     }
 
     /// Moves on from opening and observing as far as the machine allows:
@@ -1227,8 +1545,13 @@ impl<M: Machine> Runner<M> {
                 }
                 // The newest superblock is durable before the machine is `Ready`.
                 if self.sb_armed {
-                    if let Err(detail) = superblock_ready_problem(&self.disk) {
+                    if let Err(detail) = superblock_ready_problem(&self.disk, self.sb_unreadable) {
                         return Err(self.fail(INV_19, detail));
+                    }
+                    if self.machine.as_ref().is_some_and(M::mirrors_superblock) {
+                        if let Err(detail) = superblock_mirror_problem(&self.disk) {
+                            return Err(self.fail(INV_19, detail));
+                        }
                     }
                 }
                 if !reopen {
@@ -1239,6 +1562,11 @@ impl<M: Machine> Runner<M> {
                     if let Err(v) = self.checker.check_now(m, &self.disk) {
                         return Err(self.failure(v));
                     }
+                }
+                // Without both copies the start is cold: no cache key may be found.
+                if std::mem::take(&mut self.sb_faulted) {
+                    self.checker.on_crash();
+                    self.clean_open = false;
                 }
                 self.on_warm_ready();
                 self.start_observation();
@@ -1346,16 +1674,16 @@ impl<M: Machine> Runner<M> {
                 return Err(self.failure(v));
             }
         }
-        if let Err(detail) = superblock_problem(&self.disk, self.sb_armed) {
+        if let Err(detail) = superblock_problem(&self.disk, self.sb_armed, self.sb_unreadable) {
             return Err(self.fail(INV_19, detail));
         }
         if matches!(kind, CrashKind::Straddle | CrashKind::Double)
             && self.crash_plan.pop_back().is_some()
         {
             let aim = if self.crash_plan.is_empty() {
-                self.plan_aim.take().or_else(|| self.draw_aim())
+                self.plan_aim.take().or_else(|| self.draw_aim(false))
             } else {
-                self.draw_aim()
+                self.draw_aim(false)
             };
             self.count_aim(aim);
         }
@@ -1371,6 +1699,9 @@ impl<M: Machine> Runner<M> {
             self.stats.crash_at[point.index()] += 1;
         }
         self.stats.crash_in_stopping += u32::from(matches!(self.mode, Mode::Stopping));
+        for point in SweepPoint::ALL {
+            self.stats.sweep.crashed[point.index()] += u64::from(self.sw.holds(point));
+        }
         if self.warm_until.is_some_and(|until| self.step <= until) {
             self.stats.crash_after_warm += 1;
         }
@@ -1470,6 +1801,11 @@ impl<M: Machine> Runner<M> {
         if self.warm_at.is_some_and(|at| at <= self.step) {
             return Some(self.warm_crash());
         }
+        if std::mem::take(&mut self.pre_sweep) && !self.crash_plan.is_empty() {
+            self.stats.sweep.forced += 1;
+            self.force_planned_crash();
+            return Some(CrashKind::Planned);
+        }
         if matches!(self.mode, Mode::Stopping)
             && self.stop_crash_at.is_some_and(|at| at <= self.step)
         {
@@ -1517,7 +1853,7 @@ impl<M: Machine> Runner<M> {
     /// Consume the next plan immediately, with the same aim draw as at its
     /// ordinary due step. An aim only hits if this step reaches its point.
     fn force_planned_crash(&mut self) {
-        let aim = self.plan_aim.or_else(|| self.draw_aim());
+        let aim = self.plan_aim.or_else(|| self.draw_aim(false));
         self.count_aim(aim);
         self.pop_planned_crash();
     }
@@ -1529,8 +1865,22 @@ impl<M: Machine> Runner<M> {
         self.plan_cache_wait = None;
     }
 
-    fn draw_aim(&mut self) -> Option<Aim> {
-        let c = self.sc.ckpt.filter(|c| c.aim_pct > 0)?;
+    /// The aim of the next planned crash; `stop` for one that is to interrupt a
+    /// shutdown, during which the cleaner does not run.
+    fn draw_aim(&mut self, stop: bool) -> Option<Aim> {
+        let sweep = self.sc.sweep.filter(|s| s.aim_pct > 0);
+        if let Some(s) = sweep.filter(|_| !stop) {
+            if self.fault_rng.chance(u32::from(s.aim_pct), PCT) {
+                let i = self.fault_rng.below(SWEEP_POINTS as u64);
+                return Some(Aim::Sweep {
+                    target: SweepPoint::ALL[usize::try_from(i).unwrap_or(0)],
+                    left: s.aim_wait,
+                });
+            }
+        }
+        let Some(c) = self.sc.ckpt.filter(|c| c.aim_pct > 0) else {
+            return sweep.map(|_| Aim::Free);
+        };
         if self.fault_rng.chance(u32::from(c.aim_pct), PCT) {
             // Narrow checkpoints fit in one segment. Only the wide seeds can
             // target the gap between two checkpoint writes.
@@ -1556,9 +1906,16 @@ impl<M: Machine> Runner<M> {
     }
 
     fn count_aim(&mut self, aim: Option<Aim>) {
-        if let Some(Aim::At { target, .. }) = aim {
-            self.stats.aimed_crashes += 1;
-            self.stats.aims_missed += u32::from(self.ck.point() != Some(target));
+        match aim {
+            Some(Aim::At { target, .. }) => {
+                self.stats.aimed_crashes += 1;
+                self.stats.aims_missed += u32::from(self.ck.point() != Some(target));
+            }
+            Some(Aim::Sweep { target, .. }) => {
+                self.stats.sweep.aimed += 1;
+                self.stats.sweep.missed += u64::from(!self.sw.holds(target));
+            }
+            Some(Aim::Free) | None => {}
         }
     }
 
@@ -1568,22 +1925,34 @@ impl<M: Machine> Runner<M> {
     /// waited `aim_wait` steps. The draw is made once per crash, from the stream of the faults.
     fn aim_gate(&mut self, stop: bool) -> Option<bool> {
         let cur = if stop { self.stop_aim } else { self.plan_aim };
-        let aim = cur.or_else(|| self.draw_aim())?;
-        let Aim::At { target, left } = aim else {
-            self.set_aim(stop, aim);
-            return None;
+        let aim = cur.or_else(|| self.draw_aim(stop))?;
+        let (left, there, later) = match aim {
+            Aim::Free => {
+                self.set_aim(stop, aim);
+                return None;
+            }
+            Aim::At { target, left } => (
+                left,
+                self.ck.point() == Some(target),
+                Aim::At {
+                    target,
+                    left: left.saturating_sub(1),
+                },
+            ),
+            Aim::Sweep { target, left } => (
+                left,
+                self.sw.holds(target),
+                Aim::Sweep {
+                    target,
+                    left: left.saturating_sub(1),
+                },
+            ),
         };
-        if left == 0 || self.ck.point() == Some(target) {
+        if left == 0 || there {
             self.count_aim(Some(aim));
             return Some(true);
         }
-        self.set_aim(
-            stop,
-            Aim::At {
-                target,
-                left: left - 1,
-            },
-        );
+        self.set_aim(stop, later);
         Some(false)
     }
 
@@ -1600,6 +1969,9 @@ impl<M: Machine> Runner<M> {
     fn forget_checkpoint(&mut self) {
         self.ck = CkptTrack::default();
         self.ckpt_segs.clear();
+        self.copy_segs.clear();
+        self.sw = SweepTrack::default();
+        self.pre_sweep = false;
         self.cause = None;
         self.handle_n = 0;
         // `plan_aim` stays: a planned crash that is still due keeps its target and its wait.
@@ -1679,7 +2051,7 @@ impl<M: Machine> Runner<M> {
                 return Err(self.failure(v));
             }
         }
-        if let Err(detail) = superblock_problem(&self.disk, self.sb_armed) {
+        if let Err(detail) = superblock_problem(&self.disk, self.sb_armed, self.sb_unreadable) {
             return Err(self.fail(INV_19, detail));
         }
         self.stats.shutdowns += 1;
@@ -1813,7 +2185,104 @@ impl<M: Machine> Runner<M> {
 
     /// Durable PUTs answered `OK` during the run so far.
     pub fn counts(&self) -> RunCounts {
-        self.counts
+        let mut sweep = self.stats.sweep;
+        sweep.seeds = u64::from(self.sc.sweep.is_some());
+        RunCounts {
+            sweep,
+            ..self.counts
+        }
+    }
+
+    /// Looks at the cleaner after a step and counts the points that began to hold;
+    /// now and then makes an estimate of the machine wrong.
+    /// Looks at the durable segments after a step, for INV-12 and for the
+    /// points of the sweep.
+    fn watch_segments(&mut self) -> Result<(), Failure> {
+        let Some(m) = self.machine.as_ref() else {
+            return Ok(());
+        };
+        // Replay takes the same locks during boot.
+        if let Err(detail) = m.check_key_locks() {
+            return Err(self.fail(INV_24, detail));
+        }
+        if m.phase() == Phase::Booting {
+            return Ok(());
+        }
+        let view = m.clean_view();
+        // Also in the call that stops the machine.
+        if self.sw.took_effect(&view) && self.sb_armed && m.mirrors_superblock() {
+            if let Err(detail) =
+                superblock_effect_problem(&self.disk, view.ckpt_first_seg, view.ckpt_lsn)
+            {
+                return Err(self.fail(INV_12, format!("INV-12: {detail}")));
+            }
+        }
+        if !matches!(m.phase(), Phase::Ready | Phase::Draining) {
+            return Ok(());
+        }
+        match self.sw.see(view) {
+            Ok((swept, returned)) => {
+                if self.sc.sweep.is_some() {
+                    self.stats.sweep.swept += swept;
+                    self.stats.sweep.returned += returned;
+                }
+                Ok(())
+            }
+            Err(detail) => Err(self.fail(INV_12, detail)),
+        }
+    }
+
+    fn watch_sweep(&mut self) {
+        let Some(modes) = self.sc.sweep else {
+            return;
+        };
+        let Some(m) = self.machine.as_mut() else {
+            return;
+        };
+        if self.feeding
+            && matches!(self.mode, Mode::Running)
+            && modes.skew.num > 0
+            && modes.skew.hit(&mut self.fault_rng)
+        {
+            let draw = self.fault_rng.next_u64();
+            self.stats.sweep.skews += u64::from(m.skew_rec_live(draw));
+        }
+        for point in SweepPoint::ALL {
+            let holds = self.sw.holds(point);
+            let i = point.index();
+            self.stats.sweep.reached[i] += u64::from(holds && !self.sw.held[i]);
+            self.sw.held[i] = holds;
+        }
+    }
+
+    /// A `Read` was submitted: in a scenario with `sweep`, note one of a whole
+    /// durable segment, the first step of a sweep (`docs/architecture.md` 14.3).
+    fn on_sweep_read(&mut self, io: IoId, offset: u64, len: u32) {
+        let Some(modes) = self.sc.sweep else {
+            return;
+        };
+        let segment = offset
+            .checked_sub(SEG_BASE)
+            .is_some_and(|at| at.is_multiple_of(u64::from(SEG_SIZE)));
+        if len != SEG_SIZE || !segment || matches!(self.mode, Mode::Opening { .. }) {
+            return;
+        }
+        let durable = decode_seg_header(&self.disk.read(offset, BLOCK))
+            .is_ok_and(|h| matches!(h.stream, Stream::D0 | Stream::D1 | Stream::D2));
+        if durable {
+            self.sw.reads.push(io);
+            let again = self
+                .machine
+                .as_ref()
+                .is_some_and(|m| m.clean_view().rereading);
+            if !again
+                && modes.pre_sweep.num > 0
+                && self.feeding
+                && modes.pre_sweep.hit(&mut self.fault_rng)
+            {
+                self.pre_sweep = true;
+            }
+        }
     }
 
     fn phase(&self) -> Option<Phase> {
@@ -1850,15 +2319,25 @@ impl<M: Machine> Runner<M> {
     /// of 0 draws nothing. The same range read again has no such block (D-30).
     /// Nothing is kept or drawn in a scenario without read faults.
     fn read_fate(&mut self, offset: u64, len: u32) -> ReadFault {
+        // The unreadable copy fails in every scenario, whatever the read chances are.
+        let lost = self.sb_unreadable.is_some_and(|i| {
+            offset < SB_COPIES[i] + SB_SIZE && SB_COPIES[i] < offset + u64::from(len)
+        });
         if !self.sc.injects_read_faults() {
-            return ReadFault::None;
+            return if lost {
+                ReadFault::Err
+            } else {
+                ReadFault::None
+            };
         }
         let block = u64::from(BLOCK);
         let blocks = offset / block..(offset + u64::from(len)).div_ceil(block);
         let fresh = blocks.clone().any(|b| !self.read_blocks.contains(&b));
         self.read_blocks.extend(blocks);
         let mut fault = ReadFault::None;
-        if fresh {
+        if lost {
+            fault = ReadFault::Err;
+        } else if fresh {
             if self.sc.read_err.num > 0 && self.sc.read_err.hit(&mut self.read_rng) {
                 fault = ReadFault::Err;
                 self.stats.read_errs += 1;
@@ -1971,6 +2450,7 @@ impl<M: Machine> Runner<M> {
         self.now_ns = self.now_ns.max(at);
         self.step += 1;
         self.ck.begin_step();
+        self.sw.begin_step();
         let opening = matches!(self.mode, Mode::Opening { .. });
         if opening {
             self.open_steps += 1;
@@ -2052,6 +2532,7 @@ impl<M: Machine> Runner<M> {
             self.now_ns = self.now_ns.max(at);
             self.step += 1;
             self.ck.begin_step();
+            self.sw.begin_step();
             ran += 1;
             self.own_step = false;
             self.note(ev.seen());
@@ -2107,6 +2588,8 @@ impl<M: Machine> Runner<M> {
             .workload
             .clock_jump()
             .unwrap_or((self.sc.clock_jump, self.sc.clock_jump_max_s));
+        self.watch_segments()?;
+        self.watch_sweep();
         // The shutdown that is under way may be interrupted by a crash.
         // A shutdown whose `Stopped` is out is completed: no crash takes its place.
         let can_crash = self.machine.is_some() && !self.stopped && !self.stop_done;
@@ -2214,6 +2697,7 @@ impl<M: Machine> Runner<M> {
                 if let Some(i) = self.reads_in_flight.iter().position(|r| *r == ended) {
                     self.reads_in_flight.swap_remove(i);
                 }
+                self.sw.on_read_done(io);
                 let result = match fault {
                     ReadFault::Err => Err(IoError::Os(EIO)),
                     ReadFault::None | ReadFault::Flip { .. } => {
@@ -2241,8 +2725,11 @@ impl<M: Machine> Runner<M> {
                 let in_flight = match kind {
                     WriteKind::Cache => &mut self.cache_writes_in_flight,
                     WriteKind::Ckpt => &mut self.ckpt_writes_in_flight,
-                    WriteKind::Commit | WriteKind::Superblock => &mut self.writes_in_flight,
+                    WriteKind::Commit | WriteKind::Superblock | WriteKind::Copy => {
+                        &mut self.writes_in_flight
+                    }
                 };
+                self.sw.on_write_done(io);
                 *in_flight = in_flight.saturating_sub(1);
                 // A `Sync` the machine emits in this handle belongs to the checkpoint when
                 // the `Write` was one of its own.
@@ -2252,9 +2739,12 @@ impl<M: Machine> Runner<M> {
             }
             Ev::SyncDone { io, token } => {
                 self.disk.complete_sync(token);
+                self.sw.on_sync_done(io);
                 self.syncs_in_flight = self.syncs_in_flight.saturating_sub(1);
                 // After every `SyncDone` a valid superblock is durable (INV-19).
-                if let Err(detail) = superblock_problem(&self.disk, self.sb_armed) {
+                if let Err(detail) =
+                    superblock_problem(&self.disk, self.sb_armed, self.sb_unreadable)
+                {
                     return Err(self.fail(INV_19, detail));
                 }
                 match self.ck.on_sync_done(io) {
@@ -2352,7 +2842,12 @@ impl<M: Machine> Runner<M> {
                     if let Err(v) = judged {
                         return Err(self.failure(v));
                     }
-                    if !is_observed && self.pending_durable_puts.remove(&(conn, req_id)) && is_ok {
+                    let durable_put =
+                        !is_observed && self.pending_durable_puts.remove(&(conn, req_id));
+                    if durable_put && self.sc.sweep.is_some() && resp == Response::ErrFull {
+                        self.stats.sweep.full_puts += 1;
+                    }
+                    if durable_put && is_ok {
                         self.counts.durable_puts_ok += 1;
                         if self.stats.reopens > 0 {
                             self.counts.durable_puts_ok_after_reopen += 1;
@@ -2364,6 +2859,7 @@ impl<M: Machine> Runner<M> {
                         return Err(self.disk_failure(e));
                     }
                     self.reads_in_flight.push((io, offset, u64::from(len)));
+                    self.on_sweep_read(io, offset, len);
                     let fault = self.read_fate(offset, len);
                     let at = self.read_done_at();
                     self.queue.push(
@@ -2386,12 +2882,23 @@ impl<M: Machine> Runner<M> {
                         return Err(self.fail(IO, detail));
                     }
                     if self.sb_armed {
-                        if let Err(detail) =
-                            superblock_write_problem(&self.disk, offset, bytes.len())
-                        {
+                        if let Err(detail) = superblock_write_problem(
+                            &self.disk,
+                            offset,
+                            bytes.len(),
+                            self.sb_unreadable,
+                        ) {
                             let detail = format!("write {io:?} at {offset}: {detail}");
                             return Err(self.fail(INV_19, detail));
                         }
+                    }
+                    // A whole copy written anew can be read again.
+                    let end = offset + bytes.len() as u64;
+                    if self
+                        .sb_unreadable
+                        .is_some_and(|i| offset <= SB_COPIES[i] && SB_COPIES[i] + SB_SIZE <= end)
+                    {
+                        self.sb_unreadable = None;
                     }
                     let token = match self.disk.submit_write(offset, bytes) {
                         Ok(token) => token,
@@ -2405,6 +2912,10 @@ impl<M: Machine> Runner<M> {
                         WriteKind::Cache => self.cache_writes_in_flight += 1,
                         WriteKind::Ckpt => self.ckpt_writes_in_flight += 1,
                         WriteKind::Commit | WriteKind::Superblock => self.writes_in_flight += 1,
+                        WriteKind::Copy => {
+                            self.writes_in_flight += 1;
+                            self.sw.writes.push(io);
+                        }
                     }
                     let seg = offset
                         .checked_sub(SEG_BASE)
@@ -2435,6 +2946,7 @@ impl<M: Machine> Runner<M> {
                 Action::Sync { io } => {
                     let token = self.disk.submit_sync();
                     self.syncs_in_flight += 1;
+                    self.sw.on_sync(io);
                     if i < from_handle && !matches!(self.mode, Mode::Opening { .. }) {
                         self.ck.on_sync(io, cause);
                     }
@@ -2494,20 +3006,32 @@ impl<M: Machine> Runner<M> {
     /// `write_kind`, with the memory of which segments hold a CKPT stream: a write into the
     /// middle of such a segment is a CKPT write, whatever its first bytes are.
     fn classify(&mut self, offset: u64, bytes: &[u8]) -> WriteKind {
-        let kind = write_kind(offset, bytes);
+        let mut kind = write_kind(offset, bytes);
         let Some(at) = offset.checked_sub(SEG_BASE) else {
             return kind;
         };
         let seg = at / u64::from(SEG_SIZE);
         if at.is_multiple_of(u64::from(SEG_SIZE)) {
-            if kind == WriteKind::Ckpt {
-                self.ckpt_segs.insert(seg);
-            } else {
-                self.ckpt_segs.remove(&seg);
+            // A segment of D1 or D2 is no part of a commit either.
+            if decode_seg_header(bytes).is_ok_and(|h| matches!(h.stream, Stream::D1 | Stream::D2)) {
+                kind = WriteKind::Copy;
+            }
+            self.ckpt_segs.remove(&seg);
+            self.copy_segs.remove(&seg);
+            match kind {
+                WriteKind::Ckpt => {
+                    self.ckpt_segs.insert(seg);
+                }
+                WriteKind::Copy => {
+                    self.copy_segs.insert(seg);
+                }
+                WriteKind::Superblock | WriteKind::Commit | WriteKind::Cache => {}
             }
             kind
         } else if kind == WriteKind::Commit && self.ckpt_segs.contains(&seg) {
             WriteKind::Ckpt
+        } else if kind == WriteKind::Commit && self.copy_segs.contains(&seg) {
+            WriteKind::Copy
         } else {
             kind
         }
@@ -2522,6 +3046,7 @@ impl<M: Machine> Runner<M> {
             .saturating_sub(SEG_BASE)
             .div_ceil(seg_len);
         self.ck.forget_segs(first, last);
+        self.copy_segs.retain(|&seg| seg < first || seg >= last);
         if self.ckpt_segs.is_empty() {
             return;
         }
@@ -2575,18 +3100,24 @@ impl<M: Machine> Runner<M> {
 /// `None` when at least one of the two superblocks is valid and durable, or the
 /// check has not begun (`armed` is false: `format` has not made them durable yet);
 /// otherwise what the two copies look like. A copy counts when its 4096 bytes are
-/// all durable and it decodes (`docs/sim.md` section 3).
-fn superblock_problem(disk: &SimDisk, armed: bool) -> Result<(), String> {
+/// all durable and it decodes (`docs/sim.md` section 3), and it is not `unreadable`.
+fn superblock_problem(
+    disk: &SimDisk,
+    armed: bool,
+    unreadable: Option<usize>,
+) -> Result<(), String> {
     if !armed {
         return Ok(());
     }
     let mut seen = Vec::new();
     for (i, &at) in SB_COPIES.iter().enumerate() {
         let len = SB_SIZE as usize;
-        let state = if !disk.is_stable(at, len) {
+        let state = if unreadable == Some(i) {
+            "unreadable".to_string()
+        } else if !disk.is_stable(at, len) {
             "not durable".to_string()
         } else {
-            match decode_superblock(&disk.read_at(at, len)) {
+            match decode_superblock_at(&disk.read_at(at, len), at) {
                 Ok(_) => return Ok(()),
                 Err(e) => format!("durable but invalid ({e:?})"),
             }
@@ -2603,7 +3134,8 @@ fn durable_copy(disk: &SimDisk, i: usize) -> Result<Superblock, String> {
     if !disk.is_stable(at, len) {
         return Err("not durable".to_string());
     }
-    decode_superblock(&disk.read_at(at, len)).map_err(|e| format!("durable but invalid ({e:?})"))
+    decode_superblock_at(&disk.read_at(at, len), at)
+        .map_err(|e| format!("durable but invalid ({e:?})"))
 }
 
 /// D-32 and D-36, checked on the disk after SimDisk has applied the crash.
@@ -2755,8 +3287,14 @@ fn d0_has_replay_record(disk: &SimDisk, sb: &Superblock, store_id: u64, tail: Re
 /// section 8.1 (INV-19, `docs/sim.md` section 3): a write that touches one copy needs the
 /// other to be durable, valid, and not older than the copy it overwrites, so that the
 /// durable valid copy with the highest `sb_seq` survives it. A write that touches both
-/// copies leaves none.
-fn superblock_write_problem(disk: &SimDisk, offset: u64, len: usize) -> Result<(), String> {
+/// copies leaves none. An `unreadable` copy does not count as valid: a write over it alone
+/// is not compared with its `sb_seq`, and the other copy must not be written.
+fn superblock_write_problem(
+    disk: &SimDisk,
+    offset: u64,
+    len: usize,
+    unreadable: Option<usize>,
+) -> Result<(), String> {
     let end = offset.saturating_add(len as u64);
     let hit: Vec<usize> = (0..SB_COPIES.len())
         .filter(|&i| offset < SB_COPIES[i] + SB_SIZE && SB_COPIES[i] < end)
@@ -2767,6 +3305,13 @@ fn superblock_write_problem(disk: &SimDisk, offset: u64, len: usize) -> Result<(
         _ => return Err("it touches both superblock copies at once".to_string()),
     };
     let other = 1 - target;
+    if unreadable == Some(other) {
+        return Err(format!(
+            "it touches superblock copy {} while copy {} is unreadable",
+            target + 1,
+            other + 1
+        ));
+    }
     let kept = durable_copy(disk, other).map_err(|why| {
         format!(
             "it touches superblock copy {} while copy {} is {why}",
@@ -2774,6 +3319,9 @@ fn superblock_write_problem(disk: &SimDisk, offset: u64, len: usize) -> Result<(
             other + 1
         )
     })?;
+    if unreadable == Some(target) {
+        return Ok(());
+    }
     if let Ok(old) = durable_copy(disk, target) {
         if old.sb_seq > kept.sb_seq {
             return Err(format!(
@@ -2790,12 +3338,20 @@ fn superblock_write_problem(disk: &SimDisk, offset: u64, len: usize) -> Result<(
 
 /// `Ok` unless the machine is `Ready` while the copy with the highest `sb_seq` on the
 /// disk, as a read would return it, is not durable (INV-19, `docs/sim.md` section 3).
-/// A disk with no readable copy is not judged here.
-fn superblock_ready_problem(disk: &SimDisk) -> Result<(), String> {
+/// A disk with no readable copy is not judged here. An `unreadable` copy that the machine
+/// has not written again by then is a breach too.
+fn superblock_ready_problem(disk: &SimDisk, unreadable: Option<usize>) -> Result<(), String> {
+    if let Some(i) = unreadable {
+        return Err(format!(
+            "the machine is Ready but it has not repaired superblock copy {}, which is unreadable",
+            i + 1
+        ));
+    }
     let len = SB_SIZE as usize;
     let seen: Vec<(usize, u64)> = (0..SB_COPIES.len())
         .filter_map(|i| {
-            let sb = decode_superblock(&disk.read_at(SB_COPIES[i], len)).ok()?;
+            let at = SB_COPIES[i];
+            let sb = decode_superblock_at(&disk.read_at(at, len), at).ok()?;
             Some((i, sb.sb_seq))
         })
         .collect();
@@ -2809,6 +3365,59 @@ fn superblock_ready_problem(disk: &SimDisk) -> Result<(), String> {
                 i + 1
             ));
         }
+    }
+    Ok(())
+}
+
+/// For a machine that mirrors its superblock (D-38), as a checkpoint takes effect and
+/// so before anything it frees may be trimmed or used again: both copies are durable and
+/// valid and name that checkpoint, the one at `first_seg` with the mark `ckpt_lsn`.
+fn superblock_effect_problem(
+    disk: &SimDisk,
+    first_seg: Option<u32>,
+    ckpt_lsn: u64,
+) -> Result<(), String> {
+    for i in 0..SB_COPIES.len() {
+        let named = match durable_copy(disk, i) {
+            Ok(sb) => (sb.ckpt_first_seg.map(|s| s.0), sb.ckpt_lsn),
+            Err(why) => {
+                return Err(format!(
+                    "a checkpoint is in effect but superblock copy {} is {why}",
+                    i + 1
+                ))
+            }
+        };
+        if named != (first_seg, ckpt_lsn) {
+            return Err(format!(
+                "the checkpoint (first segment, ckpt_lsn) {:?} is in effect but superblock copy {} names {named:?}",
+                (first_seg, ckpt_lsn),
+                i + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// For a machine that mirrors its superblock (D-38): `Ok` only when, as it becomes `Ready`
+/// after an opening, both copies are durable and valid, name one epoch and one checkpoint,
+/// and say that the store is not clean.
+fn superblock_mirror_problem(disk: &SimDisk) -> Result<(), String> {
+    let copy = |i: usize| {
+        durable_copy(disk, i).map_err(|why| {
+            format!(
+                "the machine is Ready but superblock copy {} is {why}",
+                i + 1
+            )
+        })
+    };
+    let (a, b) = (copy(0)?, copy(1)?);
+    let state = |sb: &Superblock| (sb.epoch, sb.ckpt_first_seg, sb.ckpt_lsn, sb.clean);
+    if state(&a) != state(&b) || a.clean {
+        return Err(format!(
+            "the machine is Ready but the superblock copies are (epoch, checkpoint, ckpt_lsn, clean) {:?} and {:?}",
+            state(&a),
+            state(&b)
+        ));
     }
     Ok(())
 }
@@ -3342,6 +3951,44 @@ mod tests {
             let last = f.trace.last().expect("a trace");
             assert!(last.starts_with(&format!("step={step} ")), "{last}");
         }
+    }
+
+    // The Sync of the copies is what the machine says it is; a Sync of a commit
+    // makes the written copies durable and is none.
+    #[test]
+    fn the_copy_points_follow_the_machine_and_any_sync() {
+        let mut t = SweepTrack::default();
+        t.writes.push(IoId(1));
+        t.on_write_done(IoId(1));
+        assert!(t.holds(SweepPoint::CopyUnsynced) && !t.holds(SweepPoint::CopySync));
+        t.on_sync(IoId(2));
+        t.writes.push(IoId(3));
+        t.on_write_done(IoId(3));
+        t.on_sync_done(IoId(2));
+        assert!(
+            t.holds(SweepPoint::CopyUnsynced),
+            "the second write is not covered"
+        );
+        t.on_sync(IoId(4));
+        t.on_sync_done(IoId(4));
+        assert!(!t.holds(SweepPoint::CopyUnsynced));
+        let view = CleanView {
+            copy_sync: true,
+            ..CleanView::default()
+        };
+        assert!(t.see(view).is_ok());
+        assert!(t.holds(SweepPoint::CopySync));
+    }
+
+    // The cleaner does not run during a shutdown: a crash that is to interrupt
+    // one never waits for a step of the sweep.
+    #[test]
+    fn a_shutdown_crash_does_not_aim_at_the_sweep() {
+        let mut r = shard_runner(&crate::scenario::scenario("cleaner").expect("exists"), 0)
+            .expect("a shard");
+        let swept = |aim: Option<Aim>| matches!(aim, Some(Aim::Sweep { .. }));
+        assert!((0..200).all(|_| !swept(r.draw_aim(true))));
+        assert!((0..200).any(|_| swept(r.draw_aim(false))));
     }
 
     #[test]
@@ -4575,14 +5222,14 @@ mod superblock_tests {
         }
         let token = disk.submit_sync();
         disk.complete_sync(token);
-        assert_eq!(superblock_problem(&disk, true), Ok(()));
+        assert_eq!(superblock_problem(&disk, true, None), Ok(()));
         // Copy A is being overwritten: copy B counts.
         disk.submit_write(0, &sb_bytes(3)).expect("inside");
-        assert_eq!(superblock_problem(&disk, true), Ok(()));
+        assert_eq!(superblock_problem(&disk, true, None), Ok(()));
         // Copy B too: none is durable.
         disk.submit_write(COPY_B, &sb_bytes(4)).expect("inside");
-        assert!(superblock_problem(&disk, true).is_err());
-        assert_eq!(superblock_problem(&disk, false), Ok(()));
+        assert!(superblock_problem(&disk, true, None).is_err());
+        assert_eq!(superblock_problem(&disk, false, None), Ok(()));
     }
 
     // Legal: a crash in the middle of a superblock write, whatever its fate.
@@ -4600,27 +5247,108 @@ mod superblock_tests {
             let token = disk.submit_sync();
             disk.complete_sync(token);
             // Number 3 goes to copy A: allowed, copy B is durable and the newest.
-            assert_eq!(superblock_write_problem(&disk, 0, 4096), Ok(()));
+            assert_eq!(superblock_write_problem(&disk, 0, 4096, None), Ok(()));
             let token = disk.submit_write(0, &sb_bytes(3)).expect("inside the file");
             disk.complete_write(token);
-            assert!(superblock_ready_problem(&disk).is_err());
+            assert!(superblock_ready_problem(&disk, None).is_err());
             let profile = CrashProfile {
                 lose_pct,
                 torn_pct,
                 holes_pct,
             };
             disk.crash(&mut Rng::new(seed as u64), &profile);
-            assert_eq!(superblock_ready_problem(&disk), Ok(()), "{profile:?}");
+            assert_eq!(superblock_ready_problem(&disk, None), Ok(()), "{profile:?}");
             // The reopened machine takes the newest valid copy and writes the next number.
             let best = pick_superblock(&disk.read(0, 4096), &disk.read(COPY_B, 4096))
                 .expect("a valid copy");
             let next = superblock_offset(best.sb_seq + 1);
             assert_eq!(
-                superblock_write_problem(&disk, next, 4096),
+                superblock_write_problem(&disk, next, 4096, None),
                 Ok(()),
                 "{profile:?}"
             );
         }
+    }
+
+    /// A disk with superblock number 5 in copy A and 6 in copy B, both durable.
+    fn two_copies() -> SimDisk {
+        let mut disk = SimDisk::new(SEG_BASE);
+        for (at, seq) in [(0, 5), (COPY_B, 6)] {
+            let token = disk
+                .submit_write(at, &sb_bytes(seq))
+                .expect("inside the file");
+            disk.complete_write(token);
+        }
+        let token = disk.submit_sync();
+        disk.complete_sync(token);
+        disk
+    }
+
+    // The lost copy is injected also in a scenario with no other read fault, and for
+    // every read that covers a byte of it.
+    #[test]
+    fn the_unreadable_copy_fails_without_other_read_faults() {
+        let mut r = toy_runner(&sc(), SEED);
+        assert!(!r.sc.injects_read_faults());
+        r.sb_unreadable = Some(1);
+        assert_eq!(r.read_fate(COPY_B, 4096), ReadFault::Err);
+        assert_eq!(r.read_fate(0, 8192), ReadFault::Err);
+        assert_eq!(r.read_fate(0, 4096), ReadFault::None);
+    }
+
+    // Only the comparison with the unreadable copy's number is dropped for its repair.
+    #[test]
+    fn a_repair_keeps_the_rest_of_the_write_check() {
+        let mut disk = two_copies();
+        let lost = Some(1);
+        assert_eq!(superblock_write_problem(&disk, COPY_B, 4096, lost), Ok(()));
+        assert!(superblock_write_problem(&disk, COPY_B, 4096, None).is_err());
+        assert!(superblock_write_problem(&disk, 0, 8192, Some(0)).is_err());
+        // The other copy is not durable.
+        disk.submit_write(0, &sb_bytes(7)).expect("inside the file");
+        assert!(superblock_write_problem(&disk, COPY_B, 4096, lost).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_copy_does_not_count_as_valid() {
+        let mut disk = two_copies();
+        // Over the only readable copy, which is older than the unreadable one.
+        assert_eq!(superblock_write_problem(&disk, 0, 4096, None), Ok(()));
+        assert!(superblock_write_problem(&disk, 0, 4096, Some(1)).is_err());
+        assert!(superblock_ready_problem(&disk, Some(1)).is_err());
+        disk.submit_write(0, &sb_bytes(7)).expect("inside the file");
+        assert_eq!(superblock_problem(&disk, true, None), Ok(()));
+        assert!(superblock_problem(&disk, true, Some(1)).is_err());
+    }
+
+    #[test]
+    fn a_checkpoint_in_effect_wants_both_copies_to_name_it() {
+        let mut disk = two_copies();
+        let named = durable_copy(&disk, 0).expect("copy A");
+        let (first, lsn) = (named.ckpt_first_seg.map(|s| s.0), named.ckpt_lsn);
+        assert_eq!(superblock_effect_problem(&disk, first, lsn), Ok(()));
+        // One copy still names the checkpoint before.
+        assert!(superblock_effect_problem(&disk, first, lsn + 1).is_err());
+        let mut newer = named.clone();
+        newer.ckpt_lsn += 1;
+        newer.sb_seq += 2;
+        let mut bytes = [0; SB_SIZE as usize];
+        encode_superblock(&newer, &mut bytes);
+        let at = superblock_offset(newer.sb_seq);
+        let token = disk.submit_write(at, &bytes).expect("inside the file");
+        disk.complete_write(token);
+        let token = disk.submit_sync();
+        disk.complete_sync(token);
+        let e = superblock_effect_problem(&disk, first, lsn + 1).expect_err("one copy");
+        assert!(e.contains("names"), "{e}");
+    }
+
+    #[test]
+    fn a_mirrored_store_is_ready_with_two_agreeing_copies() {
+        let mut disk = two_copies();
+        assert_eq!(superblock_mirror_problem(&disk), Ok(()));
+        disk.poke(COPY_B + 100, &[0xFF; 8]);
+        assert!(superblock_mirror_problem(&disk).is_err());
     }
 }
 
@@ -4783,9 +5511,18 @@ mod ckpt_tests {
         assert_eq!(cause, Some(WriteKind::Superblock));
         t.on_sync(IoId(5), cause);
         assert_eq!(t.point(), Some(CkptPoint::SbSyncInFlight));
+        // Its `SyncDone` emits the mirror `Write`, and that one its `Sync`.
+        t.begin_step();
+        assert_eq!(t.on_sync_done(IoId(5)), SyncEnd::Other);
+        t.on_write(D, WriteKind::Superblock, None);
+        assert_eq!(t.point(), Some(CkptPoint::SbWriteInFlight));
+        t.begin_step();
+        let cause = t.on_write_done(D);
+        t.on_sync(IoId(6), cause);
+        assert_eq!(t.point(), Some(CkptPoint::SbSyncInFlight));
         // It takes effect after two CKPT segments.
         t.begin_step();
-        assert_eq!(t.on_sync_done(IoId(5)), SyncEnd::Effect { segs: 2 });
+        assert_eq!(t.on_sync_done(IoId(6)), SyncEnd::Effect { segs: 2 });
         assert_eq!(t.point(), Some(CkptPoint::AfterEffect));
         for _ in 1..AFTER_EFFECT_STEPS {
             t.begin_step();
@@ -4962,6 +5699,11 @@ mod ckpt_tests {
         let cause = r.ck.on_write_done(A);
         r.ck.on_sync(B, cause);
         assert_eq!(r.ck.on_sync_done(B), SyncEnd::Ckpt);
+        r.ck.on_write(C, WriteKind::Superblock, None);
+        let cause = r.ck.on_write_done(C);
+        r.ck.on_sync(D, cause);
+        assert_eq!(r.ck.on_sync_done(D), SyncEnd::Other);
+        // The mirror copy (D-38).
         r.ck.on_write(C, WriteKind::Superblock, None);
         let cause = r.ck.on_write_done(C);
         r.ck.on_sync(D, cause);

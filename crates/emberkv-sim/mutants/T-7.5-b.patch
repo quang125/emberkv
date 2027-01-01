@@ -1,0 +1,15 @@
+# scenario: cleaner
+# seeds: 2000
+# expect: INV-11, INV-12, INV-1, INV-6
+diff --git a/crates/emberkv-core/src/cleaner.rs b/crates/emberkv-core/src/cleaner.rs
+index 83c5897..8177e68 100644
+--- a/crates/emberkv-core/src/cleaner.rs
++++ b/crates/emberkv-core/src/cleaner.rs
+@@ -132,7 +132,6 @@ pub fn is_candidate(meta: &SegMeta, ckpt_lsn: Lsn) -> bool {
+     matches!(meta.stream, Stream::D0 | Stream::D1 | Stream::D2)
+         && meta.state == SegState::Sealed
+         && !meta.bad
+-        && meta.last_lsn <= ckpt_lsn
+ }
+ 
+ /// Compute the cleaner score for `(rec_live, rec_total, age)`.

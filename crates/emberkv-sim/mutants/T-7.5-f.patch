@@ -1,0 +1,24 @@
+# scenario: cleaner
+# seeds: 2000
+# expect: INV-18, INV-7, INV-1
+diff --git a/crates/emberkv-core/src/ckpt.rs b/crates/emberkv-core/src/ckpt.rs
+index 33a2dd2..f36ac25 100644
+--- a/crates/emberkv-core/src/ckpt.rs
++++ b/crates/emberkv-core/src/ckpt.rs
+@@ -192,13 +192,14 @@ impl Shard {
+         // while the checkpoint runs, in step 1 too, is not returned by it.
+         run.returned = self.segs.pending_free_ids();
+         self.ckpt.run = Some(run);
+-        copies != CopiesLeft::Nothing || self.begin_ckpt_copy(now, out)
++        let _ = copies;
++        self.begin_ckpt_copy(now, out)
+     }
+ 
+     /// Goes on with step 1 after a completion of D1 or D2. When it is over, step 2
+     /// fixes `ckpt_lsn` and the replay point: commits went on in the meantime.
+     pub(crate) fn ckpt_copies_step(&mut self, now: Time, out: &mut Vec<Action>) {
+-        if !self.ckpt_at(CkptStep::Copies) || self.sync_copies(out) != CopiesLeft::Nothing {
++        if !self.ckpt_at(CkptStep::Copies) {
+             return;
+         }
+         let Some(old) = self.ckpt.run.take() else {

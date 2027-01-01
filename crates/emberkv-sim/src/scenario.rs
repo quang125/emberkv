@@ -6,7 +6,8 @@
 
 use emberkv_core::api::ShardConfig;
 use emberkv_core::consts::{
-    BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, SEG_BASE, SEG_SIZE,
+    BLOCK, CKPT_D0_BYTES, CKPT_MAX_INTERVAL_S, CKPT_PAGES_PER_TICK, RAM_SEGS_MIN_SSD, SEG_BASE,
+    SEG_SIZE,
 };
 use emberkv_core::superblock::FormatConfig;
 
@@ -19,8 +20,11 @@ use crate::workload::{COLLIDE_HASH_SEED, COLLIDE_NBUCKETS, COLLIDE_SETS, COLLIDE
 /// Mixed into the seed for the stream that decides whether a seed is wide (`CkptModes`).
 const WIDE_MIX: u64 = 0x5749_4445_4E42_4B54;
 
+/// Mixed into the seed for the stream that draws the parameters of `all`.
+const ALL_MIX: u64 = 0x414C_4C5F_5041_5241;
+
 /// Scenario used when the command line names none (`docs/sim.md` section 7).
-pub const DEFAULT_SCENARIO: &str = "ckpt";
+pub const DEFAULT_SCENARIO: &str = "all";
 
 /// The machine a scenario runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +191,22 @@ pub struct CkptModes {
     pub warm_crash_window: u32,
 }
 
+/// What a scenario does about the cleaner (`docs/stages/stage-7.md`, T-7.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweepModes {
+    /// Percent of the planned crashes that wait, up to `aim_wait` steps, for a
+    /// `SweepPoint`.
+    pub aim_pct: u8,
+    /// Most steps such a crash waits.
+    pub aim_wait: u32,
+    /// Chance, when the sweep submits the read of a segment, that the next
+    /// planned crash comes at once, before any record of it is handled.
+    pub pre_sweep: Chance,
+    /// Chance, after a step, that `rec_live` of one durable segment is set to 0
+    /// (`Machine::skew_rec_live`): the estimate may be wrong, the store may not.
+    pub skew: Chance,
+}
+
 /// A named set of parameters for the workload, the simulated disk and the
 /// injected faults.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,6 +315,9 @@ pub struct Scenario {
     pub slow_lat_min_ns: u64,
     /// Longest latency of a slow `Read`.
     pub slow_lat_max_ns: u64,
+    /// Chance, at each reopen after a completed checkpoint, that one superblock
+    /// copy is damaged or unreadable for that boot (`docs/sim.md` section 4).
+    pub sb_fault: Chance,
     /// Events fed through `handle` before one `tick` (`docs/architecture.md`
     /// section 4.3). 1 calls `tick` after every event and draws nothing from
     /// `batch_rng`; values above 1 draw each batch limit uniformly from
@@ -304,6 +327,12 @@ pub struct Scenario {
     /// `ckpt`: default checkpoint parameters, no graceful shutdown, and the runner
     /// draws no random number for them.
     pub ckpt: Option<CkptModes>,
+    /// Cleaner modes (stage 7); `None` before `cleaner`, and then the runner
+    /// draws no random number for them.
+    pub sweep: Option<SweepModes>,
+    /// Draw the parameters of each seed within the ranges of the earlier
+    /// scenarios (`all`).
+    pub vary: bool,
 }
 
 impl Scenario {
@@ -338,13 +367,17 @@ impl Scenario {
         })
     }
 
-    /// The scenario as one seed runs it. With `ckpt` set, `wide_pct` percent of the
-    /// seeds (drawn from a stream of their own, so that no other stream depends on it)
+    /// The scenario as one seed runs it. With `vary` set, the parameters are drawn
+    /// first (`draw_parameters`). With `ckpt` set, `wide_pct` percent of the seeds
+    /// (drawn from a stream of their own, so that no other stream depends on it)
     /// have `wide_nbuckets` buckets instead of the scenario's; any other scenario is
     /// returned as it is.
     pub fn for_seed(&self, seed: u64) -> Scenario {
         let mut sc = self.clone();
-        let Some(c) = self.ckpt else {
+        if sc.vary {
+            sc.draw_parameters(seed);
+        }
+        let Some(c) = sc.ckpt else {
             return sc;
         };
         if !Rng::new(seed ^ WIDE_MIX).chance(u32::from(c.wide_pct), 100) {
@@ -356,7 +389,106 @@ impl Scenario {
                 *nbuckets = c.wide_nbuckets;
             }
         }
+        // The colliding keys are made for the scenario's own bucket count.
+        if self.vary {
+            sc.collide_tags = false;
+        }
         sc
+    }
+
+    /// The parameters of a seed of `all`, each within the range the earlier
+    /// scenarios use, from a stream of their own. Clears `vary`: the values drawn
+    /// do not depend on the ones replaced, so drawing again changes nothing.
+    fn draw_parameters(&mut self, seed: u64) {
+        let r = &mut Rng::new(seed ^ ALL_MIX);
+        self.vary = false;
+
+        let ram_segs = draw(r, RAM_SEGS_MIN_SSD, 48);
+        let ssd_segs = [64, 128, 256][draw(r, 0, 2) as usize];
+        self.machine = MachineKind::ShardFile {
+            ram_segs,
+            nbuckets: COLLIDE_NBUCKETS,
+            ssd_segs,
+        };
+        self.disk_bytes = SEG_BASE + u64::from(ssd_segs) * u64::from(SEG_SIZE);
+        self.steps = draw(r, 6, 12) * 10_000;
+
+        self.durable_pct = draw(r, 3, 90) as u8;
+        self.get_pct = draw(r, 20, 60) as u8;
+        self.delete_pct = draw(r, 4, 10) as u8;
+        self.put_pct = draw(r, 25, 98 - u32::from(self.get_pct + self.delete_pct)) as u8;
+        let keys = draw(r, 1024, COLD_READ_KEYS_MAX);
+        self.keys_per_class = keys - COLLIDE_KEYS_PER_CLASS;
+        self.keys_min = self.keys_per_class;
+        self.value_min = draw(r, 2 * 1024, 6000);
+
+        self.ttl_pct = draw(r, 10, 90) as u8;
+        self.ttl_spread = r.chance(1, 2);
+        (self.ttl_max_s, self.clock_jump_max_s) = if self.ttl_spread {
+            (172_800, 3_600)
+        } else {
+            (60, 90)
+        };
+        self.clock_jump = Chance {
+            num: 1,
+            den: draw(r, 1_000, 5_000),
+        };
+        self.close_conn = Chance {
+            num: 1,
+            den: if r.chance(1, 2) { 50 } else { 2_000 },
+        };
+
+        // One seed in eight is a burst: batches of events before a `tick`.
+        if r.chance(1, 8) {
+            self.batch_max = BURST_BATCH_MAX;
+            (self.gap_min_ns, self.gap_max_ns) = (0, 500);
+            (self.io_lat_min_ns, self.io_lat_max_ns) = (100_000, 400_000);
+        } else {
+            self.batch_max = 1;
+            (self.gap_min_ns, self.gap_max_ns) = (0, if r.chance(1, 2) { 40_000 } else { 200_000 });
+            (self.io_lat_min_ns, self.io_lat_max_ns) =
+                (10_000, if r.chance(2, 3) { 90_000 } else { 6_000_000 });
+        }
+
+        // A slow read is slower than any ordinary one.
+        if self.slow_lat_min_ns <= self.io_lat_max_ns {
+            self.slow_lat_min_ns = self.io_lat_max_ns + 1_000_000;
+            self.slow_lat_max_ns = self.io_lat_max_ns + 5_000_000;
+        }
+
+        if !r.chance(3, 4) {
+            self.read_flip = Chance::NEVER;
+            self.read_err = Chance::NEVER;
+        }
+
+        let keys_min = keys.min(HOT_KEYS_MIN);
+        let (recent, head_pct) = (draw(r, 400, 3000), if r.chance(1, 2) { 10 } else { 0 });
+        self.hot = r.chance(1, 2).then_some(HotMode {
+            seed_pct: 100,
+            keys_min,
+            recent,
+            recent_pct: 80,
+            head_pct,
+            head_keys: 250,
+            clock_jump: Chance {
+                num: 1,
+                den: HOT_JUMP_EVERY,
+            },
+            clock_jump_max_s: HOT_JUMP_MAX_S,
+        });
+
+        if let Some(d) = &mut self.durable {
+            d.crashes_max = draw(r, d.crashes_min, 6);
+            d.small_ssd_pct = 10;
+            d.small_ssd_segs = CACHE_SSD_SMALL_SSD_SEGS;
+            d.heavy_pct = 10;
+            d.heavy_durable_pct = 90;
+        }
+        if let Some(c) = &mut self.ckpt {
+            c.d0_bytes = u64::from(draw(r, 1, 16)) * u64::from(SEG_SIZE);
+            c.pages_per_tick = draw(r, 1, CKPT_PAGES_PER_TICK);
+            c.shutdowns_max = draw(r, c.shutdowns_min, 2);
+        }
     }
 
     /// What `format` needs to create the store of a scenario with a file; `None`
@@ -451,6 +583,7 @@ fn toy() -> Scenario {
         hot: None,
         durable: None,
         trim_noop: Chance::NEVER,
+        sb_fault: Chance::NEVER,
         read_flip: Chance::NEVER,
         read_err: Chance::NEVER,
         read_slow: Chance::NEVER,
@@ -458,6 +591,8 @@ fn toy() -> Scenario {
         slow_lat_max_ns: 0,
         batch_max: 1,
         ckpt: None,
+        sweep: None,
+        vary: false,
     }
 }
 
@@ -584,6 +719,7 @@ fn cache_ram() -> Scenario {
         }),
         durable: None,
         trim_noop: Chance::NEVER,
+        sb_fault: Chance::NEVER,
         read_flip: Chance::NEVER,
         read_err: Chance::NEVER,
         read_slow: Chance::NEVER,
@@ -591,6 +727,8 @@ fn cache_ram() -> Scenario {
         slow_lat_max_ns: 0,
         batch_max: 1,
         ckpt: None,
+        sweep: None,
+        vary: false,
     }
 }
 
@@ -945,6 +1083,7 @@ fn ckpt() -> Scenario {
     let base = cache_ssd();
     Scenario {
         name: "ckpt",
+        sb_fault: Chance { num: 1, den: 4 },
         steps: 100_000,
         keys_min: 8192,
         keys_per_class: 8192,
@@ -994,6 +1133,102 @@ fn ckpt() -> Scenario {
     }
 }
 
+/// Segments of the file of `cleaner`.
+const CLEANER_SSD_SEGS: u32 = 64;
+/// Keys of a class in `cleaner`, collision table included: with values of about
+/// 4.7 KiB some 35 MiB of the durable class live, more than the 32 MiB of RAM
+/// and most of what the SSD holds for durable records.
+const CLEANER_KEYS: u32 = 9000;
+
+/// Continuous sweeping under crashes (T-7.5): 64 SSD segments, `ram_segs = 32`,
+/// mostly overwrites of the durable class with values mostly of 2 to 8 KiB, about
+/// four times the file written by the durable class, slow reads, bit flips and
+/// read errors, checkpoints every 4 MiB of D0, 2 to 6 crashes aimed at the
+/// steps of the sweep and of the checkpoint, and `rec_live` forced wrong.
+fn cleaner() -> Scenario {
+    Scenario {
+        name: "cleaner",
+        sb_fault: Chance { num: 1, den: 4 },
+        steps: 120_000,
+        check_every: 2048,
+        check_full_every: 32_768,
+        durable_pct: 90,
+        get_pct: 35,
+        put_pct: 55,
+        delete_pct: 8,
+        keys_min: CLEANER_KEYS - COLLIDE_KEYS_PER_CLASS,
+        keys_per_class: CLEANER_KEYS - COLLIDE_KEYS_PER_CLASS,
+        ttl_pct: 10,
+        clock_jump: Chance { num: 1, den: 4_000 },
+        clock_jump_max_s: 30,
+        disk_bytes: SEG_BASE + u64::from(CLEANER_SSD_SEGS) * u64::from(SEG_SIZE),
+        machine: MachineKind::ShardFile {
+            ram_segs: RAM_SEGS_MIN_SSD,
+            nbuckets: COLLIDE_NBUCKETS,
+            ssd_segs: CLEANER_SSD_SEGS,
+        },
+        durable: Some(DurableModes {
+            crashes_min: 2,
+            crashes_max: 6,
+            straddle: Chance { num: 1, den: 4 },
+            straddle_max: 1,
+            double: Chance { num: 1, den: 2 },
+            small_ssd_pct: 0,
+            heavy_pct: 0,
+            ..durable_basic()
+                .durable
+                .expect("durable-basic has the durable modes")
+        }),
+        read_flip: Chance { num: 1, den: 20 },
+        read_err: Chance { num: 1, den: 40 },
+        read_slow: Chance { num: 1, den: 20 },
+        slow_lat_min_ns: 1_000_000,
+        slow_lat_max_ns: 5_000_000,
+        ckpt: Some(CkptModes {
+            d0_bytes: 4 * u64::from(SEG_SIZE),
+            max_interval_s: 1,
+            pages_per_tick: 1,
+            wide_pct: 0,
+            wide_nbuckets: COLLIDE_NBUCKETS,
+            aim_pct: 25,
+            aim_wait: 4_000,
+            shutdowns_min: 0,
+            shutdowns_max: 1,
+            shutdown_crash_pct: 25,
+            warm_crash_pct: 25,
+            warm_crash_window: 40,
+        }),
+        sweep: Some(SweepModes {
+            aim_pct: 70,
+            aim_wait: 20_000,
+            pre_sweep: Chance { num: 1, den: 40 },
+            skew: Chance { num: 1, den: 2_000 },
+        }),
+        ..durable_basic()
+    }
+}
+
+/// Every fault and every feature at once (T-7.5): `cleaner` with both classes,
+/// and the parameters of each seed drawn by `Scenario::draw_parameters`.
+fn all() -> Scenario {
+    let base = cleaner();
+    Scenario {
+        name: "all",
+        vary: true,
+        ckpt: base.ckpt.map(|c| CkptModes {
+            wide_pct: 20,
+            wide_nbuckets: 16_384,
+            ..c
+        }),
+        ..base
+    }
+}
+
+/// A uniform draw from `lo..=hi`; `lo` when the range is empty.
+fn draw(rng: &mut Rng, lo: u32, hi: u32) -> u32 {
+    lo + rng.below(u64::from(hi.saturating_sub(lo)) + 1) as u32
+}
+
 /// Every scenario, in the order `scenario_names` lists them.
 const SCENARIOS: &[fn() -> Scenario] = &[
     toy,
@@ -1009,6 +1244,8 @@ const SCENARIOS: &[fn() -> Scenario] = &[
     burst_fast,
     cache_ssd,
     ckpt,
+    cleaner,
+    all,
 ];
 
 /// The scenario called `name`, if there is one.
@@ -1029,7 +1266,7 @@ mod tests {
     // Acceptance 8.
     #[test]
     fn lookup_by_name() {
-        assert_eq!(DEFAULT_SCENARIO, "ckpt");
+        assert_eq!(DEFAULT_SCENARIO, "all");
         let toy = scenario("toy").expect("toy exists");
         assert_eq!(toy.name, "toy");
         assert_eq!(scenario("khong-co"), None);
@@ -1052,6 +1289,8 @@ mod tests {
                 "burst-fast",
                 "cache-ssd",
                 "ckpt",
+                "cleaner",
+                "all",
             ]
         );
     }
@@ -1232,6 +1471,7 @@ mod tests {
         assert!(h.clock_jump_max_s > 0 && h.clock_jump_max_s < s.ttl_max_s);
         // Only the scenarios with the mode have it: `cache-ram`, `cold-read`, `burst`, `burst-fast`, and `cache-ssd`.
         for name in scenario_names() {
+            // `all` draws its mode per seed.
             if !["cache-ram", "cold-read", "burst", "burst-fast", "cache-ssd"].contains(&name) {
                 assert_eq!(scenario(name).expect("exists").hot, None, "{name}");
             }
@@ -1302,6 +1542,8 @@ mod tests {
                 "burst-fast",
                 "cache-ssd",
                 "ckpt",
+                "cleaner",
+                "all",
             ]
             .contains(&name)
             {
@@ -1362,7 +1604,7 @@ mod tests {
         assert!(s.checks_durable_puts());
         // Every other scenario without read faults injects none and has no slow read.
         for name in scenario_names() {
-            if !["cold-read", "cache-ssd", "ckpt"].contains(&name) {
+            if !["cold-read", "cache-ssd", "ckpt", "cleaner", "all"].contains(&name) {
                 let o = scenario(name).expect("exists");
                 assert!(!o.injects_read_faults(), "{name}");
                 assert_eq!(o.read_slow, Chance::NEVER, "{name}");
@@ -1499,6 +1741,73 @@ mod tests {
                 ["cache-ssd", "ckpt"].contains(&name),
                 "{name}"
             );
+        }
+    }
+
+    // T-7.5, acceptance 1: `cleaner`.
+    #[test]
+    fn cleaner_parameters() {
+        let s = scenario("cleaner").expect("cleaner exists");
+        assert_eq!(
+            s.machine,
+            MachineKind::ShardFile {
+                ram_segs: 32,
+                nbuckets: 64,
+                ssd_segs: 64
+            }
+        );
+        assert!(s.durable_pct >= 80 && s.put_pct > s.get_pct);
+        assert_eq!((s.value_min, s.value_max), (2 * 1024, 8 * 1024));
+        assert!(s.injects_read_faults() && s.read_slow.num > 0);
+        // The data does not fit in RAM.
+        let live = u64::from(s.keys_min) * u64::from(s.value_min + s.value_max) / 2;
+        assert!(live > 32 * u64::from(SEG_SIZE));
+        let sw = s.sweep.expect("the sweep modes");
+        assert!(sw.aim_pct > 0 && sw.pre_sweep.num > 0 && sw.skew.num > 0);
+        assert!(s.ckpt.is_some() && s.checks_durable_puts());
+        for name in scenario_names() {
+            if !["cleaner", "all"].contains(&name) {
+                assert_eq!(scenario(name).expect("exists").sweep, None, "{name}");
+            }
+        }
+    }
+
+    // T-7.5, acceptance 2: `all` draws its parameters by seed.
+    #[test]
+    fn all_draws_its_parameters_by_seed() {
+        let all = scenario("all").expect("all exists");
+        let mut ssd = std::collections::BTreeSet::new();
+        let (mut burst, mut hot, mut faults, mut wide) = (0, 0, 0, 0);
+        for seed in 0..1000 {
+            let s = all.for_seed(seed);
+            assert_eq!(s, all.for_seed(seed), "seed {seed}");
+            assert_eq!(s.for_seed(seed), s, "seed {seed}");
+            let MachineKind::ShardFile {
+                ram_segs,
+                nbuckets,
+                ssd_segs,
+            } = s.machine
+            else {
+                panic!("seed {seed}: no file");
+            };
+            assert!(ram_segs >= RAM_SEGS_MIN_SSD, "seed {seed}");
+            assert_eq!(
+                s.disk_bytes,
+                SEG_BASE + u64::from(ssd_segs) * u64::from(SEG_SIZE)
+            );
+            assert!(u32::from(s.get_pct + s.put_pct + s.delete_pct) <= 100);
+            assert!(s.keys_min <= s.keys_per_class);
+            assert!(s.value_min <= s.value_max);
+            assert!(s.sweep.is_some() && s.ckpt.is_some() && s.durable.is_some());
+            ssd.insert(ssd_segs);
+            burst += u32::from(s.batch_max > 1);
+            hot += u32::from(s.hot.is_some());
+            faults += u32::from(s.injects_read_faults());
+            wide += u32::from(nbuckets != COLLIDE_NBUCKETS);
+        }
+        assert_eq!(ssd.into_iter().collect::<Vec<_>>(), [64, 128, 256]);
+        for (n, of) in [(burst, 125), (hot, 500), (faults, 750), (wide, 200)] {
+            assert!(n.abs_diff(of) < 80, "{n} of 1000, about {of} expected");
         }
     }
 

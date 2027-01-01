@@ -45,12 +45,14 @@ use std::sync::mpsc;
 use std::sync::Once;
 use std::time::Instant;
 
-use emberkv_core::api::{Action, DiskView, Event, Machine, Phase};
+use emberkv_core::api::{Action, CleanView, DiskView, Event, Machine, Phase};
 use emberkv_core::shard::Shard;
 use emberkv_core::types::Time;
 
 use crate::model::Violation;
-use crate::runner::{check_seed, run_seed, Failure, RunCounts, Runner, PANIC};
+use crate::runner::{
+    check_seed, run_seed, Failure, RunCounts, Runner, SweepHits, SweepPoint, PANIC, SWEEP_HITS_LEN,
+};
 use crate::scenario::{scenario, scenario_names, Scenario, DEFAULT_SCENARIO};
 use crate::toy::{ToyConfig, ToyStore};
 
@@ -531,6 +533,34 @@ fn counts_line(counts: RunCounts) -> String {
     )
 }
 
+/// Where the crashes of a scenario with a sweep struck, printed before the
+/// durable PUT counts: a point never reached shows as 0.
+fn sweep_line(hits: SweepHits) -> String {
+    let mut line = format!(
+        "sweep: seeds {}, segments swept {}, returned {}, durable puts ERR_FULL {}, \
+         rec_live forced {}, crashes aimed {} \
+         (missed {}), forced before a sweep {}; reached/crashed",
+        hits.seeds,
+        hits.swept,
+        hits.returned,
+        hits.full_puts,
+        hits.skews,
+        hits.aimed,
+        hits.missed,
+        hits.forced
+    );
+    for point in SweepPoint::ALL {
+        let i = point.index();
+        line.push_str(&format!(
+            " {}={}/{}",
+            point.name(),
+            hits.reached[i],
+            hits.crashed[i]
+        ));
+    }
+    line
+}
+
 fn finish(out: &mut dyn Write, count: u64, result: Result<RunCounts, Failure>) -> io::Result<i32> {
     finish_lines(out, count, result.map_err(|f| report_lines(&f)))
 }
@@ -543,6 +573,9 @@ fn finish_lines(
 ) -> io::Result<i32> {
     match result {
         Ok(counts) => {
+            if counts.sweep.seeds > 0 {
+                writeln!(out, "{}", sweep_line(counts.sweep))?;
+            }
             writeln!(out, "{}", counts_line(counts))?;
             writeln!(out, "PASS {count}")?;
             Ok(EXIT_PASS)
@@ -691,11 +724,20 @@ fn run_worker(
     let mut seed = first;
     while seed < end {
         match one(seed, seed < check_end) {
-            Ok(c) => writeln!(
-                out,
-                "ok {seed} {} {}",
-                c.durable_puts_ok, c.durable_puts_ok_after_reopen
-            )?,
+            Ok(c) => {
+                write!(
+                    out,
+                    "ok {seed} {} {}",
+                    c.durable_puts_ok, c.durable_puts_ok_after_reopen
+                )?;
+                if c.sweep != SweepHits::default() {
+                    write!(out, " sweep")?;
+                    for n in c.sweep.to_list() {
+                        write!(out, " {n}")?;
+                    }
+                }
+                writeln!(out)?;
+            }
             Err(f) => {
                 let lines = report_lines(&f);
                 writeln!(out, "fail {seed} {}", lines.len())?;
@@ -727,6 +769,8 @@ enum Msg {
 }
 
 /// Header line a worker writes for one seed.
+// One value per seed, read and dropped at once: its size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerLine {
     Ok(u64, RunCounts),
@@ -744,11 +788,23 @@ fn parse_worker_line(line: &str) -> Option<WorkerLine> {
         "ok" => {
             let durable_puts_ok = fields.next()?.parse::<u64>().ok()?;
             let durable_puts_ok_after_reopen = fields.next()?.parse::<u64>().ok()?;
+            let sweep = match fields.next() {
+                None => SweepHits::default(),
+                Some("sweep") => {
+                    let mut list = [0; SWEEP_HITS_LEN];
+                    for n in &mut list {
+                        *n = fields.next()?.parse::<u64>().ok()?;
+                    }
+                    SweepHits::from_list(list)
+                }
+                Some(_) => return None,
+            };
             WorkerLine::Ok(
                 seed,
                 RunCounts {
                     durable_puts_ok,
                     durable_puts_ok_after_reopen,
+                    sweep,
                 },
             )
         }
@@ -1172,6 +1228,28 @@ impl<M: Machine> Machine for PanicGuard<M> {
         }
     }
 
+    fn clean_view(&self) -> CleanView {
+        self.inner
+            .as_ref()
+            .filter(|_| !self.dead.get())
+            .map_or_else(CleanView::default, Machine::clean_view)
+    }
+
+    fn check_key_locks(&self) -> Result<(), String> {
+        self.inner
+            .as_ref()
+            .filter(|_| !self.dead.get())
+            .map_or(Ok(()), |m| m.check_key_locks())
+    }
+
+    fn skew_rec_live(&mut self, draw: u64) -> bool {
+        self.live().is_some_and(|m| m.skew_rec_live(draw))
+    }
+
+    fn mirrors_superblock(&self) -> bool {
+        self.inner.as_ref().is_some_and(M::mirrors_superblock)
+    }
+
     fn phase(&self) -> Phase {
         let Some(m) = self.inner.as_ref().filter(|_| !self.dead.get()) else {
             return Phase::Stopped;
@@ -1375,6 +1453,7 @@ mod tests {
             Ok(RunCounts {
                 durable_puts_ok: 2,
                 durable_puts_ok_after_reopen: 1,
+                ..RunCounts::default()
             })
         })
         .expect("io");
@@ -1383,6 +1462,7 @@ mod tests {
             Ok(RunCounts {
                 durable_puts_ok: 2 * 2003,
                 durable_puts_ok_after_reopen: 2003,
+                ..RunCounts::default()
             })
         );
         let expect: Vec<(u64, bool)> = (first..end).map(|s| (s, s < first + 1000)).collect();
@@ -1430,6 +1510,7 @@ mod tests {
                 Ok(RunCounts {
                     durable_puts_ok: s * 10,
                     durable_puts_ok_after_reopen: s,
+                    ..RunCounts::default()
                 })
             }
         })
@@ -1457,6 +1538,7 @@ mod tests {
         let c = |s: u64| RunCounts {
             durable_puts_ok: s * 10,
             durable_puts_ok_after_reopen: s,
+            ..RunCounts::default()
         };
         assert_eq!(
             msgs,
@@ -1474,6 +1556,7 @@ mod tests {
             Ok(RunCounts {
                 durable_puts_ok: s,
                 durable_puts_ok_after_reopen: 0,
+                ..RunCounts::default()
             })
         })
         .expect("io");
@@ -1493,6 +1576,7 @@ mod tests {
                 RunCounts {
                     durable_puts_ok: 34,
                     durable_puts_ok_after_reopen: 5,
+                    ..RunCounts::default()
                 }
             ))
         );
@@ -1554,10 +1638,12 @@ mod tests {
             run_list(&runs, |_, seed| Ok(RunCounts {
                 durable_puts_ok: seed,
                 durable_puts_ok_after_reopen: 1,
+                ..RunCounts::default()
             })),
             Ok(RunCounts {
                 durable_puts_ok: 18,
                 durable_puts_ok_after_reopen: 5,
+                ..RunCounts::default()
             })
         );
     }
@@ -1807,7 +1893,11 @@ mod tests {
     #[test]
     fn run_with_seed_passes_and_fails() {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run_with(&args("--seed 3 --steps 300"), &mut out, &mut err);
+        let code = run_with(
+            &args("--seed 3 --steps 300 --scenario ckpt"),
+            &mut out,
+            &mut err,
+        );
         assert_eq!(code, EXIT_PASS);
         let text = String::from_utf8(out).expect("utf-8");
         let lines: Vec<&str> = text.lines().collect();
@@ -1880,7 +1970,7 @@ mod tests {
     /// Short version of the default scenario that still sends durable PUTs and reopens
     /// the machine, so 100 seeds run quickly with the real shard.
     fn short_durable_sc() -> Scenario {
-        let mut sc = default_scenario();
+        let mut sc = scenario("ckpt").expect("exists");
         sc.steps = 600;
         sc.check_every = 64;
         // Few keys: after a crash every key is read once before the commands go on.

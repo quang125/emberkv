@@ -1,7 +1,6 @@
 //! Background work in `tick` (`docs/architecture.md` section 15).
 //!
-//! Each tick runs the jobs in a fixed order, each with its own budget. Up to
-//! stage 6 there are steps 1, 2, 3, 4 and 6:
+//! Each tick runs the jobs in a fixed order, each with its own budget:
 //!
 //! 1. the D0 commit: start one if none is in flight and records are waiting;
 //! 2. eviction from RAM while free RAM segments are below `RAM_FREE_MIN`, at
@@ -10,6 +9,8 @@
 //! 3. expiry of whole cache segments, at most `TICK_BUDGET` records;
 //! 4. one step of the checkpoint: it copies at most `ckpt_pages_per_tick` main
 //!    index pages (`ckpt`);
+//! 5. one sweeping step of the cleaner, at most `TICK_BUDGET` records
+//!    (`cleaner`);
 //! 6. `WakeAt` after `TICK_WAKE_NS` while background work is unfinished.
 //!
 //! The order and the budgets are part of the deterministic behaviour.
@@ -33,12 +34,16 @@ impl Shard {
         }
         // Step 4: the checkpoint (section 12).
         self.ckpt_tick(now, out);
+        // Step 5: one sweeping step of the cleaner (section 14).
+        self.clean_tick(TICK_BUDGET, now, out);
     }
 
     /// Step 6 runs after the drain transition, which can start a fresh
     /// checkpoint without submitting I/O.
     pub(crate) fn wake_background(&self, now: Time, out: &mut Vec<Action>) {
         let pending = self.ckpt_pending()
+            || self.cleaner_pending()
+            || self.ckpt_space_pending()
             || (!self.cache_is_quiet()
                 && (self.eviction_pending() || self.cache_reclaim_pending()));
         if self.phase != Phase::Stopped && pending {

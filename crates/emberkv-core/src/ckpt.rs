@@ -5,14 +5,17 @@
 //! | Step | In flight | Leaves the step by |
 //! |---|---|---|
 //! | idle (`run` is `None`) | nothing | a trigger in `ckpt_tick` |
+//! | `Copies` | `Write`s of D1 and D2, then their `Sync` | its `SyncDone`; not entered when D1 and D2 are synced |
 //! | `Fill` | nothing | the open CKPT segment is full, or holds the end entry |
 //! | `Wait` | one CKPT `Write` | its `WriteDone`; back to `Fill` on the next segment |
 //! | `LastWrite` | the last CKPT `Write` | its `WriteDone`, which emits the CKPT `Sync` |
 //! | `Sync` | the CKPT `Sync` | its `SyncDone`, which emits the superblock `Write` |
 //! | `SbWrite` | the superblock `Write` | its `WriteDone`, which emits the superblock `Sync` |
-//! | `SbSync` | the superblock `Sync` | its `SyncDone`: the checkpoint takes effect |
+//! | `SbSync` | the superblock `Sync` | its `SyncDone`, which emits the mirror `Write` |
+//! | `MirrorWrite` | the same superblock over the other copy (D-38) | its `WriteDone`, which emits the mirror `Sync` |
+//! | `MirrorSync` | the mirror `Sync` | its `SyncDone`: the checkpoint takes effect |
 //!
-//! At most one I/O of the checkpoint is in flight. Until the last `SyncDone`
+//! After `Copies`, at most one I/O of the checkpoint is in flight. Until the last `SyncDone`
 //! nothing of the checkpoint in effect changes: its segments stay in use and the
 //! superblock on disk points at them (INV-19). A `Sync` covers only the writes
 //! that were complete when it was emitted (section 4.1), so each `Sync` waits for
@@ -39,6 +42,7 @@ use crate::ckpt_format::{
     CkptState, SegEntry,
 };
 use crate::consts::{SB_SIZE, SEG_HDR, SEG_SIZE, SLOTS_PER_BUCKET};
+use crate::dstream::CopiesLeft;
 use crate::index::{slot_word, word_slot, PAGE_WORDS};
 use crate::io::IoPurpose;
 use crate::segtab::{ssd_offset, SegImage, SegTab};
@@ -57,12 +61,15 @@ const _: () = assert!(PAGE_WORDS.is_multiple_of(BUCKET_WORDS));
 /// Where the checkpoint being written stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CkptStep {
+    Copies,
     Fill,
     Wait,
     LastWrite,
     Sync,
     SbWrite,
     SbSync,
+    MirrorWrite,
+    MirrorSync,
 }
 
 /// The checkpoint being written.
@@ -71,8 +78,8 @@ pub(crate) struct CkptRun {
     pub(crate) step: CkptStep,
     /// The one of a clean shutdown: `clean = 1`, `has_cache = 1`.
     pub(crate) clean: bool,
-    /// Fixed at the start: `ckpt_lsn`, `replay_*`, `epoch`. The rest is set when
-    /// the entry is written.
+    /// Fixed at the end of step `Copies`: `ckpt_lsn`, `replay_*`, `epoch`. The rest is
+    /// set when the entry is written.
     state: CkptState,
     /// Next main page to export; `main_pages()` when all are.
     next_page: u32,
@@ -82,10 +89,21 @@ pub(crate) struct CkptRun {
     staged: VecDeque<Vec<u8>>,
     /// Segments taken so far, in chain order; the last one may still be `Reserved`.
     pub(crate) segs: Vec<SegId>,
-    /// `Checkpointer::d0_bytes` when it started.
+    /// The returned set (section 12.3, step 3): the segments that were
+    /// `PendingFree` when this checkpoint started. Free once it takes effect,
+    /// and not written in its table.
+    pub(crate) returned: Vec<SegId>,
+    /// `Checkpointer::d0_bytes` when `ckpt_lsn` was fixed.
     d0_bytes_at_start: u64,
     /// The superblock that points at this checkpoint, from step `SbWrite` on.
     new_sb: Option<Superblock>,
+}
+
+impl CkptRun {
+    /// The segment a recovery from this checkpoint starts to replay in.
+    pub(crate) fn replay_seg(&self) -> SegId {
+        self.state.replay_seg
+    }
 }
 
 /// The checkpoint in effect and the one being written.
@@ -100,6 +118,9 @@ pub(crate) struct Checkpointer {
     pub(crate) last_ns: u64,
     /// After a cancel: the number of free segments it left.
     retry_above: Option<u32>,
+    /// "The cleaner cannot make progress" of section 12.1: its latest attempt
+    /// found nothing to sweep, or had to stop for lack of a segment.
+    pub(crate) cleaner_stuck: bool,
 }
 
 impl Shard {
@@ -121,23 +142,45 @@ impl Shard {
         self.ckpt.run.as_ref().is_some_and(|run| run.step == step)
     }
 
-    /// The first two conditions of section 12.1. Both need bytes in D0, so a shard
-    /// with cache commands only never gets here. After a cancel, a new attempt
-    /// must have a chance: more free segments than the last one left, or as many
-    /// as a checkpoint needs.
+    /// The conditions of section 12.1 but the clean shutdown. After a cancel, a
+    /// new attempt must have a chance (`ckpt_may_retry`).
     fn ckpt_due(&mut self, now: Time) -> bool {
-        if self.phase != Phase::Ready || self.ckpt.d0_bytes == 0 {
+        if self.phase != Phase::Ready {
+            return false;
+        }
+        // For `N`, and with it the levels of condition 4.
+        self.note_index_size();
+        (self.ckpt_periodic_due(now) || self.ckpt_space_short()) && self.ckpt_may_retry()
+    }
+
+    /// True when taking a checkpoint now would record a D1/D2 copy segment that
+    /// the one in effect does not have, while `ssd_free <= RESERVE_CKPT` and no `PendingFree`
+    /// segment would be returned: on reopen, the store would be left with no
+    /// free segment above `RESERVE_CKPT` for the cleaner.
+    pub(crate) fn ckpt_would_wedge_cleaner(&self) -> bool {
+        self.segs.ssd_free() <= self.segs.reserve_ckpt()
+            && self.segs.pending_free_count() == 0
+            && self.copies.has_unrecorded()
+    }
+
+    /// The first two conditions. Both need bytes in D0, so a shard with cache
+    /// commands only never gets here.
+    fn ckpt_periodic_due(&self, now: Time) -> bool {
+        if self.ckpt_would_wedge_cleaner() {
             return false;
         }
         let elapsed = now.mono_ns.saturating_sub(self.ckpt.last_ns);
         let interval = u64::from(self.cfg.ckpt_max_interval_s) * NS_PER_S;
-        if self.ckpt.d0_bytes < self.cfg.ckpt_d0_bytes && elapsed < interval {
-            return false;
-        }
+        self.ckpt.d0_bytes > 0
+            && (self.ckpt.d0_bytes >= self.cfg.ckpt_d0_bytes || elapsed >= interval)
+    }
+
+    /// True unless the last checkpoint was cancelled and no more segments are
+    /// free than it left, nor as many as a checkpoint needs.
+    pub(crate) fn ckpt_may_retry(&self) -> bool {
         let Some(left) = self.ckpt.retry_above else {
             return true;
         };
-        self.note_index_size();
         let free = self.segs.ssd_free();
         free > left || free >= self.segs.ckpt_segs_needed()
     }
@@ -148,22 +191,68 @@ impl Shard {
             .set_index_size(self.index.main_pages(), self.index.overflow_slots());
     }
 
-    /// Starts a checkpoint (section 12.3, step 2); false (and counted as
-    /// cancelled) when no segment can be had.
+    /// Starts a checkpoint (section 12.3, step 1), and goes on to step 2 at once when
+    /// everything in D1 and D2 is synced. False (and counted as cancelled) when no
+    /// segment can be had.
     pub(crate) fn start_ckpt(&mut self, clean: bool, now: Time, out: &mut Vec<Action>) -> bool {
         debug_assert!(self.ckpt.run.is_none(), "one checkpoint at a time");
         self.note_index_size();
         self.ckpt.retry_above = None;
+        let copies = self.sync_copies(out);
+        if self.phase == Phase::Stopped {
+            return false;
+        }
+        let Some(mut run) = self.new_ckpt_run(clean, out) else {
+            return false;
+        };
+        // Recorded here and not at step 3: a segment that turns `PendingFree`
+        // while the checkpoint runs, in step 1 too, is not returned by it.
+        run.returned = self.segs.pending_free_ids();
+        self.ckpt.run = Some(run);
+        copies != CopiesLeft::Nothing || self.begin_ckpt_copy(now, out)
+    }
+
+    /// Goes on with step 1 after a completion of D1 or D2. When it is over, step 2
+    /// fixes `ckpt_lsn` and the replay point: commits went on in the meantime.
+    pub(crate) fn ckpt_copies_step(&mut self, now: Time, out: &mut Vec<Action>) {
+        if !self.ckpt_at(CkptStep::Copies) || self.sync_copies(out) != CopiesLeft::Nothing {
+            return;
+        }
+        let Some(old) = self.ckpt.run.take() else {
+            return;
+        };
+        self.ckpt.run = self.new_ckpt_run(old.clean, out);
+        if let Some(run) = self.ckpt.run.as_mut() {
+            run.returned = old.returned;
+            self.begin_ckpt_copy(now, out);
+        }
+    }
+
+    /// Takes and opens the first segment of the checkpoint. False when it cannot be
+    /// had, which cancels the checkpoint.
+    fn begin_ckpt_copy(&mut self, now: Time, out: &mut Vec<Action>) -> bool {
+        self.keep_returnable();
+        self.note_index_size();
+        if self.reserve_ckpt_seg().is_none() || !self.open_ckpt_seg(now) {
+            self.cancel_ckpt(out);
+            return false;
+        }
+        true
+    }
+
+    /// A checkpoint of this moment, with no segment yet (section 12.3, step 2).
+    /// `None`, and the shard is stopped, when there is no replay point.
+    fn new_ckpt_run(&mut self, clean: bool, out: &mut Vec<Action>) -> Option<CkptRun> {
         let ckpt_lsn = self.install.mark();
         let Some((replay_seg, replay_off, replay_chain_seq)) = self.replay_from() else {
             // Not reached: a shard with a file has a log, and no segment of it
             // that is not all installed is ever freed. A checkpoint with a wrong
             // replay point would lose records.
             self.fail("a checkpoint finds no replay point", out);
-            return false;
+            return None;
         };
-        self.ckpt.run = Some(CkptRun {
-            step: CkptStep::Fill,
+        Some(CkptRun {
+            step: CkptStep::Copies,
             clean,
             state: CkptState {
                 ckpt_lsn,
@@ -183,14 +272,10 @@ impl Shard {
             tail_staged: false,
             staged: VecDeque::new(),
             segs: Vec::new(),
+            returned: Vec::new(),
             d0_bytes_at_start: self.ckpt.d0_bytes,
             new_sb: None,
-        });
-        if self.reserve_ckpt_seg().is_none() || !self.open_ckpt_seg(now) {
-            self.cancel_ckpt(out);
-            return false;
-        }
-        true
+        })
     }
 
     /// The replay point: segment, offset, `chain_seq` of the segment. It is the
@@ -308,7 +393,8 @@ impl Shard {
 
     /// Stages the segment table, the state and the end entry, all of one moment.
     fn stage_tail(&mut self) {
-        let table = self.ckpt_table();
+        let returned = self.ckpt.run.as_ref().map_or(&[][..], |run| &run.returned);
+        let table = self.ckpt_table(returned);
         let Some(run) = self.ckpt.run.as_mut() else {
             return;
         };
@@ -323,12 +409,14 @@ impl Shard {
         run.tail_staged = true;
     }
 
-    /// The SSD segments in use, in increasing `seg_id`, but for the CKPT ones:
-    /// those are the chain in effect, free once this checkpoint takes effect, and
-    /// the chain of this checkpoint, found through its headers.
-    fn ckpt_table(&self) -> Vec<SegEntry> {
+    /// The SSD segments in use, in increasing `seg_id`, but for the CKPT ones
+    /// and the returned set: those are the chain in effect and `returned`, free
+    /// once this checkpoint takes effect, and the chain of this checkpoint, found
+    /// through its headers. `returned` is in increasing order.
+    fn ckpt_table(&self, returned: &[SegId]) -> Vec<SegEntry> {
         let in_use = self.segs.ssd_ids_in_use().into_iter();
         in_use
+            .filter(|seg| returned.binary_search(seg).is_err())
             .filter_map(|seg| Some((seg, self.segs.meta(seg)?)))
             .filter(|(_, m)| m.stream != Stream::Ckpt)
             .map(|(seg, m)| SegEntry {
@@ -436,9 +524,11 @@ impl Shard {
         let (Some(run), Some(old)) = (self.ckpt.run.as_mut(), self.sb.as_ref()) else {
             return self.fail("a checkpoint finds no superblock", out);
         };
-        let Some(sb_seq) = old.sb_seq.checked_add(1) else {
+        // Two numbers: this superblock and its mirror (D-38).
+        let Some(last) = old.sb_seq.checked_add(2) else {
             return self.fail("the superblock numbers of the store are used up", out);
         };
+        let sb_seq = last - 1;
         let sb = Superblock {
             sb_seq,
             clean: run.clean,
@@ -454,16 +544,26 @@ impl Shard {
 
     /// The new superblock is written: sync it.
     pub(crate) fn ckpt_sb_written(&mut self, out: &mut Vec<Action>) {
-        if self.enter_ckpt(CkptStep::SbWrite, CkptStep::SbSync) {
+        let (from, to) = if self.ckpt_at(CkptStep::MirrorWrite) {
+            (CkptStep::MirrorWrite, CkptStep::MirrorSync)
+        } else {
+            (CkptStep::SbWrite, CkptStep::SbSync)
+        };
+        if self.enter_ckpt(from, to) {
             let io = self.io.alloc(IoPurpose::SbSync);
             out.push(Action::Sync { io });
         }
     }
 
-    /// The new superblock is durable: the checkpoint takes effect. Only now may
-    /// the segments of the previous one be used again (section 12.3, step 8).
+    /// A superblock `Sync` of the checkpoint is done. After the first one the
+    /// same superblock goes over the other copy (D-38); after the second, both
+    /// copies name the new checkpoint and it takes effect. Only now may the
+    /// segments of the previous one be used again (section 12.3, step 8).
     pub(crate) fn ckpt_sb_synced(&mut self, now: Time, out: &mut Vec<Action>) {
-        if !self.ckpt_at(CkptStep::SbSync) {
+        if self.ckpt_at(CkptStep::SbSync) {
+            return self.ckpt_mirror(out);
+        }
+        if !self.ckpt_at(CkptStep::MirrorSync) {
             debug_assert!(false, "a superblock synced for no checkpoint");
             return;
         }
@@ -472,13 +572,37 @@ impl Shard {
         };
         self.sb = run.new_sb;
         self.ckpt_lsn = run.state.ckpt_lsn;
+        self.ckpt_replay = Some(run.state.replay_seg);
         let old = std::mem::replace(&mut self.ckpt.live, run.segs);
         self.segs.set_ckpt_held(0);
         self.stats.ckpt_count += 1;
-        self.release_ckpt_segs(&old, out);
+        self.release_at_effect(&old, &run.returned, run.state.replay_seg, out);
+        // The cleaner has not tried since.
+        self.ckpt.cleaner_stuck = false;
+        // A segment that could not be read gets one more try (section 14.2).
+        self.cleaner.read_failed.clear();
+        // A segment that stalled for lack of destination space gets another try.
+        self.cleaner.no_room.clear();
+        self.copies.note_recorded();
         // What was submitted since the start is not in the checkpoint for sure.
         self.ckpt.d0_bytes = self.ckpt.d0_bytes.saturating_sub(run.d0_bytes_at_start);
         self.ckpt.last_ns = now.mono_ns;
+    }
+
+    /// Writes the new superblock, now durable, over the copy that still names
+    /// the previous checkpoint: nothing of that one may be released while a
+    /// copy could lead back to it (D-38).
+    fn ckpt_mirror(&mut self, out: &mut Vec<Action>) {
+        if !self.enter_ckpt(CkptStep::SbSync, CkptStep::MirrorWrite) {
+            return;
+        }
+        let Some(sb) = self.ckpt.run.as_mut().and_then(|run| run.new_sb.as_mut()) else {
+            return self.fail("a checkpoint finds no superblock to mirror", out);
+        };
+        // Does not overflow: `ckpt_synced` asked for both numbers.
+        sb.sb_seq += 1;
+        let sb = sb.clone();
+        self.write_superblock(&sb, out);
     }
 
     /// Gives up the running checkpoint: no segment can be had. None of its
@@ -1102,7 +1226,7 @@ mod tests {
         let old: Vec<SegId> = rig.shard.ckpt.live.clone();
         assert_eq!((old.len(), trims(&mut rig)), (3, vec![]));
         let old_sb = rig.shard.sb.clone().expect("a superblock");
-        assert_eq!((old_sb.sb_seq, old_sb.ckpt_lsn), (4, 1));
+        assert_eq!((old_sb.sb_seq, old_sb.ckpt_lsn), (5, 1));
         put_ok(&mut rig, b"k", b"w");
         start(&mut rig);
         let mut seen = Vec::new();
@@ -1114,6 +1238,8 @@ mod tests {
                 (IoPurpose::CkptSync, CkptStep::Sync) => "sync",
                 (IoPurpose::SbWrite, CkptStep::SbWrite) => "sb write",
                 (IoPurpose::SbSync, CkptStep::SbSync) => "sb sync",
+                (IoPurpose::SbWrite, CkptStep::MirrorWrite) => "mirror write",
+                (IoPurpose::SbSync, CkptStep::MirrorSync) => "mirror sync",
                 other => panic!("{other:?}"),
             });
             // The checkpoint in effect is untouched, on disk and in the table.
@@ -1140,6 +1266,8 @@ mod tests {
             "sync",
             "sb write",
             "sb sync",
+            "mirror write",
+            "mirror sync",
         ];
         assert_eq!(seen, want);
         // In the `handle` of the last `SyncDone`: the effect.
@@ -1148,15 +1276,19 @@ mod tests {
         let new = rig.shard.ckpt.live.clone();
         assert!(new.iter().all(|s| !old.contains(s)));
         let sb = Superblock {
-            sb_seq: 5,
+            sb_seq: 7,
             ckpt_first_seg: Some(new[0]),
             ckpt_lsn: 2,
             ..old_sb.clone()
         };
-        assert_eq!(read_superblock(&rig, 5), sb);
+        assert_eq!(read_superblock(&rig, 7), sb);
+        // The other copy names the new checkpoint too (D-38).
+        let first = Superblock {
+            sb_seq: 6,
+            ..sb.clone()
+        };
+        assert_eq!(read_superblock(&rig, 6), first);
         assert_eq!(rig.shard.sb, Some(sb));
-        // The other copy still holds the old one.
-        assert_eq!(read_superblock(&rig, 4), old_sb);
         assert!(old.iter().all(|&s| rig.shard.segs.meta(s).is_none()));
         assert_eq!(trims(&mut rig), [trim_of(old[0], 3)]);
         assert_eq!(rig.shard.stats().segs_freed, 3);
@@ -1688,7 +1820,7 @@ mod tests {
 
     /// I/Os of a checkpoint of two segments: two writes, a sync, the superblock and
     /// its sync.
-    const IOS: usize = 5;
+    const IOS: usize = 7;
 
     /// Such a checkpoint with `n` of its I/Os done.
     fn after_ios(n: usize) -> D0Rig {
@@ -1726,7 +1858,7 @@ mod tests {
                 assert_eq!(counts(&rig), (2, 0), "after {n} I/Os");
                 let sb = rig.shard.sb.as_ref().unwrap();
                 assert!(sb.clean && in_effect(&rig).state.has_cache);
-                assert!(!read_superblock(&rig, sb.sb_seq - 1).clean);
+                assert!(read_superblock(&rig, sb.sb_seq - 1).clean);
                 assert!(matches!(
                     &rig.others[..],
                     [Action::Trim { .. }, Action::Stopped]
@@ -1760,7 +1892,7 @@ mod tests {
         assert_eq!(counts(&rig), (2, 0));
         let sb = rig.shard.sb.as_ref().unwrap();
         assert!(sb.clean && in_effect(&rig).state.has_cache);
-        assert!(!read_superblock(&rig, sb.sb_seq - 1).clean);
+        assert!(read_superblock(&rig, sb.sb_seq - 1).clean);
         assert!(matches!(
             &rig.others[..],
             [Action::Trim { .. }, Action::Stopped]
@@ -1862,14 +1994,36 @@ mod tests {
         for n in 1..=5u64 {
             put_ok(&mut rig, b"k", &[n as u8]);
             checkpoint(&mut rig);
-            let sb = read_superblock(&rig, 3 + n);
-            assert_eq!((sb.sb_seq, sb.ckpt_lsn, sb.clean), (3 + n, n, false));
-            assert_eq!(sb.ckpt_first_seg, Some(rig.shard.ckpt.live[0]));
-            if n > 1 {
-                assert_eq!(read_superblock(&rig, 2 + n).sb_seq, 2 + n);
+            // Both copies name checkpoint `n` (D-38).
+            for seq in [2 + 2 * n, 3 + 2 * n] {
+                let sb = read_superblock(&rig, seq);
+                assert_eq!((sb.sb_seq, sb.ckpt_lsn, sb.clean), (seq, n, false));
+                assert_eq!(sb.ckpt_first_seg, Some(rig.shard.ckpt.live[0]));
             }
         }
         // One page, a table, a state and an end entry are two blocks; a superblock.
-        assert_eq!(rig.shard.stats().ssd_bytes_ckpt, 5 * (8_192 + 4_096));
+        assert_eq!(rig.shard.stats().ssd_bytes_ckpt, 5 * (8_192 + 2 * 4_096));
+    }
+
+    // The superblock and its mirror take two numbers.
+    #[test]
+    fn a_checkpoint_needs_two_superblock_numbers() {
+        for (left, fits) in [(2, true), (1, false)] {
+            let mut rig = rig_of(1);
+            put_ok(&mut rig, b"k", b"v");
+            rig.shard.sb.as_mut().unwrap().sb_seq = u64::MAX - left;
+            rig.unchecked = true;
+            start(&mut rig);
+            while ckpt_io(&rig).is_some() {
+                complete(&mut rig, of_ckpt);
+            }
+            if fits {
+                assert_eq!(rig.shard.sb.as_ref().unwrap().sb_seq, u64::MAX);
+                assert_eq!(counts(&rig), (1, 0));
+            } else {
+                assert!(matches!(&rig.others[..], [Action::Fatal { .. }]));
+                assert_eq!(rig.shard.stats().ssd_bytes_ckpt, 8_192);
+            }
+        }
     }
 }

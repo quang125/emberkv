@@ -295,12 +295,12 @@ fn a_new_store_opens_empty() {
     let sb = superblock(&h.disk, 3);
     assert_eq!((sb.epoch, sb.clean, sb.wall_floor), (1, false, 1000));
     assert_eq!((sb.nshards, sb.nbuckets, sb.ssd_segs), (1, 640, SSD_SEGS));
-    // The other copy is as `format` left it.
-    assert_eq!(superblock(&h.disk, 2).epoch, 0);
+    // The other copy says the same (D-38).
+    assert_eq!(superblock(&h.disk, 4).epoch, 1);
     assert_eq!(run(&mut h, get(b"k")), Response::NotFound);
     assert_eq!(stat(&mut h, "index_used_slots"), 0);
     assert_eq!(stat(&mut h, "recover_replayed"), 0);
-    assert_eq!(stat(&mut h, "ssd_bytes_ckpt"), SB_SIZE);
+    assert_eq!(stat(&mut h, "ssd_bytes_ckpt"), 2 * SB_SIZE);
     assert_eq!(stat(&mut h, "segs_free"), u64::from(SSD_SEGS) - 1);
     put_ok(&mut h, b"k", b"v");
     let (lsn, epoch, key, _) = record_at(&h.disk, 0, SEG_HDR).expect("record");
@@ -366,10 +366,10 @@ fn expired_records_are_not_brought_back() {
     assert_eq!(run(&mut late, get(b"k")), Response::NotFound);
     assert_eq!(stat(&mut late, "index_used_slots"), 0);
     // The clock goes back over the crash: the floor in the superblock holds.
-    assert_eq!(superblock(&late.disk, 4).wall_floor, 1005);
+    assert_eq!(superblock(&late.disk, 6).wall_floor, 1005);
     let mut h = open(lose(late));
     assert_eq!(run(&mut h, get(b"k")), Response::NotFound);
-    assert_eq!(superblock(&h.disk, 5).wall_floor, 1005);
+    assert_eq!(superblock(&h.disk, 8).wall_floor, 1005);
 }
 
 // Acceptance 4.
@@ -414,7 +414,7 @@ fn a_batch_torn_inside_a_record_keeps_its_whole_records() {
     let mut h = open(lose(h));
     assert_value(&mut h, b"e", b"second run");
     assert_value(&mut h, b"f", b"third run");
-    assert_eq!(superblock(&h.disk, 6).epoch, 4);
+    assert_eq!(superblock(&h.disk, 10).epoch, 4);
 }
 
 // Acceptance 11.
@@ -516,7 +516,7 @@ fn nothing_but_not_ready_before_the_superblock_is_durable() {
     let mut h = open(new_disk());
     put_ok(&mut h, b"k", b"v");
     let mut h = start(lose(h));
-    let mut seen_sync = false;
+    let mut syncs = 0;
     while h.machine.phase() == Phase::Booting {
         h.request(1, 7, get(b"k"));
         h.request(1, 8, put(b"k", b"w"));
@@ -528,16 +528,19 @@ fn nothing_but_not_ready_before_the_superblock_is_durable() {
         let writes = h.action_log().iter().filter(|a| a.starts_with("Write"));
         let new = &h.action_log()[before..];
         if new.iter().any(|a| a.starts_with("Sync")) {
-            // This very step completed the only `Write`, of the superblock.
-            assert_eq!(writes.count(), 1);
-            assert_eq!(superblock(&h.disk, 4).epoch, 2);
-            assert!(!h.disk.is_stable_sb(4));
-            seen_sync = true;
+            // This very step completed a `Write` of the superblock: the first
+            // copy, then the second one, with the first durable (D-38).
+            let n = writes.count() as u64;
+            assert_eq!(n, syncs + 1);
+            assert_eq!(superblock(&h.disk, 4 + n).epoch, 2);
+            assert!(!h.disk.is_stable_sb(4 + n));
+            assert!(n == 1 || h.disk.is_stable_sb(5));
+            syncs = n;
         }
     }
-    assert!(seen_sync);
+    assert_eq!(syncs, 2);
     // Acceptance 16: durable the moment the shard is ready.
-    assert!(h.disk.is_stable_sb(4));
+    assert!(h.disk.is_stable_sb(5) && h.disk.is_stable_sb(6));
     drain(&mut h);
     assert_value(&mut h, b"k", b"v");
 }
@@ -594,7 +597,7 @@ fn each_open_has_the_next_epoch() {
     let mut disk = new_disk();
     for run in 1..5u32 {
         let mut h = open(disk);
-        let sb = superblock(&h.disk, u64::from(run) + 2);
+        let sb = superblock(&h.disk, 2 * u64::from(run) + 2);
         assert_eq!((sb.epoch, sb.clean), (run, false));
         put_ok(&mut h, b"k", &run.to_le_bytes());
         let at = (run - 1) * BLOCK + if run == 1 { SEG_HDR } else { 0 };
@@ -611,7 +614,9 @@ fn the_epoch_of_a_lost_superblock_is_not_used_again() {
     for accepted in [true, false] {
         let mut h = open(new_disk());
         put_ok(&mut h, b"a", b"1");
-        let mut h = open(lose(h));
+        let first = lose(h);
+        let old = first.read(0, 2 * SB_LEN);
+        let mut h = open(first);
         let mut disk = if accepted {
             put_ok(&mut h, b"b", b"2");
             lose(h)
@@ -626,10 +631,11 @@ fn the_epoch_of_a_lost_superblock_is_not_used_again() {
             let second = ssd_offset(SegId(0), 2 * BLOCK);
             crash_keeping(h, 1, |at| at >= second)
         };
-        assert_eq!(superblock(&disk, 4).epoch, 2);
-        disk.poke(superblock_offset(4) + 20, &[0xFF]);
+        assert_eq!(superblock(&disk, 6).epoch, 2);
+        // Both copies as run 1 left them: nothing on them tells of run 2.
+        disk.poke(0, &old);
         let mut h = open(disk);
-        assert_eq!(superblock(&h.disk, 4).epoch, 3, "accepted: {accepted}");
+        assert_eq!(superblock(&h.disk, 6).epoch, 3, "accepted: {accepted}");
         assert_value(&mut h, b"a", b"1");
         if accepted {
             assert_value(&mut h, b"b", b"2");
@@ -745,12 +751,12 @@ fn shutdown_while_booting_waits_for_ready() {
     assert_eq!(h.machine.phase(), Phase::Booting);
     h.run_until_idle();
     assert_eq!(h.machine.phase(), Phase::Stopped);
-    let opening = superblock(&h.disk, 4);
-    assert_eq!(opening.epoch, 2);
-    assert!(!opening.clean);
-    let shutdown = superblock(&h.disk, 5);
-    assert_eq!(shutdown.epoch, opening.epoch);
-    assert!(shutdown.clean);
+    // The clean checkpoint has written over both copies of the opening.
+    for seq in [7, 8] {
+        let shutdown = superblock(&h.disk, seq);
+        assert_eq!(shutdown.epoch, 2);
+        assert!(shutdown.clean);
+    }
     let log = h.action_log();
     assert_eq!(log.iter().filter(|a| *a == "Stopped").count(), 1);
     assert_eq!(log.last().map(String::as_str), Some("Stopped"));
@@ -843,7 +849,7 @@ fn a_record_inside_a_value_does_not_use_up_the_epochs() {
     assert_on_disk(&h.disk, 2 * BLOCK, &inner);
     let mut h = open(lose(h));
     assert_value(&mut h, &key8(1), &value);
-    assert_eq!(superblock(&h.disk, 4).epoch, 2);
+    assert_eq!(superblock(&h.disk, 6).epoch, 2);
 }
 
 // BUG-1: a batch is torn inside a record that starts in the middle of a block,

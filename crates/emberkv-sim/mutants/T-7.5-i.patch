@@ -1,0 +1,22 @@
+# scenario: ckpt
+# seeds: 200
+# expect: INV-12
+diff --git a/crates/emberkv-core/src/ckpt.rs b/crates/emberkv-core/src/ckpt.rs
+index cb20525..479290e 100644
+--- a/crates/emberkv-core/src/ckpt.rs
++++ b/crates/emberkv-core/src/ckpt.rs
+@@ -540,6 +540,14 @@ impl Shard {
+             let io = self.io.alloc(IoPurpose::SbSync);
+             out.push(Action::Sync { io });
+         }
++        // The checkpoint takes effect before the second copy is synced.
++        if to == CkptStep::MirrorSync {
++            let now = crate::types::Time {
++                mono_ns: self.ckpt.last_ns,
++                wall_s: 0,
++            };
++            self.ckpt_sb_synced(now, out);
++        }
+     }
+ 
+     /// A superblock `Sync` of the checkpoint is done. After the first one the

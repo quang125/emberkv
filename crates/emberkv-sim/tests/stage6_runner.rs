@@ -798,7 +798,11 @@ fn nothing_is_counted_while_opening() {
 
 #[test]
 fn no_older_scenario_has_ckpt_modes() {
-    for name in scenario_names().into_iter().filter(|&name| name != "ckpt") {
+    // `ckpt`, `cleaner` and `all` have them.
+    for name in scenario_names()
+        .into_iter()
+        .filter(|n| !["ckpt", "cleaner", "all"].contains(n))
+    {
         let sc = scenario(name).expect("listed");
         assert_eq!(sc.ckpt, None, "{name}");
         // A seed of such a scenario is the scenario.
@@ -811,34 +815,38 @@ fn no_older_scenario_has_ckpt_modes() {
 /// Digests of seeds 0 to 2 of every older scenario that passes, recorded before part A.
 /// Taken again after T-6.2 and T-6.3 for the scenarios that read STATS or have stores of 24
 /// segments; `stage4_runner.rs` says why and has the same values for the seeds in both tables.
+/// And after T-7.1, which adds two lines to STATS and changes nothing else, and after
+/// T-7.3, which adds five. T-7.4 enables space-triggered checkpoints in the
+/// 24-segment store of `durable-basic` seed 1. T-7.7 (D-38) writes every superblock twice,
+/// which changes the run of every seed of a store with a file.
 const GOLDEN: [(&str, u64, u32); 21] = [
     ("toy", 0, 0xdbab_b10c),
     ("toy", 1, 0x928d_8397),
     ("toy", 2, 0xad3f_9053),
-    ("cache-ram", 0, 0x7d43_21b6),
-    ("cache-ram", 1, 0x2079_ba4d),
-    ("cache-ram", 2, 0x2ee0_62a0),
-    ("durable-basic", 0, 0x4725_0faa),
-    ("durable-basic", 1, 0x319e_3a35),
-    ("durable-basic", 2, 0xb0d4_54a6),
-    ("cold-read", 0, 0x10b5_f4b1),
-    ("cold-read", 1, 0x2530_f4a9),
-    ("cold-read", 2, 0x0347_5cca),
-    ("burst", 0, 0xf425_2fc9),
-    ("burst", 1, 0x9863_6687),
-    ("burst", 2, 0x28c7_83d7),
-    ("burst-fast", 0, 0xbc45_d791),
-    ("burst-fast", 1, 0xd275_34cd),
-    ("burst-fast", 2, 0x91ff_f292),
-    ("cache-ssd", 0, 0x2429_efd4),
-    ("cache-ssd", 1, 0xa45a_8d01),
-    ("cache-ssd", 2, 0xb1b2_b231),
+    ("cache-ram", 0, 0x4172_1797),
+    ("cache-ram", 1, 0x2a61_260c),
+    ("cache-ram", 2, 0x2097_04ff),
+    ("durable-basic", 0, 0x71a0_4f66),
+    ("durable-basic", 1, 0x5158_6b71),
+    ("durable-basic", 2, 0x4b24_c35c),
+    ("cold-read", 0, 0x7ff1_5b47),
+    ("cold-read", 1, 0x8367_0439),
+    ("cold-read", 2, 0xb077_73df),
+    ("burst", 0, 0x0e89_2f39),
+    ("burst", 1, 0x6cd4_b75a),
+    ("burst", 2, 0x7803_9d76),
+    ("burst-fast", 0, 0x61fe_feed),
+    ("burst-fast", 1, 0x3162_a82b),
+    ("burst-fast", 2, 0x80f9_ad42),
+    ("cache-ssd", 0, 0x0815_3b58),
+    ("cache-ssd", 1, 0xd11e_1bb2),
+    ("cache-ssd", 2, 0x860d_09f0),
 ];
 
-// The older scenarios behave exactly as before part A: same digests, and none of the new
-// counters moves.
+// The older scenarios retain exact digest and counter checks. Only the small
+// store below reaches the space-triggered checkpoint condition in these seeds.
 #[test]
-fn the_digests_of_the_older_scenarios_are_unchanged() {
+fn the_older_scenarios_match_their_recorded_digests_and_checkpoint_counts() {
     for (name, seed, want) in GOLDEN {
         let sc = scenario(name).expect("exists");
         let (digest, _) = run_seed(&sc, seed).unwrap_or_else(|f| panic!("{name} {seed}: {f:?}"));
@@ -846,7 +854,7 @@ fn the_digests_of_the_older_scenarios_are_unchanged() {
         if let Some(mut r) = shard_runner(&sc, seed) {
             r.run().expect("passes");
             let st = r.stats();
-            let quiet = RunStats {
+            let expected = RunStats {
                 crashes: st.crashes,
                 crash_write_in_flight: st.crash_write_in_flight,
                 crash_cache_write_in_flight: st.crash_cache_write_in_flight,
@@ -864,9 +872,13 @@ fn the_digests_of_the_older_scenarios_are_unchanged() {
                 read_faults_booting: st.read_faults_booting,
                 read_faults_ready: st.read_faults_ready,
                 read_slows: st.read_slows,
+                checkpoints: match (name, seed) {
+                    ("durable-basic", 1) => 42,
+                    _ => 0,
+                },
                 ..RunStats::default()
             };
-            assert_eq!(st, quiet, "{name} seed {seed}");
+            assert_eq!(st, expected, "{name} seed {seed}");
         }
     }
 }
@@ -899,7 +911,7 @@ fn the_real_shard_stops_and_reopens() {
     assert!(checkpoints >= 4, "{checkpoints}");
 }
 
-const CKPT_SEEDS: u64 = 24;
+const CKPT_SEEDS: u64 = 40;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct CkptLoad {

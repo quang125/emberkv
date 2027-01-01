@@ -4,17 +4,23 @@
 
 pub mod api;
 pub mod check;
+mod check_cleaner;
 mod ckpt;
 mod ckpt_format;
 mod ckpt_load;
+pub mod cleaner;
 pub mod commit;
 pub mod consts;
 pub mod cstream;
 mod drain;
+mod dstream;
 pub mod index;
 pub mod io;
 pub mod ops;
 pub mod ram;
+mod reclaim;
+#[cfg(test)]
+mod reclaim_tests;
 pub mod record;
 pub mod recover;
 pub mod sched;

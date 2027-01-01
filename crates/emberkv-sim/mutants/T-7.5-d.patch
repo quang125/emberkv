@@ -1,0 +1,16 @@
+# scenario: cleaner
+# seeds: 2000
+# expect: INV-9, INV-12, INV-1
+diff --git a/crates/emberkv-core/src/cleaner.rs b/crates/emberkv-core/src/cleaner.rs
+index 83c5897..b73e707 100644
+--- a/crates/emberkv-core/src/cleaner.rs
++++ b/crates/emberkv-core/src/cleaner.rs
+@@ -755,7 +755,7 @@ impl Shard {
+                 Some((s.addr(), false))
+             } else {
+                 let home = self.segs.hot_header(s.addr())?.0;
+-                (home == addr).then_some((s.addr(), true))
++                (home == addr && s.addr() == addr).then_some((s.addr(), true))
+             }
+         });
+         let Some((slot_addr, hot)) = found else {

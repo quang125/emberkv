@@ -6,7 +6,7 @@ This file is the only place that records "where we are". The agent edits it on t
 
 | Item | Value |
 |---|---|
-| Open stage | 6 |
+| Open stage | 7 |
 | Closed stage | 6 |
 
 The "Open stage" cell holds the number of the stage just closed until the next stage is opened. The "Closed stage" cell holds the number of the most recently closed stage. When the two cells are equal, no stage is open. The spec status of a stage is on the first line of `docs/stages/stage-N.md`.
@@ -19,12 +19,15 @@ The table records no hashes. Look up the commit of a task with `git log --onelin
 
 | Task | Status | Notes |
 |---|---|---|
-| T-6.1 | DONE | review not required |
-| T-6.2 | DONE | PASS at review 1 of part B; test added; findings 4 and 5 go with T-6.3; merged together with T-6.3, part B |
-| T-6.3 | DONE | part A: BLOCK at review 1, fixed; part B: BLOCK at review 1, fixed (a blank first read, two weak tests) |
-| T-6.4 | DONE | BLOCK at review 1 (old tests, unchecked fields of a valid-looking disk image), fixed; the coordinator read the diff of the core |
-| T-6.5 | DONE | part A: BLOCK at reviews 1 and 2, fixed; part B: PASS at review 2 after fixes (the oracle allowed a warm start in every mode) |
-| T-6.6 | DONE | H8 measured at 5, 10 and 20 GB: INCONCLUSIVE, see `reports/stage-6-close.md` |
+| T-7.1 | DONE | review done |
+| T-7.2 | DONE | review done |
+| T-7.3 | DONE | PASS, findings fixed, see `reports/review-T-7.3.md` |
+| T-7.4 | DONE | BLOCK at review 1, fixed, see `reports/review-T-7.4.md` |
+| T-7.5 | DONE | BLOCK at review 1, fixed, see `reports/review-T-7.5.md` |
+| T-7.6 | REVIEW | code and scripts on `stage/9`; H4 and the 24-hour run are not measured yet |
+| T-7.7 | DONE | both superblock copies name a checkpoint before anything is released (D-38) |
+| T-7.8 | DONE | review of the whole stage: BLOCK, fixed (D-41); second review: a build error and one finding, fixed, see `reports/review-stage-7-2.md` |
+| T-8.1 to T-8.5 | DONE | written and reviewed ahead of their stage; H7 and D-39 are left |
 
 ## Open bugs
 
@@ -50,10 +53,11 @@ The agent writes here when the documents are missing something or contradict eac
   depth 1? The measurement notes in `docs/reports/h7.md` leave this open.
   The report tool keeps H7 INCONCLUSIVE until an approved selection is
   recorded in the campaign raw files.
+- **Stage 7, known limit** (second review, N1): a store with no segment above `RESERVE_CKPT`, nothing pending, and a crash between a space-short checkpoint and the end of the sweep may keep a cleaner without room. Not reproduced. See `reports/review-stage-7-2.md`.
 
 ## ID counters
 
 | Kind | Next number |
 |---|---|
 | BUG | 4 |
-| D | 41 |
+| D | 42 |

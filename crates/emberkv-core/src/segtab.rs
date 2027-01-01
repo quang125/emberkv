@@ -45,6 +45,24 @@ const HEAD_HOME: usize = 32;
 /// `flags` bit 2: a hot copy, whose key follows the address of the original.
 const FLAG_HOT_COPY: u8 = 1 << 2;
 
+/// Unused tail up to this many bytes at the end of a sealed durable segment
+/// counts as normal record-packing slack rather than reclaimable garbage.
+/// Strictly larger than the largest record (8,480 bytes) plus one block of
+/// alignment padding (4,096 bytes), so a naturally full segment is never copied
+/// for no gain.
+pub(crate) const FULL_TAIL_SLACK: u32 = 4 * BLOCK;
+
+/// Effective filled bytes of a sealed durable segment for cleaner garbage
+/// accounting: a segment with at most `FULL_TAIL_SLACK` unused tail bytes is
+/// treated as full (`SEG_SIZE`).
+pub(crate) fn effective_fill(fill: u32) -> u32 {
+    if fill > SEG_SIZE - FULL_TAIL_SLACK {
+        SEG_SIZE
+    } else {
+        fill
+    }
+}
+
 /// Offset in the shard file of byte `offset` of SSD segment `seg`
 /// (`docs/formats.md` section 8).
 pub fn ssd_offset(seg: SegId, offset: u32) -> u64 {
@@ -201,6 +219,9 @@ pub struct SegTab {
     overflow_slots: u64,
     /// SSD segments the running checkpoint has taken.
     ckpt_held: u32,
+    /// The SSD segments in state `PendingFree`, kept by `mark_pending_free` and
+    /// `free_pending`: the only ways into and out of that state.
+    pending: BTreeSet<SegId>,
     /// RAM segments by `seg_id - RAM_SEG_BASE`; `None` is a free segment.
     ram: Vec<Option<SegMeta>>,
     /// Indexes of `ram` that are `None`.
@@ -211,6 +232,14 @@ pub struct SegTab {
     /// Image buffers of freed segments, kept for reuse. Never more than
     /// `ram_free`, so the buffers held within the budget never exceed `ram_segs`.
     spare: Vec<AlignedBuf>,
+    /// Running sum of `rec_total` over D0/D1/D2 segments with `Sealed && !bad`.
+    durable_rec_total: u64,
+    /// Running sum of `rec_live` over D0/D1/D2 segments with `Sealed && !bad`.
+    durable_rec_live: u64,
+    /// Running sum of `SEG_SIZE` over D0/D1/D2 segments with `Sealed && !bad`.
+    durable_cap_bytes: u64,
+    /// Running sum of estimated live bytes over D0/D1/D2 segments with `Sealed && !bad`.
+    durable_live_bytes: u64,
 }
 
 impl SegTab {
@@ -238,10 +267,15 @@ impl SegTab {
             main_pages: 0,
             overflow_slots: 0,
             ckpt_held: 0,
+            pending: BTreeSet::new(),
             ram: (0..ram_segs).map(|_| None).collect(),
             ram_free_idx: (0..ram_segs).collect(),
             ram_used: 0,
             spare: Vec::new(),
+            durable_rec_total: 0,
+            durable_rec_live: 0,
+            durable_cap_bytes: 0,
+            durable_live_bytes: 0,
         }
     }
 
@@ -359,14 +393,14 @@ impl SegTab {
         if !self.restore_reserved(seg, Stream::D0) {
             return false;
         }
-        if let Some(meta) = self.meta_mut(seg) {
+        self.change(seg, |meta| {
             meta.state = SegState::Sealed;
             meta.image = Some(SegImage::Mutable(image));
             meta.fill = SEG_HDR;
             meta.seg_seq = header.seg_seq;
             meta.chain_seq = header.chain_seq;
             meta.first_lsn = header.first_lsn;
-        }
+        });
         self.ram_used += 1;
         true
     }
@@ -390,7 +424,7 @@ impl SegTab {
         if !self.restore_reserved(e.seg, e.stream) {
             return false;
         }
-        if let Some(meta) = self.meta_mut(e.seg) {
+        self.change(e.seg, |meta| {
             meta.state = SegState::Sealed;
             meta.fill = e.fill;
             meta.flushed = e.fill;
@@ -399,7 +433,7 @@ impl SegTab {
             meta.max_expire = e.max_expire;
             meta.seg_seq = e.seg_seq;
             meta.last_lsn = last_lsn;
-        }
+        });
         true
     }
 
@@ -426,33 +460,32 @@ impl SegTab {
         max_expire: u32,
         last_lsn: Lsn,
     ) {
-        if let Some(meta) = self.meta_mut(seg) {
+        self.change(seg, |meta| {
             meta.fill = off;
             meta.flushed = off / BLOCK * BLOCK;
             meta.durable = meta.flushed;
             meta.rec_total = rec_total;
             meta.max_expire = max_expire;
             meta.last_lsn = last_lsn;
-        }
+        });
     }
 
     /// Count a replayed record of `seg`: it ends at `end` and everything before
     /// is on disk, up to the end of its block.
     pub(crate) fn replayed(&mut self, seg: SegId, end: u32, lsn: Lsn, expire_at: u32) {
-        let Some(meta) = self.meta_mut(seg) else {
-            return;
-        };
-        // The first one, unless the segment holds the records before the replay
-        // point (`replayed_before`).
-        if meta.last_lsn == 0 {
-            meta.first_lsn = lsn;
-        }
-        meta.max_expire = merge_expire(meta.max_expire, meta.rec_total, expire_at);
-        meta.rec_total += 1;
-        meta.last_lsn = lsn;
-        meta.fill = end;
-        meta.flushed = end.next_multiple_of(BLOCK);
-        meta.durable = meta.flushed;
+        self.change(seg, |meta| {
+            // The first one, unless the segment holds the records before the replay
+            // point (`replayed_before`).
+            if meta.last_lsn == 0 {
+                meta.first_lsn = lsn;
+            }
+            meta.max_expire = merge_expire(meta.max_expire, meta.rec_total, expire_at);
+            meta.rec_total += 1;
+            meta.last_lsn = lsn;
+            meta.fill = end;
+            meta.flushed = end.next_multiple_of(BLOCK);
+            meta.durable = meta.flushed;
+        });
     }
 
     /// `seg_seq` of the next segment opened, when the store is opened.
@@ -490,6 +523,151 @@ impl SegTab {
         self.ssd_free.len() as u32
     }
 
+    /// Number of SSD segments currently in state `PendingFree`.
+    pub fn pending_free_count(&self) -> u32 {
+        // At most ssd_segs, which is a u32.
+        self.pending.len() as u32
+    }
+
+    /// Ids of the SSD segments in state `PendingFree`, in increasing order.
+    pub(crate) fn pending_free_ids(&self) -> Vec<SegId> {
+        self.pending.iter().copied().collect()
+    }
+
+    /// Maintained `(rec_total, rec_live)` sums over D0, D1, D2 segments in
+    /// state `Sealed` with `bad == false` (`docs/architecture.md` section 14.1).
+    pub fn durable_totals(&self) -> (u64, u64) {
+        (self.durable_rec_total, self.durable_rec_live)
+    }
+
+    /// The same sums, recomputed by scanning the SSD segment table.
+    pub fn scan_durable_totals(&self) -> (u64, u64) {
+        self.ssd
+            .iter()
+            .flatten()
+            .fold((0, 0), |(total, live), meta| {
+                let (t, l) = counted(meta);
+                (total + t, live + l)
+            })
+    }
+
+    /// Maintained `(cap_bytes, est_live_bytes)` sums over D0, D1, D2 segments
+    /// in state `Sealed` with `bad == false`, counting unused tails past
+    /// `SEG_SIZE - FULL_TAIL_SLACK` as garbage.
+    pub(crate) fn durable_byte_totals(&self) -> (u64, u64) {
+        (self.durable_cap_bytes, self.durable_live_bytes)
+    }
+
+    /// The same byte sums, recomputed by scanning the SSD segment table.
+    #[cfg(test)]
+    pub(crate) fn scan_durable_byte_totals(&self) -> (u64, u64) {
+        self.ssd.iter().flatten().fold((0, 0), |(cap, live), meta| {
+            let (c, l) = counted_bytes(meta);
+            (cap + c, live + l)
+        })
+    }
+
+    /// Changes the entry of `seg` with `f` and keeps the durable-class totals in
+    /// step with it. Every change of `state`, `rec_total`, `rec_live` or `bad` of a
+    /// segment in use goes through here. `None` for a free or unknown segment.
+    fn change<R>(&mut self, seg: SegId, f: impl FnOnce(&mut SegMeta) -> R) -> Option<R> {
+        let meta = self.meta_mut(seg)?;
+        let before = counted(meta);
+        let before_bytes = counted_bytes(meta);
+        let out = f(meta);
+        let after = counted(meta);
+        let after_bytes = counted_bytes(meta);
+        self.recount(before, after);
+        self.recount_bytes(before_bytes, after_bytes);
+        Some(out)
+    }
+
+    /// Replaces what one segment counts for in the durable-class totals.
+    fn recount(&mut self, before: (u64, u64), after: (u64, u64)) {
+        // The totals hold `before`, so they do not go below 0.
+        self.durable_rec_total = self.durable_rec_total.saturating_sub(before.0) + after.0;
+        self.durable_rec_live = self.durable_rec_live.saturating_sub(before.1) + after.1;
+    }
+
+    /// Replaces what one segment counts for in the durable-class byte totals.
+    fn recount_bytes(&mut self, before: (u64, u64), after: (u64, u64)) {
+        self.durable_cap_bytes = self.durable_cap_bytes.saturating_sub(before.0) + after.0;
+        self.durable_live_bytes = self.durable_live_bytes.saturating_sub(before.1) + after.1;
+    }
+
+    /// Increment `rec_live` of `seg`, saturating at `u32::MAX`.
+    pub fn raise_live(&mut self, seg: SegId) {
+        self.change(seg, |m| m.rec_live = m.rec_live.saturating_add(1));
+    }
+
+    /// Decrement `rec_live` of `seg`, saturating at 0.
+    pub fn lower_live(&mut self, seg: SegId) {
+        self.change(seg, |m| m.rec_live = m.rec_live.saturating_sub(1));
+    }
+
+    /// Sets `rec_live` of `seg` to what a recount of the slots found.
+    pub(crate) fn set_live(&mut self, seg: SegId, rec_live: u32) {
+        self.change(seg, |m| m.rec_live = rec_live);
+    }
+
+    /// Move a `Sealed` segment back to `Open` (used when reopening the D0 tail).
+    pub(crate) fn unseal(&mut self, seg: SegId) {
+        self.change(seg, |m| {
+            if m.state == SegState::Sealed {
+                m.state = SegState::Open;
+            }
+        });
+    }
+
+    /// Set or clear the quarantine flag `bad` of an SSD segment. Returns `true`
+    /// if the flag changed.
+    pub fn set_bad(&mut self, seg: SegId, bad: bool) -> bool {
+        if seg.is_ram_only() {
+            return false;
+        }
+        self.change(seg, |m| std::mem::replace(&mut m.bad, bad) != bad)
+            .unwrap_or(false)
+    }
+
+    /// Move a durable (`D0`/`D1`/`D2`) `Sealed` segment to `PendingFree`. Returns
+    /// `true` if the transition happened.
+    pub fn mark_pending_free(&mut self, seg: SegId) -> bool {
+        if seg.is_ram_only() {
+            return false;
+        }
+        let moved = self
+            .change(seg, |m| {
+                let ok = is_durable_stream(m.stream) && m.state == SegState::Sealed;
+                if ok {
+                    m.state = SegState::PendingFree;
+                }
+                ok
+            })
+            .unwrap_or(false);
+        if moved {
+            self.pending.insert(seg);
+        }
+        moved
+    }
+
+    /// Return a `PendingFree` SSD segment (with no RAM image) to `Free`.
+    /// Returns `true` if the transition happened.
+    pub fn free_pending(&mut self, seg: SegId) -> bool {
+        if seg.is_ram_only() {
+            return false;
+        }
+        let Some(meta) = self.meta(seg) else {
+            return false;
+        };
+        if meta.state != SegState::PendingFree || meta.image.is_some() {
+            return false;
+        }
+        self.ssd[seg.0 as usize] = None;
+        self.pending.remove(&seg);
+        self.ssd_free.insert(seg);
+        true
+    }
+
     /// Ids of the SSD segments not in state `Free`, in increasing order.
     pub fn ssd_ids_in_use(&self) -> Vec<SegId> {
         self.ssd
@@ -525,6 +703,27 @@ impl SegTab {
     pub fn ckpt_segs_needed(&self) -> u32 {
         let in_use = self.ssd_segs() - self.ssd_free();
         ckpt_segs(self.main_pages, self.overflow_slots, in_use)
+    }
+
+    /// Conservative `N` for `overflow_slots` assuming every SSD segment is in
+    /// use; used to prevent RAM-only cache slots from pushing reserves past what
+    /// is free even as remaining SSD segments are later allocated.
+    pub(crate) fn ckpt_segs_max_for_overflow(&self, overflow_slots: u64) -> u32 {
+        ckpt_segs(self.main_pages, overflow_slots, self.ssd_segs())
+    }
+
+    /// `RESERVE_CKPT` for a checkpoint of `n` segments.
+    pub(crate) fn reserve_ckpt_for_segs(n: u32) -> u32 {
+        reserve_ckpt_for(n)
+    }
+
+    /// `RESERVE_CACHE` for a checkpoint of `n` segments.
+    pub(crate) fn reserve_cache_for_segs(n: u32) -> u32 {
+        reserve_ckpt_for(n)
+            + RESERVE_CLEAN_SEGS
+            + RESERVE_DELETE_SEGS
+            + RESERVE_PUT_SEGS
+            + RESERVE_CACHE_SEGS
     }
 
     /// `RESERVE_CKPT` of `docs/architecture.md` section 7.2. With no more free
@@ -658,6 +857,26 @@ impl SegTab {
         hot_copy_head(rec)
     }
 
+    /// Points `home` of the hot copy at `addr` to `home`, CRC included. `false`,
+    /// with nothing changed, unless `addr` is a hot copy in a mutable image.
+    pub(crate) fn set_home(&mut self, addr: Addr, home: Addr) -> bool {
+        if self.hot_header(addr).is_none() {
+            return false;
+        }
+        let crc = self.crc.clone();
+        let Some(meta) = self.meta_mut(addr.seg()) else {
+            return false;
+        };
+        let Some(SegImage::Mutable(buf)) = meta.image.as_mut() else {
+            return false;
+        };
+        let Some(rec) = buf.as_mut_slice().get_mut(addr.offset() as usize..) else {
+            return false;
+        };
+        crate::record::set_home(rec, home, &crc);
+        true
+    }
+
     /// Entry of segment `seg` as it is right after opening: a zeroed image that
     /// starts with a valid header, the next `seg_seq`, `fill` at `SEG_HDR`, and
     /// the allocation fields of a RAM segment. Counts the image against
@@ -758,7 +977,29 @@ impl SegTab {
             Stream::C(_) | Stream::Ckpt => meta.flushed,
             _ => meta.durable,
         };
-        if meta.state != SegState::Sealed || on_disk < meta.fill || meta.image.is_none() {
+        meta.state == SegState::Sealed && on_disk >= meta.fill && self.take_image(seg)
+    }
+
+    /// `drop_image` for a D1 or D2 segment whose bytes are all submitted, durable or
+    /// not: they are synced only by the next checkpoint. As for a cache segment, the
+    /// caller answers for the `WriteDone`s. The segment may be `PendingFree`: it can
+    /// be swept from its image while its last `Write` is in flight.
+    pub(crate) fn drop_written_image(&mut self, seg: SegId) -> bool {
+        let written = self.meta(seg).is_some_and(|m| {
+            matches!(m.stream, Stream::D1 | Stream::D2)
+                && matches!(m.state, SegState::Sealed | SegState::PendingFree)
+                && m.flushed >= m.fill
+        });
+        written && self.take_image(seg)
+    }
+
+    /// Takes the image of an SSD segment out of the budget. `false`, with nothing
+    /// changed, without one.
+    fn take_image(&mut self, seg: SegId) -> bool {
+        let Some(meta) = self.meta_mut(seg) else {
+            return false;
+        };
+        if meta.image.is_none() {
             return false;
         }
         // The images of CKPT segments are outside the RAM budget (section 8.1).
@@ -782,6 +1023,10 @@ impl SegTab {
                 .meta(seg)
                 .is_some_and(|m| m.state == SegState::Sealed && m.image.is_none());
         if reclaimable {
+            let before = self.meta(seg).map_or((0, 0), counted);
+            let before_bytes = self.meta(seg).map_or((0, 0), counted_bytes);
+            self.recount(before, (0, 0));
+            self.recount_bytes(before_bytes, (0, 0));
             self.ssd[seg.0 as usize] = None;
             self.ssd_free.insert(seg);
         }
@@ -858,11 +1103,11 @@ impl SegTab {
 
     /// Move an `Open` segment to `Sealed`. Other segments are left alone.
     pub fn seal(&mut self, seg: SegId) {
-        if let Some(meta) = self.meta_mut(seg) {
-            if meta.state == SegState::Open {
-                meta.state = SegState::Sealed;
+        self.change(seg, |m| {
+            if m.state == SegState::Open {
+                m.state = SegState::Sealed;
             }
-        }
+        });
     }
 
     /// RAM segments not in use: `ram_segs - ram_used`.
@@ -892,6 +1137,13 @@ impl SegTab {
     #[cfg(test)]
     pub(crate) fn skew_ram_used_for_test(&mut self, delta: i32) {
         self.ram_used = self.ram_used.wrapping_add_signed(delta);
+    }
+
+    /// Skews the durable-class totals by `(dt, dl)`, as a counter bug would.
+    #[cfg(test)]
+    pub(crate) fn skew_durable_totals_for_test(&mut self, dt: i64, dl: i64) {
+        self.durable_rec_total = self.durable_rec_total.wrapping_add_signed(dt);
+        self.durable_rec_live = self.durable_rec_live.wrapping_add_signed(dl);
     }
 
     /// Index in `ram` of a RAM segment id; `None` for SSD ids and ids past the table.
@@ -970,6 +1222,38 @@ impl Chain {
         next_seg: None,
         chain_seq: 0,
     };
+}
+
+/// True for the durable-class streams D0, D1, D2.
+fn is_durable_stream(stream: Stream) -> bool {
+    matches!(stream, Stream::D0 | Stream::D1 | Stream::D2)
+}
+
+/// What `meta` adds to the durable-class garbage totals, `(rec_total, rec_live)`
+/// (`docs/architecture.md` section 14.1).
+fn counted(meta: &SegMeta) -> (u64, u64) {
+    if is_durable_stream(meta.stream) && meta.state == SegState::Sealed && !meta.bad {
+        (u64::from(meta.rec_total), u64::from(meta.rec_live))
+    } else {
+        (0, 0)
+    }
+}
+
+/// What `meta` adds to the durable-class byte totals, `(SEG_SIZE, est_live_bytes)`,
+/// counting unused tails of partially filled sealed durable segments as garbage.
+fn counted_bytes(meta: &SegMeta) -> (u64, u64) {
+    if is_durable_stream(meta.stream) && meta.state == SegState::Sealed && !meta.bad {
+        let live_bytes = if meta.rec_total == 0 || meta.rec_live == 0 {
+            0
+        } else {
+            let eff = effective_fill(meta.fill);
+            let live = meta.rec_live.min(meta.rec_total);
+            (u64::from(eff) * u64::from(live)) / u64::from(meta.rec_total)
+        };
+        (u64::from(SEG_SIZE), live_bytes)
+    } else {
+        (0, 0)
+    }
 }
 
 /// `max_expire` after appending a record that expires at `expire_at` (0: never)

@@ -351,6 +351,19 @@ Workload D keeps its ranks, because there "hot" means "written last".
 
 Consequence: results with a Zipf load that were measured before this change cannot be compared with later ones and have to be measured again.
 
+## D-38: Both superblock copies name a checkpoint before anything is released
+
+- **Status:** APPROVED (by the coordinator, under the human's delegation); for the human to confirm
+- **Date:** 2027-01-01
+- **Context:** Recovery falls back to the older superblock copy when the newer one is damaged or cannot be read twice. Since stage 7 the older copy can name a checkpoint whose CKPT segments and returned segments have been trimmed and reused, so the fallback loses confirmed durable records without a sign, or refuses to open.
+- **Options:** (A) Refuse the fallback: a superblock torn by a crash looks like a damaged one, so a crash could leave a store that does not open (INV-19). (B) Hold returned segments for one more checkpoint: a larger reserve, later reclaim and new state on disk. (C) Write every new superblock to both copies before releasing anything.
+- **Choice:** C. After the superblock `sb_seq = k + 1` of a checkpoint is durable, `k + 2` with the same content goes to the other copy and is synced; only then does the checkpoint take effect and release segments. Recovery and warm start do the same before `Trim` and `Ready`. No format change.
+- **Cost:** One 4 KiB write and one sync more per checkpoint and per opening. `sb_seq` grows by 2.
+- **Safety:** While one copy is written the other is durable, valid and the newest (INV-19). A clean close still starts warm (D-32); a crash between its two writes leaves the newest copy clean and both valid, and the checkpoint it names is complete.
+- **Also:** Both copies carry the epoch of the run, so losing one cannot make the next run use that epoch again.
+- **Numbering:** D-37 is reserved for the Zipf decision.
+- **Affects:** `architecture.md` sections 12.3, 12.4, 13; `formats.md` section 8.1; `invariants.md` INV-12, INV-19; `sim.md` sections 3 and 4.
+
 ## D-40: The largest index a superblock can ask for
 
 - **Status:** DECIDED by the coordinator, for the human to confirm
@@ -360,3 +373,13 @@ Consequence: results with a Zipf load that were measured before this change cann
 - **Choice:** B, `ssd_segs * 254 * 64`, at most 2^32 - 1. Its only purpose is that a superblock cannot ask for an absurd allocation. `format`, opening and recovery use one function, and `emberkv-server format` refuses before it touches a file.
 - **Cost:** A store above the bound, which an earlier build could format, is refused. Such a store can never write to its SSD: one checkpoint needs more segments than the file has, so the reserves leave none for the log or the cache. It could only serve a RAM cache, which `--ram-only` does.
 - **Affects:** `formats.md` section 8.1.
+
+## D-41: A full store always keeps a way to make progress
+
+- **Status:** DECIDED by the coordinator, for the human to confirm
+- **Date:** 2027-01-01
+- **Context:** The review of stage 7 found three ways in which a full store could stop for good. A sweep without room for its next record held the cleaner for ever. Sweeps cut short by a shutdown or a crash left partly filled segments with live records only, which were never chosen again, and used up the reserve. Cache keys that live only in RAM made the index, and with it the checkpoint reserve, grow past the free segments.
+- **Options:** (A) Larger reserves, which only delay the stop. (B) Let the cleaner and the cache give way.
+- **Choice:** B. (1) The cleaner sets a stuck sweep aside when it can sweep another segment, and asks for no wake-up while nothing can move. (2) The unused tail of a sealed segment counts as garbage, so partly filled segments get merged. A checkpoint that would seal the last copy segment for nothing waits, or is skipped at a shutdown. (3) On a store with files, a new cache key gets `ERR_FULL` when its overflow bucket would push the reserves above what is free.
+- **Cost:** On a nearly full store some cache writes are refused earlier. A shutdown in the middle of a sweep with no segment to spare leaves no clean superblock: the next open is a recovery (D-31), which keeps the durable data and drops the cache.
+- **Affects:** `architecture.md` sections 9.2, 12.1, 13.3, 14.1, 14.2, 14.3.
