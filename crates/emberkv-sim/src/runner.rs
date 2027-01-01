@@ -5425,6 +5425,11 @@ mod ckpt_tests {
         r.ck.on_write(C, WriteKind::Superblock, None);
         let cause = r.ck.on_write_done(C);
         r.ck.on_sync(D, cause);
+        assert_eq!(r.ck.on_sync_done(D), SyncEnd::Other);
+        // The mirror copy (D-38).
+        r.ck.on_write(C, WriteKind::Superblock, None);
+        let cause = r.ck.on_write_done(C);
+        r.ck.on_sync(D, cause);
         assert_eq!(r.ck.on_sync_done(D), SyncEnd::Effect { segs: 1 });
     }
 
