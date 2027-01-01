@@ -104,8 +104,9 @@ Notes for the full runs:
   empty mixed `cache_segs`, server memory more than 15% over its baseline for 30 samples in
   a row (`check` still enforces 5%), less than 1 GiB free disk, or a hung load slice,
   beside lost or wrong keys and a dead server. The reason is in the `#FAILED` line of
-  `soak.csv`. `SOAK_ABORT_FULL_SSD=0` leaves `ERR_FULL` to the final check, which only
-  rejects it in the last 12 h of the mixed phase.
+  `soak.csv`. With `SOAK_ABORT_FULL_SSD=0`, the check still rejects durable-only
+  and mixed steady-state refusals. An early mixed refusal produces a
+  `WARNING: ERR_FULL` with its elapsed time and count.
 - `bench-h5.sh`: RocksDB's throughput still swung after the load when the 100 s limit ran
   out. The H5 campaign default in `scripts/bench-h5.sh` and `docs/bench/rocksdb.md` is now
   1200 s for both stores alike (not yet measured at full size here).

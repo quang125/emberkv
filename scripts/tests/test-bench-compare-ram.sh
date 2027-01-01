@@ -34,7 +34,7 @@ check() {
 BIN="$TMP/bin"
 EVENTS="$TMP/events"
 mkdir -p "$BIN"
-export FAKE_EVENTS="$EVENTS"
+export FAKE_EVENTS="$EVENTS" PATH="$BIN:$PATH" CPUS_ALLOWED=0-63
 
 # Servers only stay alive until SIGTERM.
 for name in redis-server valkey-server emberkv-server; do
@@ -101,7 +101,7 @@ case "$sub" in
         [[ "${FAKE_MISS:-}" != "$system" ]] || miss=7
         run="${out%/report.txt}"
         run="${run##*run-}"
-        printf '[params]\nmiss_cache=99\n[result]\nops_per_s=%s000\np50_us=10.0\np99_us=20.0\n' "$run" >"$out"
+        printf '[params]\nmiss_cache=99\n[result]\nelapsed_s=%s\nops_per_s=%s000\np50_us=10.0\np99_us=20.0\n' "${FAKE_ELAPSED:-1}" "$run" >"$out"
         printf 'p999_us=30.0\nerr_full=0\nerr_corrupt=0\nmiss_cache=%s\nmiss_durable=0\nhit_cache=93\n' "$miss" >>"$out"
         [[ "$system" != redis ]] || echo client_connections=8 >>"$out"
         printf '[info_after]\nops_per_s=1\n' >>"$out"
@@ -130,6 +130,19 @@ done
 EOF
 chmod +x "$BIN/lscpu"
 
+cat >"$BIN/systemd-run" <<'EOF'
+#!/bin/bash
+set -euo pipefail
+[[ "$1 $2 $3 $4" == '--user --scope --quiet -p' && "$5" == MemoryMax=* &&
+    "$6 $7 $8" == '-p MemorySwapMax=0 --' ]]
+shift 8
+# Keep a wrapper PID to exercise the actual server PID handoff.
+"$@" &
+wait
+EOF
+chmod +x "$BIN/systemd-run"
+bash "$ROOT/scripts/bench-build.sh" fingerprint "$BIN/emberkv-server" "$BIN/emberkv-bench" >"$BIN/emberkv-build.txt"
+
 # --- core choice ---
 AUTO=(env LSCPU="$BIN/lscpu" CPUS_ALLOWED=0-63 "$SCRIPT" plan --keys 100 --memory-mb 16)
 "${AUTO[@]}" >"$TMP/auto.txt"
@@ -153,7 +166,7 @@ check "plan counts the whole matrix" grep -q '^# plan: 252 runs' "$TMP/plan.txt"
 minutes="$(sed -n 's/^# estimated duration: \([0-9]*\) minutes$/\1/p' "$TMP/auto.txt")"
 "$SCRIPT" "${COMMON[@]}" --keys 1000000 --memory-mb 4096 --server-cores 0-3 --gen-cores 4-7 >"$TMP/full.txt"
 minutes="$(sed -n 's/^# estimated duration: \([0-9]*\) minutes$/\1/p' "$TMP/full.txt")"
-check "the default campaign is estimated at 80 minutes or less" test "${minutes:-999}" -le 80
+check "the default campaign fits the 4-hour VM window at minimum warm-up" test "${minutes:-999}" -le 240
 check "uniform only for GET 100 with 1 KB" test \
     "$(grep -c '^## run 1 .*-z0-' "$TMP/full.txt")" -eq 12 -a \
     "$(grep '^## run 1 .*-z0-' "$TMP/full.txt" | grep -vc 'v1024-g100-z0-')" -eq 0
@@ -190,6 +203,16 @@ check "table has kept, hit, dropped and connections" grep -q \
 check "a report without client_connections shows -" grep -q 'valkey, io-threads 1 .*| - |$' "$TMP/good.md"
 check "no footnote without losses" bash -c '! grep -q "\[1\]" "$1"' _ "$TMP/good.md"
 check "table is ASCII" bash -c '! grep -q "[^ -~]" "$1"' _ "$TMP/good.md"
+check "plan gives every server the same hard cgroup cap" test \
+    "$(grep -c 'MemoryMax=4294967296 .*MemorySwapMax=0' "$TMP/full.txt")" -eq 252
+check "plan stabilizes each measured window in the same generator" test \
+    "$(grep -c -- '--warmup-seconds 3 --warmup-max-seconds 30' "$TMP/full.txt")" -eq 252
+rc=0
+FAKE_ELAPSED=0.1 "$SCRIPT" run --out "$TMP/short-window" "${COMMON[@]}" "${SMALL[@]}" \
+    --runs 1 --systems valkey >"$TMP/short-window.log" 2>&1 || rc=$?
+check "a truncated measurement fails" test "$rc" -ne 0
+check "the failed clock window is explained" grep -q 'elapsed_s=0.1, requested=1s' "$TMP/short-window.log"
+
 # --- resume ---
 : >"$EVENTS"
 rc=0
@@ -219,6 +242,12 @@ check "a failed run is FAILED" grep -q \
 check "misses are a result with a hit ratio and a footnote" grep -q \
     'valkey, io-threads 1 | ok (3 runs) | .* \[1\] | .*93.00 (93.00-93.00)' "$TMP/bad.md"
 check "the footnote is explained" grep -q '^\[1\] Keys were lost' "$TMP/bad.md"
+: >"$EVENTS"
+"$SCRIPT" run --out "$TMP/bad" "${COMMON[@]}" "${SMALL[@]}" >"$TMP/retry.log" 2>&1
+check "RAM retry runs only the three failed cells" test "$(grep -c '^mix redis ' "$EVENTS")" -eq 3
+check "RAM retry preserves successful cells" test "$(grep -c 'skipped, has a result' "$TMP/retry.log")" -eq 6
+check "RAM retry keeps the prior failure logs" test \
+    "$(find "$TMP/bad/attempts" -name result.tsv -type f | wc -l)" -eq 3
 
 rc=0
 FAKE_DBSIZE=99 FAKE_SLOTS=98 FAKE_EVICTED=3 "$SCRIPT" run --out "$TMP/lost" "${COMMON[@]}" \

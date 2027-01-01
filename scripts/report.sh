@@ -422,6 +422,8 @@ def legacy_run(hypothesis, lines, h7_mode):
         return config, [100 * value]
     config = tokens(selected_line(lines, "h8: "), prefix="h8: ")
     require(metric(config, "gb") == 80, "recovery data was not 80 GB")
+    require(0 <= 80_000_000_000 - 1072 * metric(config, "keys", True, True) < 1072,
+            "recovery key count does not match 80 decimal GB of encoded records")
     require(config["platform"] == "Linux", "recovery requires native Linux")
     rounds = [tokens(line) for line in lines if line.startswith("round=")]
     ids = [metric(run, "round", True, True) for run in rounds]
@@ -1087,6 +1089,25 @@ def read_h5(root, comparisons, is_vm=False):
                 if "record_bytes" in ember.config:
                     require(metric(ember.config, "record_bytes", True, True) == rec_size,
                             "H5 config.json record_bytes disagrees with benchmark report")
+                if "cpu_list" in ember.config or "cpu_list" in rocks.config:
+                    require(ember.config["cpu_list"] and ember.config["cpu_list"] == rocks.config["cpu_list"],
+                            "H5 CPU affinities differ")
+                    timing = ("conns", "seconds", "seed", "warmup_seconds", "warmup_max_seconds")
+                    for key in timing:
+                        require(metric(ember.config, key) == metric(rocks.config, key) == metric(p, key),
+                                f"H5 {key} differs between engines")
+                    require(metric(ember.config, "pipeline") == metric(rocks.config, "pipeline") == 1,
+                            "H5 pipeline depth must be 1")
+                    for index in range(1, count + 1):
+                        config = sources.json(f"rocksdb-h5-ycsb-{workload.lower()}/run-{index}-h5-config.json")
+                        require(config["sync"] is True and config["durability"] == "fsync-before-ack",
+                                "H5 RocksDB did not sync before acknowledging writes")
+                        for key in timing:
+                            actual, requested = metric(config, key), metric(rocks.config, key)
+                            tolerance = requested / 200000 if key in ("seconds", "warmup_seconds", "warmup_max_seconds") else 0
+                            require(abs(actual - requested) <= tolerance,
+                                    f"H5 RocksDB run {index} {key} disagrees with campaign")
+                    result.evidence.files.update(sources.files)
                 for report in ember.reports:
                     r = report["result"]
                     require(metric(r, "ops", True, True) >= MIN_OPS,
@@ -1191,7 +1212,14 @@ def build(raw, limits):
     expected, env_issue = None, None
     try:
         expected = environment(machine, "env.json")
-    except (Invalid, KeyError, TypeError) as error:
+        if (raw / "emberkv-build.txt").exists():
+            receipt = dict(line.split("=", 1) for line in machine.lines("emberkv-build.txt"))
+            require(receipt.get("commit") == lookup(expected, "git.commit"),
+                    "build receipt commit differs from campaign environment")
+            for key in ("server", "bench"):
+                require(re.fullmatch(r"[0-9a-f]{64}", receipt.get(key, "")),
+                        f"invalid build receipt {key} digest")
+    except (Invalid, KeyError, TypeError, ValueError) as error:
         env_issue = str(error)
     is_vm = detect_is_vm(raw)
     names = list(COMPARISONS)

@@ -192,7 +192,7 @@ mix)
         exit 1
     fi
     if [[ -n "$out" ]]; then
-        printf '[result]\nops=%s\nelapsed_s=%s\nerr_corrupt=0\nmiss_durable=%s\n' \
+        printf '[result]\nops=%s\nelapsed_s=%s\nerr_corrupt=0\nmiss_durable=%s\nerr_full=0\n' \
             "${FAKE_OPS_DONE:-${ops:-1000}}" "${FAKE_ELAPSED:-${seconds:-1}}" "${FAKE_MISSED:-0}" >"$out"
         printf '[stats_after:shard=0]\nerr_corrupt=0\nmiss_durable=7\n' >>"$out"
     fi

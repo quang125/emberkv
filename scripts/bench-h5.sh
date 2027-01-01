@@ -161,7 +161,10 @@ PY
 ) || exit 2
 read -r mem_bytes keys ember_ram_gb shard_gb rocks_budget cache_size warmup_max_seconds max_background_jobs max_subcompactions block_size <<<"$sizing"
 
-cap=(systemd-run --user --scope --quiet -p "MemoryMax=$mem_bytes" -p MemorySwapMax=0 --)
+cpu_list="$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status)"
+[[ -n $cpu_list ]] || die "cannot determine CPU affinity"
+cap=(systemd-run --user --scope --quiet -p "MemoryMax=$mem_bytes" -p MemorySwapMax=0 --
+    taskset -c "$cpu_list")
 record_args=(--keys "$keys" --key-size "$key_size" --value-size "$value_size")
 rocks_args=(--ram-budget "$rocks_budget" --cache-size "$cache_size"
     --write-buffer-size "$write_buffer_size" --max-write-buffer-number "$max_write_buffer_number"
@@ -206,16 +209,20 @@ validate_run() {
 import configparser
 from decimal import Decimal
 import json
+import math
 from pathlib import Path
 import sys
 
-directory, system, profile, index, keys, key_size, value_size = sys.argv[1:]
+directory, system, profile, index, keys, key_size, value_size, seconds, conns, seed, warm, warm_max, cpus = sys.argv[1:]
 directory = Path(directory)
 base = directory / f"run-{index}"
 log = Path(f"{base}-measure.log")
 keys, key_size, value_size = map(int, (keys, key_size, value_size))
 config = dict(workload=profile, transport="embedded", durability="fsync-before-ack",
-              zipf="0.99", record_bytes=key_size + value_size, data_bytes=keys * (key_size + value_size))
+              zipf="0.99", record_bytes=key_size + value_size, data_bytes=keys * (key_size + value_size),
+              seconds=format(Decimal(seconds), "f"), conns=conns, seed=seed,
+              warmup_seconds=format(Decimal(warm), "f"), warmup_max_seconds=format(Decimal(warm_max), "f"),
+              cpu_list=cpus, pipeline=1)
 
 if system == "emberkv":
     report = configparser.ConfigParser(interpolation=None)
@@ -228,7 +235,7 @@ if system == "emberkv":
 else:
     with Path(f"{base}-h5-config.json").open() as source:
         params = json.load(source)
-    assert params["durability"] == config["durability"]
+    assert params["durability"] == config["durability"] and params["sync"] is True
     result = {}
     for line in log.read_text().splitlines():
         key, sep, value = line.partition("=")
@@ -240,12 +247,21 @@ else:
 assert params["workload"] == profile and params["transport"] == "embedded"
 assert Decimal(str(params["zipf"])) == Decimal("0.99")
 assert (int(params["keys"]), int(params["key_size"]), int(params["value_size"])) == (keys, key_size, value_size)
+for name in ("conns", "seed"):
+    assert Decimal(str(params[name])) == Decimal(config[name]), f"unexpected {name}"
+for name in ("seconds", "warmup_seconds", "warmup_max_seconds"):
+    # The RocksDB driver's JSON prints floating-point settings to six significant digits.
+    assert math.isclose(float(params[name]), float(config[name]), rel_tol=5e-6), f"unexpected {name}"
+assert int(params.get("pipeline", 1)) == 1
 assert int(result["miss_durable"]) == int(result["err_full"]) == int(result["err_corrupt"]) == 0
+assert int(result["latency_over_100s"]) == 0
 assert int(result["hit_durable"]) > 0
 ops = int(result["ops"])
 rate = int(result["ops_per_s"])
 elapsed, p99 = map(Decimal, (result["elapsed_s"], result["p99_us"]))
-assert ops >= 1000 and rate > 0 and elapsed.is_finite() and elapsed >= 10
+requested = Decimal(seconds)
+assert ops >= 1000 and rate > 0 and elapsed.is_finite() and elapsed >= max(10, requested * Decimal("0.9"))
+assert elapsed <= requested * Decimal("1.1"), "measurement exceeded its requested window"
 computed = ops / elapsed
 assert abs(rate - computed) <= Decimal("0.5") + computed / 1000
 assert p99.is_finite() and p99 > 0 and windows >= 3
@@ -297,6 +313,7 @@ attempt() {
         "${#format[@]}" "${#load[@]}" "${format[@]}" "${load[@]}" "${measure[@]}" \
         >"$base-scope.log" 2>&1 || return
     validate_run "$dir" "$system" "$profile" "$index" "$keys" "$key_size" "$value_size" \
+        "$seconds" "$conns" "$seed" "$warmup_seconds" "$warmup_max_seconds" "$cpu_list" \
         >"$base-validate.log" 2>&1
 }
 
@@ -330,7 +347,9 @@ for directory in sorted(Path(root).glob("*-h5-ycsb-[abc]")):
                    preparation="none", cgroup_mode="systemd", mem_limit_bytes=int(cap),
                    stable_window_count=3, stable_spread_pct=5, warmup_windows=windows,
                    ops_per_s=stats(rates), bytes_written=stats(writes))
-    (directory / "summary.json").write_text(json.dumps(content, indent=2) + "\n")
+    tmp = directory / ".summary.json.tmp"
+    tmp.write_text(json.dumps(content, indent=2) + "\n")
+    tmp.replace(directory / "summary.json")
 sys.exit(1 if failed else 0)
 PY
 }
@@ -343,6 +362,7 @@ if [[ $mode == run ]]; then
     for binary in "$ember_format" "$ember_bench" "$rocks"; do
         [[ -f $binary && -x $binary ]] || die "missing executable $binary"
     done
+    ember_build="$(bash "$scripts/bench-build.sh" verify "$ember_format" "$ember_bench")" || exit 1
     command -v systemd-run >/dev/null || die "systemd-run is required"
     maj_min=$(findmnt -rn -T "$work_dir" -o MAJ:MIN) || die "cannot identify the work filesystem"
     [[ $maj_min =~ ^[0-9]+:[0-9]+$ ]] || die "expected one mounted block filesystem"
@@ -354,21 +374,35 @@ if [[ $mode == run ]]; then
     drive=${device##*/}
     drive_stat="$disk/stat"
     [[ -r $drive_stat ]] || die "cannot read $drive_stat"
+    free="$(df -PB1 -- "$work_dir" | awk 'NR == 2 { print $4 }')"
+    [[ $free =~ ^[0-9]+$ ]] && ((free >= (shard_gb + 1) * 1073741824)) ||
+        die "work filesystem needs at least $((shard_gb + 1)) GiB free"
+    rocks_hash="$(sha256sum <"$rocks")"
     printf -v rocks_version_cmd '%q --version' "$rocks"
 
     mkdir -p -- "$out"
-    shopt -s nullglob dotglob
-    existing=("$out"/*)
-    (("${#existing[@]}" == 0)) || die "output directory must be empty: $out"
-    shopt -u nullglob dotglob
-    "$scripts/bench-env.sh" --path "$work_dir" --out "$out/env.json" "rocksdb=$rocks_version_cmd"
+    exec {lock}>"$out/.h5.lock"
+    flock -n "$lock" || die "another H5 campaign is using $out"
+    identity="$(command_line "${invocation[@]}" "$work_dir" "$drive_stat" "$cpu_list" "$rocks_hash" \
+        "$ember_build" "$mem_bytes" "$keys" "$max_background_jobs" "$max_subcompactions" "$(hostname)")"
+    if [[ -f "$out/.h5-identity" ]]; then
+        [[ "$(<"$out/.h5-identity")" == "$identity" ]] || die "H5 campaign inputs changed; use a new --out"
+    else
+        existing="$(find "$out" -mindepth 1 -maxdepth 1 ! -name .h5.lock -print -quit)"
+        [[ -z "$existing" ]] || die "existing results have no H5 campaign identity: $out"
+        printf '%s\n' "$identity" >"$out/.h5-identity.tmp"
+        mv -fT -- "$out/.h5-identity.tmp" "$out/.h5-identity"
+    fi
+    [[ -s "$out/env.json" ]] || "$scripts/bench-env.sh" --path "$work_dir" --out "$out/env.json" "rocksdb=$rocks_version_cmd"
+    printf '%s\nrocksdb=%s\n' "$ember_build" "${rocks_hash%% *}" >"$out/emberkv-build.txt"
     command_line "${invocation[@]}" >"$out/commands.txt"
     for system in emberkv rocksdb; do
         for profile in a b c; do
             dir="$out/$system-h5-ycsb-$profile"
-            mkdir -- "$dir"
+            mkdir -p -- "$dir"
             for index in 1 2 3; do
-                printf 'FAILED (not started)\n' >"$dir/run-$index-status.txt"
+                [[ -s "$dir/run-$index-status.txt" ]] ||
+                    printf 'FAILED (not started)\n' >"$dir/run-$index-status.txt"
             done
         done
     done
@@ -376,7 +410,7 @@ if [[ $mode == run ]]; then
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
-    printf 'workload\trun\tsystem\tstatus\n' >"$out/run-order.tsv"
+    [[ -s "$out/run-order.tsv" ]] || printf 'workload\trun\tsystem\tstatus\n' >"$out/run-order.tsv"
 else
     out=${out:-./bench-results/h5}
     work_dir=${work_dir:-/mnt/bench-ssd}
@@ -401,6 +435,12 @@ for index in 1 2 3; do
                     "${format[@]}" "${load[@]}" "${measure[@]}"
                 continue
             fi
+            if [[ "$(<"$dir/run-$index-status.txt")" == OK && -s "$dir/run-$index-metrics" &&
+                -s "$dir/run-$index-measure.log" && -s "$dir/run-$index-env.json" &&
+                -s "$dir/run-$index-h5-config.json" && -s "$dir/run-$index-memory-peak.txt" ]]; then
+                echo "already complete"
+                continue
+            fi
             status=OK
             printf 'FAILED (incomplete)\n' >"$dir/run-$index-status.txt"
             if attempt "$system" "$profile" "$index" "$dir"; then
@@ -410,7 +450,8 @@ for index in 1 2 3; do
                 cleanup || status="$status (cleanup failed)"
             fi
             scratch=
-            printf '%s\n' "$status" >"$dir/run-$index-status.txt"
+            printf '%s\n' "$status" >"$dir/run-$index-status.tmp"
+            mv -fT -- "$dir/run-$index-status.tmp" "$dir/run-$index-status.txt"
             printf '%s\t%s\t%s\t%s\n' "$profile" "$index" "$system" "$status" >>"$out/run-order.tsv"
             printf '%s\n' "$status"
         done

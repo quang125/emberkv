@@ -1224,6 +1224,41 @@ PY
 build
 contains "Non-H5 preparation=none still rejected" "producer omitted drive preparation"
 
+reset_raw
+sed -i 's/keys=74626865/keys=74626864/' "$RAW/h8/run-1.log"
+build
+contains "H8 rejects an 80 GB label with a mismatched key count" "recovery key count does not match 80 decimal GB"
+
+reset_raw
+printf 'commit=%040d\nserver=%064d\nbench=%064d\n' 0 1 2 >"$RAW/emberkv-build.txt"
+build
+contains "report rejects a mismatched build receipt" "build receipt commit differs from campaign environment"
+
+reset_raw
+python3 - "$RAW" <<'PY_REPORT'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+timing = dict(conns=64, seconds=60, seed=1, warmup_seconds=5, warmup_max_seconds=1200)
+for system in ("emberkv", "rocksdb"):
+    d = root / f"{system}-h5-ycsb-a"
+    path = d / "config.json"
+    cfg = json.loads(path.read_text())
+    path.write_text(json.dumps({**cfg, **timing, "cpu_list": "0-7", "pipeline": 1}))
+    for i in range(1, 4):
+        if system == "emberkv":
+            p = d / f"emberkv-report-run-{i}.txt"
+            p.write_text(p.read_text().replace("[params]\n", "[params]\nconns=64\nseed=1\nwarmup_max_seconds=1200\n"))
+        else:
+            (d / f"run-{i}-h5-config.json").write_text(json.dumps({
+                **timing, "conns": 32 if i == 2 else 64, "sync": True, "durability": cfg["durability"]
+            }))
+PY_REPORT
+build
+contains "H5 rejects a RocksDB repetition with different concurrency" "H5 RocksDB run 2 conns disagrees with campaign"
+
 # A rehearsal campaign is never a result.
 reset_raw
 printf 'KEYS=1\nrehearsal=1\n' >"$RAW/params.txt"
