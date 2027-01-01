@@ -31,7 +31,8 @@ use emberkv_core::record::{
 use emberkv_core::segtab::{ssd_offset, SegState};
 use emberkv_core::shard::Shard;
 use emberkv_core::superblock::{
-    decode_superblock, encode_superblock, format, pick_superblock, FormatConfig, Superblock,
+    decode_superblock, encode_superblock, format, max_nbuckets, pick_superblock, FormatConfig,
+    Superblock,
 };
 use emberkv_core::types::{Addr, Class, SegId, Stream, Time};
 use emberkv_hash::Crc32c;
@@ -1769,7 +1770,7 @@ fn bug_h6_hot_copy_flag_in_d0_record_accepted_by_recovery() {
 /// only checks `main_pages.div_ceil(254) < sb.ssd_segs` and `CkptLoad::new` (`ckpt_load.rs:256`)
 /// allocates `Index::new(sb.nbuckets)` BEFORE reading the first checkpoint segment.
 /// On a 64 MiB shard with an ALL-ZERO (non-checkpoint) `ckpt_first_seg = Some(1)` and
-/// `nbuckets = 1_024_128` (64 MiB index = 7.1M max keys, impossible to fit on a 64 MiB disk),
+/// `nbuckets = 1_024_128` (64 MiB index = 7.1M max keys),
 /// `Shard::open` allocates 64 MiB upfront before even issuing the first CKPT Read.
 /// On a 300 GiB shard (`ssd_segs = 300_000 <= MAX_SSD_SEGS`), the same check admits
 /// `nbuckets = u32::MAX`, attempting a 256 GiB allocation (immediate OOM abort) before reading
@@ -1778,9 +1779,9 @@ fn bug_h6_hot_copy_flag_in_d0_record_accepted_by_recovery() {
 fn bug_h7_checkpoint_nbuckets_upfront_allocation_before_reading_ckpt() {
     let mut disk = format_disk(SSD_SEGS, NBUCKETS);
     let mut sb = chosen_sb(&disk).unwrap();
-    // Point ckpt_first_seg at blank segment 1 and set nbuckets to the largest value that
-    // passes `main_pages.div_ceil(254) < 64`: 63 * 254 * 64 = 1_024_128 buckets (~64 MiB).
-    let huge_nbuckets = 63 * 254 * 64;
+    // Point ckpt_first_seg at blank segment 1 and set nbuckets to the first value above
+    // the bound of D-40 for this file: 64 segments of 254 pages of 64 buckets.
+    let huge_nbuckets = max_nbuckets(SSD_SEGS) + 1;
     sb.ckpt_first_seg = Some(SegId(1));
     sb.ckpt_lsn = 1;
     sb.nbuckets = huge_nbuckets;
@@ -1793,8 +1794,8 @@ fn bug_h7_checkpoint_nbuckets_upfront_allocation_before_reading_ckpt() {
     disk.poke(SB_SIZE, &sb_buf);
 
     // Drive just the two superblock reads. After the second superblock read, Shard::open
-    // runs the superblock check and calls CkptLoad::new(&sb) -> Index::new(1_024_128),
-    // immediately allocating 64 MiB before reading segment 1!
+    // runs the superblock check; accepting it would call CkptLoad::new(&sb)
+    // and go on to allocate more than the file holds before reading segment 1!
     let now = Time {
         mono_ns: 0,
         wall_s: WALL,

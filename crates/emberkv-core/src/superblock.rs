@@ -5,10 +5,8 @@ use emberkv_buf::AlignedBuf;
 use emberkv_hash::crc32c;
 
 use crate::api::{Action, IoBuf, IoId};
-use crate::consts::{
-    BLOCK, KEY_MIN, MAX_SSD_SEGS, NONE_U32, REC_ALIGN, REC_HDR, SB_SIZE, SEG_HDR, SEG_SIZE,
-    SLOTS_PER_BUCKET,
-};
+use crate::ckpt_format::ENTRY_HDR;
+use crate::consts::{BLOCK, BUCKETS_PER_PAGE, MAX_SSD_SEGS, NONE_U32, SB_SIZE, SEG_HDR, SEG_SIZE};
 use crate::record::RecordError;
 use crate::types::{Lsn, SegId, Time};
 
@@ -203,28 +201,28 @@ pub fn pick_superblock_in_place(a: &[u8], b: &[u8]) -> Option<Superblock> {
     }
 }
 
-/// Upper bound on `nbuckets` derived purely from the file size (`ssd_segs`).
+/// Main index pages one CKPT segment holds: a page is one block behind its
+/// entry header, and an entry does not cross segments (`docs/formats.md`
+/// sections 9.1 and 9.2).
+const CKPT_PAGES_PER_SEG: u32 = (SEG_SIZE - SEG_HDR) / (BLOCK + ENTRY_HDR);
+
+/// CKPT segments the main index table of `nbuckets` buckets needs.
+pub(crate) fn ckpt_main_segs(nbuckets: u32) -> u32 {
+    nbuckets
+        .div_ceil(BUCKETS_PER_PAGE as u32)
+        .div_ceil(CKPT_PAGES_PER_SEG)
+}
+
+/// The largest `nbuckets` of a store of `ssd_segs` segments: the most whose
+/// main index pages fit in that many CKPT segments, at most `u32::MAX` (D-40).
 ///
-/// Reasoning:
-/// - Each SSD segment has `SEG_SIZE - SEG_HDR` = 1,048,512 bytes of record
-///   space (`docs/formats.md` sections 1 and 7.1).
-/// - The smallest valid record is `REC_MIN` = `round_up_8(REC_HDR + KEY_MIN)`
-///   = 40 bytes (`docs/formats.md` section 6), so one segment holds at most
-///   `(SEG_SIZE - SEG_HDR) / REC_MIN` = 26,212 records.
-/// - All `ssd_segs` segments together hold at most `ssd_segs * 26,212`
-///   records. Since the main index table is sized at
-///   `nbuckets = ceil(max_keys / SLOTS_PER_BUCKET)` with `SLOTS_PER_BUCKET = 7`
-///   (`docs/formats.md` section 5), the file never needs more than
-///   `ceil(ssd_segs * 26,212 / 7)` buckets (clamped to `u32::MAX`, at most
-///   ~22.9% of the file size).
-/// - `format` enforces this same bound on the writing side so every store
-///   created by `format` passes the check at open.
+/// It is there so that a superblock cannot ask for an absurd index allocation:
+/// the main table is never larger than the segment area of the file. It is not
+/// a bound on the keys of the SSD, as the index also holds keys that are only
+/// in RAM. A store above it can never complete a checkpoint.
 pub fn max_nbuckets(ssd_segs: u32) -> u32 {
-    let rec_min = (REC_HDR + KEY_MIN as u32).next_multiple_of(REC_ALIGN);
-    let recs_per_seg = u64::from((SEG_SIZE - SEG_HDR) / rec_min);
-    let max_recs = u64::from(ssd_segs).saturating_mul(recs_per_seg);
-    let max_buckets = max_recs.div_ceil(SLOTS_PER_BUCKET as u64);
-    u32::try_from(max_buckets).unwrap_or(u32::MAX)
+    let buckets = u64::from(ssd_segs) * u64::from(CKPT_PAGES_PER_SEG) * BUCKETS_PER_PAGE as u64;
+    u32::try_from(buckets).unwrap_or(u32::MAX)
 }
 
 /// File offset of the superblock numbered `sb_seq`: odd numbers go to copy A,
@@ -626,11 +624,18 @@ mod tests {
     #[test]
     fn max_nbuckets_and_format_bound_index_size_from_file_size() {
         assert_eq!(max_nbuckets(0), 0);
-        assert_eq!(max_nbuckets(1), 3_745);
-        assert_eq!(max_nbuckets(64), 239_653);
-        assert!(max_nbuckets(64) < 63 * 254 * 64);
-        assert!(max_nbuckets(300_000) < u32::MAX);
+        // 254 pages of 64 buckets in each segment.
+        assert_eq!(max_nbuckets(1), 16_256);
+        assert_eq!(max_nbuckets(64), 64 * 16_256);
+        for segs in [1, 2, 64, 4096] {
+            assert_eq!(ckpt_main_segs(max_nbuckets(segs)), segs);
+            assert_eq!(ckpt_main_segs(max_nbuckets(segs) + 1), segs + 1);
+        }
+        assert!(max_nbuckets(264_208) < u32::MAX);
         assert_eq!(max_nbuckets(MAX_SSD_SEGS), u32::MAX);
+        // `--shard-gb 0.0625 --max-keys 1750000`: healthy, RAM holds the keys
+        // that the SSD cannot.
+        assert!(max_nbuckets(64) >= 250_000);
 
         // format accepts nbuckets == max_nbuckets(ssd_segs) and refuses above it or 0.
         let ok_cfg = FormatConfig {

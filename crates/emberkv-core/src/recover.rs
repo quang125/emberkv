@@ -54,12 +54,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use emberkv_buf::AlignedBuf;
 
 use crate::api::{Action, IoError, Phase};
-use crate::ckpt_format::{SegEntry, ENTRY_HDR};
+use crate::ckpt_format::SegEntry;
 use crate::ckpt_load::{CkptLoad, LoadStep, Loaded};
 use crate::commit::{D0Log, FIRST_CHAIN_SEQ};
-use crate::consts::{
-    BLOCK, BUCKETS_PER_PAGE, REC_HDR, REPLAY_READS_MAX, SB_SIZE, SEG_HDR, SEG_SIZE,
-};
+use crate::consts::{BLOCK, REC_HDR, REPLAY_READS_MAX, SB_SIZE, SEG_HDR, SEG_SIZE};
 use crate::index::{Index, IndexFull};
 use crate::io::{BootItem, IoPurpose};
 use crate::ops::{is_expired, key_hash_of, lock_key, probe_of, OpId, Pending, Verify};
@@ -67,7 +65,8 @@ use crate::record::{decode, decode_seg_header, RecordCrc, RecordRef};
 use crate::segtab::{cold_range, merge_expire, ssd_offset, SegImage, SegState, SegTab};
 use crate::shard::Shard;
 use crate::superblock::{
-    decode_superblock_at, max_nbuckets, pick_superblock_in_place, superblock_offset, Superblock,
+    ckpt_main_segs, decode_superblock_at, max_nbuckets, pick_superblock_in_place,
+    superblock_offset, Superblock,
 };
 use crate::types::{span_of, Addr, Class, Lsn, SegId, Slot, Stream, Time};
 
@@ -563,8 +562,7 @@ impl Shard {
         if sb.ckpt_lsn == Lsn::MAX {
             return self.fail("the D0 record numbers of the store are used up", out);
         }
-        // Bound `nbuckets` by the physical record capacity of the file (both
-        // with and without a checkpoint) before any `Index` allocation.
+        // No absurd `Index` allocation, with or without a checkpoint (D-40).
         let max_buckets = max_nbuckets(sb.ssd_segs);
         if sb.nbuckets > max_buckets {
             let reason = format!(
@@ -573,11 +571,8 @@ impl Shard {
             );
             return self.fail(&reason, out);
         }
-        // Each main page occupies one block plus its entry header and fits
-        // entirely in one CKPT segment (formats.md sections 9.1 and 9.2).
-        let pages_per_seg = (SEG_SIZE - SEG_HDR) / (BLOCK + ENTRY_HDR);
-        let main_pages = sb.nbuckets.div_ceil(BUCKETS_PER_PAGE as u32);
-        if sb.ckpt_first_seg.is_some() && main_pages.div_ceil(pages_per_seg) >= sb.ssd_segs {
+        // A checkpoint needs segments for the main pages and one for the log.
+        if sb.ckpt_first_seg.is_some() && ckpt_main_segs(sb.nbuckets) >= sb.ssd_segs {
             return self.fail("the checkpoint index cannot fit in the store", out);
         }
         let load = match CkptLoad::new(&sb) {

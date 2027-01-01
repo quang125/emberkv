@@ -51,4 +51,4 @@ The agent writes here when the documents are missing something or contradict eac
 | Kind | Next number |
 |---|---|
 | BUG | 4 |
-| D | 36 |
+| D | 41 |
