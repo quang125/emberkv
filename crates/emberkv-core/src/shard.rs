@@ -7,6 +7,7 @@
 //! checkpoint is over. It flushes the C streams and takes a clean checkpoint
 //! before `Stopped`. An I/O error on the write path is `Fatal`.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, VecDeque};
 
 use emberkv_buf::AlignedBuf;
@@ -80,6 +81,11 @@ pub struct Shard {
     pub(crate) locks: KeyLocks,
     /// Operations that wait for I/O or for a key lock.
     pub(crate) ops: OpTable,
+    /// The waiting operation that holds each key lock, so that the INV-24 check
+    /// finds it without walking `ops`.
+    pub(crate) holders: BTreeMap<u64, OpId>,
+    /// The first breach of INV-24 seen where it happened.
+    pub(crate) lock_violation: OnceCell<String>,
     /// Durable writes whose commit is not over, in LSN order.
     pub(crate) committing: VecDeque<(Lsn, OpId)>,
     /// I/O actions in flight.
@@ -176,6 +182,8 @@ impl Shard {
             evict: Evictor::new(),
             locks: KeyLocks::new(),
             ops: OpTable::new(),
+            holders: BTreeMap::new(),
+            lock_violation: OnceCell::new(),
             committing: VecDeque::new(),
             io: IoTable::new(),
             d0: None,
@@ -250,6 +258,11 @@ impl Shard {
 
     /// Processes one event.
     pub fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>) {
+        self.handle_event(now, ev, out);
+        self.audit_departed();
+    }
+
+    fn handle_event(&mut self, now: Time, ev: Event, out: &mut Vec<Action>) {
         if self.phase == Phase::Stopped {
             return;
         }
@@ -394,6 +407,38 @@ impl Shard {
             self.wake_background(now, out);
             self.refresh_gauges();
         }
+        self.audit_departed();
+    }
+
+    /// INV-24 for the slots that left their address in this call: none was one
+    /// that the holder of its key lock has saved.
+    fn audit_departed(&mut self) {
+        if let Some(detail) = self.departed_violation() {
+            let _ = self.lock_violation.set(detail);
+        }
+        self.index.clear_departed();
+    }
+
+    pub(crate) fn departed_violation(&self) -> Option<String> {
+        self.index.departed().iter().find_map(|&(lock, addr)| {
+            if !self.locks.is_held(lock) {
+                return None;
+            }
+            let id = *self.holders.get(&lock)?;
+            let pending = self.ops.get(id)?;
+            let (probe, mut saved) = check::saved_addrs(pending)?;
+            saved.extend(self.io.iter().filter_map(|p| match *p {
+                IoPurpose::VerifyRead { op, addr, .. } if op == id => Some(addr),
+                _ => None,
+            }));
+            let gone = saved.contains(&addr)
+                && !self
+                    .index
+                    .candidates(probe)
+                    .iter()
+                    .any(|s| s.addr() == addr);
+            gone.then(|| format!("INV-24: missing slot at {addr:?} for key lock {lock:#x}"))
+        })
     }
 
     /// Checks the structural invariants, reading every record whole (`check.rs`).
@@ -492,13 +537,12 @@ impl Machine for Shard {
         check_cleaner::clean_view(self)
     }
 
-    fn check_key_locks(&self, seen: &mut u64) -> Result<(), String> {
-        // A saved address was in the index when it was saved: only a slot that
-        // left its address since can have broken that.
-        if std::mem::replace(seen, self.index.dropped()) == self.index.dropped() {
-            return Ok(());
+    fn check_key_locks(&self) -> Result<(), String> {
+        // What `handle` and `tick` found, and what no call has audited yet.
+        match self.lock_violation.get().cloned() {
+            Some(detail) => Err(detail),
+            None => self.departed_violation().map_or(Ok(()), Err),
         }
-        check::check_pending_slots(self)
     }
 
     fn mirrors_superblock(&self) -> bool {

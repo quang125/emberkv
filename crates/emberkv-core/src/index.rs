@@ -15,6 +15,7 @@ use core::mem::size_of;
 use crate::consts::{
     BUCKETS_PER_PAGE, BUCKET_SIZE, FREQ_MAX, OFF_BITS, SEG_ID_BITS, SLOTS_PER_BUCKET,
 };
+use crate::ops::lock_key;
 use crate::types::{Addr, Class, Slot};
 
 // ---------------------------------------------------------------------------
@@ -251,8 +252,10 @@ pub struct Index {
     used: u64,
     /// Non-empty slots in overflow buckets, kept by every change.
     ovf_used: u64,
-    /// Times a slot left its address: `replace`, `remove`, `remove_where`.
-    dropped: u64,
+    /// The slots that left their address (`replace`, `remove`,
+    /// `remove_where`) since `clear_departed`: key lock of each and the address
+    /// it left. Read by the INV-24 check.
+    departed: Vec<(u64, Addr)>,
 }
 
 /// `Index::insert` needed a new overflow bucket and the overflow area already
@@ -280,7 +283,7 @@ impl Index {
             ovf_limit: OVF_BUCKETS_MAX,
             used: 0,
             ovf_used: 0,
-            dropped: 0,
+            departed: Vec::new(),
         }
     }
 
@@ -348,7 +351,7 @@ impl Index {
             Some(Found { id, i, .. }) => {
                 let cell = &mut self.get_mut(id).slots[i];
                 *cell = cell.with_addr(new, span);
-                self.dropped += 1;
+                self.note_departed(p.hm, p.tag, p.class, old);
                 true
             }
             None => false,
@@ -366,7 +369,7 @@ impl Index {
         let after = bk.next;
         let emptied = bk.is_empty();
         self.used -= 1;
-        self.dropped += 1;
+        self.note_departed(p.hm, p.tag, p.class, addr);
         if matches!(id, BucketId::Overflow(_)) {
             self.ovf_used -= 1;
         }
@@ -412,7 +415,8 @@ impl Index {
                         // right even if a later call of `f` panics.
                         self.get_mut(id).slots[i] = Slot::EMPTY;
                         self.used -= 1;
-                        self.dropped += 1;
+                        self.departed
+                            .push((lock_key(b, s.tag(), s.class()), s.addr()));
                         if matches!(id, BucketId::Overflow(_)) {
                             self.ovf_used -= 1;
                         }
@@ -437,10 +441,18 @@ impl Index {
 
     // --- sizes and full scans -------------------------------------------------
 
-    /// How many times a slot left its address so far. While this stands still,
-    /// every address found in the index is still there.
-    pub(crate) fn dropped(&self) -> u64 {
-        self.dropped
+    /// The slots that left their address since `clear_departed`.
+    pub(crate) fn departed(&self) -> &[(u64, Addr)] {
+        &self.departed
+    }
+
+    pub(crate) fn clear_departed(&mut self) {
+        self.departed.clear();
+    }
+
+    fn note_departed(&mut self, hm: u32, tag: u16, class: Class, addr: Addr) {
+        let bucket = bucket_of(hm, self.nbuckets);
+        self.departed.push((lock_key(bucket, tag, class), addr));
     }
 
     /// Slots in use.

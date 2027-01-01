@@ -3,8 +3,8 @@
 //! only after a checkpoint that began after it entered that state. The runner
 //! gives the watch the state after every step of one opening.
 //!
-//! The cleaner rests while a checkpoint runs, so no checkpoint is under way when
-//! a segment enters `PendingFree`: any that takes effect later began later.
+//! A checkpoint that was under way when a segment entered `PendingFree` does not
+//! count: one more has to take effect.
 
 use std::collections::BTreeMap;
 
@@ -15,17 +15,38 @@ use emberkv_core::api::CleanView;
 struct Seen {
     seq: u64,
     sealed: bool,
-    /// `Some`: `PendingFree`, with the checkpoints in effect when first seen so.
-    pending: Option<u64>,
+    /// `Some`: `PendingFree`.
+    pending: Option<Pending>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    /// Checkpoints in effect when first seen `PendingFree`.
+    entered: u64,
+    /// A checkpoint that began before was under way then, and still is.
+    during: bool,
+    /// The one under way then took effect or is still to: it does not count.
+    skip: u64,
 }
 
 /// The durable segments of one opening of the machine.
 #[derive(Debug, Default)]
 pub struct Inv12Watch {
     seen: BTreeMap<u32, Seen>,
+    /// A checkpoint was under way at the step before.
+    running: bool,
+    /// Checkpoints and LSN mark of the step before.
+    ckpt: (u64, u64),
 }
 
 impl Inv12Watch {
+    /// True when the checkpoint in effect is another than at the call before:
+    /// from here on both superblock copies have to name it.
+    pub fn took_effect(&mut self, view: &CleanView) -> bool {
+        let ckpt = (view.checkpoints, view.ckpt_lsn);
+        std::mem::replace(&mut self.ckpt, ckpt) != ckpt
+    }
+
     /// Compares `view` with the one before. Returns how many segments became
     /// `PendingFree` and how many left it.
     pub fn see(&mut self, view: &CleanView) -> Result<(u64, u64), String> {
@@ -38,6 +59,28 @@ impl Inv12Watch {
                 returned += u64::from(left(d.seg, o, view.checkpoints)?);
             }
             let entered = same.and_then(|o| o.pending);
+            // Under way both before and at this step, with none taking effect
+            // between: it began before the segment became `PendingFree`.
+            let during = self.running && view.ckpt_running;
+            let pending = d.pending.then(|| match entered {
+                None => Pending {
+                    entered: view.checkpoints,
+                    during,
+                    skip: u64::from(during),
+                },
+                // It was given up without taking effect: the next one is new.
+                Some(p) if p.during && !view.ckpt_running && view.checkpoints == p.entered => {
+                    Pending {
+                        during: false,
+                        skip: 0,
+                        ..p
+                    }
+                }
+                Some(p) => Pending {
+                    during: p.during && view.ckpt_running && view.checkpoints == p.entered,
+                    ..p
+                },
+            });
             if entered.is_some() && !d.pending {
                 return Err(format!(
                     "INV-12: segment {} is no longer PendingFree",
@@ -53,7 +96,7 @@ impl Inv12Watch {
                 Seen {
                     seq: d.seq,
                     sealed: d.sealed,
-                    pending: d.pending.then(|| entered.unwrap_or(view.checkpoints)),
+                    pending,
                 },
             );
         }
@@ -61,6 +104,7 @@ impl Inv12Watch {
             returned += u64::from(left(seg, o, view.checkpoints)?);
         }
         self.seen = next;
+        self.running = view.ckpt_running;
         Ok((swept, returned))
     }
 }
@@ -68,9 +112,9 @@ impl Inv12Watch {
 /// The use `o` of segment `seg` is over. True when it was `PendingFree`.
 fn left(seg: u32, o: Seen, checkpoints: u64) -> Result<bool, String> {
     match o.pending {
-        Some(entered) if checkpoints > entered => Ok(true),
+        Some(p) if checkpoints > p.entered + p.skip => Ok(true),
         Some(_) => Err(format!(
-            "INV-12: segment {seg} was reused with no checkpoint since it became PendingFree"
+            "INV-12: segment {seg} was reused with no checkpoint begun since it became PendingFree"
         )),
         None if o.sealed => Err(format!("INV-12: segment {seg} left Sealed without a sweep")),
         None => Ok(false),
@@ -108,6 +152,43 @@ mod tests {
         assert_eq!(w.see(&view(3, &[(0, 1, 'p')])), Ok((1, 0)));
         assert_eq!(w.see(&view(3, &[(0, 1, 'p')])), Ok((0, 0)));
         assert_eq!(w.see(&view(4, &[(0, 9, 'o')])), Ok((0, 1)));
+    }
+
+    fn during(checkpoints: u64, running: bool, segs: &[(u32, u64, char)]) -> CleanView {
+        CleanView {
+            ckpt_running: running,
+            ..view(checkpoints, segs)
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_under_way_when_the_segment_became_pending_does_not_count() {
+        let mut w = Inv12Watch::default();
+        assert_eq!(w.see(&during(5, true, &[(0, 1, 's')])), Ok((0, 0)));
+        assert_eq!(w.see(&during(5, true, &[(0, 1, 'p')])), Ok((1, 0)));
+        let e = w
+            .see(&during(6, false, &[(0, 9, 'o')]))
+            .expect_err("it began before");
+        assert!(e.starts_with("INV-12"), "{e}");
+    }
+
+    #[test]
+    fn the_checkpoint_after_the_one_under_way_counts() {
+        let mut w = Inv12Watch::default();
+        assert!(w.see(&during(5, true, &[(0, 1, 's')])).is_ok());
+        assert!(w.see(&during(5, true, &[(0, 1, 'p')])).is_ok());
+        assert!(w.see(&during(6, false, &[(0, 1, 'p')])).is_ok());
+        assert!(w.see(&during(6, true, &[(0, 1, 'p')])).is_ok());
+        assert_eq!(w.see(&during(7, false, &[(0, 9, 'o')])), Ok((0, 1)));
+    }
+
+    #[test]
+    fn a_checkpoint_given_up_does_not_raise_the_bar() {
+        let mut w = Inv12Watch::default();
+        assert!(w.see(&during(5, true, &[(0, 1, 's')])).is_ok());
+        assert!(w.see(&during(5, true, &[(0, 1, 'p')])).is_ok());
+        assert!(w.see(&during(5, false, &[(0, 1, 'p')])).is_ok());
+        assert_eq!(w.see(&during(6, false, &[(0, 9, 'o')])), Ok((0, 1)));
     }
 
     #[test]

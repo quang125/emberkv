@@ -541,6 +541,11 @@ pub struct CleanView {
     pub copy_sync: bool,
     /// Checkpoints that took effect since the opening.
     pub checkpoints: u64,
+    /// The checkpoint the machine takes to be in effect: its first segment, as
+    /// its superblock names it.
+    pub ckpt_first_seg: Option<u32>,
+    /// The LSN mark of that checkpoint, as replay uses it.
+    pub ckpt_lsn: u64,
     /// Every D0, D1 and D2 segment in use.
     pub durable: Vec<DurableSeg>,
 }
@@ -568,10 +573,9 @@ pub trait Machine {
         CleanView::default()
     }
     /// INV-24 alone, cheap enough for a simulator to ask after every step: the
-    /// state it forbids lasts only while a lock is held. `seen` belongs to the
-    /// caller and starts as `u64::MAX`: a machine may keep a count in it and
-    /// skip the check while nothing that could break the invariant happened.
-    fn check_key_locks(&self, _seen: &mut u64) -> Result<(), String> {
+    /// state it forbids lasts only while a lock is held. A breach stays
+    /// reported from then on.
+    fn check_key_locks(&self) -> Result<(), String> {
         Ok(())
     }
     /// Whether both superblock copies carry the state of the opening once the

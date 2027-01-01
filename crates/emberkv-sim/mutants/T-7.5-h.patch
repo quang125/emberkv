@@ -1,0 +1,25 @@
+# scenario: cleaner
+# seeds: 2000
+# expect: INV-24
+diff --git a/crates/emberkv-core/src/cleaner.rs b/crates/emberkv-core/src/cleaner.rs
+index b14770f..b90ecbc 100644
+--- a/crates/emberkv-core/src/cleaner.rs
++++ b/crates/emberkv-core/src/cleaner.rs
+@@ -776,7 +776,16 @@ impl Shard {
+             return Handled::Done;
+         };
+         let lock = lock_key(h.bucket(self.cfg.nbuckets), h.tag(), rec.class);
+-        if self.locks.is_held(lock) {
++        let verifying = self.holders.get(&lock).is_some_and(|&id| {
++            matches!(
++                self.ops.get(id),
++                Some(crate::ops::Pending::WriteDur(crate::ops::WriteDur {
++                    verify: crate::ops::Verify::Pending { .. },
++                    ..
++                }))
++            )
++        });
++        if self.locks.is_held(lock) && !verifying {
+             return Handled::Locked;
+         }
+         if is_expired(rec.expire_at, now.wall_s) {

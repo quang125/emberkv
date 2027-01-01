@@ -676,6 +676,7 @@ impl Shard {
             bad_seen,
             arrived,
         });
+        self.holders.insert(lock, op);
         self.issue_get_read(op, first, out);
     }
 
@@ -753,6 +754,7 @@ impl Shard {
         };
         let (probe, cur, reread) = (*probe, *cur, *reread);
         let durable = probe.class == Class::Durable;
+        self.expect_slot(probe, cur, "a GET read came back");
         // The lock keeps the slot of `cur` in place (INV-24).
         let Some(slot) = self
             .index
@@ -1161,6 +1163,8 @@ impl Shard {
             arrived,
         }));
         self.committing.push_back((started.lsn, id));
+        let lock = self.probe_lock(started.probe);
+        self.holders.insert(lock, id);
         self.submit_verify(id, &started.reads, out);
     }
 
@@ -1310,6 +1314,9 @@ impl Shard {
                 (false, true)
             }
         };
+        // Before the address is saved, and before the write may end in this
+        // call.
+        self.expect_slot(probe, addr, "a verify read came back");
         let Some(Verify::Pending {
             waiting,
             found,
@@ -1517,11 +1524,41 @@ impl Shard {
         hot_home(&self.segs, addr)
     }
 
+    /// The key lock that covers `probe`.
+    pub(crate) fn probe_lock(&self, probe: Probe) -> u64 {
+        let bucket = KeyHash(u64::from(probe.hm) << u16::BITS).bucket(self.cfg.nbuckets);
+        lock_key(bucket, probe.tag, probe.class)
+    }
+
+    /// INV-24, where an operation relies on an address it saved: a slot that
+    /// should be there is not.
+    fn note_missing(&self, probe: Probe, addr: Addr, what: &str) {
+        let _ = self.lock_violation.set(format!(
+            "INV-24: missing slot at {addr:?} for key lock {:#x}: {what}",
+            self.probe_lock(probe)
+        ));
+    }
+
+    /// INV-24: `addr` is about to be used or saved by the holder of the lock of
+    /// `probe`, so the index must still have it.
+    fn expect_slot(&self, probe: Probe, addr: Addr, what: &str) {
+        if !self
+            .index
+            .candidates(probe)
+            .iter()
+            .any(|s| s.addr() == addr)
+        {
+            self.note_missing(probe, addr, what);
+        }
+    }
+
     /// Removes the slot and accounts for the record and its original.
     pub(crate) fn unlink(&mut self, probe: Probe, addr: Addr) {
         let home = self.home_of(addr);
         if self.index.remove(probe, addr) {
             self.debit_record(addr, home);
+        } else {
+            self.note_missing(probe, addr, "a slot to remove");
         }
     }
 
@@ -1530,6 +1567,8 @@ impl Shard {
         let home = self.home_of(old);
         if self.index.replace(probe, old, new, span) {
             self.debit_record(old, home);
+        } else {
+            self.note_missing(probe, old, "a slot to replace");
         }
     }
 
@@ -1567,6 +1606,13 @@ impl Shard {
     /// Releases a key lock and runs the requests queued behind it, in arrival
     /// order, until one of them holds the lock again (section 6.3).
     fn release_lock(&mut self, lock: u64, now: Time, out: &mut Vec<Action>) {
+        if let Some(holder) = self.holders.remove(&lock) {
+            if self.ops.get(holder).is_some() {
+                let _ = self.lock_violation.set(format!(
+                    "INV-24: key lock {lock:#x} released while its holder still waits"
+                ));
+            }
+        }
         let mut waiting = self.locks.release(lock);
         while let Some(id) = waiting.pop_front() {
             let Some(Pending::Queued(req)) = self.ops.remove(id) else {

@@ -23,6 +23,8 @@ BLOCK
 
 ### [BLOCKER] F1: INV-24 check misses locked cold slots moved during `VerifyRead`, and `Index::dropped` skips `check_pending_slots` when `VerifyReadDone` saves a stale `old` address
 
+**Status: fixed (T-7.8).** The shard audits the slots that left their address in each `handle` and `tick` against what the holder of the key lock has saved, reads in flight included; a saved address is checked again when its read comes back; an install or unlink that finds no slot and a lock released under its holder are violations; the simulator asks after every step of every scenario. Tests in `check.rs`: `a_slot_moved_while_its_verify_read_is_in_flight_is_inv_24`, `a_stale_address_saved_by_a_verify_read_is_inv_24`, `a_stale_address_used_in_the_call_that_ends_the_write_is_inv_24`, `a_slot_that_an_install_or_unlink_does_not_find_is_inv_24`, `a_slot_moved_under_a_cold_get_is_inv_24`. Mutant `T-7.5-h`.
+
 - **Where:** `crates/emberkv-core/src/check.rs:186-210`, `crates/emberkv-core/src/shard.rs:495-502`, `crates/emberkv-sim/src/runner.rs:2196-2211`
 - **Problem:**
   1. `check_pending_slots` (`check.rs:186-210`) checks `cur` of `GetCold` and `found`, `damaged`, `old` of `Verify`, but does **not** check the candidate addresses of in-flight `IoPurpose::VerifyRead { op, addr, .. }` entries in `shard.io`. While `Verify::Pending { waiting > 0, found: None, damaged: [] }`, the checked address list is empty.
@@ -44,6 +46,8 @@ BLOCK
 ---
 
 ### [BLOCKER] F2: Simulator INV-12 and INV-19 checks do not enforce "checkpoint began after `PendingFree`" or D-38 dual-superblock durability at checkpoint effect
+
+**Status: fixed (T-7.8).** `Inv12Watch` does not count a checkpoint that was under way when the segment became `PendingFree`; whenever the checkpoint in effect changes, the runner wants both superblock copies durable and naming it; the simulator reads copies with `decode_superblock_at` only. Tests: `a_checkpoint_under_way_when_the_segment_became_pending_does_not_count`, `the_checkpoint_after_the_one_under_way_counts`, `a_checkpoint_given_up_does_not_raise_the_bar` (`inv12.rs`), `a_checkpoint_in_effect_wants_both_copies_to_name_it` (`runner.rs`). Mutants `T-7.7-a` (now also caught as INV-12) and `T-7.5-i`.
 
 - **Where:** `crates/emberkv-sim/src/inv12.rs:19,53,69-76`, `crates/emberkv-sim/src/runner.rs:1545-1554,2196-2220,2945-2960,3120-3130`, `crates/emberkv-core/src/check_cleaner.rs:30-48`, `crates/emberkv-core/src/check.rs:155-177`
 - **Problem:**

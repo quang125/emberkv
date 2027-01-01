@@ -44,13 +44,14 @@ use crate::consts::{
 };
 use crate::cstream::C_STREAMS;
 use crate::dstream::COPY_STREAMS;
+use crate::index::Probe;
 use crate::io::IoPurpose;
-use crate::ops::{key_hash_of, lock_key, Pending, Verify, WriteDur};
+use crate::ops::{key_hash_of, Pending, Verify, WriteDur};
 use crate::record::{decode, decode_seg_header, encoded_len, RecordCrc, RecordRef};
 use crate::segtab::{cold_range, decode_cold, ssd_offset, SegMeta, SegState, SegTab};
 use crate::shard::Shard;
 use crate::superblock::decode_superblock_at;
-use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Slot, Stream};
+use crate::types::{span_of, Addr, Class, Lsn, SegId, Slot, Stream};
 
 // ---------------------------------------------------------------------------
 // Record header, as `check_quick` reads it (`docs/formats.md` section 6)
@@ -183,27 +184,56 @@ fn check_ready_superblock(shard: &Shard, disk: &dyn DiskView) -> Result<(), Stri
     Ok(())
 }
 
-/// INV-24: each saved candidate address is still in the probe of the lock
-/// held by its operation. Replay uses the same locks during boot.
+/// The addresses that a waiting operation has saved, besides those of the
+/// verify reads in flight; `None` for one that only queues.
+pub(crate) fn saved_addrs(pending: &Pending) -> Option<(Probe, Vec<Addr>)> {
+    match pending {
+        Pending::Queued(_) => None,
+        Pending::GetCold { probe, cur, .. } => Some((*probe, vec![*cur])),
+        Pending::WriteDur(WriteDur { probe, verify, .. })
+        | Pending::Replay { probe, verify, .. } => {
+            let saved = match verify {
+                Verify::Pending { found, damaged, .. } => {
+                    found.iter().chain(damaged).copied().collect()
+                }
+                Verify::Done { old } => old.iter().copied().collect(),
+            };
+            Some((*probe, saved))
+        }
+    }
+}
+
+/// INV-24: each saved candidate address, the candidate of each verify read in
+/// flight included, is still in the probe of the lock held by its operation.
+/// Replay uses the same locks during boot.
 pub(crate) fn check_pending_slots(shard: &Shard) -> Result<(), String> {
-    for pending in shard.ops.iter() {
-        let (probe, addr, damaged) = match pending {
-            Pending::Queued(_) => continue,
-            Pending::GetCold { probe, cur, .. } => (*probe, Some(*cur), &[][..]),
-            Pending::WriteDur(WriteDur { probe, verify, .. })
-            | Pending::Replay { probe, verify, .. } => match verify {
-                Verify::Pending { found, damaged, .. } => (*probe, *found, &damaged[..]),
-                Verify::Done { old } => (*probe, *old, &[][..]),
-            },
-        };
-        let bucket = KeyHash(u64::from(probe.hm) << u16::BITS).bucket(shard.cfg.nbuckets);
-        let lock = lock_key(bucket, probe.tag, probe.class);
-        let candidates = shard.index.candidates(probe);
-        for &addr in addr.iter().chain(damaged) {
-            if !shard.locks.is_held(lock) || !candidates.iter().any(|slot| slot.addr() == addr) {
-                return Err(format!(
-                    "INV-24: missing slot at {addr:?} for key lock {lock:#x}"
-                ));
+    if let Some(detail) = shard.lock_violation.get() {
+        return Err(detail.clone());
+    }
+    let holds = |probe: Probe, addr: Addr| {
+        let lock = shard.probe_lock(probe);
+        let found = shard
+            .index
+            .candidates(probe)
+            .iter()
+            .any(|s| s.addr() == addr);
+        if shard.locks.is_held(lock) && found {
+            Ok(())
+        } else {
+            Err(format!(
+                "INV-24: missing slot at {addr:?} for key lock {lock:#x}"
+            ))
+        }
+    };
+    for (probe, saved) in shard.ops.iter().filter_map(saved_addrs) {
+        for addr in saved {
+            holds(probe, addr)?;
+        }
+    }
+    for purpose in shard.io.iter() {
+        if let IoPurpose::VerifyRead { op, addr, .. } = *purpose {
+            if let Some((probe, _)) = shard.ops.get(op).and_then(saved_addrs) {
+                holds(probe, addr)?;
             }
         }
     }
@@ -2273,8 +2303,7 @@ mod durable_tests {
 #[cfg(test)]
 mod cold_tests {
     use super::*;
-    use crate::api::Response;
-    use crate::index::Probe;
+    use crate::api::{Machine, Op, Response};
     use crate::ops::probe_of;
     use crate::record::{encode, RecordSpec};
     use crate::segtab::SegImage;
@@ -2334,6 +2363,117 @@ mod cold_tests {
                 Ok(()) => panic!("want {inv}, got Ok"),
             }
         }
+    }
+
+    // INV-24 while a durable PUT verifies the cold record of its key (finding
+    // F1 of the stage 7 review).
+
+    /// A durable PUT of `a` that holds the key lock, its verify read in flight:
+    /// the request, and the probe and old address of the key.
+    fn put_in_verify(rig: &mut D0Rig) -> (u32, Probe, Addr) {
+        let probe = probe_of(key_hash_of(SEED, Class::Durable, b"a"), Class::Durable);
+        let old = slot_of(rig, b"a").addr();
+        let id = rig.send(dput(b"a", b"new value", 0));
+        assert_eq!(rig.reads().len(), 1);
+        (id, probe, old)
+    }
+
+    /// What a cleaner that ignores the lock does to the slot at `old`.
+    fn move_slot(rig: &mut D0Rig, probe: Probe, old: Addr) {
+        let new = Addr::new(old.seg(), old.offset() + 8).expect("an address");
+        rig.shard.move_to_copy(probe, old, new, 64);
+    }
+
+    fn assert_inv24(rig: &D0Rig) {
+        let found = rig.shard.check_key_locks();
+        assert!(
+            found.as_ref().is_err_and(|e| e.starts_with("INV-24: ")),
+            "{found:?}"
+        );
+    }
+
+    /// Completes everything in the queue but the reads.
+    fn commit_only(rig: &mut D0Rig) {
+        rig.tick();
+        while let Some(at) = rig.io.iter().position(|io| !matches!(io, Io::Read { .. })) {
+            rig.step_at(at);
+        }
+    }
+
+    fn answer_read(rig: &mut D0Rig) {
+        let (_, offset, len) = rig.reads()[0];
+        let buf = rig.disk_buf(offset, len);
+        let at = rig
+            .io
+            .iter()
+            .position(|io| matches!(io, Io::Read { .. }))
+            .expect("a read");
+        rig.read_done_at(at, Ok(buf));
+    }
+
+    #[test]
+    fn a_slot_moved_while_its_verify_read_is_in_flight_is_inv_24() {
+        let mut rig = cold_rig();
+        let (_, probe, old) = put_in_verify(&mut rig);
+        assert_eq!(rig.shard.check_key_locks(), Ok(()));
+        assert_eq!(check_pending_slots(&rig.shard), Ok(()));
+        move_slot(&mut rig, probe, old);
+        assert_inv24(&rig);
+        // The full walk sees it on its own, from the read in flight.
+        rig.shard.index.clear_departed();
+        assert!(check_pending_slots(&rig.shard).is_err_and(|e| e.starts_with("INV-24: ")));
+    }
+
+    #[test]
+    fn a_stale_address_saved_by_a_verify_read_is_inv_24() {
+        let mut rig = cold_rig();
+        let (_, probe, old) = put_in_verify(&mut rig);
+        move_slot(&mut rig, probe, old);
+        rig.unchecked = true;
+        // As if the move had gone unseen: saving the address must be caught.
+        rig.shard.index.clear_departed();
+        answer_read(&mut rig);
+        assert_inv24(&rig);
+    }
+
+    #[test]
+    fn a_stale_address_used_in_the_call_that_ends_the_write_is_inv_24() {
+        let mut rig = cold_rig();
+        let (id, probe, old) = put_in_verify(&mut rig);
+        commit_only(&mut rig);
+        assert!(rig.take_replies().is_empty());
+        move_slot(&mut rig, probe, old);
+        rig.shard.index.clear_departed();
+        // Read and install are one call: the operation is gone when it returns.
+        rig.unchecked = true;
+        answer_read(&mut rig);
+        assert_eq!(rig.take_replies(), [(id, Response::Ok)]);
+        assert!(rig.shard.ops.is_empty());
+        assert_inv24(&rig);
+    }
+
+    #[test]
+    fn a_slot_that_an_install_or_unlink_does_not_find_is_inv_24() {
+        let mut rig = cold_rig();
+        let probe = probe_of(key_hash_of(SEED, Class::Durable, b"a"), Class::Durable);
+        let old = slot_of(&rig, b"a").addr();
+        let gone = Addr::new(old.seg(), old.offset() + 8).expect("an address");
+        rig.shard.unlink(probe, gone);
+        assert_inv24(&rig);
+    }
+
+    #[test]
+    fn a_slot_moved_under_a_cold_get_is_inv_24() {
+        let mut rig = cold_rig();
+        let probe = probe_of(key_hash_of(SEED, Class::Durable, b"a"), Class::Durable);
+        let old = slot_of(&rig, b"a").addr();
+        rig.send(Op::Get {
+            class: Class::Durable,
+            key: b"a".to_vec(),
+        });
+        assert_eq!(rig.shard.check_key_locks(), Ok(()));
+        move_slot(&mut rig, probe, old);
+        assert_inv24(&rig);
     }
 
     #[test]
