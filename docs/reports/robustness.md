@@ -23,8 +23,8 @@ Checkpoint:
 - `replay_off N is not inside the segment`
 - `replay_chain_seq is 0`, `replay_chain_seq is at u64::MAX; D0 chain numbers are used up`
 - `next_seg_seq is 0`, `next_lsn N is not greater than ckpt_lsn M`
-- `table entry of reserved segment S has seg_seq N`, `table entry of segment S has seg_seq 0`
-- `checkpoint table entry for segment S has seg_seq N not below next_seg_seq M`
+- `table entry of reserved segment S has seg_seq N`, `table entry of cache segment S has seg_seq 0`
+- `checkpoint table entry for segment S has seg_seq N not below next_seg_seq M`, `segment S of the checkpoint's table has seg_seq 0`
 
 Log and records:
 
@@ -41,7 +41,6 @@ Besides the refusals, a send buffer of a connection that grew past 64 KiB is giv
 | 2, blocker: `format --force` removed the old store before the refusal | The plan step refuses | `a_refused_format_force_leaves_the_store_as_it_was` |
 | 3: the writer could produce a `replay_chain_seq` the reader refuses | The D0 log stops one number earlier | `next_chain_seq_stays_below_the_value_a_checkpoint_refuses` |
 | 4: a dead record ahead of the replay cursor was judged damaged without a re-read | It is read again | `a_tombstone_ahead_of_the_replay_cursor_is_read_again_not_judged_damaged` |
-| 5, note: a log segment with `seg_seq` 0 was caught only after the table was taken over | Refused while the checkpoint is read | `harden_checks_state_ranges_table_seg_seq_slot_end_and_lazy_index` |
 
 Each of these tests was seen to fail with its fix undone.
 
@@ -49,7 +48,7 @@ The reproducer H7 of `hunt_damaged.rs` used `63 * 254 * 64` buckets, which is un
 
 Notes left as they are:
 
-- 5, the other half: `seg_seq` not below `next_seg_seq` is still checked at the end of replay, without the re-read that checkpoint loading has.
+- 5: the `seg_seq` checks that run at the end of replay stay there, without the re-read that checkpoint loading has. Moving the check for `seg_seq` 0 was tried: it answers before the refusal that `two_claims_on_one_segment_are_fatal` expects.
 - 6: a warm checkpoint with a cache slot less than 40 bytes before the fill of its segment makes the open fail instead of starting cold. Only a wrong writer can produce it.
 - 7: one call of `shrink_send_buf` in `conn.rs` never does anything.
 
