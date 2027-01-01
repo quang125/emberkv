@@ -88,3 +88,29 @@ Both failures from CI after commit `2edb2b9` are test expectations moved by the 
 2. `reclaim_tests::row_e_defers_while_cache_reclaim_can_free_space_or_head_has_room` (`crates/emberkv-core/src/reclaim_tests.rs`):
    - **Cause:** Part 2 asserted `ckpt_count == 0` after `rig.settle()`. Row e did defer before and during `CacheRead`, but step 5 (`clean_tick`) of the first tick set `cleaner_stuck = true` at `free <= tight` with `pending == 1`, so Row d (section 12.1, pre-existing T-7.4 rule) legitimately ran one checkpoint during `settle()`.
    - **Update:** Step one `rig.tick()` first and assert that step 3 issued `CacheRead` while step 4 deferred Row e (`!running(&rig)` and `!wait_needs_ckpt()`), then assert `ckpt_count == 1` (from Row d) after `rig.settle()`.
+
+## Correction
+
+### Mechanism
+
+In commit `2edb2b9`, Finding 4 widened `waits_for_a_checkpoint()` to include the previous checkpoint's `ckpt_replay` segment whenever `replay_from()` had moved on and `score_segment` returned `Some`. Because rows d and d2 both call `waits_for_a_checkpoint()` even with no parked writes, any sealed previous replay segment with dead records or an unused tail (counted as garbage since D-41) triggered a new full-index checkpoint as soon as the cleaner had no other work at `free <= LOW_WATER`. Each checkpoint advanced `ckpt_replay` to the next D0 segment, which soon sealed and triggered another checkpoint, pushing `durable-basic` seed 1 from 44 to 80 checkpoints.
+
+Restoring `waits_for_a_checkpoint()` to LSN-blocked segments matches commit `270faaa` for rows d and d2 (bringing `durable-basic` seed 1 back to ~44 checkpoints, with no recorded digest or count changes needed in `stage4_runner.rs` or `stage6_runner.rs`), while handling a dead previous replay segment only under Row e (`ckpt_could_help`) when a write is actually parked.
+
+### Verdicts on the seven changes
+
+1. **Split `dead_replay_waits_for_a_checkpoint()` out of `waits_for_a_checkpoint()` (`crates/emberkv-core/src/reclaim.rs`):** **ACCEPT WITH FIX.**
+   - Separating rows d/d2 (LSN-blocked only) from Row e (also allowing a dead sealed `ckpt_replay`) fixes the 44 -> 80 checkpoint regression, and requiring `m.rec_live == 0` avoids spending two checkpoints on a live replay segment that still requires a D1 destination allocation.
+   - **Objection/fix:** The diff removed `Lsn` from `use crate::types::{Lsn, SegId, Stream}`, causing `E0425` at `crates/emberkv-core/src/reclaim.rs:147` (`base_at`). Restored `Lsn`.
+2. **Move `wait.reset_progress()` from `install()` to `finish_durable()` for `write.is_delete && old.is_some()` (`crates/emberkv-core/src/ops.rs`):** **ACCEPT.**
+   - Overwrites (`PUT` with `old.is_some()`) do not shrink live durable data and could wrongly restart the stall bound on a full store. Resetting only on a committed `DELETE` that removed a live record preserves finite `ERR_FULL`.
+3. **Cap durable-write followers moved from a released key lock in `run_behind()` and tighten `SpaceWait::queue`/`pop_front` (`crates/emberkv-core/src/ops.rs`, `crates/emberkv-core/src/space.rs`):** **ACCEPT.**
+   - Closes a real bypass of Finding 1 where followers queued in `self.locks` could exceed `SPACE_WAIT_MAX` when transferred to `SpaceWait`. Exact `writes` accounting and the `debug_assert!` are sound.
+4. **Guard `cleaner_waits_for_ram()` with `ssd_free() > reserve_ckpt()` (`crates/emberkv-core/src/space.rs`):** **ACCEPT.**
+   - When `ssd_free <= reserve_ckpt`, freeing RAM cannot unblock a D1/D2 segment allocation, so waiting on RAM eviction or deferring Row e would be unproductive.
+5. **Bound `wait_needs_ckpt()` by `wait.stalls < SPACE_WAIT_CKPTS_MAX` (`crates/emberkv-core/src/space.rs`):** **ACCEPT.**
+   - Prevents Row e from starting an extra checkpoint past the give-up bound when an in-flight commit still keeps `space_can_come()` true.
+6. **Defer `wait_needs_ckpt()` while `cleaner_waits_for_ram()` (`crates/emberkv-core/src/space.rs`):** **ACCEPT.**
+   - Avoids starting a full-index checkpoint while RAM eviction is actively freeing a RAM segment to unblock the stalled cleaner; `eviction_pending()` drives `WakeAt`, preserving liveness.
+7. **Tests and spec alignment (`crates/emberkv-core/src/cleaner.rs`, `crates/emberkv-core/src/reclaim_tests.rs`, `docs/architecture.md`):** **ACCEPT.**
+   - Reserving `Stream::D1` fixture segments in `dead_replay_segment_triggers_checkpoint_and_unblocks_parked_put` fixes a real test bug where `leave_free` put segments in `ckpt.live` and let Checkpoint 1 free them without sweeping the replay segment. The `the_replay_segment_is_no_candidate` update, two new unit tests, and `docs/architecture.md` sections 7.2, 12.1, and 13.3 (including Finding 2's clean-shutdown rule) match the code.

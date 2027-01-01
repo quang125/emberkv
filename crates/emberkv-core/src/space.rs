@@ -52,16 +52,14 @@ impl SpaceWait {
         self.behind.contains_key(&lock)
     }
 
-    /// Adds `(id, is_durable_write)` behind the write that waits for `lock`.
-    pub(crate) fn queue(&mut self, lock: u64, ids: impl IntoIterator<Item = (OpId, bool)>) {
-        if let Some(q) = self.behind.get_mut(&lock) {
-            for (id, is_write) in ids {
-                if is_write {
-                    self.writes += 1;
-                }
-                q.push_back((id, is_write));
-            }
-        }
+    /// Adds a request behind the write that waits for `lock`.
+    pub(crate) fn queue(&mut self, lock: u64, id: OpId, is_write: bool) {
+        debug_assert!(!is_write || !self.is_full());
+        self.behind
+            .get_mut(&lock)
+            .expect("parked lock")
+            .push_back((id, is_write));
+        self.writes += usize::from(is_write);
     }
 
     /// Removes and returns the lock at the head of `order` and its queued ops.
@@ -70,9 +68,7 @@ impl SpaceWait {
         let queued = self.behind.remove(&lock).unwrap_or_default();
         let mut ids = VecDeque::with_capacity(queued.len());
         for (id, is_write) in queued {
-            if is_write {
-                self.writes = self.writes.saturating_sub(1);
-            }
+            self.writes -= usize::from(is_write);
             ids.push_back(id);
         }
         Some((lock, ids))
@@ -155,6 +151,7 @@ impl Shard {
     /// running to free a segment for it.
     fn cleaner_waits_for_ram(&self) -> bool {
         self.segs.ram_free() == 0
+            && self.segs.ssd_free() > self.segs.reserve_ckpt()
             && self.eviction_pending()
             && self.cleaner.sweep.as_ref().is_some_and(|s| s.stalled)
     }
@@ -215,8 +212,10 @@ impl Shard {
     /// cleaner nor cache reclamation is freeing a segment without a checkpoint,
     /// and a checkpoint would return segments or unlock a sealed segment.
     pub(crate) fn wait_needs_ckpt(&self) -> bool {
-        self.head_lacks_space()
+        self.wait.stalls < SPACE_WAIT_CKPTS_MAX
+            && self.head_lacks_space()
             && !self.cleaner_can_act()
+            && !self.cleaner_waits_for_ram()
             && !self.cache_reclaim_can_act()
             && !self.cache_io_in_flight()
             && self.ckpt_could_help()

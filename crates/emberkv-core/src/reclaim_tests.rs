@@ -1246,6 +1246,35 @@ fn checkpoints_that_free_nothing_end_the_wait() {
 }
 
 #[test]
+fn an_overwrite_does_not_restart_the_space_wait_bound() {
+    let l = levels();
+    let mut rig = D0Rig::new();
+    assert_eq!(rig.req(dput(b"hot", b"old", 0)), Response::Ok);
+    pending_d1(&mut rig);
+    let overwrite = rig.send(dput(b"hot", b"new", 0));
+    rig.leave_free(l.put);
+    rig.unchecked = true;
+    let next = rig.next_lsn();
+    let put = rig.send(dput(b"waiter", b"v", 0));
+    assert!(rig.take_replies().is_empty());
+    for _ in 0..=SPACE_WAIT_CKPTS_MAX {
+        rig.shard.wait.note_ckpt(l.put);
+    }
+
+    rig.tick_commit();
+    for _ in 0..2 {
+        let io = rig.io.pop_front().expect("commit write or sync");
+        let event = rig.complete(io);
+        rig.event(event);
+    }
+    assert_eq!(
+        rig.take_replies(),
+        [(overwrite, Response::Ok), (put, Response::ErrFull)]
+    );
+    assert_eq!(rig.next_lsn(), next);
+}
+
+#[test]
 fn row_e_returns_a_pending_segment_for_a_parked_write_before_a_cleaner_attempt() {
     let l = levels();
     let mut rig = D0Rig::new();
@@ -1315,6 +1344,33 @@ fn space_wait_max_bounds_queued_writes_on_a_single_key() {
     assert!(rig.take_replies().is_empty());
     rig.event(Event::Shutdown);
     assert_eq!(replies_to(&mut rig, &[get]), [(get, Response::NotFound)]);
+}
+
+#[test]
+fn moving_lock_followers_to_space_wait_preserves_the_bound() {
+    let l = levels();
+    let mut rig = D0Rig::new();
+    pending_d1(&mut rig);
+    let holding = rig.send(dput(b"hot", b"first", 0));
+    rig.leave_free(l.put);
+    rig.unchecked = true;
+    for _ in 0..SPACE_WAIT_MAX {
+        rig.send(dput(b"hot", b"follower", 0));
+    }
+    let overflow = rig.send(dput(b"hot", b"over", 0));
+    assert!(rig.take_replies().is_empty());
+
+    rig.tick_commit();
+    for _ in 0..2 {
+        let io = rig.io.pop_front().expect("commit write or sync");
+        let event = rig.complete(io);
+        rig.event(event);
+    }
+    assert_eq!(
+        rig.take_replies(),
+        [(holding, Response::Ok), (overflow, Response::ErrFull)]
+    );
+    assert!(rig.shard.wait.is_full());
 }
 
 // Kills: shutdown unconditionally refusing the parked head even when space is
@@ -1428,14 +1484,31 @@ fn dead_replay_segment_triggers_checkpoint_and_unblocks_parked_put() {
 
     rig.shard.note_index_size();
     let reserve = rig.shard.segs.reserve_put();
-    rig.leave_free(reserve);
     rig.unchecked = true;
+    while rig.shard.segs.ssd_free() > reserve {
+        // Keep the fixture segments allocated across checkpoints so only
+        // reclaiming the replay segment can give the parked PUT room.
+        rig.shard
+            .segs
+            .reserve_ssd(Stream::D1)
+            .expect("fixture space");
+    }
     assert!(!rig.shard.cleaner_can_act());
     assert!(rig.shard.ckpt_could_help());
 
+    let count = rig.shard.stats().ckpt_count;
     let put = rig.send(dput(b"after_replay", b"ok", 0));
     assert!(rig.take_replies().is_empty());
+    assert!(triggers(&mut rig));
+    finish_ckpt(&mut rig);
+    assert_eq!(rig.shard.stats().ckpt_count, count + 1);
+    assert_ne!(rig.shard.ckpt_replay, Some(replay));
+    assert_eq!(rig.shard.segs.ssd_free_counted(), reserve);
+    assert!(rig.take_replies().is_empty());
+
     rig.settle();
+    assert_eq!(rig.shard.stats().ckpt_count, count + 2);
+    assert_eq!(state(&rig, replay), None);
     assert_eq!(rig.take_replies(), [(put, Response::Ok)]);
     assert_eq!(
         rig.req(dget(b"after_replay")),

@@ -47,7 +47,9 @@ impl Shard {
 
     /// True when a checkpoint would give segments back, or let the cleaner go on.
     pub(crate) fn ckpt_could_help(&self) -> bool {
-        self.segs.pending_free_count() >= 1 || self.waits_for_a_checkpoint()
+        self.segs.pending_free_count() >= 1
+            || self.waits_for_a_checkpoint()
+            || self.dead_replay_waits_for_a_checkpoint()
     }
 
     /// True when `tick` would start a checkpoint for lack of space: the cleaner
@@ -59,24 +61,29 @@ impl Shard {
             && self.ckpt_may_retry()
     }
 
-    /// A durable segment that could be swept once a checkpoint runs: either its
-    /// `last_lsn` is above `ckpt_lsn`, or it is the previous checkpoint's replay
-    /// segment and the next checkpoint would move the replay point off it.
+    /// Rows d and d2 look for a segment blocked by its LSN.
     fn waits_for_a_checkpoint(&self) -> bool {
-        let next_replay = self.replay_from().map(|(seg, _, _)| seg);
         self.segs.ssd_ids_in_use().into_iter().any(|seg| {
             self.segs.meta(seg).is_some_and(|m| {
-                let blocked_by_ckpt = (m.last_lsn > self.ckpt_lsn && self.ckpt_replay != Some(seg))
-                    || (self.ckpt_replay == Some(seg)
-                        && next_replay.is_some_and(|next| next != seg));
-                blocked_by_ckpt
-                    // A checkpoint taken now would cover it.
-                    && m.last_lsn <= self.install.mark()
-                    && is_candidate(m, Lsn::MAX)
-                    && self.cleaner_allows_except_replay(seg)
+                m.last_lsn > self.ckpt_lsn
+                    && is_candidate(m, self.install.mark())
+                    && self.cleaner_allows(seg)
                     && score_segment(m.fill, m.rec_live, m.rec_total, 0).is_some()
             })
         })
+    }
+
+    /// Row e can move the replay point for a blocked writer if the old segment
+    /// can then be swept without a destination allocation.
+    fn dead_replay_waits_for_a_checkpoint(&self) -> bool {
+        let Some(seg) = self.ckpt_replay else {
+            return false;
+        };
+        self.segs
+            .meta(seg)
+            .is_some_and(|m| m.rec_live == 0 && is_candidate(m, self.install.mark()))
+            && self.cleaner_allows_except_replay(seg)
+            && self.replay_from().is_some_and(|(next, _, _)| next != seg)
     }
 
     /// Drops from the returned set of the running checkpoint what must not be
