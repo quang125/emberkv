@@ -485,7 +485,20 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
         }
         seg = next.ok_or_else(|| fail("it names no next segment".to_string()))?;
     }
-    if let Some(open) = d0.open_seg().filter(|s| !chain.contains(s)) {
+    // A checkpoint taken while the open segment is full, with nothing left to
+    // install, replays from the reserved one: the open segment is before it.
+    let full_before_replay = d0.open_seg().filter(|&s| {
+        base == reserved
+            && chain.is_empty()
+            && shard
+                .segs
+                .meta(s)
+                .is_some_and(|m| m.fill == SEG_SIZE && m.last_lsn <= shard.ckpt_lsn)
+    });
+    if let Some(open) = d0
+        .open_seg()
+        .filter(|&s| !chain.contains(&s) && full_before_replay != Some(s))
+    {
         return Err(format!(
             "INV-11: the open D0 segment {} is not in the chain",
             open.0
@@ -511,6 +524,16 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
                 reserved.0,
                 other.map(|m| m.state)
             ))
+        }
+    }
+    if let Some(open) = full_before_replay {
+        let header = decode_seg_header(&disk.read_at(ssd_offset(open, 0), SEG_HDR as usize))
+            .map_err(|e| format!("INV-11: D0 segment {}: header: {e:?}", open.0))?;
+        if header.next_seg != Some(reserved) {
+            return Err(format!(
+                "INV-11: D0 segment {}: it is open and names {:?} as the next one",
+                open.0, header.next_seg
+            ));
         }
     }
     if last.is_none() && base != reserved {
@@ -540,13 +563,22 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
         }
         // Off the chain: only what lies before the replay point.
         let before = in_effect
-            && matches!(meta.state, SegState::Sealed | SegState::PendingFree)
+            && (matches!(meta.state, SegState::Sealed | SegState::PendingFree)
+                || full_before_replay == Some(s))
             && meta.seg_seq < base_seq
             && meta.last_lsn <= shard.ckpt_lsn;
         if !before {
             return Err(format!("INV-11: D0 segment {} is not in the chain", s.0));
         }
         check_synced(s, meta, disk)?;
+        // Off the chain it is still a whole segment of the log, all on the disk.
+        let header = decode_seg_header(&disk.read_at(ssd_offset(s, 0), SEG_HDR as usize));
+        if meta.durable < meta.fill || !header.is_ok_and(|h| h.seg_id == s) {
+            return Err(format!(
+                "INV-11: D0 segment {} is off the chain and not whole on the disk",
+                s.0
+            ));
+        }
     }
     Ok(())
 }

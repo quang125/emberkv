@@ -271,6 +271,9 @@ fn a_segment_with_an_image_waits_for_the_next_checkpoint() {
     checkpoint(&mut rig);
     assert_eq!(state(&rig, seg), Some(SegState::PendingFree));
     assert!(!covers(&apply_trims(&mut rig), seg));
+    // Not left out of the table of that checkpoint either.
+    rig.crash_and_reopen();
+    assert_eq!(state(&rig, seg), Some(SegState::PendingFree));
 }
 
 // ---------------------------------------------------------------------------
@@ -459,14 +462,31 @@ fn row_d_one_pending_when_the_cleaner_is_stuck() {
 #[test]
 fn row_d_a_segment_that_only_waits_for_its_lsn() {
     let l = levels();
-    for (beyond, want) in [(1, true), (0, false)] {
+    // `beyond`, and what the segment is besides: bad, or all live.
+    for (beyond, bad, live, want) in [
+        (1, false, 0, true),
+        (0, false, 0, false),
+        (1, true, 0, false),
+        (1, false, 1, false),
+        // Not installed yet: no checkpoint taken now would cover it.
+        (2, false, 0, false),
+    ] {
         let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(b"a", b"one", 0)), Response::Ok);
         let seg = sealed_d1(&mut rig);
         let lsn = rig.shard.ckpt_lsn + beyond;
-        rig.shard.segs.meta_mut(seg).expect("in use").last_lsn = lsn;
+        let meta = rig.shard.segs.meta_mut(seg).expect("in use");
+        meta.last_lsn = lsn;
+        meta.bad = bad;
+        (meta.rec_total, meta.rec_live) = (live, live);
+        rig.unchecked = true;
         rig.leave_free(l.tight);
         rig.shard.ckpt.cleaner_stuck = true;
-        assert_eq!(triggers(&mut rig), want, "{beyond} beyond ckpt_lsn");
+        assert_eq!(
+            triggers(&mut rig),
+            want,
+            "{beyond} beyond, bad {bad}, {live} live"
+        );
     }
 }
 
@@ -710,4 +730,190 @@ fn reclaiming_runs_from_low_water() {
         rig.leave_free(l.put + l.margin + above);
         assert_eq!(rig.shard.cleaner_select(), runs.then_some(seg));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Findings of the review of T-7.4
+// ---------------------------------------------------------------------------
+
+// F1: a D0 segment swept from the image in RAM gives the image up, and the next
+// checkpoint returns it.
+#[test]
+fn a_segment_swept_from_its_image_is_returned() {
+    let mut rig2 = {
+        // The same store, with the segment still in RAM.
+        let mut c = cfg(crate::consts::RAM_SEGS_MIN_SSD);
+        c.nbuckets = 64;
+        D0Rig::with(c, 64)
+    };
+    rig2.unchecked = true;
+    let mut n = 0;
+    while rig2.shard.new_area.is_empty() {
+        assert_eq!(rig2.req(dput(&key(n), &old_value(n), 0)), Response::Ok);
+        n += 1;
+    }
+    let held = rig2.shard.new_area.ids()[0];
+    for i in 1..n {
+        assert_eq!(rig2.req(dput(&key(i), b"new", 0)), Response::Ok);
+    }
+    checkpoint(&mut rig2);
+    assert!(rig2.shard.segs.meta(held).expect("in use").image.is_some());
+    rig2.unchecked = false;
+    let low_water = rig2.shard.segs.low_water();
+    rig2.leave_free(low_water);
+    for _ in 0..64 {
+        rig2.tick();
+        rig2.settle();
+    }
+    assert!(rig2.shard.stats().clean_segs > 0);
+    checkpoint(&mut rig2);
+    assert_eq!(state(&rig2, held), None);
+    rig2.check();
+}
+
+// F2: the open segment is full when the checkpoint is taken, so the replay
+// starts in the reserved one, and a segment before the open one is returned.
+#[test]
+fn a_full_open_segment_lies_before_the_replay_point() {
+    let (mut rig, seg, mut want) = swept_first_segment(0, 64);
+    let open = rig
+        .shard
+        .d0
+        .as_ref()
+        .and_then(|d0| d0.open_seg())
+        .expect("open");
+    let mut i = 0;
+    loop {
+        let fill = rig.shard.segs.meta(open).expect("in use").fill;
+        if fill == SEG_SIZE {
+            break;
+        }
+        let value = if SEG_SIZE - fill >= 4 * 4096 {
+            vec![1; VAL_MAX]
+        } else {
+            vec![1; 16]
+        };
+        let k = format!("tail{i:05}").into_bytes();
+        assert_eq!(rig.req(dput(&k, &value, 0)), Response::Ok);
+        want.push((k, value));
+        i += 1;
+    }
+    assert_eq!(
+        rig.shard.d0.as_ref().and_then(|d0| d0.open_seg()),
+        Some(open)
+    );
+    assert!(rig.shard.segs.mark_pending_free(seg));
+    checkpoint(&mut rig);
+    assert_eq!(state(&rig, seg), None);
+    assert_eq!(
+        rig.shard.ckpt_replay,
+        rig.shard.d0.as_ref().map(|d0| d0.reserved_seg())
+    );
+    rig.check();
+    rig.crash_and_reopen();
+    apply_trims(&mut rig);
+    assert_values(&mut rig, &want);
+    rig.check();
+}
+
+// F3: the replay segment is never `PendingFree`, sealed at `ckpt_lsn` or not.
+#[test]
+fn a_swept_replay_segment_is_inv_11() {
+    let (mut rig, _, _) = swept_first_segment(0, 64);
+    checkpoint(&mut rig);
+    let replay = rig.shard.ckpt_replay.expect("in effect");
+    let meta = rig.shard.segs.meta_mut(replay).expect("in use");
+    meta.state = SegState::PendingFree;
+    meta.last_lsn = rig.shard.ckpt_lsn;
+    let e = rig.shard.check_invariants(&rig.disk).expect_err("swept");
+    assert!(e.starts_with("INV-11"), "{e}");
+}
+
+// F6: a D0 segment off the chain must still be whole on the disk.
+#[test]
+fn a_stray_segment_before_the_replay_point_is_inv_11() {
+    let (mut rig, seg, _) = swept_first_segment(0, 64);
+    checkpoint(&mut rig);
+    // As after a return: the chain is followed from the replay segment.
+    let replay = rig.shard.ckpt_replay.expect("in effect");
+    let first = rig.shard.segs.meta(replay).expect("in use").first_lsn;
+    assert_ne!(replay, seg);
+    rig.shard.d0_base = (replay, first - 1);
+    rig.check();
+    let meta = rig.shard.segs.meta_mut(seg).expect("in use");
+    let kept = (meta.flushed, meta.durable);
+    (meta.flushed, meta.durable) = (0, 0);
+    let e = rig
+        .shard
+        .check_invariants(&rig.disk)
+        .expect_err("not whole");
+    assert!(e.starts_with("INV-11"), "{e}");
+    let meta = rig.shard.segs.meta_mut(seg).expect("in use");
+    (meta.flushed, meta.durable) = kept;
+    rig.disk.flip(ssd_offset(seg, 0));
+    let e = rig
+        .shard
+        .check_invariants(&rig.disk)
+        .expect_err("no header");
+    assert!(e.starts_with("INV-11"), "{e}");
+}
+
+// F8 (a): the replay segment is never in the returned set.
+#[test]
+fn the_replay_segment_is_not_returned() {
+    let (mut rig, _, _) = swept_first_segment(0, 64);
+    checkpoint(&mut rig);
+    let replay = rig.shard.ckpt_replay.expect("in effect");
+    rig.unchecked = true;
+    let meta = rig.shard.segs.meta_mut(replay).expect("in use");
+    // By hand: the open replay segment as a swept one.
+    (meta.state, meta.image) = (SegState::Sealed, None);
+    assert!(rig.shard.segs.mark_pending_free(replay));
+    start_ckpt(&mut rig);
+    let run = rig.shard.ckpt.run.as_ref().expect("running");
+    assert!(!run.returned.contains(&replay));
+}
+
+// F8 (d): the segments a running checkpoint holds count as free for a command.
+#[test]
+fn a_put_during_a_checkpoint_counts_the_segments_it_holds() {
+    let mut rig = D0Rig::new();
+    assert_eq!(rig.req(dput(b"a", b"one", 0)), Response::Ok);
+    rig.shard.note_index_size();
+    let put = rig.shard.segs.reserve_put();
+    rig.leave_free(put + 1);
+    start_ckpt(&mut rig);
+    assert_eq!(rig.shard.segs.ssd_free(), put);
+    assert_eq!(rig.shard.segs.ssd_free_counted(), put + 1);
+    rig.send(dput(b"b", b"two", 0));
+    rig.settle();
+    let replies = rig.take_replies();
+    assert!(replies.iter().any(|r| r.1 == Response::Ok), "{replies:?}");
+}
+
+// F5: the levels of section 7.2 for this store, worked out by hand with N = 2.
+#[test]
+fn the_levels_of_a_small_store_are_those_of_section_7_2() {
+    let mut rig = D0Rig::new();
+    rig.shard.note_index_size();
+    let s = &rig.shard.segs;
+    let levels = [
+        s.reserve_ckpt(),
+        s.reserve_clean(),
+        s.reserve_delete(),
+        s.reserve_put(),
+        s.reserve_cache(),
+        s.low_water(),
+    ];
+    assert_eq!(levels, [6, 10, 12, 14, 18, 30]);
+}
+
+// F4: with no reason to start the cleaner has not failed to make progress.
+#[test]
+fn a_cleaner_with_no_reason_to_start_is_not_stuck() {
+    let l = levels();
+    let mut rig = space(1, l.put + l.margin + 1);
+    rig.shard.ckpt.cleaner_stuck = true;
+    assert_eq!(rig.shard.cleaner_select(), None);
+    assert!(!rig.shard.ckpt.cleaner_stuck);
 }

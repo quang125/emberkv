@@ -284,13 +284,10 @@ pub fn select_segment(segs: &SegTab, input: &SelectInput) -> Option<SegId> {
     select_segment_where(segs, input, |_| true)
 }
 
-fn select_segment_where(
-    segs: &SegTab,
-    input: &SelectInput,
-    allow: impl Fn(SegId) -> bool,
-) -> Option<SegId> {
+/// What section 14.1 looks at.
+fn clean_trigger(segs: &SegTab, input: &SelectInput) -> CleanTrigger {
     let (durable_rec_total, durable_rec_live) = segs.durable_totals();
-    let trigger = CleanTrigger {
+    CleanTrigger {
         ckpt_running: input.ckpt_running,
         free_segs: input.free_segs,
         pending_free_segs: input.pending_free_segs,
@@ -298,8 +295,15 @@ fn select_segment_where(
         has_closed_cache: input.has_closed_cache,
         durable_rec_total,
         durable_rec_live,
-    };
-    if !should_start(&trigger) {
+    }
+}
+
+fn select_segment_where(
+    segs: &SegTab,
+    input: &SelectInput,
+    allow: impl Fn(SegId) -> bool,
+) -> Option<SegId> {
+    if !should_start(&clean_trigger(segs, input)) {
         return None;
     }
     let (seg, _) = pick_best_where(segs, input.ckpt_lsn, input.current_seg_seq, allow)?;
@@ -352,7 +356,9 @@ impl Shard {
         let picked = select_segment_where(&self.segs, &input, |seg| self.cleaner_allows(seg));
         // With a checkpoint running the cleaner rests: that is no attempt.
         if !input.ckpt_running {
-            self.ckpt.cleaner_stuck = picked.is_none();
+            // With no reason to start there was no attempt that failed.
+            self.ckpt.cleaner_stuck =
+                picked.is_none() && should_start(&clean_trigger(&self.segs, &input));
         }
         picked
     }

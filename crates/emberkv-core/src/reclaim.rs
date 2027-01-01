@@ -48,6 +48,8 @@ impl Shard {
         self.segs.ssd_ids_in_use().into_iter().any(|seg| {
             self.segs.meta(seg).is_some_and(|m| {
                 m.last_lsn > self.ckpt_lsn
+                    // A checkpoint taken now would cover it.
+                    && m.last_lsn <= self.install.mark()
                     && is_candidate(m, Lsn::MAX)
                     && self.cleaner_allows(seg)
                     && score(m.rec_live, m.rec_total, 0).is_some()
