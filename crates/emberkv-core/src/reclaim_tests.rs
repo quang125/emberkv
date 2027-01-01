@@ -3,9 +3,11 @@
 
 use std::collections::BTreeSet;
 
-use crate::api::{Action, Op, Response};
+use crate::api::{Action, Event, Op, Phase, Response};
 use crate::ckpt::CkptStep;
-use crate::consts::{CKPT_FREE_DIV, CKPT_URGENT_DIV, CKPT_YIELD_DIV, SEG_SIZE, VAL_MAX};
+use crate::consts::{
+    CKPT_FREE_DIV, CKPT_URGENT_DIV, CKPT_YIELD_DIV, SEG_SIZE, SPACE_WAIT_CKPTS_MAX, VAL_MAX,
+};
 use crate::record::RecordSpec;
 use crate::segtab::{ssd_offset, SegState};
 use crate::shard::testkit::{cfg, ddel, dget, dput, D0Rig, EPOCH};
@@ -636,9 +638,13 @@ fn a_store_full_of_live_data_still_reads_and_deletes() {
     assert_eq!(rig.req(ddel(&key(0))), Response::Ok);
     assert_eq!(rig.next_lsn(), next + 1);
     assert_eq!(rig.req(dget(&key(0))), Response::NotFound);
-    rig.leave_free(delete);
+    // A second store, with nothing dead in it: at its level DELETE is refused.
+    let (mut rig, _) = full_live_store();
+    rig.shard.note_index_size();
+    let next = rig.next_lsn();
+    rig.leave_free(rig.shard.segs.reserve_delete());
     assert_eq!(rig.req(ddel(&key(1))), Response::ErrFull);
-    assert_eq!(rig.next_lsn(), next + 1);
+    assert_eq!(rig.next_lsn(), next);
     assert_eq!(rig.req(dget(&key(1))), Response::Value(old_value(1)));
 }
 
@@ -1022,4 +1028,261 @@ fn f5_ram_only_cache_flood_on_empty_small_ssd_keeps_reserves_below_free() {
     assert!(rig.shard.segs.reserve_put() < free);
     assert_eq!(rig.req(dput(b"dur_after_cache", b"ok", 0)), Response::Ok);
     assert_eq!(rig.req(ddel(b"dur_after_cache")), Response::Ok);
+}
+
+// ---------------------------------------------------------------------------
+// BUG-7, D-42: a durable write waits for space instead of ERR_FULL
+// ---------------------------------------------------------------------------
+
+/// A store at `RESERVE_PUT` whose DELETEs of its two oldest segments are sent
+/// and not yet committed, so reclaiming can still make progress. Returns the rig,
+/// the keys filled and the keys deleted.
+fn full_store_with_deletes_in_flight() -> (D0Rig, u32, u32) {
+    let (mut rig, n) = full_live_store();
+    let records: u32 = rig
+        .shard
+        .segs
+        .ssd_ids_in_use()
+        .into_iter()
+        .filter_map(|seg| {
+            let m = rig.shard.segs.meta(seg)?;
+            (m.stream == Stream::D0 && m.state == SegState::Sealed).then_some(m.rec_total)
+        })
+        .take(2)
+        .sum();
+    for i in 0..records {
+        rig.send(ddel(&key(i)));
+    }
+    assert!(rig.take_replies().is_empty());
+    (rig, n, records)
+}
+
+/// The replies to `ids`, in the order they came.
+fn replies_to(rig: &mut D0Rig, ids: &[u32]) -> Vec<(u32, Response)> {
+    let mut replies = rig.take_replies();
+    replies.retain(|(id, _)| ids.contains(id));
+    replies
+}
+
+// Kills: never waiting (ERR_FULL at once); a waiting write that takes an LSN or
+// appends; a waiting write that nothing wakes (`settle` fails).
+#[test]
+fn a_put_waits_for_space_and_then_runs() {
+    let (mut rig, _, _) = full_store_with_deletes_in_flight();
+    let (lsn, refused) = (rig.next_lsn(), rig.shard.stats().full_ssd);
+    let id = rig.send(dput(b"more", b"v", 0));
+    assert!(rig.take_replies().is_empty());
+    assert_eq!(rig.next_lsn(), lsn);
+    assert_eq!(rig.shard.stats().space_waits, 1);
+    rig.settle();
+    assert_eq!(replies_to(&mut rig, &[id]), [(id, Response::Ok)]);
+    assert_eq!(rig.shard.stats().full_ssd, refused);
+    assert_eq!(rig.req(dget(b"more")), Response::Value(b"v".to_vec()));
+}
+
+#[test]
+fn a_parked_put_is_refused_when_a_commit_cannot_free_live_data() {
+    let (mut rig, _) = full_live_store();
+    let missing = rig.send(ddel(b"missing"));
+    let next = rig.next_lsn();
+    let put = rig.send(dput(b"more", b"v", 0));
+    let get = rig.send(dget(b"more"));
+    assert!(rig.take_replies().is_empty());
+    assert_eq!(rig.shard.stats().space_waits, 1);
+
+    rig.tick_commit();
+    assert!(rig.step());
+    assert!(rig.step());
+    assert_eq!(
+        rig.take_replies(),
+        [
+            (missing, Response::Ok),
+            (put, Response::ErrFull),
+            (get, Response::NotFound),
+        ]
+    );
+    assert_eq!(rig.next_lsn(), next);
+    assert!(rig.shard.wait.is_empty());
+}
+
+#[test]
+fn a_put_stays_parked_after_commit_while_an_overwrite_is_being_verified() {
+    let (mut rig, _) = full_live_store();
+    let old = rig
+        .shard
+        .segs
+        .ssd_ids_in_use()
+        .into_iter()
+        .find(|&seg| {
+            rig.shard
+                .segs
+                .meta(seg)
+                .is_some_and(|m| m.stream == Stream::D0 && m.state == SegState::Sealed)
+        })
+        .expect("oldest D0 segment");
+    rig.go_cold(old);
+    let delete = rig.send(ddel(&key(0)));
+    assert_eq!(rig.reads().len(), 1, "the DELETE must verify the cold key");
+    let put = rig.send(dput(b"more", b"v", 0));
+    assert!(rig.take_replies().is_empty());
+
+    rig.tick_commit();
+    assert!(rig.step_at(1));
+    assert!(rig.step_at(1));
+    assert!(rig.shard.committing.is_empty());
+    assert_eq!(rig.reads().len(), 1);
+    assert!(rig.take_replies().is_empty(), "the DELETE can still help");
+    let mut out = Vec::new();
+    rig.shard.wake_background(rig.now, &mut out);
+    assert!(
+        out.is_empty(),
+        "the pending verification will wake the shard"
+    );
+
+    assert!(rig.step());
+    rig.settle();
+    assert_eq!(
+        rig.take_replies(),
+        [(delete, Response::Ok), (put, Response::ErrFull)]
+    );
+}
+
+// Kills: a new PUT overtaking the queue; a command behind a waiting write (GET
+// or PUT of the same key) running before it; the followers being dropped.
+#[test]
+fn waiting_writes_keep_their_order_and_the_order_of_their_keys() {
+    let (mut rig, _, _) = full_store_with_deletes_in_flight();
+    let ids = [
+        rig.send(dput(b"a", b"one", 0)),
+        rig.send(dput(b"b", b"one", 0)),
+        rig.send(dput(b"a", b"two", 0)),
+        rig.send(dget(b"a")),
+    ];
+    assert!(rig.take_replies().is_empty());
+    // `a` again is behind the first PUT of `a`, not a second one in the queue.
+    assert_eq!(rig.shard.stats().space_waits, 2);
+    rig.settle();
+    let got = replies_to(&mut rig, &ids);
+    let order: Vec<u32> = got.iter().map(|(id, _)| *id).collect();
+    assert_eq!(order, ids);
+    assert_eq!(got[3].1, Response::Value(b"two".to_vec()));
+    assert!(got[..3].iter().all(|(_, r)| *r == Response::Ok));
+    rig.crash_and_reopen();
+    assert_eq!(rig.req(dget(b"a")), Response::Value(b"two".to_vec()));
+}
+
+// Kills: a wake asked for while only an I/O can bring progress (BUG-5).
+#[test]
+fn a_waiting_write_asks_for_no_wake_while_only_io_can_help() {
+    let (mut rig, _, _) = full_store_with_deletes_in_flight();
+    rig.send(dput(b"more", b"v", 0));
+    rig.tick();
+    assert!(!rig.shard.space_wait_pending());
+    let mut out = Vec::new();
+    rig.shard.wake_background(rig.now, &mut out);
+    assert!(out.is_empty(), "{out:?}");
+}
+
+// Kills: a clean shutdown that waits for ever, or that loses the reply.
+#[test]
+fn shutdown_refuses_the_writes_that_wait() {
+    let (mut rig, _, _) = full_store_with_deletes_in_flight();
+    let ids = [rig.send(dput(b"more", b"v", 0)), rig.send(dget(b"more"))];
+    let lsn = rig.next_lsn();
+    rig.event(Event::Shutdown);
+    assert_eq!(
+        replies_to(&mut rig, &ids),
+        [(ids[0], Response::ErrFull), (ids[1], Response::NotFound)]
+    );
+    assert_eq!(rig.next_lsn(), lsn);
+    rig.settle();
+    assert_eq!(rig.shard.phase(), Phase::Stopped);
+}
+
+// Nothing of a waiting write is durable, so a crash leaves no trace of it.
+#[test]
+fn a_crash_forgets_the_writes_that_wait() {
+    let (mut rig, n, _) = full_store_with_deletes_in_flight();
+    rig.send(dput(b"more", b"v", 0));
+    assert!(rig.take_replies().is_empty());
+    rig.crash_and_reopen();
+    assert_eq!(rig.req(dget(b"more")), Response::NotFound);
+    assert_eq!(
+        rig.req(dget(&key(n - 1))),
+        Response::Value(old_value(n - 1))
+    );
+}
+
+// Kills: a waiting write dropped with its connection, or answered on it.
+#[test]
+fn a_waiting_write_of_a_closed_connection_still_runs() {
+    let (mut rig, _, _) = full_store_with_deletes_in_flight();
+    rig.send_on(7, dput(b"more", b"v", 0));
+    rig.event(Event::ConnClosed { conn: 7 });
+    rig.settle();
+    assert!(rig.replies.iter().all(|&(conn, _, _)| conn != 7));
+    rig.take_replies();
+    assert_eq!(rig.req(dget(b"more")), Response::Value(b"v".to_vec()));
+}
+
+// Kills: waiting with no end while checkpoints free nothing.
+#[test]
+fn checkpoints_that_free_nothing_end_the_wait() {
+    let l = levels();
+    let mut rig = space(1, l.put);
+    rig.unchecked = true;
+    let id = rig.send(dput(b"more", b"v", 0));
+    assert!(rig.take_replies().is_empty());
+    rig.shard.wait.note_ckpt(l.put);
+    for _ in 0..SPACE_WAIT_CKPTS_MAX - 1 {
+        rig.shard.wait.note_ckpt(l.put);
+    }
+    rig.event(Event::ConnClosed { conn: 99 });
+    assert!(rig.take_replies().is_empty(), "one checkpoint short");
+    rig.shard.wait.note_ckpt(l.put);
+    rig.event(Event::ConnClosed { conn: 99 });
+    assert_eq!(rig.take_replies(), [(id, Response::ErrFull)]);
+}
+
+#[test]
+fn row_e_returns_a_pending_segment_for_a_parked_write_before_a_cleaner_attempt() {
+    let l = levels();
+    let mut rig = D0Rig::new();
+    start_ckpt(&mut rig);
+    rig.settle();
+    assert_eq!(rig.shard.stats().ckpt_count, 1);
+    pending_d1(&mut rig);
+    rig.leave_free(l.put);
+    rig.unchecked = true;
+    assert!(!rig.shard.ckpt_space_short());
+    let put = rig.send(dput(b"more", b"v", 0));
+    assert!(rig.take_replies().is_empty());
+    assert!(!rig.shard.ckpt.cleaner_stuck);
+    assert!(triggers(&mut rig));
+    rig.settle();
+    assert_eq!(rig.take_replies(), [(put, Response::Ok)]);
+}
+
+// Kills: the first checkpoint starting only when space is tight.
+#[test]
+fn row_d_starts_at_low_water_when_every_segment_waits_for_its_lsn() {
+    let l = levels();
+    let low = l.put + l.margin;
+    for (free, pending, want) in [(low, 0, true), (low + 1, 0, false), (low, 1, false)] {
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(b"a", b"one", 0)), Response::Ok);
+        let seg = sealed_d1(&mut rig);
+        let lsn = rig.shard.ckpt_lsn + 1;
+        let meta = rig.shard.segs.meta_mut(seg).expect("in use");
+        meta.last_lsn = lsn;
+        meta.fill = SEG_SIZE;
+        (meta.rec_total, meta.rec_live) = (0, 0);
+        rig.unchecked = true;
+        for _ in 0..pending {
+            pending_d1(&mut rig);
+        }
+        rig.leave_free(free);
+        rig.shard.ckpt.cleaner_stuck = true;
+        assert_eq!(triggers(&mut rig), want, "{free} free, {pending} pending");
+    }
 }

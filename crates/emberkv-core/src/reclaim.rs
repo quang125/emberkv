@@ -16,7 +16,7 @@ use crate::shard::Shard;
 use crate::types::{Lsn, SegId, Stream};
 
 impl Shard {
-    /// Condition 4 of section 12.1: any of its rows a to d. The size of the index
+    /// Condition 4 of section 12.1. The size of the index
     /// must have been noted (`note_index_size`).
     pub(crate) fn ckpt_space_short(&self) -> bool {
         let free = self.segs.ssd_free_counted();
@@ -32,6 +32,21 @@ impl Shard {
             || (tight
                 && self.ckpt.cleaner_stuck
                 && (pending >= 1 || self.waits_for_a_checkpoint()))
+            // Row d before space is tight (D-42): the cleaner wants to start and
+            // every segment it could take waits for a checkpoint. After a fill
+            // there has been none, and one started only once space is tight
+            // leaves the cleaner too little room (BUG-7).
+            || (free <= self.segs.low_water()
+                && pending == 0
+                && self.ckpt.cleaner_stuck
+                && self.waits_for_a_checkpoint())
+            // Row e (D-42): writes wait and the cleaner has nothing to do.
+            || (!self.wait.is_empty() && !self.cleaner_can_act() && self.ckpt_could_help())
+    }
+
+    /// True when a checkpoint would give segments back, or let the cleaner go on.
+    pub(crate) fn ckpt_could_help(&self) -> bool {
+        self.segs.pending_free_count() >= 1 || self.waits_for_a_checkpoint()
     }
 
     /// True when `tick` would start a checkpoint for lack of space: the cleaner

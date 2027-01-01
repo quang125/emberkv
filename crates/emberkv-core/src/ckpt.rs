@@ -577,6 +577,7 @@ impl Shard {
         self.segs.set_ckpt_held(0);
         self.stats.ckpt_count += 1;
         self.release_at_effect(&old, &run.returned, run.state.replay_seg, out);
+        self.wait.note_ckpt(self.segs.ssd_free_counted());
         // The cleaner has not tried since.
         self.ckpt.cleaner_stuck = false;
         // A segment that could not be read gets one more try (section 14.2).

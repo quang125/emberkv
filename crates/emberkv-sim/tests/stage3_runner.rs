@@ -26,6 +26,8 @@ struct Tally {
     durable_full: u32,
     /// Durable commands the shard refused for lack of SSD segments (`full_ssd`).
     full_ssd: u64,
+    /// Durable commands that parked at the SSD reserve.
+    space_waits: u64,
     /// A durable GET answered `NOT_FOUND` for a key whose confirmed PUT had a TTL that
     /// has run out.
     ttl_expiry: u32,
@@ -52,6 +54,7 @@ struct Probe {
     gets: BTreeMap<(u64, u32), Vec<u8>>,
     last: Rc<RefCell<BTreeMap<Vec<u8>, Last>>>,
     seen_full_ssd: u64,
+    seen_space_waits: u64,
 }
 
 impl Machine for Probe {
@@ -115,9 +118,11 @@ impl Machine for Probe {
 impl Probe {
     fn note(&mut self, now: Time, actions: &[Action]) {
         let mut t = self.tally.borrow_mut();
-        let full_ssd = self.shard.stats().full_ssd;
-        t.full_ssd += full_ssd.saturating_sub(self.seen_full_ssd);
-        self.seen_full_ssd = full_ssd;
+        let stats = self.shard.stats();
+        t.full_ssd += stats.full_ssd.saturating_sub(self.seen_full_ssd);
+        self.seen_full_ssd = stats.full_ssd;
+        t.space_waits += stats.space_waits.saturating_sub(self.seen_space_waits);
+        self.seen_space_waits = stats.space_waits;
         for a in actions {
             let Action::Reply { conn, req_id, resp } = a else {
                 continue;
@@ -165,6 +170,7 @@ fn measure_seed(sc: &Scenario, seed: u64) -> (RunStats, Tally) {
         gets: BTreeMap::new(),
         last: last.clone(),
         seen_full_ssd: 0,
+        seen_space_waits: 0,
     });
     if let Err(f) = runner.run() {
         panic!("seed {seed}: {f:?}");
@@ -207,7 +213,7 @@ fn measure_durable_basic_rates() {
     };
     let sum = |f: &dyn Fn(&(RunStats, Tally)) -> u64| -> u64 { results.iter().map(f).sum::<u64>() };
     println!("seeds measured: {n}  (rates are seeds out of 100 with the element at least once; sums are over all seeds)");
-    let rows: [(&str, u64, u64); 12] = [
+    let rows: [(&str, u64, u64); 13] = [
         (
             "crash (any)",
             rate(&|r| r.0.crashes > 0),
@@ -252,6 +258,11 @@ fn measure_durable_basic_rates() {
             "ERR_FULL, SSD reserve",
             rate(&|r| r.1.full_ssd > 0),
             sum(&|r| r.1.full_ssd),
+        ),
+        (
+            "Wait at the SSD reserve",
+            rate(&|r| r.1.space_waits > 0),
+            sum(&|r| r.1.space_waits),
         ),
         (
             "ERR_FULL, RAM (not SSD)",
@@ -328,12 +339,25 @@ fn every_element_of_durable_basic_happens() {
     assert!(any(&|r| r.0.straddle_crashes > 0) > third);
     assert!(any(&|r| r.0.double_crashes > 0) > third / 2);
     assert!(
-        any(&|r| r.1.full_ssd > 0) > 0,
-        "ERR_FULL from the SSD reserve"
+        any(&|r| r.1.space_waits > 0) > 0,
+        "durable writes wait at the SSD reserve"
     );
     assert!(any(&|r| r.1.ttl_expiry > 0) > third);
     assert!(any(&|r| r.1.delete_then_reopen > 0) > third);
     assert!(any(&|r| r.1.durable_puts_ok > 100) > 2 * third);
+}
+
+// D-42 lets the 24-segment stores reclaim before answering. Force the same
+// workload onto a smaller store to keep exercising a genuine reserve refusal.
+#[test]
+fn durable_basic_refuses_writes_when_the_live_load_exceeds_the_ssd_reserve() {
+    let mut sc = durable_basic();
+    let durable = sc.durable.as_mut().expect("durable modes");
+    durable.small_ssd_pct = 100;
+    durable.small_ssd_segs = 18;
+    let (_, tally) = measure_seed(&sc, 1);
+    assert!(tally.durable_puts_ok > 0, "{tally:?}");
+    assert!(tally.full_ssd > 0, "{tally:?}");
 }
 
 // A durable image can now be evicted. To exercise a genuine RAM refusal,

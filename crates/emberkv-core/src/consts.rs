@@ -102,6 +102,12 @@ pub const CKPT_URGENT_DIV: u32 = 4;
 /// cache segments are being evicted.
 pub const DURABLE_GARBAGE_PCT: u32 = 33;
 
+/// Most durable writes that wait for a free SSD segment at once (D-42); one
+/// more is not made to wait.
+pub const SPACE_WAIT_MAX: usize = 4096;
+/// Checkpoints in a row that free nothing more, after which writes waiting for
+/// space are refused (D-42).
+pub const SPACE_WAIT_CKPTS_MAX: u32 = 4;
 /// Most unanswered requests of one connection.
 pub const CONN_PENDING_MAX: usize = 1024;
 /// `WakeAt` interval while background work is unfinished.
@@ -171,6 +177,8 @@ mod tests {
         assert_eq!(CKPT_URGENT_DIV, 4);
         assert_eq!(DURABLE_GARBAGE_PCT, 33);
         assert_eq!(CONN_PENDING_MAX, 1024);
+        assert_eq!(SPACE_WAIT_MAX, 4096);
+        assert_eq!(SPACE_WAIT_CKPTS_MAX, 4);
         assert_eq!(TICK_WAKE_NS, 1_000_000);
         assert_eq!(NONE_U32, 0xFFFF_FFFF);
     }

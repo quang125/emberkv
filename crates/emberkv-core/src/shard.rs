@@ -30,6 +30,7 @@ use crate::ops::{Ghost, KeyLocks, OpId, OpTable};
 use crate::ram::Evictor;
 use crate::recover::Boot;
 use crate::segtab::{Fifo, SegTab};
+use crate::space::SpaceWait;
 use crate::stats::Stats;
 use crate::superblock::Superblock;
 use crate::types::{Addr, Lsn, SegId, Time};
@@ -84,6 +85,8 @@ pub struct Shard {
     /// The waiting operation that holds each key lock, so that the INV-24 check
     /// finds it without walking `ops`.
     pub(crate) holders: BTreeMap<u64, OpId>,
+    /// Durable writes waiting for a free SSD segment (`space.rs`).
+    pub(crate) wait: SpaceWait,
     /// The first breach of INV-24 seen where it happened.
     pub(crate) lock_violation: OnceCell<String>,
     /// Durable writes whose commit is not over, in LSN order.
@@ -183,6 +186,7 @@ impl Shard {
             locks: KeyLocks::new(),
             ops: OpTable::new(),
             holders: BTreeMap::new(),
+            wait: SpaceWait::default(),
             lock_violation: OnceCell::new(),
             committing: VecDeque::new(),
             io: IoTable::new(),
@@ -290,6 +294,7 @@ impl Shard {
             Event::WriteDone { io, result } => self.io_done(Done::Write, io, result, now, out),
             Event::SyncDone { io, result } => self.io_done(Done::Sync, io, result, now, out),
         }
+        self.wake_waiting_now(now, out);
         self.drain_step(now, out);
         self.refresh_gauges();
     }
@@ -402,6 +407,8 @@ impl Shard {
     pub fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
         if matches!(self.phase, Phase::Ready | Phase::Draining) {
             let now = self.store_time(now);
+            // Before the background jobs, whose first one commits what this appends.
+            self.wake_waiting(now, out);
             self.run_background(now, out);
             self.drain_step(now, out);
             self.wake_background(now, out);
@@ -1008,7 +1015,17 @@ pub(crate) mod testkit {
         /// Ticks, then completes I/O until none is left.
         pub fn settle(&mut self) {
             self.tick();
-            while self.step() {}
+            // A write that waits for space can need ticks that no I/O brings
+            // (`WakeAt`, which this rig leaves out).
+            for _ in 0..100_000 {
+                if !self.step() {
+                    if self.shard.wait.is_empty() {
+                        return;
+                    }
+                    self.tick();
+                }
+            }
+            panic!("I/O or a parked write did not settle");
         }
 
         pub fn take_replies(&mut self) -> Vec<(u32, Response)> {

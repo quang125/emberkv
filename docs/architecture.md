@@ -320,6 +320,8 @@ An operation that must wait for I/O must keep its order with the other operation
 
 Every operation that waits for I/O holds the lock: cold GET, durable PUT, durable DELETE. Cache class PUT and DELETE never wait for I/O, so they do not hold the lock, but they still must queue if the lock is held. The lock includes the class, so a cache class command never waits for a durable class command.
 
+**A write that waits for space** (section 7.2, D-42) is ahead of every later command on its lock: they queue behind it in arrival order and run when it has run. It does not hold the lock for background tasks, because it has appended nothing and looked at no slot, so they may move and drop the key's records.
+
 **Background tasks and locks.** While a lock is held, only the operation holding the lock may change, remove or move the slots that belong to that lock (every slot with the same main bucket, tag and class). When a background task (evicting from RAM, expiring a cache segment, evicting a cache segment, the cleaner) meets a live record whose lock is held, it skips that record and comes back later; the segment containing it is not released until every such record has been handled. The lock is held only while waiting for I/O, so the background task is delayed by only a few ticks. Thanks to this rule, the result of a verification read and the candidate address that a waiting operation remembers are still correct when it resumes (INV-24).
 
 ## 7. Segments and write streams
@@ -371,19 +373,26 @@ pub enum SegImage { Mutable(AlignedBuf), Frozen(Rc<AlignedBuf>) }
 |---|---|---|
 | `RESERVE_CKPT` | `2 × N + 2` | Only the CKPT stream is given segments |
 | `RESERVE_CLEAN` | `RESERVE_CKPT + RESERVE_CLEAN_SEGS` | Adds D1, D2 (the cleaner) |
-| `RESERVE_DELETE` | `RESERVE_CLEAN + RESERVE_DELETE_SEGS` | Adds D0; a durable DELETE is rejected with `ERR_FULL` |
-| `RESERVE_PUT` | `RESERVE_DELETE + RESERVE_PUT_SEGS` | A durable PUT is rejected with `ERR_FULL` |
+| `RESERVE_DELETE` | `RESERVE_CLEAN + RESERVE_DELETE_SEGS` | Adds D0. A durable DELETE waits for space or returns `ERR_FULL` (D-42) |
+| `RESERVE_PUT` | `RESERVE_DELETE + RESERVE_PUT_SEGS` | A durable PUT waits for space or returns `ERR_FULL` (D-42) |
 | `RESERVE_CACHE` | `RESERVE_PUT + RESERVE_CACHE_SEGS` | Durable commands still run; the C streams are not given segments (D-28) |
 | `LOW_WATER` | `RESERVE_PUT + max(LOW_WATER_MIN_SEGS, LOW_WATER_PCT% of the number of segments)` | Every stream is still given segments, but reclamation runs |
 
 - The margin is `LOW_WATER − RESERVE_PUT`. The cleaner needs it, because space the cleaner recovers can be reused only after a checkpoint: from the moment sweeping starts until the checkpoint takes effect, durable commands and the cleaner's copies both take segments from the margin.
 - Read the table from top to bottom: each row adds a right over the row above it. A write stream is given a segment when the number of free segments is greater than its level: CKPT greater than 0; D1, D2 greater than `RESERVE_CKPT`; D0 greater than `RESERVE_CLEAN`; the C streams greater than `RESERVE_CACHE`.
 - When comparing with `RESERVE_CLEAN`, `RESERVE_DELETE`, `RESERVE_PUT`, `RESERVE_CACHE` and `LOW_WATER`, the number of free segments is increased by the number of segments the running checkpoint has taken. Those segments are made up for when the checkpoint takes effect and the old checkpoint is returned, so a running checkpoint does not wrongly make durable commands get `ERR_FULL`.
-- Whether to accept a durable command is decided when the command starts to run (right when it arrives, or when it is taken from the queue of a lock), before the record is appended and before an LSN is assigned: a durable PUT that starts when the number of free segments is not greater than `RESERVE_PUT` gets `ERR_FULL`; a durable DELETE that starts when the number of free segments is not greater than `RESERVE_DELETE` gets `ERR_FULL`.
+- Whether to accept a durable command is decided when the command starts to run (right when it arrives, or when it is taken from the queue of a lock), before the record is appended and before an LSN is assigned. There is too little space when the number of free segments is not greater than `RESERVE_PUT` for a durable PUT, or `RESERVE_DELETE` for a durable DELETE. A command with too little space **waits** while reclamation can still make progress, and gets `ERR_FULL` when it cannot (D-42).
+- **Waiting for space.** A waiting command has no record, no LSN and no reply. Waiting commands form one FIFO queue. Only the head is looked at: it starts as soon as its level is passed, or, once reclamation cannot make progress, starts and gets `ERR_FULL`. A durable PUT that finds the queue not empty joins it even when there is space; a durable DELETE with space does not. At most `SPACE_WAIT_MAX` commands wait; one more is not made to wait. The queue is looked at after every event and at the start of every `tick`.
+- **Reclamation can make progress** while the shard is `Ready` if a checkpoint is running or a durable write is still awaiting its commit. Otherwise the shard gives up after `SPACE_WAIT_CKPTS_MAX` consecutive checkpoints have left no more free segments than the best checkpoint since the queue formed or last admitted a write. Until then, it can make progress if any of these apply:
+  - The cleaner has an active sweep, or can start or resume one.
+  - The cache reclaimer has a segment to process or a closed segment to evict.
+  - I/O that could unblock reclamation is in flight. This includes a durable verification read after its write has committed, a cleaner read, D1 or D2 write or sync, or a cache read or write.
+  - A checkpoint may be attempted (section 12.3), and there is a `PendingFree` segment or a sweep candidate that waits only for its `last_lsn`.
+- Entering `Draining` ends the wait with `ERR_FULL` before the checkpoint of section 13.3. Requests behind a waiting write run in key order after its refusal. A crash discards the queue.
 - The D0 replay segment of the checkpoint in effect occupies space even if it is sealed and holds garbage. It does not count as free for `ERR_FULL`. A `PendingFree` segment counts as free only once the checkpoint that returns it takes effect. The adjustment for segments held by the running checkpoint still applies.
 - D0 needs to be given a segment only when the number of free segments is greater than `RESERVE_CLEAN`; with the two thresholds above, that is always true. If a segment still cannot be given, the command gets `ERR_FULL`.
 - If the C stream cannot be given a segment, the record being admitted is dropped (`ram_drop_no_space`); no command has to wait.
-- While durable commands are getting `ERR_FULL`, reclamation still runs under exactly the conditions in sections 11.3, 12.1 and 14.1. There is no separate reclamation mode for this situation.
+- While durable commands are waiting or getting `ERR_FULL`, reclamation still runs under exactly the conditions in sections 11.3, 12.1 and 14.1. There is no separate reclamation mode for this situation.
 
 ### 7.3 Segment states
 
@@ -540,7 +549,7 @@ No I/O.
 
 ### 9.3 Durable class PUT (stage 3; verification read in stage 4)
 
-1. Check the admission threshold (section 7.2) and that the index has room if no matching slot is in RAM (D-22). Hold the lock. Append the record to the D0 tail (section 10); an LSN is assigned only when the append succeeds. If it cannot be appended, return `ERR_FULL` and release the lock.
+1. Check the admission threshold (section 7.2; the command may wait there) and that the index has room if no matching slot is in RAM (D-22). Hold the lock. Append the record to the D0 tail (section 10); an LSN is assigned only when the append succeeds. If it cannot be appended, return `ERR_FULL` and release the lock.
 2. Verify: walk the durable class candidates. For a candidate in RAM, compare the key immediately. For a cold candidate, emit `Read` for each one. The result is either "old version at address X" or "no old version".
 3. Wait for both: the commit covering the record's LSN, and the verification finished.
 4. Install: if there is an old version, `replace` its slot with the new address; if not, `insert` (if `insert` returns `IndexFull` here, emit `Fatal` with no reply, D-22). The slot's `freq` is 0. The slot of the old version is certain to still point at the verified address (section 6.3). If the old version is a hot copy, the original at its `home` dies with it, and the `rec_live` of the segment holding the original decreases.
@@ -568,7 +577,7 @@ Implemented in: stage 3 (`GetCold`, and the reads from stage 4).
 
 ```rust
 enum Pending {
-    Queued   { conn, req_id, op, arrived: Time },                       // queued behind a lock
+    Queued   { conn, req_id, op, arrived: Time },                       // queued behind a lock or waiting for SSD space
     GetCold  { conn, req_id, probe, key, cur: Addr, reread: bool, bad_seen: bool, arrived: Time },
     WriteDur { conn, req_id, probe, key, is_delete, lsn, new_addr, verify: Verify, committed: bool, arrived: Time },
     Replay   { probe, key, is_delete, lsn, new_addr, verify: Verify },  // only during recovery
@@ -669,7 +678,7 @@ A checkpoint is triggered when one of the following four conditions holds:
 1. D0 has written another `ckpt_d0_bytes` since the previous checkpoint.
 2. More than `ckpt_max_interval_s` has passed since the previous checkpoint and D0 has changed. The condition is looked at in `tick`; an idle shard is not woken for it.
 3. Clean shutdown.
-4. From stage 7, space is short. Let `r` be the number of free segments (counted as in section 7.2), `p` the number of `PendingFree` segments, `d` the margin (section 7.2). This condition holds when one of the four rows below holds:
+4. From stage 7, space is short. Let `r` be the number of free segments (counted as in section 7.2), `p` the number of `PendingFree` segments, `d` the margin (section 7.2). Any of the following rows can trigger this condition.
 
 | Row | Free count | Other condition |
 |---|---|---|
@@ -677,8 +686,11 @@ A checkpoint is triggered when one of the following four conditions holds:
 | b | `r <= RESERVE_PUT + d / CKPT_FREE_DIV` | `p >= d / CKPT_YIELD_DIV` |
 | c | `r <= RESERVE_PUT` | `p >= d / CKPT_URGENT_DIV` |
 | d | `r <= RESERVE_PUT + d / CKPT_FREE_DIV` | The cleaner cannot make progress, and either `p >= 1`, or a durable `Sealed` segment is not yet eligible for sweeping only because its `last_lsn` is greater than `ckpt_lsn` |
+| d2 | `r <= LOW_WATER` | `p = 0`, the last cleaner attempt could not make progress, and a durable `Sealed` segment waits only for its `last_lsn` (D-42) |
+| e | Any | A durable command waits for space, the cleaner has no sweep it can start or continue, and either `p >= 1` or a durable `Sealed` segment waits only for its `last_lsn` (D-42) |
 
 - `ckpt_d0_bytes` and `ckpt_max_interval_s` are taken from `ShardConfig`; the defaults are `CKPT_D0_BYTES` and `CKPT_MAX_INTERVAL_S`.
+- Row d2 lets the first checkpoint after a fill start with enough headroom for the cleaner (BUG-7).
 - The divisions in condition 4 are integer divisions. "The cleaner cannot make progress" means that in its latest attempt (step 5 of section 15) it could not choose any segment to sweep (sections 14.1, 14.2), or had to stop in the middle of a segment because the target stream could not be given a segment. "Not yet eligible only because of `last_lsn`" means that the segment meets every other condition in section 14.2.
 - Rows b and c require a minimum number of `PendingFree` segments, because each checkpoint rewrites the whole index (D-12). Running a checkpoint just to return one or two segments multiplies the amount written several times. Row a is needed for when both classes are running: evicting cache segments keeps the free count around `LOW_WATER`, so rows b and c do not hold, while `PendingFree` keeps accumulating.
 - If there are only cache class commands, there is no periodic checkpoint.
@@ -779,7 +791,7 @@ Images during replay: the read buffer of the replay does not count toward `ram_s
 
 ### 13.3 Clean shutdown
 
-1. Reject new requests with `ERR_SHUTTING_DOWN`. A request that arrived before `Shutdown`, including a request queued behind a lock, is completed and answered normally. Wait for every pending operation to finish.
+1. Reject new requests with `ERR_SHUTTING_DOWN`. A request that arrived before `Shutdown`, including a request queued behind a lock, is completed and answered normally; a durable command that waits for space gets `ERR_FULL` (section 7.2). Wait for every pending operation to finish.
 2. Do a last commit. If a periodic checkpoint is running, wait for it to finish.
 3. Write every open buffer of the C streams to the SSD, including segments that are not full: one `Write` per buffer covering `[0, round_up(fill, BLOCK))`. Wait for every `WriteDone` of the C streams before going to step 5. From this step on, evicting from RAM admits no more records to the C streams, and expiry and eviction of cache segments no longer run.
 4. A cache record that is only in RAM is dropped. The slot writing rule of the checkpoint takes care of this.
@@ -881,6 +893,7 @@ Each `tick` works in the following fixed order, each item with its own budget:
 5. One sweeping step if the conditions in 14.1 are met: at most `TICK_BUDGET` records.
 6. If a background task is unfinished: emit `WakeAt` after `TICK_WAKE_NS`.
 
+- Before step 1, commands that wait for space and whose turn has come are started (section 7.2), so step 1 can commit their records. Step 6 emits a wake for the queue when another tick can start or refuse its head or start or resume a sweep. When the queue can only progress after I/O, it relies on the completion event.
 - Background tasks skip records whose lock is held (section 6.3). A segment that still has such records counts as unfinished work at step 6.
 - One checkpoint step copies at most `ckpt_pages_per_tick` main pages (section 12.3 step 4).
 - While the shard is `Booting`, `tick` does no background task. While `Draining`, the limits in section 13.3 also apply.
@@ -962,7 +975,7 @@ Request errors:
 | Request is malformed, wrong length | `ERR_BAD_REQUEST`, keep the connection |
 | Key or value over the limit | `ERR_TOO_LARGE` |
 | Key does not belong to the shard | `ERR_WRONG_SHARD` |
-| Out of RAM or SSD space for a write command | `ERR_FULL` |
+| Out of RAM or SSD space for a write command (a durable command waits instead while SSD space can still be reclaimed, section 7.2) | `ERR_FULL` |
 | Request arrives while the shard is `Booting` | `ERR_NOT_READY` |
 | Request arrives while the shard is `Draining` | `ERR_SHUTTING_DOWN` |
 
@@ -1002,7 +1015,7 @@ Read errors. General rule: every SSD read whose result is bad (an invalid record
 | `ssd_bytes_ckpt` | Bytes submitted for writing for checkpoints and superblocks | 3 |
 | `segs_opened`, `segs_freed` | Number of SSD segments opened, returned | 3 |
 | `segs_free`, `ram_segs_used` | Current values: free SSD segments, RAM segments in use | 3, 2 |
-| `full_ssd` | Durable commands that got `ERR_FULL` because SSD segments ran short (section 7.2) | 3 |
+| `full_ssd` | Durable commands refused with `ERR_FULL` at the SSD reserve, including parked writes refused on shutdown (section 7.2) | 3 |
 | `segs_pending` | Current value: `PendingFree` segments | 7 |
 | `ram_drop_cold`, `ram_drop_expired`, `ram_drop_short_ttl`, `ram_drop_no_space` | Cache records that leave RAM without going to the SSD, by reason | 2, 2, 5, 5 |
 | `ram_to_hot`, `ram_to_ssd` | Records copied to the hot region; admitted to a C stream | 2, 5 |
@@ -1017,5 +1030,6 @@ Read errors. General rule: every SSD read whose result is bad (an invalid record
 | `ckpt_count`, `ckpt_aborted` | Checkpoints completed; cancelled | 6 |
 | `recover_replayed`, `recover_verify_reads` | Latest recovery: D0 records replayed, verification reads | 3, 4 |
 | `recover_ckpt_us`, `recover_replay_us`, `recover_total_us` | Latest opening: time to load the checkpoint, time to replay D0, time from `open` to `Ready`, in microseconds of `mono_ns` (D-35) | 6 |
+| `space_waits` | Durable commands that waited for a free SSD segment (D-42) | 7 |
 
 Formulas of the hypotheses: H1 = `index_bytes / index_used_slots`; H2 = `ssd_bytes_c / client_bytes_cache`; H3 = `cseg_freed_expired / (cseg_freed_expired + cseg_freed_evicted)`; H4 = `(ssd_bytes_d0 + ssd_bytes_d1 + ssd_bytes_d2 + ssd_bytes_ckpt) / client_bytes_durable`, computed on the counter differences over the measurement period.

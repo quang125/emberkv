@@ -429,7 +429,10 @@ impl Shard {
             Err(resp) => return reply(req.conn, req_id, resp, out),
         };
         let lock = self.lock_of(checked);
-        if self.locks.is_held(lock) {
+        if self.wait.has(lock) {
+            let id = self.ops.insert(Pending::Queued(req));
+            self.wait.queue(lock, [id]);
+        } else if self.locks.is_held(lock) {
             let id = self.ops.insert(Pending::Queued(req));
             self.locks.enqueue(lock, id);
         } else {
@@ -445,6 +448,11 @@ impl Shard {
         let h = checked.h;
         if matches!(req.op, Op::Get { .. }) {
             return self.get(h, req, now, out);
+        }
+        let is_delete = matches!(req.op, Op::Delete { .. });
+        if checked.class == Class::Durable && self.must_wait_for_space(is_delete) {
+            let lock = self.lock_of(checked);
+            return self.wait_for_space(lock, req);
         }
         let resp = match (req.op, checked.class) {
             (Op::Stats | Op::Get { .. }, _) => return, // Answered on arrival, or above.
@@ -1613,20 +1621,45 @@ impl Shard {
                 ));
             }
         }
-        let mut waiting = self.locks.release(lock);
-        while let Some(id) = waiting.pop_front() {
-            let Some(Pending::Queued(req)) = self.ops.remove(id) else {
-                continue;
-            };
-            match self.check_op(&req.op) {
-                Ok(checked) => self.start(checked, req, now, out),
-                // Not reached: the request passed the same checks on arrival.
-                Err(resp) => reply(req.conn, req.req_id, resp, out),
+        let waiting = self.locks.release(lock);
+        self.run_behind(lock, waiting, now, out);
+    }
+
+    /// Runs the queued requests `waiting` of lock `lock`, which is free, until
+    /// one of them holds it or waits for space; the rest stay behind that one.
+    pub(crate) fn run_behind(
+        &mut self,
+        lock: u64,
+        mut waiting: VecDeque<OpId>,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
+        loop {
+            if self.wait.has(lock) {
+                return self.wait.queue(lock, waiting);
             }
             if self.locks.is_held(lock) {
-                self.locks.requeue(lock, waiting);
+                if !waiting.is_empty() {
+                    self.locks.requeue(lock, waiting);
+                }
                 return;
             }
+            let Some(id) = waiting.pop_front() else {
+                return;
+            };
+            if let Some(Pending::Queued(req)) = self.ops.remove(id) {
+                self.run_queued(req, now, out);
+            }
+        }
+    }
+
+    /// Runs a request again from the start (section 6.3). The lock of its key is
+    /// free.
+    pub(crate) fn run_queued(&mut self, req: Request, now: Time, out: &mut Vec<Action>) {
+        match self.check_op(&req.op) {
+            Ok(checked) => self.start(checked, req, now, out),
+            // Not reached: the request passed the same checks on arrival.
+            Err(resp) => reply(req.conn, req.req_id, resp, out),
         }
     }
 
@@ -1693,7 +1726,6 @@ impl Shard {
     }
 }
 
-/// Emits a reply, unless the connection has closed (`conn` is `None`).
 fn hot_home(segs: &SegTab, addr: Addr) -> Option<Addr> {
     if segs.meta(addr.seg())?.stream != Stream::RamHot {
         return None;
@@ -1701,7 +1733,8 @@ fn hot_home(segs: &SegTab, addr: Addr) -> Option<Addr> {
     segs.read(addr)?.ok()?.home
 }
 
-fn reply(conn: Option<u64>, req_id: u32, resp: Response, out: &mut Vec<Action>) {
+/// Emits a reply, unless the connection has closed (`conn` is `None`).
+pub(crate) fn reply(conn: Option<u64>, req_id: u32, resp: Response, out: &mut Vec<Action>) {
     if let Some(conn) = conn {
         out.push(Action::Reply { conn, req_id, resp });
     }
@@ -2406,6 +2439,7 @@ mod tests {
                 "recover_ckpt_us",
                 "recover_replay_us",
                 "recover_total_us",
+                "space_waits",
             ]
         );
         let get = |n: &str| lines.iter().find(|l| l.0 == n).expect("listed").1;
