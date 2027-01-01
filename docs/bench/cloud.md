@@ -37,14 +37,18 @@ unknown` if unverified) and state the VM type and drive type in any report.
      `--out /data/out`) and leave the second whole and unmounted (e.g.
      `/dev/nvme0n2`) for `scripts/bench-run.sh --execute --wipe`.
    - With a **single** local NVMe, run the non-wipe campaign on the mounted
-     drive. Save the results to another volume before unmounting it for
-     Stage 9. Stage 9 output must be on a different volume from the wipe drive.
+     drive and omit `--drive`. The check passes for the mounted drive and
+     the plan skips the three manual wipe steps. Save the results to another
+     volume before unmounting it for Stage 9. Stage 9 output must be on a
+     different volume from the wipe drive.
    - `run` requires both paths on mounted ext4 or XFS filesystems backed by
      non-system NVMe disks. The temporary stores for `cold`, H2 and H3 use
      `COLD_DIR` and `TRACE_DIR` under `--data-dir`, like H4 uses `H4_DIR`.
    - Create an empty mount point for Stage 9: `sudo mkdir -p /mnt/bench-ssd`.
 
 4. **Check fitness and review the plan (read-only):**
+   Create `/data/work` on the mounted NVMe and make it writable by the
+   measurement account before running the check.
    ```bash
    ./scripts/cloud-run.sh check --data-dir /data/work --drive /dev/nvme0n2
    ./scripts/cloud-run.sh plan  --data-dir /data/work --out /data/out \
@@ -59,12 +63,24 @@ unknown` if unverified) and state the VM type and drive type in any report.
    replay. The remaining H4 repetitions run after those steps and require
    the first H4 run to succeed.
 
-5. **Run unattended (detached):**
+5. **Run the smoke plan, then start the campaign:**
+   ```bash
+   ./scripts/cloud-run.sh run --smoke --out /data/smoke --data-dir /data/work --plp no
+   ```
+   Use a fresh output directory for each smoke run. The smoke plan uses
+   smaller stores and short runs, generates its own cache trace, and applies
+   a 28-minute timeout. Its environment is marked diagnostic and
+   `report.sh check` rejects it for campaign use.
+
+   The campaign validates the environment with the report checker before
+   starting the benchmarks. Fix any issue printed by the `env` step before
+   restarting.
+
    `scripts/cloud-run.sh run` never detaches silently and never wipes a drive.
    Start it detached so SSH disconnects do not interrupt it:
    ```bash
    loginctl enable-linger "$USER"
-   systemd-run --user --unit=emberkv-cloud --collect \
+   systemd-run --user --unit=emberkv-cloud --collect -p KillMode=process \
      ./scripts/cloud-run.sh run --out /data/out --data-dir /data/work \
        --drive /dev/nvme0n2 --plp no
    ```
@@ -72,10 +88,12 @@ unknown` if unverified) and state the VM type and drive type in any report.
    ```bash
    ./scripts/cloud-run.sh status --out /data/out
    ```
-   If interrupted, re-run the exact same `run` command: completed steps are
-   skipped, failed steps are re-tried, and `soak.sh` resumes from `state.env`.
+   If the full campaign is interrupted, re-run the same `run` command.
+   Completed benchmarks are skipped, failed steps are retried, and
+   `soak.sh` resumes from `state.env`.
    Failed attempts remain under `steps/` for diagnosis. The report step
-   refreshes its output on each invocation.
+   refreshes its output on each invocation. An H8 retry removes temporary
+   stores marked by an earlier H8 attempt in the same campaign.
 
 6. **Run waiting Stage 9 wipe and comparison steps (manual):**
    Steps requiring `scripts/bench-run.sh --execute --wipe` (`s9-emberkv-h5`,
@@ -84,6 +102,11 @@ unknown` if unverified) and state the VM type and drive type in any report.
    use the commands in the individual runbooks. For external systems
    (RocksDB, Valkey, Garnet, CacheLib), install under `/opt/bench-systems` and
    resolve `TO VERIFY` items in `docs/bench/*.md` first.
+
+   The manual emberkv H5 loop assumes a blank wipe drive for workload A.
+   The command passes `--erase-signature ext4` for workloads B and C because
+   the previous invocation leaves an ext4 filesystem. Check the drive and
+   its signatures again before restarting any interrupted loop.
 
    Before the first Stage 9 run, capture the Stage 9 environment using
    `bench-env.sh --device "$WIPE_DRIVE" --out /data/out/stage9/raw/env.json`.

@@ -1491,6 +1491,9 @@ mkdir -p "$bench_dir_test/bin"
 cat >"$bench_dir_test/bin/emberkv-server" <<'STUB'
 #!/usr/bin/env bash
 [[ "$1" == format && "$2" == --dir ]] || exit 99
+if [[ -n "${H8_OWNER:-}" ]]; then
+    [[ "$(<"$3/.cloud-h8-owner")" == "$H8_OWNER" ]] || exit 98
+fi
 printf '%s\n' "$3" >&2
 exit "${FORMAT_RC:-71}"
 STUB
@@ -1514,22 +1517,35 @@ awk '/^case "\$\{1:-\}" in/ {exit}
      /^    "\$\{server_prefix\[@\]\}" "\$SERVER_BIN" run/ {print "    exit 0"}
      {print}' "$ROOT/scripts/bench.sh" >"$bench_dir_test/functions"
 test_h7_pin() {
-    FORMAT_RC=0 BENCH_BIN_DIR="$bench_dir_test/bin" H7_DIR="$bench_dir_test" H7_SHARDS=4 \
+    FORMAT_RC=0 BENCH_BIN_DIR="$bench_dir_test/bin" H7_DIR="$bench_dir_test" H7_SHARDS="${2-4}" \
         bash -c '
     source "$1"
     detect_cpus() {
         mapfile -t PHYS_CPUS < <(seq 0 "$last_cpu")
         LOGICAL_CPUS=("${PHYS_CPUS[@]}")
         CORE_CPUS=("${PHYS_CPUS[@]}")
+        if [[ "$topology" == smt ]]; then
+            local cpu
+            for cpu in "${PHYS_CPUS[@]}"; do
+                LOGICAL_CPUS+=("$((cpu + 8))")
+                CORE_CPUS[$cpu]="$cpu,$((cpu + 8))"
+            done
+        fi
     }
     last_cpu="$2"
+    topology="$3"
     free_port_range() { echo 10001; }
     bench_h7
-' _ "$bench_dir_test/functions" "$1"
+' _ "$bench_dir_test/functions" "$1" "${3:-}"
 }
 h7_pin="$(test_h7_pin 7)"
 assert_contains "H7-only mode starts four shards" "h7_config=h7_4shards shards=4 port=10001 cores_separated=yes" "$h7_pin"
 assert_contains "H7 assigns disjoint physical cores" "server_cores=0,1,2,3 gen_cores=4,5,6,7" "$h7_pin"
+h7_pin="$(test_h7_pin 7 "" smt)"
+assert_contains "H7 default on eight physical cores leaves CPUs for the generator" \
+    "h7_config=h7_4shards shards=4 port=10001 cores_separated=yes" "$h7_pin"
+assert_contains "H7 keeps the server's SMT siblings away from the generator" \
+    "server_cores=0,1,2,3 gen_cores=4,12,5,13,6,14,7,15" "$h7_pin"
 h7_pin="$(test_h7_pin 15)"
 assert_contains "H7 keeps the eight-shard split at 16 cores" \
     "server_cores=0,1,2,3,4,5,6,7 gen_cores=8,9,10,11,12,13,14,15" "$h7_pin"
@@ -1546,6 +1562,41 @@ h7_summary="$(BENCH_BIN_DIR="$bench_dir_test/bin" H7_SHARDS=4 bash -c '
 assert_contains "four-shard H7 supplies report numbers" "H7_4SHARDS_DEPTH1_RATIO=0.8000" "$h7_summary"
 assert_contains "four-shard H7 remains inconclusive" "H7_NOTE=INCONCLUSIVE" "$h7_summary"
 assert_not_contains "four-shard H7 leaves out 8 and 1" "H7_8SHARDS" "$h7_summary"
+
+h8_parent="$bench_dir_test/h8-work"
+mkdir -p "$h8_parent/"{bench-h8.owned1,bench-h8.other1,bench-h8.manual}
+printf '%s\n' "$bench_dir_test/campaign" >"$h8_parent/bench-h8.owned1/.cloud-h8-owner"
+printf '%s\n' "$bench_dir_test/other" >"$h8_parent/bench-h8.other1/.cloud-h8-owner"
+rc=0
+H8_OWNER="$bench_dir_test/campaign" H8_DIR="$h8_parent" H8_GB=0.075 H8_ROUNDS=1 H8_KILL_MAX_S=5 \
+    BENCH_BIN_DIR="$bench_dir_test/bin" "$ROOT/scripts/bench.sh" h8 >"$bench_dir_test/h8.log" 2>&1 || rc=$?
+assert_eq "H8 marks the new store before calling format" 71 "$rc"
+if [[ ! -e "$h8_parent/bench-h8.owned1" && -d "$h8_parent/bench-h8.other1" &&
+      -d "$h8_parent/bench-h8.manual" ]]; then
+    pass "H8 removes only its campaign's previously marked store"
+else
+    fail "H8 removes only its campaign's previously marked store"
+fi
+
+trace_smoke_report="$(bash -c '
+    source "$1"
+    RUN_BEFORE_RC=0 RUN_TRACE_RC=0 RUN_STATS_RC=0 RUN_SERVER_STOP_RC=0
+    RUN_CLIENT_BYTES=100 RUN_SSD_BYTES=0 RUN_EXPIRED=0 RUN_EVICTED=0
+    RUN_CORRUPT=0 RUN_ERR_READ=0 RUN_ERR_FULL=0 RUN_DROP=0
+    RUN_SPAN=7 RUN_BEHIND=0 RUN_SENT=1 RUN_TOTAL=1 RUN_SKIPPED_PCT=0
+    TRACE_SECONDS=8 TRACE_SPEED=1
+    for smoke in 0 1; do
+        RUN_INCONCLUSIVE=0
+        TRACE_SMOKE="$smoke" trace_report on h2
+        echo "smoke=$smoke incomplete=$RUN_INCONCLUSIVE"
+    done
+    RUN_INCONCLUSIVE=0 RUN_CORRUPT=1
+    TRACE_SMOKE=1 trace_report on h2
+    echo "smoke=1 corrupt_incomplete=$RUN_INCONCLUSIVE"
+' _ "$bench_dir_test/functions")"
+assert_contains "regular trace still requires reclaimed segments" "smoke=0 incomplete=1" "$trace_smoke_report"
+assert_contains "smoke trace runs with an undefined H3 ratio" "smoke=1 incomplete=0" "$trace_smoke_report"
+assert_contains "smoke trace still rejects corruption" "smoke=1 corrupt_incomplete=1" "$trace_smoke_report"
 
 h5_cfg="$TMP/h5-config"
 mkdir -p "$h5_cfg"

@@ -154,8 +154,14 @@ while ((\$# > 0)); do
 done
 echo "bench-env \$*" >>"$d/log/calls.log"
 mkdir -p "\$(dirname "\$out")"
-cat >"\$out" <<'JSON'
-{"schema_version":1,"timestamp_utc":"2027-01-01T00:00:00Z","virtualization":{"is_vm":true,"is_wsl":false}}
+cat >"\$out" <<JSON
+{"schema_version":1,"timestamp_utc":"2027-01-01T00:00:00Z",
+ "virtualization":{"is_vm":\${FAKE_VM:-true},"is_wsl":false},
+ "git":{"commit":"0123456789012345678901234567890123456789","dirty":\${FAKE_DIRTY:-false}},
+ "cpu":{"model":"Fake Cloud CPU","logical_cores":16,"physical_cores":8,"frequency_governor":null},
+ "ram":{"total_bytes":68719476736},"kernel":{"release":"6.8.0","machine":"x86_64"},
+ "target":{"device":"nvme0n2","ssd_model":"Fake SSD","ssd_firmware":"1","filesystem":"ext4","mount_options":"rw"},
+ "systems":{}}
 JSON
 EOF
 
@@ -181,11 +187,11 @@ case "\$sub" in
 h1) echo 'H1=13.0000 bytes per key' ;;
 cold) echo 'cold: ram_hit=0.5' ;;
 h7) echo 'H7_4SHARDS_DEPTH1_RATIO=0.9000 limit=server' ;;
-h4) printf '%s\n' 'h4: shard_gb=8 fill_pct=75 overwrite_mult=3' \
+h4) printf '%s\n' "h4: shard_gb=\${H4_SHARD_GB:-8} fill_pct=75 overwrite_mult=\${H4_OVERWRITE_MULT:-3} " \
         'H4_ZIPF099_TOTAL_WAF=1.5000' 'H4_UNIFORM_TOTAL_WAF=2.1000' ;;
-h8) echo 'h8: gb=80 rounds=10'; for i in {1..10}; do echo "round=\$i"; done; echo 'H8_MEDIAN_S=1' ;;
-h2) printf '%s\n' 'replayed_s=86400 behind_s=0' 'H2=0.6000' 'H3=70.00' \
-        'replayed_s=86400 behind_s=0' 'H2=0.6000' 'H3=70.00' ;;
+h8) echo "h8: gb=\${H8_GB:-80} rounds=\${H8_ROUNDS:-10}"; for i in \$(seq 1 "\${H8_ROUNDS:-10}"); do echo "round=\$i"; done; echo 'H8_MEDIAN_S=1' ;;
+h2) printf '%s\n' "replayed_s=\${TRACE_SECONDS:-86400} behind_s=0" 'H2=0.6000' 'H3=70.00' \
+        "replayed_s=\${TRACE_SECONDS:-86400} behind_s=0" 'H2=0.6000' 'H3=70.00' ;;
 esac
 EOF
 
@@ -194,10 +200,14 @@ EOF
 set -euo pipefail
 out_dir=""
 runs=0
+validity=vm
+seconds=30
 while ((\$# > 0)); do
     case "\$1" in
     --out-dir) out_dir="\$2"; shift 2 ;;
     --runs) runs="\$2"; shift 2 ;;
+    --smoke) validity=diagnostic_only; shift ;;
+    --seconds) seconds="\$2"; shift 2 ;;
     *) shift ;;
     esac
 done
@@ -207,14 +217,16 @@ if [[ "\${FAKE_FAIL_STEP:-}" == "h6" ]]; then
     exit 1
 fi
 mkdir -p "\$out_dir"
-printf '{"schema_version":1,"validity":"vm","runs":%s}\n' "\$runs" >"\$out_dir/h6-summary.json"
+printf '{"schema_version":1,"validity":"%s","runs":%s}\n' "\$validity" "\$runs" >"\$out_dir/h6-summary.json"
 echo '{}' >"\$out_dir/env.json"
 for ((i = 1; i <= runs; i++)); do
     for file in "run-\$i-env.json" "fsync-floor-run-\$i.txt" "put-c1-run-\$i.txt" "put-c64-run-\$i.txt" "put-half-run-\$i.txt"; do
         if [[ "\$file" == put-* ]]; then
-            elapsed=30
+            elapsed="\$seconds"
             if [[ "\${FAKE_SHORT_STEP:-}" == h6 ]]; then elapsed=1; fi
-            printf '[params]\nseconds=30\n[result]\nelapsed_s=%s\n' "\$elapsed" >"\$out_dir/\$file"
+            printf '[params]\nseconds=%s\n[result]\nelapsed_s=%s\n' "\$seconds" "\$elapsed" >"\$out_dir/\$file"
+        elif [[ "\$file" == *env.json ]]; then
+            echo '{}' >"\$out_dir/\$file"
         else
             echo evidence >"\$out_dir/\$file"
         fi
@@ -254,6 +266,9 @@ EOF
     cat >"$d/scripts/report.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "\${!#}" == */.env-check.* || -e "$d/log/use-real-report" ]]; then
+    exec "$ROOT/scripts/report.sh" "\$@"
+fi
 echo "report \$1" >>"$d/log/calls.log"
 if [[ "\$1" == check ]]; then
     grep -q '^# Final measurement report' "\$2"
@@ -342,6 +357,17 @@ assert_contains "check: prints CHECK PASS" "CHECK PASS" "$check_fit_out"
 assert_contains "check: notes VM status" "virtualized environment detected" "$check_fit_out"
 assert_eq "check: strictly read-only (no files created in data-dir)" "$before_files" "$after_files"
 
+make_fixture single_nvme 8 64 6.8.0-generic 0 none
+rc=0
+single_out="$(PATH="$TMP/single_nvme/bin:$PATH" \
+    CLOUD_PROC_ROOT="$TMP/single_nvme/proc" CLOUD_SYS_ROOT="$TMP/single_nvme/sys" \
+    CLOUD_IO_URING_PROBE=ok CLOUD_FS_TYPE_OVERRIDE=ext4 CLOUD_ODIRECT_PROBE=ok CLOUD_FREE_GB_OVERRIDE=325 \
+    "$CLOUD_SCRIPT" check --data-dir "$TMP/single_nvme/data" --bin-dir "$TMP/single_nvme/release" 2>&1)" || rc=$?
+assert_eq "check: one mounted local NVMe is fit" 0 "$rc"
+for step in s9-emberkv-h5 s9-emberkv-suite s9-compare-external; do
+    assert_contains "check: identifies skipped $step" "[SKIP] $step: needs a second, unmounted NVMe drive" "$single_out"
+done
+
 # Unfit machine: 4 cores, 16 GiB RAM, old kernel + io_uring disabled, tmpfs,
 # mounted NVMe, insufficient free space, missing cgroup v2 memory, missing tools.
 make_fixture unfit_env 4 16 5.4.0-generic 2 mounted
@@ -375,7 +401,8 @@ root_nvme_rc=0
 root_nvme_out="$(PATH="$TMP/root_nvme_env/bin:$PATH" \
     CLOUD_PROC_ROOT="$TMP/root_nvme_env/proc" CLOUD_SYS_ROOT="$TMP/root_nvme_env/sys" \
     CLOUD_IO_URING_PROBE=ok CLOUD_FS_TYPE_OVERRIDE=ext4 CLOUD_ODIRECT_PROBE=ok CLOUD_FREE_GB_OVERRIDE=300 \
-    "$CLOUD_SCRIPT" check --data-dir "$TMP/root_nvme_env/data" --bin-dir "$TMP/root_nvme_env/release" 2>&1)" || root_nvme_rc=$?
+    "$CLOUD_SCRIPT" check --data-dir "$TMP/root_nvme_env/data" --bin-dir "$TMP/root_nvme_env/release" \
+        --drive /dev/nvme0n1 2>&1)" || root_nvme_rc=$?
 assert_eq "check: system-drive NVMe exits 1" "1" "$root_nvme_rc"
 assert_contains "check: flags NVMe as system_drive" "system_drive" "$root_nvme_out"
 
@@ -395,6 +422,29 @@ assert_contains "run: skips h2-h3 with reason" "[skip] h2-h3 (skipped: TRACE_FIL
 assert_contains "run: marks s9-emberkv-h5 waiting" "[wait] s9-emberkv-h5" "$run1_out"
 assert_contains "run: marks s9-compare-external waiting" "[wait] s9-compare-external" "$run1_out"
 assert_contains "run: prints human command for waiting step" "human command: HUMAN_ACTION" "$run1_out"
+python3 - "$TMP/run_env/out/steps/s9-emberkv-h5.cmd" "$ROOT/docs/bench/cloud.md" <<'PY' &&
+import pathlib
+import re
+import subprocess
+import sys
+
+cmd_path, doc_path = map(pathlib.Path, sys.argv[1:])
+cmd = cmd_path.read_text()
+doc = doc_path.read_text()
+assert re.search(r'(?m)^\s*systemd-run .* -p KillMode=process', doc)
+assert "workloads B and C" in doc and "--erase-signature ext4" in doc
+# The function records arguments and never invokes the template's runner.
+loop = cmd[cmd.index("for w in "):]
+lines = subprocess.check_output(
+    ["bash", "-c", 'sudo() { echo "$*"; }; eval "$1"', "_", loop], text=True
+).splitlines()
+assert len(lines) == 3
+for workload, line in zip("abc", lines):
+    assert f"--name emberkv-h5-ycsb-{workload} " in line
+    assert ("--erase-signature ext4" in line) == (workload != "a")
+PY
+    pass "manual H5 authorizes the ext4 signature after A and the detached unit uses KillMode" ||
+    fail "manual H5 authorizes the ext4 signature after A and the detached unit uses KillMode"
 
 # Nothing ever wipes or calls bench-run.sh!
 if [[ -e "$TMP/run_env/log/forbidden.log" ]]; then
@@ -430,7 +480,7 @@ run2_out="$(PATH="$TMP/run_env/bin:$PATH" \
 after_count="$(wc -l <"$TMP/run_env/log/calls.log")"
 
 assert_eq "restart: second run exits 0" "0" "$run2_rc"
-assert_eq "restart: skips measurements and refreshes the report" "$((before_count + 2))" "$after_count"
+assert_eq "restart: rechecks the environment, skips measurements and refreshes the report" "$((before_count + 3))" "$after_count"
 assert_contains "restart: logs skip message for h1" "[skip] h1 (already done)" "$run2_out"
 
 # Now supply TRACE_FILE and re-run: only h2-h3 should execute!
@@ -483,6 +533,75 @@ run_fixture() {
         "$CLOUD_SCRIPT" run --out "$TMP/$fixture/out" --data-dir "$TMP/$fixture/data" \
         --bin-dir "$TMP/$fixture/release" "$@"
 }
+
+for invalid_env in dirty governor; do
+    make_fixture "$invalid_env"
+    rc=0
+    if [[ "$invalid_env" == dirty ]]; then
+        expected="dirty or unknown checkout"
+        result="$(FAKE_DIRTY=true run_fixture "$invalid_env" --runs 1 2>&1)" || rc=$?
+    else
+        expected="missing or invalid machine metadata cpu.frequency_governor"
+        result="$(FAKE_VM=false run_fixture "$invalid_env" --runs 1 2>&1)" || rc=$?
+    fi
+    assert_eq "preflight: $invalid_env exits 1" 1 "$rc"
+    assert_contains "preflight: $invalid_env prints report.sh reason" "$expected" "$result"
+    assert_not_contains "preflight: $invalid_env starts no benchmarks" "bench h1" "$(cat "$TMP/$invalid_env/log/calls.log")"
+done
+assert_eq "preflight: VM without a governor passes" done "$(cat "$TMP/run_env/out/steps/env.status")"
+
+rc=0
+resumed_dirty="$(FAKE_DIRTY=true run_fixture run_env --runs 2 --plp no 2>&1)" || rc=$?
+assert_eq "preflight: a dirty resume exits 1" 1 "$rc"
+assert_contains "preflight: a dirty resume stops at env" "[fail] env (exit 1; campaign stopped)" "$resumed_dirty"
+assert_not_contains "preflight: a dirty resume does not rebuild the report" "[run ] report" "$resumed_dirty"
+
+rc=0
+single_run_out="$(run_fixture single_nvme --runs 1 2>&1)" || rc=$?
+assert_eq "run: automated steps succeed with one drive" 0 "$rc"
+for step in s9-emberkv-h5 s9-emberkv-suite s9-compare-external; do
+    assert_contains "run: one drive skips $step" "[skip] $step (" "$single_run_out"
+done
+
+make_fixture smoke
+touch "$TMP/smoke/log/use-real-report"
+rc=0
+smoke_out="$(run_fixture smoke --smoke 2>&1)" || rc=$?
+assert_eq "smoke: succeeds with prebuilt stubs and no supplied trace" 0 "$rc"
+for step in env h1 cold h7 h6 h4 h8 h2-h3 h4-repeat soak report; do
+    assert_contains "smoke: completes $step" "[done] $step (" "$smoke_out"
+done
+if ((rc == 0)); then
+    smoke_root="$TMP/smoke/out"
+    assert_contains "smoke: runs the small H8 workload" "gb=0.075 rounds=2" "$(cat "$smoke_root/raw/h8/run-1.log")"
+    assert_contains "smoke: H6 is diagnostic" '"validity":"diagnostic_only"' "$(cat "$smoke_root/raw/h6/h6-summary.json")"
+    assert_contains "smoke: writes a diagnostic report" "# Cloud smoke run" "$(cat "$smoke_root/report.md")"
+    rc=0
+    rejection="$("$ROOT/scripts/report.sh" check "$smoke_root/report.md" "$smoke_root/raw" 2>&1)" || rc=$?
+    assert_eq "smoke: report.sh rejects its evidence" 1 "$rc"
+    assert_contains "smoke: report.sh rejects its environment schema" "unsupported bench-env schema" "$rejection"
+    if python3 - "$smoke_root/raw" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+snapshots = list(Path(sys.argv[1]).rglob("*env.json"))
+assert len(snapshots) > 10
+for snapshot in snapshots:
+    assert json.loads(snapshot.read_text())["schema_version"] == "cloud-smoke", snapshot
+PY
+    then
+        pass "smoke: every environment snapshot is diagnostic"
+    else
+        fail "smoke: every environment snapshot is diagnostic"
+    fi
+    rc=0
+    run_fixture smoke --runs 1 >"$TMP/smoke/log/reuse" 2>&1 || rc=$?
+    assert_eq "smoke: real campaign cannot reuse its output directory" 1 "$rc"
+    rc=0
+    run_fixture run_env --smoke >"$TMP/run_env/log/smoke-reuse" 2>&1 || rc=$?
+    assert_eq "smoke: refuses an existing campaign directory" 1 "$rc"
+fi
 
 # A signal between completion of the soak and publishing its results must
 # leave the store available for verification on the next invocation.
@@ -598,6 +717,11 @@ Authorization: Bearer sensitive-bearer
 url=https://someuser:secret-password@example.com/
 owner=Example Person
 full_name=Another Example
+ran on a virtual machine and it worked
+login_path=/srv/a/output
+remote=it@relay
+{"username": "a", "owner": "it"}
+sudo_invoker=fixture_sudo_login
 command --password 'secret flag value'
 -----BEGIN PRIVATE KEY-----
 secret-key-body
@@ -607,7 +731,8 @@ mkdir -p "$TMP/run_env/out/raw/Example Person"
 printf '%s\n' unexpected_secret >"$TMP/run_env/out/raw/Example Person/config.json"
 
 pack_arch="$TMP/run_env/packed.tar.gz"
-pack_out="$(CLOUD_REDACT_HOST="gcp-bench-vm-01" CLOUD_REDACT_USER="Example Person" \
+pack_out="$(USER=a LOGNAME=it SUDO_USER=fixture_sudo_login \
+    CLOUD_REDACT_HOST="gcp-bench-vm-01" CLOUD_REDACT_USER="Example Person" \
     CLOUD_REDACT_PROJECT="my-cloud-proj-42" \
     "$CLOUD_SCRIPT" pack --out "$TMP/run_env/out" --archive "$pack_arch" --format gz \
     --project-id "my-cloud-proj-42" --trace-file "$TMP/run_env/out/twitter-trace.csv")"
@@ -666,6 +791,11 @@ for secret in secret-token-value sensitive-bearer secret-password "Example Perso
 done
 assert_contains "pack: preserves loopback 127.0.0.1" "127.0.0.1" "$pii_clean"
 assert_contains "pack: preserves ISO timestamp" "2027-01-01T12:34:56Z" "$pii_clean"
+assert_contains "pack: preserves ordinary uses of short logins" "ran on a virtual machine and it worked" "$pii_clean"
+assert_contains "pack: redacts short login in a path" "login_path=/srv/<REDACTED_USER>/output" "$pii_clean"
+assert_contains "pack: redacts short login in user@host" "remote=<REDACTED_USER>@relay" "$pii_clean"
+assert_contains "pack: redacts short logins in JSON name fields" '{"username": "<REDACTED_USER>", "owner": "<REDACTED_USER>"}' "$pii_clean"
+assert_not_contains "pack: redacts invoking user recorded by sudo" "fixture_sudo_login" "$pii_clean"
 
 # Verify tar headers do not leak local username (numeric 0/0 ownership).
 tar_owners="$(tar -tzvf "$pack_arch" | awk '{ print $2 }' | sort -u | paste -sd, -)"

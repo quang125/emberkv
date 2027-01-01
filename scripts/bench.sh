@@ -63,9 +63,11 @@
 #                          CPUs of the others, the same set for every shard count. If
 #                          physical_cores < 16, marks H7 as INCONCLUSIVE and also runs a 4-shard
 #                          configuration. Set H7_SHARDS=4 to run only that configuration
-#                          on these hosts. Any miss, SSD hit, spill or eviction, or a shard that
-#                          does not report those counters, prints H7=INCONCLUSIVE and exits
-#                          with code 3. If physical_cores >= 8, also runs a 1-shard uniform
+#                          on these hosts. It is also the default on 5 to 8 physical cores
+#                          so the generator has its own cores. Any miss, SSD hit, spill or
+#                          eviction, or a shard that does not report those counters, prints
+#                          H7=INCONCLUSIVE and exits with code 3. If running eight shards on
+#                          at least eight physical cores, also runs a 1-shard uniform
 #                          configuration and prints the 8-shard / 1-shard uniform scaling ratio
 #                          (batched). Variables: H7_KEYS (default 100000), H7_KEY_SIZE (16),
 #                          H7_VALUE_SIZE (16), H7_SECONDS (15), H7_WARMUP_SECONDS (2),
@@ -83,7 +85,8 @@
 #                          over the load phases). Counters the server does not have yet print as
 #                          "absent". Variables: H8_GB (data, default 80, 1 GB = 10^9 bytes),
 #                          H8_ROUNDS (10), H8_RAM_GB (4), H8_DIR (where the temporary store goes,
-#                          default target/), H8_SEED (printed; the kill moments come from it),
+#                          default target/), H8_OWNER (set by cloud-run to identify temporary
+#                          stores from this campaign), H8_SEED (printed; the kill moments come from it),
 #                          H8_KILL_MIN_S and H8_KILL_MAX_S (the kill moment in seconds after the
 #                          load starts, 5 and 30), H8_WRITE_MBS (assumed highest write rate in MB/s,
 #                          300: sizes the store, which holds the data plus every overwrite of every
@@ -507,8 +510,8 @@ trace_run() {
     remove_data_dir
 }
 
-# Prints "H2=... H3=..." style lines for one run; sets RUN_INCONCLUSIVE to 1
-# when a denominator is 0.
+# Prints "H2=... H3=..." style lines for one run. A diagnostic trace may
+# complete without reclaiming any segments, leaving the H3 ratio undefined.
 trace_report() {
     local mode="$1" head="$2"
     local label="ttl_classes_$mode"
@@ -553,7 +556,7 @@ trace_report() {
         fi
         if ((RUN_EXPIRED + RUN_EVICTED == 0)); then
             h3="INCONCLUSIVE reason=cseg_freed_expired_plus_cseg_freed_evicted_is_0"
-            RUN_INCONCLUSIVE=1
+            if [[ "${TRACE_SMOKE:-0}" != 1 ]]; then RUN_INCONCLUSIVE=1; fi
         else
             h3="$(LC_ALL=C awk -v e="$RUN_EXPIRED" -v v="$RUN_EVICTED" 'BEGIN { printf "%.2f", 100 * e / (e + v) }')"
         fi
@@ -762,6 +765,7 @@ bench_h8() {
     H8_READY_TIMEOUT_S="${H8_READY_TIMEOUT_S:-600}"
     local write_mbs="${H8_WRITE_MBS:-300}"
     local parent="${H8_DIR:-$ROOT/target}"
+    local owner="${H8_OWNER:-}"
     local key_size=16 value_size=1024 conns=64
 
     if [[ ! "$rounds" =~ ^[1-9][0-9]*$ || ! "$H8_SEED" =~ ^[0-9]+$ ]]; then
@@ -808,6 +812,19 @@ bench_h8() {
     need_bytes="$(LC_ALL=C awk -v g="$shard_gb" 'BEGIN { printf "%.0f", g * 1073741824 + 1073741824 }')"
 
     mkdir -p "$parent"
+    # Cloud-run holds its data lock. A matching marker identifies this
+    # campaign's own temporary store, including one left by a killed attempt.
+    if [[ -n "$owner" ]]; then
+        local store marker
+        for store in "$parent"/bench-h8.??????; do
+            marker="$store/.cloud-h8-owner"
+            if [[ -d "$store" && ! -L "$store" && -O "$store" &&
+                  -f "$marker" && ! -L "$marker" && -O "$marker" &&
+                  "$(<"$marker")" == "$owner" ]]; then
+                rm -rf --one-file-system -- "$store"
+            fi
+        done
+    fi
     local free_bytes
     free_bytes="$(df -PB1 "$parent" | awk 'NR == 2 { print $4 }')"
     local platform="Linux"
@@ -829,6 +846,9 @@ bench_h8() {
     BENCH_BIN="$bin_dir/emberkv-bench"
 
     DATA_DIR="$(mktemp -d "$parent/bench-h8.XXXXXX")"
+    if [[ -n "$owner" ]]; then
+        printf '%s\n' "$owner" >"$DATA_DIR/.cloud-h8-owner"
+    fi
     "$SERVER_BIN" format --dir "$DATA_DIR" --shards 1 --shard-gb "$shard_gb" \
         --max-keys "$max_keys" >/dev/null
 
@@ -1422,7 +1442,9 @@ bench_h7() {
     local logical_count="${#LOGICAL_CPUS[@]}"
     local H7_FOUR_ONLY=0
     case "${H7_SHARDS:-}" in
-    "") ;;
+    "")
+        if ((phys_count > 4 && phys_count <= 8)); then H7_FOUR_ONLY=1; fi
+        ;;
     4)
         if ((phys_count < 16)); then H7_FOUR_ONLY=1; fi
         ;;
