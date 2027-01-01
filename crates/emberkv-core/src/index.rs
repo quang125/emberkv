@@ -453,6 +453,14 @@ impl Index {
         self.ovf_used
     }
 
+    /// True when inserting a new slot for `p` will place it in an overflow
+    /// bucket (every slot of its primary bucket is in use) and raise
+    /// `overflow_slots()`.
+    pub(crate) fn would_grow_overflow(&self, p: Probe) -> bool {
+        let b = bucket_of(p.hm, self.nbuckets);
+        self.primary[b as usize].slots.iter().all(|s| !s.is_empty())
+    }
+
     /// `ceil(nbuckets / 64)`: the number of main pages of a checkpoint.
     pub fn main_pages(&self) -> u32 {
         self.nbuckets.div_ceil(BUCKETS_PER_PAGE as u32)

@@ -478,6 +478,7 @@ fn row_d_a_segment_that_only_waits_for_its_lsn() {
         let meta = rig.shard.segs.meta_mut(seg).expect("in use");
         meta.last_lsn = lsn;
         meta.bad = bad;
+        meta.fill = SEG_SIZE;
         (meta.rec_total, meta.rec_live) = (live, live);
         rig.unchecked = true;
         rig.leave_free(l.tight);
@@ -916,4 +917,109 @@ fn a_cleaner_with_no_reason_to_start_is_not_stuck() {
     rig.shard.ckpt.cleaner_stuck = true;
     assert_eq!(rig.shard.cleaner_select(), None);
     assert!(!rig.shard.ckpt.cleaner_stuck);
+}
+
+// Stage 7 review F5: RAM-only cache keys must not push RESERVE_CKPT or
+// RESERVE_DELETE above ssd_free on a full store; durable DELETE and cleaner
+// allocations must still work.
+#[test]
+fn f5_ram_only_cache_keys_do_not_block_durable_delete_or_cleaner() {
+    let mut c = cfg(crate::consts::RAM_SEGS_MIN_SSD);
+    c.nbuckets = 64;
+    let mut rig = D0Rig::with(c, 64);
+    rig.unchecked = true;
+
+    // Write one durable key, then fill down to RESERVE_PUT so the store is full.
+    assert_eq!(rig.req(dput(b"dur0", b"val0", 0)), Response::Ok);
+    rig.shard.note_index_size();
+    let put_level = rig.shard.segs.reserve_put();
+    rig.leave_free(put_level);
+    assert_eq!(rig.req(dput(b"dur_full", b"x", 0)), Response::ErrFull);
+
+    // Flood with small RAM-only cache keys (> 150k, enough to raise N from 2
+    // to 3+ if unchecked).
+    let mut refused = 0u32;
+    let mut accepted = 0u32;
+    for i in 0..160_000u32 {
+        let k = i.to_le_bytes();
+        let op = Op::Put {
+            class: Class::Cache,
+            key: k.to_vec(),
+            value: vec![1u8],
+            ttl_s: 0,
+        };
+        rig.send(op);
+        let replies = rig.take_replies();
+        assert_eq!(replies.len(), 1);
+        match replies[0].1 {
+            Response::Ok => accepted += 1,
+            Response::ErrFull => refused += 1,
+            ref other => panic!("unexpected cache put reply: {other:?}"),
+        }
+    }
+    assert!(accepted > 0);
+    rig.shard.note_index_size();
+    let free = rig.shard.segs.ssd_free_counted();
+    assert!(
+        rig.shard.segs.reserve_ckpt() < free,
+        "RESERVE_CKPT {} must stay below free {}",
+        rig.shard.segs.reserve_ckpt(),
+        free
+    );
+    assert!(
+        rig.shard.segs.reserve_delete() < free,
+        "RESERVE_DELETE {} must stay below free {}",
+        rig.shard.segs.reserve_delete(),
+        free
+    );
+    assert!(
+        refused > 0,
+        "cache writes past reserve boundary should stop growing N"
+    );
+    // Cleaner can still allocate a D1 segment.
+    let d1 = rig.shard.segs.reserve_ssd(Stream::D1);
+    assert!(d1.is_some(), "cleaner D1 allocation must succeed");
+    rig.shard.segs.cancel_reserved(d1.unwrap());
+    // Durable DELETE must still work on the full store.
+    assert_eq!(rig.req(ddel(b"dur0")), Response::Ok);
+    assert_eq!(rig.req(dget(b"dur0")), Response::NotFound);
+}
+
+// Stage 7 review F5 (empty small SSD): flooding RAM-only cache keys before any
+// durable writes must still leave reserves below ssd_free so durable PUT,
+// durable DELETE, and cleaner allocations all work.
+#[test]
+fn f5_ram_only_cache_flood_on_empty_small_ssd_keeps_reserves_below_free() {
+    let mut c = cfg(crate::consts::RAM_SEGS_MIN_SSD);
+    c.nbuckets = 64;
+    let mut rig = D0Rig::with(c, 24);
+    rig.unchecked = true;
+
+    let mut refused = 0u32;
+    for i in 0..450_000u32 {
+        let k = i.to_le_bytes();
+        let op = Op::Put {
+            class: Class::Cache,
+            key: k.to_vec(),
+            value: vec![1u8],
+            ttl_s: 0,
+        };
+        rig.send(op);
+        let replies = rig.take_replies();
+        assert_eq!(replies.len(), 1);
+        if replies[0].1 == Response::ErrFull {
+            refused += 1;
+            if refused >= 16 {
+                break;
+            }
+        }
+    }
+    assert!(refused > 0);
+    rig.shard.note_index_size();
+    let free = rig.shard.segs.ssd_free_counted();
+    assert!(rig.shard.segs.reserve_ckpt() < free);
+    assert!(rig.shard.segs.reserve_delete() < free);
+    assert!(rig.shard.segs.reserve_put() < free);
+    assert_eq!(rig.req(dput(b"dur_after_cache", b"ok", 0)), Response::Ok);
+    assert_eq!(rig.req(ddel(b"dur_after_cache")), Response::Ok);
 }

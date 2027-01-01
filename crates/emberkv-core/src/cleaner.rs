@@ -21,7 +21,7 @@
 //! per `docs/architecture.md` section 14.2; wall-clock time is not used.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use emberkv_buf::AlignedBuf;
 
@@ -31,7 +31,7 @@ use crate::index::Probe;
 use crate::io::IoPurpose;
 use crate::ops::{is_expired, key_hash_of, lock_key, probe_of};
 use crate::record::{decode, encoded_len, RecordCrc, RecordRef, RecordSpec};
-use crate::segtab::{ssd_offset, SegMeta, SegState, SegTab};
+use crate::segtab::{effective_fill, ssd_offset, SegMeta, SegState, SegTab};
 use crate::shard::Shard;
 use crate::types::{span_of, Addr, Lsn, SegId, Stream, Time};
 
@@ -42,17 +42,27 @@ pub enum CleanScore {
     /// `u = 0` (`rec_live == 0` or `rec_total == 0`). Always beats every finite
     /// score, including when `age == 0`.
     Infinite,
-    /// Exact rational `(dead * age) / live` with `0 < live < rec_total` and
-    /// `dead = rec_total - live >= 1`.
-    Finite { dead: u32, live: u32, age: u64 },
+    /// Exact rational `(dead * age) / live` with `dead >= 1` and `live >= 1`.
+    /// For full segments `dead = rec_total - rec_live`, `live = rec_live`; for
+    /// partially filled segments `dead` and `live` are scaled by `SEG_SIZE` and
+    /// `fill` so unused tail bytes count as garbage.
+    Finite { dead: u64, live: u64, age: u64 },
+}
+
+/// Exact 192-bit product `x * y` as `(hi_64, lo_128)`, guaranteed not to
+/// overflow for any `x: u128` and `y: u64`.
+fn mul_u128_u64(x: u128, y: u64) -> (u64, u128) {
+    let lo = (x as u64 as u128) * u128::from(y);
+    let hi = (x >> 64) * u128::from(y) + (lo >> 64);
+    ((hi >> 64) as u64, (hi << 64) | (lo & u128::from(u64::MAX)))
 }
 
 impl CleanScore {
-    /// Exact product `dead * age * other_live`, guaranteed not to overflow
-    /// `u128` for all `u32` `dead`, `other_live` and all `u64` `age`.
-    fn cross(dead: u32, age: u64, other_live: u32) -> u128 {
-        let dl = u64::from(dead) * u64::from(other_live);
-        u128::from(dl) * u128::from(age)
+    /// Exact 192-bit product `dead * age * other_live`, guaranteed not to
+    /// overflow for all `u64` `dead`, `other_live`, and `age`.
+    fn cross(dead: u64, age: u64, other_live: u64) -> (u64, u128) {
+        let dl = u128::from(dead) * u128::from(other_live);
+        mul_u128_u64(dl, age)
     }
 }
 
@@ -149,10 +159,37 @@ pub fn score(rec_live: u32, rec_total: u32, age: u64) -> Option<CleanScore> {
         return None;
     }
     Some(CleanScore::Finite {
-        dead: rec_total - rec_live,
-        live: rec_live,
+        dead: u64::from(rec_total - rec_live),
+        live: u64::from(rec_live),
         age,
     })
+}
+
+/// Compute the cleaner score for a sealed durable segment, counting the unused
+/// tail past `fill` as garbage whenever `fill <= SEG_SIZE - FULL_TAIL_SLACK`.
+///
+/// Full segments (`fill > SEG_SIZE - FULL_TAIL_SLACK`) reduce identically to
+/// `score(rec_live, rec_total, age)`, so full all-live segments return `None`
+/// and are never copied for no gain.
+pub fn score_segment(fill: u32, rec_live: u32, rec_total: u32, age: u64) -> Option<CleanScore> {
+    if rec_live == 0 || rec_total == 0 {
+        return Some(CleanScore::Infinite);
+    }
+    let eff_fill = effective_fill(fill);
+    if eff_fill == 0 {
+        return Some(CleanScore::Infinite);
+    }
+    if eff_fill == SEG_SIZE {
+        return score(rec_live, rec_total, age);
+    }
+    let live_recs = rec_live.min(rec_total);
+    let cap = u64::from(SEG_SIZE) * u64::from(rec_total);
+    let live = u64::from(eff_fill) * u64::from(live_recs);
+    let dead = cap.saturating_sub(live);
+    if dead == 0 {
+        return None;
+    }
+    Some(CleanScore::Finite { dead, live, age })
 }
 
 /// True iff durable garbage `(T - L) / T` strictly exceeds `pct` percent.
@@ -259,7 +296,7 @@ fn pick_best_where(
             continue;
         }
         let age = current_seg_seq.saturating_sub(meta.seg_seq);
-        let Some(s) = score(meta.rec_live, meta.rec_total, age) else {
+        let Some(s) = score_segment(meta.fill, meta.rec_live, meta.rec_total, age) else {
             continue;
         };
         let better = match best {
@@ -298,25 +335,75 @@ fn clean_trigger(segs: &SegTab, input: &SelectInput) -> CleanTrigger {
     }
 }
 
+/// True iff the cleaner should start sweeping under `docs/architecture.md`
+/// section 14.1, counting unused tails of partially filled sealed durable
+/// segments in condition 2 alongside record-count garbage.
+fn should_start_segs(segs: &SegTab, input: &SelectInput) -> bool {
+    let trigger = clean_trigger(segs, input);
+    if should_start(&trigger) {
+        return true;
+    }
+    if trigger.ckpt_running || !trigger.has_closed_cache {
+        return false;
+    }
+    let free = u64::from(trigger.free_segs);
+    let low_water = u64::from(trigger.low_water);
+    if free > low_water + u64::from(LOW_WATER_SLACK) {
+        return false;
+    }
+    let (cap_bytes, live_bytes) = segs.durable_byte_totals();
+    durable_garbage_exceeds(cap_bytes, live_bytes, DURABLE_GARBAGE_PCT)
+}
+
 fn select_segment_where(
     segs: &SegTab,
     input: &SelectInput,
     allow: impl Fn(SegId) -> bool,
 ) -> Option<SegId> {
-    if !should_start(&clean_trigger(segs, input)) {
+    if !should_start_segs(segs, input) {
         return None;
     }
-    let (seg, _) = pick_best_where(segs, input.ckpt_lsn, input.current_seg_seq, allow)?;
-    let meta = segs.meta(seg)?;
-    let dest = dest_stream(meta.stream)?;
-    let dest_space = dest_space_bytes(
-        input.dest_open_unused.for_dest(dest),
-        input.free_segs,
-        segs.reserve_ckpt(),
-    );
-    if !fits_destination(meta.fill, meta.rec_live, meta.rec_total, dest_space) {
-        return None;
-    }
+    // Count eligible candidates whose destination is D2 so a lone all-live
+    // partially filled D2 segment is not copied back into D2 for no gain when
+    // D2 has no open segment to merge with.
+    let d2_feeders = segs
+        .ssd_ids_in_use()
+        .into_iter()
+        .filter(|&seg| {
+            segs.meta(seg).is_some_and(|m| {
+                is_candidate(m, input.ckpt_lsn)
+                    && allow(seg)
+                    && dest_stream(m.stream) == Some(Stream::D2)
+                    && score_segment(m.fill, m.rec_live, m.rec_total, 0).is_some()
+            })
+        })
+        .count();
+    let reserve_ckpt = segs.reserve_ckpt();
+    let (seg, _) = pick_best_where(segs, input.ckpt_lsn, input.current_seg_seq, |seg| {
+        if !allow(seg) {
+            return false;
+        }
+        let Some(meta) = segs.meta(seg) else {
+            return false;
+        };
+        let Some(dest) = dest_stream(meta.stream) else {
+            return false;
+        };
+        if meta.stream == Stream::D2
+            && meta.rec_total > 0
+            && meta.rec_live >= meta.rec_total
+            && input.dest_open_unused.d2 == 0
+            && d2_feeders < 2
+        {
+            return false;
+        }
+        let dest_space = dest_space_bytes(
+            input.dest_open_unused.for_dest(dest),
+            input.free_segs,
+            reserve_ckpt,
+        );
+        fits_destination(meta.fill, meta.rec_live, meta.rec_total, dest_space)
+    })?;
     Some(seg)
 }
 
@@ -357,8 +444,7 @@ impl Shard {
         // With a checkpoint running the cleaner rests: that is no attempt.
         if !input.ckpt_running {
             // With no reason to start there was no attempt that failed.
-            self.ckpt.cleaner_stuck =
-                picked.is_none() && should_start(&clean_trigger(&self.segs, &input));
+            self.ckpt.cleaner_stuck = picked.is_none() && should_start_segs(&self.segs, &input);
         }
         picked
     }
@@ -369,7 +455,41 @@ impl Shard {
             && !self.d0_closing.contains(&seg)
             && !self.copy_in_flight(seg)
             && !self.cleaner.read_failed.contains(&seg)
+            && !self.clean_read_in_flight(seg)
+            && !self.is_no_room_suppressed(seg)
     }
+
+    fn clean_read_in_flight(&self, seg: SegId) -> bool {
+        self.segs
+            .meta(seg)
+            .is_some_and(|m| self.cleaner.reading.contains_key(&(seg, m.seg_seq)))
+    }
+
+    fn is_no_room_suppressed(&self, seg: SegId) -> bool {
+        let Some(info) = self.cleaner.no_room.get(&seg) else {
+            return false;
+        };
+        let Some(meta) = self.segs.meta(seg) else {
+            return false;
+        };
+        let space_improved = self.segs.ssd_free() > info.ssd_free
+            || self.segs.ram_free() > info.ram_free
+            || self.segs.reserve_ckpt() < info.reserve_ckpt
+            || (self.segs.ssd_free() > self.segs.reserve_ckpt() && self.segs.ram_free() > 0);
+        let fewer_live = meta.rec_live < info.rec_live;
+        !(space_improved || fewer_live)
+    }
+}
+
+/// Space and live-count snapshot when a sweep stalled on `Handled::NoRoom`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StallInfo {
+    ssd_free: u32,
+    ram_free: u32,
+    reserve_ckpt: u32,
+    rec_live: u32,
+    index_dropped: u64,
+    wall_s: u32,
 }
 
 /// The cleaner of one shard: the segment being swept, if any.
@@ -381,6 +501,12 @@ pub(crate) struct Cleaner {
     /// Sealed segments whose read failed twice since the last checkpoint took
     /// effect (section 14.2).
     pub(crate) read_failed: BTreeSet<SegId>,
+    /// Segments that stalled on `Handled::NoRoom` until space improves, a
+    /// record in them dies, or a checkpoint takes effect.
+    pub(crate) no_room: BTreeMap<SegId, StallInfo>,
+    /// In-flight `CleanRead` count per `(seg, seg_seq)` so a segment with a
+    /// read in flight is never selected again or freed early.
+    pub(crate) reading: BTreeMap<(SegId, u64), u32>,
 }
 
 /// One sweep in progress (`docs/architecture.md` sections 7.4 and 14.3). The
@@ -391,6 +517,9 @@ pub(crate) struct Sweep {
     pub(crate) seg_seq: u64,
     /// The segment has been read a second time: there is no third.
     pub(crate) reread: bool,
+    /// Paused on `Handled::NoRoom` with no other cleanable segment available.
+    /// While true, `cleaner_pending` is false so `tick` does not busy-spin `WakeAt`.
+    pub(crate) stalled: bool,
     pub(crate) phase: SweepPhase,
 }
 
@@ -466,6 +595,9 @@ impl Shard {
         if self.phase != Phase::Ready || self.ckpt.run.is_some() {
             return;
         }
+        if !self.resume_or_yield_stalled_sweep(now) {
+            return;
+        }
         if self.cleaner.sweep.is_none() {
             let Some(seg) = self.cleaner_select() else {
                 return;
@@ -491,6 +623,55 @@ impl Shard {
         }
     }
 
+    /// Checks a sweep paused on `Handled::NoRoom`. Returns `true` when
+    /// `clean_tick` should continue (either resuming the paused sweep or
+    /// selecting another segment after setting the paused one aside), and
+    /// `false` when nothing can move so `clean_tick` rests without waking.
+    fn resume_or_yield_stalled_sweep(&mut self, now: Time) -> bool {
+        let Some(seg) = self
+            .cleaner
+            .sweep
+            .as_ref()
+            .filter(|s| s.stalled)
+            .map(|s| s.seg)
+        else {
+            return true;
+        };
+        self.note_index_size();
+        if !self.is_no_room_suppressed(seg) {
+            self.cleaner.no_room.remove(&seg);
+            if let Some(s) = self.cleaner.sweep.as_mut() {
+                s.stalled = false;
+            }
+            return true;
+        }
+        // If another sealed segment can be cleaned with the space there is
+        // (for example `rec_live == 0`), set the stuck sweep aside safely and
+        // let `clean_tick` select and start that segment.
+        if self.cleaner_select().is_some() {
+            self.cleaner.sweep = None;
+            return true;
+        }
+        self.ckpt.cleaner_stuck = true;
+        // Re-check once when a slot was dropped or store time advanced: the
+        // specific record we stalled on may now be dead or expired.
+        let changed = self.cleaner.no_room.get_mut(&seg).is_some_and(|info| {
+            let moved = info.index_dropped != self.index.dropped() || now.wall_s > info.wall_s;
+            if moved {
+                info.index_dropped = self.index.dropped();
+                info.wall_s = now.wall_s;
+            }
+            moved
+        });
+        if changed {
+            if let Some(s) = self.cleaner.sweep.as_mut() {
+                s.stalled = false;
+            }
+            return true;
+        }
+        false
+    }
+
     /// True when the next `tick` has sweeping to do without waiting for I/O.
     pub(crate) fn cleaner_pending(&self) -> bool {
         self.phase == Phase::Ready
@@ -501,7 +682,7 @@ impl Shard {
                     .cleaner
                     .sweep
                     .as_ref()
-                    .is_some_and(|s| matches!(s.phase, SweepPhase::Working { .. })))
+                    .is_some_and(|s| matches!(s.phase, SweepPhase::Working { .. }) && !s.stalled))
     }
 
     /// For a simulator: whether a sweep is walking its segment, and whether the
@@ -554,6 +735,7 @@ impl Shard {
             }
             None => {
                 self.stats.ssd_reads_bg += 1;
+                *self.cleaner.reading.entry((seg, seg_seq)).or_default() += 1;
                 let io = self.io.alloc(IoPurpose::CleanRead { seg, seg_seq });
                 out.push(Action::Read {
                     io,
@@ -567,6 +749,7 @@ impl Shard {
             seg,
             seg_seq,
             reread,
+            stalled: false,
             phase,
         });
     }
@@ -588,6 +771,12 @@ impl Shard {
         result: Result<AlignedBuf, IoError>,
         out: &mut Vec<Action>,
     ) {
+        if let Some(n) = self.cleaner.reading.get_mut(&(seg, seg_seq)) {
+            *n -= 1;
+            if *n == 0 {
+                self.cleaner.reading.remove(&(seg, seg_seq));
+            }
+        }
         let waiting = self.cleaner.sweep.take_if(|s| {
             (s.seg, s.seg_seq) == (seg, seg_seq) && matches!(s.phase, SweepPhase::Reading { .. })
         });
@@ -607,6 +796,7 @@ impl Shard {
                     seg,
                     seg_seq,
                     reread,
+                    stalled: false,
                     phase: SweepPhase::Working { buf, walk },
                 });
             }
@@ -646,6 +836,7 @@ impl Shard {
         let crc = self.segs.record_crc().clone();
         let bytes = buf.as_slice();
         let mut waits = false;
+        let mut no_room = false;
         self.ckpt.cleaner_stuck = false;
 
         // The records met for the first time.
@@ -669,6 +860,7 @@ impl Shard {
                     let handled = self.sweep_record(seg, at, &rec, dest, now, out);
                     if handled == Handled::NoRoom {
                         self.ckpt.cleaner_stuck = true;
+                        no_room = true;
                         waits = true;
                         continue;
                     }
@@ -700,6 +892,7 @@ impl Shard {
                     Handled::Locked => {}
                     Handled::NoRoom => {
                         self.ckpt.cleaner_stuck = true;
+                        no_room = true;
                         waits = true;
                         break;
                     }
@@ -737,6 +930,29 @@ impl Shard {
             self.stats.clean_quarantined += 1;
             self.stats.err_corrupt += 1;
             return;
+        }
+        if no_room {
+            self.note_index_size();
+            let rec_live = self.segs.meta(seg).map_or(0, |m| m.rec_live);
+            self.cleaner.no_room.insert(
+                seg,
+                StallInfo {
+                    ssd_free: self.segs.ssd_free(),
+                    ram_free: self.segs.ram_free(),
+                    reserve_ckpt: self.segs.reserve_ckpt(),
+                    rec_live,
+                    index_dropped: self.index.dropped(),
+                    wall_s: now.wall_s,
+                },
+            );
+            // If another sealed segment can be cleaned with the space there is,
+            // set the stuck sweep aside safely and take that one.
+            if let Some(other) = self.cleaner_select() {
+                self.start_sweep(other, out);
+                return;
+            }
+            self.ckpt.cleaner_stuck = true;
+            sweep.stalled = true;
         }
         sweep.phase = SweepPhase::Working { buf, walk };
         self.cleaner.sweep = Some(sweep);
@@ -1045,10 +1261,10 @@ mod tests {
         assert_eq!(score(1, 1, u64::MAX), None);
         assert_eq!(score(11, 10, u64::MAX), None);
 
-        // In a segment table: only u = 1 segments -> None.
+        // In a segment table: only full u = 1 segments -> None.
         let mut tab = new_tab(32);
-        let _full1 = add_sealed_tracked(&mut tab, Stream::D0, 10, 10, 1, 10, 4096);
-        let _full2 = add_sealed_tracked(&mut tab, Stream::D1, 5, 5, 1, 10, 4096);
+        let _full1 = add_sealed_tracked(&mut tab, Stream::D0, 10, 10, 1, 10, SEG_SIZE);
+        let _full2 = add_sealed_tracked(&mut tab, Stream::D1, 5, 5, 1, 10, SEG_SIZE);
         assert_eq!(pick_best(&tab, 100, u64::MAX), None);
 
         // Add u = 0 with age = 0 and a max-finite segment: u = 0 wins.
@@ -1222,6 +1438,7 @@ mod tests {
                 _ => {}
             }
             assert_eq!(tab.durable_totals(), tab.scan_durable_totals());
+            assert_eq!(tab.durable_byte_totals(), tab.scan_durable_byte_totals());
         }
 
         // Also check replay + unseal directly on a restored D0 segment.
@@ -2317,6 +2534,444 @@ mod shard_tests {
                     assert_eq!(order, ["commit", "evict", "reclaim", "sweep"], "{of:?}");
                 }
             }
+        }
+
+        // Stage 7 review F3: a sweep stalled on Handled::NoRoom must not pin
+        // the cleaner when another sealed segment can be cleaned with the space
+        // available (rec_live == 0 needs none), and must not busy-spin WakeAt
+        // while nothing can move.
+        #[test]
+        fn f3_stuck_sweep_yields_to_zero_live_segment_and_stops_busy_waking() {
+            let mut rig = rig();
+            rig.unchecked = true;
+
+            // S1: 70 large live records (~580 KiB) plus 200 tiny deleted keys
+            // batched into a couple of blocks so S1 holds all of them.
+            // Estimated live bytes (~270 KiB) is well below actual live bytes (~580 KiB).
+            let s1 = rig.shard.d0_first;
+            let big = vec![0x5Au8; VAL_MAX];
+            let mut s1_live: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            for i in 0..70u32 {
+                let k = format!("s1big{i:03}").into_bytes();
+                rig.send(dput(&k, &big, 0));
+                s1_live.push((k, big.clone()));
+            }
+            rig.settle();
+            assert_eq!(rig.take_replies().len(), 70);
+            for i in 0..200u32 {
+                let k = format!("s1tiny{i:03}").into_bytes();
+                rig.send(dput(&k, b"x", 0));
+            }
+            rig.settle();
+            assert_eq!(rig.take_replies().len(), 200);
+            // Finish filling S1 with large records that we will also delete.
+            let mut s1_dead_big = 0u32;
+            while state(&rig, s1) == SegState::Open {
+                let k = format!("s1pad{s1_dead_big:03}").into_bytes();
+                assert_eq!(rig.req(dput(&k, &big, 0)), Response::Ok);
+                s1_dead_big += 1;
+            }
+
+            // S2: a second sealed D0 segment with live records.
+            let s2 = rig
+                .shard
+                .d0
+                .as_ref()
+                .and_then(|d| d.open_seg())
+                .expect("s2 open");
+            let mut s2_keys: Vec<Vec<u8>> = Vec::new();
+            while state(&rig, s2) == SegState::Open {
+                let k = format!("s2k{:03}", s2_keys.len()).into_bytes();
+                assert_eq!(rig.req(dput(&k, &big, 0)), Response::Ok);
+                s2_keys.push(k);
+            }
+
+            // Delete the tiny and pad keys in S1 so S1 has low estimated live
+            // bytes (< 450 KiB) while actual live bytes (~580 KiB) exceed 450 KiB.
+            for i in 0..200u32 {
+                let k = format!("s1tiny{i:03}").into_bytes();
+                assert_eq!(rig.req(ddel(&k)), Response::Ok);
+            }
+            for i in 0..s1_dead_big {
+                let k = format!("s1pad{i:03}").into_bytes();
+                assert_eq!(rig.req(ddel(&k)), Response::Ok);
+            }
+
+            // Seal current D0 segment or checkpoint so both S1 and S2 have
+            // last_lsn <= ckpt_lsn and neither is ckpt_replay.
+            checkpoint(&mut rig);
+            assert!(rig.shard.ckpt_replay != Some(s1));
+            assert!(rig.shard.ckpt_replay != Some(s2));
+
+            let s1_meta = rig.shard.segs.meta(s1).expect("s1").clone();
+            let est = estimated_live_bytes(s1_meta.fill, s1_meta.rec_live, s1_meta.rec_total);
+            assert!(est < 450 * 1024, "est_live {est} should be < 450 KiB");
+
+            // Open D1 and fill it so ~450 KiB remain unused (> est_live, < actual live).
+            let mut out = Vec::new();
+            let spec = RecordSpec {
+                lsn: 1,
+                epoch: rig.shard.epoch,
+                expire_at: 0,
+                class: Class::Durable,
+                tombstone: false,
+                home: None,
+                key: b"d1fill",
+                value: &big,
+            };
+            while rig.shard.copies.open[0]
+                .and_then(|s| rig.shard.segs.meta(s).map(|m| SEG_SIZE - m.fill))
+                .is_none_or(|unused| unused > 450 * 1024)
+            {
+                assert!(rig
+                    .shard
+                    .append_copy(Stream::D1, &spec, rig.now, &mut out)
+                    .is_some());
+            }
+            rig.take_actions(out);
+
+            // Drop free segments down to RESERVE_CKPT so D1 cannot open another segment.
+            rig.shard.note_index_size();
+            let reserve = rig.shard.segs.reserve_ckpt();
+            let held = rig.shard.ckpt.live.len();
+            rig.leave_free(reserve);
+            assert_eq!(rig.shard.segs.pending_free_count(), 0);
+            assert_eq!(rig.shard.cleaner_select(), Some(s1));
+
+            // Run until S1 fills open D1 and stalls at NoRoom.
+            for _ in 0..32 {
+                if !rig.step() {
+                    rig.tick();
+                }
+                if rig.shard.ckpt.cleaner_stuck {
+                    break;
+                }
+            }
+            assert!(rig.shard.ckpt.cleaner_stuck, "S1 should stall on NoRoom");
+            assert_eq!(state(&rig, s1), SegState::Sealed);
+            assert_eq!(rig.shard.segs.pending_free_count(), 0);
+            // Settle any in-flight D1 write from closing the filled open D1.
+            while rig.step() {}
+
+            // While nothing can move, ticking must NOT busy-spin WakeAt.
+            let mut wake_out = Vec::new();
+            crate::api::Machine::tick(&mut rig.shard, rig.now, &mut wake_out);
+            let woke = wake_out.iter().any(|a| matches!(a, Action::WakeAt { .. }));
+            rig.take_actions(wake_out);
+            assert!(!woke, "stalled cleaner must not busy-spin WakeAt");
+
+            // Now remove all live slots in S2 directly (e.g. deleted keys) so S2
+            // has rec_live == 0 and needs 0 destination bytes.
+            for k in &s2_keys {
+                let h = key_hash_of(SEED, Class::Durable, k);
+                let p = probe_of(h, Class::Durable);
+                let addrs: Vec<Addr> = rig
+                    .shard
+                    .index
+                    .candidates(p)
+                    .iter()
+                    .map(|s| s.addr())
+                    .collect();
+                for addr in addrs {
+                    if addr.seg() == s2 {
+                        rig.shard.unlink(p, addr);
+                    }
+                }
+            }
+            assert_eq!(rig.shard.segs.meta(s2).expect("s2").rec_live, 0);
+
+            // Subsequent ticks must set stuck S1 aside and sweep S2 to PendingFree.
+            for _ in 0..32 {
+                if !rig.step() {
+                    rig.tick();
+                }
+                if state(&rig, s2) == SegState::PendingFree {
+                    break;
+                }
+            }
+            assert_eq!(
+                state(&rig, s2),
+                SegState::PendingFree,
+                "S2 (rec_live == 0) must be swept even while S1 was stuck"
+            );
+            assert_eq!(state(&rig, s1), SegState::Sealed);
+
+            // Verify every live record of S1 (copied or still in S1) is readable.
+            for (k, v) in &s1_live {
+                assert_eq!(rig.req(dget(k)), Response::Value(v.clone()));
+            }
+
+            // Leave space above RESERVE_CKPT and at or below LOW_WATER (as after
+            // a checkpoint returns S2 on a tight store) and confirm S1 is chosen
+            // again and completes cleanly.
+            let _ = held;
+            rig.shard.note_index_size();
+            let target_free = (rig.shard.segs.reserve_ckpt() + 2).min(rig.shard.segs.low_water());
+            rig.leave_free(target_free);
+            for _ in 0..64 {
+                if !rig.step() {
+                    rig.tick();
+                }
+                if state(&rig, s1) == SegState::PendingFree {
+                    break;
+                }
+            }
+            assert_eq!(state(&rig, s1), SegState::PendingFree);
+            for (k, v) in &s1_live {
+                assert_eq!(rig.req(dget(k)), Response::Value(v.clone()));
+            }
+            rig.check();
+        }
+
+        // Stage 7 review F4: repeated shutdowns in the middle of a sweep on a
+        // full store must not wedge the store by piling up partially filled
+        // u = 1 sealed D1/D2 segments.
+        #[test]
+        fn f4_repeated_mid_sweep_shutdowns_on_full_store_keep_progress() {
+            let mut c = cfg(RAM_SEGS_MIN_SSD);
+            c.nbuckets = 256;
+            let mut rig = D0Rig::with(c, 40);
+            rig.unchecked = true;
+
+            // Fill the store with durable keys until PUT gets ERR_FULL, then
+            // delete half of them so sealed D0 segments hold megabytes of
+            // reclaimable garbage while ssd_free stays at or below RESERVE_PUT.
+            let big = vec![0x33u8; VAL_MAX];
+            let mut live_keys: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            let mut idx = 0u32;
+            loop {
+                let k = format!("f4k{idx:05}").into_bytes();
+                match rig.req(dput(&k, &big, 0)) {
+                    Response::Ok => {
+                        live_keys.push((k, big.clone()));
+                        idx += 1;
+                    }
+                    Response::ErrFull => break,
+                    other => panic!("unexpected: {other:?}"),
+                }
+            }
+            assert!(live_keys.len() >= 200, "need several sealed D0 segments");
+
+            // Delete every even key in a batch (while ssd_free > RESERVE_DELETE)
+            // without running cleaner sweeps yet.
+            let mut kept: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            for (i, (k, v)) in live_keys.into_iter().enumerate() {
+                if i % 2 == 0 {
+                    rig.send(ddel(&k));
+                } else {
+                    kept.push((k, v));
+                }
+            }
+            // Commit the deletes without letting the cleaner sweep yet.
+            rig.tick_commit();
+            while rig.step() {}
+            let replies = rig.take_replies();
+            assert!(!replies.is_empty());
+            assert!(replies.iter().all(|(_, r)| *r == Response::Ok));
+            checkpoint(&mut rig);
+
+            // Pin free segments down to RESERVE_CLEAN (still above RESERVE_CKPT)
+            // so the store starts in the exact full-store state of F4.
+            rig.shard.note_index_size();
+            let clean_reserve = rig.shard.segs.reserve_clean();
+            if rig.shard.segs.ssd_free() > clean_reserve {
+                rig.leave_free(clean_reserve);
+            }
+            assert_eq!(rig.req(dput(b"probe_full", &big, 0)), Response::ErrFull);
+
+            // Repeat 12 consecutive clean shutdowns right in the middle of a sweep
+            // (more than RESERVE_CLEAN_SEGS + RESERVE_DELETE_SEGS + RESERVE_PUT_SEGS).
+            for round in 0..12 {
+                // Start a sweep if none is active, read its segment, copy a few
+                // records (not enough to finish), then shut down immediately.
+                let mut copied_some = false;
+                for _ in 0..64 {
+                    if let Some(Sweep {
+                        phase: SweepPhase::Working { .. },
+                        ..
+                    }) = rig.shard.cleaner.sweep
+                    {
+                        step_of(&mut rig, 4);
+                        if rig.shard.stats.clean_copy_bytes > 0 {
+                            copied_some = true;
+                            break;
+                        }
+                    } else if let Some(io) = rig.io.pop_front() {
+                        let ev = rig.complete(io);
+                        rig.event(ev);
+                    } else {
+                        let mut out = Vec::new();
+                        rig.shard.clean_tick(4, rig.now, &mut out);
+                        rig.take_actions(out);
+                        if rig.shard.cleaner.sweep.is_none() && rig.io.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                assert!(
+                    copied_some || rig.shard.segs.ssd_free() > rig.shard.segs.reserve_ckpt(),
+                    "round {round}: store wedged before shutdown (free={}, reserve_ckpt={})",
+                    rig.shard.segs.ssd_free(),
+                    rig.shard.segs.reserve_ckpt()
+                );
+
+                // Clean shutdown in the middle of the sweep, then reopen.
+                rig.event(Event::Shutdown);
+                rig.settle();
+                assert_eq!(rig.shard.phase(), Phase::Stopped);
+                rig.others.clear();
+                rig.crash_and_reopen();
+            }
+
+            // Now let the reopened store run freely to reclaim space.
+            rig.shard.note_index_size();
+            let put_reserve = rig.shard.segs.reserve_put();
+            for _ in 0..512 {
+                if !rig.step() {
+                    rig.tick();
+                }
+                if rig.shard.segs.ssd_free() > put_reserve {
+                    break;
+                }
+            }
+            assert!(
+                rig.shard.segs.ssd_free() > put_reserve,
+                "store must reclaim space after repeated mid-sweep shutdowns (free={}, reserve_put={}, reserve_ckpt={}, pending={})",
+                rig.shard.segs.ssd_free(),
+                put_reserve,
+                rig.shard.segs.reserve_ckpt(),
+                rig.shard.segs.pending_free_count()
+            );
+            assert_eq!(rig.req(dput(b"after_recovery", &big, 0)), Response::Ok);
+            for (k, v) in kept.iter().take(40) {
+                assert_eq!(rig.req(dget(k)), Response::Value(v.clone()));
+            }
+            rig.unchecked = false;
+            rig.check();
+        }
+
+        // Stage 7 review F4: full all-live segments and a lone all-live partial
+        // D2 segment are never copied for no gain, while multiple partial
+        // all-live D1/D2 segments merge and trigger condition 2 with cache.
+        #[test]
+        fn f4_unused_tail_merges_partial_segments_without_looping() {
+            let mut tab = SegTab::new(32, 64, 1);
+            let reserve_ckpt = tab.reserve_ckpt();
+            let low_water = tab.low_water();
+            let now = at(1000);
+
+            let add = |tab: &mut SegTab, stream: Stream, total: u32, live: u32, fill: u32| {
+                let seg = tab.alloc_ssd(stream, now).expect("seg");
+                {
+                    let m = tab.meta_mut(seg).expect("meta");
+                    m.rec_total = total;
+                    m.rec_live = live;
+                    m.last_lsn = 10;
+                    m.fill = fill;
+                }
+                tab.seal(seg);
+                seg
+            };
+
+            // Full all-live segments (within FULL_TAIL_SLACK of SEG_SIZE) have
+            // score None and are never picked.
+            let _full_d0 = add(&mut tab, Stream::D0, 120, 120, SEG_SIZE - 8_480);
+            let _full_d1 = add(&mut tab, Stream::D1, 120, 120, SEG_SIZE - 4_096);
+            let _full_d2 = add(&mut tab, Stream::D2, 120, 120, SEG_SIZE);
+            assert_eq!(pick_best(&tab, 100, 100), None);
+
+            // A lone partially filled all-live D2 segment with no open D2 and no
+            // other D1/D2 candidate is not selected (no self-copy loop).
+            let partial_d2_a = add(&mut tab, Stream::D2, 10, 10, 64 * 1024);
+            let input_short = SelectInput {
+                ckpt_lsn: 100,
+                current_seg_seq: 100,
+                ckpt_running: false,
+                free_segs: low_water,
+                pending_free_segs: 0,
+                has_closed_cache: false,
+                dest_open_unused: DestOpenUnused::default(),
+            };
+            assert_eq!(select_segment(&tab, &input_short), None);
+
+            // With an open D2 segment, that partial D2 segment CAN be merged into it.
+            let input_open_d2 = SelectInput {
+                dest_open_unused: DestOpenUnused {
+                    d1: 0,
+                    d2: 512 * 1024,
+                },
+                ..input_short
+            };
+            assert_eq!(select_segment(&tab, &input_open_d2), Some(partial_d2_a));
+
+            // With a second partial all-live D2 segment and no open D2, they can
+            // merge together.
+            let partial_d2_b = add(&mut tab, Stream::D2, 10, 10, 64 * 1024);
+            assert_eq!(select_segment(&tab, &input_short), Some(partial_d2_a));
+            assert_ne!(partial_d2_a, partial_d2_b);
+
+            // Condition 2 (closed cache present, free in (low_water, low_water + slack]):
+            // unused tail of sealed durable segments triggers the cleaner even
+            // when every record is live (rec_live == rec_total).
+            let mut tab_cache = SegTab::new(32, 64, 1);
+            let p1 = add(&mut tab_cache, Stream::D1, 10, 10, 64 * 1024);
+            let _p2 = add(&mut tab_cache, Stream::D1, 10, 10, 64 * 1024);
+            assert_eq!(
+                tab_cache.durable_byte_totals(),
+                tab_cache.scan_durable_byte_totals()
+            );
+            let input_cache = SelectInput {
+                ckpt_lsn: 100,
+                current_seg_seq: 100,
+                ckpt_running: false,
+                free_segs: low_water + LOW_WATER_SLACK,
+                pending_free_segs: 0,
+                has_closed_cache: true,
+                dest_open_unused: DestOpenUnused::default(),
+            };
+            assert_eq!(select_segment(&tab_cache, &input_cache), Some(p1));
+            assert!(reserve_ckpt < low_water);
+        }
+
+        // Stage 7 review F3: when the highest-scoring segment does not fit in
+        // its destination stream, selection picks another eligible segment that
+        // fits its destination instead of returning None.
+        #[test]
+        fn f3_select_falls_back_to_fitting_segment_when_top_scorer_does_not_fit() {
+            let mut tab = SegTab::new(32, 64, 1);
+            let reserve_ckpt = tab.reserve_ckpt();
+            let now = at(1000);
+            let add = |tab: &mut SegTab, stream: Stream, total: u32, live: u32, fill: u32| {
+                let seg = tab.alloc_ssd(stream, now).expect("seg");
+                {
+                    let m = tab.meta_mut(seg).expect("meta");
+                    m.rec_total = total;
+                    m.rec_live = live;
+                    m.last_lsn = 10;
+                    m.fill = fill;
+                }
+                tab.seal(seg);
+                seg
+            };
+            // D0 segment has higher score (50% dead, older) but needs 512 KiB in D1
+            // where 0 bytes are available.
+            let _d0_too_big = add(&mut tab, Stream::D0, 10, 5, SEG_SIZE);
+            // D1 segment has lower score (20% dead, newer) but fits in open D2
+            // (900 KiB unused >= 819 KiB live).
+            let d1_fits = add(&mut tab, Stream::D1, 10, 8, SEG_SIZE);
+            let input = SelectInput {
+                ckpt_lsn: 100,
+                current_seg_seq: 50,
+                ckpt_running: false,
+                free_segs: reserve_ckpt,
+                pending_free_segs: 0,
+                has_closed_cache: false,
+                dest_open_unused: DestOpenUnused {
+                    d1: 0,
+                    d2: 900 * 1024,
+                },
+            };
+            assert_eq!(select_segment(&tab, &input), Some(d1_fits));
         }
     }
 }

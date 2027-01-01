@@ -39,6 +39,17 @@ pub(crate) struct CopyStreams {
     syncing: Vec<(SegId, u32)>,
 }
 
+impl CopyStreams {
+    /// True when D1 or D2 holds an open segment or written bytes not yet
+    /// confirmed by a checkpoint sync.
+    pub(crate) fn has_uncheckpointed(&self) -> bool {
+        self.open.iter().any(Option::is_some)
+            || !self.writing.is_empty()
+            || !self.unsynced.is_empty()
+            || !self.syncing.is_empty()
+    }
+}
+
 /// What step 1 of a checkpoint waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CopiesLeft {

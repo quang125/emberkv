@@ -908,6 +908,13 @@ impl Shard {
             .candidates(probe)
             .iter()
             .any(|s| matches!(self.candidate(s, Class::Cache, key), Candidate::Same { .. }));
+        // On a file-backed store, a new RAM-only cache slot in an overflow
+        // bucket counts toward checkpoint size N (formats.md section 9.2) and
+        // must not raise reserves into space needed by durable commands or
+        // checkpoints.
+        if !overwrite && self.cache_overflow_exceeds_reserve(probe) {
+            return Response::ErrFull;
+        }
         // Step 1, the space. No room: emergency eviction (section 8.1) frees a
         // segment, but it changes the shard, so for now only the segment it
         // would free is found, read only. None: the write is refused.
@@ -1015,6 +1022,26 @@ impl Shard {
         }
         self.stats.delete_cache += 1;
         Response::Ok
+    }
+
+    /// True when inserting a new cache slot for `probe` would push the
+    /// checkpoint size `N` up into SSD reserves needed by durable commands,
+    /// the cleaner, or checkpoints (`docs/architecture.md` sections 7.2, 9.2).
+    fn cache_overflow_exceeds_reserve(&mut self, probe: Probe) -> bool {
+        if self.segs.ssd_segs() == 0 || !self.index.would_grow_overflow(probe) {
+            return false;
+        }
+        self.note_index_size();
+        let now = self.segs.ckpt_segs_needed();
+        let next = self
+            .segs
+            .ckpt_segs_max_for_overflow(self.index.overflow_slots().saturating_add(1));
+        if next <= now {
+            return false;
+        }
+        let reserve_ckpt = SegTab::reserve_ckpt_for_segs(next);
+        let reserve_cache = SegTab::reserve_cache_for_segs(next);
+        self.segs.ssd_free() <= reserve_ckpt || self.segs.ssd_free_counted() <= reserve_cache
     }
 
     /// Starts a durable PUT or DELETE (`docs/architecture.md` sections 9.3 and

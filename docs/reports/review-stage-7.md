@@ -59,7 +59,9 @@ BLOCK
 
 ---
 
-### [SHOULD FIX] F3: Cleaner stuck mid-sweep on `Handled::NoRoom` blocks sweeping `u = 0` segments and busy-spins `WakeAt`
+### [SHOULD FIX - FIXED] F3: Cleaner stuck mid-sweep on `Handled::NoRoom` blocks sweeping `u = 0` segments and busy-spins `WakeAt`
+
+- **Fixed by tests:** `cleaner::shard_tests::sweep::f3_stuck_sweep_yields_to_zero_live_segment_and_stops_busy_waking`, `cleaner::shard_tests::sweep::f3_select_falls_back_to_fitting_segment_when_top_scorer_does_not_fit`
 
 - **Where:** `crates/emberkv-core/src/cleaner.rs:475-514,664-667`
 - **Problem:**
@@ -73,7 +75,9 @@ BLOCK
 
 ---
 
-### [SHOULD FIX] F4: Repeated interrupted sweeps (clean shutdown or checkpoint + crash) exhaust `RESERVE_CLEAN` into `u = 1` sealed D1/D2 segments and permanently wedge a full store
+### [SHOULD FIX - FIXED] F4: Repeated interrupted sweeps (clean shutdown or checkpoint + crash) exhaust `RESERVE_CLEAN` into `u = 1` sealed D1/D2 segments and permanently wedge a full store
+
+- **Fixed by tests:** `cleaner::shard_tests::sweep::f4_repeated_mid_sweep_shutdowns_on_full_store_keep_progress`, `cleaner::shard_tests::sweep::f4_unused_tail_merges_partial_segments_without_looping`
 
 - **Where:** `crates/emberkv-core/src/drain.rs:20`, `crates/emberkv-core/src/recover.rs:1185`, `crates/emberkv-core/src/cleaner.rs:148-159,297-305`, `crates/emberkv-core/src/reclaim.rs:28-31`
 - **Problem:**
@@ -87,7 +91,9 @@ BLOCK
 
 ---
 
-### [SHOULD FIX] F5: RAM-only cache keys grow `index.overflow_slots()` without reserve checks and can push `RESERVE_CKPT` / `RESERVE_DELETE` above `ssd_free`
+### [SHOULD FIX - FIXED] F5: RAM-only cache keys grow `index.overflow_slots()` without reserve checks and can push `RESERVE_CKPT` / `RESERVE_DELETE` above `ssd_free`
+
+- **Fixed by tests:** `reclaim_tests::f5_ram_only_cache_keys_do_not_block_durable_delete_or_cleaner`, `reclaim_tests::f5_ram_only_cache_flood_on_empty_small_ssd_keeps_reserves_below_free`
 
 - **Where:** `crates/emberkv-core/src/segtab.rs:644-671`, `crates/emberkv-core/src/ops.rs:880-1000,1024-1031`
 - **Problem:**

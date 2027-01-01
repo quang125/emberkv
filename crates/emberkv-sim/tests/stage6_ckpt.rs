@@ -449,7 +449,7 @@ fn a_page_with_many_overflow_slots_has_several_entries() {
 
 /// Gives `op` to the shard past the harness, which keeps a log. For cache commands only:
 /// they are over at once.
-fn quick(h: &mut H, op: Op) {
+fn quick(h: &mut H, op: Op) -> Response {
     let now = Time {
         mono_ns: h.clock.mono_ns,
         wall_s: h.clock.wall_s,
@@ -464,13 +464,15 @@ fn quick(h: &mut H, op: Op) {
     let [Action::Reply { resp, .. }] = &out[..] else {
         panic!("{out:?}");
     };
-    assert_eq!(*resp, Response::Ok);
+    resp.clone()
 }
 
-// Acceptance 8 without a hand in the segment table: the reserves follow the index, so
-// only an index that grows after D0 has taken the last segment it may leaves too few.
+// The reserves follow the index, and cache keys that live only in RAM make the index
+// grow after D0 has taken the last segment it may. They are refused before a
+// checkpoint would find too few segments. What a checkpoint without segments does
+// (acceptance 8) is tested in the core, in `reclaim_tests.rs` and `drain.rs`.
 #[test]
-fn a_checkpoint_that_finds_no_segment_is_given_up_until_there_are_enough() {
+fn cache_keys_in_ram_do_not_take_the_segments_of_a_checkpoint() {
     const KEYS: u32 = 1_900_000;
     let mut c = cfg(8_192);
     c.ram_segs = 90;
@@ -489,7 +491,6 @@ fn a_checkpoint_that_finds_no_segment_is_given_up_until_there_are_enough() {
     assert_eq!(counts(&h), (1, 0));
     // The chain in effect has taken one.
     assert_eq!(h.machine.shard.segtab().ssd_free(), 13);
-    let (sb, chain) = (superblock(&h.disk), in_effect(&h.disk).ids());
 
     // Something new in D0: a DELETE has a lower reserve than a PUT.
     let del = |key: &[u8]| Op::Delete {
@@ -499,48 +500,24 @@ fn a_checkpoint_that_finds_no_segment_is_given_up_until_there_are_enough() {
     // The newest key: its record is at the tail of the log, which is never swept.
     let last = name(stored - 1);
     assert_eq!(run(&mut h, del(&last)), Response::Ok);
+    let mut refused = 0;
     for i in 0..KEYS {
-        quick(&mut h, put(Class::Cache, &i.to_le_bytes(), b""));
+        match quick(&mut h, put(Class::Cache, &i.to_le_bytes(), b"")) {
+            Response::Ok => {}
+            Response::ErrFull => refused += 1,
+            other => panic!("{other:?}"),
+        }
     }
-    h.machine.seen.borrow_mut().clear();
+    assert!(0 < refused && refused < KEYS, "{refused} refused");
     checkpoint(&mut h);
-    assert_eq!(counts(&h), (1, 1));
+    assert_eq!(counts(&h), (2, 0));
     check(&h);
-    // It wrote 13 segments, and gave all of them back; the superblock is as it was.
-    let seen = h.machine.seen.take();
-    let is_write = |s: &&Seen| matches!(s, Seen::Write { offset, .. } if *offset >= SEG_BASE);
-    assert_eq!(seen.iter().filter(is_write).count(), 12);
-    let trimmed: u64 = seen
-        .iter()
-        .map(|s| match s {
-            Seen::Trim { len, .. } => *len,
-            Seen::Sync => panic!("a Sync"),
-            _ => 0,
-        })
-        .sum();
-    assert_eq!(trimmed, 13 * u64::from(SEG_SIZE));
-    assert_eq!(h.machine.shard.segtab().ssd_free(), 13);
-    assert_eq!(superblock(&h.disk), sb);
-    assert_eq!(in_effect(&h.disk).ids(), chain);
-    // It goes on, without a new attempt in every tick.
-    let (class, key) = (Class::Durable, last);
-    let get = Op::Get { class, key };
-    for _ in 0..10 {
-        assert_eq!(run(&mut h, get.clone()), Response::NotFound);
-    }
-    assert_eq!((counts(&h), h.machine.seen.borrow().len()), ((1, 1), 0));
-
-    for i in 0..KEYS {
-        let key = i.to_le_bytes().to_vec();
-        let class = Class::Cache;
-        quick(&mut h, Op::Delete { class, key });
-    }
-    run(&mut h, Op::Stats);
-    assert_eq!(counts(&h), (2, 1));
+    assert_eq!(superblock(&h.disk).ckpt_lsn, stored + 1);
+    // A DELETE still works, and so does the checkpoint after it.
+    assert_eq!(run(&mut h, del(&name(stored - 2))), Response::Ok);
+    checkpoint(&mut h);
+    assert_eq!(counts(&h), (3, 0));
     check(&h);
-    let sb = superblock(&h.disk);
-    assert_eq!(sb.ckpt_lsn, stored + 1);
-    assert_eq!(in_effect(&h.disk).ids().len(), 1);
 }
 
 // ---------------------------------------------------------------------------

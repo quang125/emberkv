@@ -48,13 +48,21 @@ impl Shard {
             if !self.cstreams.writing.is_empty() {
                 return;
             }
-            // `now` may come straight from the event; the header of a CKPT
-            // segment carries store time (section 4.1).
-            let now = self.store_time(now);
-            self.start_ckpt(true, now, out);
-            // start_ckpt can fail fatally if there is no replay point.
-            if self.phase == Phase::Stopped {
-                return;
+            self.note_index_size();
+            if self.ckpt_would_wedge_cleaner() {
+                // Per D-31: skip the clean shutdown checkpoint rather than
+                // persisting an unfinished D1/D2 copy segment that leaves
+                // ssd_free <= RESERVE_CKPT with no PendingFree segment to free.
+                self.stats.ckpt_aborted += 1;
+            } else {
+                // `now` may come straight from the event; the header of a CKPT
+                // segment carries store time (section 4.1).
+                let now = self.store_time(now);
+                self.start_ckpt(true, now, out);
+                // start_ckpt can fail fatally if there is no replay point.
+                if self.phase == Phase::Stopped {
+                    return;
+                }
             }
             self.drain = Some(Drain::Ckpt);
         }

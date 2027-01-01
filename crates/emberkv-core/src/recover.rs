@@ -1298,13 +1298,17 @@ impl Shard {
         // block (`lost_replay_point`), or at offset 64. There only the header
         // counts, and `flushed` is 0: its block goes to disk again with the first
         // commit.
-        if accepted && meta.flushed < SEG_SIZE {
-            meta.fill = meta.flushed;
-        }
         let full = meta.flushed >= SEG_SIZE;
-        let fill = meta.fill;
+        let fill = if accepted && !full {
+            meta.flushed
+        } else {
+            meta.fill
+        };
         if !full {
             self.segs.unseal(seg);
+            if let Some(meta) = self.segs.meta_mut(seg) {
+                meta.fill = fill;
+            }
         }
         (fill, full)
     }

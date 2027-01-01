@@ -45,6 +45,24 @@ const HEAD_HOME: usize = 32;
 /// `flags` bit 2: a hot copy, whose key follows the address of the original.
 const FLAG_HOT_COPY: u8 = 1 << 2;
 
+/// Unused tail up to this many bytes at the end of a sealed durable segment
+/// counts as normal record-packing slack rather than reclaimable garbage.
+/// Strictly larger than the largest record (8,480 bytes) plus one block of
+/// alignment padding (4,096 bytes), so a naturally full segment is never copied
+/// for no gain.
+pub(crate) const FULL_TAIL_SLACK: u32 = 4 * BLOCK;
+
+/// Effective filled bytes of a sealed durable segment for cleaner garbage
+/// accounting: a segment with at most `FULL_TAIL_SLACK` unused tail bytes is
+/// treated as full (`SEG_SIZE`).
+pub(crate) fn effective_fill(fill: u32) -> u32 {
+    if fill > SEG_SIZE - FULL_TAIL_SLACK {
+        SEG_SIZE
+    } else {
+        fill
+    }
+}
+
 /// Offset in the shard file of byte `offset` of SSD segment `seg`
 /// (`docs/formats.md` section 8).
 pub fn ssd_offset(seg: SegId, offset: u32) -> u64 {
@@ -218,6 +236,10 @@ pub struct SegTab {
     durable_rec_total: u64,
     /// Running sum of `rec_live` over D0/D1/D2 segments with `Sealed && !bad`.
     durable_rec_live: u64,
+    /// Running sum of `SEG_SIZE` over D0/D1/D2 segments with `Sealed && !bad`.
+    durable_cap_bytes: u64,
+    /// Running sum of estimated live bytes over D0/D1/D2 segments with `Sealed && !bad`.
+    durable_live_bytes: u64,
 }
 
 impl SegTab {
@@ -252,6 +274,8 @@ impl SegTab {
             spare: Vec::new(),
             durable_rec_total: 0,
             durable_rec_live: 0,
+            durable_cap_bytes: 0,
+            durable_live_bytes: 0,
         }
     }
 
@@ -527,15 +551,34 @@ impl SegTab {
             })
     }
 
+    /// Maintained `(cap_bytes, est_live_bytes)` sums over D0, D1, D2 segments
+    /// in state `Sealed` with `bad == false`, counting unused tails past
+    /// `SEG_SIZE - FULL_TAIL_SLACK` as garbage.
+    pub(crate) fn durable_byte_totals(&self) -> (u64, u64) {
+        (self.durable_cap_bytes, self.durable_live_bytes)
+    }
+
+    /// The same byte sums, recomputed by scanning the SSD segment table.
+    #[cfg(test)]
+    pub(crate) fn scan_durable_byte_totals(&self) -> (u64, u64) {
+        self.ssd.iter().flatten().fold((0, 0), |(cap, live), meta| {
+            let (c, l) = counted_bytes(meta);
+            (cap + c, live + l)
+        })
+    }
+
     /// Changes the entry of `seg` with `f` and keeps the durable-class totals in
     /// step with it. Every change of `state`, `rec_total`, `rec_live` or `bad` of a
     /// segment in use goes through here. `None` for a free or unknown segment.
     fn change<R>(&mut self, seg: SegId, f: impl FnOnce(&mut SegMeta) -> R) -> Option<R> {
         let meta = self.meta_mut(seg)?;
         let before = counted(meta);
+        let before_bytes = counted_bytes(meta);
         let out = f(meta);
         let after = counted(meta);
+        let after_bytes = counted_bytes(meta);
         self.recount(before, after);
+        self.recount_bytes(before_bytes, after_bytes);
         Some(out)
     }
 
@@ -544,6 +587,12 @@ impl SegTab {
         // The totals hold `before`, so they do not go below 0.
         self.durable_rec_total = self.durable_rec_total.saturating_sub(before.0) + after.0;
         self.durable_rec_live = self.durable_rec_live.saturating_sub(before.1) + after.1;
+    }
+
+    /// Replaces what one segment counts for in the durable-class byte totals.
+    fn recount_bytes(&mut self, before: (u64, u64), after: (u64, u64)) {
+        self.durable_cap_bytes = self.durable_cap_bytes.saturating_sub(before.0) + after.0;
+        self.durable_live_bytes = self.durable_live_bytes.saturating_sub(before.1) + after.1;
     }
 
     /// Increment `rec_live` of `seg`, saturating at `u32::MAX`.
@@ -654,6 +703,27 @@ impl SegTab {
     pub fn ckpt_segs_needed(&self) -> u32 {
         let in_use = self.ssd_segs() - self.ssd_free();
         ckpt_segs(self.main_pages, self.overflow_slots, in_use)
+    }
+
+    /// Conservative `N` for `overflow_slots` assuming every SSD segment is in
+    /// use; used to prevent RAM-only cache slots from pushing reserves past what
+    /// is free even as remaining SSD segments are later allocated.
+    pub(crate) fn ckpt_segs_max_for_overflow(&self, overflow_slots: u64) -> u32 {
+        ckpt_segs(self.main_pages, overflow_slots, self.ssd_segs())
+    }
+
+    /// `RESERVE_CKPT` for a checkpoint of `n` segments.
+    pub(crate) fn reserve_ckpt_for_segs(n: u32) -> u32 {
+        reserve_ckpt_for(n)
+    }
+
+    /// `RESERVE_CACHE` for a checkpoint of `n` segments.
+    pub(crate) fn reserve_cache_for_segs(n: u32) -> u32 {
+        reserve_ckpt_for(n)
+            + RESERVE_CLEAN_SEGS
+            + RESERVE_DELETE_SEGS
+            + RESERVE_PUT_SEGS
+            + RESERVE_CACHE_SEGS
     }
 
     /// `RESERVE_CKPT` of `docs/architecture.md` section 7.2. With no more free
@@ -954,7 +1024,9 @@ impl SegTab {
                 .is_some_and(|m| m.state == SegState::Sealed && m.image.is_none());
         if reclaimable {
             let before = self.meta(seg).map_or((0, 0), counted);
+            let before_bytes = self.meta(seg).map_or((0, 0), counted_bytes);
             self.recount(before, (0, 0));
+            self.recount_bytes(before_bytes, (0, 0));
             self.ssd[seg.0 as usize] = None;
             self.ssd_free.insert(seg);
         }
@@ -1162,6 +1234,23 @@ fn is_durable_stream(stream: Stream) -> bool {
 fn counted(meta: &SegMeta) -> (u64, u64) {
     if is_durable_stream(meta.stream) && meta.state == SegState::Sealed && !meta.bad {
         (u64::from(meta.rec_total), u64::from(meta.rec_live))
+    } else {
+        (0, 0)
+    }
+}
+
+/// What `meta` adds to the durable-class byte totals, `(SEG_SIZE, est_live_bytes)`,
+/// counting unused tails of partially filled sealed durable segments as garbage.
+fn counted_bytes(meta: &SegMeta) -> (u64, u64) {
+    if is_durable_stream(meta.stream) && meta.state == SegState::Sealed && !meta.bad {
+        let live_bytes = if meta.rec_total == 0 || meta.rec_live == 0 {
+            0
+        } else {
+            let eff = effective_fill(meta.fill);
+            let live = meta.rec_live.min(meta.rec_total);
+            (u64::from(eff) * u64::from(live)) / u64::from(meta.rec_total)
+        };
+        (u64::from(SEG_SIZE), live_bytes)
     } else {
         (0, 0)
     }

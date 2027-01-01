@@ -9,7 +9,7 @@
 
 use crate::api::{Action, Phase};
 use crate::ckpt_format::SegEntry;
-use crate::cleaner::{is_candidate, score};
+use crate::cleaner::{is_candidate, score_segment};
 use crate::consts::{CKPT_FREE_DIV, CKPT_URGENT_DIV, CKPT_YIELD_DIV, SEG_SIZE};
 use crate::segtab::{ssd_offset, SegState, SegTab};
 use crate::shard::Shard;
@@ -52,23 +52,28 @@ impl Shard {
                     && m.last_lsn <= self.install.mark()
                     && is_candidate(m, Lsn::MAX)
                     && self.cleaner_allows(seg)
-                    && score(m.rec_live, m.rec_total, 0).is_some()
+                    && score_segment(m.fill, m.rec_live, m.rec_total, 0).is_some()
             })
         })
     }
 
     /// Drops from the returned set of the running checkpoint what must not be
     /// given back: a segment that still has an image (it may still be written or
-    /// read from it), and the replay segment (INV-11). They stay `PendingFree`
-    /// for the next one.
+    /// read from it), one with a cleaner read in flight, and the replay segment
+    /// (INV-11). They stay `PendingFree` for the next one.
     pub(crate) fn keep_returnable(&mut self) {
         let Some(run) = self.ckpt.run.as_mut() else {
             return;
         };
         let segs = &self.segs;
+        let reading = &self.cleaner.reading;
         let replay = run.replay_seg();
-        run.returned
-            .retain(|&s| s != replay && segs.meta(s).is_some_and(|m| m.image.is_none()));
+        run.returned.retain(|&s| {
+            s != replay
+                && segs
+                    .meta(s)
+                    .is_some_and(|m| m.image.is_none() && !reading.contains_key(&(s, m.seg_seq)))
+        });
     }
 
     /// Step 8 of section 12.3, once the superblock of the new checkpoint is

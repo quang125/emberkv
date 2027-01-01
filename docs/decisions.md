@@ -363,3 +363,13 @@ D-1 to D-19 were settled when the initial documentation package was written (202
 - **Choice:** B, `ssd_segs * 254 * 64`, at most 2^32 - 1. Its only purpose is that a superblock cannot ask for an absurd allocation. `format`, opening and recovery use one function, and `emberkv-server format` refuses before it touches a file.
 - **Cost:** A store above the bound, which an earlier build could format, is refused. Such a store can never write to its SSD: one checkpoint needs more segments than the file has, so the reserves leave none for the log or the cache. It could only serve a RAM cache, which `--ram-only` does.
 - **Affects:** `formats.md` section 8.1.
+
+## D-41: A full store always keeps a way to make progress
+
+- **Status:** DECIDED by the coordinator, for the human to confirm
+- **Date:** 2027-01-01
+- **Context:** The review of stage 7 found three ways in which a full store could stop for good. A sweep without room for its next record held the cleaner for ever. Sweeps cut short by a shutdown or a crash left partly filled segments with live records only, which were never chosen again, and used up the reserve. Cache keys that live only in RAM made the index, and with it the checkpoint reserve, grow past the free segments.
+- **Options:** (A) Larger reserves, which only delay the stop. (B) Let the cleaner and the cache give way.
+- **Choice:** B. (1) The cleaner sets a stuck sweep aside when it can sweep another segment, and asks for no wake-up while nothing can move. (2) The unused tail of a sealed segment counts as garbage, so partly filled segments get merged. A checkpoint that would seal the last copy segment for nothing waits, or is skipped at a shutdown. (3) On a store with files, a new cache key gets `ERR_FULL` when its overflow bucket would push the reserves above what is free.
+- **Cost:** On a nearly full store some cache writes are refused earlier. A shutdown in the middle of a sweep with no segment to spare leaves no clean superblock: the next open is a recovery (D-31), which keeps the durable data and drops the cache.
+- **Affects:** `architecture.md` sections 9.2, 12.1, 13.3, 14.1, 14.2, 14.3.
