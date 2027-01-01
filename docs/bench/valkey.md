@@ -14,14 +14,14 @@ Because Valkey is a network server, it is compared over loopback TCP
 ## Version
 
 - **Release:** `9.2.2` (released 2026-12-09).
-- **Repository:** `valkey-io/valkey` on GitHub (`TO VERIFY` exact clone URL
-  and tag spelling `9.2.2` vs `v9.2.2`).
-- **Commit SHA:** `TO VERIFY` -- after checking out `9.2.2`, record
-  `git rev-parse HEAD`.
+- **Repository:** `https://github.com/valkey-io/valkey`, tag `9.2.2`.
+- **Commit SHA:** `c949477343c6fcdd984530d905f8b73f35951da8`.
 - **Version command for `scripts/bench-env.sh`:**
   `valkey="$BENCH_ROOT/valkey/install/bin/valkey-server --version"`
-  (`TO VERIFY` exact first-line output format of `valkey-server --version` at
-  `9.2.2` against `scripts/bench-env.sh`'s release regex).
+  (the output starts `Valkey server v=9.2.2 sha=c9494773:0`).
+- **Three-way in-memory comparison:** see [redis.md](redis.md) and
+  `scripts/bench-compare-ram.sh`, which drives Valkey with
+  `emberkv-bench --proto resp` (uniform and Zipf, values checked).
 
 ## Install outside the repo
 
@@ -32,8 +32,8 @@ emberkv's workspace (rule R5).
 ```bash
 export BENCH_ROOT=/opt/bench-systems
 mkdir -p "$BENCH_ROOT"
-# TO VERIFY: exact git URL, tag name (9.2.2), and build dependencies
-# (gcc, make, pkg-config) in valkey-io/valkey README at 9.2.2.
+# TO VERIFY: build dependencies (gcc, make, pkg-config) in the
+# valkey-io/valkey README at 9.2.2.
 git clone https://github.com/valkey-io/valkey.git "$BENCH_ROOT/valkey/src"
 cd "$BENCH_ROOT/valkey/src"
 git checkout 9.2.2
@@ -68,17 +68,16 @@ against `valkey.conf` at release `9.2.2`:
 
 | Directive | Value | Default | Reason / status |
 |---|---|---|---|
-| `appendonly` | `no` (cache / pure-RAM); `yes` only for optional RAM-sized AOF note | `no` | Pure-RAM cache reference and cache half of mixed pair. From the docs, `TO VERIFY` in the `9.2.2` source. |
-| `appendfsync` | n/a when `appendonly no` (`always` if AOF enabled) | `everysec` (`TO VERIFY`) | Only `always` meets per-write fsync (`TO VERIFY` group commit in `9.2.2` source). From the docs only. |
-| `save` | `""` | periodic RDB (`TO VERIFY`) | Disable background RDB forks and SSD writes during pure-RAM cache measurements. `TO VERIFY` syntax in `valkey.conf` at `9.2.2`. |
-| `maxmemory` | `<bytes>` (below cgroup `--mem-limit`) | `0` (unlimited) (`TO VERIFY`) | Cap Valkey cache memory inside the cgroup v2 `MemoryMax` (and leave room for RocksDB in the T-9.5 mixed pair). `TO VERIFY` allocator headroom. |
-| `maxmemory-policy` | `allkeys-lru` (or `allkeys-lfu`) | `noeviction` (`TO VERIFY`) | Evict keys when full rather than failing cache PUTs, matching cache semantics. `TO VERIFY` exact policy names in `9.2.2`. |
-| `bind`, `port` | `127.0.0.1`, `<port>` | `127.0.0.1`, `6379` (`TO VERIFY`) | Loopback TCP on the same machine as `emberkv-server`. `TO VERIFY` defaults in `9.2.2`. |
-| `dir` | `$MOUNT/valkey` | `./` (`TO VERIFY`) | Working directory on benchmark mount. `TO VERIFY`. |
-| `io-threads` | `1` (default) | `1` (`TO VERIFY`) | Match single-shard `emberkv-server` (`--shards 1` until Stage 8); record if changed. `TO VERIFY` exact directive name in `9.2.2`. |
+| `appendonly` | `no` (cache / pure-RAM); `yes` only for optional RAM-sized AOF note | `no` | Pure-RAM cache reference and cache half of mixed pair. Default checked in `src/config.c` at `9.2.2`. |
+| `appendfsync` | n/a when `appendonly no` (`always` if AOF enabled) | `everysec` | Only `always` meets per-write fsync (`TO VERIFY` group commit in `9.2.2` source). From the docs only. |
+| `save` | `""` | periodic RDB | Disable background RDB forks and SSD writes during pure-RAM cache measurements. Syntax as in `valkey.conf` at `9.2.2`. |
+| `maxmemory` | `<bytes>` (below cgroup `--mem-limit`) | `0` (unlimited) | Cap Valkey cache memory inside the cgroup v2 `MemoryMax` (and leave room for RocksDB in the T-9.5 mixed pair). `TO VERIFY` allocator headroom. |
+| `maxmemory-policy` | `allkeys-lru` (or `allkeys-lfu`) | `noeviction` | Evict keys when full rather than failing cache PUTs, matching cache semantics. Names as in `valkey.conf` at `9.2.2`. |
+| `bind`, `port` | `127.0.0.1`, `<port>` | `bind 127.0.0.1 -::1` in `valkey.conf`, port `6379` | Loopback TCP on the same machine as `emberkv-server`. Checked in `valkey.conf` at `9.2.2`. |
+| `dir` | `$MOUNT/valkey` | `./` (`TO VERIFY`) | Working directory on benchmark mount. |
+| `io-threads` | `1` (default) | `1` | Match single-shard `emberkv-server` (`--shards 1` until Stage 8); record if changed. Directive name checked in `src/config.c` at `9.2.2`. |
 
-Example `valkey-cache.conf` (verify non-AOF directives against `valkey.conf`
-at `9.2.2`):
+Example `valkey-cache.conf`:
 
 ```text
 bind 127.0.0.1
@@ -120,8 +119,8 @@ on-disk signature, including the `ext4` left by the previous campaign: see
     subsequent `GET`s return short `nil` misses (inflating throughput compared
     with `emberkv-bench fill`, which populates 100% of `0..<keys>`).
   - `valkey-benchmark -r <keys>` uses fixed 16-byte keys (`key:000000000000`
-    through `key:<keys-1>`, `TO VERIFY` exact key template in
-    `valkey-benchmark.c` at `9.2.2`) and ignores `<key_bytes>` if
+    through `key:<keys-1>`; template `key:__rand_int__` with a 12 digit number in
+    `src/valkey-benchmark.c` at `9.2.2`) and ignores `<key_bytes>` if
     `<key_bytes> != 16`.
   - Therefore, when using `valkey-benchmark`, constrain `<key_bytes>=16` on
     both Valkey and emberkv, populate 100% of keys deterministically (for
@@ -130,8 +129,8 @@ on-disk signature, including the `ext4` left by the previous campaign: see
     warming up.
 - **Read-only vs write-only vs mixed throughput formula:**
   - `valkey-benchmark -t get,set -n <N> --csv` runs `SET` and `GET`
-    **sequentially** (emitting two separate CSV rows of `<N>` ops each, `TO
-    VERIFY` at `9.2.2`), NOT an interleaved 50/50 mix like `emberkv-bench mix
+    **sequentially** (two separate tests in `src/valkey-benchmark.c` at `9.2.2`,
+    each with its own CSV row), NOT an interleaved 50/50 mix like `emberkv-bench mix
     --get-pct 50`.
   - Prefer comparing separate **read-only** (`-t get` vs `--get-pct 100`) and
     **write-only** (`-t set` vs `--get-pct 0`) runs when using
@@ -514,8 +513,7 @@ MEASURE_CMD="set -o pipefail; rc=0; \
    `0.99` requires an external RESP driver.
 3. **Read/write mix semantics in `valkey-benchmark`:** `valkey-benchmark -t
    get,set` runs `get` and `set` tests sequentially rather than interleaving
-   them in a single mixed window (`TO VERIFY` in `valkey-benchmark.c` at
-   `9.2.2`). Compare separate read-only (`-t get`) and write-only (`-t set`)
+   them in a single mixed window (`src/valkey-benchmark.c` at `9.2.2`). Compare separate read-only (`-t get`) and write-only (`-t set`)
    runs, or combine equal-count sequential phases using the harmonic mean
    `2 / (1/rps_get + 1/rps_set)`. An interleaved mixed ratio requires an
    external RESP load generator.

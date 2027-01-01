@@ -20,6 +20,8 @@ the exact source or command to check before running a campaign.
   RAM+SSD cache; cache part only because it has no per-write fsync durability).
 - [valkey.md](valkey.md) -- Valkey `9.2.2` (pure-RAM TCP server, chosen over
   Redis; pure-RAM reference point and the cache half of the mixed workload).
+- [redis.md](redis.md) -- Redis `8.12.2` and the in-memory comparison of
+  emberkv, Redis and Valkey with `scripts/bench-compare-ram.sh`.
 
 Optional systems mentioned in `docs/stages/stage-9.md` (Dragonfly with SSD
 tiering, Aerospike) are not included in this set.
