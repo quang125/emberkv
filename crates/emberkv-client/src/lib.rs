@@ -33,6 +33,9 @@ const DIRECT_WRITE_MAX: usize = 32 * 1024;
 /// CONN_PENDING_MAX in docs/formats.md section 1.
 const PIPELINE_BATCH_MAX: usize = 1024;
 
+/// Most request IDs skipped after one exchange.
+const ID_SKIP_MAX: u32 = 16;
+
 /// One answer of a [`Pipeline`]: the status and the payload of the response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
@@ -96,6 +99,18 @@ impl Conn {
         })
     }
 
+    /// Whether the ID space still holds `count` requests sent in groups,
+    /// including the skip between two groups.
+    fn has_ids_for(&self, count: usize) -> bool {
+        let skips = count.saturating_sub(1) / PIPELINE_BATCH_MAX;
+        let needed = count as u64 + skips as u64 * u64::from(ID_SKIP_MAX);
+        let left = match self.next_req_id {
+            0 => 0,
+            id => u64::from(u32::MAX - id) + 1,
+        };
+        needed <= left
+    }
+
     fn take_req_id(&mut self) -> io::Result<u32> {
         let id = self.next_req_id;
         if id == 0 {
@@ -151,7 +166,7 @@ impl Conn {
         if self.next_req_id != 0 {
             let mut hasher = RandomState::new().build_hasher();
             hasher.write_u32(self.next_req_id);
-            let skip = 1 + (hasher.finish() as u32 & 15);
+            let skip = 1 + (hasher.finish() as u32 & (ID_SKIP_MAX - 1));
             self.next_req_id = self.next_req_id.checked_add(skip).unwrap_or(0);
         }
         Ok(())
@@ -576,9 +591,9 @@ fn ok_or_status(status: Status) -> Result<(), Status> {
 /// A request waiting in a [`Pipeline`].
 struct Queued {
     shard: usize,
-    req_id: u32,
-    /// The encoded frame.
-    bytes: Vec<u8>,
+    /// The request; `req_id` is taken when its group is sent. `None` if it
+    /// does not fit one frame.
+    frame: Option<RequestFrame>,
 }
 
 /// A batch of requests sent in groups of at most `CONN_PENDING_MAX` (1024)
@@ -595,21 +610,9 @@ impl Pipeline<'_> {
     fn add(&mut self, opcode: Opcode, class: Class, key: &[u8], value: &[u8], ttl_s: u32) -> usize {
         let position = self.queued.len();
         let shard = self.client.shard_of(class, key);
-        let req_id = self.client.conns[shard].take_req_id().unwrap_or(0);
-        let mut bytes = Vec::new();
-        if !fits_frame(key, value) {
-            self.oversized = true;
-        } else if req_id != 0 {
-            encode_request(
-                &request(opcode, class, req_id, ttl_s, key, value),
-                &mut bytes,
-            );
-        }
-        self.queued.push(Queued {
-            shard,
-            req_id,
-            bytes,
-        });
+        let frame = fits_frame(key, value).then(|| request(opcode, class, 0, ttl_s, key, value));
+        self.oversized |= frame.is_none();
+        self.queued.push(Queued { shard, frame });
         position
     }
 
@@ -653,23 +656,20 @@ impl Pipeline<'_> {
         if self.oversized {
             return Err(invalid_input("a request is larger than one frame"));
         }
-        let Pipeline { client, queued, .. } = self;
+        let Pipeline {
+            client, mut queued, ..
+        } = self;
         if queued.is_empty() {
             return Ok(Vec::new());
         }
-        let mut batches: Vec<Vec<(usize, &Queued)>> = vec![Vec::new(); client.conns.len()];
+        let mut batches: Vec<Vec<usize>> = vec![Vec::new(); client.conns.len()];
         for (pos, q) in queued.iter().enumerate() {
-            if q.req_id == 0 {
+            batches[q.shard].push(pos);
+        }
+        for (conn, batch) in client.conns.iter().zip(&batches) {
+            if !batch.is_empty() && !conn.has_ids_for(batch.len()) {
                 return Err(request_ids_exhausted());
             }
-            let batch = &mut batches[q.shard];
-            if batch
-                .last()
-                .is_some_and(|(_, prev)| prev.req_id >= q.req_id)
-            {
-                return Err(invalid_input("batch reuses a request id"));
-            }
-            batch.push((pos, q));
         }
         let rounds = batches
             .iter()
@@ -686,9 +686,15 @@ impl Pipeline<'_> {
                 let mut waiting = BTreeMap::new();
                 if start < batch.len() {
                     conn.guarded(Conn::ensure_idle)?;
-                    for &(pos, q) in &batch[start..end.min(batch.len())] {
-                        out.extend_from_slice(&q.bytes);
-                        waiting.insert(q.req_id, pos);
+                    for &pos in &batch[start..end.min(batch.len())] {
+                        let Some(frame) = queued[pos].frame.as_mut() else {
+                            return Err(invalid_input("a request is larger than one frame"));
+                        };
+                        frame.req_id = conn.take_req_id()?;
+                        encode_request(frame, &mut out);
+                        if waiting.insert(frame.req_id, pos).is_some() {
+                            return Err(invalid_input("batch reuses a request id"));
+                        }
                     }
                 }
                 groups.push((out, waiting));
@@ -1217,7 +1223,8 @@ mod tests {
                 .unwrap();
             peer.read_exact(&mut frame).unwrap();
             let id = u32::from_le_bytes(frame[8..12].try_into().unwrap());
-            assert_eq!(id, LIMIT + 1);
+            // Not the next number: a round is an exchange of its own.
+            assert!((LIMIT + 2..=LIMIT + 1 + ID_SKIP_MAX).contains(&id), "{id}");
             peer.write_all(&review_reply(id)).unwrap();
         });
         let mut batch = client.pipeline();
@@ -1270,7 +1277,8 @@ mod tests {
                 peer.write_all(&replies).unwrap();
                 peer.read_exact(&mut frame).unwrap();
                 let id = u32::from_le_bytes(frame[8..12].try_into().unwrap());
-                assert_eq!(id, PIPELINE_BATCH_MAX as u32 + 1);
+                let next = PIPELINE_BATCH_MAX as u32 + 1;
+                assert!((next + 1..=next + ID_SKIP_MAX).contains(&id), "{id}");
                 peer.write_all(&review_reply(id)).unwrap();
             })
         });
@@ -1389,16 +1397,14 @@ mod tests {
         let mut p = c.pipeline();
         p.get(Class::Cache, b"a");
         p.get(Class::Cache, b"b");
-        p.queued[1].req_id = p.queued[0].req_id;
-        assert_eq!(p.finish().unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        let mut p = c.pipeline();
-        p.get(Class::Cache, b"c");
-        assert_eq!(p.finish().unwrap()[0].status, Status::ErrWrongShard);
+        assert_eq!(p.finish().unwrap().len(), 2);
         assert_eq!(
             c.get(Class::Cache, b"d").unwrap(),
             Err(Status::ErrWrongShard)
         );
-        assert_eq!(f.seen.lock().unwrap().len(), 3);
+        let seen = f.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert!(seen.windows(2).all(|w| w[0].req_id < w[1].req_id));
     }
 
     #[test]
