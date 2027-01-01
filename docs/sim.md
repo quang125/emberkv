@@ -71,7 +71,7 @@ pub fn submit_sync(&mut self) -> SyncToken;
 pub fn complete_sync(&mut self, token: SyncToken);                                         // makes durable every write completed before submit_sync
 pub fn read(&self, offset: u64, len: u32) -> Vec<u8>;                                      // stable overlaid by the completed writes
 pub fn trim(&mut self, offset: u64, len: u64);                                             // the region reads as 0 bytes and is durable immediately; removes the region's INV-10 mark; makes nothing else durable
-pub fn crash(&mut self, rng: &mut Rng, profile: &CrashProfile);                            // see below
+pub fn crash(&mut self, rng: &mut Rng, profile: &CrashProfile) -> CrashFates;              // see below
 ```
 
 **Checking the core's contract.** `SimDisk` and `Runner` also check three things. A violation fails the run immediately.
@@ -213,7 +213,7 @@ The machine has two levels of checking:
 
 The two levels must be separate because the full version reads and computes the CRC of every live record, up to tens of MB each time. Calling it every 64 steps would make one seed cost tens of seconds, and the 100,000-seed gate could not run.
 
-The two functions check the invariants marked "structure" in `invariants.md` (INV-7, 8, 9, 11, 12, 15, 16, 17, 18, 20, 24) by reading the RAM image and the fake disk directly. For INV-7 they also compare `rec_live` of every cache segment with the number of slots that point into it (T-5.5). The fake disk is read through `DiskView`: `read_at` for contents, `is_stable` to tell whether a region is durable yet (used for INV-17 and INV-18). The returned error string begins with the invariant ID, for example `INV-7: …`.
+The two functions check the invariants marked "structure" in `invariants.md` (INV-7, 8, 9, 11, 12, 15, 16, 17, 18, 20, 23, 24) by reading the RAM image and the fake disk directly. For INV-7 they also compare `rec_live` of every cache segment with the number of slots that point into it (T-5.5). The fake disk is read through `DiskView`: `read_at` for contents, `is_stable` to tell whether a region is durable yet (used for INV-17 and INV-18). The returned error string begins with the invariant ID, for example `INV-7: ...`.
 
 Each stage adds checks for the invariants that come into force in that stage:
 
@@ -295,8 +295,6 @@ The default scenario is the constant `DEFAULT_SCENARIO` in `crates/emberkv-sim/s
 | T-2.6 | `cache-ram` |
 | T-3.5 | `durable-basic` |
 | T-4.4 | `cold-read` |
-| `burst` | Batched write-heavy workload (`batch_max = 1536`, `close_conn = 1/2000`, `ram_segs = 32`, `ssd_segs = 256`, 65,000 steps, `io_lat` 100–400 us, up to 4,096 keys per class, mixed 256 B and 6–8 KiB values, hot reads on the durable class, 1–3 crashes, no read faults). Exercises emergency eviction (`Urgent::Cursor`, `Urgent::Parked` on D0, `Urgent::Queued` on `RAM_NEW`/`RAM_HOT`) inside `handle` and hot copies returning `home`; does not reach queued D0 segments | 4 (T-4.8) |
-| `burst-fast` | Companion to `burst` with `io_lat` 10–90 us, up to 8,192 keys per class, and `hot.keys_min = 6000`. Fewer uncommitted durable writes remain in flight during emergency eviction, reaching queued D0 segments, D0 cursors, and cursor rechecks after `walk_cursor` (queued `RAM_HOT` and hot copies sent home drop to 0/24) | 4 (T-4.8) |
 | T-5.5 | `cache-ssd` |
 | T-6.5 | `ckpt` |
 | T-7.5 | `all` |
@@ -332,6 +330,8 @@ Each scenario is a named set of parameters, declared in `crates/emberkv-sim/src/
 | `cache-ram` | Cache class only, no SSD, `ram_segs = 16`, clock jumps, forced tag collision mode | 2 |
 | `durable-basic` | Adds the durable class, crashes, torn writes, tears with holes. Large values so D0 segments turn over often. Has a mode that forces a batch to span two segments and then crashes at exactly that moment, and a double-crash mode: after that crash only a few durable commands run and then it crashes again | 3 |
 | `cold-read` | `ram_segs = 32`, RAM smaller than the data, cold reads, bit flips and read errors (also while `Booting`), slow reads, crashes, forced tag collision mode. 200,000 steps, so that the RAM turns over at least three times. A tenth of the writes go to a few keys, so that hot copies of the others live long enough to be sent back to `home` | 4 |
+| `burst` | Batched write-heavy workload (`batch_max = 1536`, `close_conn = 1/2000`, `ram_segs = 32`, `ssd_segs = 256`, 65,000 steps, `io_lat` 100-400 us, up to 4,096 keys per class, mixed 256 B and 6-8 KiB values, hot reads on the durable class, 1-3 crashes, no read faults). Exercises emergency eviction (`Urgent::Cursor`, `Urgent::Parked` on D0, `Urgent::Queued` on `RAM_NEW`/`RAM_HOT`) inside `handle` and hot copies returning `home`; does not reach queued D0 segments | 4 (T-4.4) |
+| `burst-fast` | Companion to `burst` with `io_lat` 10-90 us, up to 8,192 keys per class, and `hot.keys_min = 6000`. Fewer uncommitted durable writes remain in flight during emergency eviction, reaching queued D0 segments, D0 cursors, and cursor rechecks after `walk_cursor` (queued `RAM_HOT` and hot copies sent home drop to 0/24) | 4 (T-4.4) |
 | `cache-ssd` | Cache streams on SSD, 64 SSD segments, `ram_segs = 32`, TTL from 1 second to 2 days, large clock jumps, bit flips, read errors, crashes, forced tag collision mode | 5 |
 | `ckpt` | `ram_segs = 32`. Frequent checkpoints, crashes in the middle of a checkpoint, clean shutdowns. Index of 16 pages or more (`nbuckets` of 1024 or more), `ckpt_pages_per_tick = 1`, RAM smaller than the data, slow reads, cache streams on SSD enabled with remaining lifetime from 600 seconds, a workload with DELETE and re-PUT on the cache class, bit flips and read errors (also while `Booting`) | 6 |
 | `cleaner` | 64 SSD segments, `ram_segs = 32`, SSD nearly full, RAM smaller than the data, slow reads, bit flips and read errors, continuous sweeping, crashes in the middle of a sweep, forced crash right before a sweep pass | 7 |

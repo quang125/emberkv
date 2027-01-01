@@ -15,7 +15,7 @@ The "Checked by" column uses these terms: **model** (compare answers with the re
 | INV-5 | GET never returns a record that has expired by the store's time (`architecture.md` section 4.1) | model | 2 |
 | INV-6 | Commands on the same key take effect in the order they arrived. After a crash, the state of each durable key is the result of the latest acknowledged command or of a command that arrived after it | model: reports when GET returns the value of a write that arrived after it, or when the post-crash state matches no permitted write (for example the value of a command that received an error code) | 2 for the GET part, 3 for the post-crash part |
 | INV-22 | Each request that is valid at the framing level receives exactly one response, unless the connection closes first | complete replies (`sim.md` section 6.6) | 2 |
-| INV-23 | The shard returns an error code only in the circumstances where it is allowed, and each command receives the kind of reply that belongs to it (`sim.md` section 6.7) | model | 2 |
+| INV-23 | The shard returns an error code only in the circumstances where it is allowed, and each command receives the kind of reply that belongs to it (`sim.md` section 6.7) | model, structure (from stage 4) | 2 |
 
 ## Group B: internal structure
 

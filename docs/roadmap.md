@@ -73,3 +73,5 @@ The agent adds one line each time a stage closes.
 | 1 | 2026-12-25 | `stage-1` | `docs/reports/stage-1-close.md` |
 | 2 | 2026-12-25 | `stage-2` | `docs/reports/stage-2-close.md` |
 | 3 | 2026-12-25 | `stage-3` | `docs/reports/stage-3-close.md` |
+| 4 | 2026-12-26 | `stage-4` | `docs/reports/stage-4-close.md` |
+| 5 | 2026-12-26 | `stage-5` | `docs/reports/stage-5-close.md` |

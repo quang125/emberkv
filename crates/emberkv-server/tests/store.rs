@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,6 +38,14 @@ use emberkv_proto::{
 };
 use emberkv_server::store::{open_store, shard_path};
 use emberkv_server::StoreArgs;
+
+#[path = "support/lock.rs"]
+mod test_lock;
+use test_lock::assert_lock_released;
+
+#[path = "support/ports.rs"]
+mod test_ports;
+use test_ports::bind_consecutive;
 
 const SERVER: &str = env!("CARGO_BIN_EXE_emberkv-server");
 const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
@@ -94,35 +102,23 @@ fn free_port_range(n: u16) -> u16 {
 }
 
 fn free_port_range_locked(used: &mut Vec<std::ops::Range<u16>>, n: u16) -> u16 {
-    assert!(n >= 1);
+    reserve_port_range_locked(used, n).1
+}
+
+fn reserve_port_range_locked(
+    used: &mut Vec<std::ops::Range<u16>>,
+    n: u16,
+) -> (Vec<TcpListener>, u16) {
     for _ in 0..500 {
-        let Ok(first) = TcpListener::bind("127.0.0.1:0") else {
-            continue;
-        };
-        let base = first.local_addr().expect("addr").port();
+        let (listeners, base) = bind_consecutive(n);
         let Some(end) = base.checked_add(n) else {
             continue;
         };
         if used.iter().any(|r| base < r.end && r.start < end) {
             continue;
         }
-        let mut listeners = Vec::with_capacity(usize::from(n));
-        listeners.push(first);
-        let mut ok = true;
-        for port in (base + 1)..end {
-            match TcpListener::bind(("127.0.0.1", port)) {
-                Ok(l) => listeners.push(l),
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            drop(listeners);
-            used.push(base..end);
-            return base;
-        }
+        used.push(base..end);
+        return (listeners, base);
     }
     panic!("cannot find {n} consecutive free ports");
 }
@@ -666,9 +662,6 @@ fn refusal(dir: &TestDir, ram_segs: u32) -> String {
 fn an_unchanged_store_opens_with_its_own_config_and_hello() {
     let dir = run_store_dir("open-ok");
     let (sb, _) = superblocks(&dir);
-    // A child forked by another test while the file is open holds the lock too
-    // until its `exec`, so nothing may be spawned meanwhile.
-    let _no_spawn = spawn_lock();
     let [opened]: [_; 1] = open_store(&store_args(dir.path(), RAM_SEGS_MIN_SSD))
         .expect("opens")
         .try_into()
@@ -696,9 +689,12 @@ fn an_unchanged_store_opens_with_its_own_config_and_hello() {
     );
     // The lock goes with the file: nothing else gets it until this is dropped.
     let other = File::open(dir.file()).expect("open");
-    assert!(other.try_lock().is_err(), "the file is not locked");
+    assert!(
+        matches!(other.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "the file is not locked"
+    );
     drop(opened);
-    assert!(other.try_lock().is_ok(), "the lock outlived its file");
+    assert_lock_released(&dir.file());
 }
 
 #[test]
@@ -969,6 +965,55 @@ fn run_refuses_a_bad_store_with_a_reason_and_exit_code_1() {
     assert!(out.stderr.contains("format"), "{}", out.stderr);
 }
 
+#[test]
+fn run_and_force_format_refuse_nonregular_shard_paths() {
+    use std::os::unix::fs::{symlink, FileTypeExt};
+
+    let dir = TestDir::new("nonregular-shard");
+    let path = dir.file();
+    let d = dir.path().to_str().unwrap();
+    let port = free_port().to_string();
+    let run = [
+        "run",
+        "--dir",
+        d,
+        "--port",
+        &port,
+        "--ram-gb",
+        RUN_RAM_GB,
+        "--allow-buffered",
+    ];
+    let format = format_args(dir.path(), SMALL_GB, &["--force"]);
+    let format_without_force = format_args(dir.path(), SMALL_GB, &[]);
+    for dangling in [false, true] {
+        if dangling {
+            symlink(dir.path().join("missing"), &path).unwrap();
+        } else {
+            assert!(Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success());
+        }
+        for args in [&run[..], &format[..], &format_without_force[..]] {
+            let mut child = ChildGuard(Some(spawn_piped(args)));
+            let (code, stderr) = wait_child_exit(&mut child);
+            assert_eq!(code, Some(1), "{stderr}");
+            assert!(
+                stderr.contains("shard-000.dat") && stderr.contains("not a regular file"),
+                "{stderr}"
+            );
+            let kind = path.symlink_metadata().unwrap().file_type();
+            assert!(if dangling {
+                kind.is_symlink()
+            } else {
+                kind.is_fifo()
+            });
+        }
+        fs::remove_file(&path).unwrap();
+    }
+}
+
 /// Acceptance 6: at `--wall-scale 60` a cache record with `ttl_s = 120` expires
 /// after 2 real seconds. It is read after 1 real second and is `NOT_FOUND` by 3
 /// real seconds. Nothing here depends on an exact sleep: the early read is
@@ -1111,7 +1156,6 @@ fn format_four_shards() {
 fn open_locks_every_shard() {
     let dir = four_shards("open-four");
     let (first, _) = superblocks(&dir);
-    let _no_spawn = spawn_lock();
     let opened = open_store(&store_args(dir.path(), 128)).expect("opens");
     assert_eq!(opened.len(), 4);
     for (id, shard) in (0u16..4).zip(&opened) {
@@ -1132,10 +1176,7 @@ fn open_locks_every_shard() {
     }
     drop(opened);
     for id in 0..4 {
-        File::open(shard_path(dir.path(), id))
-            .unwrap()
-            .try_lock()
-            .unwrap();
+        assert_lock_released(&shard_path(dir.path(), id));
     }
 }
 
@@ -1454,7 +1495,10 @@ fn force_refuses_when_the_file_is_replaced_and_locked_while_it_waits() {
 fn a_run_right_after_kill_9_under_write_load_opens_the_store_without_a_retry_by_the_caller() {
     let cfg = KillCfg {
         rounds: 3,
+        // Keep batches flowing through the delay after the first answer.
+        bytes_per_round: 4 << 20,
         delay_ms: 80..=120,
+        wait_for_first_batch: true,
         ..KillCfg::short()
     };
     kill_rounds("kill-then-run", &cfg, Stop::Kill);
@@ -1483,6 +1527,8 @@ struct KillCfg {
     bytes_per_round: usize,
     /// Wait before the server is stopped, in milliseconds.
     delay_ms: std::ops::RangeInclusive<u64>,
+    /// Require an answered batch before starting the stop conditions.
+    wait_for_first_batch: bool,
     shard_gb: String,
     ram_gb: String,
     seed: u64,
@@ -1498,6 +1544,7 @@ impl KillCfg {
             keys: 2000,
             bytes_per_round: 2 << 20,
             delay_ms: 5..=200,
+            wait_for_first_batch: false,
             shard_gb: RUN_GB.to_string(),
             ram_gb: RUN_RAM_GB.to_string(),
             seed: env_num("EMBERKV_KILL_SEED", time_seed()),
@@ -1533,6 +1580,7 @@ impl KillCfg {
             keys: 2000,
             bytes_per_round: 4 << 20,
             delay_ms: 5..=200,
+            wait_for_first_batch: false,
             shard_gb: RUN_GB.to_string(),
             ram_gb: ram,
             seed: env_num("EMBERKV_KILL_SEED", time_seed()),
@@ -1667,6 +1715,7 @@ fn write_load(
     stop: Arc<AtomicBool>,
     budget: usize,
     batch_size: usize,
+    mut first_batch: Option<(mpsc::Sender<Duration>, Instant)>,
 ) -> JoinHandle<Model> {
     thread::spawn(move || {
         let keys = model.confirmed.len() as u64;
@@ -1694,6 +1743,9 @@ fn write_load(
             }
             match pipe.finish() {
                 Ok(replies) => {
+                    let first = first_batch
+                        .take()
+                        .map(|(notify, started)| (notify, started.elapsed()));
                     for ((key, st), reply) in ops.into_iter().zip(replies) {
                         match reply.status {
                             Status::Ok => {
@@ -1704,6 +1756,9 @@ fn write_load(
                             Status::ErrShuttingDown => {}
                             other => panic!("a write was answered {other:?}"),
                         }
+                    }
+                    if let Some((notify, took)) = first {
+                        let _ = notify.send(took);
                     }
                 }
                 Err(_) => {
@@ -1943,6 +1998,8 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
         let mut rng = Rng(mix(seed ^ u64::from(round)));
         let delay = rng.below(cfg.delay_ms.end() - cfg.delay_ms.start() + 1) + cfg.delay_ms.start();
         let flag = Arc::new(AtomicBool::new(false));
+        let (notify, first_batch) = cfg.wait_for_first_batch.then(mpsc::channel).unzip();
+        let started = Instant::now();
         let writer = write_load(
             client,
             model,
@@ -1950,7 +2007,23 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
             flag.clone(),
             budget,
             batch_size,
+            notify.map(|notify| (notify, started)),
         );
+        if let Some(first_batch) = first_batch {
+            let took = first_batch
+                .recv_timeout(WAIT.saturating_sub(started.elapsed()))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "{ctx}: no first write batch answer within {WAIT:?} (waited {:?}, {e})",
+                        started.elapsed()
+                    );
+                });
+            assert!(
+                took <= WAIT,
+                "{ctx}: first write batch took {took:?}, limit {WAIT:?}"
+            );
+            println!("{ctx}: first write batch answered in {took:?}");
+        }
         let mut watch = CkptWatch::new(&server, nshards);
         // The same last STATS answer serves both counts: a checkpoint seen before the
         // delay may be over.
@@ -2252,8 +2325,9 @@ fn run_rejects_port_overflow_and_busy_shard_port_before_starting_shards() {
     assert_eq!(out.code, Some(1), "{}", out.stderr);
     assert!(out.stderr.contains("--port"), "{}", out.stderr);
 
-    let base = free_port_range(4);
-    let busy = TcpListener::bind(("127.0.0.1", base + 2)).expect("hold shard 2 port");
+    let (mut listeners, base) = reserve_port_range_locked(&mut spawn_lock(), 4);
+    let busy = listeners.swap_remove(2);
+    drop(listeners);
     let out = run_to_end(&[
         "run",
         "--dir",
@@ -2272,13 +2346,9 @@ fn run_rejects_port_overflow_and_busy_shard_port_before_starting_shards() {
         out.stderr
     );
     // All shard locks were released on error.
-    let _no_spawn = spawn_lock();
-    assert_eq!(
-        open_store(&store_args(dir.path(), 4 * RAM_SEGS_MIN_SSD))
-            .expect("locks released")
-            .len(),
-        4
-    );
+    for id in 0..4 {
+        assert_lock_released(&shard_path(dir.path(), id));
+    }
 }
 
 // Acceptance 2: `--pin` pins shard `i` to the `i`-th allowed core, and refuses
@@ -2686,4 +2756,515 @@ fn kill_9_100_rounds_four_shards_lose_no_confirmed_key() {
         cfg.seed,
         started.elapsed()
     );
+}
+
+// === Stage-8 review fixes: startup SIGTERM, multi-shard ckpt flags, 8-shard routing ===
+
+/// Kills and reaps the child if the test panics before waiting on it.
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            if matches!(c.try_wait(), Ok(None)) {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+}
+
+fn read_superblock_bytes(dir: &Path, shard_id: u16) -> Vec<u8> {
+    let mut buf = vec![0u8; 2 * SB_LEN];
+    File::open(shard_path(dir, shard_id))
+        .expect("open shard")
+        .read_exact_at(&mut buf, 0)
+        .expect("read superblock copies");
+    buf
+}
+
+fn send_sigterm_to(pid: u32) {
+    let status = {
+        let _lock = spawn_lock();
+        Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("run kill")
+    };
+    assert!(status.success(), "kill -TERM {pid} failed");
+}
+
+fn wait_child_exit(guard: &mut ChildGuard) -> (Option<i32>, String) {
+    let start = Instant::now();
+    let child = guard.0.as_mut().expect("child");
+    let code = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status.code();
+        }
+        assert!(start.elapsed() < WAIT, "server did not exit after SIGTERM");
+        thread::sleep(Duration::from_millis(5));
+    };
+    let mut stderr = String::new();
+    if let Some(mut s) = child.stderr.take() {
+        let _ = s.read_to_string(&mut stderr);
+    }
+    (code, stderr)
+}
+
+// Finding 1: SIGTERM during the lock retry loop ends the wait at once, exits
+// with code 0, boots no shard, and leaves every superblock unchanged.
+#[test]
+fn sigterm_during_lock_wait_exits_zero_without_booting_or_mutating_superblocks() {
+    let dir = TestDir::new("s8-sigterm-lock-wait");
+    let out = format_run_shards(&dir, "2", &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let sb0_before = read_superblock_bytes(dir.path(), 0);
+    let sb1_before = read_superblock_bytes(dir.path(), 1);
+
+    // Hold shard 1's lock; leave shard 0 unlocked so observing shard 0 become
+    // locked proves the server installed its signal handler and is waiting on
+    // shard 1's lock.
+    let lock1 = File::open(shard_path(dir.path(), 1)).expect("open shard 1");
+    lock1.try_lock().expect("lock shard 1");
+
+    let ram = store_args(dir.path(), 2 * RAM_SEGS_MIN_SSD)
+        .ram_gb
+        .to_string();
+    let port = free_port_range(2).to_string();
+    let child = spawn_piped(&[
+        "run",
+        "--dir",
+        dir.path().to_str().expect("utf-8"),
+        "--port",
+        &port,
+        "--ram-gb",
+        &ram,
+    ]);
+    let mut guard = ChildGuard(Some(child));
+
+    let start = Instant::now();
+    loop {
+        if let Some(status) = guard
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait")
+        {
+            let mut err = String::new();
+            if let Some(mut s) = guard.0.as_mut().expect("child").stderr.take() {
+                let _ = s.read_to_string(&mut err);
+            }
+            panic!("server exited before locking shard 0: {status}: {err}");
+        }
+        let probe = File::open(shard_path(dir.path(), 0)).expect("open shard 0");
+        match probe.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => break,
+            Ok(()) => drop(probe),
+            Err(fs::TryLockError::Error(e)) => panic!("try_lock shard 0: {e}"),
+        }
+        assert!(start.elapsed() < WAIT, "server never locked shard 0");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Send SIGTERM while shard 1's lock is still held: if SIGTERM were ignored
+    // the server would wait RETRY_FOR and exit 1 ("in use").
+    send_sigterm_to(guard.0.as_ref().expect("child").id());
+    let (code, stderr) = wait_child_exit(&mut guard);
+    drop(lock1);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "expected exit 0 on SIGTERM during lock wait: {stderr}"
+    );
+    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr}");
+    assert_eq!(
+        read_superblock_bytes(dir.path(), 0),
+        sb0_before,
+        "shard 0 superblocks changed"
+    );
+    assert_eq!(
+        read_superblock_bytes(dir.path(), 1),
+        sb1_before,
+        "shard 1 superblocks changed"
+    );
+    for id in 0..2u16 {
+        assert_lock_released(&shard_path(dir.path(), id));
+    }
+}
+
+// Finding 1: SIGTERM during the port retry loop ends the wait at once, exits
+// with code 0, boots no shard, and leaves every superblock unchanged.
+#[test]
+fn sigterm_during_port_wait_exits_zero_without_booting_or_mutating_superblocks() {
+    let dir = TestDir::new("s8-sigterm-port-wait");
+    let out = format_run_shards(&dir, "2", &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let sb0_before = read_superblock_bytes(dir.path(), 0);
+    let sb1_before = read_superblock_bytes(dir.path(), 1);
+
+    let (listeners, base) = reserve_port_range_locked(&mut spawn_lock(), 2);
+    // Hold shard 1's port; leave shard 0's port free so observing `base` become
+    // busy proves the server installed its signal handler, opened all shards,
+    // bound `base`, and is now retrying `base + 1`.
+    let [free_port0, busy_port1] = listeners.try_into().expect("two listeners");
+    drop(free_port0);
+
+    let ram = store_args(dir.path(), 2 * RAM_SEGS_MIN_SSD)
+        .ram_gb
+        .to_string();
+    let child = spawn_piped(&[
+        "run",
+        "--dir",
+        dir.path().to_str().expect("utf-8"),
+        "--port",
+        &base.to_string(),
+        "--ram-gb",
+        &ram,
+    ]);
+    let mut guard = ChildGuard(Some(child));
+
+    let start = Instant::now();
+    loop {
+        if let Some(status) = guard
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait")
+        {
+            let mut err = String::new();
+            if let Some(mut s) = guard.0.as_mut().expect("child").stderr.take() {
+                let _ = s.read_to_string(&mut err);
+            }
+            panic!("server exited before binding shard 0 port: {status}: {err}");
+        }
+        match TcpListener::bind(("127.0.0.1", base)) {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => break,
+            Ok(probe) => drop(probe),
+            Err(e) => panic!("probe bind {base}: {e}"),
+        }
+        assert!(start.elapsed() < WAIT, "server never bound shard 0 port");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Send SIGTERM while port+1 is still held: if SIGTERM were ignored the
+    // server would wait RETRY_FOR and exit 1 ("Address already in use").
+    send_sigterm_to(guard.0.as_ref().expect("child").id());
+    let (code, stderr) = wait_child_exit(&mut guard);
+    drop(busy_port1);
+
+    assert_eq!(
+        code,
+        Some(0),
+        "expected exit 0 on SIGTERM during port wait: {stderr}"
+    );
+    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr}");
+    assert_eq!(
+        read_superblock_bytes(dir.path(), 0),
+        sb0_before,
+        "shard 0 superblocks changed"
+    );
+    assert_eq!(
+        read_superblock_bytes(dir.path(), 1),
+        sb1_before,
+        "shard 1 superblocks changed"
+    );
+    for id in 0..2u16 {
+        assert_lock_released(&shard_path(dir.path(), id));
+    }
+    TcpListener::bind(("127.0.0.1", base)).expect("shard 0 port must be released");
+}
+
+// Finding 3: `--ckpt-d0-mb` and `--ckpt-interval-s` apply to every shard of a
+// multi-shard store, and default to the constants when omitted.
+#[test]
+fn ckpt_flags_reach_every_shard_in_a_multi_shard_store() {
+    let dir = four_shards("ckpt-flags-four");
+    let _no_spawn = spawn_lock();
+    let ram_segs = 4 * RAM_SEGS_MIN_SSD;
+
+    let mut args = store_args(dir.path(), ram_segs);
+    let shards = open_store(&args).expect("open default");
+    assert_eq!(shards.len(), 4);
+    for (id, shard) in (0u16..4).zip(&shards) {
+        assert_eq!(shard.cfg.shard_id, id);
+        assert_eq!(shard.cfg.ckpt_d0_bytes, CKPT_D0_BYTES);
+        assert_eq!(shard.cfg.ckpt_max_interval_s, CKPT_MAX_INTERVAL_S);
+        assert_eq!(shard.cfg.ckpt_pages_per_tick, CKPT_PAGES_PER_TICK);
+        assert!(!shard.cfg.no_ttl_classes);
+    }
+    drop(shards);
+
+    args.ckpt_d0_mb = Some(1);
+    args.ckpt_interval_s = Some(1);
+    let shards = open_store(&args).expect("open 1/1");
+    assert_eq!(shards.len(), 4);
+    for shard in &shards {
+        assert_eq!(shard.cfg.ckpt_d0_bytes, 1 << 20);
+        assert_eq!(shard.cfg.ckpt_max_interval_s, 1);
+    }
+    drop(shards);
+
+    args.ckpt_d0_mb = Some(3);
+    args.ckpt_interval_s = Some(600);
+    let shards = open_store(&args).expect("open 3/600");
+    assert_eq!(shards.len(), 4);
+    for shard in &shards {
+        assert_eq!(shard.cfg.ckpt_d0_bytes, 3 << 20);
+        assert_eq!(shard.cfg.ckpt_max_interval_s, 600);
+        assert_eq!(shard.cfg.ckpt_pages_per_tick, CKPT_PAGES_PER_TICK);
+        assert!(!shard.cfg.no_ttl_classes);
+    }
+    drop(shards);
+
+    // Each flag independently reaches every shard while the other stays default.
+    args.ckpt_d0_mb = Some(2);
+    args.ckpt_interval_s = None;
+    let shards = open_store(&args).expect("open d0 only");
+    for shard in &shards {
+        assert_eq!(shard.cfg.ckpt_d0_bytes, 2 << 20);
+        assert_eq!(shard.cfg.ckpt_max_interval_s, CKPT_MAX_INTERVAL_S);
+    }
+    drop(shards);
+
+    args.ckpt_d0_mb = None;
+    args.ckpt_interval_s = Some(45);
+    let shards = open_store(&args).expect("open interval only");
+    for shard in &shards {
+        assert_eq!(shard.cfg.ckpt_d0_bytes, CKPT_D0_BYTES);
+        assert_eq!(shard.cfg.ckpt_max_interval_s, 45);
+    }
+}
+
+/// Sends one framed request directly to `127.0.0.1:port` and returns the
+/// decoded response.
+fn raw_request(
+    port: u16,
+    opcode: Opcode,
+    class: Class,
+    key: &[u8],
+    value: &[u8],
+) -> emberkv_proto::ResponseFrame {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(WAIT))
+        .expect("set_read_timeout");
+    let mut out = Vec::new();
+    encode_request(
+        &RequestFrame {
+            opcode,
+            class,
+            req_id: 1,
+            ttl_s: 0,
+            key: key.to_vec(),
+            value: value.to_vec(),
+        },
+        &mut out,
+    );
+    stream.write_all(&out).expect("write request");
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Parsed::Frame { frame, .. } = parse_response(&buf) {
+            return frame;
+        }
+        let n = stream.read(&mut chunk).expect("read response");
+        assert!(n > 0, "connection closed before response");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+// Finding 4: real 8-shard server — a wrong-shard request is refused with
+// ERR_WRONG_SHARD and creates no slot, and keys routed by Client reach the
+// exact right shard.
+#[test]
+fn eight_shard_real_server_refuses_wrong_shard_without_slot_and_routes_client_keys() {
+    const N: u16 = 8;
+    let dir = TestDir::new("s8-real-8-shard-routing");
+    let out = format_run_shards(&dir, "8", &[]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let (sb0, _) = superblocks(&dir);
+    let ram = store_args(dir.path(), u32::from(N) * RAM_SEGS_MIN_SSD)
+        .ram_gb
+        .to_string();
+    let mut server = Server::start_shards(dir.path(), N, &ram, &[]);
+    let mut client = server.ready_client_n(N);
+
+    for id in 0..N {
+        let h = Hello::decode(&raw_hello(server.port + id)).expect("HELLO");
+        assert_eq!((h.shard_id, h.nshards, h.hash_seed), (id, N, sb0.hash_seed));
+    }
+
+    let stat = |c: &mut Client, id: u16, name: &str| {
+        stat_counter(&c.stats(id).expect("STATS"), name).expect("counter")
+    };
+
+    // Discover one key owned by each of the 8 shards for both classes by
+    // probing raw GET across all 8 shard ports.
+    let mut owned_keys: Vec<(Class, u16, Vec<u8>, Vec<u8>)> = Vec::new();
+    for class in [Class::Cache, Class::Durable] {
+        let mut found = [false; N as usize];
+        let mut i = 0u32;
+        while found.iter().any(|&ok| !ok) {
+            let key = format!("r8-{}-{i}", class.code()).into_bytes();
+            i += 1;
+            let mut owner = None;
+            for id in 0..N {
+                let resp = raw_request(server.port + id, Opcode::Get, class, &key, &[]);
+                match resp.status {
+                    Status::NotFound => {
+                        assert!(owner.is_none(), "two shards accepted key {key:?}");
+                        owner = Some(id);
+                    }
+                    Status::ErrWrongShard => {}
+                    other => panic!("unexpected probe status {other:?} on shard {id}"),
+                }
+            }
+            let owner = owner.expect("exactly one shard must own every key");
+            if !found[usize::from(owner)] {
+                found[usize::from(owner)] = true;
+                let val = format!("val-{}-{owner}", class.code()).into_bytes();
+                owned_keys.push((class, owner, key, val));
+            }
+        }
+    }
+
+    // Wrong-shard PUT and DELETE are refused and create no slot on any shard.
+    for &(class, owner, ref key, ref val) in &owned_keys {
+        let wrong = (owner + 1) % N;
+        let put_resp = raw_request(server.port + wrong, Opcode::Put, class, key, val);
+        assert_eq!(
+            put_resp.status,
+            Status::ErrWrongShard,
+            "wrong-shard PUT to shard {wrong} (owner {owner}) must be refused"
+        );
+        let del_resp = raw_request(server.port + wrong, Opcode::Delete, class, key, &[]);
+        assert_eq!(
+            del_resp.status,
+            Status::ErrWrongShard,
+            "wrong-shard DELETE to shard {wrong} (owner {owner}) must be refused"
+        );
+    }
+    for id in 0..N {
+        assert_eq!(
+            stat(&mut client, id, "index_used_slots"),
+            0,
+            "wrong-shard requests must create no slot on shard {id}"
+        );
+        assert_eq!(stat(&mut client, id, "put_cache"), 0);
+        assert_eq!(stat(&mut client, id, "put_durable"), 0);
+    }
+
+    // Client-routed PUT reaches the exact owner shard (verified by per-shard
+    // stats delta and a direct raw GET on that owner shard).
+    for &(class, owner, ref key, ref val) in &owned_keys {
+        let put_stat = match class {
+            Class::Cache => "put_cache",
+            Class::Durable => "put_durable",
+        };
+        let before_puts: [u64; N as usize] =
+            std::array::from_fn(|id| stat(&mut client, id as u16, put_stat));
+        let before_slots: [u64; N as usize] =
+            std::array::from_fn(|id| stat(&mut client, id as u16, "index_used_slots"));
+
+        assert_eq!(client.put(class, key, val, 0).expect("client put"), Ok(()));
+
+        for id in 0..N {
+            let delta = u64::from(id == owner);
+            assert_eq!(
+                stat(&mut client, id, put_stat),
+                before_puts[usize::from(id)] + delta,
+                "client PUT for owner {owner} hit wrong shard {id}"
+            );
+            assert_eq!(
+                stat(&mut client, id, "index_used_slots"),
+                before_slots[usize::from(id)] + delta,
+                "slot count mismatch on shard {id} after PUT for owner {owner}"
+            );
+        }
+
+        let direct = raw_request(server.port + owner, Opcode::Get, class, key, &[]);
+        assert_eq!(direct.status, Status::Ok);
+        assert_eq!(direct.payload, *val);
+        let wrong_get = raw_request(
+            server.port + ((owner + 1) % N),
+            Opcode::Get,
+            class,
+            key,
+            &[],
+        );
+        assert_eq!(wrong_get.status, Status::ErrWrongShard);
+        assert_eq!(
+            client.get(class, key).expect("client get"),
+            Ok(Some(val.clone()))
+        );
+    }
+
+    // Bulk pipelined PUTs and GETs across all 8 shards route with zero
+    // ErrWrongShard and reach every shard.
+    const BULK_CACHE: usize = 400;
+    const BULK_DURABLE: usize = 160;
+    let mut pipe = client.pipeline();
+    for i in 0..BULK_CACHE {
+        pipe.put(
+            Class::Cache,
+            format!("bulk-c-{i}").as_bytes(),
+            format!("vc-{i}").as_bytes(),
+            0,
+        );
+    }
+    for i in 0..BULK_DURABLE {
+        pipe.put(
+            Class::Durable,
+            format!("bulk-d-{i}").as_bytes(),
+            format!("vd-{i}").as_bytes(),
+            0,
+        );
+    }
+    let put_replies = pipe.finish().expect("bulk put pipeline");
+    assert_eq!(put_replies.len(), BULK_CACHE + BULK_DURABLE);
+    assert!(
+        put_replies.iter().all(|r| r.status == Status::Ok),
+        "pipelined PUTs hit unexpected status"
+    );
+
+    let mut pipe = client.pipeline();
+    for i in 0..BULK_CACHE {
+        pipe.get(Class::Cache, format!("bulk-c-{i}").as_bytes());
+    }
+    for i in 0..BULK_DURABLE {
+        pipe.get(Class::Durable, format!("bulk-d-{i}").as_bytes());
+    }
+    let get_replies = pipe.finish().expect("bulk get pipeline");
+    assert_eq!(get_replies.len(), BULK_CACHE + BULK_DURABLE);
+    for (i, reply) in get_replies[..BULK_CACHE].iter().enumerate() {
+        assert_eq!(reply.status, Status::Ok);
+        assert_eq!(reply.payload, format!("vc-{i}").as_bytes());
+    }
+    for (i, reply) in get_replies[BULK_CACHE..].iter().enumerate() {
+        assert_eq!(reply.status, Status::Ok);
+        assert_eq!(reply.payload, format!("vd-{i}").as_bytes());
+    }
+
+    let mut total_cache = 0u64;
+    let mut total_durable = 0u64;
+    for id in 0..N {
+        let pc = stat(&mut client, id, "put_cache");
+        let pd = stat(&mut client, id, "put_durable");
+        assert!(pc > 1, "shard {id} received too few cache keys ({pc})");
+        assert!(pd > 1, "shard {id} received too few durable keys ({pd})");
+        assert!(stat(&mut client, id, "get_cache") > 0);
+        assert!(stat(&mut client, id, "get_durable") > 0);
+        total_cache += pc;
+        total_durable += pd;
+    }
+    assert_eq!(total_cache, u64::from(N) + BULK_CACHE as u64);
+    assert_eq!(total_durable, u64::from(N) + BULK_DURABLE as u64);
+
+    drop(client);
+    let (code, stderr) = server.terminate();
+    assert_eq!(code, Some(0), "8-shard SIGTERM failed: {stderr}");
+    assert!(stderr.trim().is_empty(), "unexpected stderr: {stderr}");
 }

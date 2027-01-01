@@ -99,6 +99,9 @@ Modules in `emberkv-core`. Each module is a file `crates/emberkv-core/src/<name>
 | `recover` | Startup, D0 replay, loading a checkpoint | 3, 4, 6 |
 | `cstream` | Cache stream on the SSD: intake, write, expiry, eviction | 5 |
 | `ckpt` | Checkpoint | 6 |
+| `ckpt_format` | Checkpoint entry encoding and decoding | 6 |
+| `ckpt_load` | Checkpoint chain loader and validation | 6 |
+| `drain` | Clean shutdown drain steps | 6 |
 | `cleaner` | Durable class cleaner | 7 |
 | `sched` | Background task schedule inside `tick` | 2 onward |
 | `stats` | Counters | 2 onward |
@@ -178,6 +181,8 @@ pub struct ShardConfig {
     pub ckpt_d0_bytes: u64,
     pub ckpt_max_interval_s: u32,
     pub ckpt_pages_per_tick: u32,   // default CKPT_PAGES_PER_TICK
+    // Measurement only (stage 5). Default: false:
+    pub no_ttl_classes: bool,
 }
 
 pub trait DiskView {
@@ -534,10 +539,10 @@ No I/O.
 
 ### 9.3 Durable class PUT (stage 3; verification read in stage 4)
 
-1. Check the admission threshold (section 7.2). Hold the lock. Append the record to the D0 tail (section 10); an LSN is assigned only when the append succeeds. If it cannot be appended, return `ERR_FULL` and release the lock.
+1. Check the admission threshold (section 7.2) and that the index has room if no matching slot is in RAM (D-22). Hold the lock. Append the record to the D0 tail (section 10); an LSN is assigned only when the append succeeds. If it cannot be appended, return `ERR_FULL` and release the lock.
 2. Verify: walk the durable class candidates. For a candidate in RAM, compare the key immediately. For a cold candidate, emit `Read` for each one. The result is either "old version at address X" or "no old version".
 3. Wait for both: the commit covering the record's LSN, and the verification finished.
-4. Install: if there is an old version, `replace` its slot with the new address; if not, `insert`. The slot's `freq` is 0. The slot of the old version is certain to still point at the verified address (section 6.3). If the old version is a hot copy, the original at its `home` dies with it, and the `rec_live` of the segment holding the original decreases.
+4. Install: if there is an old version, `replace` its slot with the new address; if not, `insert` (if `insert` returns `IndexFull` here, emit `Fatal` with no reply, D-22). The slot's `freq` is 0. The slot of the old version is certain to still point at the verified address (section 6.3). If the old version is a hot copy, the original at its `home` dies with it, and the `rec_live` of the segment holding the original decreases.
 5. Record the LSN in the installed set (section 12.2; install mark: from stage 6). Return `OK`. Release the lock.
 
 A durable class slot is created only in step 4, that is, after the record has become durable (INV-18).
@@ -881,7 +886,7 @@ Implemented in: stage 2 (network), stage 4 (file).
 
 - One thread and one ring per shard. Ring open flags: `SINGLE_ISSUER` and `DEFER_TASKRUN`; if the kernel does not accept them, reopen without these two flags and log a warning.
 - `Driver::new` and `Driver::run` must be called on the same thread (a constraint of the `SINGLE_ISSUER` flag).
-- Network: each shard listens on port `port_base + shard_id`, with a socket that has `SO_REUSEADDR` (`std::net::TcpListener::bind` sets this flag already). Without that flag, after the server is killed while connections exist, the port is refused for a whole minute. Accept connections, read into the connection's buffer, cut frames with `emberkv-proto`, create `Event::Request`.
+- Network: each shard listens on `127.0.0.1`, port `port_base + shard_id`, with a socket that has `SO_REUSEADDR` (`std::net::TcpListener::bind` sets this flag already). Without that flag, after the server is killed while connections exist, the port is refused for a whole minute. Accept connections, read into the connection's buffer, cut frames with `emberkv-proto`, create `Event::Request`.
 - `HELLO` is answered by this layer from the `Hello` that `emberkv-server` passes in; the core does not take part.
 - Each connection has at most `CONN_PENDING_MAX` unanswered requests. An "unanswered" request of a connection is a request that has been put into the machine and whose last response byte has not been written to the socket. A frame that the driver answers itself (`HELLO`, a frame rejected at the framing layer) also counts as unanswered until the last byte of the response is written (D-23). When the limit is exceeded, stop reading that connection until it drains.
 - Clock: this layer puts the raw clock into `Time` (`CLOCK_MONOTONIC` for `mono_ns`, `CLOCK_REALTIME` for `wall_s`). Clamping by `wall_floor` is done by the core (section 4.1).
@@ -904,9 +909,9 @@ Implemented in: stage 2 (RAM-only, one shard), stage 3 (`format` in the core), s
 
 ```
 emberkv-server format --dir <directory> --shards <n> --shard-gb <g> --max-keys <k per shard> [--force]
-emberkv-server run    --dir <directory> --port <base port> --ram-gb <total RAM for record images> [--pin] [--allow-buffered]
-emberkv-server run    --ram-only --port <base port> --ram-gb <g> --max-keys <k> [--hash-seed <s>]
-emberkv-bench  <subcommand> --host <host, default 127.0.0.1> --port <base port> …
+emberkv-server run    --dir <directory> --port <base port> --ram-gb <total RAM for record images> [--pin] [--allow-buffered] [--wall-scale <k>] [--no-ttl-classes] [--ckpt-d0-mb <n>] [--ckpt-interval-s <n>]
+emberkv-server run    --ram-only --port <base port> --ram-gb <g> --max-keys <k> [--hash-seed <s>] [--wall-scale <k>]
+emberkv-bench  <subcommand> --host <host, default 127.0.0.1> --port <base port> ...
 ```
 
 Creating a store:
@@ -919,18 +924,19 @@ Creating a store:
 
 Running:
 
+- `emberkv-server run` binds to `127.0.0.1` (shard `i` on port `port_base + i`).
 - `emberkv-server run` on files: at startup, reads the superblock of each file with `std::fs` to check the store (correct `store_id`, `nshards`, `shard_id`, `seg_size`, `block`) and to build the `Hello` for each shard, and only then spawns the shard threads.
 - `run` takes an exclusive lock on the file of each shard with `std::fs::File::try_lock` before reading the superblock, and holds the lock until exit. `format --force` must also obtain the lock of the old file before deleting it. If the lock cannot be obtained, retry for at most 5 seconds, and only then report that the store is in use and exit with a code other than 0. The retry is needed because after `kill -9`, the kernel may keep the file a little longer for the in-flight io_uring commands of the old process. A listening port that is still busy is also retried within the same period. Two processes writing the same file would corrupt the store.
 - `--ram-only` runs without files: cache class only, no SSD. It always runs exactly one shard (`nshards = 1`); `--hash-seed` defaults to 0; `nbuckets` is computed from `--max-keys`.
 - `ShardConfig`: section 4.1. `--ram-gb` is converted into a number of 1 MiB segments and then divided evenly among the shards as `ram_segs`. Each shard must receive at least `RAM_SEGS_MIN_SSD` segments (`RAM_SEGS_MIN` with `--ram-only`); if not enough, `run` reports an error.
 - `HELLO` is answered by the control layer (`emberkv-uring`) from the `Hello` that `emberkv-server` passes in; the core does not take part.
 - `Action::Fatal` in the real control layer: `Driver::run` returns `Err` with the reason; `emberkv-server` prints it to stderr and exits with a code other than 0.
-- `SIGINT` and `SIGTERM` set the stop flag; the control layer feeds `Event::Shutdown` into the machine and runs until it receives `Action::Stopped`.
+- `SIGINT` and `SIGTERM` set the stop flag; the control layer feeds `Event::Shutdown` into the machine and runs until it receives `Action::Stopped`. A second `SIGINT` or `SIGTERM` exits immediately with a non-zero code (stage 8).
 
 Two measurement-only flags of `emberkv-server run` (stage 5), used only on a store created specially for the measurement:
 
-- `--wall-scale <k>`: the `wall_s` fed into the core advances `k` times as fast from the moment of startup.
-- `--no-ttl-classes`: every cache record is admitted to C7. Stage 5 adds a field `no_ttl_classes: bool` to `ShardConfig` for this flag; the default is `false`.
+- `--wall-scale <k>`: accepted on both `--dir` and `--ram-only`; the `wall_s` fed into the core advances `k` times as fast from the moment of startup.
+- `--no-ttl-classes`: `--dir` only; every cache record is admitted to C7. Stage 5 adds a field `no_ttl_classes: bool` to `ShardConfig` for this flag; the default is `false`.
 
 Two more flags of `emberkv-server run --dir`, from stage 6 (D-34), for tests and measurements; the defaults do not change:
 

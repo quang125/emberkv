@@ -17,6 +17,10 @@ use emberkv_proto::{
     RequestFrame, ResponseFrame, PROTO_VER,
 };
 
+#[path = "../../emberkv-server/tests/support/ports.rs"]
+mod test_ports;
+use test_ports::bind_consecutive;
+
 /// Deterministic SplitMix64 generator for reproducible random keys.
 struct Rng(u64);
 
@@ -28,31 +32,6 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
-}
-
-fn bind_consecutive(count: u16) -> (Vec<TcpListener>, u16) {
-    for _ in 0..200 {
-        let first = TcpListener::bind("127.0.0.1:0").expect("bind base");
-        let base = first.local_addr().expect("addr").port();
-        if base.checked_add(count - 1).is_none() {
-            continue;
-        }
-        let mut listeners = vec![first];
-        let mut ok = true;
-        for i in 1..count {
-            match TcpListener::bind(("127.0.0.1", base + i)) {
-                Ok(l) => listeners.push(l),
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            return (listeners, base);
-        }
-    }
-    panic!("could not bind {count} consecutive loopback ports");
 }
 
 #[derive(Clone)]
@@ -325,7 +304,11 @@ fn serve_shard(
                                     }
                                 }
                                 Opcode::Put => {
-                                    if matches!(mode, ShardMode::Normal { echo_miss: true }) {
+                                    if matches!(
+                                        mode,
+                                        ShardMode::Normal { echo_miss: true }
+                                            | ShardMode::CloseAfter(_)
+                                    ) {
                                         resp.payload = req.value.clone();
                                     } else if matches!(mode, ShardMode::ReverseBatch { .. }) {
                                         resp.payload = req.key.clone();
@@ -872,6 +855,73 @@ fn pipeline_closed_shard_errors_without_wrong_pairing() {
 }
 
 #[test]
+fn pipeline_second_round_error_leaves_the_healthy_shard_in_step() {
+    const LIMIT: usize = 1024;
+    let seed = 0x4567;
+    let cluster = FakeCluster::start_custom(
+        (0..2).map(|i| HelloSpec::normal(i, 2, seed)).collect(),
+        seed,
+        vec![
+            ShardMode::Normal { echo_miss: true },
+            ShardMode::CloseAfter(LIMIT),
+        ],
+    );
+    let port = cluster.base;
+    let (done, completed) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        let mut client = Client::connect("127.0.0.1", port).unwrap();
+        let keys = [0, 1].map(|shard| find_key_for_shard(seed, Class::Cache, 2, shard));
+        let value = vec![7; VAL_MAX];
+        let mut batch = client.pipeline();
+        for i in 0..=2 * LIMIT {
+            // Large groups on both shards in round one. Both peers echo each
+            // large value as it reads, exercising simultaneous reads and writes.
+            if i < LIMIT {
+                batch.put(Class::Cache, &keys[0], &value, 0);
+                batch.put(Class::Cache, &keys[1], &value, 0);
+            } else {
+                batch.get(Class::Cache, &keys[0]);
+                batch.get(Class::Cache, &keys[1]);
+            }
+        }
+        let mut seen = Vec::new();
+        let err = batch.finish_with(|pos| seen.push(pos)).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+        ));
+        seen.sort_unstable();
+        let expected: Vec<_> = (0..2 * LIMIT)
+            .chain((2 * LIMIT..4 * LIMIT).step_by(2))
+            .collect();
+        assert_eq!(
+            seen, expected,
+            "both first groups and the healthy second group"
+        );
+        assert_eq!(
+            client.get(Class::Cache, &keys[0]).unwrap(),
+            Ok(Some(keys[0].clone()))
+        );
+        assert_eq!(
+            client.get(Class::Cache, &keys[1]).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        done.send(()).unwrap();
+    });
+    completed
+        .recv_timeout(Duration::from_secs(20))
+        .expect("pipeline did not finish both rounds");
+    worker.join().unwrap();
+    assert_eq!(
+        cluster.shards[0].routed_count.load(Ordering::SeqCst),
+        2 * LIMIT + 1
+    );
+    assert_eq!(cluster.shards[1].routed_count.load(Ordering::SeqCst), LIMIT);
+}
+
+#[test]
 fn pipeline_broken_shard_refuses_batch_without_touching_healthy_shards() {
     let seed = 0x6666;
     let modes = vec![
@@ -948,4 +998,78 @@ fn fake_cluster_drop_unblocks_blocked_worker() {
         .expect("FakeCluster::drop hung while worker was blocked writing");
     dropper.join().expect("dropper joined");
     drop(s);
+}
+
+/// A shard of two that answers `HELLO` at once and every other request only
+/// after `gate` has let it through.
+fn gated_shard(
+    listener: TcpListener,
+    shard_id: u16,
+    arrived: std::sync::mpsc::Sender<()>,
+    gate: Option<std::sync::mpsc::Receiver<()>>,
+) {
+    std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().expect("accept");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            while let Parsed::Frame { frame, consumed } = parse_request(&buf) {
+                buf.drain(..consumed);
+                let req = frame.expect("well-formed request");
+                let mut resp = ResponseFrame {
+                    status: Status::NotFound,
+                    req_id: req.req_id,
+                    payload: Vec::new(),
+                };
+                if req.opcode == Opcode::Hello {
+                    resp.status = Status::Ok;
+                    resp.payload = HelloSpec::normal(shard_id, 2, 0x77).payload();
+                } else {
+                    let _ = arrived.send(());
+                    if let Some(gate) = &gate {
+                        gate.recv_timeout(Duration::from_secs(15))
+                            .expect("shard 1 must receive its request before shard 0 replies");
+                    }
+                }
+                let mut out = Vec::new();
+                encode_response(&resp, &mut out);
+                if s.write_all(&out).is_err() {
+                    return;
+                }
+            }
+            match s.read(&mut chunk) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    });
+}
+
+#[test]
+fn pipeline_writes_every_shard_before_reading_and_reports_each_reply() {
+    let (mut listeners, base) = bind_consecutive(2);
+    let (arrived_0, _keep) = std::sync::mpsc::channel();
+    let (arrived_1, got_1) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let one = listeners.pop().expect("shard 1");
+    let zero = listeners.pop().expect("shard 0");
+    // Shard 0, read first, answers only once shard 1 has its request.
+    gated_shard(zero, 0, arrived_0, Some(gate));
+    gated_shard(one, 1, arrived_1, None);
+    std::thread::spawn(move || {
+        if got_1.recv().is_ok() {
+            let _ = release.send(());
+        }
+    });
+    let mut client = Client::connect("127.0.0.1", base).expect("connect");
+    let k0 = find_key_for_shard(0x77, Class::Cache, 2, 0);
+    let k1 = find_key_for_shard(0x77, Class::Cache, 2, 1);
+
+    let mut p = client.pipeline();
+    p.get(Class::Cache, &k1);
+    p.get(Class::Cache, &k0);
+    let mut read = Vec::new();
+    let replies = p.finish_with(|i| read.push(i)).expect("finish");
+    assert_eq!(replies.len(), 2);
+    assert_eq!(read, [1, 0], "positions in the order read: shard 0 first");
 }
