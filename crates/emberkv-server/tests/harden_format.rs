@@ -2,8 +2,11 @@
 //! than the records of its SSD. Real files and the real binary. A server is
 //! only ever stopped through the `Child` handle the test got.
 
+#[path = "support/ports.rs"]
+mod test_ports;
+use test_ports::bind_consecutive;
+
 use std::fs;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
@@ -73,10 +76,7 @@ struct Server {
 impl Server {
     fn start(dir: &Path) -> Server {
         let lock = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
-        let port = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("a free port")
-            .port();
+        let port = bind_consecutive(1).1;
         let child = Command::new(SERVER)
             .args(["run", "--ram-gb", "0.0625", "--allow-buffered", "--port"])
             .arg(port.to_string())

@@ -1,17 +1,23 @@
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 
+/// Ports to choose from. Linux gives outgoing connections ports from 32768 on,
+/// so none of them can take one of these between the moment a test lets go of
+/// it and the moment its server listens.
+const FIRST: u16 = 20_000;
+const COUNT: u16 = 12_000;
+
 /// Binds a contiguous loopback range, keeping it reserved in the returned listeners.
 pub fn bind_consecutive(count: u16) -> (Vec<TcpListener>, u16) {
-    assert!(count > 0);
+    assert!(count > 0 && count <= COUNT);
     for _ in 0..500 {
-        let first = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral port");
-        let base = first.local_addr().expect("listener address").port();
-        let Some(last) = base.checked_add(count - 1) else {
-            continue;
-        };
-        let listeners = std::iter::once(Ok(first))
-            .chain((base..last).map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1))))
+        // A random start keeps test processes that run at once apart.
+        let random = RandomState::new().build_hasher().finish();
+        let base = FIRST + (random % u64::from(COUNT - count + 1)) as u16;
+        let listeners = (base..base + count)
+            .map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)))
             .collect::<io::Result<Vec<_>>>();
         match listeners {
             Ok(listeners) => return (listeners, base),
