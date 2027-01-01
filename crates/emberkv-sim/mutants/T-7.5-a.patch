@@ -1,0 +1,15 @@
+# scenario: cleaner
+# seeds: 2000
+# expect: INV-12, INV-7, INV-1
+diff --git a/crates/emberkv-core/src/cleaner.rs b/crates/emberkv-core/src/cleaner.rs
+index 83c5897..04ebafe 100644
+--- a/crates/emberkv-core/src/cleaner.rs
++++ b/crates/emberkv-core/src/cleaner.rs
+@@ -866,6 +866,7 @@ impl Shard {
+             debug_assert!(dropped, "a swept D0 segment is durable");
+         }
+         if self.segs.mark_pending_free(seg) {
++            self.segs.free_pending(seg);
+             self.stats.clean_segs += 1;
+             self.cleaner.again = true;
+         }

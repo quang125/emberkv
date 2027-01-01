@@ -380,6 +380,7 @@ pub enum SegImage { Mutable(AlignedBuf), Frozen(Rc<AlignedBuf>) }
 - Read the table from top to bottom: each row adds a right over the row above it. A write stream is given a segment when the number of free segments is greater than its level: CKPT greater than 0; D1, D2 greater than `RESERVE_CKPT`; D0 greater than `RESERVE_CLEAN`; the C streams greater than `RESERVE_CACHE`.
 - When comparing with `RESERVE_CLEAN`, `RESERVE_DELETE`, `RESERVE_PUT`, `RESERVE_CACHE` and `LOW_WATER`, the number of free segments is increased by the number of segments the running checkpoint has taken. Those segments are made up for when the checkpoint takes effect and the old checkpoint is returned, so a running checkpoint does not wrongly make durable commands get `ERR_FULL`.
 - Whether to accept a durable command is decided when the command starts to run (right when it arrives, or when it is taken from the queue of a lock), before the record is appended and before an LSN is assigned: a durable PUT that starts when the number of free segments is not greater than `RESERVE_PUT` gets `ERR_FULL`; a durable DELETE that starts when the number of free segments is not greater than `RESERVE_DELETE` gets `ERR_FULL`.
+- The D0 replay segment of the checkpoint in effect occupies space even if it is sealed and holds garbage. It does not count as free for `ERR_FULL`. A `PendingFree` segment counts as free only once the checkpoint that returns it takes effect. The adjustment for segments held by the running checkpoint still applies.
 - D0 needs to be given a segment only when the number of free segments is greater than `RESERVE_CLEAN`; with the two thresholds above, that is always true. If a segment still cannot be given, the command gets `ERR_FULL`.
 - If the C stream cannot be given a segment, the record being admitted is dropped (`ram_drop_no_space`); no command has to wait.
 - While durable commands are getting `ERR_FULL`, reclamation still runs under exactly the conditions in sections 11.3, 12.1 and 14.1. There is no separate reclamation mode for this situation.
@@ -415,7 +416,7 @@ Reclaiming a closed segment (expiring or evicting a cache segment, sweeping a du
 3. The walk met at least one invalid region: before moving the segment to `PendingFree`, the cleaner scans the index and the hot copies to find every slot and every `home` that still points into this segment. No reference remains: the segment is clean and goes to `PendingFree`.
 4. References remain: rescue each record at the exact address in the slot or in `home`. Check the record at that address under `formats.md` section 6; if valid, copy it away and fix the slot or `home` as in step 6 of section 14.3. A reference that belongs to a lock that is held waits for the lock to be released (section 6.3).
 5. A reference points at an invalid record: read the segment again exactly once and check again. If it is still invalid, **quarantine** the segment: it keeps state `Sealed` with `bad = true` and is never chosen for sweeping again; records already copied keep their result; slots that still point into it are left unchanged; `clean_quarantined` and `err_corrupt` increase.
-6. The `ReadDone` of the segment read still carries an error after the second read: do not sweep the segment in this pass; `err_read` increases.
+6. If the segment `ReadDone` still carries an error after the second read, stop the sweep and skip the segment as described in section 14.2.
 
 `bad` is not in the checkpoint. After a reopen, a quarantined segment has `bad = false` (section 13.5) and will be quarantined again if the cleaner meets exactly the same error.
 
@@ -529,7 +530,7 @@ Expiry: the `expire_at` of a PUT is computed from the store time at which the re
 
 A rejected PUT leaves no trace (D-22), so everything that can reject it runs before any state changes.
 
-1. Read only: find the old slot of the key itself among the candidates; see whether the open `RAM_NEW` segment, or a free RAM segment, has enough room for the record. If not, look for a segment that urgent eviction (section 8.1) would release; if there is none, return `ERR_FULL`.
+1. Read only: find the old slot of the key itself among the candidates; on a file-backed store, if the key has no slot yet and inserting it would place a slot in an overflow bucket that raises `N` (section 7.2, computed conservatively with all `ssd_segs` in use) so that free segments would not exceed `RESERVE_CKPT` or counted free segments would not exceed `RESERVE_CACHE`, return `ERR_FULL`; see whether the open `RAM_NEW` segment, or a free RAM segment, has enough room for the record. If not, look for a segment that urgent eviction (section 8.1) would release; if there is none, return `ERR_FULL`.
 2. If the key has no slot yet, insert a slot with a placeholder address (an address at which no record starts). `IndexFull`: return `ERR_FULL`.
 3. Run urgent eviction if step 1 needs it. Append the record to the open `RAM_NEW` segment. If it is full, close it, put it in the new region's queue, and open a new segment.
 4. Walk the candidates by the table in 6.2. The old slot of the key itself (if found in RAM) is replaced by the new address. Every cold cache slot with the same tag is removed. The placeholder slot receives the new address. If urgent eviction has just removed the old slot of the key itself, insert the new slot; that removal has left room in the chain. Set the slot's `freq` according to section 8.2 (0, or 1 on a filter hit).
@@ -681,6 +682,7 @@ A checkpoint is triggered when one of the following four conditions holds:
 - The divisions in condition 4 are integer divisions. "The cleaner cannot make progress" means that in its latest attempt (step 5 of section 15) it could not choose any segment to sweep (sections 14.1, 14.2), or had to stop in the middle of a segment because the target stream could not be given a segment. "Not yet eligible only because of `last_lsn`" means that the segment meets every other condition in section 14.2.
 - Rows b and c require a minimum number of `PendingFree` segments, because each checkpoint rewrites the whole index (D-12). Running a checkpoint just to return one or two segments multiplies the amount written several times. Row a is needed for when both classes are running: evicting cache segments keeps the free count around `LOW_WATER`, so rows b and c do not hold, while `PendingFree` keeps accumulating.
 - If there are only cache class commands, there is no periodic checkpoint.
+- Conditions 1 and 2 defer while `ssd_free <= RESERVE_CKPT`, `p = 0`, and D1 or D2 took a segment that the checkpoint in effect does not have, so a periodic checkpoint plus crash does not seal the last segment above `RESERVE_CKPT` before the sweep finishes.
 - `Shutdown` arriving while a periodic checkpoint is running: let it finish, and only then run the clean shutdown checkpoint.
 
 ### 12.2 Install mark
@@ -698,12 +700,12 @@ A checkpoint runs spread over many `tick`s. While it runs, the cleaner rests.
 
 1. Wait for D1 and D2 to finish writing and fsyncing every byte appended to them (from stage 7). The `Sync` of this step is emitted only when every `WriteDone` of D1 and D2 has returned.
 2. Record `ckpt_lsn = install_mark`. Record the replay point: the address of the smallest element in the table of uninstalled LSNs (section 12.2), that is, the record whose LSN equals `ckpt_lsn + 1`. If the table is empty, the replay point is the D0 tail: the `fill` of the open D0 segment; or offset 64 of the `Reserved` segment that will receive the next record when `fill` equals `SEG_SIZE` or when D0 has no open segment (section 10.1). Record `replay_chain_seq`: the `chain_seq` of the segment that holds the replay point.
-3. Record the list of segments that are `PendingFree` at this moment. Call it the returned set.
+3. Use the list of segments that were `PendingFree` when this checkpoint began, before waiting for copies in step 1. Call it the returned set. A segment that becomes `PendingFree` during the checkpoint waits for a later checkpoint.
 4. Copy the index by main page, in increasing page number, at most `ckpt_pages_per_tick` main pages per `tick`. A main page together with all the overflow slots of the 64 bucket chains belonging to that page is copied in one uninterrupted step (within one `tick`), with `export_page`. Apply the three slot writing rules of `formats.md` section 9.2 to both main slots and overflow slots, then append the type 1 entry and the type 2 entries of the page to the CKPT buffer.
 5. Append the segment table chunks (each chunk at most `CKPT_SEGTAB_MAX` entries), the state entry, the end entry.
 6. Each CKPT segment is written by exactly one `Write` covering `[0, min(SEG_SIZE, round_up(fill + 16, BLOCK)))` from a zeroed image: when it is full, or after step 5 for the last segment. `Sync` is emitted only when every `WriteDone` of the CKPT segments has returned.
 7. When `SyncDone` returns: write a new superblock pointing at this checkpoint, with `clean = 0` (or 1 if shutting down cleanly). `Sync` is emitted only when the `WriteDone` of the superblock has returned.
-8. When `SyncDone` returns: the checkpoint takes effect. The CKPT segments of the previous checkpoint and every segment in the returned set go back to `Free`, with `Trim` (section 7.3).
+8. When `SyncDone` returns: write the same superblock again with `sb_seq` increased by 1, so that it goes to the other copy, and `Sync` it in the same way (D-38, for the human to confirm). When that `SyncDone` returns: both copies name the new checkpoint and it takes effect. The CKPT segments of the previous checkpoint and every segment in the returned set go back to `Free`, with `Trim` (section 7.3).
 
 In a periodic checkpoint, `has_cache = 0`. In a clean shutdown checkpoint, `has_cache = 1`.
 
@@ -720,13 +722,14 @@ pub fn import_page(&mut self, page: u32, primary: &[u64; 512], overflow: &[u64])
 - Step 5, state entry: `next_lsn` and `next_seg_seq` are taken when this entry is written; `epoch` is the epoch of the run; `wall_floor` is the current value.
 - Step 6: CKPT segments are linked through `next_seg`, with `chain_seq` 1, 2, 3… within one checkpoint. The next segment is reserved (`Reserved`) before the current segment is written, so that `next_seg` in its header is already correct when written. There is only one buffer that builds a CKPT segment (section 8.1): when it is full it is written, and page copying pauses until the `WriteDone` of that write returns. The `+ 16` part of the write range guarantees that the 16 bytes of 0 right after the last entry of the segment lie inside the written range (the read rule in `formats.md` section 9.1).
 - Step 7: the new superblock carries `sb_seq` increased by 1, `ckpt_first_seg`, `ckpt_lsn`, the current `epoch` and `wall_floor`.
+- Step 8 (D-38): the second write differs from the first in `sb_seq` only. Both numbers must fit before step 7 writes anything. Until the second `SyncDone`, `ckpt_lsn`, the replay segment the cleaner leaves alone and the segment lists are those of the previous checkpoint, and nothing is released. Each write leaves the other copy durable, valid and with the largest `sb_seq` (INV-19).
 - Cancel: if a CKPT segment cannot be given, the checkpoint is cancelled. `ckpt_aborted` increases, the CKPT segments already taken for it go back to `Free` (with `Trim`, per section 7.3), the store keeps running with the old checkpoint and the superblock is unchanged. The next attempt starts on a later `tick`, when a condition in section 12.1 still holds. After a cancel, a periodic checkpoint starts again only when more segments are free than the cancelled one left, or at least `N`; without this, a full store would cancel in every `tick`. For the checkpoint of a clean shutdown see section 13.3 (D-31).
 
 This checkpoint is "fuzzy": the pages are copied at different moments while write commands keep running. It is still correct for two reasons. One, every bucket chain is copied after step 2 and each chain is copied whole in one step, so every chain is consistent and already contains the effect of every LSN not greater than `ckpt_lsn`; each key belongs to exactly one chain. Two, recovery replays **every** record with an LSN greater than `ckpt_lsn` in order, and reapplying a sequence of writes in order always brings each key to its correct final state, whether or not the chain already contained part of those commands.
 
 ### 12.4 Why a durable segment must wait before it is returned
 
-The index in the latest durable checkpoint may still point into a durable segment in which every record has since died. If a crash happens, recovery loads that checkpoint and then replays D0, and during the replay it must read those same old records to compare keys. So a durable segment can be reused only after a durable checkpoint that began after the segment went to `PendingFree` (INV-12).
+The index in the latest durable checkpoint may still point into a durable segment in which every record has since died. If a crash happens, recovery loads that checkpoint and then replays D0, and during the replay it must read those same old records to compare keys. So a durable segment can be reused only after a durable checkpoint that began after the segment went to `PendingFree` (INV-12). Durable here means that both superblock copies name it (D-38): recovery falls back to the older copy when the newer one is damaged, so no copy may name an earlier checkpoint once a segment has been released.
 
 A cache segment does not need to wait: after a crash every cache class slot is dropped. The CKPT segment of the previous checkpoint does not need to wait any longer either: it goes to `Free` as soon as the new checkpoint takes effect (step 8).
 
@@ -743,7 +746,7 @@ Implemented in: stage 3 (no checkpoint), stage 4 (verification reads during repl
 
 - Every read at startup follows the rule of one reread in section 18.
 - `wall_floor` at open is the larger of the `wall_floor` of the chosen superblock and that of the state entry (section 4.1).
-- Epoch: the epoch of the new run equals `max(epoch in the chosen superblock, largest epoch met during replay) + 1`. It is written into the last superblock of the open process and fsynced before `Ready`. Every record of this run carries that epoch (section 10.1).
+- Epoch: the epoch of the new run equals `max(epoch in the chosen superblock, largest epoch met during replay) + 1`. It is written into the last superblock of the open process, in both copies (D-38), and fsynced before `Ready`. Every record of this run carries that epoch (section 10.1).
 
 ### 13.2 Crash recovery
 
@@ -760,7 +763,7 @@ Implemented in: stage 3 (no checkpoint), stage 4 (verification reads during repl
    - After a crash, the blocks from the D0 tail onward may be written again. INV-10 is checked within each run.
 6. Rebuild the segment table per section 13.5.
 7. `next_lsn` equals the LSN of the last accepted record plus 1, and `install_mark` equals that LSN (install mark: from stage 6). If no record was accepted: `next_lsn = ckpt_lsn + 1` and `install_mark = ckpt_lsn`. `next_seg_seq` is the larger of `next_seg_seq` in the state entry (or 1) and the largest `seg_seq` met in all segment headers read, plus 1.
-8. When every accepted record has been installed: write a superblock with `sb_seq` increased by 1, `clean = 0`, the new `epoch` (section 13.1) and the current `wall_floor`. `Sync` is emitted only when the `WriteDone` of the superblock has returned. Only after `SyncDone` does the shard go to `Ready`.
+8. When every accepted record has been installed: write a superblock with `sb_seq` increased by 1, `clean = 0`, the new `epoch` (section 13.1) and the current `wall_floor`. `Sync` is emitted only when the `WriteDone` of the superblock has returned. After that `SyncDone`, write the same superblock again with `sb_seq` increased by 1, over the other copy, and `Sync` it (D-38, for the human to confirm). Only after the second `SyncDone` does the shard go to `Ready` and `Trim`.
 
 Reapplying a record that is already in the index is harmless: if the slot already points at that address, nothing changes. Recovery writes nothing before step 8, so a crash during recovery followed by another recovery gives the same result.
 
@@ -780,7 +783,7 @@ Images during replay: the read buffer of the replay does not count toward `ram_s
 2. Do a last commit. If a periodic checkpoint is running, wait for it to finish.
 3. Write every open buffer of the C streams to the SSD, including segments that are not full: one `Write` per buffer covering `[0, round_up(fill, BLOCK))`. Wait for every `WriteDone` of the C streams before going to step 5. From this step on, evicting from RAM admits no more records to the C streams, and expiry and eviction of cache segments no longer run.
 4. A cache record that is only in RAM is dropped. The slot writing rule of the checkpoint takes care of this.
-5. Run the checkpoint with `has_cache = 1` and `clean = 1`. If it is cancelled for lack of a segment, `ckpt_aborted` increases and the shard goes on to step 6: the superblock is unchanged (`clean = 0`), so the next open is a crash recovery with complete durable data and an empty cache class (D-31).
+5. Run the checkpoint with `has_cache = 1` and `clean = 1`. If it is cancelled for lack of a segment, or skipped because `ssd_free <= RESERVE_CKPT` with `PendingFree = 0` and a D1 or D2 segment that the checkpoint in effect does not have (which would leave no free segment above `RESERVE_CKPT` on reopen), `ckpt_aborted` increases and the shard goes on to step 6: the superblock is unchanged (`clean = 0`), so the next open is a crash recovery with complete durable data and an empty cache class (D-31).
 6. Emit `Stopped`.
 
 - `Shutdown` arriving while the shard is `Booting`: it is remembered, and the shard moves to `Draining` as soon as it reaches `Ready`.
@@ -796,7 +799,7 @@ A crash can leave this warm-start disk state after the clean superblock reaches 
 
 1. Use the index in the checkpoint as it is. Do not remove cache class slots. The segment table is rebuilt per section 13.5.
 2. Read the D0 segment that holds the replay point to build the image of the open segment. Replay nothing: after a clean shutdown, the replay point coincides with the D0 tail, and the tail is set as in the case "no record was accepted" in section 13.2 step 5, including setting to 0 the part of the image from the tail onward and checking the part of the image before the replay point. If a record is accepted under `formats.md` section 7.6, at the replay point or at offset 64 of `next_seg`, then this superblock is not the latest: the shard abandons the warm path and takes the crash recovery path (section 13.2).
-3. Write a superblock with `clean = 0` and the new `epoch` (section 13.1), then fsync it **before** moving to `Ready` (INV-20). This way a later crash is not mistaken for a clean shutdown.
+3. Write a superblock with `clean = 0` and the new `epoch` (section 13.1) to both copies, one after the other as in section 13.2 step 8, and fsync them **before** moving to `Ready` (INV-20). This way a later crash is not mistaken for a clean shutdown.
 
 ### 13.5 Rebuilding the segment table
 
@@ -811,6 +814,7 @@ When the store is opened, the state of each SSD segment is rebuilt in the follow
 Details:
 
 - `rec_live` of every SSD segment is counted again from the slots of the index at the end of the replay; the value in the table is not used.
+- A `PendingFree` entry restored under item 3 stays `PendingFree` only if the rebuilt index has no slot pointing into it. If a slot still points into it, the segment is `Sealed` and must be swept again before a checkpoint can return it.
 - Item 2, when the segment holding the tail has no valid header yet: it is `Reserved` for D0, has no image and has no reserved segment yet (section 13.2 step 5).
 - Item 3, "located before the replay segment": a D0 segment in the table with a `seg_seq` smaller than the `seg_seq` of the replay segment. The `seg_seq` of the replay segment is taken from its entry in the table when that entry is not `Reserved`, never from its header: a later run may have opened it anew with a larger number. Otherwise every D0 segment opened in the table lies before it. Another D0 entry in the table that the chain does not reach falls under item 5.
 - A segment that goes to `Free` under item 4 also gets `Trim`, merged together with item 5.
@@ -832,19 +836,21 @@ The cleaner starts sweeping a segment when no checkpoint is running, and one of 
 
 - `PendingFree` segments are counted in condition 1 because the next checkpoint will return them. If they were not counted, the free count would not rise during sweeping, and the cleaner would keep copying until the margin is used up, and then durable PUT would get `ERR_FULL`.
 - Condition 2 is needed because evicting cache segments gives space back at once, so when both classes run, the free count is kept around `LOW_WATER` and condition 1 rarely holds. Without condition 2, the garbage of the durable class would grow until the cache's space on the SSD runs out.
-- The garbage of the durable class is `(T − L) / T`, where `T` and `L` are the sum of `rec_total` and the sum of `rec_live` over every D0, D1, D2 segment in state `Sealed` with `bad = false`. `SegTab` keeps these two sums ready and updates them when a segment changes state or `rec_live` changes; it does not scan the segment table on every `tick`.
+- The garbage of the durable class is `(T - L) / T`, where `T` and `L` are the sum of `rec_total` and the sum of `rec_live` over every D0, D1, D2 segment in state `Sealed` with `bad = false`. Condition 2 also triggers when the byte-space garbage `(C - B) / C` over those same segments exceeds `DURABLE_GARBAGE_PCT` percent, where `C` sums `SEG_SIZE` and `B` sums `eff_fill * min(rec_live, rec_total) / rec_total` (counting unused tails past `SEG_SIZE - 4 * BLOCK` as garbage, with `eff_fill = SEG_SIZE` for segments within `4 * BLOCK` of `SEG_SIZE`). `SegTab` keeps both pairs of sums ready and updates them when a segment changes state or `rec_live` changes; it does not scan the segment table on every `tick`.
 - The two conditions are examined only when choosing a segment. A segment that has started is swept to the end. If a checkpoint starts midway, the cleaner rests at the position it is walking and continues when the checkpoint finishes or is cancelled.
 
-The cleaner does not start sweeping a segment when the space remaining at the target (the open segment of the target stream plus the number of segments D1, D2 can still be given under section 7.2) is smaller than its estimated live amount.
+The cleaner does not start sweeping a segment when the space remaining at the target (the open segment of the target stream plus the number of segments D1, D2 can still be given under section 7.2) is smaller than its estimated live amount. When the highest-scoring candidate does not fit its target, the cleaner considers the remaining eligible candidates that do fit.
 
 - The estimated live amount of a segment is `fill × rec_live / rec_total` bytes.
 - The space remaining at the target, in bytes: the unused part of the open segment of the target stream, plus `SEG_SIZE` for each segment that D1, D2 can still be given (the free count minus `RESERVE_CKPT`, when that difference is positive).
 
 ### 14.2 Choosing a segment
 
-Candidates: D0, D1, D2 segments in state `Sealed`, with `bad = false`, with `last_lsn <= ckpt_lsn` of the latest durable checkpoint. The LSN condition guarantees that every delete record in the segment has ceased to matter, and that every record of the segment has passed the install step.
+Candidates: D0, D1, D2 segments in state `Sealed`, with `bad = false`, with `last_lsn <= ckpt_lsn` of the latest durable checkpoint, and not the segment that holds the replay point of that checkpoint. The LSN condition guarantees that every delete record in the segment has ceased to matter, and that every record of the segment has passed the install step. It does not exclude the replay segment: one sealed without a new record after the checkpoint has `last_lsn = ckpt_lsn`, and it must stay in the D0 chain (INV-11). After an opening, the replay segment of that opening counts until the next checkpoint takes effect.
 
-Score: `(1 - u) * age / u`, with `u = rec_live / rec_total` and age being the current `seg_seq` minus the `seg_seq` of the segment. If `u = 0` (or `rec_total = 0`) the score is infinite. A segment with `u = 1` (score 0) is never chosen. Choose the highest score; on a tie, choose the smaller `seg_id`.
+Score: `(1 - u) * age / u`, where age is the current `seg_seq` minus the `seg_seq` of the segment. For a full segment (`fill > SEG_SIZE - 4 * BLOCK`, larger than a maximum-size record plus one block of alignment padding), `u = rec_live / rec_total`, so a full segment with `rec_live >= rec_total` (`u = 1`, score 0) is never chosen. For a partially filled segment (`fill <= SEG_SIZE - 4 * BLOCK`), unused tail bytes count as garbage: `u = (fill * min(rec_live, rec_total)) / (SEG_SIZE * rec_total)`, so nearly empty all-live segments can be merged. To avoid self-copying a lone all-live partially filled D2 segment for no gain, such a D2 segment is eligible only when D2 has an open segment or at least one other eligible D1 or D2 candidate can merge into D2 with it. If `rec_live = 0` or `rec_total = 0` (`u = 0`) the score is infinite. Choose the highest score; on a tie, choose the smaller `seg_id`.
+
+If the segment read still fails after one reread, the cleaner counts one `err_read` and skips that segment in selection until the next checkpoint takes effect, which gives it one more try. It keeps the segment `Sealed` and leaves its data and remaining slots alone. Any records already copied keep their new locations. Other eligible segments can still be swept.
 
 ### 14.3 Sweeping one segment
 
@@ -856,7 +862,7 @@ Score: `(1 - u) * age / u`, with `u = rec_live / rec_total` and age being the cu
 6. Any other live record: append a copy to the colder stream (D0 to D1, D1 to D2, D2 stays in D2), keeping `lsn`, `expire_at`, `flags`, `epoch` unchanged. Then either `replace` the slot with the new address, with `span` computed for the new position, or fix the `home` field in the RAM image of the hot copy.
 7. End of the segment, and every record skipped because of a lock has been handled: if the walk met no invalid region, move the segment to `PendingFree`. If it did, continue under section 7.4 (sweep the references, rescue records, and quarantine only when a reference points at an invalid record).
 
-If the target stream cannot be given a segment midway: the cleaner stops at that record and tries again on a later `tick`. The segment being swept is still `Sealed`.
+If the target stream cannot be given a segment midway: the cleaner records the segment as stalled on lack of room and checks whether another eligible sealed segment can be swept with the space available (for example one with `rec_live = 0`, which needs no destination space, or one targeting the other copy stream). If so, it sets the stuck sweep aside (dropping its read buffer, leaving the segment `Sealed`, and keeping records already copied at their new places) and starts sweeping the other segment; the segment set aside becomes eligible again once free space improves, records in it die, or a checkpoint takes effect. If no other segment can move, the cleaner pauses the sweep in place without emitting `WakeAt`, leaving the segment `Sealed` and counting as unable to make progress for row d of section 12.1; it resumes or yields on a later `tick` once space, live counts, or time change.
 
 A durable segment leaves state `Sealed` only through this procedure. Never rely on `rec_live` to return a segment (INV-12).
 

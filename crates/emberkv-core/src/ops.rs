@@ -676,6 +676,7 @@ impl Shard {
             bad_seen,
             arrived,
         });
+        self.holders.insert(lock, op);
         self.issue_get_read(op, first, out);
     }
 
@@ -753,6 +754,7 @@ impl Shard {
         };
         let (probe, cur, reread) = (*probe, *cur, *reread);
         let durable = probe.class == Class::Durable;
+        self.expect_slot(probe, cur, "a GET read came back");
         // The lock keeps the slot of `cur` in place (INV-24).
         let Some(slot) = self
             .index
@@ -908,6 +910,13 @@ impl Shard {
             .candidates(probe)
             .iter()
             .any(|s| matches!(self.candidate(s, Class::Cache, key), Candidate::Same { .. }));
+        // On a file-backed store, a new RAM-only cache slot in an overflow
+        // bucket counts toward checkpoint size N (formats.md section 9.2) and
+        // must not raise reserves into space needed by durable commands or
+        // checkpoints.
+        if !overwrite && self.cache_overflow_exceeds_reserve(probe) {
+            return Response::ErrFull;
+        }
         // Step 1, the space. No room: emergency eviction (section 8.1) frees a
         // segment, but it changes the shard, so for now only the segment it
         // would free is found, read only. None: the write is refused.
@@ -1015,6 +1024,26 @@ impl Shard {
         }
         self.stats.delete_cache += 1;
         Response::Ok
+    }
+
+    /// True when inserting a new cache slot for `probe` would push the
+    /// checkpoint size `N` up into SSD reserves needed by durable commands,
+    /// the cleaner, or checkpoints (`docs/architecture.md` sections 7.2, 9.2).
+    fn cache_overflow_exceeds_reserve(&mut self, probe: Probe) -> bool {
+        if self.segs.ssd_segs() == 0 || !self.index.would_grow_overflow(probe) {
+            return false;
+        }
+        self.note_index_size();
+        let now = self.segs.ckpt_segs_needed();
+        let next = self
+            .segs
+            .ckpt_segs_max_for_overflow(self.index.overflow_slots().saturating_add(1));
+        if next <= now {
+            return false;
+        }
+        let reserve_ckpt = SegTab::reserve_ckpt_for_segs(next);
+        let reserve_cache = SegTab::reserve_cache_for_segs(next);
+        self.segs.ssd_free() <= reserve_ckpt || self.segs.ssd_free_counted() <= reserve_cache
     }
 
     /// Starts a durable PUT or DELETE (`docs/architecture.md` sections 9.3 and
@@ -1134,6 +1163,8 @@ impl Shard {
             arrived,
         }));
         self.committing.push_back((started.lsn, id));
+        let lock = self.probe_lock(started.probe);
+        self.holders.insert(lock, id);
         self.submit_verify(id, &started.reads, out);
     }
 
@@ -1283,6 +1314,9 @@ impl Shard {
                 (false, true)
             }
         };
+        // Before the address is saved, and before the write may end in this
+        // call.
+        self.expect_slot(probe, addr, "a verify read came back");
         let Some(Verify::Pending {
             waiting,
             found,
@@ -1490,11 +1524,41 @@ impl Shard {
         hot_home(&self.segs, addr)
     }
 
+    /// The key lock that covers `probe`.
+    pub(crate) fn probe_lock(&self, probe: Probe) -> u64 {
+        let bucket = KeyHash(u64::from(probe.hm) << u16::BITS).bucket(self.cfg.nbuckets);
+        lock_key(bucket, probe.tag, probe.class)
+    }
+
+    /// INV-24, where an operation relies on an address it saved: a slot that
+    /// should be there is not.
+    fn note_missing(&self, probe: Probe, addr: Addr, what: &str) {
+        let _ = self.lock_violation.set(format!(
+            "INV-24: missing slot at {addr:?} for key lock {:#x}: {what}",
+            self.probe_lock(probe)
+        ));
+    }
+
+    /// INV-24: `addr` is about to be used or saved by the holder of the lock of
+    /// `probe`, so the index must still have it.
+    fn expect_slot(&self, probe: Probe, addr: Addr, what: &str) {
+        if !self
+            .index
+            .candidates(probe)
+            .iter()
+            .any(|s| s.addr() == addr)
+        {
+            self.note_missing(probe, addr, what);
+        }
+    }
+
     /// Removes the slot and accounts for the record and its original.
     pub(crate) fn unlink(&mut self, probe: Probe, addr: Addr) {
         let home = self.home_of(addr);
         if self.index.remove(probe, addr) {
             self.debit_record(addr, home);
+        } else {
+            self.note_missing(probe, addr, "a slot to remove");
         }
     }
 
@@ -1503,6 +1567,8 @@ impl Shard {
         let home = self.home_of(old);
         if self.index.replace(probe, old, new, span) {
             self.debit_record(old, home);
+        } else {
+            self.note_missing(probe, old, "a slot to replace");
         }
     }
 
@@ -1540,6 +1606,13 @@ impl Shard {
     /// Releases a key lock and runs the requests queued behind it, in arrival
     /// order, until one of them holds the lock again (section 6.3).
     fn release_lock(&mut self, lock: u64, now: Time, out: &mut Vec<Action>) {
+        if let Some(holder) = self.holders.remove(&lock) {
+            if self.ops.get(holder).is_some() {
+                let _ = self.lock_violation.set(format!(
+                    "INV-24: key lock {lock:#x} released while its holder still waits"
+                ));
+            }
+        }
         let mut waiting = self.locks.release(lock);
         while let Some(id) = waiting.pop_front() {
             let Some(Pending::Queued(req)) = self.ops.remove(id) else {
@@ -1611,16 +1684,12 @@ impl Shard {
 
     /// A slot now points at a record of `seg`.
     pub(crate) fn raise_live(&mut self, seg: SegId) {
-        if let Some(meta) = self.segs.meta_mut(seg) {
-            meta.rec_live = meta.rec_live.saturating_add(1);
-        }
+        self.segs.raise_live(seg);
     }
 
     /// A slot no longer points at a record of `seg`.
     pub(crate) fn lower_live(&mut self, seg: SegId) {
-        if let Some(meta) = self.segs.meta_mut(seg) {
-            meta.rec_live = meta.rec_live.saturating_sub(1);
-        }
+        self.segs.lower_live(seg);
     }
 }
 
@@ -2295,6 +2364,8 @@ mod tests {
                 "client_bytes_cache",
                 "client_bytes_durable",
                 "ssd_bytes_d0",
+                "ssd_bytes_d1",
+                "ssd_bytes_d2",
                 "ssd_bytes_c",
                 "ssd_bytes_ckpt",
                 "segs_opened",
@@ -2302,6 +2373,7 @@ mod tests {
                 "segs_free",
                 "ram_segs_used",
                 "full_ssd",
+                "segs_pending",
                 "ram_drop_cold",
                 "ram_drop_expired",
                 "ram_drop_short_ttl",
@@ -2311,6 +2383,10 @@ mod tests {
                 "cseg_freed_expired",
                 "cseg_freed_evicted",
                 "cseg_reinsert_bytes",
+                "clean_segs",
+                "clean_read_bytes",
+                "clean_copy_bytes",
+                "clean_quarantined",
                 "commits",
                 "commit_records",
                 "commit_pad_bytes",

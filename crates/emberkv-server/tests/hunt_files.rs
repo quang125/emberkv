@@ -9,9 +9,13 @@
 //! Every spawned child process is stopped only through its own `Child` handle, and all temporary
 //! files under `target/` are removed on drop.
 
+#[path = "support/ports.rs"]
+mod test_ports;
+use test_ports::bind_consecutive;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -40,8 +44,7 @@ fn spawn_lock() -> MutexGuard<'static, ()> {
 
 fn free_port() -> u16 {
     let _lock = spawn_lock();
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    l.local_addr().expect("addr").port()
+    bind_consecutive(1).1
 }
 
 struct Rng {

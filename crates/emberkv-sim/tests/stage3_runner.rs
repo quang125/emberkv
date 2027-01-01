@@ -379,7 +379,7 @@ fn a_seed_runs_twice_with_the_same_digest() {
 // full gate.
 #[test]
 fn durable_basic_is_not_the_default_scenario_any_more() {
-    assert_eq!(emberkv_sim::scenario::DEFAULT_SCENARIO, "ckpt");
+    assert_eq!(emberkv_sim::scenario::DEFAULT_SCENARIO, "all");
     assert_eq!(durable_basic().name, "durable-basic");
 }
 

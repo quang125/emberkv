@@ -374,6 +374,15 @@ impl Shard {
         }
     }
 
+    /// Takes a D0 segment the cleaner has emptied out of the new area, the
+    /// eviction cursor and the parked ones. No slot points into it, so eviction
+    /// has nothing left to do there.
+    pub(crate) fn forget_evictable(&mut self, seg: SegId) {
+        self.unqueue(Area::New, seg);
+        self.evict.cursor.take_if(|c| c.seg == seg);
+        self.evict.parked.retain(|p| p.seg != seg);
+    }
+
     /// Queues in the new area, with their image frozen, the D0 segments that
     /// are sealed and whose bytes are all durable (section 10.3). Segments
     /// become durable in chain order, the order of `d0_closing`.

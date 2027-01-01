@@ -14,6 +14,7 @@ use emberkv_proto as _;
 pub mod checker;
 pub mod cli;
 pub mod harness;
+pub mod inv12;
 pub mod model;
 pub mod runner;
 pub mod scenario;

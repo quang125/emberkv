@@ -312,7 +312,7 @@ Rules:
 - Alternating writes: a write with odd `sb_seq` goes to copy A, an even one to copy B. Each write is accompanied by an fsync.
 - Reading: take the copy with a correct `crc` and the largest `sb_seq`. If both copies are damaged, the store cannot be opened.
 - Creating the store: `format` writes both copies and then `Sync`. Copy A has `sb_seq = 1`, copy B has `sb_seq = 2`; the two are identical in every other field: `epoch = 0`, `clean = 0`, `ckpt_first_seg = NONE_U32`, `d0_first_seg = 0`, `ckpt_lsn = 0`.
-- `epoch`: each time the store is opened successfully (recovery after a crash or warm start), the new epoch equals the larger of the `epoch` of the chosen superblock and the largest epoch seen during replay, plus 1 (`architecture.md` section 13.1). It is written in the last superblock of the opening process, fsynced before the shard moves to `Ready`. Records and segment headers written during that run carry this new value.
+- `epoch`: each time the store is opened successfully (recovery after a crash or warm start), the new epoch equals the larger of the `epoch` of the chosen superblock and the largest epoch seen during replay, plus 1 (`architecture.md` section 13.1). It is written in the last superblock of the opening process, to both copies (D-38), fsynced before the shard moves to `Ready`. Records and segment headers written during that run carry this new value.
 - `wall_floor` is written again at every superblock write (`architecture.md` section 4.1).
 
 ## 9. Checkpoint
