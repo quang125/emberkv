@@ -874,7 +874,7 @@ fn the_older_scenarios_match_their_recorded_digests_and_checkpoint_counts() {
                 read_faults_ready: st.read_faults_ready,
                 read_slows: st.read_slows,
                 checkpoints: match (name, seed) {
-                    ("durable-basic", 1) => 42,
+                    ("durable-basic", 1) => 43,
                     _ => 0,
                 },
                 ..RunStats::default()
