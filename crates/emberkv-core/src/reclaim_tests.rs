@@ -483,7 +483,7 @@ fn an_attempt_that_finds_nothing_counts_as_stuck() {
     rig.shard.wake_background(rig.now, &mut out);
     assert!(matches!(out[..], [Action::WakeAt { .. }]), "{out:?}");
     assert!(triggers(&mut rig));
-    while rig.shard.ckpt.run.as_ref().map(|run| run.step) != Some(CkptStep::SbSync) {
+    while rig.shard.ckpt.run.as_ref().map(|run| run.step) != Some(CkptStep::MirrorSync) {
         if !rig.step() {
             rig.tick();
         }

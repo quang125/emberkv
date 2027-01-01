@@ -94,7 +94,10 @@ pub(crate) enum Boot {
     },
     Replay(Box<Replay>),
     /// The superblock of the new run is being written and synced.
-    Superblock(Superblock),
+    Superblock {
+        sb: Superblock,
+        mirrored: bool,
+    },
 }
 
 /// Where a replay starts (`docs/formats.md` section 7.6).
@@ -1053,9 +1056,11 @@ impl Shard {
         let Some(epoch) = r.sb.epoch.max(r.max_epoch).checked_add(1) else {
             return self.fail("the epochs of the store are used up", out);
         };
-        let Some(sb_seq) = r.sb.sb_seq.checked_add(1) else {
+        // Two numbers: the superblock of this run and its mirror (D-38).
+        let Some(last) = r.sb.sb_seq.checked_add(2) else {
             return self.fail("the superblock numbers of the store are used up", out);
         };
+        let sb_seq = last - 1;
         let next_seg_seq = r.next_seg_seq.max(r.max_seg_seq.saturating_add(1));
         if next_seg_seq == u64::MAX {
             return self.fail("the segment numbers of the store are used up", out);
@@ -1123,7 +1128,10 @@ impl Shard {
             ..r.sb
         };
         self.write_superblock(&sb, out);
-        self.boot = Some(Boot::Superblock(sb));
+        self.boot = Some(Boot::Superblock {
+            sb,
+            mirrored: false,
+        });
     }
 
     /// Puts the segments of the checkpoint's table back that the replay does not
@@ -1245,11 +1253,24 @@ impl Shard {
         out.push(Action::Sync { io });
     }
 
-    /// The superblock of the new run is durable: the shard is open.
+    /// The superblock of the new run is durable. After the first copy the same
+    /// superblock goes over the other one (D-38); after the second, both carry
+    /// the new epoch and one checkpoint, and the shard is open.
     pub(crate) fn superblock_synced(&mut self, now: Time, out: &mut Vec<Action>) {
         // From here on it is the one a checkpoint replaces.
-        if let Some(Boot::Superblock(sb)) = self.boot.take() {
-            self.sb = Some(sb);
+        match self.boot.take() {
+            Some(Boot::Superblock {
+                mut sb,
+                mirrored: false,
+            }) => {
+                // Does not overflow: `end_replay` asked for both numbers.
+                sb.sb_seq += 1;
+                self.write_superblock(&sb, out);
+                self.boot = Some(Boot::Superblock { sb, mirrored: true });
+                return;
+            }
+            Some(Boot::Superblock { sb, .. }) => self.sb = Some(sb),
+            _ => {}
         }
         self.ckpt.last_ns = now.mono_ns;
         self.stats.recover_total_us = micros(self.opened_ns, now);
@@ -1603,5 +1624,39 @@ mod tests {
         assert!(shard.install.installed().is_empty());
         assert_eq!(shard.check_invariants(&rig.disk), Ok(()));
         assert_eq!(shard.check_quick(&rig.disk), Ok(()));
+    }
+
+    // D-38: the opening leaves its superblock in both copies, so the loss of either
+    // one does not make the next run use the same epoch again (INV-6).
+    #[test]
+    fn the_loss_of_either_superblock_copy_keeps_the_epoch() {
+        use crate::shard::testkit::{at, cfg, dput, D0Rig};
+        use crate::superblock::superblock_offset;
+
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(b"k", b"v", 0)), crate::api::Response::Ok);
+        let mut cfg = cfg(crate::consts::RAM_SEGS_MIN_SSD);
+        cfg.ram_only = false;
+        // The rig has no superblock on its disk: put one there.
+        let mut sb = rig.shard.sb.clone().expect("a superblock");
+        for seq in [1, 2] {
+            sb.sb_seq = seq;
+            let mut bytes = [0; 4096];
+            crate::superblock::encode_superblock(&sb, &mut bytes);
+            rig.disk.poke(superblock_offset(seq), &bytes);
+        }
+        let mut last = reopen_on(&mut rig.disk, cfg.clone(), at(1000), false);
+        for lost in [0, 4096, 0] {
+            let epoch = last.epoch;
+            for copy in [0, 4096] {
+                let on_disk = decode_superblock(&rig.disk.read_at(copy, 4096));
+                assert_eq!(on_disk.expect("valid").epoch, epoch);
+            }
+            rig.disk.poke(lost, &[0; 4096]);
+            last = reopen_on(&mut rig.disk, cfg.clone(), at(1000), false);
+            assert_eq!(last.epoch, epoch + 1);
+            assert_eq!(last.install_mark(), 1);
+            assert_eq!(last.check_invariants(&rig.disk), Ok(()));
+        }
     }
 }

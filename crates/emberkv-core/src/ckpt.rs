@@ -11,7 +11,9 @@
 //! | `LastWrite` | the last CKPT `Write` | its `WriteDone`, which emits the CKPT `Sync` |
 //! | `Sync` | the CKPT `Sync` | its `SyncDone`, which emits the superblock `Write` |
 //! | `SbWrite` | the superblock `Write` | its `WriteDone`, which emits the superblock `Sync` |
-//! | `SbSync` | the superblock `Sync` | its `SyncDone`: the checkpoint takes effect |
+//! | `SbSync` | the superblock `Sync` | its `SyncDone`, which emits the mirror `Write` |
+//! | `MirrorWrite` | the same superblock over the other copy (D-38) | its `WriteDone`, which emits the mirror `Sync` |
+//! | `MirrorSync` | the mirror `Sync` | its `SyncDone`: the checkpoint takes effect |
 //!
 //! After `Copies`, at most one I/O of the checkpoint is in flight. Until the last `SyncDone`
 //! nothing of the checkpoint in effect changes: its segments stay in use and the
@@ -66,6 +68,8 @@ pub(crate) enum CkptStep {
     Sync,
     SbWrite,
     SbSync,
+    MirrorWrite,
+    MirrorSync,
 }
 
 /// The checkpoint being written.
@@ -507,9 +511,11 @@ impl Shard {
         let (Some(run), Some(old)) = (self.ckpt.run.as_mut(), self.sb.as_ref()) else {
             return self.fail("a checkpoint finds no superblock", out);
         };
-        let Some(sb_seq) = old.sb_seq.checked_add(1) else {
+        // Two numbers: this superblock and its mirror (D-38).
+        let Some(last) = old.sb_seq.checked_add(2) else {
             return self.fail("the superblock numbers of the store are used up", out);
         };
+        let sb_seq = last - 1;
         let sb = Superblock {
             sb_seq,
             clean: run.clean,
@@ -525,16 +531,26 @@ impl Shard {
 
     /// The new superblock is written: sync it.
     pub(crate) fn ckpt_sb_written(&mut self, out: &mut Vec<Action>) {
-        if self.enter_ckpt(CkptStep::SbWrite, CkptStep::SbSync) {
+        let (from, to) = if self.ckpt_at(CkptStep::MirrorWrite) {
+            (CkptStep::MirrorWrite, CkptStep::MirrorSync)
+        } else {
+            (CkptStep::SbWrite, CkptStep::SbSync)
+        };
+        if self.enter_ckpt(from, to) {
             let io = self.io.alloc(IoPurpose::SbSync);
             out.push(Action::Sync { io });
         }
     }
 
-    /// The new superblock is durable: the checkpoint takes effect. Only now may
-    /// the segments of the previous one be used again (section 12.3, step 8).
+    /// A superblock `Sync` of the checkpoint is done. After the first one the
+    /// same superblock goes over the other copy (D-38); after the second, both
+    /// copies name the new checkpoint and it takes effect. Only now may the
+    /// segments of the previous one be used again (section 12.3, step 8).
     pub(crate) fn ckpt_sb_synced(&mut self, now: Time, out: &mut Vec<Action>) {
-        if !self.ckpt_at(CkptStep::SbSync) {
+        if self.ckpt_at(CkptStep::SbSync) {
+            return self.ckpt_mirror(out);
+        }
+        if !self.ckpt_at(CkptStep::MirrorSync) {
             debug_assert!(false, "a superblock synced for no checkpoint");
             return;
         }
@@ -555,6 +571,22 @@ impl Shard {
         // What was submitted since the start is not in the checkpoint for sure.
         self.ckpt.d0_bytes = self.ckpt.d0_bytes.saturating_sub(run.d0_bytes_at_start);
         self.ckpt.last_ns = now.mono_ns;
+    }
+
+    /// Writes the new superblock, now durable, over the copy that still names
+    /// the previous checkpoint: nothing of that one may be released while a
+    /// copy could lead back to it (D-38).
+    fn ckpt_mirror(&mut self, out: &mut Vec<Action>) {
+        if !self.enter_ckpt(CkptStep::SbSync, CkptStep::MirrorWrite) {
+            return;
+        }
+        let Some(sb) = self.ckpt.run.as_mut().and_then(|run| run.new_sb.as_mut()) else {
+            return self.fail("a checkpoint finds no superblock to mirror", out);
+        };
+        // Does not overflow: `ckpt_synced` asked for both numbers.
+        sb.sb_seq += 1;
+        let sb = sb.clone();
+        self.write_superblock(&sb, out);
     }
 
     /// Gives up the running checkpoint: no segment can be had. None of its
@@ -1178,7 +1210,7 @@ mod tests {
         let old: Vec<SegId> = rig.shard.ckpt.live.clone();
         assert_eq!((old.len(), trims(&mut rig)), (3, vec![]));
         let old_sb = rig.shard.sb.clone().expect("a superblock");
-        assert_eq!((old_sb.sb_seq, old_sb.ckpt_lsn), (4, 1));
+        assert_eq!((old_sb.sb_seq, old_sb.ckpt_lsn), (5, 1));
         put_ok(&mut rig, b"k", b"w");
         start(&mut rig);
         let mut seen = Vec::new();
@@ -1190,6 +1222,8 @@ mod tests {
                 (IoPurpose::CkptSync, CkptStep::Sync) => "sync",
                 (IoPurpose::SbWrite, CkptStep::SbWrite) => "sb write",
                 (IoPurpose::SbSync, CkptStep::SbSync) => "sb sync",
+                (IoPurpose::SbWrite, CkptStep::MirrorWrite) => "mirror write",
+                (IoPurpose::SbSync, CkptStep::MirrorSync) => "mirror sync",
                 other => panic!("{other:?}"),
             });
             // The checkpoint in effect is untouched, on disk and in the table.
@@ -1216,6 +1250,8 @@ mod tests {
             "sync",
             "sb write",
             "sb sync",
+            "mirror write",
+            "mirror sync",
         ];
         assert_eq!(seen, want);
         // In the `handle` of the last `SyncDone`: the effect.
@@ -1224,15 +1260,19 @@ mod tests {
         let new = rig.shard.ckpt.live.clone();
         assert!(new.iter().all(|s| !old.contains(s)));
         let sb = Superblock {
-            sb_seq: 5,
+            sb_seq: 7,
             ckpt_first_seg: Some(new[0]),
             ckpt_lsn: 2,
             ..old_sb.clone()
         };
-        assert_eq!(read_superblock(&rig, 5), sb);
+        assert_eq!(read_superblock(&rig, 7), sb);
+        // The other copy names the new checkpoint too (D-38).
+        let first = Superblock {
+            sb_seq: 6,
+            ..sb.clone()
+        };
+        assert_eq!(read_superblock(&rig, 6), first);
         assert_eq!(rig.shard.sb, Some(sb));
-        // The other copy still holds the old one.
-        assert_eq!(read_superblock(&rig, 4), old_sb);
         assert!(old.iter().all(|&s| rig.shard.segs.meta(s).is_none()));
         assert_eq!(trims(&mut rig), [trim_of(old[0], 3)]);
         assert_eq!(rig.shard.stats().segs_freed, 3);
@@ -1764,7 +1804,7 @@ mod tests {
 
     /// I/Os of a checkpoint of two segments: two writes, a sync, the superblock and
     /// its sync.
-    const IOS: usize = 5;
+    const IOS: usize = 7;
 
     /// Such a checkpoint with `n` of its I/Os done.
     fn after_ios(n: usize) -> D0Rig {
@@ -1802,7 +1842,7 @@ mod tests {
                 assert_eq!(counts(&rig), (2, 0), "after {n} I/Os");
                 let sb = rig.shard.sb.as_ref().unwrap();
                 assert!(sb.clean && in_effect(&rig).state.has_cache);
-                assert!(!read_superblock(&rig, sb.sb_seq - 1).clean);
+                assert!(read_superblock(&rig, sb.sb_seq - 1).clean);
                 assert!(matches!(
                     &rig.others[..],
                     [Action::Trim { .. }, Action::Stopped]
@@ -1836,7 +1876,7 @@ mod tests {
         assert_eq!(counts(&rig), (2, 0));
         let sb = rig.shard.sb.as_ref().unwrap();
         assert!(sb.clean && in_effect(&rig).state.has_cache);
-        assert!(!read_superblock(&rig, sb.sb_seq - 1).clean);
+        assert!(read_superblock(&rig, sb.sb_seq - 1).clean);
         assert!(matches!(
             &rig.others[..],
             [Action::Trim { .. }, Action::Stopped]
@@ -1938,14 +1978,36 @@ mod tests {
         for n in 1..=5u64 {
             put_ok(&mut rig, b"k", &[n as u8]);
             checkpoint(&mut rig);
-            let sb = read_superblock(&rig, 3 + n);
-            assert_eq!((sb.sb_seq, sb.ckpt_lsn, sb.clean), (3 + n, n, false));
-            assert_eq!(sb.ckpt_first_seg, Some(rig.shard.ckpt.live[0]));
-            if n > 1 {
-                assert_eq!(read_superblock(&rig, 2 + n).sb_seq, 2 + n);
+            // Both copies name checkpoint `n` (D-38).
+            for seq in [2 + 2 * n, 3 + 2 * n] {
+                let sb = read_superblock(&rig, seq);
+                assert_eq!((sb.sb_seq, sb.ckpt_lsn, sb.clean), (seq, n, false));
+                assert_eq!(sb.ckpt_first_seg, Some(rig.shard.ckpt.live[0]));
             }
         }
         // One page, a table, a state and an end entry are two blocks; a superblock.
-        assert_eq!(rig.shard.stats().ssd_bytes_ckpt, 5 * (8_192 + 4_096));
+        assert_eq!(rig.shard.stats().ssd_bytes_ckpt, 5 * (8_192 + 2 * 4_096));
+    }
+
+    // The superblock and its mirror take two numbers.
+    #[test]
+    fn a_checkpoint_needs_two_superblock_numbers() {
+        for (left, fits) in [(2, true), (1, false)] {
+            let mut rig = rig_of(1);
+            put_ok(&mut rig, b"k", b"v");
+            rig.shard.sb.as_mut().unwrap().sb_seq = u64::MAX - left;
+            rig.unchecked = true;
+            start(&mut rig);
+            while ckpt_io(&rig).is_some() {
+                complete(&mut rig, of_ckpt);
+            }
+            if fits {
+                assert_eq!(rig.shard.sb.as_ref().unwrap().sb_seq, u64::MAX);
+                assert_eq!(counts(&rig), (1, 0));
+            } else {
+                assert!(matches!(&rig.others[..], [Action::Fatal { .. }]));
+                assert_eq!(rig.shard.stats().ssd_bytes_ckpt, 8_192);
+            }
+        }
     }
 }

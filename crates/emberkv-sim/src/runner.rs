@@ -811,8 +811,10 @@ const STOP_CRASH_BITS: u64 = 12;
 /// The checkpoint as the runner sees it, from what happens outside `Mode::Opening`.
 #[derive(Debug, Default)]
 struct CkptTrack {
-    /// From the first CKPT `Write` to the `SyncDone` of the superblock.
+    /// From the first CKPT `Write` to the `SyncDone` of the second superblock copy.
     active: bool,
+    /// The first superblock copy of this checkpoint is durable (D-38).
+    mirroring: bool,
     /// I/O of the checkpoint in flight: `Write`s of kind `Ckpt` and `Superblock`.
     writes: Vec<(IoId, WriteKind)>,
     /// `Sync`s of the checkpoint in flight, with the kind of the `Write` whose
@@ -833,7 +835,7 @@ enum SyncEnd {
     Other,
     /// The CKPT `Sync`.
     Ckpt,
-    /// The superblock `Sync`: the checkpoint took effect; it wrote this many CKPT segments.
+    /// The second superblock `Sync`: the checkpoint took effect; it wrote this many CKPT segments.
     Effect { segs: usize },
 }
 
@@ -882,7 +884,12 @@ impl CkptTrack {
                 self.just_synced = true;
                 SyncEnd::Ckpt
             }
+            _ if !self.mirroring => {
+                self.mirroring = true;
+                SyncEnd::Other
+            }
             _ => {
+                self.mirroring = false;
                 self.active = false;
                 self.effect_left = AFTER_EFFECT_STEPS;
                 SyncEnd::Effect {
@@ -5230,9 +5237,18 @@ mod ckpt_tests {
         assert_eq!(cause, Some(WriteKind::Superblock));
         t.on_sync(IoId(5), cause);
         assert_eq!(t.point(), Some(CkptPoint::SbSyncInFlight));
+        // Its `SyncDone` emits the mirror `Write`, and that one its `Sync`.
+        t.begin_step();
+        assert_eq!(t.on_sync_done(IoId(5)), SyncEnd::Other);
+        t.on_write(D, WriteKind::Superblock, None);
+        assert_eq!(t.point(), Some(CkptPoint::SbWriteInFlight));
+        t.begin_step();
+        let cause = t.on_write_done(D);
+        t.on_sync(IoId(6), cause);
+        assert_eq!(t.point(), Some(CkptPoint::SbSyncInFlight));
         // It takes effect after two CKPT segments.
         t.begin_step();
-        assert_eq!(t.on_sync_done(IoId(5)), SyncEnd::Effect { segs: 2 });
+        assert_eq!(t.on_sync_done(IoId(6)), SyncEnd::Effect { segs: 2 });
         assert_eq!(t.point(), Some(CkptPoint::AfterEffect));
         for _ in 1..AFTER_EFFECT_STEPS {
             t.begin_step();
