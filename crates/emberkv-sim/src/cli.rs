@@ -769,6 +769,8 @@ enum Msg {
 }
 
 /// Header line a worker writes for one seed.
+// One value per seed, read and dropped at once: its size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerLine {
     Ok(u64, RunCounts),
