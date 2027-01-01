@@ -309,10 +309,11 @@ fn open_ring_with<R>(
     match flagged() {
         Ok(ring) => Ok((ring, true)),
         Err(err) => {
-            eprintln!(
+            let warning = format!(
                 "emberkv-uring: warning: the kernel refused IORING_SETUP_SINGLE_ISSUER | \
-                 IORING_SETUP_DEFER_TASKRUN ({err}); opening the ring without them"
+                 IORING_SETUP_DEFER_TASKRUN ({err}); opening the ring without them\n"
             );
+            sys::try_write_stderr(warning.as_bytes());
             plain().map(|ring| (ring, false))
         }
     }
@@ -361,9 +362,16 @@ impl Waker {
     /// Wakes the driver thread if it is not already scheduled to wake.
     /// Push messages to the channel before calling this.
     pub fn wake(&self) {
-        if !self.signaled.swap(true, Ordering::SeqCst) {
-            let mut tx = &*self.tx;
-            let _ = tx.write(&[1]);
+        if self.signaled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Err(err) = (&*self.tx).write_all(&[1]) {
+            // A full socket already holds bytes that wake the driver, which
+            // clears the flag when it drains them. Any other failure may have
+            // left nothing to wake it, so the next call has to write again.
+            if err.kind() != io::ErrorKind::WouldBlock {
+                self.signaled.store(false, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -3037,6 +3045,29 @@ mod tests {
                 emberkv_core::api::Phase::Ready
             }
         }
+    }
+
+    #[test]
+    fn full_wake_socket_keeps_the_flag_until_the_driver_drains_it() {
+        let (waker, receiver) = wake_pair().unwrap();
+        let mut tx = &*waker.tx;
+        loop {
+            match tx.write(&[0]) {
+                Ok(1) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                other => panic!("unexpected write result: {other:?}"),
+            }
+        }
+        waker.wake(); // The socket cannot accept even one byte.
+        assert!(receiver.signaled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn failed_wake_write_allows_later_notification() {
+        let (waker, receiver) = wake_pair().unwrap();
+        waker.tx.shutdown(std::net::Shutdown::Write).unwrap();
+        waker.wake();
+        assert!(!receiver.signaled.load(Ordering::SeqCst));
     }
 
     // Kills P2 (`drain_wake` never clears flag) and P3 (wake poll never re-armed).

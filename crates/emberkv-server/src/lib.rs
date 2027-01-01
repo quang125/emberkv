@@ -38,10 +38,11 @@ pub(crate) const GIB: f64 = 1_073_741_824.0;
 
 /// How to run the program, printed on a bad command line.
 pub const USAGE: &str = "usage: emberkv-server run --ram-only --port <base port> --ram-gb <gib> \
---max-keys <keys> [--hash-seed <seed>]
+--max-keys <keys> [--hash-seed <seed>] [--wall-scale <k>]
        emberkv-server run --dir <dir> --port <base port> --ram-gb <gib> [--pin] [--allow-buffered] \
-[--ckpt-d0-mb <n>] [--ckpt-interval-s <n>]
-       emberkv-server format --dir <dir> --shards <n> --shard-gb <gib> --max-keys <keys per shard> [--force]";
+[--wall-scale <k>] [--no-ttl-classes] [--ckpt-d0-mb <n>] [--ckpt-interval-s <n>]
+       emberkv-server format --dir <dir> --shards <n> --shard-gb <gib> --max-keys <keys per shard> [--force]
+       (shards bind 127.0.0.1 on ports <base port> + shard_id)";
 
 /// Arguments of `emberkv-server run --ram-only`.
 #[derive(Debug, Clone, PartialEq)]
