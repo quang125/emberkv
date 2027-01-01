@@ -217,8 +217,9 @@ Checked against `crates/emberkv-server/src/lib.rs`,
 
 1. **Stage 5 trace replay (T-9.5 item 2):** `emberkv-bench trace` is currently
    **TCP-only** (`--port`, optional `--host`; no `--embedded` flag), prints
-   `total=`, `sent=`, `skipped=`, `skipped_pct=`, `err_full=` (not
-   `ops_per_s=`), and exits nonzero if `sent == 0` or `err_full > 0`. Wrap it
+   `total=`, `sent=`, `skipped=`, `skipped_pct=`, `err_full=`, `replayed_s=`,
+   `behind_s=` (not `ops_per_s=`), and exits nonzero if `sent == 0` or
+   `err_full > 0`. Wrap it
    with `emberkv-server run --dir ... --wall-scale <k>` managed by
    `./scripts/bench-server.sh` (`PORT=17000`, avoiding default `7000`),
    starting from a clean empty cache (matching CacheLib), failing fast if
@@ -279,7 +280,17 @@ Checked against `crates/emberkv-server/src/lib.rs`,
      if [ \"\$rc\" -eq 0 ]; then \
        sent=\$(awk -F= '\$1==\"sent\"{print \$2}' $OUT/run-\$BENCH_RUN_INDEX-trace-summary.txt); \
        err_full=\$(awk -F= '\$1==\"err_full\"{print \$2}' $OUT/run-\$BENCH_RUN_INDEX-trace-summary.txt); \
-       if [ \"\${sent:-0}\" -le 0 ] || [ \"\${err_full:-0}\" -gt 0 ]; then \
+       replayed_s=\$(awk -F= '\$1==\"replayed_s\"{print \$2}' $OUT/run-\$BENCH_RUN_INDEX-trace-summary.txt); \
+       behind_s=\$(awk -F= '\$1==\"behind_s\"{print \$2}' $OUT/run-\$BENCH_RUN_INDEX-trace-summary.txt); \
+       if [ \"\${sent:-0}\" -le 0 ] || [ \"\${err_full:-0}\" -gt 0 ] || \
+         ! awk -v span=\"\${replayed_s:-}\" -v beh=\"\${behind_s:-}\" \
+           -v max_s=\"$MAX_SEC\" -v spd=\"$SPEED\" \
+           'BEGIN { \
+             if (span !~ /^[0-9]+$/ || beh !~ /^[0-9]+(\.[0-9]+)?$/) exit 1; \
+             if (max_s > 0 && (span + 1) * 100 < max_s * 95) exit 1; \
+             if (max_s > 0 && beh * spd * 100 > max_s * 5) exit 1; \
+             exit 0; \
+           }'; then \
          rc=1; \
        else \
          awk -v s=\"\$sent\" -v a=\"\$t0\" -v b=\"\$t1\" \

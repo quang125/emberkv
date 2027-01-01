@@ -147,8 +147,9 @@ steps (`mkdir`) in the foreground before starting `GarnetServer`, and manage
 server startup, port-free checks, readiness, and shutdown via
 `./scripts/bench-server.sh` (which saves `<pid> <starttime>` to a per-run
 `run-$BENCH_RUN_INDEX-garnet.pid` file, verifies PID and `/proc/<pid>/stat`
-start time before signaling, fails nonzero if the server died earlier or needs
-`SIGKILL`, and refuses to start if `$PORT` is already in use; `PORT=16379`
+start time and signals via pidfd, fails nonzero if the server died earlier,
+exits nonzero during shutdown, or needs `SIGKILL`, and refuses to start if
+`$PORT` is already in use; `PORT=16379`
 avoids default `6379` collisions). All per-run outputs use
 `run-$BENCH_RUN_INDEX-<kind>.<ext>` so `scripts/bench-run.sh` archives them on
 re-runs. `MEASURE_CMD` snapshots `/sys/block/$DEV_NAME/stat` before measure,

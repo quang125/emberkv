@@ -8,11 +8,13 @@ Ubuntu 24.04 Linux VM (for example GCP `n2-standard-16`: 8 physical cores,
 
 Every result collected on a cloud VM MUST be labelled as a VM measurement, not
 a bare-metal measurement. `scripts/bench-env.sh` records `"is_vm": true`,
-`scripts/bench-h6.sh` marks the summary `"validity": "diagnostic_only"`, and
-`scripts/report.sh` marks VM runs and `< 16`-core H7 runs `INCONCLUSIVE` for
-bare-metal verdicts. Cloud local NVMe drives typically lack guaranteed
-power-loss protection; pass `--plp no` (or `--plp unknown` if unverified) and
-state the VM type and drive type in any report.
+`scripts/bench-h6.sh` marks the summary `"validity": "vm"`, and
+`scripts/report.sh` accepts VM campaigns (`"is_vm": true` and H6 `"validity":
+"vm"`), states at the top of the report that the campaign did not run on bare
+metal, labels every verdict and number `VM`, and keeps `< 16`-core H7 runs
+`INCONCLUSIVE` while printing their 4-shard numbers. Cloud local NVMe drives
+typically lack guaranteed power-loss protection; pass `--plp no` (or `--plp
+unknown` if unverified) and state the VM type and drive type in any report.
 
 ## From an empty VM to packed results
 

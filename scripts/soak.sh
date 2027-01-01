@@ -258,6 +258,7 @@ DURABLE_SERVER_PID='$DURABLE_SERVER_PID'
 DURABLE_PORT='$DURABLE_PORT'
 MIXED_FATAL_ABORT='$MIXED_FATAL_ABORT'
 DURABLE_FATAL_ABORT='$DURABLE_FATAL_ABORT'
+MIXED_CRASHED='$MIXED_CRASHED'
 EOF
     mv -f "$tmp" "$STATE_FILE"
 }
@@ -378,15 +379,21 @@ stop_and_check_server() {
 }
 
 # Kill -9 a server strictly by its own PID and wait until the process is gone.
+# Returns non-zero if the server was not running so a missing crash is never
+# silently skipped.
 kill9_pid() {
-    local pid="$1"
-    if is_soak_server "$pid"; then
-        kill -KILL "$pid" 2>/dev/null || true
-        while kill -0 "$pid" 2>/dev/null; do
-            sleep 0.02
-        done
+    local pid="$1" owned="${2:-0}"
+    if ! is_soak_server "$pid"; then
+        return 1
+    fi
+    kill -KILL "$pid" 2>/dev/null || return 1
+    while is_running "$pid"; do
+        sleep 0.02
+    done
+    if ((owned)); then
         wait "$pid" 2>/dev/null || true
     fi
+    return 0
 }
 
 start_server_for_dir() {
@@ -619,6 +626,7 @@ soak_run() {
         source "$STATE_FILE"
         MIXED_ELAPSED_MS="${MIXED_ELAPSED_MS:-$((MIXED_ELAPSED_S * 1000))}"
         DURABLE_ELAPSED_MS="${DURABLE_ELAPSED_MS:-$((DURABLE_ELAPSED_S * 1000))}"
+        MIXED_CRASHED="${MIXED_CRASHED:-0}"
         if [[ "$PHASE" == "failed" ]]; then
             echo "soak: the run in $SOAK_DIR failed (see #FAILED in $CSV_FILE); it cannot be resumed, use a new SOAK_DIR" >&2
             exit 1
@@ -714,6 +722,7 @@ soak_run() {
         DURABLE_PORT=""
         MIXED_FATAL_ABORT=0
         DURABLE_FATAL_ABORT=0
+        MIXED_CRASHED=0
         echo "$CSV_HEADER" >"$CSV_FILE"
         save_state
     fi
@@ -812,18 +821,49 @@ soak_run() {
 
     # --- Phase 2: kill -9, restart, verify sample of durable keys ---
     if [[ "$PHASE" == "mixed_verify" ]]; then
-        kill9_pid "$MIXED_SERVER_PID"
-        MIXED_SERVER_PID=""
-        MIXED_PORT=""
-        MIXED_SERVER_OWNED=0
-        save_state
+        if [[ "${MIXED_CRASHED:-0}" != "1" ]]; then
+            # If a signal interrupted soak.sh before kill -9 (so on_signal
+            # gracefully stopped and cleared MIXED_SERVER_PID), restart the
+            # mixed server and run a brief recorded mixed burst before kill -9
+            # so recovery tests a real crash rather than a clean shutdown.
+            if [[ -z "$MIXED_SERVER_PID" ]]; then
+                start_server_for_dir "$SOAK_DIR/mixed-store" "$SOAK_DIR/mixed-server.log" ||
+                    fail_run "mixed server failed to start for required kill -9"
+                MIXED_SERVER_PID="$STARTED_PID"
+                MIXED_PORT="$STARTED_PORT"
+                MIXED_SERVER_OWNED=1
+                save_state
 
-        start_server_for_dir "$SOAK_DIR/mixed-store" "$SOAK_DIR/mixed-server.log" ||
-            fail_run "the server did not come back after kill -9"
-        MIXED_SERVER_PID="$STARTED_PID"
-        MIXED_PORT="$STARTED_PORT"
-        MIXED_SERVER_OWNED=1
-        save_state
+                run_bench mix --port "$MIXED_PORT" \
+                    --keys "$MIXED_DURABLE_KEYS" --cache-keys "$MIXED_CACHE_KEYS" \
+                    --key-size "$SOAK_KEY_SIZE" --value-size "$SOAK_VALUE_SIZE" \
+                    --durable-pct "$SOAK_MIXED_OP_DURABLE_PCT" \
+                    --get-pct "$SOAK_MIXED_GET_PCT" \
+                    --ttl "$SOAK_CACHE_TTL" \
+                    --conns "$SOAK_CONNS" --zipf 0.99 \
+                    --record "$RECORD_FILE" --allow-err-full \
+                    --seconds 1 \
+                    --seed $((SOAK_SEED + MIXED_ELAPSED_S + 1)) >/dev/null ||
+                    fail_run "pre-crash mixed burst failed before required kill -9"
+            fi
+
+            kill9_pid "$MIXED_SERVER_PID" "$MIXED_SERVER_OWNED" ||
+                fail_run "mixed server was not running for required kill -9"
+            MIXED_CRASHED=1
+            MIXED_SERVER_PID=""
+            MIXED_PORT=""
+            MIXED_SERVER_OWNED=0
+            save_state
+        fi
+
+        if ! is_soak_server "$MIXED_SERVER_PID"; then
+            start_server_for_dir "$SOAK_DIR/mixed-store" "$SOAK_DIR/mixed-server.log" ||
+                fail_run "the server did not come back after kill -9"
+            MIXED_SERVER_PID="$STARTED_PID"
+            MIXED_PORT="$STARTED_PORT"
+            MIXED_SERVER_OWNED=1
+            save_state
+        fi
 
         local verify_rc=0
         run_bench verify --port "$MIXED_PORT" --record "$RECORD_FILE" \
@@ -976,11 +1016,12 @@ soak_check() {
         shift
     done
 
-    local csv_path="$target" need_verify=0 run_phase="" mixed_log_fatal=0 durable_log_fatal=0
+    local csv_path="$target" need_verify=0 run_phase="" mixed_crashed="" mixed_log_fatal=0 durable_log_fatal=0
     if [[ -d "$target" ]]; then
         need_verify=1
         if [[ -f "$target/state.env" ]]; then
             run_phase="$(awk -F"'" '$1 == "PHASE=" { print $2 }' "$target/state.env")"
+            mixed_crashed="$(awk -F"'" '$1 == "MIXED_CRASHED=" { print $2 }' "$target/state.env")"
         fi
         csv_path="$target/soak.csv"
         if [[ -z "$verify_file" && -f "$target/verify.txt" ]]; then
@@ -1007,6 +1048,7 @@ soak_check() {
         -v custom_mixed_hours="$custom_mixed_hours" \
         -v verify_file="$verify_file" -v need_verify="$need_verify" \
         -v max_gap_s="$max_gap_s" -v run_phase="$run_phase" \
+        -v mixed_crashed="$mixed_crashed" \
         -v min_verify_keys="$min_verify_keys" \
         -v mixed_log_fatal="$mixed_log_fatal" -v durable_log_fatal="$durable_log_fatal" '
     function add_fail(name, detail) {
@@ -1200,6 +1242,7 @@ soak_check() {
         if (usage_error) exit 2
         if (!NR) add_fail("csv_format", "empty CSV")
         if (need_verify && run_phase != "done") add_fail("run_incomplete", "phase=" run_phase)
+        if (need_verify && mixed_crashed == "0") add_fail("mixed_crash_missing", "required kill -9 crash was not completed")
         if (need_verify && verify_file == "") add_fail("verify_missing", "no verify.txt in the run directory")
         if (mixed_log_fatal) add_fail("no_fatal", "mixed-server.log contains fatal or panic")
         if (durable_log_fatal) add_fail("no_fatal", "durable-server.log contains fatal or panic")
@@ -1321,6 +1364,7 @@ soak_stop() {
     source "$STATE_FILE"
     MIXED_ELAPSED_MS="${MIXED_ELAPSED_MS:-0}"
     DURABLE_ELAPSED_MS="${DURABLE_ELAPSED_MS:-0}"
+    MIXED_CRASHED="${MIXED_CRASHED:-0}"
     stop_pid_graceful "${MIXED_SERVER_PID:-}" 0 || true
     stop_pid_graceful "${DURABLE_SERVER_PID:-}" 0 || true
     MIXED_SERVER_PID=""

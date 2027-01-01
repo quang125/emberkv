@@ -226,10 +226,11 @@ runbook:
        into `run-$BENCH_RUN_INDEX-<kind>.pid`, and waits for readiness with a
        bounded timeout while verifying the server process itself stays alive.
      - **Stop (`./scripts/bench-server.sh stop`):** Reads `<pid> <starttime>`,
-       verifies both PID and `/proc/<pid>/stat` start time match (refusing to
-       signal a reused PID and exiting nonzero if the server died earlier),
-       sends `SIGTERM` with a bounded wait, and if still alive sends `SIGKILL`
-       and exits nonzero.
+       verifies both PID and `/proc/<pid>/stat` start time match, signals only
+       through a pidfd (preventing PID-reuse races), sends `SIGTERM` with a
+       bounded wait, fails nonzero if the server died earlier or exits nonzero
+       during shutdown, and if still alive sends `SIGKILL` via pidfd and exits
+       nonzero.
    - Whatever is still running when a run ends, fails or is interrupted is
      stopped by `bench-run.sh` (process group and cgroup: `SIGTERM`, then
      `SIGKILL` after 10 s). This is a safety net, not a clean server shutdown.
@@ -309,8 +310,9 @@ Checked against `crates/emberkv-server/src/lib.rs`,
   [--speed <factor, default 1.0>] [--max-seconds <s, default 86400; 0=all>]`:
   TCP only; replays Twitter cache-trace CSV against the cache class (using
   `key_str.as_bytes()`, ignoring the CSV `key_size` column), prints
-  `total=`, `sent=`, `skipped=`, `skipped_pct=`, `err_full=` (does not print
-  `ops_per_s=`), and exits nonzero if `sent == 0` or `err_full > 0`.
+  `total=`, `sent=`, `skipped=`, `skipped_pct=`, `err_full=`, `replayed_s=`,
+  `behind_s=` (does not print `ops_per_s=`), and exits nonzero if `sent == 0`
+  or `err_full > 0`.
 - `emberkv-bench stats --port <port>` reads shard 0 only (complete while
   `--shards 1`).
 

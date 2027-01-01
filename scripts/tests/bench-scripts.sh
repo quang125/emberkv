@@ -2555,6 +2555,10 @@ if mode == "exit_fast":
 
 if mode == "ignore_term":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+elif mode == "exit_1_on_term":
+    def _fail_stop(_sig, _frame):
+        sys.exit(1)
+    signal.signal(signal.SIGTERM, _fail_stop)
 else:
     def _stop(_sig, _frame):
         sys.exit(0)
@@ -2715,6 +2719,98 @@ if pid_running "$pid8"; then
 else
     pass "bench-server SIGKILL terminated stubborn server"
 fi
+
+# 8b. Server TERM handler exits 1 during shutdown: stop MUST fail (Blocker 3).
+P8B="$(pick_free_port)"
+PID8B="$BS/out/run-8b-fake.pid"
+MARK8B="$BS/failstop8b.pid"
+"$SERVER_SCRIPT" start --pid-file "$PID8B" --log "$BS/out/run-8b-fake.log" --port "$P8B" --ready-timeout 5 \
+    -- python3 "$BS/fake_server.py" "$P8B" exit_1_on_term "$MARK8B"
+pid8b="$(cat "$MARK8B")"
+rc=0
+err="$("$SERVER_SCRIPT" stop --pid-file "$PID8B" --timeout 5 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server stop fails when server exits 1 during shutdown" || fail "bench-server stop fails when server exits 1 during shutdown"
+assert_contains "bench-server shutdown failure message" "failed during shutdown" "$err"
+assert_contains "bench-server shutdown failure reports exit 1" "exit 1" "$err"
+assert_eq "bench-server stop removes pid file after shutdown failure" "0" "$([[ -e "$PID8B" ]] && echo 1 || echo 0)"
+if pid_running "$pid8b"; then
+    kill -KILL "$pid8b" 2>/dev/null || true
+    fail "bench-server stop left exit_1_on_term server running"
+else
+    pass "bench-server stop waited for exit_1_on_term server to exit"
+fi
+
+# 8c. bench-server.sh signals strictly through pidfds, never numeric kill (Blocker 4).
+if grep -Eq 'kill -(TERM|KILL)\b' "$SERVER_SCRIPT"; then
+    fail "bench-server.sh must not signal by numeric PID"
+else
+    pass "bench-server.sh has no numeric kill -TERM / kill -KILL"
+fi
+if grep -q 'pidfd_open' "$SERVER_SCRIPT" && grep -q 'pidfd_send_signal' "$SERVER_SCRIPT"; then
+    pass "bench-server.sh uses pidfd_open and pidfd_send_signal"
+else
+    fail "bench-server.sh missing pidfd_open/pidfd_send_signal"
+fi
+
+# 8d. Fallback pidfd stop (synthetic pid file with no holder socket) stops matching process.
+P8D="$(pick_free_port)"
+MARK8D="$BS/direct8d.pid"
+python3 "$BS/fake_server.py" "$P8D" normal "$MARK8D" </dev/null >/dev/null 2>&1 &
+direct_pid=$!
+for _ in $(seq 1 40); do
+    [[ -s "$MARK8D" ]] && break
+    sleep 0.05
+done
+direct_start="$(awk -F') ' '{ split($NF, a, " "); print a[20] }' "/proc/$direct_pid/stat")"
+PID8D="$BS/out/run-8d-fake.pid"
+printf '%s %s\n' "$direct_pid" "$direct_start" >"$PID8D"
+"$SERVER_SCRIPT" stop --pid-file "$PID8D" --timeout 5
+wait "$direct_pid" 2>/dev/null || true
+if pid_running "$direct_pid"; then
+    kill -KILL "$direct_pid" 2>/dev/null || true
+    fail "fallback pidfd stop left process running"
+else
+    pass "fallback pidfd stop terminated verified process cleanly"
+fi
+
+# 8e. CacheLib runbook trace wrapper rejects short 1-second trace with MAX_SEC=86400 (Should Fix 1).
+python3 - "$ROOT/docs/bench/cachelib.md" "$BS" <<'PY'
+import re, subprocess, sys
+from pathlib import Path
+
+doc = Path(sys.argv[1]).read_text()
+work = Path(sys.argv[2])
+m = re.search(r"replayed_s=.*?printf \\\"ops_per_s=%.0f\\\\n\\\", s/dt\}'", doc, re.S)
+assert m, "cachelib.md missing replayed_s/behind_s trace check"
+
+def run_check(summary_text, max_sec=86400, speed=60):
+    sf = work / "trace-summary.txt"
+    sf.write_text(summary_text)
+    script = f"""
+set -euo pipefail
+sent=$(awk -F= '$1=="sent"{{print $2}}' "{sf}")
+err_full=$(awk -F= '$1=="err_full"{{print $2}}' "{sf}")
+replayed_s=$(awk -F= '$1=="replayed_s"{{print $2}}' "{sf}")
+behind_s=$(awk -F= '$1=="behind_s"{{print $2}}' "{sf}")
+if [ "${{sent:-0}}" -le 0 ] || [ "${{err_full:-0}}" -gt 0 ] || \\
+  ! awk -v span="${{replayed_s:-}}" -v beh="${{behind_s:-}}" -v max_s="{max_sec}" -v spd="{speed}" \\
+    'BEGIN {{
+      if (span !~ /^[0-9]+$/ || beh !~ /^[0-9]+(\\.[0-9]+)?$/) exit 1;
+      if (max_s > 0 && (span + 1) * 100 < max_s * 95) exit 1;
+      if (max_s > 0 && beh * spd * 100 > max_s * 5) exit 1;
+      exit 0;
+    }}'; then
+  exit 1
+fi
+exit 0
+"""
+    return subprocess.run(["/bin/bash", "-c", script]).returncode
+
+assert run_check("sent=10\nerr_full=0\nreplayed_s=1\nbehind_s=0.000\n") != 0, "1s trace must fail"
+assert run_check("sent=10\nerr_full=0\nreplayed_s=86400\nbehind_s=72.001\n") != 0, "late trace must fail"
+assert run_check("sent=10\nerr_full=0\nreplayed_s=86400\nbehind_s=0.125\n") == 0, "valid trace must pass"
+PY
+pass "cachelib.md trace wrapper rejects short 1s trace and excessive lag under MAX_SEC=86400"
 
 # 9. sectors subcommand records field 7 endpoints for shutdown-flush separation (Finding 6).
 printf '0 0 0 0 0 0 1000 0 0 0 0\n' >"$BS/sys/block/nvme0n1/stat"
