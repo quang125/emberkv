@@ -249,13 +249,11 @@ impl Crc32c {
         let mut state = self.state;
         let (rounds, rest) = data.as_chunks::<CRC32C_SLICES>();
         for c in rounds {
-            let [s0, s1, s2, s3] = state.to_le_bytes();
-            // The first byte of the round still has fifteen bytes after it.
-            state = t[15][usize::from(c[0] ^ s0)]
-                ^ t[14][usize::from(c[1] ^ s1)]
-                ^ t[13][usize::from(c[2] ^ s2)]
-                ^ t[12][usize::from(c[3] ^ s3)]
-                ^ t[11][usize::from(c[4])]
+            let head = u32::from_le_bytes(*c.first_chunk::<4>().unwrap());
+            let [s0, s1, s2, s3] = (state ^ head).to_le_bytes();
+            // Fold the twelve bytes independent of the previous register
+            // first, shortening the dependency between rounds.
+            state = t[11][usize::from(c[4])]
                 ^ t[10][usize::from(c[5])]
                 ^ t[9][usize::from(c[6])]
                 ^ t[8][usize::from(c[7])]
@@ -266,7 +264,11 @@ impl Crc32c {
                 ^ t[3][usize::from(c[12])]
                 ^ t[2][usize::from(c[13])]
                 ^ t[1][usize::from(c[14])]
-                ^ t[0][usize::from(c[15])];
+                ^ t[0][usize::from(c[15])]
+                ^ t[15][usize::from(s0)]
+                ^ t[14][usize::from(s1)]
+                ^ t[13][usize::from(s2)]
+                ^ t[12][usize::from(s3)];
         }
         for &byte in rest {
             // `as u8` keeps the low byte of the register on purpose.
