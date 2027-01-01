@@ -256,6 +256,8 @@ pub struct Index {
     /// `remove_where`) since `clear_departed`: key lock of each and the address
     /// it left. Read by the INV-24 check.
     departed: Vec<(u64, Addr)>,
+    /// Slots that left their address so far, as in `departed` but never cleared.
+    dropped: u64,
 }
 
 /// `Index::insert` needed a new overflow bucket and the overflow area already
@@ -284,6 +286,7 @@ impl Index {
             used: 0,
             ovf_used: 0,
             departed: Vec::new(),
+            dropped: 0,
         }
     }
 
@@ -417,6 +420,7 @@ impl Index {
                         self.used -= 1;
                         self.departed
                             .push((lock_key(b, s.tag(), s.class()), s.addr()));
+                        self.dropped += 1;
                         if matches!(id, BucketId::Overflow(_)) {
                             self.ovf_used -= 1;
                         }
@@ -441,6 +445,12 @@ impl Index {
 
     // --- sizes and full scans -------------------------------------------------
 
+    /// How many times a slot left its address so far. While this stands still,
+    /// no record has died. Read by the cleaner.
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
     /// The slots that left their address since `clear_departed`.
     pub(crate) fn departed(&self) -> &[(u64, Addr)] {
         &self.departed
@@ -453,6 +463,7 @@ impl Index {
     fn note_departed(&mut self, hm: u32, tag: u16, class: Class, addr: Addr) {
         let bucket = bucket_of(hm, self.nbuckets);
         self.departed.push((lock_key(bucket, tag, class), addr));
+        self.dropped += 1;
     }
 
     /// Slots in use.
