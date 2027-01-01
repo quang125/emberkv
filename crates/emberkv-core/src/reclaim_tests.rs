@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use crate::api::{Action, Event, Op, Phase, Response};
 use crate::ckpt::CkptStep;
 use crate::consts::{
-    CKPT_FREE_DIV, CKPT_URGENT_DIV, CKPT_YIELD_DIV, SEG_SIZE, SPACE_WAIT_CKPTS_MAX, VAL_MAX,
+    CKPT_FREE_DIV, CKPT_URGENT_DIV, CKPT_YIELD_DIV, SEG_SIZE, SPACE_WAIT_CKPTS_MAX, SPACE_WAIT_MAX,
+    TICK_BUDGET, VAL_MAX,
 };
 use crate::record::RecordSpec;
 use crate::segtab::{ssd_offset, SegState};
@@ -1285,4 +1286,254 @@ fn row_d_starts_at_low_water_when_every_segment_waits_for_its_lsn() {
         rig.shard.ckpt.cleaner_stuck = true;
         assert_eq!(triggers(&mut rig), want, "{free} free, {pending} pending");
     }
+}
+
+// Kills: SPACE_WAIT_MAX counting only distinct lock keys, letting hot-key
+// followers grow parked memory without bound.
+#[test]
+fn space_wait_max_bounds_queued_writes_on_a_single_key() {
+    let l = levels();
+    let mut rig = space(1, l.put);
+    rig.unchecked = true;
+    for _ in 0..SPACE_WAIT_MAX {
+        rig.send(dput(b"hot", b"v", 0));
+    }
+    assert!(rig.take_replies().is_empty());
+    assert!(rig.shard.wait.is_full());
+    let over_same = rig.send(dput(b"hot", b"over", 0));
+    let over_other = rig.send(dput(b"other", b"over", 0));
+    assert_eq!(
+        rig.take_replies(),
+        [
+            (over_same, Response::ErrFull),
+            (over_other, Response::ErrFull),
+        ]
+    );
+    assert_eq!(rig.shard.stats().full_ssd, 2);
+    // GET carries no value and may never return ERR_FULL (INV-23).
+    let get = rig.send(dget(b"hot"));
+    assert!(rig.take_replies().is_empty());
+    rig.event(Event::Shutdown);
+    assert_eq!(replies_to(&mut rig, &[get]), [(get, Response::NotFound)]);
+}
+
+// Kills: shutdown unconditionally refusing the parked head even when space is
+// already above its reserve, while admitting follower writes behind it.
+#[test]
+fn shutdown_admits_parked_head_when_space_already_opened() {
+    let l = levels();
+    let mut rig = D0Rig::new();
+    assert_eq!(rig.req(dput(b"seed", b"v", 0)), Response::Ok);
+    let pending = pending_d1(&mut rig);
+    rig.leave_free(l.put);
+    rig.unchecked = true;
+    let first = rig.send(dput(b"k", b"v1", 0));
+    let second = rig.send(dput(b"k", b"v2", 0));
+    assert!(rig.take_replies().is_empty());
+    // Simulates step 3 freeing a segment before the next WakeAt tick.
+    assert!(rig.shard.segs.free_pending(pending));
+    rig.event(Event::Shutdown);
+    rig.settle();
+    assert_eq!(
+        replies_to(&mut rig, &[first, second]),
+        [(first, Response::Ok), (second, Response::Ok)]
+    );
+    assert_eq!(rig.shard.stats().full_ssd, 0);
+    assert_eq!(rig.shard.phase(), Phase::Stopped);
+}
+
+// Kills: Row e starting a full checkpoint after step 3 already freed space or
+// while cache eviction is ready to free a segment without a checkpoint.
+#[test]
+fn row_e_defers_while_cache_reclaim_can_free_space_or_head_has_room() {
+    let l = levels();
+    let mut rig = D0Rig::new();
+    start_ckpt(&mut rig);
+    rig.settle();
+    let p1 = pending_d1(&mut rig);
+    let _p2 = pending_d1(&mut rig);
+    rig.leave_free(l.put);
+    rig.unchecked = true;
+    let put = rig.send(dput(b"more", b"v", 0));
+    assert!(rig.take_replies().is_empty());
+    assert!(rig.shard.segs.free_pending(p1));
+    assert!(!triggers(&mut rig), "head already has space above reserve");
+    rig.settle();
+    assert_eq!(rig.take_replies(), [(put, Response::Ok)]);
+
+    let mut rig = D0Rig::new();
+    let spec = RecordSpec {
+        lsn: 0,
+        epoch: EPOCH,
+        expire_at: 0,
+        class: Class::Cache,
+        tombstone: false,
+        home: None,
+        key: b"ck",
+        value: b"cv",
+    };
+    let mut out = Vec::new();
+    rig.shard
+        .append_cache(7, &spec, rig.now, &mut out)
+        .expect("cache segment");
+    rig.shard.flush_cache_seg(7, false, &mut out);
+    rig.take_actions(out);
+    rig.settle();
+    pending_d1(&mut rig);
+    rig.leave_free(l.put);
+    rig.unchecked = true;
+    let put = rig.send(dput(b"more", b"v", 0));
+    assert!(rig.take_replies().is_empty());
+    assert!(!triggers(&mut rig), "cache eviction can free space first");
+    rig.settle();
+    assert_eq!(rig.take_replies(), [(put, Response::Ok)]);
+    assert_eq!(rig.shard.stats().ckpt_count, 0);
+}
+
+// Kills: waits_for_a_checkpoint ignoring a dead sealed ckpt_replay segment.
+#[test]
+fn dead_replay_segment_triggers_checkpoint_and_unblocks_parked_put() {
+    let mut rig = D0Rig::new();
+    assert_eq!(rig.req(dput(b"r0", b"v", 0)), Response::Ok);
+    let replay = rig
+        .shard
+        .d0
+        .as_ref()
+        .and_then(|d0| d0.open_seg())
+        .expect("open D0 segment");
+    checkpoint(&mut rig);
+    assert_eq!(rig.shard.ckpt_replay, Some(replay));
+
+    let mut written = 0u32;
+    while rig.shard.segs.meta(replay).map(|m| m.state) != Some(SegState::Sealed) {
+        assert_eq!(
+            rig.req(dput(&key(written), &old_value(written), 0)),
+            Response::Ok
+        );
+        written += 1;
+    }
+    assert_eq!(rig.req(ddel(b"r0")), Response::Ok);
+    for i in 0..written {
+        assert_eq!(rig.req(ddel(&key(i))), Response::Ok);
+    }
+    assert_eq!(rig.shard.segs.meta(replay).map(|m| m.rec_live), Some(0));
+
+    rig.shard.note_index_size();
+    let reserve = rig.shard.segs.reserve_put();
+    rig.leave_free(reserve);
+    rig.unchecked = true;
+    assert!(!rig.shard.cleaner_can_act());
+    assert!(rig.shard.ckpt_could_help());
+
+    let put = rig.send(dput(b"after_replay", b"ok", 0));
+    assert!(rig.take_replies().is_empty());
+    rig.settle();
+    assert_eq!(rig.take_replies(), [(put, Response::Ok)]);
+    assert_eq!(
+        rig.req(dget(b"after_replay")),
+        Response::Value(b"ok".to_vec())
+    );
+}
+
+// Kills: SpaceWait::stalls staying at SPACE_WAIT_CKPTS_MAX after real DELETEs
+// remove live durable records.
+#[test]
+fn a_real_delete_resets_space_wait_stalls() {
+    let (mut rig, _) = full_live_store();
+    let records: u32 = rig
+        .shard
+        .segs
+        .ssd_ids_in_use()
+        .into_iter()
+        .filter_map(|seg| {
+            let m = rig.shard.segs.meta(seg)?;
+            (m.stream == Stream::D0 && m.state == SegState::Sealed).then_some(m.rec_total)
+        })
+        .take(2)
+        .sum();
+    rig.send(ddel(&key(0)));
+    let put = rig.send(dput(b"more", b"v", 0));
+    assert!(rig.take_replies().is_empty());
+    let reserve = rig.shard.segs.reserve_put();
+    for _ in 0..=SPACE_WAIT_CKPTS_MAX {
+        rig.shard.wait.note_ckpt(reserve);
+    }
+    for i in 1..records {
+        rig.send(ddel(&key(i)));
+    }
+    rig.settle();
+    assert_eq!(replies_to(&mut rig, &[put]), [(put, Response::Ok)]);
+    assert_eq!(rig.req(dget(b"more")), Response::Value(b"v".to_vec()));
+}
+
+// Kills: premature ERR_FULL when the cleaner stalled only on ram_free == 0
+// while RAM eviction is actively pending.
+#[test]
+fn a_put_waits_when_cleaner_stalled_for_ram_and_eviction_is_pending() {
+    fn sealed_d0_count(rig: &D0Rig) -> usize {
+        rig.shard
+            .segs
+            .ssd_ids_in_use()
+            .into_iter()
+            .filter(|&seg| {
+                rig.shard
+                    .segs
+                    .meta(seg)
+                    .is_some_and(|m| m.stream == Stream::D0 && m.state == SegState::Sealed)
+            })
+            .count()
+    }
+
+    let mut rig = D0Rig::new();
+    let mut n = 0u32;
+    let mut first_in_second = None;
+    while sealed_d0_count(&rig) < 2 {
+        if sealed_d0_count(&rig) == 1 && first_in_second.is_none() {
+            first_in_second = Some(n);
+        }
+        assert_eq!(rig.req(dput(&key(n), &old_value(n), 0)), Response::Ok);
+        n += 1;
+    }
+    let keep_second = first_in_second.expect("second segment started");
+    for i in 0..n {
+        if i != 0 && i != keep_second {
+            assert_eq!(rig.req(ddel(&key(i))), Response::Ok);
+        }
+    }
+    checkpoint(&mut rig);
+    rig.shard.note_index_size();
+    let reserve = rig.shard.segs.reserve_put();
+    rig.leave_free(reserve);
+    rig.unchecked = true;
+
+    // Overwrite one cache key without tick() so ram_free reaches 0 with
+    // eviction_pending() and without allocating overflow buckets.
+    let big = vec![1u8; VAL_MAX];
+    while rig.shard.segs.ram_free() > 0 {
+        rig.send(Op::Put {
+            class: Class::Cache,
+            key: b"ramfill".to_vec(),
+            value: big.clone(),
+            ttl_s: 0,
+        });
+        rig.take_replies();
+    }
+    assert!(rig.shard.eviction_pending());
+
+    // Run clean_tick alone so the cleaner stalls on ram_free == 0.
+    for _ in 0..8 {
+        if rig.shard.cleaner.sweep.as_ref().is_some_and(|s| s.stalled) {
+            break;
+        }
+        let mut out = Vec::new();
+        rig.shard.clean_tick(TICK_BUDGET, rig.now, &mut out);
+        rig.take_actions(out);
+    }
+    assert!(rig.shard.cleaner.sweep.as_ref().is_some_and(|s| s.stalled));
+    assert!(!rig.shard.cleaner_can_act());
+
+    let put = rig.send(dput(b"after_ram", b"ok", 0));
+    assert!(rig.take_replies().is_empty());
+    rig.settle();
+    assert_eq!(rig.take_replies(), [(put, Response::Ok)]);
 }

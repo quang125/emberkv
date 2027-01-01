@@ -486,8 +486,12 @@ impl Shard {
 
     /// Eligibility rules that depend on the shard, in addition to `SegMeta`.
     pub(crate) fn cleaner_allows(&self, seg: SegId) -> bool {
-        self.ckpt_replay != Some(seg)
-            && !self.d0_closing.contains(&seg)
+        self.ckpt_replay != Some(seg) && self.cleaner_allows_except_replay(seg)
+    }
+
+    /// Eligibility rules that depend on the shard, excluding `ckpt_replay`.
+    pub(crate) fn cleaner_allows_except_replay(&self, seg: SegId) -> bool {
+        !self.d0_closing.contains(&seg)
             && !self.copy_in_flight(seg)
             && !self.cleaner.read_failed.contains(&seg)
             && !self.clean_read_in_flight(seg)

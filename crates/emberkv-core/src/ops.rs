@@ -429,9 +429,14 @@ impl Shard {
             Err(resp) => return reply(req.conn, req_id, resp, out),
         };
         let lock = self.lock_of(checked);
+        let is_write = is_durable_write(&req.op);
         if self.wait.has(lock) {
+            if is_write && self.wait.is_full() {
+                self.stats.full_ssd += 1;
+                return reply(req.conn, req_id, Response::ErrFull, out);
+            }
             let id = self.ops.insert(Pending::Queued(req));
-            self.wait.queue(lock, [id]);
+            self.wait.queue(lock, [(id, is_write)]);
         } else if self.locks.is_held(lock) {
             let id = self.ops.insert(Pending::Queued(req));
             self.locks.enqueue(lock, id);
@@ -1524,6 +1529,9 @@ impl Shard {
         if let Some((addr, _)) = new {
             self.raise_live(addr.seg());
         }
+        if probe.class == Class::Durable && old.is_some() {
+            self.wait.reset_progress();
+        }
         Ok(())
     }
 
@@ -1636,7 +1644,15 @@ impl Shard {
     ) {
         loop {
             if self.wait.has(lock) {
-                return self.wait.queue(lock, waiting);
+                let ops = &self.ops;
+                let items = waiting.into_iter().map(|id| {
+                    let is_write = matches!(
+                        ops.get(id),
+                        Some(Pending::Queued(req)) if is_durable_write(&req.op)
+                    );
+                    (id, is_write)
+                });
+                return self.wait.queue(lock, items);
             }
             if self.locks.is_held(lock) {
                 if !waiting.is_empty() {
@@ -1733,8 +1749,21 @@ fn hot_home(segs: &SegTab, addr: Addr) -> Option<Addr> {
     segs.read(addr)?.ok()?.home
 }
 
+fn is_durable_write(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Put {
+            class: Class::Durable,
+            ..
+        } | Op::Delete {
+            class: Class::Durable,
+            ..
+        }
+    )
+}
+
 /// Emits a reply, unless the connection has closed (`conn` is `None`).
-pub(crate) fn reply(conn: Option<u64>, req_id: u32, resp: Response, out: &mut Vec<Action>) {
+fn reply(conn: Option<u64>, req_id: u32, resp: Response, out: &mut Vec<Action>) {
     if let Some(conn) = conn {
         out.push(Action::Reply { conn, req_id, resp });
     }

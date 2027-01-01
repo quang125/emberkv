@@ -281,7 +281,12 @@ impl Shard {
                 };
                 match refused {
                     Some(resp) => out.push(Action::Reply { conn, req_id, resp }),
-                    None => self.submit_request(conn, req_id, op, now, out),
+                    None => {
+                        if self.wait.is_full() {
+                            self.wake_waiting(now, out);
+                        }
+                        self.submit_request(conn, req_id, op, now, out);
+                    }
                 }
             }
             Event::Shutdown => match self.phase {
@@ -699,6 +704,8 @@ pub(crate) mod testkit {
         pub unchecked: bool,
         /// Blocks ever submitted: none may be submitted twice (INV-10).
         submitted: BTreeSet<u64>,
+        /// Whether the shard has emitted a `WakeAt` not yet answered by `tick`.
+        pub wake_pending: bool,
         next_req: u32,
     }
 
@@ -727,6 +734,7 @@ pub(crate) mod testkit {
                 others: Vec::new(),
                 unchecked: false,
                 submitted: BTreeSet::new(),
+                wake_pending: false,
                 next_req: 1,
             }
         }
@@ -782,7 +790,7 @@ pub(crate) mod testkit {
                             .collect();
                         self.io.push_back(Io::Sync { io, covers });
                     }
-                    Action::WakeAt { .. } => {}
+                    Action::WakeAt { .. } => self.wake_pending = true,
                     Action::Trim { offset, len } => {
                         self.trimmed(offset, len);
                         self.others.push(Action::Trim { offset, len });
@@ -930,6 +938,7 @@ pub(crate) mod testkit {
         }
 
         pub fn tick(&mut self) {
+            self.wake_pending = false;
             let mut out = Vec::new();
             Machine::tick(&mut self.shard, self.now, &mut out);
             self.take_actions(out);
@@ -1016,12 +1025,16 @@ pub(crate) mod testkit {
         pub fn settle(&mut self) {
             self.tick();
             // A write that waits for space can need ticks that no I/O brings
-            // (`WakeAt`, which this rig leaves out).
+            // (`WakeAt`); only tick when the shard actually asked to be woken.
             for _ in 0..100_000 {
                 if !self.step() {
                     if self.shard.wait.is_empty() {
                         return;
                     }
+                    assert!(
+                        self.wake_pending,
+                        "parked write left with no I/O and no WakeAt"
+                    );
                     self.tick();
                 }
             }
@@ -1050,6 +1063,7 @@ pub(crate) mod testkit {
             self.io.clear();
             self.replies.clear();
             self.submitted.clear();
+            self.wake_pending = false;
             let mut out = Vec::new();
             self.shard = Shard::open(self.shard.cfg.clone(), self.now, &mut out);
             self.take_actions(out);
