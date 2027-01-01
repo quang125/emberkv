@@ -79,12 +79,12 @@ readonly PROC_ROOT="$LIVE_PROC_ROOT" SYS_ROOT="$LIVE_SYS_ROOT"
 #   2. the worker and its process group. The worker is the supervisor's child and
 #      stays unreaped until after the last signal, so the kernel cannot give its
 #      id, which is also the group and session id, to anybody else.
-# Zombies count as stopped. What remains: a process that left both the group and
-# the cgroup is reported (the supervisor is a subreaper, so it sees it) and left
-# running, never hunted; whatever somebody else moves into the benchmark cgroup
-# is treated as workload; SIGKILL of the supervisor itself runs no cleanup.
+# A process counts as stopped when all its threads are dead or zombies.
+# The supervisor is a subreaper. It reports processes that leave both the
+# group and cgroup and leaves them running. It treats any process moved into
+# the benchmark cgroup as workload. SIGKILL of the supervisor runs no cleanup.
 readonly SUPERVISOR_PY='# workload-supervisor
-import ctypes, os, select, signal, sys, time
+import ctypes, errno, os, select, signal, sys, time
 
 join, report, prefix, unit, status = sys.argv[1:6]
 term_tenths, kill_tenths, controller = (int(a) for a in sys.argv[6:9])
@@ -106,18 +106,39 @@ def finish(state, code):
     os._exit(code)
 
 
-def stat(pid):
+def read_stat(path):
     try:
-        with open("/proc/%d/stat" % pid, "rb") as source:
-            fields = source.read().rsplit(b")", 1)[1].split()
+        with open(path, "rb") as source:
+            _, separator, tail = source.read().rpartition(b")")
     except (FileNotFoundError, ProcessLookupError):
         return None
-    return fields[0].decode(), int(fields[1]), int(fields[2]), fields[19]
+    fields = tail.split()
+    if not separator or len(fields) < 20 or len(fields[0]) != 1:
+        raise ValueError("incomplete process stat")
+    return fields[0].decode("ascii"), int(fields[1]), int(fields[2]), fields[19]
+
+
+def stat(pid):
+    try:
+        return read_stat("/proc/%d/stat" % pid)
+    except (PermissionError, ValueError):
+        return None
 
 
 def running(pid):
-    info = stat(pid)
-    return info is not None and info[0] not in "ZX"
+    # A zombie leader can still have live threads.
+    tasks = "/proc/%d/task" % pid
+    try:
+        for tid in os.listdir(tasks):
+            info = read_stat(tasks + "/" + tid + "/stat")
+            if info is not None and info[0] not in "ZXx":
+                return True
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except (PermissionError, ValueError):
+        # For a known workload process, an unreadable state is unconfirmed.
+        return True
+    return False
 
 
 def processes():
@@ -169,13 +190,16 @@ def signal_member(pid, number):
         return
     try:
         handle = os.pidfd_open(pid)
-    except ProcessLookupError:
-        return
+    except OSError as error:
+        # A PID that disappears can reappear as a TID, which pidfd_open rejects.
+        if error.errno in (errno.ESRCH, errno.ENOENT, errno.EINVAL, errno.EACCES, errno.EPERM):
+            return
+        raise
     try:
         after = stat(pid)
         if after is not None and after[3] == before[3] and pid in members():
             signal.pidfd_send_signal(handle, number)
-    except ProcessLookupError:
+    except (PermissionError, ProcessLookupError):
         pass
     finally:
         os.close(handle)
@@ -199,15 +223,30 @@ def signal_all(number):
             pass
 
 
-# Reap adopted orphans as they exit, so that the workload sees them go. The
-# worker is only looked at, never reaped here.
+def adopted():
+    for pid in processes():
+        if pid != worker:
+            info = stat(pid)
+            if info is not None and info[1] == me:
+                yield pid
+
+
+# Reap adopted orphans as they exit, while reserving the worker PID.
 def reap_orphans():
     while True:
         try:
             info = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         except ChildProcessError:
             return
-        if info is None or info.si_pid == worker:
+        if info is None:
+            return
+        if info.si_pid == worker:
+            # P_ALL can keep returning the unreaped worker first.
+            for pid in adopted():
+                try:
+                    os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    pass
             return
         os.waitpid(info.si_pid, 0)
 
@@ -230,6 +269,11 @@ if (libc.prctl(36, 1, 0, 0, 0) != 0 or not hasattr(os, "pidfd_open")
     say("error: the workload supervisor needs child subreapers and pidfds")
     finish("stopped", 126)
 os.setsid()
+# The supervisor needs only the control pipe on stdin and its output streams.
+for name in os.listdir("/proc/self/fd"):
+    fd = int(name)
+    if fd > 2:
+        os.closerange(fd, fd + 1)
 wake_read, wake_write = os.pipe()
 os.set_blocking(wake_write, False)
 signal.signal(signal.SIGCHLD, lambda number, frame: None)
@@ -242,10 +286,13 @@ except OSError as error:
 if worker == 0:
     try:
         signal.set_wakeup_fd(-1)
+        os.close(wake_read)
+        os.close(wake_write)
         for number in quiet + (signal.SIGCHLD, signal.SIGXFSZ):
             signal.signal(number, signal.SIG_DFL)
         os.setsid()
-        os.dup2(os.open("/dev/null", os.O_RDONLY), 0)
+        with open("/dev/null", "rb") as null:
+            os.dup2(null.fileno(), 0)
         if join:
             with open(join + "/cgroup.procs", "w") as out:
                 out.write("%d\n" % os.getpid())
@@ -274,15 +321,14 @@ try:
                 say("error: cannot confirm that the workload stopped (process group %d)" % worker)
                 finish("unconfirmed", 125)
     reap_orphans()
-    escaped = []
-    for pid in processes():
-        info = stat(pid)
-        if pid != worker and info is not None and info[1] == me and info[0] not in "ZX":
-            escaped.append(pid)
+    escaped = [pid for pid in adopted() if running(pid)]
     for pid in escaped:
         say("error: process %d is still running outside the workload process group "
             "and cgroup; it was not signalled" % pid)
-    code = os.waitstatus_to_exitcode(os.waitpid(worker, 0)[1])
+    pid, wait_status = os.waitpid(worker, os.WNOHANG)
+    if pid == 0:
+        raise RuntimeError("worker is still running")
+    code = os.waitstatus_to_exitcode(wait_status)
 except Exception as error:
     say("error: cannot confirm that the workload stopped: %s" % error)
     try:
@@ -1258,15 +1304,18 @@ launch_supervisor() {
     (
         trap '' INT TERM HUP PIPE
         exec {CONTROL_FD}>&-
+        exec {CONTROL_READ_FD}<&-
         if [[ -n "$WIPE_DEV" ]]; then exec {WIPE_FD}<&-; fi
         run_in_cgroup "$1" "$2"
     ) <&"$CONTROL_READ_FD" &
 }
 
-# "$!" names the supervisor only if a fork really happened for it.
+# A failed fork can leave "$!" unchanged. A reused PID still has a shell job.
 adopt_supervisor() {
-    [[ -n "${!:-}" && "${!:-}" != "$PREVIOUS_BACKGROUND" ]] || return 1
-    SUPERVISOR_PID="$!"
+    local pid="${!:-}"
+    [[ -n "$pid" ]] || return 1
+    [[ "$pid" != "$PREVIOUS_BACKGROUND" ]] || supervisor_is_running "$pid" || return 1
+    SUPERVISOR_PID="$pid"
     WORKLOAD_LAUNCHING=0
 }
 
@@ -1285,6 +1334,7 @@ start_workload() {
     launch_supervisor "$1" "$2"
     adopt_supervisor || die "could not start the workload supervisor"
     exec {CONTROL_READ_FD}<&-
+    CONTROL_READ_FD=""
 }
 
 check_cgroup() {
@@ -1355,7 +1405,7 @@ run_worker_cmd() {
 run_workload() {
     local i="$1"
     verify_worker_cgroup
-    # The controller stops whatever is left in this cgroup.
+    # The supervisor uses this to find the scope during shutdown.
     printf '%s\n' "$SYS_ROOT/fs/cgroup${WORKER_CGROUP_REL}" >"$OUT_DIR/run-${i}-cgroup"
 
     echo "==> load"
@@ -1366,7 +1416,7 @@ run_workload() {
     local w=0 stabilized=0 w_out w_ops start
     while ((w < WARMUP_MAX_WINDOWS)); do
         w=$((w + 1))
-        run_worker_cmd "$WARMUP_CMD" >"$OUT_DIR/run-${i}-warmup-${w}.log"
+        run_worker_cmd "$WARMUP_CMD" >"$OUT_DIR/run-${i}-warmup-${w}.log" 2>"$OUT_DIR/run-${i}-warmup-${w}.err"
         w_out="$(cat -- "$OUT_DIR/run-${i}-warmup-${w}.log")"
         w_ops="$(extract_metric "$w_out" ops_per_s)"
         [[ ${#w_ops} -le 64 && "$w_ops" =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
@@ -1388,7 +1438,7 @@ run_workload() {
     flush_drive_writes
     sec_before="$(read_sectors_written "$DRIVE_NAME")"
     echo "==> measure (sectors_written before=$sec_before)"
-    run_worker_cmd "$MEASURE_CMD" >"$OUT_DIR/run-${i}-measure.log"
+    run_worker_cmd "$MEASURE_CMD" >"$OUT_DIR/run-${i}-measure.log" 2>"$OUT_DIR/run-${i}-measure.err"
     flush_drive_writes
     sec_after="$(read_sectors_written "$DRIVE_NAME")"
     m_out="$(cat -- "$OUT_DIR/run-${i}-measure.log")"
@@ -1527,15 +1577,14 @@ unmount_prepared() {
 }
 
 supervisor_is_running() {
-    local line
-    { IFS= read -r line <"/proc/$SUPERVISOR_PID/stat"; } 2>/dev/null || return 1
-    [[ "${line##*) }" != [ZX]' '* ]]
+    local pid="${1:-$SUPERVISOR_PID}"
+    [[ $'\n'$(jobs -p)$'\n' == *$'\n'"$pid"$'\n'* ]]
 }
 
 # Ask the supervisor to stop the workload and require its confirmation. Its own
 # limits bound the wait; this one only covers a supervisor that hangs.
 stop_workload() {
-    local tenths state=""
+    local waited="${1:-0}" tenths state=""
     if ((WORKLOAD_LAUNCHING)); then
         adopt_supervisor || true
         WORKLOAD_LAUNCHING=0
@@ -1544,9 +1593,13 @@ stop_workload() {
         exec {CONTROL_FD}>&-
         CONTROL_FD=""
     fi
+    if [[ -n "$CONTROL_READ_FD" ]]; then
+        exec {CONTROL_READ_FD}<&-
+        CONTROL_READ_FD=""
+    fi
     [[ -n "$SUPERVISOR_PID" ]] || return 0
     for ((tenths = 0; tenths < 2 * (STOP_TERM_TENTHS + STOP_KILL_TENTHS) + 100; tenths++)); do
-        [[ ! -s "$WORKLOAD_STATUS_FILE" ]] || break
+        [[ "$waited" == 0 && ! -s "$WORKLOAD_STATUS_FILE" ]] || break
         supervisor_is_running || break
         "$SAFE_BIN/sleep" 0.1
     done
@@ -1917,7 +1970,7 @@ WORKER
         start_workload "$worker" "$i"
         run_rc=0
         wait "$SUPERVISOR_PID" || run_rc=$?
-        stop_workload || die "run $i: the workload was not completely stopped"
+        stop_workload 1 || die "run $i: the workload was not completely stopped"
         if ((run_rc != 0)); then
             if [[ -f "$error_file" ]]; then
                 read -r w sec_before sec_after <"$error_file" || die "cannot read counter error"
