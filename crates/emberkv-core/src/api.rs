@@ -568,8 +568,10 @@ pub trait Machine {
         CleanView::default()
     }
     /// INV-24 alone, cheap enough for a simulator to ask after every step: the
-    /// state it forbids lasts only while a lock is held.
-    fn check_key_locks(&self) -> Result<(), String> {
+    /// state it forbids lasts only while a lock is held. `seen` belongs to the
+    /// caller and starts as `u64::MAX`: a machine may keep a count in it and
+    /// skip the check while nothing that could break the invariant happened.
+    fn check_key_locks(&self, _seen: &mut u64) -> Result<(), String> {
         Ok(())
     }
     /// Whether both superblock copies carry the state of the opening once the

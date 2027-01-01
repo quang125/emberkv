@@ -251,6 +251,8 @@ pub struct Index {
     used: u64,
     /// Non-empty slots in overflow buckets, kept by every change.
     ovf_used: u64,
+    /// Times a slot left its address: `replace`, `remove`, `remove_where`.
+    dropped: u64,
 }
 
 /// `Index::insert` needed a new overflow bucket and the overflow area already
@@ -278,6 +280,7 @@ impl Index {
             ovf_limit: OVF_BUCKETS_MAX,
             used: 0,
             ovf_used: 0,
+            dropped: 0,
         }
     }
 
@@ -345,6 +348,7 @@ impl Index {
             Some(Found { id, i, .. }) => {
                 let cell = &mut self.get_mut(id).slots[i];
                 *cell = cell.with_addr(new, span);
+                self.dropped += 1;
                 true
             }
             None => false,
@@ -362,6 +366,7 @@ impl Index {
         let after = bk.next;
         let emptied = bk.is_empty();
         self.used -= 1;
+        self.dropped += 1;
         if matches!(id, BucketId::Overflow(_)) {
             self.ovf_used -= 1;
         }
@@ -407,6 +412,7 @@ impl Index {
                         // right even if a later call of `f` panics.
                         self.get_mut(id).slots[i] = Slot::EMPTY;
                         self.used -= 1;
+                        self.dropped += 1;
                         if matches!(id, BucketId::Overflow(_)) {
                             self.ovf_used -= 1;
                         }
@@ -430,6 +436,12 @@ impl Index {
     }
 
     // --- sizes and full scans -------------------------------------------------
+
+    /// How many times a slot left its address so far. While this stands still,
+    /// every address found in the index is still there.
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped
+    }
 
     /// Slots in use.
     pub fn used_slots(&self) -> u64 {

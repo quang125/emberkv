@@ -1108,6 +1108,8 @@ pub struct Runner<M: Machine> {
     copy_segs: BTreeSet<u64>,
     /// The cleaner as seen from outside; kept only with `sweep`.
     sw: SweepTrack,
+    /// The count `Machine::check_key_locks` keeps between two calls.
+    locks_seen: u64,
     /// The read of a sweep was submitted and a crash is to come at once.
     pre_sweep: bool,
     /// The `WriteDone` being handled belongs to the checkpoint: kind of its `Write`.
@@ -1230,6 +1232,7 @@ impl<M: Machine> Runner<M> {
             ckpt_segs: BTreeSet::new(),
             copy_segs: BTreeSet::new(),
             sw: SweepTrack::default(),
+            locks_seen: u64::MAX,
             pre_sweep: false,
             cause: None,
             handle_n: 0,
@@ -2197,10 +2200,11 @@ impl<M: Machine> Runner<M> {
             return Ok(());
         };
         if !matches!(m.phase(), Phase::Ready | Phase::Draining) {
+            self.locks_seen = u64::MAX;
             return Ok(());
         }
         if self.sc.sweep.is_some() {
-            if let Err(detail) = m.check_key_locks() {
+            if let Err(detail) = m.check_key_locks(&mut self.locks_seen) {
                 return Err(self.fail(INV_24, detail));
             }
         }

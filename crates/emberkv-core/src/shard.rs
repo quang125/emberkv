@@ -492,7 +492,12 @@ impl Machine for Shard {
         check_cleaner::clean_view(self)
     }
 
-    fn check_key_locks(&self) -> Result<(), String> {
+    fn check_key_locks(&self, seen: &mut u64) -> Result<(), String> {
+        // A saved address was in the index when it was saved: only a slot that
+        // left its address since can have broken that.
+        if std::mem::replace(seen, self.index.dropped()) == self.index.dropped() {
+            return Ok(());
+        }
         check::check_pending_slots(self)
     }
 
