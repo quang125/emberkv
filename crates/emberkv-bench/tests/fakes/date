@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# A wall clock that steps back one second at every reading (h8 test).
+file="$(dirname "$0")/clock"
+t=$(($(cat "$file" 2>/dev/null || echo 2000000000) - 1))
+echo "$t" >"$file"
+echo "${t}000000000"

@@ -64,12 +64,17 @@ pub struct TraceCfg {
 }
 
 /// Counters returned after replaying a trace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TraceSummary {
     pub total: u64,
     pub sent: u64,
     pub skipped: u64,
     pub err_full: u64,
+    /// Trace time from the first to the last replayed record, in seconds.
+    pub span_s: u64,
+    /// Largest wall-clock seconds the replay fell behind its schedule. The
+    /// server's `--wall-scale` clock does not wait for a late replay.
+    pub behind_s: f64,
 }
 
 impl TraceSummary {
@@ -267,6 +272,12 @@ fn flush_batch(
         summary.sent += 1;
     }
 
+    let due = batch_ts.saturating_sub(t0) as f64 / speed;
+    let lag = (start.elapsed().as_secs_f64() - due).max(0.0);
+    if lag > summary.behind_s {
+        summary.behind_s = lag;
+    }
+
     batch.clear();
     Ok(())
 }
@@ -397,6 +408,7 @@ pub(crate) fn replay_trace_with_diag(
             }
         }
         batch_ts = Some(record.ts_s);
+        summary.span_s = summary.span_s.max(record.ts_s.saturating_sub(origin));
         batch.push(Pending { line_no, record });
     }
 
@@ -457,6 +469,7 @@ mod tests {
         get_status: Mutex<Option<Status>>,
         put_status: Mutex<Option<Status>>,
         biggest_burst: AtomicU64,
+        first_get_delay_ms: AtomicU64,
     }
 
     fn start_server(fake: &Arc<FakeTraceServer>) -> u16 {
@@ -493,6 +506,8 @@ mod tests {
                                     .encode(&mut resp.payload);
                                 }
                                 Opcode::Get => {
+                                    let delay = fake.first_get_delay_ms.swap(0, Ordering::Relaxed);
+                                    thread::sleep(Duration::from_millis(delay));
                                     burst += 1;
                                     fake.requests.lock().expect("lock").push(req);
                                     if let Some(st) = *fake.get_status.lock().expect("lock") {
@@ -661,6 +676,7 @@ mod tests {
                 sent: 0,
                 skipped: 0,
                 err_full: 0,
+                ..TraceSummary::default()
             }
         );
         assert_eq!(summary.skipped_pct(), 0.0);
@@ -689,14 +705,16 @@ mod tests {
         let mut diag = Vec::new();
         let summary = replay_trace_with_diag(&trace_cfg(port, file.path()), &mut diag).unwrap();
         assert_eq!(
-            summary,
-            TraceSummary {
-                total: 10,
-                sent: 4,
-                skipped: 6,
-                err_full: 0,
-            }
+            (
+                summary.total,
+                summary.sent,
+                summary.skipped,
+                summary.err_full,
+                summary.span_s
+            ),
+            (10, 4, 6, 0, 0)
         );
+        assert!(summary.behind_s.is_finite() && summary.behind_s >= 0.0);
         assert!((summary.skipped_pct() - 60.0).abs() < 1e-9);
 
         let diag_text = String::from_utf8(diag).expect("utf8 diag");
@@ -804,6 +822,34 @@ mod tests {
     }
 
     #[test]
+    fn replay_reports_subsecond_lag_even_if_it_catches_up() {
+        let fake = Arc::new(FakeTraceServer::default());
+        fake.first_get_delay_ms.store(200, Ordering::Relaxed);
+        let port = start_server(&fake).to_string();
+        let file = TempFile::new("lag.csv", b"1,k1,2,0,1,get,0\n13,k2,2,0,1,get,0\n");
+        let args = [
+            "trace",
+            "--port",
+            &port,
+            "--file",
+            file.path().to_str().expect("path"),
+            "--speed",
+            "20",
+        ]
+        .map(String::from);
+        let mut out = Vec::new();
+        crate::run(&args, &mut out).expect("replay");
+        let out = String::from_utf8(out).expect("output");
+        let lag: f64 = out
+            .lines()
+            .find_map(|line| line.strip_prefix("behind_s="))
+            .expect("lag")
+            .parse()
+            .expect("seconds");
+        assert!(lag >= 0.15, "{out}");
+    }
+
+    #[test]
     fn replay_trace_counts_err_full_and_fails_on_unexpected_status() {
         let data = b"\
 1,k1,2,8,1,set,60
@@ -817,14 +863,16 @@ mod tests {
         let summary = replay_trace_with_diag(&trace_cfg(port, file.path()), &mut Vec::new())
             .expect("err_full continues");
         assert_eq!(
-            summary,
-            TraceSummary {
-                total: 3,
-                sent: 3,
-                skipped: 0,
-                err_full: 2,
-            }
+            (
+                summary.total,
+                summary.sent,
+                summary.skipped,
+                summary.err_full,
+                summary.span_s
+            ),
+            (3, 3, 0, 2, 0)
         );
+        assert!(summary.behind_s.is_finite() && summary.behind_s >= 0.0);
 
         let fake2 = Arc::new(FakeTraceServer::default());
         *fake2.get_status.lock().expect("lock") = Some(Status::ErrCorrupt);
