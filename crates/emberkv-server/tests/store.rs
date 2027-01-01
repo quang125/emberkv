@@ -2208,7 +2208,21 @@ fn sigterm_under_write_load_exits_zero_and_keeps_every_confirmed_key() {
 // === T-8.2: one thread, ring, file and port per shard; --pin; Fatal ==========
 
 /// Reads `Cpus_allowed_list` for every `shard-*` thread of process `pid`.
+///
+/// A new io_uring worker carries the name of its parent until the kernel renames
+/// it, so a name seen twice is looked at again before it counts.
 fn shard_thread_cpus(pid: u32) -> std::collections::BTreeMap<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match try_shard_thread_cpus(pid) {
+            Ok(cpus) => return cpus,
+            Err(why) => assert!(Instant::now() < deadline, "{why}"),
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn try_shard_thread_cpus(pid: u32) -> Result<std::collections::BTreeMap<String, String>, String> {
     let mut out = std::collections::BTreeMap::new();
     let task_dir = format!("/proc/{pid}/task");
     for entry in fs::read_dir(&task_dir).expect("read /proc/<pid>/task") {
@@ -2220,19 +2234,20 @@ fn shard_thread_cpus(pid: u32) -> std::collections::BTreeMap<String, String> {
         if !name.starts_with("shard-") {
             continue;
         }
-        let status = fs::read_to_string(path.join("status")).expect("read thread status");
+        let Ok(status) = fs::read_to_string(path.join("status")) else {
+            continue; // The thread has ended.
+        };
         let cpus = status
             .lines()
             .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
             .expect("Cpus_allowed_list in /proc/<pid>/task/<tid>/status")
             .trim()
             .to_string();
-        assert!(
-            out.insert(name.to_string(), cpus).is_none(),
-            "duplicate thread name {name}"
-        );
+        if out.insert(name.to_string(), cpus).is_some() {
+            return Err(format!("duplicate thread name {name}"));
+        }
     }
-    out
+    Ok(out)
 }
 
 /// Counts open `io_uring` file descriptors of process `pid`.

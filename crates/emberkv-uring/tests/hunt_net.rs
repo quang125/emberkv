@@ -538,10 +538,16 @@ fn hunt_net_seeded_adversarial_clients_with_healthy_canary_ram_only() {
                     c.send_raw(&stream[pos..pos + step]).expect("split write");
                     pos += step;
                 }
-                for (id, want_st) in expect {
-                    let r = c.recv();
-                    assert_eq!((r.req_id, r.status), (id, want_st), "case {case}");
-                }
+                // Answers may come out of request order (protocol.md section 4).
+                let mut got: Vec<_> = expect
+                    .iter()
+                    .map(|_| {
+                        let r = c.recv();
+                        (r.req_id, r.status)
+                    })
+                    .collect();
+                got.sort_by_key(|&(id, _)| id);
+                assert_eq!(got, expect, "case {case}");
             }
             3 => {
                 // Exact FRAME_REQ_MAX frame (1 MiB body) -> ErrTooLarge, connection stays alive.
