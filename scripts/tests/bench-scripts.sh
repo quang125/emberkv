@@ -11,6 +11,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ENV_SCRIPT="$ROOT/scripts/bench-env.sh"
 RUN_SCRIPT="$ROOT/scripts/bench-run.sh"
 H6_SCRIPT="$ROOT/scripts/bench-h6.sh"
+SERVER_SCRIPT="$ROOT/scripts/bench-server.sh"
 
 mkdir -p "$ROOT/target"
 TMP="$(mktemp -d "$ROOT/target/bench-scripts-test.XXXXXX")"
@@ -428,7 +429,7 @@ assert_no_destructive_invoked() {
 }
 
 echo "=== syntax checks ==="
-for s in "$ENV_SCRIPT" "$RUN_SCRIPT" "$H6_SCRIPT" "$ROOT/scripts/tests/bench-scripts.sh"; do
+for s in "$ENV_SCRIPT" "$RUN_SCRIPT" "$H6_SCRIPT" "$SERVER_SCRIPT" "$ROOT/scripts/tests/bench-scripts.sh"; do
     if bash -n "$s"; then
         pass "bash -n $(basename "$s")"
     else
@@ -436,7 +437,7 @@ for s in "$ENV_SCRIPT" "$RUN_SCRIPT" "$H6_SCRIPT" "$ROOT/scripts/tests/bench-scr
     fi
 done
 if command -v shellcheck >/dev/null 2>&1; then
-    for s in "$ENV_SCRIPT" "$RUN_SCRIPT" "$H6_SCRIPT" "$ROOT/scripts/tests/bench-scripts.sh"; do
+    for s in "$ENV_SCRIPT" "$RUN_SCRIPT" "$H6_SCRIPT" "$SERVER_SCRIPT" "$ROOT/scripts/tests/bench-scripts.sh"; do
         if shellcheck "$s"; then
             pass "shellcheck $(basename "$s")"
         else
@@ -2058,6 +2059,286 @@ out="$(PATH="$d/bin:$PATH" BENCH_PROC_ROOT="$d/proc" BENCH_SYS_ROOT="$d/sys" \
     STUB_FINDMNT_MAJMIN='259:0 ext4 rw,noatime' STUB_LSBLK_PKNAME='' \
     "$ENV_SCRIPT" --device "$d/dev/by-id-ssd")"
 assert_contains "bench_env --device follows a link" '"filesystem": "ext4"' "$out"
+
+echo "=== bench-server.sh tests (Findings 1, 2, 3, 6, 7, 9, Note 10) ==="
+BS="$TMP/bench-server"
+mkdir -p "$BS/out" "$BS/proc/self" "$BS/sys/block/nvme0n1" "$BS/sys/fs/cgroup/bench-test.scope"
+
+# Harmless fake TCP server written in Python:
+#   fake_server.py <port> <mode> [pid_out_file]
+# Modes: normal | ignore_term | no_bind | exit_fast
+cat >"$BS/fake_server.py" <<'PY'
+import os
+import signal
+import socket
+import sys
+import time
+
+port = int(sys.argv[1])
+mode = sys.argv[2]
+pid_marker = sys.argv[3] if len(sys.argv) > 3 else ""
+
+if pid_marker:
+    with open(pid_marker, "w") as f:
+        f.write(f"{os.getpid()}\n")
+
+if mode == "exit_fast":
+    sys.exit(1)
+
+if mode == "ignore_term":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+else:
+    def _stop(_sig, _frame):
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, _stop)
+
+if mode == "no_bind":
+    time.sleep(30)
+    sys.exit(0)
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(8)
+srv.settimeout(0.2)
+while True:
+    try:
+        conn, _ = srv.accept()
+        conn.close()
+    except socket.timeout:
+        pass
+PY
+
+pick_free_port() {
+    python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+}
+
+# 1. Start, identity (exact server PID + starttime), readiness, and clean stop.
+P1="$(pick_free_port)"
+PID1="$BS/out/run-1-fake.pid"
+LOG1="$BS/out/run-1-fake.log"
+MARK1="$BS/fake1.pid"
+"$SERVER_SCRIPT" start --pid-file "$PID1" --log "$LOG1" --port "$P1" --ready-timeout 5 \
+    -- python3 "$BS/fake_server.py" "$P1" normal "$MARK1"
+read -r saved_pid saved_start <"$PID1"
+real_pid="$(cat "$MARK1")"
+assert_eq "bench-server start records server own PID (not a subshell)" "$real_pid" "$saved_pid"
+actual_start="$(awk -F') ' '{ split($NF, a, " "); print a[20] }' "/proc/$real_pid/stat")"
+assert_eq "bench-server start records /proc/<pid>/stat starttime" "$actual_start" "$saved_start"
+"$SERVER_SCRIPT" stop --pid-file "$PID1" --timeout 5
+assert_eq "bench-server stop removes pid file" "0" "$([[ -e "$PID1" ]] && echo 1 || echo 0)"
+if pid_running "$real_pid"; then
+    kill -KILL "$real_pid" 2>/dev/null || true
+    fail "bench-server stop left server process running"
+else
+    pass "bench-server stop terminated server cleanly"
+fi
+
+# 2. Custom --ready-cmd succeeds when server is alive and ready.
+P2="$(pick_free_port)"
+PID2="$BS/out/run-2-fake.pid"
+LOG2="$BS/out/run-2-fake.log"
+"$SERVER_SCRIPT" start --pid-file "$PID2" --log "$LOG2" --port "$P2" --ready-timeout 5 \
+    --ready-cmd "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", $P2), 0.2); s.close()'" \
+    -- python3 "$BS/fake_server.py" "$P2" normal
+"$SERVER_SCRIPT" stop --pid-file "$PID2" --timeout 5
+pass "bench-server start/stop with custom --ready-cmd"
+
+# 3. Port already in use is refused BEFORE launching the new server (Finding 9).
+P3="$(pick_free_port)"
+python3 "$BS/fake_server.py" "$P3" normal </dev/null >/dev/null 2>&1 &
+occ_pid=$!
+for _ in $(seq 1 40); do
+    python3 -c "import socket; s=socket.create_connection(('127.0.0.1', $P3), 0.1); s.close()" 2>/dev/null && break
+    sleep 0.05
+done
+MARK3="$BS/should-not-start.pid"
+rc=0
+err="$("$SERVER_SCRIPT" start --pid-file "$BS/out/run-3-fake.pid" --log "$BS/out/run-3-fake.log" \
+    --port "$P3" --ready-timeout 2 -- python3 "$BS/fake_server.py" "$P3" normal "$MARK3" 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server refuses busy port" || fail "bench-server refuses busy port"
+assert_contains "bench-server busy port message" "already in use" "$err"
+assert_eq "bench-server did not launch new server on busy port" "0" "$([[ -e "$MARK3" ]] && echo 1 || echo 0)"
+if kill -0 "$occ_pid" 2>/dev/null; then
+    pass "bench-server left existing listener untouched"
+else
+    fail "bench-server disturbed existing listener"
+fi
+kill -TERM "$occ_pid" 2>/dev/null || true
+wait "$occ_pid" 2>/dev/null || true
+
+# 4. Server that crashes immediately fails fast without waiting for timeout.
+P4="$(pick_free_port)"
+rc=0
+err="$("$SERVER_SCRIPT" start --pid-file "$BS/out/run-4-fake.pid" --log "$BS/out/run-4-fake.log" \
+    --port "$P4" --ready-timeout 10 -- python3 "$BS/fake_server.py" "$P4" exit_fast 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server start fails when server crashes early" || fail "bench-server start fails when server crashes early"
+assert_contains "bench-server early crash message" "exited" "$err"
+assert_eq "bench-server cleans pid file after early crash" "0" "$([[ -e "$BS/out/run-4-fake.pid" ]] && echo 1 || echo 0)"
+
+# 5. Readiness timeout cleans up the started server and fails.
+P5="$(pick_free_port)"
+MARK5="$BS/timeout5.pid"
+rc=0
+err="$("$SERVER_SCRIPT" start --pid-file "$BS/out/run-5-fake.pid" --log "$BS/out/run-5-fake.log" \
+    --port "$P5" --ready-timeout 0.3 -- python3 "$BS/fake_server.py" "$P5" no_bind "$MARK5" 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server start fails on readiness timeout" || fail "bench-server start fails on readiness timeout"
+assert_contains "bench-server timeout message" "did not become ready" "$err"
+assert_eq "bench-server removes pid file on timeout" "0" "$([[ -e "$BS/out/run-5-fake.pid" ]] && echo 1 || echo 0)"
+if [[ -f "$MARK5" ]] && pid_running "$(cat "$MARK5")"; then
+    kill -KILL "$(cat "$MARK5")" 2>/dev/null || true
+    fail "bench-server left timed-out server running"
+else
+    pass "bench-server stopped timed-out server"
+fi
+
+# 6. Server that died earlier: stop MUST return nonzero error (Finding 2).
+P6="$(pick_free_port)"
+PID6="$BS/out/run-6-fake.pid"
+"$SERVER_SCRIPT" start --pid-file "$PID6" --log "$BS/out/run-6-fake.log" --port "$P6" --ready-timeout 5 \
+    -- python3 "$BS/fake_server.py" "$P6" normal
+read -r pid6 _ <"$PID6"
+kill -KILL "$pid6" 2>/dev/null || true
+for _ in $(seq 1 40); do
+    pid_running "$pid6" || break
+    sleep 0.05
+done
+rc=0
+err="$("$SERVER_SCRIPT" stop --pid-file "$PID6" --timeout 2 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server stop fails if server died earlier" || fail "bench-server stop fails if server died earlier"
+assert_contains "bench-server died earlier message" "not running" "$err"
+
+# 7. PID reuse / starttime mismatch: stop refuses to signal unrelated process (Finding 2).
+sleep 30 </dev/null >/dev/null 2>&1 &
+innocent_pid=$!
+PID7="$BS/out/run-7-fake.pid"
+printf '%s 9999999999999\n' "$innocent_pid" >"$PID7"
+rc=0
+err="$("$SERVER_SCRIPT" stop --pid-file "$PID7" --timeout 2 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server stop fails on starttime mismatch" || fail "bench-server stop fails on starttime mismatch"
+if kill -0 "$innocent_pid" 2>/dev/null; then
+    pass "bench-server stop did not signal unrelated process on PID reuse"
+else
+    fail "bench-server stop killed unrelated process!"
+fi
+kill -TERM "$innocent_pid" 2>/dev/null || true
+wait "$innocent_pid" 2>/dev/null || true
+
+# 8. Server ignores SIGTERM: bounded wait then SIGKILL with ERROR exit (Finding 2).
+P8="$(pick_free_port)"
+PID8="$BS/out/run-8-fake.pid"
+MARK8="$BS/ignore8.pid"
+"$SERVER_SCRIPT" start --pid-file "$PID8" --log "$BS/out/run-8-fake.log" --port "$P8" --ready-timeout 5 \
+    -- python3 "$BS/fake_server.py" "$P8" ignore_term "$MARK8"
+pid8="$(cat "$MARK8")"
+rc=0
+err="$("$SERVER_SCRIPT" stop --pid-file "$PID8" --timeout 0.4 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server stop returns error when SIGKILL is needed" || fail "bench-server stop returns error when SIGKILL is needed"
+assert_contains "bench-server SIGKILL message" "sent SIGKILL" "$err"
+if pid_running "$pid8"; then
+    kill -KILL "$pid8" 2>/dev/null || true
+    fail "bench-server SIGKILL failed to terminate stubborn server"
+else
+    pass "bench-server SIGKILL terminated stubborn server"
+fi
+
+# 9. sectors subcommand records field 7 endpoints for shutdown-flush separation (Finding 6).
+printf '0 0 0 0 0 0 1000 0 0 0 0\n' >"$BS/sys/block/nvme0n1/stat"
+BENCH_SYS_ROOT="$BS/sys" "$SERVER_SCRIPT" sectors --drive /dev/nvme0n1 --out "$BS/out/run-1-sectors-before-measure.txt"
+printf '0 0 0 0 0 0 1500 0 0 0 0\n' >"$BS/sys/block/nvme0n1/stat"
+BENCH_SYS_ROOT="$BS/sys" "$SERVER_SCRIPT" sectors --drive nvme0n1 --out "$BS/out/run-1-sectors-before-stop.txt"
+printf '0 0 0 0 0 0 1620 0 0 0 0\n' >"$BS/sys/block/nvme0n1/stat"
+BENCH_SYS_ROOT="$BS/sys" "$SERVER_SCRIPT" sectors --drive nvme0n1 --out "$BS/out/run-1-sectors-after-stop.txt"
+assert_eq "sectors before measure" "1000" "$(cat "$BS/out/run-1-sectors-before-measure.txt")"
+assert_eq "sectors before stop" "1500" "$(cat "$BS/out/run-1-sectors-before-stop.txt")"
+assert_eq "sectors after stop" "1620" "$(cat "$BS/out/run-1-sectors-after-stop.txt")"
+
+# 10. mem-peak subcommand reads memory.peak of own cgroup (Finding 7).
+printf '0::/bench-test.scope\n' >"$BS/proc/self/cgroup"
+printf '134217728\n' >"$BS/sys/fs/cgroup/bench-test.scope/memory.peak"
+printf '67108864\n' >"$BS/sys/fs/cgroup/bench-test.scope/memory.current"
+BENCH_PROC_ROOT="$BS/proc" BENCH_SYS_ROOT="$BS/sys" \
+    "$SERVER_SCRIPT" mem-peak --out "$BS/out/run-1-memory-peak.txt"
+mem_out="$(cat "$BS/out/run-1-memory-peak.txt")"
+assert_contains "mem-peak records memory_peak_bytes" "memory_peak_bytes=134217728" "$mem_out"
+assert_contains "mem-peak records memory_current_bytes" "memory_current_bytes=67108864" "$mem_out"
+rm -f "$BS/sys/fs/cgroup/bench-test.scope/memory.peak"
+rc=0
+BENCH_PROC_ROOT="$BS/proc" BENCH_SYS_ROOT="$BS/sys" \
+    "$SERVER_SCRIPT" mem-peak --out "$BS/out/run-1-memory-peak-fail.txt" >/dev/null 2>&1 || rc=$?
+[[ "$rc" != 0 ]] && pass "mem-peak fails when memory.peak is missing" || fail "mem-peak fails when memory.peak is missing"
+
+# 11. Per-run filename convention run-<index>-<kind>.<ext> is archived by bench-run.sh (Finding 3).
+ARC_DIR="$BS/archive-test"
+mkdir -p "$ARC_DIR"
+for f in run-1-emberkv.pid run-1-emberkv-server.log run-1-emberkv-report.txt \
+         run-1-sectors-before-measure.txt run-1-sectors-before-stop.txt \
+         run-1-sectors-after-stop.txt run-1-memory-peak.txt run-1-valkey.conf summary.json; do
+    printf 'old\n' >"$ARC_DIR/$f"
+done
+OUT_DIR="$ARC_DIR" archive_previous_results >/dev/null
+leftover="$(find "$ARC_DIR" -maxdepth 1 -type f | wc -l)"
+assert_eq "archive_previous_results moves all run-<index>-<kind>.<ext> files" "0" "$leftover"
+archived="$(find "$ARC_DIR"/previous.* -maxdepth 1 -type f | wc -l)"
+assert_eq "archive_previous_results preserves all 9 files in previous.*" "9" "$archived"
+
+# 12. Valkey RESP loader awk snippet handles val_bytes=0 and val_bytes=16 (Note 10).
+awk -v n=2 -v vs=0 'BEGIN {
+    val = (vs > 0) ? sprintf("%0*d", vs, 0) : ""
+    for (i = 0; i < n; i++) printf "*3\r\n$3\r\nSET\r\n$16\r\nkey:%012d\r\n$%d\r\n%s\r\n", i, vs, val
+}' >"$BS/resp0.bin"
+python3 - "$BS/resp0.bin" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+expected = (
+    b"*3\r\n$3\r\nSET\r\n$16\r\nkey:000000000000\r\n$0\r\n\r\n"
+    b"*3\r\n$3\r\nSET\r\n$16\r\nkey:000000000001\r\n$0\r\n\r\n"
+)
+assert data == expected, f"got {data!r}"
+PY
+pass "valkey awk loader emits exact 0-byte RESP bulk strings for val_bytes=0"
+awk -v n=1 -v vs=4 'BEGIN {
+    val = (vs > 0) ? sprintf("%0*d", vs, 0) : ""
+    for (i = 0; i < n; i++) printf "*3\r\n$3\r\nSET\r\n$16\r\nkey:%012d\r\n$%d\r\n%s\r\n", i, vs, val
+}' >"$BS/resp4.bin"
+python3 - "$BS/resp4.bin" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+expected = b"*3\r\n$3\r\nSET\r\n$16\r\nkey:000000000000\r\n$4\r\n0000\r\n"
+assert data == expected, f"got {data!r}"
+PY
+pass "valkey awk loader emits exact 4-byte RESP bulk string for val_bytes=4"
+
+# 13. Runbook structural checks (Findings 1, 2, 3, 6, 7).
+python3 - "$ROOT" <<'PY'
+from pathlib import Path
+import re, sys
+
+root = Path(sys.argv[1])
+runbooks = ["rocksdb.md", "garnet.md", "cachelib.md", "valkey.md"]
+for name in runbooks:
+    p = root / "docs/bench" / name
+    text = p.read_text()
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for m in re.finditer(r'\$OUT/[^\s"\'`]+', line):
+            tok = m.group(0)
+            assert tok.startswith(r'$OUT/run-\$BENCH_RUN_INDEX-'), f"{name}:{lineno}: bad per-run path {tok}"
+        assert "kill -TERM" not in line and "kill -KILL" not in line, f"{name}:{lineno}: raw kill in runbook"
+    assert "bench-server.sh mem-peak" in text, f"{name}: missing mem-peak capture"
+for name in ["garnet.md", "cachelib.md", "valkey.md"]:
+    text = (root / "docs/bench" / name).read_text()
+    assert "bench-server.sh start" in text, f"{name}: missing bench-server.sh start"
+    assert "bench-server.sh stop" in text, f"{name}: missing bench-server.sh stop"
+    for ep in ["sectors-before-measure.txt", "sectors-before-stop.txt", "sectors-after-stop.txt"]:
+        assert ep in text, f"{name}: missing {ep}"
+PY
+pass "runbook templates use bench-server.sh, run-<index>-* names, 3 sector endpoints, and mem-peak"
 
 echo "=== results: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 ((FAIL_COUNT == 0))

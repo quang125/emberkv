@@ -82,7 +82,7 @@ at `9.2.2`):
 
 ```text
 bind 127.0.0.1
-port 6379
+port 16379
 daemonize no
 dir /mnt/bench-ssd/valkey
 save ""
@@ -168,28 +168,25 @@ VALKEY_BENCH="$BENCH_ROOT/valkey/install/bin/valkey-benchmark"
 DEV_NAME="<nvme_dev>"
 MOUNT=/mnt/bench-ssd
 OUT=./bench-results/valkey-ram-uniform-get
-PID_FILE="$OUT/valkey-bench.pid"
-PORT=6379
-CONF="$OUT/valkey-cache.conf"
+PORT=16379
 
-# Start valkey-server inside the cgroup, fail if readiness times out or server
-# exits early, populate 100% of 0..<keys> deterministically with 16-byte keys
-# matching valkey-benchmark (key:%012d, TO VERIFY at 9.2.2), and assert
-# DBSIZE == <keys>.
-LOAD_CMD="mkdir -p $MOUNT/valkey $OUT && \
-  cp /path/to/verified-valkey-cache.conf $CONF && \
-  $VALKEY_SRV $CONF </dev/null >$OUT/valkey-server-run-\$BENCH_RUN_INDEX.log 2>&1 & \
-  pid=\$!; echo \$pid > $PID_FILE; \
-  ready=0; \
-  for _ in \$(seq 1 200); do \
-    kill -0 \"\$pid\" 2>/dev/null || break; \
-    [ \"\$($VALKEY_CLI -h 127.0.0.1 -p $PORT ping 2>/dev/null)\" = PONG ] && { ready=1; break; }; \
-    sleep 0.05; \
-  done; \
-  [ \"\$ready\" -eq 1 ] && \
+# Run setup in foreground, verify $PORT is free and start valkey-server via
+# bench-server.sh (using non-default port 16379 matching verified-valkey-cache.conf),
+# populate 100% of 0..<keys> via RESP bulk strings (handles val_bytes=0 too),
+# and assert DBSIZE == <keys>.
+LOAD_CMD="set -o pipefail; \
+  mkdir -p $MOUNT/valkey $OUT && \
+  cp /path/to/verified-valkey-cache.conf \
+    $OUT/run-\$BENCH_RUN_INDEX-valkey.conf && \
+  ./scripts/bench-server.sh start \
+    --pid-file $OUT/run-\$BENCH_RUN_INDEX-valkey.pid \
+    --log $OUT/run-\$BENCH_RUN_INDEX-valkey-server.log \
+    --host 127.0.0.1 --port $PORT --ready-timeout 25 \
+    --ready-cmd '[ \"\$($VALKEY_CLI -h 127.0.0.1 -p $PORT ping 2>/dev/null)\" = PONG ]' \
+    -- $VALKEY_SRV $OUT/run-\$BENCH_RUN_INDEX-valkey.conf && \
   awk -v n=<keys> -v vs=<val_bytes> 'BEGIN { \
-    val = sprintf(\"%0*d\", vs, 0); \
-    for (i = 0; i < n; i++) printf \"SET key:%012d %s\\r\\n\", i, val \
+    val = (vs > 0) ? sprintf(\"%0*d\", vs, 0) : \"\"; \
+    for (i = 0; i < n; i++) printf \"*3\\r\\n\$3\\r\\nSET\\r\\n\$16\\r\\nkey:%012d\\r\\n\$%d\\r\\n%s\\r\\n\", i, vs, val \
   }' | $VALKEY_CLI -h 127.0.0.1 -p $PORT --pipe && \
   [ \"\$($VALKEY_CLI -h 127.0.0.1 -p $PORT dbsize)\" = \"<keys>\" ]"
 
@@ -201,22 +198,22 @@ WARMUP_CMD="set -o pipefail; \
   awk '<TO_VERIFY_PARSE_OPS_PER_S>'"
 
 MEASURE_CMD="set -o pipefail; rc=0; \
-  $VALKEY_BENCH -h 127.0.0.1 -p $PORT -t get -n <measure_ops> \
-    -r <keys> -d <val_bytes> -c <conns> -P 1 --csv | \
-    tee $OUT/valkey-raw-run-\$BENCH_RUN_INDEX.csv | \
-    awk '<TO_VERIFY_PARSE_OPS_AND_LAT>' || rc=\$?; \
-  sync -f $MOUNT 2>/dev/null || true; \
-  awk '{print \$7}' /sys/block/$DEV_NAME/stat \
-    > $OUT/valkey-sectors-before-stop-run-\$BENCH_RUN_INDEX.txt 2>/dev/null || true; \
-  if [ -f $PID_FILE ]; then \
-    pid=\$(cat $PID_FILE); \
-    kill -TERM \"\$pid\" 2>/dev/null || true; \
-    t=0; while kill -0 \"\$pid\" 2>/dev/null && [ \"\$t\" -lt 600 ]; do \
-      sleep 0.05; t=\$((t+1)); \
-    done; \
-    if kill -0 \"\$pid\" 2>/dev/null; then kill -KILL \"\$pid\" 2>/dev/null || true; fi; \
-    rm -f $PID_FILE; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-before-measure.txt || rc=1; \
+  if [ \"\$rc\" -eq 0 ]; then \
+    $VALKEY_BENCH -h 127.0.0.1 -p $PORT -t get -n <measure_ops> \
+      -r <keys> -d <val_bytes> -c <conns> -P 1 --csv | \
+      tee $OUT/run-\$BENCH_RUN_INDEX-valkey-raw.csv | \
+      awk '<TO_VERIFY_PARSE_OPS_AND_LAT>' || rc=\$?; \
   fi; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME --sync-mount $MOUNT \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-before-stop.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh stop \
+    --pid-file $OUT/run-\$BENCH_RUN_INDEX-valkey.pid --timeout 30 || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME --sync-mount $MOUNT \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-after-stop.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh mem-peak \
+    --out $OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
   exit \$rc"
 
 ./scripts/bench-run.sh \
@@ -243,6 +240,9 @@ All `emberkv-server` and `emberkv-bench` flags below are checked against
 Use `--get-pct 100` (read-only) or `--get-pct 0` (write-only) with `--zipf 0`
 and `--key-size 16` when matching `valkey-benchmark`, or `--zipf 0.99` with
 arbitrary `--get-pct` when matching an external Zipf-capable RESP client.
+On read-only runs (`--get-pct 100`), omitting `--allow-misses` ensures any
+miss (including silent eviction during `fill` if `--ram-gb` was undersized)
+exits nonzero.
 
 ```bash
 EMBER_SRV=./target/release/emberkv-server
@@ -250,20 +250,16 @@ EMBER_BENCH=./target/release/emberkv-bench
 DEV_NAME="<nvme_dev>"
 MOUNT=/mnt/bench-ssd
 OUT=./bench-results/emberkv-ram-uniform-get
-PID_FILE="$OUT/emberkv-ram.pid"
-PORT=7000
+PORT=17000
 
 LOAD_CMD="mkdir -p $OUT && \
-  $EMBER_SRV run --ram-only --port $PORT --ram-gb <ram_gb> \
-    --max-keys <keys> </dev/null >$OUT/emberkv-server-run-\$BENCH_RUN_INDEX.log 2>&1 & \
-  pid=\$!; echo \$pid > $PID_FILE; \
-  ready=0; \
-  for _ in \$(seq 1 500); do \
-    kill -0 \"\$pid\" 2>/dev/null || break; \
-    $EMBER_BENCH stats --port $PORT >/dev/null 2>&1 && { ready=1; break; }; \
-    sleep 0.05; \
-  done; \
-  [ \"\$ready\" -eq 1 ] && \
+  ./scripts/bench-server.sh start \
+    --pid-file $OUT/run-\$BENCH_RUN_INDEX-emberkv.pid \
+    --log $OUT/run-\$BENCH_RUN_INDEX-emberkv-server.log \
+    --host 127.0.0.1 --port $PORT --ready-timeout 25 \
+    --ready-cmd '$EMBER_BENCH stats --port $PORT' \
+    -- $EMBER_SRV run --ram-only --port $PORT --ram-gb <ram_gb> \
+         --max-keys <keys> && \
   $EMBER_BENCH fill --port $PORT --keys <keys> --key-size 16 \
     --value-size <val_bytes> --class cache"
 
@@ -272,22 +268,22 @@ WARMUP_CMD="$EMBER_BENCH mix --port $PORT --keys <keys> --get-pct 100 \
   --key-size 16 --value-size <val_bytes> --class cache"
 
 MEASURE_CMD="rc=0; \
-  $EMBER_BENCH mix --port $PORT --keys <keys> --get-pct 100 \
-    --seconds <measure_sec> --conns <conns> --zipf 0 \
-    --key-size 16 --value-size <val_bytes> --class cache \
-    --out $OUT/emberkv-report-run-\$BENCH_RUN_INDEX.txt || rc=\$?; \
-  sync -f $MOUNT 2>/dev/null || true; \
-  awk '{print \$7}' /sys/block/$DEV_NAME/stat \
-    > $OUT/emberkv-sectors-before-stop-run-\$BENCH_RUN_INDEX.txt 2>/dev/null || true; \
-  if [ -f $PID_FILE ]; then \
-    pid=\$(cat $PID_FILE); \
-    kill -TERM \"\$pid\" 2>/dev/null || true; \
-    t=0; while kill -0 \"\$pid\" 2>/dev/null && [ \"\$t\" -lt 600 ]; do \
-      sleep 0.05; t=\$((t+1)); \
-    done; \
-    if kill -0 \"\$pid\" 2>/dev/null; then kill -KILL \"\$pid\" 2>/dev/null || true; fi; \
-    rm -f $PID_FILE; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-before-measure.txt || rc=1; \
+  if [ \"\$rc\" -eq 0 ]; then \
+    $EMBER_BENCH mix --port $PORT --keys <keys> --get-pct 100 \
+      --seconds <measure_sec> --conns <conns> --zipf 0 \
+      --key-size 16 --value-size <val_bytes> --class cache \
+      --out $OUT/run-\$BENCH_RUN_INDEX-emberkv-report.txt || rc=\$?; \
   fi; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME --sync-mount $MOUNT \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-before-stop.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh stop \
+    --pid-file $OUT/run-\$BENCH_RUN_INDEX-emberkv.pid --timeout 30 || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME --sync-mount $MOUNT \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-after-stop.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh mem-peak \
+    --out $OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
   exit \$rc"
 
 ./scripts/bench-run.sh \
@@ -338,10 +334,21 @@ chosen before the run:
 ### Paired emberkv mixed-workload command (`--dir` + `--durable-pct` + `--ttl`)
 
 All flags below are checked against `crates/emberkv-server/src/lib.rs` and
-`crates/emberkv-bench/src/lib.rs`. Size `<ssd_gb>` so live durable data stays
-`< 75%` of SSD capacity plus cache SSD capacity, and size `<ram_gb>` after
-subtracting `~13 * max_keys` (index) and `8 * keys` (Zipf CDF if client runs
-in-cgroup). Add `--force` to `format` for non-wipe diagnostic re-runs.
+`crates/emberkv-bench/src/lib.rs`.
+- **Hash-index sizing (`max_keys >= 2 * keys`):** Per `docs/design.md` section
+  2, the same key string in the cache class and the durable class is two
+  distinct keys. Because `LOAD_CMD` fills `<keys>` durable keys plus `<keys>`
+  cache keys into one shard (`2 * <keys>` distinct entries), you MUST set
+  `<max_keys> >= 2 * <keys>` in `emberkv-server format` (setting `<max_keys> =
+  <keys>` overloads every hash bucket into overflow chains and roughly doubles
+  index RAM).
+- **SSD and RAM sizing:** Size `<ssd_gb>` so live durable data stays `< 75%`
+  of SSD capacity plus cache SSD capacity, and size `<ram_gb>` after
+  subtracting `~13 * max_keys` (with `max_keys >= 2 * keys`) and `8 * keys`
+  (Zipf CDF if client runs in-cgroup). Add `--force` to `format` for non-wipe
+  diagnostic re-runs.
+- **TTL note:** `emberkv-bench mix --ttl` applies the sampled TTL to both
+  cache PUTs and durable PUTs (see non-equivalence item 8 below).
 
 ```bash
 EMBER_SRV=./target/release/emberkv-server
@@ -349,24 +356,21 @@ EMBER_BENCH=./target/release/emberkv-bench
 DEV_NAME="<nvme_dev>"
 MOUNT=/mnt/bench-ssd
 OUT=./bench-results/emberkv-mixed-d30
-PID_FILE="$OUT/emberkv-mixed.pid"
-PORT=7000
+PORT=17000
 DURABLE_PCT=30
 TTL_SPEC="60:2,3600:5,0:3"
 
+# IMPORTANT: set <max_keys> >= 2 * <keys> (cache + durable classes are distinct
+# keys in the shard hash index).
 LOAD_CMD="mkdir -p $OUT && \
   $EMBER_SRV format --dir $MOUNT/emberkv --shards 1 \
     --shard-gb <ssd_gb> --max-keys <max_keys> && \
-  $EMBER_SRV run --dir $MOUNT/emberkv --port $PORT --ram-gb <ram_gb> \
-    </dev/null >$OUT/emberkv-server-run-\$BENCH_RUN_INDEX.log 2>&1 & \
-  pid=\$!; echo \$pid > $PID_FILE; \
-  ready=0; \
-  for _ in \$(seq 1 500); do \
-    kill -0 \"\$pid\" 2>/dev/null || break; \
-    $EMBER_BENCH stats --port $PORT >/dev/null 2>&1 && { ready=1; break; }; \
-    sleep 0.05; \
-  done; \
-  [ \"\$ready\" -eq 1 ] && \
+  ./scripts/bench-server.sh start \
+    --pid-file $OUT/run-\$BENCH_RUN_INDEX-emberkv.pid \
+    --log $OUT/run-\$BENCH_RUN_INDEX-emberkv-server.log \
+    --host 127.0.0.1 --port $PORT --ready-timeout 25 \
+    --ready-cmd '$EMBER_BENCH stats --port $PORT' \
+    -- $EMBER_SRV run --dir $MOUNT/emberkv --port $PORT --ram-gb <ram_gb> && \
   $EMBER_BENCH fill --port $PORT --keys <keys> --key-size <key_bytes> \
     --value-size <val_bytes> --class durable && \
   $EMBER_BENCH fill --port $PORT --keys <keys> --key-size <key_bytes> \
@@ -378,23 +382,23 @@ WARMUP_CMD="$EMBER_BENCH mix --port $PORT --keys <keys> --get-pct 80 \
   --seconds <warmup_sec> --conns <conns>"
 
 MEASURE_CMD="rc=0; \
-  $EMBER_BENCH mix --port $PORT --keys <keys> --get-pct 80 \
-    --durable-pct $DURABLE_PCT --ttl $TTL_SPEC --zipf 0.99 \
-    --key-size <key_bytes> --value-size <val_bytes> \
-    --seconds <measure_sec> --conns <conns> \
-    --out $OUT/emberkv-report-run-\$BENCH_RUN_INDEX.txt || rc=\$?; \
-  sync -f $MOUNT 2>/dev/null || true; \
-  awk '{print \$7}' /sys/block/$DEV_NAME/stat \
-    > $OUT/emberkv-sectors-before-stop-run-\$BENCH_RUN_INDEX.txt 2>/dev/null || true; \
-  if [ -f $PID_FILE ]; then \
-    pid=\$(cat $PID_FILE); \
-    kill -TERM \"\$pid\" 2>/dev/null || true; \
-    t=0; while kill -0 \"\$pid\" 2>/dev/null && [ \"\$t\" -lt 600 ]; do \
-      sleep 0.05; t=\$((t+1)); \
-    done; \
-    if kill -0 \"\$pid\" 2>/dev/null; then kill -KILL \"\$pid\" 2>/dev/null || true; fi; \
-    rm -f $PID_FILE; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-before-measure.txt || rc=1; \
+  if [ \"\$rc\" -eq 0 ]; then \
+    $EMBER_BENCH mix --port $PORT --keys <keys> --get-pct 80 \
+      --durable-pct $DURABLE_PCT --ttl $TTL_SPEC --zipf 0.99 \
+      --key-size <key_bytes> --value-size <val_bytes> \
+      --seconds <measure_sec> --conns <conns> \
+      --out $OUT/run-\$BENCH_RUN_INDEX-emberkv-report.txt || rc=\$?; \
   fi; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME --sync-mount $MOUNT \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-before-stop.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh stop \
+    --pid-file $OUT/run-\$BENCH_RUN_INDEX-emberkv.pid --timeout 30 || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME --sync-mount $MOUNT \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-after-stop.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh mem-peak \
+    --out $OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
   exit \$rc"
 
 ./scripts/bench-run.sh \
@@ -422,8 +426,8 @@ class with `sync=true`, `use_fsync=false`, `use_direct_reads=true`,
 `use_direct_io_for_flush_and_compaction=true`, `bloom_bits=10`,
 `compression=none`) and connects over loopback TCP to `valkey-server` (cache
 class with `SET key val EX ttl_s`), generating identical Zipf `0.99`,
-`--durable-pct`, and `--ttl` distributions and running an in-process warm-up
-before the measured window so RocksDB's block cache is warm.
+`--durable-pct`, and `--ttl` distributions and running a 3-window `<= 5%`
+in-process warm-up before the measured window so RocksDB's block cache is warm.
 
 ```bash
 VALKEY_SRV="$BENCH_ROOT/valkey/install/bin/valkey-server"
@@ -432,24 +436,20 @@ DUAL_DRIVER="$BENCH_ROOT/<TO_VERIFY_DUAL_DRIVER_BIN>"
 DEV_NAME="<nvme_dev>"
 MOUNT=/mnt/bench-ssd
 OUT=./bench-results/valkey-rocksdb-mixed-d30
-PID_FILE="$OUT/valkey-mixed.pid"
-PORT=6379
-CONF="$OUT/valkey-mixed.conf"
+PORT=16379
 
-# Start valkey-server inside the shared cgroup (with maxmemory set per the
-# static RAM-partitioning rule), verify readiness, then populate both RocksDB
-# ($MOUNT/rocksdb) and Valkey (127.0.0.1:$PORT).
+# Run setup in foreground, verify $PORT is free and start valkey-server
+# (verified-valkey-mixed.conf sets port 16379 and static maxmemory), then
+# populate both RocksDB ($MOUNT/rocksdb) and Valkey (127.0.0.1:$PORT).
 LOAD_CMD="mkdir -p $MOUNT/valkey $MOUNT/rocksdb $OUT && \
-  cp /path/to/verified-valkey-mixed.conf $CONF && \
-  $VALKEY_SRV $CONF </dev/null >$OUT/valkey-server-run-\$BENCH_RUN_INDEX.log 2>&1 & \
-  pid=\$!; echo \$pid > $PID_FILE; \
-  ready=0; \
-  for _ in \$(seq 1 200); do \
-    kill -0 \"\$pid\" 2>/dev/null || break; \
-    [ \"\$($VALKEY_CLI -h 127.0.0.1 -p $PORT ping 2>/dev/null)\" = PONG ] && { ready=1; break; }; \
-    sleep 0.05; \
-  done; \
-  [ \"\$ready\" -eq 1 ] && \
+  cp /path/to/verified-valkey-mixed.conf \
+    $OUT/run-\$BENCH_RUN_INDEX-valkey-mixed.conf && \
+  ./scripts/bench-server.sh start \
+    --pid-file $OUT/run-\$BENCH_RUN_INDEX-valkey.pid \
+    --log $OUT/run-\$BENCH_RUN_INDEX-valkey-server.log \
+    --host 127.0.0.1 --port $PORT --ready-timeout 25 \
+    --ready-cmd '[ \"\$($VALKEY_CLI -h 127.0.0.1 -p $PORT ping 2>/dev/null)\" = PONG ]' \
+    -- $VALKEY_SRV $OUT/run-\$BENCH_RUN_INDEX-valkey-mixed.conf && \
   $DUAL_DRIVER load --valkey 127.0.0.1:$PORT --rocksdb $MOUNT/rocksdb \
     --keys <keys> --key-size <key_bytes> --value-size <val_bytes> \
     --rocksdb-cache-bytes <rocksdb_cache_bytes> <TO_VERIFY_DRIVER_FLAGS>"
@@ -460,27 +460,28 @@ WARMUP_CMD="set -o pipefail; \
     --zipf 0.99 --seconds <ext_warmup_sec> --conns <conns> \
     --rocksdb-cache-bytes <rocksdb_cache_bytes> <TO_VERIFY_DRIVER_FLAGS>"
 
-# Driver runs an in-process warm-up before measuring so RocksDB's block cache
-# stays warm in-process while Valkey stays warm in the live server process.
+# Driver runs a 3-window <= 5% in-process warm-up before measuring so RocksDB's
+# block cache stays warm in-process while Valkey stays warm in the live server.
 MEASURE_CMD="set -o pipefail; rc=0; \
-  $DUAL_DRIVER run --valkey 127.0.0.1:$PORT --rocksdb $MOUNT/rocksdb \
-    --keys <keys> --get-pct 80 --durable-pct 30 --ttl 60:2,3600:5,0:3 \
-    --zipf 0.99 --warmup-seconds <inproc_warmup_sec> --seconds <measure_sec> \
-    --conns <conns> --rocksdb-cache-bytes <rocksdb_cache_bytes> \
-    <TO_VERIFY_DRIVER_FLAGS> | \
-    tee $OUT/valkey-rocksdb-raw-run-\$BENCH_RUN_INDEX.out || rc=\$?; \
-  sync -f $MOUNT 2>/dev/null || true; \
-  awk '{print \$7}' /sys/block/$DEV_NAME/stat \
-    > $OUT/valkey-rocksdb-sectors-before-stop-run-\$BENCH_RUN_INDEX.txt 2>/dev/null || true; \
-  if [ -f $PID_FILE ]; then \
-    pid=\$(cat $PID_FILE); \
-    kill -TERM \"\$pid\" 2>/dev/null || true; \
-    t=0; while kill -0 \"\$pid\" 2>/dev/null && [ \"\$t\" -lt 600 ]; do \
-      sleep 0.05; t=\$((t+1)); \
-    done; \
-    if kill -0 \"\$pid\" 2>/dev/null; then kill -KILL \"\$pid\" 2>/dev/null || true; fi; \
-    rm -f $PID_FILE; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-before-measure.txt || rc=1; \
+  if [ \"\$rc\" -eq 0 ]; then \
+    $DUAL_DRIVER run --valkey 127.0.0.1:$PORT --rocksdb $MOUNT/rocksdb \
+      --keys <keys> --get-pct 80 --durable-pct 30 --ttl 60:2,3600:5,0:3 \
+      --zipf 0.99 --warmup-seconds <window_sec> \
+      --warmup-max-seconds <warmup_max_sec> --seconds <measure_sec> \
+      --conns <conns> --rocksdb-cache-bytes <rocksdb_cache_bytes> \
+      <TO_VERIFY_DRIVER_FLAGS> | \
+      tee $OUT/run-\$BENCH_RUN_INDEX-valkey-rocksdb-raw.out || rc=\$?; \
   fi; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME --sync-mount $MOUNT \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-before-stop.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh stop \
+    --pid-file $OUT/run-\$BENCH_RUN_INDEX-valkey.pid --timeout 30 || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME --sync-mount $MOUNT \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-after-stop.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh mem-peak \
+    --out $OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
   exit \$rc"
 
 ./scripts/bench-run.sh \
@@ -537,5 +538,18 @@ MEASURE_CMD="set -o pipefail; rc=0; \
 7. **Drive stat counter and shutdown flushes:** With `appendonly no` and
    `save ""`, pure-RAM Valkey writes 0 bytes to SSD. On disk-backed mixed-pair
    runs, stopping servers inside `--measure-cmd` can include shutdown flushes
-   in `summary.json`'s `bytes_written`; compare against
-   `*-sectors-before-stop-run-*.txt` and subtract shutdown flush bytes.
+   in `summary.json`'s `bytes_written`; compute
+   `measure_bytes_written = (before_stop - before_measure) * 512` and
+   `shutdown_flush_bytes = (after_stop - before_stop) * 512` from
+   `run-<i>-sectors-before-measure.txt`, `run-<i>-sectors-before-stop.txt`, and
+   `run-<i>-sectors-after-stop.txt`.
+8. **Durable-key TTL asymmetry on the mixed workload (T-9.5 item 3):**
+   `emberkv-bench mix --durable-pct 30 --ttl 60:2,3600:5,0:3` samples
+   `ttl_s = spec.ttl.sample(&mut rng)` for BOTH cache PUTs and durable PUTs
+   (`crates/emberkv-bench/src/lib.rs`), expiring 20% of overwritten durable
+   keys after 60 s. On the Valkey + RocksDB side, RocksDB has no native
+   per-key TTL in core `DB` (`docs/bench/rocksdb.md`), so only Valkey cache
+   keys receive `EX <ttl_s>` unless the external dual driver emulates per-key
+   expiry on RocksDB. Record this difference explicitly in the report, and
+   either emulate matching durable TTL in the dual driver or include a
+   `--ttl 0` cross-check where neither engine expires durable keys.

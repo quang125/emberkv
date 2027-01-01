@@ -128,13 +128,20 @@ runbook:
      discarded when `--warmup-cmd` exits and the OS page cache does not carry
      `O_DIRECT` reads across processes. Never treat separate-process
      `--warmup-cmd` alone as warming an embedded store's RAM. Instead, run an
-     in-process warm-up phase inside `--measure-cmd` before the measured
-     window (`emberkv-bench --warmup-seconds <s>`, excluded from results and
-     from reported `STATS` deltas; and the equivalent in-process warm-up for
-     RocksDB / CacheLib documented in their runbooks). External `--warmup-cmd`
-     windows then check SSD/thermal repeatability only, and any writes during
-     the in-process warm-up phase inside `--measure-cmd` are noted when
-     interpreting device `bytes_written`.
+     in-process warm-up phase inside `--measure-cmd` that checks 3 consecutive
+     windows within 5% relative spread up to a maximum warm-up time (failing
+     nonzero if stability is never reached):
+     - `emberkv-bench --warmup-seconds <window_sec> --warmup-max-seconds
+       <max_sec> --drive-stat /sys/block/<nvme_dev>/stat`: runs consecutive
+       warm-up windows until 3 consecutive windows are within 5% spread,
+       prints every window in `[warmup]` of the `--out` report, excludes
+       warm-up from stdout / `[result]` / `[stats_before]`..`[stats_after]`,
+       and separates `warmup_device_bytes_written` / `warmup_ssd_bytes_written`
+       from `measure_device_bytes_written` / `measure_ssd_bytes_written`.
+     - For RocksDB `db_bench`, verify 3 consecutive stable windows from its
+       periodic interval output (`TO VERIFY`; see [rocksdb.md](rocksdb.md)).
+     - External `--warmup-cmd` windows then check SSD/thermal repeatability
+       only.
 
    **On-disk signatures.** Before anything destructive, `bench-run.sh` probes
    the opened disk (`wipefs --no-act`) and refuses if it finds any signature
@@ -155,14 +162,28 @@ runbook:
    computes `bytes_written = (after - before) * 512` from field 7 of
    `/sys/block/<drive>/stat`. Never replace device-level writes with a store's
    internal counters.
-   - **Shutdown-flush accounting for servers:** When a server is stopped with
-     `kill -TERM` at the end of `--measure-cmd` (so `bench-run.sh` can unmount
-     `$MOUNT_POINT` cleanly), any clean-shutdown flush or checkpoint written
-     on exit is included in `bench-run.sh`'s `bytes_written`. To separate
-     measurement-window writes from shutdown writes, flush (`sync -f "$MOUNT"`)
-     and record field 7 of `/sys/block/<nvme_dev>/stat` immediately before
-     sending `kill -TERM` (and again after exit), and subtract or report
-     shutdown-flush bytes explicitly.
+   - **Shutdown-flush accounting for servers:** When a server is stopped at
+     the end of `--measure-cmd` (so `bench-run.sh` can unmount `$MOUNT_POINT`
+     cleanly), any clean-shutdown flush or checkpoint written on exit is
+     included in `bench-run.sh`'s `bytes_written`. Record all three endpoints
+     from field 7 of `/sys/block/<nvme_dev>/stat` using
+     `./scripts/bench-server.sh sectors`:
+     1. `run-$BENCH_RUN_INDEX-sectors-before-measure.txt` right before the
+        benchmark starts in `--measure-cmd`,
+     2. `run-$BENCH_RUN_INDEX-sectors-before-stop.txt` (with `--sync-mount
+        "$MOUNT"`) immediately before `./scripts/bench-server.sh stop`, and
+     3. `run-$BENCH_RUN_INDEX-sectors-after-stop.txt` (with `--sync-mount
+        "$MOUNT"`) immediately after `./scripts/bench-server.sh stop`.
+     From those three files:
+     - `measure_bytes_written = (sectors_before_stop - sectors_before_measure) * 512`
+     - `shutdown_flush_bytes = (sectors_after_stop - sectors_before_stop) * 512`
+   - **RAM used (`memory.peak`):** Because `--cgroup-mode systemd` destroys
+     the transient `.scope` cgroup as soon as `--measure-cmd` exits, every
+     `--measure-cmd` captures `memory.peak` (and `memory.current`) of its own
+     cgroup right before exiting via
+     `./scripts/bench-server.sh mem-peak --out $OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt`.
+     This works identically in both `--cgroup-mode systemd` and
+     `--cgroup-mode dir`.
 6. **At least 3 runs, report median and range (T-9.2 item 5).** Pass
    `--runs 3` (minimum and default) or higher. `scripts/bench-run.sh` writes
    median, min, max, and range for `ops_per_s` and `bytes_written` to
@@ -176,11 +197,14 @@ runbook:
      `run-<i>-measure.log`) and save raw tool output for traceability
      (`docs/stages/stage-9.md` T-9.5 item 6).
    - `scripts/bench-run.sh` exports `BENCH_RUN_INDEX` (`1..N`) into the
-     environment of `--load-cmd`, `--warmup-cmd`, and `--measure-cmd`. Every
-     per-run log, raw output, report, and `STATS` file MUST include
-     `run-$BENCH_RUN_INDEX` (escaped as `\$BENCH_RUN_INDEX` inside
-     double-quoted command strings) so runs 2 and 3 never overwrite earlier
-     runs.
+     environment of `--load-cmd`, `--warmup-cmd`, and `--measure-cmd`, and its
+     `archive_previous_results` archives `$OUT_DIR/run-[1-9]*-*` and
+     `$OUT_DIR/summary.json`. Every per-run log, raw output, report, config
+     copy, PID file, sector snapshot, `STATS` snapshot, and `memory.peak` file
+     MUST be named `run-$BENCH_RUN_INDEX-<kind>.<ext>` (escaped as
+     `run-\$BENCH_RUN_INDEX-<kind>.<ext>` inside double-quoted command
+     strings) so runs 2 and 3 never overwrite earlier runs and re-running in
+     the same `--out-dir` cleanly archives every previous artifact.
    - `scripts/bench-run.sh` executes commands with `/bin/bash -c "$1"` without
      `pipefail`. Always prefix piped `--warmup-cmd` and `--measure-cmd`
      strings with `set -o pipefail;` so a failing benchmark before `tee`/`awk`
@@ -191,22 +215,24 @@ runbook:
    - Server systems (Garnet, Valkey) are compared over loopback TCP
      (`127.0.0.1`) on the same machine against `emberkv-server` plus
      `emberkv-bench --port <port>`.
-   - When wrapping a server inside `scripts/bench-run.sh`, start the server
-     inside `--load-cmd` (redirecting stdin/stdout/stderr to per-run files and
-     saving its PID to a file) so it stays inside the run's cgroup across
-     load, warm-up, and measurement.
-   - **Readiness loop:** Never use a plain `for ...; do check && break; sleep 0.05; done && next`
-     loop (which exits 0 on timeout because `sleep` returns 0). Track
-     `ready=0`, abort early if `kill -0 "$pid"` fails, set `ready=1; break` on
-     readiness, and gate the next step with `[ "$ready" -eq 1 ]`.
-   - **Clean stop (no `wait` on non-child PID):** `--load-cmd` and
-     `--measure-cmd` run in separate `/bin/bash -c` invocations, so the server
-     PID is NOT a child of `--measure-cmd`'s shell (`wait "$pid"` fails
-     immediately with exit 127). Stop it cleanly by saved PID using
-     `kill -TERM "$pid"` followed by a non-child liveness poll with a timeout
-     fallback (`t=0; while kill -0 "$pid" 2>/dev/null && [ "$t" -lt 600 ]; do sleep 0.05; t=$((t+1)); done`;
-     never `pkill` or `killall`) so `bench-run.sh` can cleanly unmount the
-     filesystem before the next run.
+   - When wrapping a server inside `scripts/bench-run.sh`, run all setup steps
+     (`mkdir`, `format`, `cp`) in the foreground BEFORE starting the server,
+     and manage server startup, port checks, readiness, and shutdown through
+     `./scripts/bench-server.sh` (never background an `&&` list like
+     `setup && $SERVER &`, never use `wait` on a non-child PID, and never use
+     `pkill` or `killall`):
+     - **Start (`./scripts/bench-server.sh start`):** Checks that
+       `$HOST:$PORT` is free before starting (refuses if any process is
+       already bound/listening; runbooks also use dedicated non-default
+       ports `16379`/`17000`), starts the server directly so `$!` is the
+       server's own PID, records `<pid> <starttime>` (from `/proc/<pid>/stat`)
+       into `run-$BENCH_RUN_INDEX-<kind>.pid`, and waits for readiness with a
+       bounded timeout while verifying the server process itself stays alive.
+     - **Stop (`./scripts/bench-server.sh stop`):** Reads `<pid> <starttime>`,
+       verifies both PID and `/proc/<pid>/stat` start time match (refusing to
+       signal a reused PID and exiting nonzero if the server died earlier),
+       sends `SIGTERM` with a bounded wait, and if still alive sends `SIGKILL`
+       and exits nonzero.
    - Whatever is still running when a run ends, fails or is interrupted is
      stopped by `bench-run.sh` (process group and cgroup: `SIGTERM`, then
      `SIGKILL` after 10 s). This is a safety net, not a clean server shutdown.
@@ -246,13 +272,19 @@ Checked against `crates/emberkv-server/src/lib.rs`,
   `--host`) or `--embedded` (`--ram-gb`, `--dir <path>` or `--ram-only`,
   `--no-prefill`; `--shards`/`--max-keys`/`--hash-seed` only with RAM-only,
   refused with `--dir` because the superblock fixes them). Both accept
-  `--warmup-seconds <s, default 0>` to run an in-process warm-up phase before
-  capturing baseline `STATS` and starting the measured window (warm-up ops and
-  latencies are excluded from stdout, `[result]`, and the
-  `[stats_after] - [stats_before]` counter delta). Both print `ops_per_s=`,
-  `p50_us=`, `p99_us=`, `p999_us=` and accept `--out <path>` for the full
-  report with `[params]`, `[result]` (including cache/durable hit rates),
-  `[stats_before:shard=<i>]`, and `[stats_after:shard=<i>]`.
+  `--warmup-seconds <s, default 0>` and `--warmup-max-seconds <s, default 20 *
+  warmup-seconds>` to run consecutive in-process warm-up windows until 3
+  consecutive windows have throughput spread `<= 5%` (exiting nonzero if
+  stability is never reached before `--warmup-max-seconds`), excluded from
+  stdout, `[result]`, and `[stats_after] - [stats_before]`; the `--out` report
+  prints all warm-up windows in `[warmup]` and separates warm-up writes from
+  measured writes (`warmup_ssd_bytes_written` / `measure_ssd_bytes_written`,
+  plus `warmup_device_bytes_written` / `measure_device_bytes_written` when
+  `--drive-stat /sys/block/<dev>/stat` is passed). Read-only runs
+  (`--get-pct 100` or YCSB C) exit nonzero on any cache or durable miss across
+  TCP, embedded prefill, and embedded `--no-prefill` unless `--allow-misses`
+  is explicitly passed. Both print `ops_per_s=`, `p50_us=`, `p99_us=`,
+  `p999_us=` and accept `--out <path>`.
 - `emberkv-bench` key format is fixed-width zero-padded decimal (`key_for`),
   max 255 bytes; value max is 8192 bytes; Zipf draws `1 / (rank + 1)^theta`
   (default `0.99` for `ycsb`) using an `8 * keys`-byte CDF vector when
@@ -280,9 +312,9 @@ Checked against `crates/emberkv-server/src/lib.rs`,
 - `emberkv-bench trace --file <path> --port <port> [--host <host>]
   [--speed <factor, default 1.0>] [--max-seconds <s, default 86400; 0=all>]`:
   TCP only; replays Twitter cache-trace CSV against the cache class (using
-  `key_str.as_bytes()`, ignoring the CSV `key_size` column) and prints
+  `key_str.as_bytes()`, ignoring the CSV `key_size` column), prints
   `total=`, `sent=`, `skipped=`, `skipped_pct=`, `err_full=` (does not print
-  `ops_per_s=`).
+  `ops_per_s=`), and exits nonzero if `sent == 0` or `err_full > 0`.
 - `emberkv-bench stats --port <port>` reads shard 0 only (complete while
   `--shards 1`).
 
@@ -290,7 +322,7 @@ Checked against `crates/emberkv-server/src/lib.rs`,
 
 | System | Mode | Durability class compared | Hypothesis / Stage 9 part | emberkv workload compared on | Primary metrics |
 |---|---|---|---|---|---|
-| RocksDB (`v11.14.0`) | Embedded | Durable (`--sync=1 --use_fsync=0`, `fdatasync` + pipelined group commit, matching emberkv's `fdatasync`; `--use_fsync=1` sensitivity check `TO VERIFY`) | **H5** (10x RAM durable; geo-mean throughput >= 3x over A, B, C) and **T-9.5 Mixed part** (durable half paired with Valkey) | `emberkv-bench ycsb --embedded --dir <dir> --workload a\|b\|c --class durable --zipf 0.99 --warmup-seconds <s>`; two-class `mix` / `ycsb` with `--durable-pct` | `ops_per_s`, `p99_us`, device `bytes_written` |
+| RocksDB (`v11.14.0`) | Embedded | Durable (`--sync=1 --use_fsync=0`, `fdatasync` + pipelined group commit, matching emberkv's `fdatasync`; `--use_fsync=1` sensitivity check `TO VERIFY`) | **H5** (10x RAM durable; geo-mean throughput >= 3x over A, B, C) and **T-9.5 Mixed part** (durable half paired with Valkey) | `emberkv-bench ycsb --embedded --dir <dir> --workload a\|b\|c --class durable --zipf 0.99 --warmup-seconds <w> --warmup-max-seconds <m> --drive-stat /sys/block/<dev>/stat`; two-class `mix` / `ycsb` with `--durable-pct` | `ops_per_s`, `p99_us`, device `bytes_written` |
 | Garnet (`v2.2.15`, chosen over FASTER `v2.6.5`) | Server (loopback TCP) | Durable (`--aof --aof-commit-wait --device-type FileStream`, per `microsoft/garnet#2281`); Cache (AOF off) | Hybrid-log reference point (no formal hypothesis threshold; architectural peer from `docs/design.md` sec. 8) | `emberkv-server run --dir <dir>` + `emberkv-bench ycsb --port <port> --workload a\|b\|c --class durable\|cache --zipf 0.99` | `ops_per_s`, `p99_us`, device `bytes_written` |
-| CacheLib with Navy (`v2026.12.14.00`) | Embedded | **Cache only** (cannot meet per-write fsync durability rule) | **T-9.5 Cache part** (stage 5 cache-trace replay; relates to H2/H3 context) and cache-class synthetic reference | `emberkv-server run --dir <dir>` + `emberkv-bench trace --file <csv> --port <port>` (TCP; see [cachelib.md](cachelib.md)); `emberkv-bench mix\|ycsb --embedded --dir <dir> --class cache --warmup-seconds <s>` | Hit ratio, device `bytes_written`, RAM used |
+| CacheLib with Navy (`v2026.12.14.00`) | Embedded | **Cache only** (cannot meet per-write fsync durability rule) | **T-9.5 Cache part** (stage 5 cache-trace replay; relates to H2/H3 context) and cache-class synthetic reference | `emberkv-server run --dir <dir>` + `emberkv-bench trace --file <csv> --port <port>` (TCP; see [cachelib.md](cachelib.md)); `emberkv-bench mix\|ycsb --embedded --dir <dir> --class cache --warmup-seconds <w> --warmup-max-seconds <m>` | Hit ratio, device `bytes_written`, RAM used |
 | Valkey (`9.2.2`, chosen over Redis) | Server (loopback TCP) | **Cache / pure-RAM only** for SSD-scale comparisons (RAM-only engine; optional AOF note in [valkey.md](valkey.md)) | **T-9.5 Pure-RAM reference** and **T-9.5 Mixed part** (cache half paired with RocksDB under one total RAM cap) | `emberkv-server run --ram-only` (or `--dir`) + `emberkv-bench ycsb\|mix --port <port> --class cache`; two-class `--durable-pct` against Valkey + RocksDB pair | `ops_per_s`, `p99_us`, RAM used |
