@@ -137,8 +137,6 @@ pub struct RunStats {
     pub reads_booting: u32,
     /// `Read`s submitted while the machine was `Ready`.
     pub reads_ready: u32,
-    /// Reopens that got one superblock copy damaged or unreadable (`sb_fault`).
-    pub sb_faults: u32,
     /// `Read`s made to fail by `read_flip`, and by `read_err`.
     pub read_flips: u32,
     /// See `read_flips`.
@@ -1488,7 +1486,6 @@ impl<M: Machine> Runner<M> {
             self.disk.poke(SB_COPIES[lost], &bytes);
         }
         self.sb_faulted = true;
-        self.stats.sb_faults += 1;
     }
 
     /// Moves on from opening and observing as far as the machine allows:
