@@ -76,3 +76,15 @@
 - Checkpoint triggers: fixed Row e firing after step 3 freed space or during active cache reclamation (Finding 3); noted Row d2 in mixed workloads (Finding 8).
 - Cleaner reserve: verified `start_durable` (`RESERVE_PUT`/`RESERVE_DELETE`) and `D0Log::open_next` (`RESERVE_CLEAN`) keep `RESERVE_CLEAN_SEGS` + `RESERVE_CKPT` intact for D1/D2/CKPT.
 - INV rules: checked INV-1, 6, 11, 12, 13, 14, 16, 17, 18, 22, 23, 24.
+
+## Post-fix CI test updates
+
+Both failures from CI after commit `2edb2b9` are test expectations moved by the corrected review-fix behaviour, not code faults:
+
+1. `cleaner::shard_tests::sweep::the_replay_segment_is_no_candidate` (`crates/emberkv-core/src/cleaner.rs`):
+   - **Cause:** Finding 4 added a sealed previous `ckpt_replay` segment (whose replay point has moved on) to `waits_for_a_checkpoint()`. At `reserve_put`, `rig.req` therefore parked the PUT and ran a checkpoint that moved `ckpt_replay` off `seg` and returned `Ok` instead of immediately returning `ErrFull`.
+   - **Update:** Assert that `rig.send` at `reserve_put` parks the PUT without issuing an LSN (proving `seg` still does not count as free), that freeing one segment wakes it on `rig.tick()` while `ckpt_replay` is still `Some(seg)` and starts the Row d/d2 checkpoint, and that `rig.settle()` completes both so `seg` becomes a cleaner candidate. Updated `docs/architecture.md` section 12.1 Rows d and d2 to match `waits_for_a_checkpoint()`.
+
+2. `reclaim_tests::row_e_defers_while_cache_reclaim_can_free_space_or_head_has_room` (`crates/emberkv-core/src/reclaim_tests.rs`):
+   - **Cause:** Part 2 asserted `ckpt_count == 0` after `rig.settle()`. Row e did defer before and during `CacheRead`, but step 5 (`clean_tick`) of the first tick set `cleaner_stuck = true` at `free <= tight` with `pending == 1`, so Row d (section 12.1, pre-existing T-7.4 rule) legitimately ran one checkpoint during `settle()`.
+   - **Update:** Step one `rig.tick()` first and assert that step 3 issued `CacheRead` while step 4 deferred Row e (`!running(&rig)` and `!wait_needs_ckpt()`), then assert `ckpt_count == 1` (from Row d) after `rig.settle()`.

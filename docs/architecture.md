@@ -685,13 +685,13 @@ A checkpoint is triggered when one of the following four conditions holds:
 | a | Any | `p >= d` |
 | b | `r <= RESERVE_PUT + d / CKPT_FREE_DIV` | `p >= d / CKPT_YIELD_DIV` |
 | c | `r <= RESERVE_PUT` | `p >= d / CKPT_URGENT_DIV` |
-| d | `r <= RESERVE_PUT + d / CKPT_FREE_DIV` | The cleaner cannot make progress, and either `p >= 1`, or a durable `Sealed` segment is not yet eligible for sweeping only because its `last_lsn` is greater than `ckpt_lsn` |
-| d2 | `r <= LOW_WATER` | `p = 0`, the last cleaner attempt could not make progress, and a durable `Sealed` segment waits only for its `last_lsn` (D-42) |
+| d | `r <= RESERVE_PUT + d / CKPT_FREE_DIV` | The cleaner cannot make progress, and either `p >= 1`, or a durable `Sealed` segment waits only for a checkpoint |
+| d2 | `r <= LOW_WATER` | `p = 0`, the last cleaner attempt could not make progress, and a durable `Sealed` segment waits only for a checkpoint (D-42) |
 | e | Any | A durable command still waits below its reserve, neither the cleaner nor cache reclamation is freeing a segment without a checkpoint, and either `p >= 1` or a durable `Sealed` segment waits only for a checkpoint (D-42) |
 
 - `ckpt_d0_bytes` and `ckpt_max_interval_s` are taken from `ShardConfig`; the defaults are `CKPT_D0_BYTES` and `CKPT_MAX_INTERVAL_S`.
 - Row d2 lets the first checkpoint after a fill start with enough headroom for the cleaner (BUG-7).
-- The divisions in condition 4 are integer divisions. "The cleaner cannot make progress" means that in its latest attempt (step 5 of section 15) it could not choose any segment to sweep (sections 14.1, 14.2), or had to stop in the middle of a segment because the target stream could not be given a segment. "Not yet eligible only because of `last_lsn`" means that the segment meets every other condition in section 14.2.
+- The divisions in condition 4 are integer divisions. "The cleaner cannot make progress" means that in its latest attempt (step 5 of section 15) it could not choose any segment to sweep (sections 14.1, 14.2), or had to stop in the middle of a segment because the target stream could not be given a segment. "Waits only for a checkpoint" means that the segment meets every other condition in section 14.2 and either its `last_lsn` is greater than `ckpt_lsn` (and not greater than `install_mark`), or it is the previous checkpoint's replay segment once the replay point has moved on.
 - Rows b and c require a minimum number of `PendingFree` segments, because each checkpoint rewrites the whole index (D-12). Running a checkpoint just to return one or two segments multiplies the amount written several times. Row a is needed for when both classes are running: evicting cache segments keeps the free count around `LOW_WATER`, so rows b and c do not hold, while `PendingFree` keeps accumulating.
 - If there are only cache class commands, there is no periodic checkpoint.
 - Conditions 1 and 2 defer while `ssd_free <= RESERVE_CKPT`, `p = 0`, and D1 or D2 took a segment that the checkpoint in effect does not have, so a periodic checkpoint plus crash does not seal the last segment above `RESERVE_CKPT` before the sweep finishes.

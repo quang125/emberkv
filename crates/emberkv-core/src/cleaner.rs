@@ -2245,12 +2245,18 @@ mod shard_tests {
                 rig.check();
             }
             // Even a sealed replay segment with garbage occupies space. An
-            // actual free segment is needed to cross the PUT admission level.
+            // actual free segment is needed to cross the PUT admission level:
+            // at `reserve_put`, a PUT is not admitted (no LSN); under D-42 it
+            // parks instead of returning ERR_FULL because a checkpoint can move
+            // `ckpt_replay` off `seg` so the cleaner can sweep it.
             let put = rig.shard.segs.reserve_put();
             rig.leave_free(put);
             let next = rig.next_lsn();
-            assert_eq!(rig.req(dput(b"more", b"v", 0)), Response::ErrFull);
+            let req = rig.send(dput(b"more", b"v", 0));
+            assert!(rig.take_replies().is_empty());
+            assert!(!rig.shard.wait.is_empty());
             assert_eq!(rig.next_lsn(), next);
+            assert_eq!(rig.shard.ckpt_replay, Some(seg));
             let free = rig
                 .shard
                 .ckpt
@@ -2259,10 +2265,20 @@ mod shard_tests {
                 .expect("a reserved fixture segment");
             rig.shard.segs.cancel_reserved(free);
             assert_eq!(rig.shard.segs.ssd_free(), put + 1);
-            assert_eq!(rig.req(dput(b"more", b"v", 0)), Response::Ok);
+            // Crossing `reserve_put` wakes the parked PUT on the next tick
+            // before any checkpoint takes effect; `ckpt_tick` in the same tick
+            // starts the checkpoint (Row d/d2) that moves `ckpt_replay` off
+            // `seg`.
+            rig.tick();
+            assert!(rig.shard.wait.is_empty());
+            assert_eq!(rig.next_lsn(), next + 1);
             assert_eq!(rig.shard.ckpt_replay, Some(seg));
-            // A later checkpoint has its replay point further on.
-            checkpoint(&mut rig);
+            assert!(rig.shard.ckpt.run.is_some());
+            rig.settle();
+            assert_eq!(rig.take_replies(), [(req, Response::Ok)]);
+            // That checkpoint moved the replay point further on, making `seg`
+            // a cleaner candidate.
+            assert_ne!(rig.shard.ckpt_replay, Some(seg));
             let low_water = rig.shard.segs.low_water();
             rig.leave_free(low_water);
             assert_eq!(rig.shard.cleaner_select(), Some(seg));

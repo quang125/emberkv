@@ -1385,9 +1385,17 @@ fn row_e_defers_while_cache_reclaim_can_free_space_or_head_has_room() {
     let put = rig.send(dput(b"more", b"v", 0));
     assert!(rig.take_replies().is_empty());
     assert!(!triggers(&mut rig), "cache eviction can free space first");
+    // Step 3 of the first tick starts the cache eviction read; step 4 must
+    // still defer Row e while that read is in flight. Step 5 then sets
+    // `cleaner_stuck` at `free <= tight` with `pending == 1`, so Row d
+    // (not Row e) triggers one checkpoint during `settle` (section 12.1).
+    rig.tick();
+    assert_eq!(rig.reads().len(), 1);
+    assert!(!running(&rig), "row e defers while cache read is in flight");
+    assert!(!rig.shard.wait_needs_ckpt());
     rig.settle();
     assert_eq!(rig.take_replies(), [(put, Response::Ok)]);
-    assert_eq!(rig.shard.stats().ckpt_count, 0);
+    assert_eq!(rig.shard.stats().ckpt_count, 1);
 }
 
 // Kills: waits_for_a_checkpoint ignoring a dead sealed ckpt_replay segment.
