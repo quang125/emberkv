@@ -1389,6 +1389,10 @@ def check(report, generated, raw):
 def main():
     design, operation, *args = sys.argv[1:]
     raw = Path(args[-1]).resolve()
+    rehearsed = next((p for p in raw.rglob("params.txt")
+                      if "rehearsal=1" in p.read_text(errors="replace").splitlines()), None)
+    if rehearsed is not None:
+        sys.exit(f"report: {rehearsed} is marked rehearsal=1: not a result")
     try:
         if operation == "check":
             report = Path(args[0]).read_text(encoding="utf-8")

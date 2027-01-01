@@ -64,6 +64,7 @@ SHARD_GB="${SHARD_GB:-2}"
 EMBER_ALLOW_BUFFERED="${EMBER_ALLOW_BUFFERED:-0}"
 READY_TIMEOUT="${READY_TIMEOUT:-30}"
 OUT=""
+REHEARSAL=0
 
 # --- Process and temporary state ---
 SERVER_PID=""
@@ -80,6 +81,11 @@ usage: scripts/bench-compare-ram.sh [plan|run|table] [options]
   run --out <dir>    Execute the runs and write raw results to <dir>; on a <dir>
                      of the same campaign, skip the runs that have a result
   table --out <dir>  Print a Markdown table from the results in <dir>
+
+  --rehearsal        Script check only, on a machine too small for a result:
+                     the server and the generator may share cores. Every
+                     output says rehearsal=1; "table" and report.sh refuse it
+                     as a result ("table --rehearsal" prints it, marked).
 
 Options (environment variable in brackets; lists are quoted and space separated):
   --redis-server <path>   [REDIS_SERVER]
@@ -183,9 +189,27 @@ detect_cores() {
             read -r _ SERVER_LIST GEN_LIST NUMA_PLACEMENT <<<"$chosen"
             ;;
         *)
+            if ((REHEARSAL)); then
+                rehearsal_cores "$need" "$allowed"
+                return
+            fi
             die "need $((2 * need)) physical cores ($need for the server, $need or more for the load generator), found ${chosen#cores }; use a larger machine, a smaller --threads, or give --server-cores and --gen-cores"
             ;;
     esac
+}
+
+# Rehearsal on a small machine: the first CPUs serve, the rest (or, if none are
+# left, all of them) generate. Nothing is said about physical cores.
+rehearsal_cores() {
+    local need="$1"
+    local -a cpus
+    IFS=, read -r -a cpus <<<"${2// /,}"
+    ((${#cpus[@]} >= need)) || die "need $need CPUs, found ${#cpus[@]}"
+    SERVER_LIST="$(IFS=,; echo "${cpus[*]:0:need}")"
+    GEN_LIST="$(IFS=,; echo "${cpus[*]:need}")"
+    [[ -n "$GEN_LIST" ]] || GEN_LIST="$(IFS=,; echo "${cpus[*]}")"
+    NUMA_PLACEMENT="rehearsal, cores may be shared"
+    CORE_SOURCE=rehearsal
 }
 
 parse_args() {
@@ -201,6 +225,11 @@ parse_args() {
             -h | --help)
                 usage
                 exit 0
+                ;;
+            --rehearsal)
+                REHEARSAL=1
+                shift
+                continue
                 ;;
         esac
         (($# >= 2)) || die_usage "$1 needs a value or is unknown"
@@ -287,7 +316,9 @@ validate() {
         SERVER_LIST="$(expand_cores "$SERVER_CORES")" || die_usage "bad --server-cores: $SERVER_CORES"
         GEN_LIST="$(expand_cores "$GEN_CORES")" || die_usage "bad --gen-cores: $GEN_CORES"
     fi
-    for c in ${GEN_LIST//,/ }; do
+    local shared="${GEN_LIST//,/ }"
+    ((REHEARSAL == 0)) || shared=""
+    for c in $shared; do
         [[ ",$SERVER_LIST," != *",$c,"* ]] || die_usage "core $c is in both core lists"
     done
     if [[ " $CONFIGS " == *" multi "* ]]; then
@@ -438,6 +469,7 @@ cmd_plan() {
     local run cell config v g z p system total
     total="$(matrix | wc -l)"
     echo "# plan: $total runs; nothing is executed"
+    ((REHEARSAL == 0)) || echo "# rehearsal=1: not a result"
     echo "# estimated duration: $(estimate_minutes) minutes"
     echo "# server cores: $SERVER_LIST (single: ${SERVER_LIST%%,*}); generator cores: $GEN_LIST"
     echo "# cores from: $CORE_SOURCE; placement: $NUMA_PLACEMENT"
@@ -718,6 +750,7 @@ write_params() {
         EMBER_ALLOW_BUFFERED; do
         printf '%s=%s\n' "$name" "${!name}"
     done >"$1"
+    ((REHEARSAL == 0)) || echo "rehearsal=1" >>"$1"
 }
 
 cmd_run() {
@@ -739,6 +772,8 @@ cmd_run() {
     mkdir -p "$OUT"
     OUT="$(cd "$OUT" && pwd)"
 
+    REHEARSAL_TAG=""
+    ((REHEARSAL == 0)) || REHEARSAL_TAG=" rehearsal=1"
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -777,9 +812,10 @@ cmd_run() {
         REASON=""
         RESULT=""
         if run_one "$dir" "$system" "$config" "$v" "$g" "$z" "$p"; then
+            ((REHEARSAL == 0)) || echo "rehearsal=1" >>"$dir/report.txt"
             printf 'ok\t%s\n' "$RESULT" >"$dir/result.tmp"
             mv -- "$dir/result.tmp" "$dir/result.tsv"
-            echo "[$done_n/$total] $cell $system run $run: ok"
+            echo "[$done_n/$total] $cell $system run $run: ok${REHEARSAL_TAG}"
         else
             printf 'failed\t%s\n' "$REASON" >"$dir/result.tmp"
             mv -- "$dir/result.tmp" "$dir/result.tsv"
@@ -826,9 +862,15 @@ cmd_table() {
     [[ -f "$OUT/matrix.txt" && -f "$OUT/params.txt" ]] || die "no campaign in $OUT"
     local threads
     threads="$(sed -n 's/^THREADS=//p' "$OUT/params.txt")"
+    local rehearsed=""
+    if grep -qx 'rehearsal=1' "$OUT/params.txt"; then
+        ((REHEARSAL)) || die "$OUT is a rehearsal (rehearsal=1), not a result; 'table --rehearsal' prints it"
+        rehearsed="rehearsal=1 "
+    fi
 
     echo "# In-memory cache comparison over loopback TCP"
     echo
+    [[ -z "$rehearsed" ]] || printf '**rehearsal=1: a script check, NOT A RESULT.**\n\n'
     sed 's/^/    /' "$OUT/params.txt"
     if [[ -f "$OUT/versions.txt" ]]; then
         sed 's/^/    /' "$OUT/versions.txt"
@@ -896,7 +938,7 @@ cmd_table() {
                 mark+=" [2]"
                 spilled=1
             fi
-            printf 'ok (%d runs) | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' "$n" \
+            printf '%sok (%d runs) | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' "$rehearsed" "$n" \
                 "$(spread "${a_ops[@]}")" "$mark" "$(spread "${a_p50[@]}")" \
                 "$(spread "${a_p99[@]}")" "$(spread "${a_p999[@]}")" "$(spread "${a_bpk[@]}")" \
                 "$(spread "${a_kl[@]}")" "$(spread "${a_kr[@]}")" "$(spread_or_dash "${a_hit[@]}")" \

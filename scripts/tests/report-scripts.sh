@@ -1224,4 +1224,13 @@ PY
 build
 contains "Non-H5 preparation=none still rejected" "producer omitted drive preparation"
 
+# A rehearsal campaign is never a result.
+reset_raw
+printf 'KEYS=1\nrehearsal=1\n' >"$RAW/params.txt"
+if "$REPORT" build "$RAW" >"$OUT" 2>&1; then
+    echo "FAIL: report accepted a rehearsal" >&2
+    exit 1
+fi
+contains "report refuses a rehearsal=1 campaign" "not a result"
+
 echo "REPORT SCRIPT TESTS OK"
