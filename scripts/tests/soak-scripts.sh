@@ -690,5 +690,66 @@ else
     fail "F6: unexpected check result for unknown cache_segs (rc=$rc6u): $chk6u"
 fi
 
+# Early stop: each fault ends the run at once, with its reason in the CSV.
+early_case() {
+    local name="$1" want="$2" mode="$3"
+    shift 3
+    local t="$TMP/early-$name" rc=0
+    mkdir -p "$t/run"
+    : >"$t/events.log"
+    make_stubs "$t/bin" "$t/events.log"
+    # The stub bench reads the fault from the file "mode" once the load runs.
+    sed -i "2a mode='$mode'; ran='$t/ran'" "$t/bin/emberkv-bench"
+    sed -i '/^case "\$sub" in$/i \
+case "$sub:$mode" in\
+    mix:err_full|mix:hang) touch "$ran" ;;\
+esac\
+if [[ "$sub" == stats && -f "$ran.n" ]]; then\
+    n=$(($(cat "$ran.n") + 1)); echo "$n" >"$ran.n"\
+    case "$mode" in\
+        full_ssd) printf "full_ssd=%s\\nerr_corrupt=0\\nerr_read=0\\ncache_segs=10\\n" "$n"; exit 0 ;;\
+        err_read) printf "full_ssd=0\\nerr_corrupt=0\\nerr_read=1\\ncache_segs=10\\n"; exit 0 ;;\
+    esac\
+fi\
+[[ "$sub" == mix && ! -f "$ran.n" ]] && echo 0 >"$ran.n"\
+if [[ "$sub" == mix && -n "${out_file:-}" ]]; then\
+    [[ "$mode" == hang ]] && exec sleep 60\
+    if [[ "$mode" == err_full ]]; then\
+        printf "[result]\\nelapsed_s=%s\\nerr_corrupt=0\\nmiss_durable=0\\nerr_full=7\\n" "$seconds" >"$out_file"\
+        exit 0\
+    fi\
+fi' "$t/bin/emberkv-bench"
+    env BENCH_BIN_DIR="$t/bin" SOAK_SHARD_GB=0.0625 SOAK_RAM_GB=0.03125 \
+        SOAK_MIXED_SECONDS=4 SOAK_DURABLE_SECONDS=2 SOAK_SAMPLE_S=1 SOAK_VERIFY_KEYS=100 \
+        "$@" timeout 60 "$SOAK" run --dir "$t/run" >/dev/null 2>&1 || rc=$?
+    if ((rc == 1)) && grep -q "^#FAILED .*$want" "$t/run/soak.csv" && ! grep -q ',durable,' "$t/run/soak.csv"; then
+        pass "early stop: $name"
+    else
+        fail "early stop: $name (rc=$rc): $(tail -n 2 "$t/run/soak.csv" 2>/dev/null)"
+    fi
+}
+
+early_case full_ssd "early stop: ERR_FULL.*full_ssd" full_ssd
+early_case client_err_full "early stop: ERR_FULL.*err_full=7" err_full
+early_case err_read "early stop: .*err_read=1" err_read
+early_case disk_full "early stop: disk nearly full" none SOAK_MIN_FREE_MB=999999999
+early_case hung_slice "slice hung" hang SOAK_SLICE_GRACE_S=1
+
+# Memory growth: a server that keeps allocating while the load runs.
+T_RSS="$TMP/early-rss"
+mkdir -p "$T_RSS/run"
+: >"$T_RSS/events.log"
+make_stubs "$T_RSS/bin" "$T_RSS/events.log"
+sed -i 's/^    sleep 60 &$/    x=""; while :; do printf -v y "%200000s" ""; x+="$y"; sleep 0.2; done/' "$T_RSS/bin/emberkv-server"
+rc=0
+BENCH_BIN_DIR="$T_RSS/bin" SOAK_SHARD_GB=0.0625 SOAK_RAM_GB=0.03125 SOAK_MIXED_SECONDS=8 \
+    SOAK_DURABLE_SECONDS=2 SOAK_SAMPLE_S=1 SOAK_VERIFY_KEYS=100 SOAK_RSS_BASE_S=0 SOAK_RSS_STOP_SAMPLES=2 \
+    timeout 60 "$SOAK" run --dir "$T_RSS/run" >/dev/null 2>&1 || rc=$?
+if ((rc == 1)) && grep -q "^#FAILED .*early stop: server memory grows" "$T_RSS/run/soak.csv"; then
+    pass "early stop: rss_growth"
+else
+    fail "early stop: rss_growth (rc=$rc): $(tail -n 2 "$T_RSS/run/soak.csv" 2>/dev/null)"
+fi
+
 echo "=== soak-scripts results: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 ((FAIL_COUNT == 0))

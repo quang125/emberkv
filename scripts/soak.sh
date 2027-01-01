@@ -7,6 +7,9 @@
 #       A slice, a fill or the verification that fails (lost, old or wrong value,
 #       connection error, dead server) ends the run as failed: the CSV gets a
 #       "#FAILED" line, "check" fails on it, and the run cannot be resumed.
+#       The run also stops at once, with "early stop: <reason>" in the CSV, on
+#       ERR_FULL, a server err_corrupt or err_read, RSS growth, a nearly full disk,
+#       or a hung load slice (see the variables below).
 #       Elapsed time is the time the load generator measured, not the slice asked
 #       for. Ctrl-C, TERM or "stop" interrupts the run; it can be resumed (the
 #       CSV marks the server restart with "#RESTART"). A load generator that is
@@ -59,6 +62,14 @@
 #   SOAK_SEED                 RNG seed (default 1)
 #   SOAK_READY_TIMEOUT_S      server Ready wait timeout in seconds (default 300)
 #   SOAK_ALLOW_BUFFERED       1 to pass --allow-buffered to emberkv-server (default 0)
+#   SOAK_MIN_FREE_MB          stop the run when SOAK_DIR has less free space (default 1024)
+#   SOAK_ABORT_FULL_SSD       1 (default) stops at the first ERR_FULL; 0 leaves it to "check"
+#   SOAK_RSS_BASE_S           RSS baseline time of the early stop (default 7200, or a
+#                             twelfth of the mixed phase if that is shorter)
+#   SOAK_RSS_STOP_SAMPLES     stop after this many samples in a row with the server RSS
+#                             more than 5% above the baseline (default 15)
+#   SOAK_SLICE_GRACE_S        a load slice that runs this much longer than asked is
+#                             hung and fails the run (default 600)
 #   BENCH_BIN_DIR             directory with prebuilt binaries (unset -> cargo build --release)
 set -euo pipefail
 
@@ -208,11 +219,61 @@ fail_run() {
     exit 1
 }
 
+# Early stop: what "check" would reject after 24 h ends the run when it is seen.
+# $1 = phase, $2 = elapsed seconds now. A young server has touched little of its
+# memory, so the RSS baseline waits WATCH_BASE_S after every (re)start.
+watch_start() {
+    WATCH_PHASE="$1"
+    WATCH_FULL_PREV=0
+    WATCH_RSS_AFTER_S=$(($2 + WATCH_BASE_S))
+    WATCH_RSS_BASE=0
+    WATCH_RSS_OVER=0
+}
+
+# Looks at the last sample in the CSV. With "baseline" as $1 (the sample right
+# after the fill of the mixed phase), its full_ssd is the start value: the
+# warm-up may meet ERR_FULL.
+watch_sample() {
+    local mode="${1:-}" row elapsed rss full corrupt read_err free_kb
+    row="$(tail -n 1 "$CSV_FILE")"
+    IFS=, read -r _ _ elapsed _ _ rss _ _ full _ corrupt read_err _ <<<"$row"
+
+    if [[ "$corrupt" =~ ^[0-9]+$ && "$corrupt" != 0 ]]; then
+        fail_run "early stop: $WATCH_PHASE server counter err_corrupt=$corrupt at ${elapsed}s"
+    fi
+    if [[ "$read_err" =~ ^[0-9]+$ && "$read_err" != 0 ]]; then
+        fail_run "early stop: $WATCH_PHASE server counter err_read=$read_err at ${elapsed}s"
+    fi
+    if [[ "$full" =~ ^[0-9]+$ ]]; then
+        if [[ "$mode" != baseline ]] && ((SOAK_ABORT_FULL_SSD && full > WATCH_FULL_PREV)); then
+            fail_run "early stop: ERR_FULL in the $WATCH_PHASE phase: full_ssd $WATCH_FULL_PREV -> $full at ${elapsed}s"
+        fi
+        WATCH_FULL_PREV="$full"
+    fi
+    if [[ "$WATCH_PHASE" == mixed && "$rss" =~ ^[0-9]+$ ]] && ((elapsed >= WATCH_RSS_AFTER_S && rss > 0)); then
+        if ((WATCH_RSS_BASE == 0)); then
+            WATCH_RSS_BASE="$rss"
+        elif ((rss - WATCH_RSS_BASE > WATCH_RSS_BASE / 20)); then
+            WATCH_RSS_OVER=$((WATCH_RSS_OVER + 1))
+            if ((WATCH_RSS_OVER >= SOAK_RSS_STOP_SAMPLES)); then
+                fail_run "early stop: server memory grows: rss_kb $WATCH_RSS_BASE -> $rss at ${elapsed}s (over 5% for $WATCH_RSS_OVER samples)"
+            fi
+        else
+            WATCH_RSS_OVER=0
+        fi
+    fi
+    free_kb="$(df -Pk "$SOAK_DIR" | awk 'NR == 2 { print $4 }')"
+    if [[ "$free_kb" =~ ^[0-9]+$ ]] && ((free_kb < SOAK_MIN_FREE_MB * 1024)); then
+        fail_run "early stop: disk nearly full: free_kb=$free_kb in $SOAK_DIR at ${elapsed}s"
+    fi
+}
+
 # Runs a command of the load generator in the background and waits for it, so
 # that a signal to this script can stop it. Returns its exit code.
 run_bench() {
     local rc=0
-    setsid "$BENCH_BIN" "$@" &
+    # timeout forwards the TERM of on_signal to the generator; 0 = no limit.
+    setsid timeout -k 30 "${BENCH_TIMEOUT_S:-0}" "$BENCH_BIN" "$@" &
     ACTIVE_BENCH_PID=$!
     wait "$ACTIVE_BENCH_PID" || rc=$?
     ACTIVE_BENCH_PID=""
@@ -720,12 +781,16 @@ run_slice() {
     fi
     local report="$SOAK_DIR/.slice.report.$$" err="$SOAK_DIR/.slice.err.$$" rc=0
     rm -f "$report"
+    BENCH_TIMEOUT_S=$((slice + SOAK_SLICE_GRACE_S))
     run_bench mix "$@" --seconds "$slice" --out "$report" >/dev/null 2>"$err" || rc=$?
+    BENCH_TIMEOUT_S=0
 
     SLICE_MS=0
     SLICE_FAILURE=""
     local elapsed corrupt missed
-    if ((rc != 0)); then
+    if ((rc == 124 || rc == 137)); then
+        SLICE_FAILURE="$phase slice hung: no result ${SOAK_SLICE_GRACE_S}s after its ${slice}s"
+    elif ((rc != 0)); then
         SLICE_FAILURE="$phase slice failed (exit $rc): $(awk '!/GET misses/ {last=$0} END {print last}' "$err" 2>/dev/null || true)"
     elif [[ ! -f "$report" ]]; then
         SLICE_FAILURE="$phase slice wrote no report"
@@ -735,6 +800,8 @@ run_slice() {
         elapsed="$(counter elapsed_s "$report.result")"
         corrupt="$(counter err_corrupt "$report.result")"
         missed="$(counter miss_durable "$report.result")"
+        local err_full
+        err_full="$(counter err_full "$report.result")"
         if [[ ! "$elapsed" =~ ^[0-9]+(\.[0-9]+)?$ || ! "$corrupt" =~ ^[0-9]+$ || ! "$missed" =~ ^[0-9]+$ ]]; then
             SLICE_FAILURE="$phase slice report lacks elapsed_s, err_corrupt or miss_durable"
         else
@@ -743,6 +810,8 @@ run_slice() {
                 SLICE_FAILURE="$phase slice reported err_corrupt=$corrupt"
             elif ((SLICE_MS < slice * 900)); then
                 SLICE_FAILURE="$phase slice ran ${elapsed}s of ${slice}s"
+            elif [[ "$err_full" =~ ^[0-9]+$ ]] && ((SOAK_ABORT_FULL_SSD && err_full != 0)); then
+                SLICE_FAILURE="early stop: ERR_FULL in the $phase phase: err_full=$err_full"
             elif [[ "$phase" == "durable" ]] && ((missed != 0)); then
                 # No record here: every key was filled, so a miss is a lost key.
                 SLICE_FAILURE="durable slice lost keys (miss_durable=$missed)"
@@ -909,6 +978,15 @@ soak_run() {
         save_state
     fi
 
+    # Early stop limits: read at every start, not kept in state.env.
+    SOAK_MIN_FREE_MB="${SOAK_MIN_FREE_MB:-1024}"
+    SOAK_ABORT_FULL_SSD="${SOAK_ABORT_FULL_SSD:-1}"
+    SOAK_RSS_STOP_SAMPLES="${SOAK_RSS_STOP_SAMPLES:-15}"
+    SOAK_SLICE_GRACE_S="${SOAK_SLICE_GRACE_S:-600}"
+    WATCH_BASE_S="${SOAK_RSS_BASE_S:-$((MIXED_TARGET_S / 12 < 7200 ? MIXED_TARGET_S / 12 : 7200))}"
+    WATCH_PHASE=""
+    BENCH_TIMEOUT_S=0
+
     local bin_dir="${BENCH_BIN_DIR:-$ROOT/target/release}"
     if [[ -z "${BENCH_BIN_DIR:-}" ]]; then
         cargo build --release -q -p emberkv-server -p emberkv-bench
@@ -957,6 +1035,8 @@ soak_run() {
             --seed "$SOAK_SEED" >/dev/null || fail_run "the cache warm-up failed"
 
         sample_server mixed 0 "$MIXED_SERVER_PID" "$MIXED_SERVER_START" "$MIXED_PORT" "$SOAK_DIR/mixed-server.log"
+        watch_start mixed 0
+        watch_sample baseline
         if ((LAST_SAMPLE_ALIVE == 0 || LAST_SAMPLE_FATAL != 0)); then
             MIXED_FATAL_ABORT=1
             fail_run "mixed server unhealthy after fill (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL)"
@@ -969,6 +1049,10 @@ soak_run() {
     if [[ "$PHASE" == "mixed_running" ]]; then
         if ((MIXED_ELAPSED_MS < MIXED_TARGET_S * 1000)); then
             ensure_server_running mixed
+        fi
+        # A resumed run starts its watch here; a fresh one did it after the fill.
+        if [[ "${WATCH_PHASE:-}" != mixed ]]; then
+            watch_start mixed "$MIXED_ELAPSED_S"
         fi
         while ((MIXED_ELAPSED_MS < MIXED_TARGET_S * 1000)); do
             run_slice mixed "$((MIXED_TARGET_S * 1000 - MIXED_ELAPSED_MS))" \
@@ -996,6 +1080,7 @@ soak_run() {
                 MIXED_FATAL_ABORT=1
                 fail_run "mixed server unhealthy (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL)"
             fi
+            watch_sample
         done
         PHASE="mixed_verify"
         save_state
@@ -1104,10 +1189,12 @@ soak_run() {
             fail_run "durable-only fill did not store $DURABLE_FILL_KEYS keys"
         fi
         sample_server durable 0 "$DURABLE_SERVER_PID" "$DURABLE_SERVER_START" "$DURABLE_PORT" "$SOAK_DIR/durable-server.log"
+        watch_start durable 0
         if ((LAST_SAMPLE_ALIVE == 0 || LAST_SAMPLE_FATAL != 0)); then
             DURABLE_FATAL_ABORT=1
             fail_run "durable server unhealthy after fill (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL)"
         fi
+        watch_sample
         PHASE="durable_running"
         save_state
     fi
@@ -1116,6 +1203,9 @@ soak_run() {
     if [[ "$PHASE" == "durable_running" ]]; then
         if ((DURABLE_ELAPSED_MS < DURABLE_TARGET_S * 1000)); then
             ensure_server_running durable
+        fi
+        if [[ "${WATCH_PHASE:-}" != durable ]]; then
+            watch_start durable "$DURABLE_ELAPSED_S"
         fi
         while ((DURABLE_ELAPSED_MS < DURABLE_TARGET_S * 1000)); do
             run_slice durable "$((DURABLE_TARGET_S * 1000 - DURABLE_ELAPSED_MS))" \
@@ -1141,6 +1231,7 @@ soak_run() {
                 DURABLE_FATAL_ABORT=1
                 fail_run "durable server unhealthy (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL)"
             fi
+            watch_sample
         done
 
         stop_and_check_server durable "$DURABLE_SERVER_PID" "$DURABLE_SERVER_START" "$SOAK_DIR/durable-server.log" "$DURABLE_SERVER_OWNED"
