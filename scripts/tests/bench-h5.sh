@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+# Exercise the mounted-filesystem campaign with no device writes, cgroups, or servers.
+set -euo pipefail
+
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+runner="$repo/scripts/bench-h5.sh"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+bin="$tmp/bin"
+work="$tmp/work space"
+proc="$tmp/proc"
+sys="$tmp/sys"
+disk="$sys/block/fakessd"
+mkdir -p -- "$bin" "$work/.h5.preexisting" "$proc" "$disk/fakessd1" "$disk/device" \
+    "$disk/queue" "$sys/dev/block" "$sys/fs/cgroup/test"
+ln -s -- "$disk/fakessd1" "$sys/dev/block/253:1"
+echo 1 >"$disk/fakessd1/partition"
+echo 0 >"$disk/queue/rotational"
+echo '0 0 0 0 0 0 0' >"$disk/stat"
+echo '0::/test' >"$proc/self-cgroup"
+mkdir "$proc/self"
+ln -s -- "$proc/self-cgroup" "$proc/self/cgroup"
+echo 1024 >"$sys/fs/cgroup/test/memory.peak"
+echo 'test SSD' >"$disk/device/model"
+echo 'test FW' >"$disk/device/rev"
+echo preserve >"$work/.h5.preexisting/data"
+
+export PATH="$bin:$PATH" BENCH_PROC_ROOT="$proc" BENCH_SYS_ROOT="$sys"
+export H5_TEST_LOG="$tmp/commands" H5_TEST_CAP=1073741824
+
+cat >"$bin/findmnt" <<'FAKE'
+#!/usr/bin/env bash
+case "${*: -1}" in
+    MAJ:MIN) echo '253:1' ;;
+    SOURCE,FSTYPE,OPTIONS) echo '253:1 ext4 rw,noatime' ;;
+    *) exit 2 ;;
+esac
+FAKE
+cat >"$bin/systemd-run" <<'FAKE'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == --user && $2 == --scope && $3 == --quiet &&
+   $4 == -p && $5 == "MemoryMax=$H5_TEST_CAP" &&
+   $6 == -p && $7 == MemorySwapMax=0 && $8 == -- ]]
+shift 8
+printf 'scope %s\n' "${1##*/}" >>"$H5_TEST_LOG"
+exec "$@"
+FAKE
+cat >"$bin/bench-fake" <<'FAKE'
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import sys
+
+binary = Path(sys.argv[0]).name
+command, *args = sys.argv[1:]
+if command == "--version":
+    print("v11.14.0")
+    sys.exit()
+flags = {}
+i = 0
+while i < len(args):
+    option = args[i]
+    if option in {"--embedded", "--no-prefill"}:
+        flags[option] = True
+        i += 1
+    else:
+        flags[option] = args[i + 1]
+        i += 2
+db = Path(flags["--dir"])
+with open(os.environ["H5_TEST_LOG"], "a") as log:
+    log.write(json.dumps([binary, command, flags]) + "\n")
+if binary == "ember-format":
+    assert command == "format" and flags["--shards"] == "1"
+    db.mkdir()
+    sys.exit()
+if command == "load":
+    db.mkdir()
+    (db / "loaded").touch()
+    sys.exit()
+if "--ops" in flags:
+    assert db.is_dir() and flags["--zipf"] == "0"
+    (db / "loaded").touch()
+    sys.exit()
+assert (db / "loaded").exists()
+profile = flags["--workload"]
+if not os.getenv("H5_RETRY") and binary == "rocks-driver" and profile == "A" and flags["--run-index"] == "2":
+    sys.exit(17)
+record = {field: int(flags["--" + field.replace("_", "-")]) for field in ("keys", "key_size", "value_size")}
+params = dict(workload=profile, transport="embedded", zipf=flags["--zipf"], **record)
+for name in ("seconds", "conns", "seed", "warmup_seconds", "warmup_max_seconds"):
+    params[name] = flags["--" + name.replace("_", "-")]
+result = dict(ops=3000, elapsed_s=30, ops_per_s=100, p99_us=40, hit_durable=1000,
+              miss_durable=0, err_full=0, err_corrupt=0, latency_over_100s=0, measure_device_bytes_written=1024)
+if binary == "ember-bench":
+    assert "--no-prefill" in flags and flags["--class"] == "durable"
+    report = Path(flags["--out"])
+    if not os.getenv("H5_RETRY") and profile == "B" and "run-3-" in report.name:
+        result.update(ops=1200, elapsed_s=12)
+    params.update(command="ycsb", durable_pct=100, dir=str(db))
+    with report.open("w") as out:
+        for section, fields in (("params", params), ("result", result), ("warmup", dict(windows=3))):
+            print(f"[{section}]", file=out)
+            for key, value in fields.items():
+                print(f"{key}={value}", file=out)
+else:
+    params.update(durability="fsync-before-ack", sync=True)
+    out = Path(flags["--out-dir"]) / ("run-" + flags["--run-index"] + "-h5-config.json")
+    out.write_text(json.dumps(params))
+    result["warmup_windows"] = 3
+for key, value in result.items():
+    print(f"{key}={value}")
+FAKE
+chmod +x "$bin/findmnt" "$bin/systemd-run" "$bin/bench-fake"
+for binary in ember-format ember-bench rocks-driver; do
+    ln -s -- "$bin/bench-fake" "$bin/$binary"
+done
+
+bash "$repo/scripts/bench-build.sh" fingerprint "$bin/ember-format" "$bin/ember-bench" >"$bin/emberkv-build.txt"
+
+"$runner" --out "$tmp/plan output" --work-dir "$tmp/plan work" >"$tmp/plan"
+[[ ! -e "$tmp/plan output" && ! -e "$tmp/plan work" && ! -e $H5_TEST_LOG ]]
+[[ $(awk '/^YCSB / { n++ } END { print n }' "$tmp/plan") == 18 ]]
+[[ $(grep -c -- '--warmup-max-seconds 1200' "$tmp/plan") == 18 ]]
+
+rc=0
+"$runner" run --out "$tmp/results" --work-dir "$work" --mem-limit 1G --headroom-mib 128 \
+    --ember-format "$bin/ember-format" --ember-bench "$bin/ember-bench" \
+    --rocksdb-driver "$bin/rocks-driver" >"$tmp/run" 2>&1 || rc=$?
+if [[ $rc != 1 ]]; then
+    cat "$tmp/run" >&2
+    echo "expected a failed campaign (1), got $rc" >&2
+    exit 1
+fi
+python3 -I - "$tmp" <<'PY'
+import csv
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+out = root / "results"
+with (out / "run-order.tsv").open() as trace:
+    rows = list(csv.DictReader(trace, delimiter="\t"))
+assert len(rows) == 18
+for pair in range(9):
+    first, second = rows[pair * 2:pair * 2 + 2]
+    expected = ("emberkv", "rocksdb") if pair % 2 == 0 else ("rocksdb", "emberkv")
+    assert (first["system"], second["system"]) == expected
+    assert first["workload"] == second["workload"] == "ABC"[pair % 3]
+    assert first["run"] == second["run"] == str(pair // 3 + 1)
+statuses = [r["status"] for r in rows if r["status"] != "OK"]
+assert statuses == ["FAILED (exit 17)", "FAILED (exit 1)"]
+commands = (root / "commands").read_text().splitlines()
+calls = [json.loads(line) for line in commands if line.startswith("[")]
+assert sum(line.startswith("scope ") for line in commands) == 18
+measure = [flags for _, cmd, flags in calls if cmd == "run" or "--no-prefill" in flags]
+assert len(measure) == 18
+for flags in measure:
+    assert flags["--keys"] == str(10 * 1073741824 // 1040)
+    assert flags["--zipf"] == "0.99" and flags["--conns"] == "64"
+    assert flags["--seed"] == str(0x00E4BE125EED)
+    assert flags["--warmup-seconds"] == "5"
+    assert flags["--warmup-max-seconds"] == "1200"
+    assert flags["--drive-stat"] == str(root / "sys/block/fakessd/stat")
+rocks_calls = [flags for binary, cmd, flags in calls if binary == "rocks-driver" and cmd in {"load", "run"}]
+assert len(rocks_calls) == 18
+import os
+expected_jobs = max(2, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 2))
+expected_sub = max(1, min(4, expected_jobs // 2))
+for flags in rocks_calls:
+    assert flags["--max-background-jobs"] == str(expected_jobs)
+    assert flags["--max-subcompactions"] == str(expected_sub)
+    assert flags["--block-size"] == "4096"
+for path in out.glob("*/summary.json"):
+    summary = json.loads(path.read_text())
+    assert summary["preparation"] == "none"
+    assert summary["mem_limit_bytes"] == 1073741824
+    assert len(summary["run_statuses"]) == 3
+    if path.parent.name in {"rocksdb-h5-ycsb-a", "emberkv-h5-ycsb-b"}:
+        assert summary["status"] == "failed"
+        assert summary["ops_per_s"]["median"] is None
+        assert summary["ops_per_s"]["runs"].count(None) == 1
+    else:
+        assert summary["status"] == "ok"
+        assert summary["ops_per_s"]["median"] == 100
+        assert summary["bytes_written"]["median"] == 1024
+        metrics = json.loads((path.parent / "config.json").read_text())
+        assert 0 <= 10 * 1073741824 - metrics["data_bytes"] < 1040
+assert [p.name for p in (root / "work space").iterdir()] == [".h5.preexisting"]
+assert (root / "work space/.h5.preexisting/data").read_text() == "preserve\n"
+PY
+# Interrupted or failed work can be retried without redoing the other 16 cells.
+[[ -s "$tmp/results/emberkv-h5-ycsb-b/run-3-validate.log" ]]
+H5_RETRY=1 "$runner" run --out "$tmp/results" --work-dir "$work" --mem-limit 1G --headroom-mib 128 \
+    --ember-format "$bin/ember-format" --ember-bench "$bin/ember-bench" \
+    --rocksdb-driver "$bin/rocks-driver" >"$tmp/retry" 2>&1
+[[ $(grep -c '^already complete$' "$tmp/retry") == 16 ]]
+[[ $(grep -c '^scope ' "$H5_TEST_LOG") == 20 ]]
+[[ $(grep -l '"status": "ok"' "$tmp/results"/*/summary.json | wc -l) == 6 ]]
+# Block-size sensitivity flag accepts 8192 and 16384 and rejects other sizes.
+for bs in 8192 16384; do
+    plan_bs="$("$runner" plan --out "$tmp/plan-bs" --work-dir "$tmp/work-bs" --block-size "$bs")"
+    [[ $plan_bs == *"--block-size $bs"* ]]
+done
+if "$runner" plan --out "$tmp/plan-bs" --work-dir "$tmp/work-bs" --block-size 2048 >/dev/null 2>&1; then
+    echo "expected invalid --block-size 2048 to fail" >&2
+    exit 1
+fi
+# Explicit --warmup-max-seconds applies identically to both stores; below 3*window fails.
+plan_wm="$("$runner" plan --out "$tmp/plan-wm" --work-dir "$tmp/work-wm" --warmup-max-seconds 300)"
+[[ $(grep -c -- '--warmup-max-seconds 300' <<<"$plan_wm") == 18 ]]
+if "$runner" plan --out "$tmp/plan-wm" --work-dir "$tmp/work-wm" --warmup-seconds 5 --warmup-max-seconds 10 >/dev/null 2>&1; then
+    echo "expected --warmup-max-seconds below 3*warmup-seconds to fail" >&2
+    exit 1
+fi
+
+# Run the C++ selftest against the vectors in crates/emberkv-bench/tests/h5_vectors.rs.
+if command -v g++ >/dev/null 2>&1; then
+    g++ -std=c++17 -O2 -Wall -Wextra -Werror -DH5_SELFTEST_ONLY -ffp-contract=off \
+        -o "$tmp/h5_selftest" "$repo/bench/rocksdb/h5_driver.cc"
+    python3 -I - "$tmp/h5_selftest" "$repo/crates/emberkv-bench/tests/h5_vectors.rs" <<'PY'
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+binary = sys.argv[1]
+source = Path(sys.argv[2]).read_text(encoding="utf-8")
+table = source.split("const VECTORS:", 1)[1]
+blocks = re.findall(r"Vector\s*\{(.*?)\n    \},", table, re.S)
+assert len(blocks) >= 3, f"expected at least 3 vectors, found {len(blocks)}"
+
+
+def resolve_int(expr):
+    expr = expr.strip()
+    if expr == "SEED":
+        return str(0x00E4BE125EED)
+    if expr == "u64::MAX":
+        return str((1 << 64) - 1)
+    return expr.replace("_", "")
+
+
+for index, block in enumerate(blocks, 1):
+    def field(name):
+        match = re.search(rf"\b{name}:\s*([^,\n]+),", block)
+        assert match, f"vector {index}: missing {name}"
+        return match[1].strip()
+
+    expected_match = re.search(r'\bexpected:\s*"(.*?)",\s*$', block, re.S)
+    assert expected_match, f"vector {index}: missing expected output"
+    expected = expected_match[1]
+
+    cmd = [
+        binary, "selftest",
+        "--seed", resolve_int(field("seed")),
+        "--stream", resolve_int(field("stream")),
+        "--draws", "8",
+        "--keys", resolve_int(field("keys")),
+        "--zipf", field("zipf"),
+        "--key-id", resolve_int(field("key_id")),
+        "--key-size", resolve_int(field("key_size")),
+        "--value-size", resolve_int(field("value_size")),
+    ]
+    window = field("window")
+    if window != "None":
+        win_match = re.fullmatch(r"Some\(([^)]+)\)", window)
+        assert win_match, f"vector {index}: unexpected window {window}"
+        cmd.extend(["--window", resolve_int(win_match[1])])
+
+    actual = subprocess.check_output(cmd, text=True)
+    assert actual == expected, f"vector {index} mismatch:\n--- actual ---\n{actual}--- expected ---\n{expected}"
+print(f"C++ selftest matched {len(blocks)} vectors from h5_vectors.rs")
+PY
+else
+    echo "SKIP: g++ not found; skipping C++ h5_driver selftest against h5_vectors.rs"
+fi
+
+echo "bench-h5 tests passed"

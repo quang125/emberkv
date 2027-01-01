@@ -9,7 +9,8 @@
 # warm-up, measured window, count again, stop.
 # Only one server runs at a time. The order of the systems rotates per run.
 # Lost keys and GET misses are results. A run is FAILED only on an error, a
-# dead server or an incomplete load. "run" on the same --out resumes.
+# dead server or an incomplete load. "run" on the same --out retries only
+# failed or interrupted runs.
 #
 # SAFETY:
 #   - Default subcommand is "plan" (prints commands only; starts nothing).
@@ -64,9 +65,11 @@ SHARD_GB="${SHARD_GB:-2}"
 EMBER_ALLOW_BUFFERED="${EMBER_ALLOW_BUFFERED:-0}"
 READY_TIMEOUT="${READY_TIMEOUT:-30}"
 OUT=""
+REHEARSAL=0
 
 # --- Process and temporary state ---
 SERVER_PID=""
+SCOPE_PID=""
 CHILD_PID=""
 TMP_DIR=""
 STORE_TMP=""
@@ -78,8 +81,13 @@ usage: scripts/bench-compare-ram.sh [plan|run|table] [options]
 
   plan               Print every command of every run; start nothing (default)
   run --out <dir>    Execute the runs and write raw results to <dir>; on a <dir>
-                     of the same campaign, skip the runs that have a result
+                     of the same campaign, skip successful runs
   table --out <dir>  Print a Markdown table from the results in <dir>
+
+  --rehearsal        Script check only, on a machine too small for a result:
+                     the server and the generator may share cores. Every
+                     output says rehearsal=1; "table" and report.sh refuse it
+                     as a result ("table --rehearsal" prints it, marked).
 
 Options (environment variable in brackets; lists are quoted and space separated):
   --redis-server <path>   [REDIS_SERVER]
@@ -98,9 +106,9 @@ Options (environment variable in brackets; lists are quoted and space separated)
   --systems <list>        [SYSTEMS="$SYSTEMS"]
   --conns <n>             [CONNS=$CONNS]
   --seconds <s>           [SECONDS_MEASURE=$SECONDS_MEASURE] measured window
-  --warmup-seconds <s>    [WARMUP_SECONDS=$WARMUP_SECONDS] unmeasured load before it; 0 = none
+  --warmup-seconds <s>    [WARMUP_SECONDS=$WARMUP_SECONDS] stable warm-up window; 0 = none
   --runs <n>              [RUNS=$RUNS]
-  --memory-mb <n>         [MEMORY_MB=$MEMORY_MB] maxmemory and emberkv --ram-gb
+  --memory-mb <n>         [MEMORY_MB=$MEMORY_MB] server cgroup limit in MiB
   --threads <n>           [THREADS=$THREADS] multi: emberkv shards, Redis/Valkey io-threads
   --server-cores <list>   [SERVER_CORES] single uses the first one
   --gen-cores <list>      [GEN_CORES] load generator; disjoint from server cores
@@ -183,9 +191,27 @@ detect_cores() {
             read -r _ SERVER_LIST GEN_LIST NUMA_PLACEMENT <<<"$chosen"
             ;;
         *)
+            if ((REHEARSAL)); then
+                rehearsal_cores "$need" "$allowed"
+                return
+            fi
             die "need $((2 * need)) physical cores ($need for the server, $need or more for the load generator), found ${chosen#cores }; use a larger machine, a smaller --threads, or give --server-cores and --gen-cores"
             ;;
     esac
+}
+
+# Rehearsal on a small machine: the first CPUs serve, the rest (or, if none are
+# left, all of them) generate. Nothing is said about physical cores.
+rehearsal_cores() {
+    local need="$1"
+    local -a cpus
+    IFS=, read -r -a cpus <<<"${2// /,}"
+    ((${#cpus[@]} >= need)) || die "need $need CPUs, found ${#cpus[@]}"
+    SERVER_LIST="$(IFS=,; echo "${cpus[*]:0:need}")"
+    GEN_LIST="$(IFS=,; echo "${cpus[*]:need}")"
+    [[ -n "$GEN_LIST" ]] || GEN_LIST="$(IFS=,; echo "${cpus[*]}")"
+    NUMA_PLACEMENT="rehearsal, cores may be shared"
+    CORE_SOURCE=rehearsal
 }
 
 parse_args() {
@@ -201,6 +227,11 @@ parse_args() {
             -h | --help)
                 usage
                 exit 0
+                ;;
+            --rehearsal)
+                REHEARSAL=1
+                shift
+                continue
                 ;;
         esac
         (($# >= 2)) || die_usage "$1 needs a value or is unknown"
@@ -267,6 +298,7 @@ validate() {
     done
 
     # The budget must stay above the data, or the systems would evict.
+    ((largest <= 8192)) || die_usage "value size exceeds 8192 bytes"
     local data=$((KEYS * (KEY_SIZE + largest + 100)))
     ((MEMORY_MB * 1048576 >= 2 * data)) \
         || die_usage "--memory-mb $MEMORY_MB is below twice the data size ($((2 * data / 1048576 + 1)) MB needed)"
@@ -287,14 +319,38 @@ validate() {
         SERVER_LIST="$(expand_cores "$SERVER_CORES")" || die_usage "bad --server-cores: $SERVER_CORES"
         GEN_LIST="$(expand_cores "$GEN_CORES")" || die_usage "bad --gen-cores: $GEN_CORES"
     fi
-    for c in ${GEN_LIST//,/ }; do
+    local shared="${GEN_LIST//,/ }"
+    ((REHEARSAL == 0)) || shared=""
+    for c in $shared; do
         [[ ",$SERVER_LIST," != *",$c,"* ]] || die_usage "core $c is in both core lists"
     done
     if [[ " $CONFIGS " == *" multi "* ]]; then
         local -a cores
         IFS=, read -r -a cores <<<"$SERVER_LIST"
-        ((${#cores[@]} >= THREADS)) \
-            || die_usage "--server-cores has fewer cores than --threads $THREADS"
+        ((${#cores[@]} == THREADS)) \
+            || die_usage "--server-cores must contain exactly --threads $THREADS"
+    fi
+
+    if [[ "$CORE_SOURCE" == given ]] && ((REHEARSAL == 0)); then
+        local allowed
+        allowed="$(expand_cores "${CPUS_ALLOWED:-$(awk '/^Cpus_allowed_list:/ { print $2 }' /proc/self/status)}")" ||
+            die "cannot read the allowed CPUs"
+        "$LSCPU" -p=CPU,CORE,SOCKET,NODE | awk -F, -v server="$SERVER_LIST" -v gen="$GEN_LIST" -v allowed="$allowed" '
+            BEGIN {
+                ns = split(server, s, ","); ng = split(gen, g, ",")
+                for (i in s) want[s[i]] = 1
+                for (i in g) want[g[i]] = 2
+                split(allowed, a, ",")
+                for (i in a) enabled[a[i]] = 1
+            }
+            !/^#/ && ($1 in want) && ($1 in enabled) {
+                core = $3 ":" $2
+                if ($2 == "" || $3 == "" || (core in used && (want[$1] == 1 || used[core] == 1))) bad = 1
+                used[core] = want[$1]
+                n++
+            }
+            END { exit (bad || n != ns + ng) }
+        ' || die_usage "server CPUs must be on distinct physical cores, separate from the generator"
     fi
 
     [[ -n "$REDIS_CLI" ]] || REDIS_CLI="$(sibling "$REDIS_SERVER" redis-cli)"
@@ -360,10 +416,12 @@ build_server() {
     local system="$1" config="$2" tmp="$3" store="$4" cores bin threads ram_gb
     cores="$(server_cores_of "$config")"
     threads="$(shards_of "$config")"
+    local limit=$((MEMORY_MB * 1048576)) budget=$((MEMORY_MB * 1048576 * 9 / 10))
+    local scope=(systemd-run --user --scope --quiet -p "MemoryMax=$limit" -p MemorySwapMax=0 --)
     FORMAT_CMD=()
     case "$system" in
         emberkv)
-            ram_gb="$(awk -v m="$MEMORY_MB" 'BEGIN { printf "%.4f", m / 1024 }')"
+            ram_gb="$(awk -v m="$budget" -v k="$KEYS" 'BEGIN { printf "%.8f", (m - 13 * k) / 1073741824 }')"
             if [[ "$config" == single ]]; then
                 SERVER_CMD=(taskset -c "$cores" "$BENCH_BIN_DIR/emberkv-server" run --ram-only
                     --port "$BASE_PORT" --ram-gb "$ram_gb" --max-keys "$KEYS")
@@ -380,10 +438,12 @@ build_server() {
             if [[ "$system" == redis ]]; then bin="$REDIS_SERVER"; else bin="$VALKEY_SERVER"; fi
             SERVER_CMD=(taskset -c "$cores" "$bin" --bind "$HOST" --port "$BASE_PORT"
                 --daemonize no --dir "$tmp" --save "" --appendonly no
-                --maxmemory "$((MEMORY_MB * 1048576))" --maxmemory-policy allkeys-lru
+                --maxmemory "$budget" --maxmemory-policy allkeys-lru
                 --io-threads "$threads")
             ;;
     esac
+    SERVER_CMD=("${scope[@]}" bash -c 'pid_file=$1; shift; printf "%s\n" "$$" >"$pid_file"; exec "$@"'
+        ram-server "$tmp/server.pid" "${SERVER_CMD[@]}")
 }
 
 proto_args() {
@@ -399,7 +459,7 @@ build_fill() {
         --value-size "$v" --class cache)
 }
 
-# Sets WARM_CMD (empty without warm-up) and MIX_CMD, the measured window.
+# Uses the same sessions for stabilization and the measured window.
 build_mix() {
     local system="$1" v="$2" g="$3" z="$4" p="$5" report="$6"
     local -a load
@@ -410,18 +470,17 @@ build_mix() {
         --pipeline "$p" --conns "$CONNS" --pin-cores "$GEN_LIST")
     # A miss is a result; only a read-only run refuses it without this flag.
     [[ "$g" != 100 ]] || load+=(--allow-misses)
-    WARM_CMD=()
-    ((WARMUP_SECONDS == 0)) \
-        || WARM_CMD=(timeout "$((WARMUP_SECONDS + 60))" "${load[@]}" --seconds "$WARMUP_SECONDS")
-    MIX_CMD=(timeout "$((SECONDS_MEASURE + 60))" "${load[@]}" --seconds "$SECONDS_MEASURE"
+    local warmup_max=$((10 * WARMUP_SECONDS))
+    if ((WARMUP_SECONDS > 0)); then
+        load+=(--warmup-seconds "$WARMUP_SECONDS" --warmup-max-seconds "$warmup_max")
+    fi
+    MIX_CMD=(timeout "$((SECONDS_MEASURE + warmup_max + 60))" "${load[@]}" --seconds "$SECONDS_MEASURE"
         --out "$report")
 }
 
 quote_cmd() {
-    local arg out=""
-    for arg in "$@"; do
-        out+="$(printf '%q' "$arg") "
-    done
+    local out
+    printf -v out '%q ' "$@"
     printf '%s\n' "${out% }"
 }
 
@@ -430,7 +489,7 @@ quote_cmd() {
 estimate_minutes() {
     matrix | awk -v k="$KEYS" -v w="$WARMUP_SECONDS" -v s="$SECONDS_MEASURE" \
         -v base="$FILL_BASE_S" -v kib="$FILL_KIB_S" -v extra="$RUN_EXTRA_S" '
-        { t += w + s + extra + k / 1000000 * (base + kib * $4 / 1024) }
+        { t += 3 * w + s + extra + k / 1000000 * (base + kib * $4 / 1024) }
         END { printf "%.0f\n", t / 60 }'
 }
 
@@ -438,6 +497,7 @@ cmd_plan() {
     local run cell config v g z p system total
     total="$(matrix | wc -l)"
     echo "# plan: $total runs; nothing is executed"
+    ((REHEARSAL == 0)) || echo "# rehearsal=1: not a result"
     echo "# estimated duration: $(estimate_minutes) minutes"
     echo "# server cores: $SERVER_LIST (single: ${SERVER_LIST%%,*}); generator cores: $GEN_LIST"
     echo "# cores from: $CORE_SOURCE; placement: $NUMA_PLACEMENT"
@@ -449,7 +509,6 @@ cmd_plan() {
         ((${#FORMAT_CMD[@]} == 0)) || quote_cmd "${FORMAT_CMD[@]}"
         quote_cmd "${SERVER_CMD[@]}"
         quote_cmd "${FILL_CMD[@]}"
-        ((${#WARM_CMD[@]} == 0)) || quote_cmd "${WARM_CMD[@]}"
         quote_cmd "${MIX_CMD[@]}"
         echo "stop server (SIGTERM to its PID)"
     done < <(matrix)
@@ -480,12 +539,22 @@ stop_pid() {
 cleanup() {
     [[ -z "$CHILD_PID" ]] || stop_pid "$CHILD_PID"
     CHILD_PID=""
-    [[ -z "$SERVER_PID" ]] || stop_pid "$SERVER_PID"
-    SERVER_PID=""
+    stop_server_scope
     [[ -z "$STORE_TMP" ]] || rm -rf -- "$STORE_TMP"
     STORE_TMP=""
     [[ -z "$TMP_DIR" ]] || rm -rf -- "$TMP_DIR"
     TMP_DIR=""
+}
+
+stop_server_scope() {
+    if [[ -z "$SERVER_PID" && -n "$TMP_DIR" && -s "$TMP_DIR/server.pid" ]]; then
+        read -r SERVER_PID <"$TMP_DIR/server.pid"
+    fi
+    if [[ "$SERVER_PID" =~ ^[1-9][0-9]*$ ]]; then stop_pid "$SERVER_PID"; fi
+    if [[ -n "$SCOPE_PID" && "$SCOPE_PID" != "$SERVER_PID" ]]; then stop_pid "$SCOPE_PID"; fi
+    SERVER_PID=""
+    SCOPE_PID=""
+    if [[ -n "$TMP_DIR" ]]; then rm -f -- "$TMP_DIR/server.pid"; fi
 }
 
 # Runs a command in the background and waits, so that a signal can stop it.
@@ -598,7 +667,6 @@ run_one() {
         ((${#FORMAT_CMD[@]} == 0)) || quote_cmd "${FORMAT_CMD[@]}"
         quote_cmd "${SERVER_CMD[@]}"
         quote_cmd "${FILL_CMD[@]}"
-        ((${#WARM_CMD[@]} == 0)) || quote_cmd "${WARM_CMD[@]}"
         quote_cmd "${MIX_CMD[@]}"
     } >"$dir/commands.txt"
 
@@ -613,10 +681,14 @@ run_one() {
     fi
 
     "${SERVER_CMD[@]}" >"$dir/server.log" 2>&1 &
-    SERVER_PID=$!
+    SCOPE_PID=$!
     for ((i = 0; i < READY_TIMEOUT * 10; i++)); do
-        alive "$SERVER_PID" || { REASON="server exited during start"; return 1; }
-        ! server_ready "$system" || break
+        alive "$SCOPE_PID" || { REASON="server scope exited during start"; return 1; }
+        if [[ -s "$TMP_DIR/server.pid" ]]; then
+            read -r SERVER_PID <"$TMP_DIR/server.pid"
+            alive "$SERVER_PID" || { REASON="server exited during start"; return 1; }
+            if server_ready "$system"; then break; fi
+        fi
         sleep 0.1
     done
     ((i < READY_TIMEOUT * 10)) || { REASON="server not ready in ${READY_TIMEOUT}s"; return 1; }
@@ -630,12 +702,13 @@ run_one() {
     [[ "$rss" =~ ^[0-9]+$ ]] || { REASON="cannot read server RSS"; return 1; }
     printf 'rss_kib_after_load=%s\n' "$rss" >"$dir/rss.txt"
 
-    if ((${#WARM_CMD[@]} > 0)); then
-        run_child "$dir/warmup.log" "${WARM_CMD[@]}" || { REASON="warm-up failed"; return 1; }
-    fi
     run_child "$dir/mix.log" "${MIX_CMD[@]}" || { REASON="load generator failed"; return 1; }
     alive "$SERVER_PID" || { REASON="server exited during the run"; return 1; }
     [[ -s "$dir/report.txt" ]] || { REASON="no report"; return 1; }
+    value="$(result_value "$dir/report.txt" elapsed_s)"
+    awk -v got="$value" -v want="$SECONDS_MEASURE" 'BEGIN {
+        exit !(got ~ /^[0-9]+(\.[0-9]+)?$/ && got >= 0.9 * want && got <= 1.1 * want)
+    }' || { REASON="measurement window elapsed_s=${value:-missing}, requested=${SECONDS_MEASURE}s"; return 1; }
     for key in err_full err_corrupt; do
         value="$(result_value "$dir/report.txt" "$key")"
         [[ "$value" == 0 ]] || { REASON="$key=${value:-missing}"; return 1; }
@@ -647,8 +720,11 @@ run_one() {
     p50="$(result_value "$dir/report.txt" p50_us)"
     p99="$(result_value "$dir/report.txt" p99_us)"
     p999="$(result_value "$dir/report.txt" p999_us)"
-    [[ "$ops" =~ ^[0-9]+(\.[0-9]+)?$ && "$ops" != 0 ]] || { REASON="bad ops_per_s: $ops"; return 1; }
-    [[ -n "$p50" && -n "$p99" && -n "$p999" ]] || { REASON="report lacks latencies"; return 1; }
+    awk -v rate="$ops" -v p50="$p50" -v p99="$p99" -v p999="$p999" 'BEGIN {
+        num = "^[0-9]+([.][0-9]+)?$"
+        exit !(rate ~ num && rate > 0 && p50 ~ num && p99 ~ num &&
+               p999 ~ num && p50 + 0 <= p99 + 0 && p99 + 0 <= p999 + 0)
+    }' || { REASON="invalid throughput or latencies"; return 1; }
     read_state "$system" "$dir" after-run || return 1
 
     kept_load="$(percent "$load_count" "$KEYS")"
@@ -677,13 +753,19 @@ record_environment() {
             valkey_v="$(first_line "$VALKEY_SERVER" --version)"
             echo "valkey=$valkey_v"
         fi
-        echo "emberkv=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
-        sha256sum "$BENCH_BIN_DIR/emberkv-server" "$BENCH_BIN_DIR/emberkv-bench" \
-            | awk '{ n = split($2, a, "/"); print "sha256_" a[n] "=" $1 }'
+        printf '%s\n' "$EMBER_BUILD"
+        local system role name
+        for system in $SYSTEMS; do
+            [[ "$system" != emberkv ]] || continue
+            for role in SERVER CLI; do
+                name="${system^^}_$role"
+                sha256sum <"$(command -v "${!name}")" | awk -v name="$name" '{ print name "=" $1 }'
+            done
+        done
     } >"$OUT/versions.new"
     # A resumed campaign must use the same binaries.
     if [[ -f "$OUT/matrix.txt" ]]; then
-        cmp -s <(grep -v '^emberkv=' "$OUT/versions.txt") <(grep -v '^emberkv=' "$OUT/versions.new") \
+        cmp -s "$OUT/versions.txt" "$OUT/versions.new" \
             || die "$OUT was measured with other binaries; use a new --out"
         rm -f -- "$OUT/versions.new"
         return
@@ -701,6 +783,18 @@ record_environment() {
     fi
     "$ENV_SCRIPT" --out "$OUT/env.json" "${specs[@]+"${specs[@]}"}" \
         || die "scripts/bench-env.sh failed"
+    if ((REHEARSAL)); then
+        python3 -I - "$OUT/env.json" <<'PY' || die "cannot mark rehearsal env.json"
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+data = json.loads(path.read_text(encoding="utf-8"))
+data["rehearsal"] = True
+path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+    fi
     {
         "$LSCPU" -p=CPU,CORE,SOCKET,NODE 2>/dev/null || true
         for c in ${SERVER_LIST//,/ } ${GEN_LIST//,/ }; do
@@ -714,10 +808,11 @@ write_params() {
     local name
     for name in KEYS KEY_SIZE VALUE_SIZES GET_PCTS ZIPFS UNIFORM_VALUES UNIFORM_GETS PIPELINES CONFIGS SYSTEMS CONNS \
         SECONDS_MEASURE WARMUP_SECONDS RUNS MEMORY_MB THREADS SERVER_LIST GEN_LIST CORE_SOURCE \
-        NUMA_PLACEMENT SHARD_GB \
+        NUMA_PLACEMENT SHARD_GB BASE_PORT READY_TIMEOUT STORE_DIR MACHINE_HASH \
         EMBER_ALLOW_BUFFERED; do
         printf '%s=%s\n' "$name" "${!name}"
     done >"$1"
+    ((REHEARSAL == 0)) || echo "rehearsal=1" >>"$1"
 }
 
 cmd_run() {
@@ -725,6 +820,10 @@ cmd_run() {
     local bin s
     [[ -x "$BENCH_BIN_DIR/emberkv-bench" ]] || die "no emberkv-bench in $BENCH_BIN_DIR"
     [[ -x "$BENCH_BIN_DIR/emberkv-server" ]] || die "no emberkv-server in $BENCH_BIN_DIR"
+    local verification=verify
+    ((REHEARSAL == 0)) || verification=fingerprint
+    EMBER_BUILD="$(bash "$ROOT/scripts/bench-build.sh" "$verification" \
+        "$BENCH_BIN_DIR/emberkv-server" "$BENCH_BIN_DIR/emberkv-bench")" || exit 1
     for s in $SYSTEMS; do
         case "$s" in
             redis) for bin in "$REDIS_SERVER" "$REDIS_CLI"; do
@@ -738,7 +837,14 @@ cmd_run() {
     command -v taskset >/dev/null || die "taskset is missing"
     mkdir -p "$OUT"
     OUT="$(cd "$OUT" && pwd)"
+    local lock
+    exec {lock}>"$OUT/.ram-compare.lock"
+    flock -n "$lock" || die "another RAM comparison is using $OUT"
+    MACHINE_HASH="$( { hostname; if [[ -r /etc/machine-id ]]; then cat /etc/machine-id; fi; } | sha256sum)"
+    MACHINE_HASH="${MACHINE_HASH%% *}"
 
+    REHEARSAL_TAG=""
+    ((REHEARSAL == 0)) || REHEARSAL_TAG=" rehearsal=1"
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -747,6 +853,10 @@ cmd_run() {
 
     # matrix.txt marks a campaign; it is written last.
     if [[ -f "$OUT/matrix.txt" ]]; then
+        if ((REHEARSAL == 0)) && [[ -f "$OUT/env.json" ]] &&
+            grep -Eq '"rehearsal"[[:space:]]*:[[:space:]]*true' "$OUT/env.json"; then
+            die "$OUT holds a rehearsal (env.json); use a new --out"
+        fi
         write_params "$TMP_DIR/params.txt"
         matrix >"$TMP_DIR/matrix.txt"
         cmp -s "$TMP_DIR/params.txt" "$OUT/params.txt" \
@@ -754,9 +864,11 @@ cmd_run() {
             || die "$OUT holds a campaign with other parameters; use a new --out"
         record_environment
     else
+        [[ ! -d "$OUT/runs" ]] || die "existing runs have no campaign matrix: $OUT"
         write_params "$OUT/params.txt"
         record_environment
-        matrix >"$OUT/matrix.txt"
+        matrix >"$OUT/matrix.tmp"
+        mv -fT -- "$OUT/matrix.tmp" "$OUT/matrix.txt"
     fi
 
     local run cell config v g z p system dir failed=0 total done_n=0
@@ -765,29 +877,32 @@ cmd_run() {
     while read -r run cell config v g z p system <&3; do
         done_n=$((done_n + 1))
         dir="$OUT/runs/$cell/$system/run-$run"
-        # A run with a result is done, failed or not; delete its result.tsv to
-        # repeat it. A run without one was interrupted and starts again.
-        if [[ -f "$dir/result.tsv" ]]; then
-            [[ "$(head -c 3 "$dir/result.tsv")" != fai ]] || failed=$((failed + 1))
+        if [[ -s "$dir/result.tsv" && -s "$dir/report.txt" &&
+            "$(head -c 3 "$dir/result.tsv")" == "ok"$'\t' ]]; then
             echo "[$done_n/$total] $cell $system run $run: skipped, has a result"
             continue
         fi
-        rm -rf -- "$dir"
+        if [[ -d "$dir" ]]; then
+            local previous
+            mkdir -p -- "$OUT/attempts/$cell/$system"
+            previous="$(mktemp -d -- "$OUT/attempts/$cell/$system/run-$run.XXXXXXXX")"
+            mv -T -- "$dir" "$previous/evidence"
+        fi
         mkdir -p "$dir"
         REASON=""
         RESULT=""
         if run_one "$dir" "$system" "$config" "$v" "$g" "$z" "$p"; then
+            ((REHEARSAL == 0)) || printf '\n[rehearsal]\nrehearsal=1\n' >>"$dir/report.txt"
             printf 'ok\t%s\n' "$RESULT" >"$dir/result.tmp"
             mv -- "$dir/result.tmp" "$dir/result.tsv"
-            echo "[$done_n/$total] $cell $system run $run: ok"
+            echo "[$done_n/$total] $cell $system run $run: ok${REHEARSAL_TAG}"
         else
             printf 'failed\t%s\n' "$REASON" >"$dir/result.tmp"
             mv -- "$dir/result.tmp" "$dir/result.tsv"
             echo "[$done_n/$total] $cell $system run $run: FAILED: $REASON"
             failed=$((failed + 1))
         fi
-        [[ -z "$SERVER_PID" ]] || stop_pid "$SERVER_PID"
-        SERVER_PID=""
+        stop_server_scope
         [[ -z "$STORE_TMP" ]] || rm -rf -- "$STORE_TMP"
         STORE_TMP=""
     done 3<"$OUT/matrix.txt"
@@ -826,9 +941,24 @@ cmd_table() {
     [[ -f "$OUT/matrix.txt" && -f "$OUT/params.txt" ]] || die "no campaign in $OUT"
     local threads
     threads="$(sed -n 's/^THREADS=//p' "$OUT/params.txt")"
+    local rehearsed="" is_rehearsal=0
+    if grep -qx 'rehearsal=1' "$OUT/params.txt"; then
+        is_rehearsal=1
+    elif [[ -f "$OUT/env.json" ]] &&
+        grep -Eq '"rehearsal"[[:space:]]*:[[:space:]]*true' "$OUT/env.json"; then
+        is_rehearsal=1
+    elif [[ -d "$OUT/runs" ]] &&
+        [[ -n "$(find "$OUT/runs" -type f -name report.txt -exec grep -lx 'rehearsal=1' {} +)" ]]; then
+        is_rehearsal=1
+    fi
+    if ((is_rehearsal)); then
+        ((REHEARSAL)) || die "$OUT is a rehearsal (rehearsal=1), not a result; 'table --rehearsal' prints it"
+        rehearsed="rehearsal=1 "
+    fi
 
     echo "# In-memory cache comparison over loopback TCP"
     echo
+    [[ -z "$rehearsed" ]] || printf '**rehearsal=1: a script check, NOT A RESULT.**\n\n'
     sed 's/^/    /' "$OUT/params.txt"
     if [[ -f "$OUT/versions.txt" ]]; then
         sed 's/^/    /' "$OUT/versions.txt"
@@ -882,10 +1012,10 @@ cmd_table() {
         printf '| %s | %s | %s | %s | %s | %s | ' \
             "$config" "$v" "$g" "$z" "$p" "$(system_label "$system" "$config" "$threads")"
         if ((bad > 0)); then
-            printf 'FAILED %d of %d (%s) | - | - | - | - | - | - | - | - | - | - |\n' \
-                "$bad" "$n" "${reason//|//}"
+            printf '%sFAILED %d of %d (%s) | - | - | - | - | - | - | - | - | - | - |\n' \
+                "$rehearsed" "$bad" "$n" "${reason//|//}"
         elif ((ok < n)); then
-            printf 'INCOMPLETE %d of %d | - | - | - | - | - | - | - | - | - | - |\n' "$ok" "$n"
+            printf '%sINCOMPLETE %d of %d | - | - | - | - | - | - | - | - | - | - |\n' "$rehearsed" "$ok" "$n"
         else
             mark=""
             if ((low)); then
@@ -896,7 +1026,7 @@ cmd_table() {
                 mark+=" [2]"
                 spilled=1
             fi
-            printf 'ok (%d runs) | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' "$n" \
+            printf '%sok (%d runs) | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' "$rehearsed" "$n" \
                 "$(spread "${a_ops[@]}")" "$mark" "$(spread "${a_p50[@]}")" \
                 "$(spread "${a_p99[@]}")" "$(spread "${a_p999[@]}")" "$(spread "${a_bpk[@]}")" \
                 "$(spread "${a_kl[@]}")" "$(spread "${a_kr[@]}")" "$(spread_or_dash "${a_hit[@]}")" \
@@ -915,6 +1045,8 @@ cmd_table() {
     ((lossy == 0)) || echo "[1] Keys were lost or GETs missed. A miss transfers no value, so the" \
         "throughput of this row is not directly comparable."
     ((spilled == 0)) || echo "[2] emberkv moved records to the SSD: this row is not in-memory only."
+    echo
+    echo "Workers and pipeline depth are per client session. Each emberkv session opens one socket per shard."
 }
 
 spread_or_dash() {

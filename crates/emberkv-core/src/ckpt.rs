@@ -284,7 +284,7 @@ impl Shard {
     /// `chain_seq` comes from the table and not from the header in the image: the
     /// image may have been evicted while the record waits for its verification
     /// read.
-    fn replay_from(&self) -> Option<(SegId, u32, u64)> {
+    pub(crate) fn replay_from(&self) -> Option<(SegId, u32, u64)> {
         let d0 = self.d0.as_ref()?;
         let at = match self.install.replay_point() {
             Some((_, addr)) => Some((addr.seg(), addr.offset())),
@@ -577,6 +577,7 @@ impl Shard {
         self.segs.set_ckpt_held(0);
         self.stats.ckpt_count += 1;
         self.release_at_effect(&old, &run.returned, run.state.replay_seg, out);
+        self.wait.note_ckpt(self.segs.ssd_free_counted());
         // The cleaner has not tried since.
         self.ckpt.cleaner_stuck = false;
         // A segment that could not be read gets one more try (section 14.2).

@@ -65,6 +65,12 @@ pub const RAM_SEGS_MIN: u32 = 8;
 pub const RAM_SEGS_MIN_SSD: u32 = 32;
 /// Free RAM segments below which eviction from RAM runs.
 pub const RAM_FREE_MIN: u32 = 4;
+/// RAM segments left out of the room that live records may take in a RAM-only
+/// shard: the free ones eviction keeps and the two open ones (D-43).
+pub const RAM_FIT_SPARE_SEGS: u32 = RAM_FREE_MIN + 2;
+/// A RAM-only shard whose live record bytes are at most this percentage of that
+/// room reclaims garbage and drops no live record (D-43).
+pub const RAM_FIT_PCT: u32 = 85;
 /// Most concurrent verification reads while replaying D0.
 pub const REPLAY_READS_MAX: usize = 256;
 /// Most checkpoint index pages copied per tick.
@@ -102,6 +108,12 @@ pub const CKPT_URGENT_DIV: u32 = 4;
 /// cache segments are being evicted.
 pub const DURABLE_GARBAGE_PCT: u32 = 33;
 
+/// Most durable writes that wait for a free SSD segment at once (D-42); one
+/// more is not made to wait.
+pub const SPACE_WAIT_MAX: usize = 4096;
+/// Checkpoints in a row that free nothing more, after which writes waiting for
+/// space are refused (D-42).
+pub const SPACE_WAIT_CKPTS_MAX: u32 = 4;
 /// Most unanswered requests of one connection.
 pub const CONN_PENDING_MAX: usize = 1024;
 /// `WakeAt` interval while background work is unfinished.
@@ -155,6 +167,8 @@ mod tests {
         assert_eq!(RAM_SEGS_MIN, 8);
         assert_eq!(RAM_SEGS_MIN_SSD, 32);
         assert_eq!(RAM_FREE_MIN, 4);
+        assert_eq!(RAM_FIT_SPARE_SEGS, 6);
+        assert_eq!(RAM_FIT_PCT, 85);
         assert_eq!(REPLAY_READS_MAX, 256);
         assert_eq!(CKPT_PAGES_PER_TICK, 64);
         assert_eq!(CKPT_OVF_SLOTS_MAX, 8192);
@@ -171,6 +185,8 @@ mod tests {
         assert_eq!(CKPT_URGENT_DIV, 4);
         assert_eq!(DURABLE_GARBAGE_PCT, 33);
         assert_eq!(CONN_PENDING_MAX, 1024);
+        assert_eq!(SPACE_WAIT_MAX, 4096);
+        assert_eq!(SPACE_WAIT_CKPTS_MAX, 4);
         assert_eq!(TICK_WAKE_NS, 1_000_000);
         assert_eq!(NONE_U32, 0xFFFF_FFFF);
     }

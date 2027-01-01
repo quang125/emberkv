@@ -332,9 +332,17 @@ bench_cold() {
         exit 1
     fi
 
+    local report="$DATA_DIR/cold.report" elapsed
     "$bench" mix --port "$port" --keys "$keys" --key-size "$key_size" \
         --value-size "$value_size" --class durable --get-pct 100 \
-        --seconds "$seconds" --conns "$conns" --zipf 0.99 >/dev/null
+        --seconds "$seconds" --conns "$conns" --zipf 0.99 --out "$report" >/dev/null
+    elapsed="$(awk -F= '/^\[/ { result = ($0 == "[result]") } result && $1 == "elapsed_s" { print $2; exit }' "$report")"
+    if ! LC_ALL=C awk -v e="$elapsed" -v s="$seconds" 'BEGIN {
+        exit !(e ~ /^[0-9]+(\.[0-9]+)?$/ && e >= .9 * s && e <= 1.1 * s)
+    }'; then
+        echo "cold: invalid measurement window elapsed_s=${elapsed:-absent} requested_s=$seconds" >&2
+        exit 1
+    fi
 
     "$bench" stats --port "$port" >"$stats_after"
 
@@ -358,6 +366,10 @@ bench_cold() {
     fi
     if ((d_miss != 0 || d_corrupt != 0 || d_err_read != 0)); then
         echo "cold: unexpected errors/misses (miss_durable=$d_miss err_corrupt=$d_corrupt err_read=$d_err_read)" >&2
+        exit 1
+    fi
+    if ((d_gets != d_hit_ram + d_hit_ssd || d_ssd_reads < d_hit_ssd)); then
+        echo "cold: inconsistent GET or SSD-read counters" >&2
         exit 1
     fi
     if ! stop_server_checked; then
@@ -655,32 +667,34 @@ is_running() {
     [[ "${stat%% *}" != "Z" ]]
 }
 
-# Starts the server on DATA_DIR and waits until STATS is answered with something other
-# than ERR_NOT_READY (every request is refused with it while Booting). The STATS text of
-# that answer is left in $1. Sets H8_PORT and H8_READY_NS (nanoseconds from just before the
-# start to the answer).
+# Save the first ready STATS in $1. A recovered store must also serve a durable
+# GET from its filled key range ($2) before stopping the recovery clock.
 h8_start() {
-    local stats_out="$1"
-    local t0 t1 tries=0 limit
-    limit=$((H8_READY_TIMEOUT_S * 100))
+    local stats_out="$1" probe_keys="${2:-}"
+    local t0 t1 deadline=$((SECONDS + H8_READY_TIMEOUT_S))
     H8_PORT="$(free_port)"
     t0="$(monotonic_ns)"
     "$SERVER_BIN" run --dir "$DATA_DIR" --port "$H8_PORT" --ram-gb "$H8_RAM_GB" \
         "${H8_SERVER_FLAGS[@]}" &
     SERVER_PID=$!
-    until "$BENCH_BIN" stats --port "$H8_PORT" >"$stats_out" 2>/dev/null; do
-        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    until timeout 5 "$BENCH_BIN" stats --port "$H8_PORT" >"$stats_out" 2>/dev/null; do
+        if ! is_running "$SERVER_PID"; then
             echo "h8: the server exited before becoming ready" >&2
             SERVER_PID=""
             exit 1
         fi
-        tries=$((tries + 1))
-        if ((tries > limit)); then
+        if ((SECONDS >= deadline)); then
             echo "h8: the server was not ready after $H8_READY_TIMEOUT_S s" >&2
             exit 1
         fi
         sleep 0.01
     done
+    if [[ -n "$probe_keys" ]]; then
+        timeout 30 "$BENCH_BIN" mix --port "$H8_PORT" --keys "$probe_keys" \
+            --key-size 16 --value-size 1024 --class durable --get-pct 100 \
+            --zipf 0 --conns 1 --ops 1 >/dev/null ||
+            h8_inconclusive "recovered_store_failed_GET"
+    fi
     t1="$(monotonic_ns)"
     H8_READY_NS=$((t1 - t0))
 }
@@ -930,7 +944,7 @@ bench_h8() {
         sum_d0=$((sum_d0 + d0))
         sum_ckpt=$((sum_ckpt + ckpt))
 
-        h8_start "$ready"
+        h8_start "$ready" "$keys"
         replayed="$(counter recover_replayed "$ready")"
         if [[ ! "$replayed" =~ ^[0-9]+$ ]] || ((replayed == 0)); then
             h8_inconclusive "round_${round}_recover_replayed=${replayed:-absent}"
@@ -1291,7 +1305,9 @@ h7_run_config() {
         server_flags+=(--pin)
         gen_pin_flags=(--pin-cores "$gen_cpus")
     elif ((logical_count >= shards)); then
-        server_cpus="$(join_csv "${LOGICAL_CPUS[@]:0:shards}")"
+        local -a candidates=("${PHYS_CPUS[@]}")
+        if ((phys_count < shards)); then candidates=("${LOGICAL_CPUS[@]}"); fi
+        server_cpus="$(join_csv "${candidates[@]:0:shards}")"
         if ((have_taskset == 1)); then
             server_prefix=(taskset -c "$server_cpus")
         fi
@@ -1444,9 +1460,13 @@ bench_h7() {
     local phys_count="${#PHYS_CPUS[@]}"
     local logical_count="${#LOGICAL_CPUS[@]}"
     local H7_FOUR_ONLY=0
+    if ((phys_count < 4)); then
+        echo "H7=INCONCLUSIVE reason=physical_cores_below_4 physical_cores=$phys_count"
+        return 3
+    fi
     case "${H7_SHARDS:-}" in
     "")
-        if ((phys_count > 4 && phys_count <= 8)); then H7_FOUR_ONLY=1; fi
+        if ((phys_count <= 8)); then H7_FOUR_ONLY=1; fi
         ;;
     4)
         if ((phys_count < 16)); then H7_FOUR_ONLY=1; fi

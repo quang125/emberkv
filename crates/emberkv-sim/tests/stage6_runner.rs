@@ -820,16 +820,24 @@ fn no_older_scenario_has_ckpt_modes() {
 /// 24-segment store of `durable-basic` seed 1. T-7.7 (D-38) writes every superblock twice,
 /// which changes the run of every seed of a store with a file. BUG-5 changes seed 1 of
 /// `durable-basic`, the store that sweeps (see `stage4_runner.rs`).
+/// BUG-7 adds `space_waits` to STATS. Removing that line restores the previous digests
+/// except where D-42 changes reclamation. The 24-segment store of `durable-basic`
+/// seed 1 now completes 44 checkpoints and crashes once during a checkpoint sync.
+/// Row d2 starts a checkpoint at low water in `cache-ssd` seeds 1 and 2. One
+/// checkpoint takes effect in seed 2.
+/// D-43 changes seeds 0
+/// and 2 of `cache-ram`, a RAM-only store. Reclaiming the partial RAM_HOT
+/// destination under pressure changes seed 0 again when it outgrows the limit.
 const GOLDEN: [(&str, u64, u32); 21] = [
     ("toy", 0, 0xdbab_b10c),
     ("toy", 1, 0x928d_8397),
     ("toy", 2, 0xad3f_9053),
-    ("cache-ram", 0, 0x4172_1797),
-    ("cache-ram", 1, 0x2a61_260c),
-    ("cache-ram", 2, 0x2097_04ff),
-    ("durable-basic", 0, 0x71a0_4f66),
-    ("durable-basic", 1, 0x654a_7a12),
-    ("durable-basic", 2, 0x4b24_c35c),
+    ("cache-ram", 0, 0xe509_c436),
+    ("cache-ram", 1, 0xa060_cbc6),
+    ("cache-ram", 2, 0x4b7e_9cd1),
+    ("durable-basic", 0, 0x6754_91d5),
+    ("durable-basic", 1, 0xa8ad_d01a),
+    ("durable-basic", 2, 0x2c8a_fab9),
     ("cold-read", 0, 0x7ff1_5b47),
     ("cold-read", 1, 0x8367_0439),
     ("cold-read", 2, 0xb077_73df),
@@ -840,12 +848,12 @@ const GOLDEN: [(&str, u64, u32); 21] = [
     ("burst-fast", 1, 0x3162_a82b),
     ("burst-fast", 2, 0x80f9_ad42),
     ("cache-ssd", 0, 0x0815_3b58),
-    ("cache-ssd", 1, 0xd11e_1bb2),
-    ("cache-ssd", 2, 0x860d_09f0),
+    ("cache-ssd", 1, 0xfdff_a0e5),
+    ("cache-ssd", 2, 0xb4cc_e122),
 ];
 
-// The older scenarios retain exact digest and counter checks. Only the small
-// store below reaches the space-triggered checkpoint condition in these seeds.
+// The older scenarios retain exact digest and counter checks, including
+// checkpoints triggered by the SSD reserves.
 #[test]
 fn the_older_scenarios_match_their_recorded_digests_and_checkpoint_counts() {
     for (name, seed, want) in GOLDEN {
@@ -855,6 +863,9 @@ fn the_older_scenarios_match_their_recorded_digests_and_checkpoint_counts() {
         if let Some(mut r) = shard_runner(&sc, seed) {
             r.run().expect("passes");
             let st = r.stats();
+            let small_store = (name, seed) == ("durable-basic", 1);
+            let mut crash_at = [0; CKPT_POINTS];
+            crash_at[CkptPoint::SyncInFlight.index()] = u32::from(small_store);
             let expected = RunStats {
                 crashes: st.crashes,
                 crash_write_in_flight: st.crash_write_in_flight,
@@ -874,9 +885,11 @@ fn the_older_scenarios_match_their_recorded_digests_and_checkpoint_counts() {
                 read_faults_ready: st.read_faults_ready,
                 read_slows: st.read_slows,
                 checkpoints: match (name, seed) {
-                    ("durable-basic", 1) => 43,
+                    ("durable-basic", 1) => 44,
+                    ("cache-ssd", 2) => 1,
                     _ => 0,
                 },
+                crash_at,
                 ..RunStats::default()
             };
             assert_eq!(st, expected, "{name} seed {seed}");

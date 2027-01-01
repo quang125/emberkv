@@ -20,7 +20,7 @@ use crate::commit::D0Record;
 use crate::consts::{GHOST_SLOTS, KEY_MAX, KEY_MIN, REC_ALIGN, SEG_SIZE, VAL_MAX};
 use crate::index::{IndexFull, Probe};
 use crate::io::IoPurpose;
-use crate::ram::{OwnedRec, HOT_ENTRY_FREQ, HOT_ENTRY_NEW_FREQ};
+use crate::ram::{Area, OwnedRec, HOT_ENTRY_FREQ, HOT_ENTRY_NEW_FREQ};
 use crate::record::{encoded_len, RecordRef, RecordSpec};
 use crate::segtab::{cold_range, decode_cold, SegState, SegTab};
 use crate::shard::Shard;
@@ -429,7 +429,15 @@ impl Shard {
             Err(resp) => return reply(req.conn, req_id, resp, out),
         };
         let lock = self.lock_of(checked);
-        if self.locks.is_held(lock) {
+        let is_write = is_durable_write(&req.op);
+        if self.wait.has(lock) {
+            if is_write && self.wait.is_full() {
+                self.stats.full_ssd += 1;
+                return reply(req.conn, req_id, Response::ErrFull, out);
+            }
+            let id = self.ops.insert(Pending::Queued(req));
+            self.wait.queue(lock, id, is_write);
+        } else if self.locks.is_held(lock) {
             let id = self.ops.insert(Pending::Queued(req));
             self.locks.enqueue(lock, id);
         } else {
@@ -445,6 +453,11 @@ impl Shard {
         let h = checked.h;
         if matches!(req.op, Op::Get { .. }) {
             return self.get(h, req, now, out);
+        }
+        let is_delete = matches!(req.op, Op::Delete { .. });
+        if checked.class == Class::Durable && self.must_wait_for_space(is_delete) {
+            let lock = self.lock_of(checked);
+            return self.wait_for_space(lock, req);
         }
         let resp = match (req.op, checked.class) {
             (Op::Stats | Op::Get { .. }, _) => return, // Answered on arrival, or above.
@@ -920,7 +933,14 @@ impl Shard {
         // Step 1, the space. No room: emergency eviction (section 8.1) frees a
         // segment, but it changes the shard, so for now only the segment it
         // would free is found, read only. None: the write is refused.
+        let mut ram_eviction = None;
         let urgent = if self.has_room(len) {
+            None
+        } else if self.cfg.ram_only {
+            let Some(plan) = self.plan_ram_eviction(now) else {
+                return Response::ErrFull;
+            };
+            ram_eviction = Some(plan);
             None
         } else {
             match self.urgent_victim() {
@@ -943,6 +963,9 @@ impl Shard {
         let held = placeholder();
         if !overwrite && self.index.insert(probe, held, 0, 0).is_err() {
             return Response::ErrFull;
+        }
+        if let Some(plan) = ram_eviction {
+            self.run_ram_eviction(plan, now, out);
         }
         if let Some(victim) = urgent {
             self.evict_urgent(victim, now, out);
@@ -1005,6 +1028,9 @@ impl Shard {
         // `replace` keeps the old read counter; section 8.2 sets it.
         self.index.set_freq(probe, addr, freq);
         self.raise_live(addr.seg());
+        if self.cfg.ram_only {
+            self.segs.raise_live_bytes(addr);
+        }
 
         self.stats.put_cache += 1;
         // Lengths are at most KEY_MAX + VAL_MAX, far below u64::MAX.
@@ -1485,6 +1511,9 @@ impl Shard {
             return;
         }
         self.install.mark_installed(write.lsn);
+        if write.is_delete && old.is_some() {
+            self.wait.reset_progress();
+        }
         reply(write.conn, write.req_id, Response::Ok, out);
         let checked = Checked {
             h: key_hash_of(self.cfg.hash_seed, Class::Durable, &write.key),
@@ -1597,6 +1626,9 @@ impl Shard {
     }
 
     fn debit_record(&mut self, addr: Addr, home: Option<Addr>) {
+        if self.cfg.ram_only {
+            self.debit_ram_bytes(addr);
+        }
         self.lower_live(addr.seg());
         if let Some(home) = home {
             self.lower_live(home.seg());
@@ -1613,20 +1645,58 @@ impl Shard {
                 ));
             }
         }
-        let mut waiting = self.locks.release(lock);
-        while let Some(id) = waiting.pop_front() {
-            let Some(Pending::Queued(req)) = self.ops.remove(id) else {
-                continue;
-            };
-            match self.check_op(&req.op) {
-                Ok(checked) => self.start(checked, req, now, out),
-                // Not reached: the request passed the same checks on arrival.
-                Err(resp) => reply(req.conn, req.req_id, resp, out),
-            }
-            if self.locks.is_held(lock) {
-                self.locks.requeue(lock, waiting);
+        let waiting = self.locks.release(lock);
+        self.run_behind(lock, waiting, now, out);
+    }
+
+    /// Runs the queued requests `waiting` of lock `lock`, which is free, until
+    /// one of them holds it or waits for space; the rest stay behind that one.
+    pub(crate) fn run_behind(
+        &mut self,
+        lock: u64,
+        mut waiting: VecDeque<OpId>,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
+        loop {
+            if self.wait.has(lock) {
+                for id in waiting {
+                    let Some(Pending::Queued(req)) = self.ops.get(id) else {
+                        continue;
+                    };
+                    let is_write = is_durable_write(&req.op);
+                    if is_write && self.wait.is_full() {
+                        self.stats.full_ssd += 1;
+                        reply(req.conn, req.req_id, Response::ErrFull, out);
+                        self.ops.remove(id);
+                    } else {
+                        self.wait.queue(lock, id, is_write);
+                    }
+                }
                 return;
             }
+            if self.locks.is_held(lock) {
+                if !waiting.is_empty() {
+                    self.locks.requeue(lock, waiting);
+                }
+                return;
+            }
+            let Some(id) = waiting.pop_front() else {
+                return;
+            };
+            if let Some(Pending::Queued(req)) = self.ops.remove(id) {
+                self.run_queued(req, now, out);
+            }
+        }
+    }
+
+    /// Runs a request again from the start (section 6.3). The lock of its key is
+    /// free.
+    pub(crate) fn run_queued(&mut self, req: Request, now: Time, out: &mut Vec<Action>) {
+        match self.check_op(&req.op) {
+            Ok(checked) => self.start(checked, req, now, out),
+            // Not reached: the request passed the same checks on arrival.
+            Err(resp) => reply(req.conn, req.req_id, resp, out),
         }
     }
 
@@ -1648,7 +1718,7 @@ impl Shard {
 
     /// True when `append_new` finds room for a record of `len` bytes: it fits
     /// in the open `RAM_NEW` segment, or a RAM segment is free. Changes nothing.
-    fn has_room(&self, len: u32) -> bool {
+    pub(crate) fn has_room(&self, len: u32) -> bool {
         let fits_open = self
             .open_new
             .and_then(|seg| self.segs.meta(seg))
@@ -1659,7 +1729,9 @@ impl Shard {
                         .checked_add(len)
                         .is_some_and(|end| end <= SEG_SIZE)
             });
-        fits_open || self.segs.ram_free() > 0
+        // While eviction copies every live record, one free segment is kept
+        // for the copies (D-43).
+        fits_open || self.segs.ram_free() > u32::from(self.keeps_live())
     }
 
     /// Appends `spec` to the open `RAM_NEW` segment. When the record does not
@@ -1673,10 +1745,13 @@ impl Shard {
                 return Some(addr);
             }
         }
+        if self.segs.ram_free() <= u32::from(self.keeps_live()) {
+            return None;
+        }
         let fresh = self.segs.alloc_ram(Stream::RamNew, now)?;
         if let Some(full) = self.open_new.replace(fresh) {
             self.segs.seal(full);
-            self.new_area.push_back(full);
+            self.queue_ram(Area::New, full);
         }
         // A fresh segment holds any record within the limits.
         self.segs.append(fresh, spec)
@@ -1693,7 +1768,6 @@ impl Shard {
     }
 }
 
-/// Emits a reply, unless the connection has closed (`conn` is `None`).
 fn hot_home(segs: &SegTab, addr: Addr) -> Option<Addr> {
     if segs.meta(addr.seg())?.stream != Stream::RamHot {
         return None;
@@ -1701,6 +1775,20 @@ fn hot_home(segs: &SegTab, addr: Addr) -> Option<Addr> {
     segs.read(addr)?.ok()?.home
 }
 
+fn is_durable_write(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Put {
+            class: Class::Durable,
+            ..
+        } | Op::Delete {
+            class: Class::Durable,
+            ..
+        }
+    )
+}
+
+/// Emits a reply, unless the connection has closed (`conn` is `None`).
 fn reply(conn: Option<u64>, req_id: u32, resp: Response, out: &mut Vec<Action>) {
     if let Some(conn) = conn {
         out.push(Action::Reply { conn, req_id, resp });
@@ -2406,6 +2494,7 @@ mod tests {
                 "recover_ckpt_us",
                 "recover_replay_us",
                 "recover_total_us",
+                "space_waits",
             ]
         );
         let get = |n: &str| lines.iter().find(|l| l.0 == n).expect("listed").1;
@@ -2745,7 +2834,9 @@ mod tests {
     fn index_full_put_skips_the_emergency_eviction_and_leaves_no_trace() {
         let v = value(VAL_MAX, 5);
         let mut probe = tiny_index_rig();
+        probe.shard.evict.keep_off = true;
         let mut control = tiny_index_rig();
+        control.shard.evict.keep_off = true;
         fill_tiny_rig(&mut probe, b"k0", &v);
         fill_tiny_rig(&mut control, b"k0", &v);
         assert!(probe.shard.urgent_victim().is_some());
@@ -2773,6 +2864,7 @@ mod tests {
     fn overwrite_whose_old_record_the_emergency_eviction_drops_keeps_the_key() {
         let v = value(VAL_MAX, 6);
         let mut rig = tiny_index_rig();
+        rig.shard.evict.keep_off = true;
         fill_tiny_rig(&mut rig, b"k0", &v);
         let old = slot_of(&rig, b"k0").expect("slot");
         assert_eq!(old.freq(), 0);
@@ -4268,6 +4360,7 @@ mod cold_tests {
             seg: parked_seg,
             left: std::collections::BTreeSet::new(),
             swept: false,
+            compact: false,
         });
         // Release the lock with no tick in between.
         for _ in 0..2 {

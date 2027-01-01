@@ -113,7 +113,7 @@ impl<M: Machine> Harness<M> {
 
     /// One round of `run_until_idle`: the oldest I/O, else the earliest
     /// `WakeAt`. False when neither is pending.
-    fn work_once(&mut self) -> bool {
+    pub fn work_once(&mut self) -> bool {
         if self.step() {
             return true;
         }

@@ -31,7 +31,7 @@ The table records no hashes. Look up the commit of a task with `git log --onelin
 
 ## Open bugs
 
-None.
+- BUG-7: durable writes get `ERR_FULL` while the cleaner can reclaim SSD space. See `docs/bugs/BUG-7.md`.
 
 ## Open questions
 
@@ -59,5 +59,5 @@ The agent writes here when the documents are missing something or contradict eac
 
 | Kind | Next number |
 |---|---|
-| BUG | 6 |
-| D | 42 |
+| BUG | 8 |
+| D | 43 |

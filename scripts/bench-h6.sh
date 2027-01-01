@@ -848,9 +848,22 @@ execute_campaign() {
 
     mkdir -p -- "$WORK_DIR" "$OUT_DIR"
     [[ ! -b "$WORK_DIR" ]] || die "--work-dir must not be a block device"
+    local lock identity
+    exec {lock}>"$OUT_DIR/.h6.lock"
+    flock -n "$lock" || die "another H6 campaign is using $OUT_DIR"
+    identity="$(bash "$ROOT/scripts/bench-build.sh" fingerprint "$SERVER_BIN" "$BENCH_BIN")" || exit 1
+    identity+=$'\n'"$(format_cmd "${invocation[@]}")"
+    if [[ -f "$OUT_DIR/.h6-identity" ]]; then
+        [[ "$identity" == "$(<"$OUT_DIR/.h6-identity")" ]] || die "H6 inputs changed; use a new --out-dir"
+    else
+        local existing=("$OUT_DIR"/fsync-floor-run-*.txt "$OUT_DIR"/put-*-run-*.txt)
+        [[ ! -e "${existing[0]}" && ! -e "${existing[1]}" ]] || die "existing H6 evidence has no campaign identity"
+        printf '%s\n' "$identity" >"$OUT_DIR/.h6-identity.tmp"
+        mv -fT -- "$OUT_DIR/.h6-identity.tmp" "$OUT_DIR/.h6-identity"
+    fi
 
     if [[ -x "$ENV_SCRIPT" ]]; then
-        "$ENV_SCRIPT" --path "$WORK_DIR" --out "$OUT_DIR/env.json" || true
+        [[ -s "$OUT_DIR/env.json" ]] || "$ENV_SCRIPT" --path "$WORK_DIR" --out "$OUT_DIR/env.json"
     fi
 
     local buf_args=()
@@ -860,6 +873,13 @@ execute_campaign() {
 
     local i
     for ((i = 1; i <= RUNS; i++)); do
+        if [[ -f "$OUT_DIR/.run-$i-complete" && -s "$OUT_DIR/run-$i-env.json" &&
+            -s "$OUT_DIR/fsync-floor-run-$i.txt" && -s "$OUT_DIR/put-c1-run-$i.txt" &&
+            -s "$OUT_DIR/put-c64-run-$i.txt" && -s "$OUT_DIR/put-half-run-$i.txt" ]]; then
+            echo "=== H6 run $i/$RUNS already complete ==="
+            continue
+        fi
+        rm -f -- "$OUT_DIR/.run-$i-complete"
         echo "=== H6 run $i/$RUNS ==="
         if [[ -x "$ENV_SCRIPT" ]]; then
             "$ENV_SCRIPT" --path "$WORK_DIR" --out "$OUT_DIR/run-$i-env.json" || true
@@ -925,12 +945,14 @@ execute_campaign() {
 
         stop_server
         cleanup_active_store
+        touch -- "$OUT_DIR/.run-$i-complete"
     done
 
     summarize_results "$OUT_DIR"
 }
 
 main() {
+    local invocation=("$@")
     parse_args "$@"
     if [[ -n "$SUMMARIZE_DIR" ]]; then
         summarize_results "$SUMMARIZE_DIR"

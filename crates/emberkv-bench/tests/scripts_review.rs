@@ -145,7 +145,12 @@ fn a_failing_slice_fails_the_run_and_the_check() {
 fn a_counter_the_server_does_not_report_is_not_zero() {
     let s = Scratch::new("soak-absent");
     let (code, out) = s.soak_run(&[("FAKE_DROP", "err_corrupt")]);
-    assert_eq!(code, Some(0), "{out}");
+    // The run itself stops at the first sample, and "check" rejects its CSV too.
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains("early stop: mixed server counter err_corrupt=absent"),
+        "{out}"
+    );
     let (code, out) = s.soak_check();
     assert_eq!(code, Some(1), "{out}");
     assert!(out.contains("no_err_corrupt"), "{out}");

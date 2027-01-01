@@ -30,6 +30,7 @@ use crate::ops::{Ghost, KeyLocks, OpId, OpTable};
 use crate::ram::Evictor;
 use crate::recover::Boot;
 use crate::segtab::{Fifo, SegTab};
+use crate::space::SpaceWait;
 use crate::stats::Stats;
 use crate::superblock::Superblock;
 use crate::types::{Addr, Lsn, SegId, Time};
@@ -84,6 +85,8 @@ pub struct Shard {
     /// The waiting operation that holds each key lock, so that the INV-24 check
     /// finds it without walking `ops`.
     pub(crate) holders: BTreeMap<u64, OpId>,
+    /// Durable writes waiting for a free SSD segment (`space.rs`).
+    pub(crate) wait: SpaceWait,
     /// The first breach of INV-24 seen where it happened.
     pub(crate) lock_violation: OnceCell<String>,
     /// Durable writes whose commit is not over, in LSN order.
@@ -165,6 +168,14 @@ impl Shard {
                 SegTab::new(cfg.ram_segs, 0, 0),
             ),
         };
+        let area = || {
+            if cfg.ram_only && phase == Phase::Ready {
+                Fifo::for_ram(cfg.ram_segs)
+            } else {
+                Fifo::new()
+            }
+        };
+        let (new_area, hot_area) = (area(), area());
         let mut shard = Shard {
             cfg,
             phase,
@@ -176,13 +187,14 @@ impl Shard {
             index,
             segs,
             open_new: None,
-            new_area: Fifo::new(),
+            new_area,
             open_hot: None,
-            hot_area: Fifo::new(),
+            hot_area,
             evict: Evictor::new(),
             locks: KeyLocks::new(),
             ops: OpTable::new(),
             holders: BTreeMap::new(),
+            wait: SpaceWait::default(),
             lock_violation: OnceCell::new(),
             committing: VecDeque::new(),
             io: IoTable::new(),
@@ -277,7 +289,12 @@ impl Shard {
                 };
                 match refused {
                     Some(resp) => out.push(Action::Reply { conn, req_id, resp }),
-                    None => self.submit_request(conn, req_id, op, now, out),
+                    None => {
+                        if self.wait.is_full() {
+                            self.wake_waiting(now, out);
+                        }
+                        self.submit_request(conn, req_id, op, now, out);
+                    }
                 }
             }
             Event::Shutdown => match self.phase {
@@ -290,6 +307,7 @@ impl Shard {
             Event::WriteDone { io, result } => self.io_done(Done::Write, io, result, now, out),
             Event::SyncDone { io, result } => self.io_done(Done::Sync, io, result, now, out),
         }
+        self.wake_waiting_now(now, out);
         self.drain_step(now, out);
         self.refresh_gauges();
     }
@@ -402,6 +420,8 @@ impl Shard {
     pub fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
         if matches!(self.phase, Phase::Ready | Phase::Draining) {
             let now = self.store_time(now);
+            // Before the background jobs, whose first one commits what this appends.
+            self.wake_waiting(now, out);
             self.run_background(now, out);
             self.drain_step(now, out);
             self.wake_background(now, out);
@@ -692,6 +712,8 @@ pub(crate) mod testkit {
         pub unchecked: bool,
         /// Blocks ever submitted: none may be submitted twice (INV-10).
         submitted: BTreeSet<u64>,
+        /// Whether the shard has emitted a `WakeAt` not yet answered by `tick`.
+        pub wake_pending: bool,
         next_req: u32,
     }
 
@@ -720,6 +742,7 @@ pub(crate) mod testkit {
                 others: Vec::new(),
                 unchecked: false,
                 submitted: BTreeSet::new(),
+                wake_pending: false,
                 next_req: 1,
             }
         }
@@ -775,7 +798,7 @@ pub(crate) mod testkit {
                             .collect();
                         self.io.push_back(Io::Sync { io, covers });
                     }
-                    Action::WakeAt { .. } => {}
+                    Action::WakeAt { .. } => self.wake_pending = true,
                     Action::Trim { offset, len } => {
                         self.trimmed(offset, len);
                         self.others.push(Action::Trim { offset, len });
@@ -923,6 +946,7 @@ pub(crate) mod testkit {
         }
 
         pub fn tick(&mut self) {
+            self.wake_pending = false;
             let mut out = Vec::new();
             Machine::tick(&mut self.shard, self.now, &mut out);
             self.take_actions(out);
@@ -1008,7 +1032,21 @@ pub(crate) mod testkit {
         /// Ticks, then completes I/O until none is left.
         pub fn settle(&mut self) {
             self.tick();
-            while self.step() {}
+            // A write that waits for space can need ticks that no I/O brings
+            // (`WakeAt`); only tick when the shard actually asked to be woken.
+            for _ in 0..100_000 {
+                if !self.step() {
+                    if self.shard.wait.is_empty() {
+                        return;
+                    }
+                    assert!(
+                        self.wake_pending,
+                        "parked write left with no I/O and no WakeAt"
+                    );
+                    self.tick();
+                }
+            }
+            panic!("I/O or a parked write did not settle");
         }
 
         pub fn take_replies(&mut self) -> Vec<(u32, Response)> {
@@ -1033,6 +1071,7 @@ pub(crate) mod testkit {
             self.io.clear();
             self.replies.clear();
             self.submitted.clear();
+            self.wake_pending = false;
             let mut out = Vec::new();
             self.shard = Shard::open(self.shard.cfg.clone(), self.now, &mut out);
             self.take_actions(out);

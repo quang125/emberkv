@@ -5,7 +5,7 @@ diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
 --- a/crates/emberkv-core/src/ram.rs
 +++ b/crates/emberkv-core/src/ram.rs
 @@ -322,13 +322,7 @@
-     pub(crate) fn evict_urgent(&mut self, victim: Urgent, now: Time, out: &mut Vec<Action>) {
+     fn run_urgent(&mut self, victim: Urgent, compact: bool, now: Time, out: &mut Vec<Action>) {
          match victim {
              Urgent::Cursor => {
 -                if self.walk_cursor(None, now, out) == 0 {

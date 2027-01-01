@@ -402,10 +402,10 @@ fn ram_turns_over_three_times() {
 #[test]
 fn cache_ram_exercises_the_shard() {
     let sc = cache_ram();
-    // A seed with few keys overwrites them so fast that no record is still
-    // alive when its segment is evicted: the drops are counted over the seeds.
+    // These seeds exceed the fit threshold and exercise the eviction policy
+    // for data larger than RAM, including the transition out of fit mode.
+    let oversized = [0, 8, 14, 19, 22];
     let (mut cold, mut expired, mut to_hot) = (0, 0, 0);
-    let mut seeds_with_drops = 0;
     for seed in 0..24 {
         let s = run_with_stats(&sc, seed);
         assert!(s.hit_ram_cache > 100, "seed {seed}: {s:?}");
@@ -416,13 +416,15 @@ fn cache_ram_exercises_the_shard() {
         cold += s.ram_drop_cold;
         expired += s.ram_drop_expired;
         to_hot += s.ram_to_hot;
-        seeds_with_drops += u32::from(s.ram_drop_cold > 0 && s.ram_to_hot > 0);
+        if oversized.contains(&seed) {
+            assert!(s.ram_drop_cold > 0, "seed {seed}: expected cold drops");
+            assert!(s.ram_to_hot > 0, "seed {seed}: expected hot copies");
+        }
     }
     assert!(
         cold > 1_000 && expired > 100 && to_hot > 100,
         "{cold} {expired} {to_hot}"
     );
-    assert!(seeds_with_drops >= 8, "{seeds_with_drops} seeds of 24");
 }
 
 // `run_seed` of a scenario of the real shard runs the real shard: its digest

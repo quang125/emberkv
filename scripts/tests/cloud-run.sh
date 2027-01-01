@@ -128,6 +128,7 @@ EOF
     printf '#!/usr/bin/env bash\nexit 0\n' >"$d/release/emberkv-server"
     printf '#!/usr/bin/env bash\nexit 0\n' >"$d/release/emberkv-bench"
     chmod +x "$d/release/emberkv-server" "$d/release/emberkv-bench"
+    bash "$ROOT/scripts/bench-build.sh" fingerprint "$d/release/emberkv-server" "$d/release/emberkv-bench" >"$d/release/emberkv-build.txt"
 
     # Recording traps for destructive/privileged tools: must NEVER be called.
     local tool
@@ -171,6 +172,10 @@ set -euo pipefail
 sub="\${1:-}"
 echo "bench \$sub" >>"$d/log/calls.log"
 printf '%s %s %s %s\n' "\$sub" "\${COLD_DIR:-}" "\${TRACE_DIR:-}" "\${H7_SHARDS:-}" >>"$d/log/bench-args.log"
+if [[ "\${FAKE_FAIL_H1_NUMBER:-0}" != 0 && "\$sub" == h1 &&
+    "\$(grep -c '^bench h1$' "$d/log/calls.log")" == "\$FAKE_FAIL_H1_NUMBER" ]]; then
+    exit 19
+fi
 if [[ "\${FAKE_FAIL_STEP:-}" == "\$sub" ]]; then
     echo "simulated failure on \$sub" >&2
     exit 3
@@ -258,7 +263,15 @@ if [[ "\$sub" == "run" ]]; then
     printf "PHASE='done'\n" >"\$dir/state.env"
     printf 'binary-store-bytes' >"\$dir/mixed-store/shard-000.dat"
     printf 'record-bytes' >"\$dir/durable.rec"
+    if [[ "\${FAKE_FAIL_STEP:-}" == soak ]]; then
+        printf "PHASE='failed'\n" >"\$dir/state.env"
+        exit 17
+    fi
 elif [[ "\$sub" == "check" ]]; then
+    if grep -qx "PHASE='failed'" "\$2/state.env"; then
+        echo "SOAK CHECK FAIL"
+        exit 1
+    fi
     echo "SOAK CHECK PASS"
 fi
 EOF
@@ -368,9 +381,9 @@ for step in s9-emberkv-h5 s9-emberkv-suite s9-compare-external; do
     assert_contains "check: identifies skipped $step" "[SKIP] $step: needs a second, unmounted NVMe drive" "$single_out"
 done
 
-# Unfit machine: 4 cores, 16 GiB RAM, old kernel + io_uring disabled, tmpfs,
+# Unfit machine: 3 cores, 16 GiB RAM, old kernel + io_uring disabled, tmpfs,
 # mounted NVMe, insufficient free space, missing cgroup v2 memory, missing tools.
-make_fixture unfit_env 4 16 5.4.0-generic 2 mounted
+make_fixture unfit_env 3 16 5.4.0-generic 2 mounted
 rm -f "$TMP/unfit_env/sys/fs/cgroup/cgroup.controllers"
 mkdir -p "$TMP/unfit_env/empty_path"
 # Symlink only bash, awk, grep, tr, head, wc, cat, dirname, basename, date, rm, mkdir, mv, cp, stat, python3
@@ -496,6 +509,46 @@ h2_calls="$(grep -c '^bench h2$' "$TMP/run_env/log/calls.log" || true)"
 assert_eq "restart with trace: runs h2-h3 exactly 2 times" "2" "$h2_calls"
 assert_eq "restart with trace: h2-h3 status is now done" "done" "$(cat "$TMP/run_env/out/steps/h2-h3.status")"
 assert_contains "restart with trace: writes below data-dir" "h2  $TMP/run_env/data/trace-work" "$(cat "$TMP/run_env/log/bench-args.log")"
+
+# A failure on repetition two leaves repetition one usable on the next run.
+make_fixture partial_env 4 31
+rc=0
+partial_args=(--out "$TMP/partial_env/out" --data-dir "$TMP/partial_env/data"
+    --runs 2 --bin-dir "$TMP/partial_env/release")
+partial_run=(env PATH="$TMP/partial_env/bin:$PATH" CLOUD_PROC_ROOT="$TMP/partial_env/proc"
+    CLOUD_SYS_ROOT="$TMP/partial_env/sys" CLOUD_SCRIPTS_DIR="$TMP/partial_env/scripts"
+    TRACE_FILE= "$CLOUD_SCRIPT" run "${partial_args[@]}")
+FAKE_FAIL_H1_NUMBER=2 "${partial_run[@]}" >"$TMP/partial_env/log/first" 2>&1 || rc=$?
+assert_eq "partial run records the failed repetition" 1 "$rc"
+[[ -s "$TMP/partial_env/out/raw/h1/run-1.log" ]] && pass "first repetition published" || fail "first repetition lost"
+rc=0
+"${partial_run[@]}" >"$TMP/partial_env/log/retry" 2>&1 || rc=$?
+assert_eq "partial campaign resumes" 0 "$rc"
+assert_eq "only the failed H1 repetition was rerun" 3 "$(grep -c '^bench h1$' "$TMP/partial_env/log/calls.log")"
+printf '
+# replaced binary
+' >>"$TMP/partial_env/release/emberkv-server"
+rc=0
+stale="$("${partial_run[@]}" 2>&1)" || rc=$?
+assert_eq "changed binary invalidates the build receipt" 1 "$rc"
+assert_contains "changed binary is diagnosed before benchmark work" "stale or unverified binaries" "$stale"
+
+for size in small large; do
+    if [[ "$size" == small ]]; then cores=4 ram=31 drives=2; else cores=16 ram=127 drives=4; fi
+    make_fixture "n2-$size" "$cores" "$ram" 6.8.0-generic 0 mounted
+    d="$TMP/n2-$size"
+    # All local disks are already mounted. The nominated data disk is dedicated.
+    for ((n = 3; n <= drives; n++)); do
+        mkdir -p "$d/sys/block/nvme0n$n"
+        printf '259:%s\n' "$n" >"$d/sys/block/nvme0n$n/dev"
+        printf '%s 1 259:%s / /mnt/nvme%s rw - ext4 /dev/nvme0n%s rw\n' "$((n + 10))" "$n" "$n" "$n" >>"$d/proc/self/mountinfo"
+    done
+    rc=0
+    result="$(PATH="$d/bin:$PATH" CLOUD_PROC_ROOT="$d/proc" CLOUD_SYS_ROOT="$d/sys" \
+        CLOUD_IO_URING_PROBE=ok CLOUD_FS_TYPE_OVERRIDE=ext4 CLOUD_ODIRECT_PROBE=ok CLOUD_FREE_GB_OVERRIDE=325 \
+        "$CLOUD_SCRIPT" check --data-dir "$d/data" --bin-dir "$d/release" 2>&1)" || rc=$?
+    assert_eq "n2-$size mounted SSDs and guest RAM pass automated preflight" 0 "$rc"
+done
 
 # =========================================================================
 # 5. Failed step recorded and next independent step continues
@@ -634,6 +687,16 @@ rc=0
 FAKE_SHORT_STEP=h6 run_fixture short_h6 --runs 1 >"$TMP/short_h6/log/output" 2>&1 || rc=$?
 assert_eq "short H6: zero-exit short measurement is failed" failed "$(cat "$TMP/short_h6/out/steps/h6.status")"
 
+make_fixture failed_soak
+rc=0
+FAKE_FAIL_STEP=soak run_fixture failed_soak --runs 1 >"$TMP/failed_soak/log/output" 2>&1 || rc=$?
+assert_eq "failed soak makes the campaign unsuccessful" 1 "$rc"
+assert_eq "failed soak records the original exit code" "17" \
+    "$(sed -n 's/^exit_code=//p' "$TMP/failed_soak/out/steps/soak.meta")"
+assert_contains "failed durable phase keeps the earlier verification evidence" "checked=1000000" \
+    "$(cat "$TMP/failed_soak/out/soak/verify.txt")"
+assert_eq "report still runs after a soak failure" done "$(cat "$TMP/failed_soak/out/steps/report.status")"
+
 make_fixture system_mount
 rc=0
 FAKE_SYSTEM_MOUNT=1 run_fixture system_mount --runs 1 >"$TMP/system_mount/log/output" 2>&1 || rc=$?
@@ -706,11 +769,20 @@ fqdn=gcp-bench-vm-01.us-central1-a.c.my-cloud-proj-42.internal
 project_path=projects/other-proj-999/zones/us-central1-a
 user_path=/home/alice_bench/emberkv/target
 ip_pub=34.120.45.67
+ip_sentence=Connected to 34.120.45.68.
 ip_priv=10.128.0.42
 ip_loop=127.0.0.1
+host_loop=localhost
+host=127.0.0.1
+hostname=remote-vm-09
 ip6=2001:db8:85a3::8a2e:370:7334
+ip6_sentence=Peer at 2001:db8::99.
 mac=aa:bb:cc:dd:ee:ff
 email=alice@secret-company.example
+account=acct_secret_99
+gcloud --account ops_acct_77 --project unlisted-proj-8 compute
+{"project_id": "unlisted-proj-7", "account_id": "acct-json-42"}
+prose=This project directory must account for overhead.
 ts=2027-01-01T12:34:56Z
 token=secret-token-value
 Authorization: Bearer sensitive-bearer
@@ -722,6 +794,8 @@ login_path=/srv/a/output
 remote=it@relay
 {"username": "a", "owner": "it"}
 sudo_invoker=fixture_sudo_login
+cmd=scripts/bench.sh h1 emberkv-bench
+login=bench@relay uid=1000(bench) user=bench LOGNAME=bench (user=bench) sudo: bench : TTY=pts/0
 command --password 'secret flag value'
 -----BEGIN PRIVATE KEY-----
 secret-key-body
@@ -782,8 +856,17 @@ assert_not_contains "pack: redacts GCP project ID" "my-cloud-proj-42" "$pii_clea
 assert_not_contains "pack: redacts projects/<id>" "other-proj-999" "$pii_clean"
 assert_not_contains "pack: redacts username" "alice_bench" "$pii_clean"
 assert_not_contains "pack: redacts public IP" "34.120.45.67" "$pii_clean"
+assert_not_contains "pack: redacts sentence-final IPv4" "34.120.45.68" "$pii_clean"
 assert_not_contains "pack: redacts private IP" "10.128.0.42" "$pii_clean"
 assert_not_contains "pack: redacts IPv6" "2001:db8" "$pii_clean"
+assert_not_contains "pack: redacts hostname field from remote host" "remote-vm-09" "$pii_clean"
+assert_not_contains "pack: redacts account field" "acct_secret_99" "$pii_clean"
+assert_not_contains "pack: redacts --account flag" "ops_acct_77" "$pii_clean"
+assert_not_contains "pack: redacts --project flag" "unlisted-proj-8" "$pii_clean"
+assert_not_contains "pack: redacts JSON project_id" "unlisted-proj-7" "$pii_clean"
+assert_not_contains "pack: redacts JSON account_id" "acct-json-42" "$pii_clean"
+assert_contains "pack: preserves prose words project and account" "prose=This project directory must account for overhead." "$pii_clean"
+assert_contains "pack: preserves host=127.0.0.1" "host=127.0.0.1" "$pii_clean"
 assert_not_contains "pack: redacts MAC" "aa:bb:cc:dd:ee:ff" "$pii_clean"
 assert_not_contains "pack: redacts email" "alice@secret-company.example" "$pii_clean"
 for secret in secret-token-value sensitive-bearer secret-password "Example Person" "Another Example" "secret flag value" secret-key-body; do
@@ -795,6 +878,12 @@ assert_contains "pack: preserves ordinary uses of short logins" "ran on a virtua
 assert_contains "pack: redacts short login in a path" "login_path=/srv/<REDACTED_USER>/output" "$pii_clean"
 assert_contains "pack: redacts short login in user@host" "remote=<REDACTED_USER>@relay" "$pii_clean"
 assert_contains "pack: redacts short logins in JSON name fields" '{"username": "<REDACTED_USER>", "owner": "<REDACTED_USER>"}' "$pii_clean"
+bench_arch="$TMP/run_env/packed-bench.tar.gz"
+USER=bench LOGNAME=bench "$CLOUD_SCRIPT" pack --out "$TMP/run_env/out" \
+    --archive "$bench_arch" --format gz >/dev/null
+bench_clean="$(tar -xzOf "$bench_arch" --wildcards '*steps/h1.log')"
+assert_contains "pack: a login that is a project word leaves script names alone" "cmd=scripts/bench.sh h1 emberkv-bench" "$bench_clean"
+assert_contains "pack: redacts a project-word login where it names a person" "login=<REDACTED_USER>@relay uid=1000(<REDACTED_USER>) user=<REDACTED_USER> LOGNAME=<REDACTED_USER> (user=<REDACTED_USER>) sudo: <REDACTED_USER> : TTY=pts/0" "$bench_clean"
 assert_not_contains "pack: redacts invoking user recorded by sudo" "fixture_sudo_login" "$pii_clean"
 
 # Verify tar headers do not leak local username (numeric 0/0 ownership).

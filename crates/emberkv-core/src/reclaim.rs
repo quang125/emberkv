@@ -16,7 +16,7 @@ use crate::shard::Shard;
 use crate::types::{Lsn, SegId, Stream};
 
 impl Shard {
-    /// Condition 4 of section 12.1: any of its rows a to d. The size of the index
+    /// Condition 4 of section 12.1. The size of the index
     /// must have been noted (`note_index_size`).
     pub(crate) fn ckpt_space_short(&self) -> bool {
         let free = self.segs.ssd_free_counted();
@@ -32,6 +32,24 @@ impl Shard {
             || (tight
                 && self.ckpt.cleaner_stuck
                 && (pending >= 1 || self.waits_for_a_checkpoint()))
+            // Row d before space is tight (D-42): the cleaner wants to start and
+            // every segment it could take waits for a checkpoint. After a fill
+            // there has been none, and one started only once space is tight
+            // leaves the cleaner too little room (BUG-7).
+            || (free <= self.segs.low_water()
+                && pending == 0
+                && self.ckpt.cleaner_stuck
+                && self.waits_for_a_checkpoint())
+            // Row e (D-42): writes still wait below their reserve and neither
+            // the cleaner nor cache reclamation is freeing space.
+            || self.wait_needs_ckpt()
+    }
+
+    /// True when a checkpoint would give segments back, or let the cleaner go on.
+    pub(crate) fn ckpt_could_help(&self) -> bool {
+        self.segs.pending_free_count() >= 1
+            || self.waits_for_a_checkpoint()
+            || self.dead_replay_waits_for_a_checkpoint()
     }
 
     /// True when `tick` would start a checkpoint for lack of space: the cleaner
@@ -43,18 +61,29 @@ impl Shard {
             && self.ckpt_may_retry()
     }
 
-    /// A durable segment that could be swept but for `last_lsn > ckpt_lsn`.
+    /// Rows d and d2 look for a segment blocked by its LSN.
     fn waits_for_a_checkpoint(&self) -> bool {
         self.segs.ssd_ids_in_use().into_iter().any(|seg| {
             self.segs.meta(seg).is_some_and(|m| {
                 m.last_lsn > self.ckpt_lsn
-                    // A checkpoint taken now would cover it.
-                    && m.last_lsn <= self.install.mark()
-                    && is_candidate(m, Lsn::MAX)
+                    && is_candidate(m, self.install.mark())
                     && self.cleaner_allows(seg)
                     && score_segment(m.fill, m.rec_live, m.rec_total, 0).is_some()
             })
         })
+    }
+
+    /// Row e can move the replay point for a blocked writer if the old segment
+    /// can then be swept without a destination allocation.
+    fn dead_replay_waits_for_a_checkpoint(&self) -> bool {
+        let Some(seg) = self.ckpt_replay else {
+            return false;
+        };
+        self.segs
+            .meta(seg)
+            .is_some_and(|m| m.rec_live == 0 && is_candidate(m, self.install.mark()))
+            && self.cleaner_allows_except_replay(seg)
+            && self.replay_from().is_some_and(|(next, _, _)| next != seg)
     }
 
     /// Drops from the returned set of the running checkpoint what must not be

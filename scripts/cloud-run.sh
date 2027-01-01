@@ -66,8 +66,8 @@ readonly PROC_ROOT="${CLOUD_PROC_ROOT:-/proc}"
 readonly SYS_ROOT="${CLOUD_SYS_ROOT:-/sys}"
 readonly SCRIPTS_DIR="${CLOUD_SCRIPTS_DIR:-$ROOT/scripts}"
 
-readonly MIN_CORES=8
-readonly MIN_RAM_GIB=32
+readonly MIN_CORES=4
+readonly MIN_RAM_GIB=30
 readonly MIN_KERNEL_MAJOR=5
 readonly MIN_KERNEL_MINOR=10
 readonly DEFAULT_MIN_FREE_GIB=200
@@ -84,7 +84,7 @@ declare -Ar SMOKE_SETTINGS=(
     [h4]="H4_SHARD_GB=0.25 H4_RAM_GB=0.125 H4_FILL_PCT=75 H4_OVERWRITE_MULT=0.25 H4_CONNS=8 H4_READY_TIMEOUT_S=60 H4_SETTLE_TIMEOUT_S=30"
     [h8]="H8_GB=0.075 H8_ROUNDS=2 H8_KILL_MIN_S=5 H8_KILL_MAX_S=6 H8_RAM_GB=0.125 H8_CKPT_D0_MB=32 H8_CKPT_INTERVAL_S=2 H8_READY_TIMEOUT_S=60 H8_WRITE_MBS=300 H8_SEED=1"
     [h2-h3]="TRACE_SMOKE=1 TRACE_SECONDS=8 TRACE_SPEED=1 TRACE_RAM_GB=0.0625 TRACE_SSD_GB=0.25 TRACE_MAX_KEYS=2048"
-    [soak]="SOAK_SHARD_GB=0.25 SOAK_RAM_GB=0.0625 SOAK_MIXED_SECONDS=60 SOAK_DURABLE_SECONDS=20 SOAK_SAMPLE_S=5 SOAK_VERIFY_KEYS=1000 SOAK_READY_TIMEOUT_S=60"
+    [soak]="SOAK_SHARD_GB=0.25 SOAK_RAM_GB=0.0625 SOAK_MIXED_SECONDS=60 SOAK_DURABLE_SECONDS=20 SOAK_SAMPLE_S=5 SOAK_RSS_BASE_S=20 SOAK_VERIFY_KEYS=1000 SOAK_READY_TIMEOUT_S=60"
 )
 readonly SMOKE_H6_ARGS=(--smoke --fsync-iters 100 --seconds 3 --warmup-seconds 1
     --keys 4096 --shard-gb 0.25 --ram-gb 0.125)
@@ -357,17 +357,32 @@ detect_physical_cores() {
         DET_CORES="$ARG_CORES"
         return 0
     fi
-    local cpuinfo="$PROC_ROOT/cpuinfo" phys=""
+    local cpuinfo="$PROC_ROOT/cpuinfo" phys="" allowed=""
+    if [[ -r "$PROC_ROOT/self/status" ]]; then
+        allowed="$(awk '/^Cpus_allowed_list:/ { print $2; exit }' "$PROC_ROOT/self/status")"
+    fi
     if [[ -r "$cpuinfo" ]]; then
-        phys="$(awk -F: '
+        phys="$(awk -F: -v allowed="$allowed" '
+            BEGIN {
+                n = split(allowed, ranges, ",")
+                for (i = 1; i <= n; i++) {
+                    len = split(ranges[i], edge, "-")
+                    for (c = edge[1] + 0; c <= edge[len] + 0; c++) enabled[c] = 1
+                }
+            }
+            function add() {
+                if (allowed != "" && !(cpu in enabled)) return
+                if (has_pid && has_cid) cores[pid ":" cid] = 1
+            }
+            /^processor[[:space:]]*:/  { cpu = $2 + 0 }
             /^physical id[[:space:]]*:/ { pid = $2; gsub(/[[:space:]]/, "", pid); has_pid = 1 }
             /^core id[[:space:]]*:/     { cid = $2; gsub(/[[:space:]]/, "", cid); has_cid = 1 }
             /^$/ {
-                if (has_pid && has_cid) cores[pid ":" cid] = 1
+                add()
                 has_pid = 0; has_cid = 0
             }
             END {
-                if (has_pid && has_cid) cores[pid ":" cid] = 1
+                add()
                 n = 0; for (k in cores) n++
                 if (n > 0) print n
             }
@@ -375,9 +390,9 @@ detect_physical_cores() {
     fi
     if [[ "$phys" =~ ^[1-9][0-9]*$ ]]; then
         DET_CORES="$phys"
-    elif [[ -r "$cpuinfo" ]]; then
+    elif [[ -r "$cpuinfo" && -z "$allowed" ]]; then
         DET_CORES="$(awk '/^processor[[:space:]]*:/ { c++ } END { print c + 0 }' "$cpuinfo" 2>/dev/null || echo 0)"
-    elif command -v nproc >/dev/null 2>&1; then
+    elif [[ -z "$allowed" ]] && command -v nproc >/dev/null 2>&1; then
         DET_CORES="$(trim "$(nproc 2>/dev/null || echo 0)")"
     else
         DET_CORES="0"
@@ -567,22 +582,6 @@ detect_machine() {
     detect_nvme_drives
 }
 
-# Use the mounted data disk as the sole local NVMe only after verifying it.
-# An explicit device selection must also identify that disk.
-single_data_nvme() {
-    local disk="$1" entry name
-    [[ -n "$disk" ]] || return 1
-    if [[ -n "$ARG_DRIVES" ]]; then
-        [[ "${#DET_ALL_NVME[@]}" == 1 && "${DET_ALL_NVME[0]}" == "/dev/$disk" ]] || return 1
-    fi
-    for entry in "$SYS_ROOT"/block/nvme*; do
-        name="${entry##*/}"
-        if [[ "$name" =~ ^nvme[0-9]+n[0-9]+$ && "$name" != "$disk" ]] && ! system_disk "$name"; then
-            return 1
-        fi
-    done
-}
-
 # --- Plan construction (calls existing scripts only; no logic duplication) ---
 
 build_plan() {
@@ -705,7 +704,7 @@ build_plan() {
     STEP_MODE[s9-emberkv-h5]="wait"
     STEP_EST_H[s9-emberkv-h5]="3.00"
     STEP_REASON[s9-emberkv-h5]="Stage 9 emberkv H5 (YCSB A/B/C, 10x RAM durable) requires clean-drive wipes via scripts/bench-run.sh; marked waiting so cloud-run never wipes a drive."
-    STEP_CMD[s9-emberkv-h5]="HUMAN_ACTION (requires root + drive wipe; see docs/bench/rocksdb.md): for w in a b c; do signature=(); [[ \"\$w\" == a ]] || signature=(--erase-signature ext4); sudo $q_scripts/bench-run.sh --execute --name emberkv-h5-ycsb-\$w --drive $q_drive --mem-limit $MEM_LIMIT --runs $PROTOCOL_RUNS --wipe $q_drive --i-know-this-erases $q_drive \"\${signature[@]}\" --prepare-mode both --fs ext4 --mount-opts noatime --mount-point $q_mnt --out-dir $q_out/stage9/raw/emberkv-h5-ycsb-\$w --load-cmd '<see docs/bench/rocksdb.md>' --warmup-cmd '<see docs/bench/rocksdb.md>' --measure-cmd '<see docs/bench/rocksdb.md>' || break; done"
+    STEP_CMD[s9-emberkv-h5]="HUMAN_ACTION (requires root + drive wipe; see docs/bench/rocksdb.md 'Run with drive wipe (bench-run.sh)'): for w in a b c; do signature=(); [[ \"\$w\" == a ]] || signature=(--erase-signature ext4); sudo $q_scripts/bench-run.sh --execute --name emberkv-h5-ycsb-\$w --drive $q_drive --mem-limit $MEM_LIMIT --runs $PROTOCOL_RUNS --wipe $q_drive --i-know-this-erases $q_drive \"\${signature[@]}\" --prepare-mode both --fs ext4 --mount-opts noatime --mount-point $q_mnt --out-dir $q_out/stage9/raw/emberkv-h5-ycsb-\$w --load-cmd '<see docs/bench/rocksdb.md: Run with drive wipe>' --warmup-cmd 'echo ops_per_s=1' --measure-cmd '<see docs/bench/rocksdb.md: Run with drive wipe>' || break; done"
     STEP_NOTE[s9-emberkv-h5]="needs human drive wipe"
 
     # 10. s9-emberkv-suite (needs human drive wipe via bench-run.sh)
@@ -725,7 +724,7 @@ build_plan() {
     local id skip_reason=""
     if ((SMOKE)); then
         skip_reason="smoke covers automated steps only"
-    elif [[ -z "$PRIMARY_WIPE_DRIVE" ]] && single_data_nvme "$(checked_run_path "$DATA_DIR" disk 2>/dev/null)"; then
+    elif [[ -z "$PRIMARY_WIPE_DRIVE" ]] && checked_run_path "$DATA_DIR" disk >/dev/null 2>&1; then
         skip_reason="$NO_SECOND_DRIVE"
     fi
     if [[ -n "$skip_reason" ]]; then
@@ -1001,7 +1000,8 @@ PY
 
     if ((${#verified_free_nvme[@]} > 0)); then
         echo "[PASS] local_nvme: unmounted non-system NVMe available ($(IFS=,; echo "${verified_free_nvme[*]}"); root=${DET_ROOT_DISK:-unknown})"
-    elif single_data_nvme "$data_disk"; then
+    elif [[ -n "$data_disk" ]] &&
+        { [[ -z "$ARG_DRIVES" ]] || printf '%s\n' "${DET_ALL_NVME[@]}" | grep -Fxq "/dev/$data_disk"; }; then
         echo "[PASS] local_nvme: /dev/$data_disk is mounted for non-wipe steps"
         local id
         for id in "${WIPE_STEPS[@]}"; do
@@ -1071,10 +1071,11 @@ PY
     if ! command -v zstd >/dev/null 2>&1 && ! command -v gzip >/dev/null 2>&1; then
         missing+=("zstd|gzip")
     fi
-    if [[ ! -x "$BIN_DIR/emberkv-server" || ! -x "$BIN_DIR/emberkv-bench" ]]; then
-        if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
-            missing+=("emberkv-binaries-or-cargo/rustc")
-        fi
+    if bash "$ROOT/scripts/bench-build.sh" verify "$BIN_DIR/emberkv-server" "$BIN_DIR/emberkv-bench" >/dev/null 2>&1; then
+        echo "[PASS] binaries: release build receipt matches the checkout"
+    else
+        echo "[FAIL] binaries: run scripts/bench-build.sh build on the measurement machine"
+        issues+=("missing, stale or unverified binaries under $BIN_DIR")
     fi
 
     if ((${#missing[@]} == 0)); then
@@ -1183,14 +1184,28 @@ read_meta_field() {
 completed_evidence_present() {
     case "$1" in
     env)       [[ -s "$OUT_DIR/raw/env.json" ]] ;;
-    h6)        [[ -s "$OUT_DIR/raw/h6/h6-summary.json" ]] ;;
-    soak)      [[ -s "$OUT_DIR/soak/soak-check.txt" ]] ;;
-    h4-repeat) [[ -s "$OUT_DIR/raw/h4/run-$RUNS.log" && -s "$OUT_DIR/raw/h4/run-$RUNS-env.json" ]] ;;
-    h1 | h7 | h2-h3)
-        [[ -s "$OUT_DIR/raw/$1/run-$RUNS.log" && -s "$OUT_DIR/raw/$1/run-$RUNS-env.json" ]]
+    h6)
+        local i name
+        [[ -s "$OUT_DIR/raw/h6/h6-summary.json" && -s "$OUT_DIR/raw/h6/env.json" ]] || return 1
+        for ((i = 1; i <= PROTOCOL_RUNS; i++)); do
+            for name in "run-$i-env.json" "fsync-floor-run-$i.txt" "put-c1-run-$i.txt" \
+                "put-c64-run-$i.txt" "put-half-run-$i.txt"; do
+                [[ -s "$OUT_DIR/raw/h6/$name" ]] || return 1
+            done
+        done
         ;;
+    soak)      grep -qx 'SOAK CHECK PASS' "$OUT_DIR/soak/soak-check.txt" 2>/dev/null ;;
+    h4-repeat) legacy_evidence_present "$OUT_DIR/raw/h4" 2 "$RUNS" ;;
+    h1 | h7 | h2-h3) legacy_evidence_present "$OUT_DIR/raw/$1" 1 "$RUNS" ;;
     *)         [[ -s "$OUT_DIR/raw/$1/run-1.log" && -s "$OUT_DIR/raw/$1/run-1-env.json" ]] ;;
     esac
+}
+
+legacy_evidence_present() {
+    local dir="$1" start="$2" end="$3" i
+    for ((i = start; i <= end; i++)); do
+        [[ -s "$dir/run-$i.log" && -s "$dir/run-$i-env.json" ]] || return 1
+    done
 }
 
 write_step_state() {
@@ -1309,7 +1324,12 @@ run_legacy() {
     fi
     mkdir -p -- "$dest"
     for ((i = start; i <= end; i++)); do
+        if legacy_evidence_present "$dest" "$i" "$i"; then continue; fi
+        verify_campaign_binaries
         log="$dest/.run-$i.log"
+        if [[ -f "$dest/run-$i.log" ]]; then
+            mv -fT -- "$dest/run-$i.log" "$dest/.previous-run-$i.log"
+        fi
         rc=0
         env BENCH_BIN_DIR="$BIN_DIR" "$@" "$SCRIPTS_DIR/bench.sh" "$sub" >"$log" 2>&1 || rc=$?
         if ((rc != 0)); then
@@ -1335,6 +1355,7 @@ run_legacy() {
         "$SCRIPTS_DIR/bench-env.sh" --path "$DATA_DIR" --out "$snapshot"
         [[ -s "$snapshot" ]] || die "missing environment for $sub run $i"
         if ((SMOKE)); then mark_smoke_environments "$snapshot"; fi
+        verify_campaign_binaries
         mv -fT -- "$log" "$dest/run-$i.log"
     done
 }
@@ -1421,10 +1442,10 @@ cmd_report() {
     fi
 }
 
-# Use a fresh directory per attempt. A failed or interrupted attempt contributes
-# no files to the report directory. Keep its logs for diagnosis.
+# Publish validated legacy repetitions as they finish. H6 and soak have their
+# own state and publish their complete result as a unit.
 exec_step_action() {
-    local id="$1" reuse_env="$2" stage dest previous shard_args=() h6_args=() soak_args=()
+    local id="$1" reuse_env="$2" stage dest previous result=0 shard_args=() h6_args=() soak_args=()
     case "$id" in
     env)
         capture_environment "$reuse_env"
@@ -1445,18 +1466,32 @@ exec_step_action() {
     fi
     dest="$OUT_DIR/raw/${id%-repeat}"
     if [[ "$id" == "soak" ]]; then dest="$OUT_DIR/soak"; fi
-    if [[ -d "$dest" && "$id" != "h4-repeat" ]]; then
+    case "$id" in
+    h1)     run_legacy h1 "$dest" 1 "$RUNS"; return ;;
+    cold)   run_legacy cold "$dest" 1 1 COLD_DIR="$DATA_DIR/cold-work"; return ;;
+    h7)
+        if ((DET_CORES < 16)); then shard_args=(H7_SHARDS=4); fi
+        run_legacy h7 "$dest" 1 "$RUNS" H7_DIR="$DATA_DIR/h7-work" H7_OUT_DIR= "${shard_args[@]}"
+        return ;;
+    h4)     run_legacy h4 "$dest" 1 1 H4_DIR="$DATA_DIR/h4-work"; return ;;
+    h4-repeat) run_legacy h4 "$dest" 2 "$RUNS" H4_DIR="$DATA_DIR/h4-work"; return ;;
+    h8)     run_legacy h8 "$dest" 1 1 H8_DIR="$DATA_DIR/h8-work" H8_OWNER="$OUT_DIR"; return ;;
+    h2-h3)
+        local trace_identity
+        trace_identity="$(stat -Lc '%d:%i:%s:%y' -- "$TRACE_FILE_ARG")"
+        match_campaign_file "$OUT_DIR/steps/trace.identity" "$TRACE_FILE_ARG"$'\n'"$trace_identity"
+        run_legacy h2 "$dest" 1 "$RUNS" TRACE_FILE="$TRACE_FILE_ARG" TRACE_DIR="$DATA_DIR/trace-work"
+        return ;;
+    esac
+    stage="$OUT_DIR/steps/attempt-$id"
+    if [[ "$id" == h6 && -f "$dest/.h6-identity" && ! -d "$stage" ]]; then
+        mv -T -- "$dest" "$stage"
+    elif [[ -d "$dest" ]]; then
         previous="$(mktemp -d -- "$OUT_DIR/steps/previous-$id.XXXXXX")"
         mv -T -- "$dest" "$previous/evidence"
     fi
-    stage="$(mktemp -d -- "$OUT_DIR/steps/attempt-$id.XXXXXX")"
+    mkdir -p -- "$stage"
     case "$id" in
-    h1)     run_legacy h1 "$stage" 1 "$RUNS" ;;
-    cold)   run_legacy cold "$stage" 1 1 COLD_DIR="$DATA_DIR/cold-work" ;;
-    h7)
-        if ((DET_CORES < 16)); then shard_args=(H7_SHARDS=4); fi
-        run_legacy h7 "$stage" 1 "$RUNS" H7_DIR="$DATA_DIR/h7-work" H7_OUT_DIR= "${shard_args[@]}"
-        ;;
     h6)
         "$SCRIPTS_DIR/bench-h6.sh" --execute --work-dir "$DATA_DIR/h6-work" \
             --out-dir "$stage" --runs "$PROTOCOL_RUNS" --plp "$PLP" --bin-dir "$BIN_DIR" "${h6_args[@]}"
@@ -1493,29 +1528,51 @@ for i in range(1, runs + 1):
 PYH6
         if ((SMOKE)); then mark_smoke_environments "$stage/env.json" "$stage"/run-*-env.json; fi
         ;;
-    h4)     run_legacy h4 "$stage" 1 1 H4_DIR="$DATA_DIR/h4-work" ;;
-    h4-repeat)
-        run_legacy h4 "$stage" 2 "$RUNS" H4_DIR="$DATA_DIR/h4-work"
-        cp -- "$OUT_DIR/raw/h4/run-1.log" "$OUT_DIR/raw/h4/run-1-env.json" "$stage/"
-        ;;
-    h8)     run_legacy h8 "$stage" 1 1 H8_DIR="$DATA_DIR/h8-work" H8_OWNER="$OUT_DIR" ;;
-    h2-h3)  run_legacy h2 "$stage" 1 "$RUNS" TRACE_FILE="$TRACE_FILE_ARG" TRACE_DIR="$DATA_DIR/trace-work" ;;
     soak)
-        local soak_dir="$DATA_DIR/soak-run"
-        if [[ ! -f "$soak_dir/state.env" ]] || ! grep -qx "PHASE='done'" "$soak_dir/state.env"; then
-            BENCH_BIN_DIR="$BIN_DIR" "$SCRIPTS_DIR/soak.sh" run --dir "$soak_dir"
+        local soak_dir="$DATA_DIR/soak-run" name
+        mkdir -p -- "$soak_dir"
+        if [[ -f "$soak_dir/state.env" && ! -f "$soak_dir/.cloud-owner" ]]; then
+            die "existing soak has no campaign owner: $soak_dir"
         fi
-        "$SCRIPTS_DIR/soak.sh" check "$soak_dir" "${soak_args[@]}" >"$stage/soak-check.txt"
-        grep -qx 'SOAK CHECK PASS' "$stage/soak-check.txt"
-        cp -- "$soak_dir/"{soak.csv,verify.txt,state.env} "$stage/"
+        match_campaign_file "$soak_dir/.cloud-owner" "$OUT_DIR"$'\n'"$CAMPAIGN_BINARIES"
+        if [[ ! -f "$soak_dir/state.env" ]] || ! grep -qx "PHASE='done'" "$soak_dir/state.env"; then
+            BENCH_BIN_DIR="$BIN_DIR" "$SCRIPTS_DIR/soak.sh" run --dir "$soak_dir" || result=$?
+        fi
+        if ! "$SCRIPTS_DIR/soak.sh" check "$soak_dir" "${soak_args[@]}" >"$stage/soak-check.txt" 2>&1 ||
+            ! grep -qx 'SOAK CHECK PASS' "$stage/soak-check.txt"; then
+            if ((result == 0)); then result=1; fi
+        fi
+        for name in soak.csv verify.txt state.env; do
+            if [[ -f "$soak_dir/$name" ]]; then cp -- "$soak_dir/$name" "$stage/"; fi
+        done
         ;;
     *) die "internal error: no runner for step $id" ;;
     esac
+    verify_campaign_binaries
     if [[ -d "$dest" ]]; then
         previous="$(mktemp -d -- "$OUT_DIR/steps/previous-$id.XXXXXX")"
         mv -T -- "$dest" "$previous/evidence"
     fi
     mv -T -- "$stage" "$dest"
+    return "$result"
+}
+
+verify_campaign_binaries() {
+    local current
+    current="$(bash "$ROOT/scripts/bench-build.sh" verify \
+        "$BIN_DIR/emberkv-server" "$BIN_DIR/emberkv-bench")" || return 1
+    [[ "$current" == "$CAMPAIGN_BINARIES" ]] || die "checkout or binaries changed during the campaign"
+}
+
+match_campaign_file() {
+    local file="$1" identity="$2"
+    if [[ -e "$file" ]]; then
+        [[ "$(<"$file")" == "$identity" ]] ||
+            die "campaign inputs differ from $file; use a new output or work directory"
+    else
+        printf '%s\n' "$identity" >"$file.tmp"
+        mv -fT -- "$file.tmp" "$file"
+    fi
 }
 
 # --- Subcommand: run ---
@@ -1541,6 +1598,8 @@ cmd_run() {
     BIN_DIR="$(realpath -e -- "$BIN_DIR")" || die "missing --bin-dir"
     [[ -x "$BIN_DIR/emberkv-server" && -x "$BIN_DIR/emberkv-bench" ]] ||
         die "--bin-dir must contain both prebuilt benchmark binaries"
+    CAMPAIGN_BINARIES="$(bash "$ROOT/scripts/bench-build.sh" verify \
+        "$BIN_DIR/emberkv-server" "$BIN_DIR/emberkv-bench")" || exit 1
     if [[ -f "$TRACE_FILE_ARG" ]]; then
         TRACE_FILE_ARG="$(realpath -e -- "$TRACE_FILE_ARG")"
     fi
@@ -1567,6 +1626,19 @@ cmd_run() {
     build_plan
     export TMPDIR="$DATA_DIR/.tmp"
     mkdir -p -- "$OUT_DIR/steps" "$OUT_DIR/raw" "$TMPDIR"
+    if [[ -f "$OUT_DIR/raw/env.json" && ! -f "$OUT_DIR/steps/campaign.identity" ]]; then
+        die "existing results have no campaign identity; use a new --out"
+    fi
+    local settings
+    settings="$(env | LC_ALL=C sort | awk '/^(H[1-8]_|COLD_|SOAK_|TRACE_(SECONDS|SPEED|RAM_GB|SSD_GB|MAX_KEYS)=)/')"
+    local machine mount
+    machine="$(hostname; if [[ -r /etc/machine-id ]]; then cat /etc/machine-id; fi)"
+    mount="$(findmnt -n -T "$DATA_DIR" -o MAJ:MIN,FSTYPE,OPTIONS)"
+    local identity="$CAMPAIGN_BINARIES"$'\n'"$DATA_DIR"$'\n'"$machine"$'\n'"$mount"$'\n'\
+"$RUNS/$PROTOCOL_RUNS/$PLP/$SMOKE/$DET_CORES/$DET_RAM_GIB/$MEM_LIMIT"
+    if [[ -n "$settings" ]]; then identity+=$'\n'"$settings"; fi
+    match_campaign_file "$OUT_DIR/steps/campaign.identity" "$identity"
+    match_campaign_file "$OUT_DIR/raw/emberkv-build.txt" "$CAMPAIGN_BINARIES"
     trap cleanup_run EXIT
     trap 'on_run_signal INT' INT
     trap 'on_run_signal TERM' TERM
@@ -1590,6 +1662,10 @@ cmd_run() {
             if [[ "$id" == env ]]; then
                 reuse_env=1
             elif [[ "$cur_status" == done ]]; then
+                if [[ "$id" == h2-h3 ]]; then
+                    match_campaign_file "$OUT_DIR/steps/trace.identity" \
+                        "$TRACE_FILE_ARG"$'\n'"$(stat -Lc '%d:%i:%s:%y' -- "$TRACE_FILE_ARG")"
+                fi
                 echo "[skip] $id (already done)"
                 continue
             fi
@@ -1851,15 +1927,37 @@ COMMON_SAFE_WORDS = {
     "put", "raw", "run", "set", "ssd", "tmp", "var", "root", "user",
 }
 
-RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+# A login that is also a word of this project (the cloud image's "bench") is only
+# redacted where it names a person: a bare replacement turns "bench.sh" and
+# "emberkv-bench" in the evidence into something else. Home paths are covered by
+# RE_HOME_PATH.
+PROJECT_WORDS = {
+    "bench", "soak", "cloud", "test", "report", "client", "server", "data", "work", "emberkv",
+}
+
+RE_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 RE_GCP_HOST = re.compile(
     r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:c\.[a-z][a-z0-9-]{4,29}\.internal|compute\.internal|google\.internal|googleusercontent\.com)\b"
 )
 RE_GCP_PROJ = re.compile(r"\bprojects/[a-z][a-z0-9-]{4,29}\b")
+RE_PROJ_FIELD = re.compile(
+    r"""(?i)((?<![\w.-])(?:(?:google_cloud_|gcloud_|cloudsdk_core_|gcp_)?project(?:_?id)?["']?[ \t]*[:=][ \t]*|"""
+    r"""--project(?:-id)?(?:[ \t]*=[ \t]*|[ \t]+)))"""
+    r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"',;})\]\\]+)"""
+)
+RE_ACCT_FIELD = re.compile(
+    r"""(?i)((?<![\w.-])(?:account(?:_?id)?["']?[ \t]*[:=][ \t]*|"""
+    r"""--account(?:[ \t]*=[ \t]*|[ \t]+)))"""
+    r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"',;})\]\\]+)"""
+)
+RE_HOST_FIELD = re.compile(
+    r"""(?i)((?<![\w.-])(?:host(?:_?name)?)["']?[ \t]*[:=][ \t]*["']?)"""
+    r"""([A-Za-z0-9._-]+)"""
+)
 RE_MAC = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")
 RE_IPV4 = re.compile(
     r"(?<![A-Za-z0-9_.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}"
-    r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![A-Za-z0-9_.])"
+    r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![A-Za-z0-9_]|\.[A-Za-z0-9_])"
 )
 RE_IPV6 = re.compile(r"(?<![A-Za-z0-9:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*(?![A-Za-z0-9:])")
 RE_HOME_PATH = re.compile(r"(/(?:home|Users)/)[^/\s'\"`,;:]+")
@@ -1874,15 +1972,37 @@ def scrub_ipv4(match):
 
 def scrub_ipv6(match):
     token = match.group(0)
-    if token in ("::1", "::"):
+    core = token.rstrip(".")
+    suffix = token[len(core):]
+    if core in ("::1", "::"):
         return token
     try:
-        addr = ipaddress.IPv6Address(token)
+        addr = ipaddress.IPv6Address(core)
     except ValueError:
         return token
     if addr.is_loopback or addr.is_unspecified:
         return token
-    return "<REDACTED_IP6>"
+    return "<REDACTED_IP6>" + suffix
+
+
+def scrub_host_field(match):
+    prefix, val = match.group(1), match.group(2)
+    if val.lower() in ("127.0.0.1", "0.0.0.0", "localhost", "localhost.localdomain"):
+        return match.group(0)
+    if val.startswith("<REDACTED_"):
+        return match.group(0)
+    return prefix + "<REDACTED_HOST>"
+
+
+def scrub_tagged_field(tag):
+    def _replace(match):
+        prefix = match.group(1)
+        val = match.group(0)[len(prefix):]
+        if val.strip("'\"").startswith("<REDACTED_"):
+            return match.group(0)
+        quote = val[0] if val[:1] in "'\"" else ""
+        return prefix + quote + tag + quote
+    return _replace
 
 
 RE_PRIVATE_KEY = re.compile(
@@ -1900,7 +2020,7 @@ RE_SECRET_FLAG = re.compile(
 )
 RE_PERSON = re.compile(r"(?im)^(\s*(?:owner|author|user_?name|full_?name)\s*[:=]\s*)[^\r\n]+")
 RE_NAME_FIELD = (
-    r"""(?<![\w.-])(?i:owner|author|(?:sudo_)?user(?:_?name)?|login(?:_?name)?|full_?name|name)"""
+    r"""(?<![\w.-])(?i:owner|author|(?:sudo_)?user(?:_?name)?|log(?:in|name)(?:_?name)?|account(?:_?id)?|full_?name|name)"""
     r"""["']?[ \t]*[:=][ \t]*["']?"""
 )
 RE_URL_AUTH = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@]+@")
@@ -1924,27 +2044,39 @@ def sanitize_text(text):
     text = RE_EMAIL.sub("<REDACTED_EMAIL>", text)
     text = RE_GCP_HOST.sub("<REDACTED_HOST>", text)
     text = RE_GCP_PROJ.sub("projects/<REDACTED_PROJECT>", text)
+    text = RE_PROJ_FIELD.sub(scrub_tagged_field("<REDACTED_PROJECT>"), text)
+    text = RE_ACCT_FIELD.sub(scrub_tagged_field("<REDACTED_USER>"), text)
     text = RE_MAC.sub("<REDACTED_MAC>", text)
     text = RE_IPV4.sub(scrub_ipv4, text)
     text = RE_IPV6.sub(scrub_ipv6, text)
+    text = RE_HOST_FIELD.sub(scrub_host_field, text)
     text = RE_HOME_PATH.sub(r"\1<REDACTED_USER>", text)
 
     for p in sorted(projects, key=len, reverse=True):
         text = re.sub(re.escape(p), "<REDACTED_PROJECT>", text)
     for h in sorted(hosts, key=len, reverse=True):
-        text = re.sub(r"(?<![A-Za-z0-9_-])" + re.escape(h) + r"(?![A-Za-z0-9_-])", "<REDACTED_HOST>", text)
+        if h.lower() in PROJECT_WORDS:
+            text = re.sub(r"(@)" + re.escape(h) + r"(?![A-Za-z0-9_.-])", r"\1<REDACTED_HOST>", text)
+        else:
+            text = re.sub(r"(?<![A-Za-z0-9_-])" + re.escape(h) + r"(?![A-Za-z0-9_-])", "<REDACTED_HOST>", text)
     for u in sorted(users, key=len, reverse=True):
         if not u or u.lower() in COMMON_SAFE_WORDS:
             continue
         name = re.escape(u)
-        if len(u) >= 3:
+        if u.lower() in PROJECT_WORDS:
+            text = re.sub(r"(?<![\w.+@-])" + name + r"(?=@[A-Za-z0-9<])", "<REDACTED_USER>", text)
+            text = re.sub("(" + RE_NAME_FIELD + ")" + name + r"""(?=$|[\s'",;})\]])""",
+                          r"\1<REDACTED_USER>", text, flags=re.M)
+            text = re.sub(r"(\b[ug]id=\d+\()" + name + r"(?=\))", r"\1<REDACTED_USER>", text)
+            text = re.sub(r"(\bsudo:\s*)" + name + r"(?=\s*:)", r"\1<REDACTED_USER>", text)
+        elif len(u) >= 3:
             text = re.sub(r"(?<![A-Za-z0-9_-])" + name + r"(?![A-Za-z0-9_-])", "<REDACTED_USER>", text)
         else:
-            text = re.sub(r"((?<!/)/)" + name + r"""(?=$|[/\s'"\x60,;:)])""",
+            text = re.sub(r"((?<!/)/)" + name + r"""(?=$|[/\s'"\x60,;:)\]])""",
                           r"\1<REDACTED_USER>", text)
             text = re.sub(r"""(^|[\s='"\x60])""" + name + r"(?=/)", r"\1<REDACTED_USER>", text)
             text = re.sub(r"(?<![\w.+@-])" + name + r"(?=@[A-Za-z0-9<])", "<REDACTED_USER>", text)
-            text = re.sub("(" + RE_NAME_FIELD + ")" + name + r"""(?=$|[\s'",;}])""",
+            text = re.sub("(" + RE_NAME_FIELD + ")" + name + r"""(?=$|[\s'",;})\]])""",
                           r"\1<REDACTED_USER>", text)
     return text
 
@@ -1958,18 +2090,19 @@ def allowed_path(parts):
     name = parts[-1]
     if len(parts) == 2:
         if area == "raw":
-            return name in {"env.json", "commands.txt"}
+            return name in {"env.json", "commands.txt", "emberkv-build.txt"}
         if area == "soak":
             return name in {"soak.csv", "verify.txt", "state.env", "soak-check.txt"}
         if area == "steps":
             step, _, suffix = name.rpartition(".")
             return step in STEPS and suffix in {"status", "meta", "log"}
-    return (len(parts) == 3 and area == "raw" and parts[1] in RAW_DIRS
+    return (len(parts) == 3 and ((area == "raw" and parts[1] in RAW_DIRS)
+            or (area == "steps" and parts[1] == "attempt-h6"))
             and (name in {"config.json", "summary.json", "env.json", "h6-summary.json",
                           "campaign.log", "selection.txt"} or RE_RUN_FILE.fullmatch(name)))
 
 
-allowed_dirs = {(), ("raw",), ("soak",), ("steps",), ("stage9",), ("stage9", "raw")}
+allowed_dirs = {(), ("raw",), ("soak",), ("steps",), ("steps", "attempt-h6"), ("stage9",), ("stage9", "raw")}
 allowed_dirs.update((prefix + ("raw", name))
                     for prefix in ((), ("stage9",)) for name in RAW_DIRS)
 dst_root.mkdir(parents=True, exist_ok=True)

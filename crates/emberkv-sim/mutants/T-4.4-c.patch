@@ -2,14 +2,15 @@
 # seeds: 1000
 # expect: INV-7, INV-3, INV-6
 diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
-index e2e0fc7..be5796e 100644
+index 7fdea60..67aae1e 100644
 --- a/crates/emberkv-core/src/ram.rs
 +++ b/crates/emberkv-core/src/ram.rs
-@@ -671,11 +671,7 @@ impl Shard {
+@@ -840,12 +840,7 @@ impl Shard {
              {
                  return true;
              }
 -            if let Some(home) = home {
+-                // A hot copy is durable: never in a RAM-only shard.
 -                let original_len = total_len - std::mem::size_of::<u64>() as u32;
 -                self.index
 -                    .replace(probe, addr, home, span_of(home.offset(), original_len));

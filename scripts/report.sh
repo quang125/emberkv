@@ -422,6 +422,8 @@ def legacy_run(hypothesis, lines, h7_mode):
         return config, [100 * value]
     config = tokens(selected_line(lines, "h8: "), prefix="h8: ")
     require(metric(config, "gb") == 80, "recovery data was not 80 GB")
+    require(0 <= 80_000_000_000 - 1072 * metric(config, "keys", True, True) < 1072,
+            "recovery key count does not match 80 decimal GB of encoded records")
     require(config["platform"] == "Linux", "recovery requires native Linux")
     rounds = [tokens(line) for line in lines if line.startswith("round=")]
     ids = [metric(run, "round", True, True) for run in rounds]
@@ -446,6 +448,7 @@ class Result:
     evidence: Evidence
     values: list = field(default_factory=list)
     issues: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
     decision: object = None
     comparison: object = None
     runs: int = 0
@@ -475,8 +478,9 @@ class Result:
             bounds = tag_vm(bounds, True)
             point = tag_vm(point, True)
             verdict = f"{verdict} (VM)"
+        detail = ". ".join(self.issues) if self.issues else ("; ".join(self.notes) or "Complete")
         return (key, threshold_text, mid, bounds, self.runs, point, verdict,
-                ". ".join(self.issues) or "Complete", self.evidence.sources())
+                detail, self.evidence.sources())
 
 
 def read_legacy(root, expected, hypothesis):
@@ -707,6 +711,7 @@ class Comparison:
     report_params: dict = None
     reports: list = field(default_factory=list)
     mount: tuple = None
+    preparation: str = None
 
     def row(self, name, is_vm=False):
         result = self.result
@@ -875,8 +880,10 @@ def read_comparison(root, expected, name):
                 and summary["name"] == name,
                 "unsupported summary schema or name differs from directory")
         require(summary["status"] == "ok", f"producer status {summary['status']}: {summary['error']}")
-        require(summary["preparation"] in ("blkdiscard", "mkfs", "both"),
-                "producer omitted drive preparation")
+        prep = summary["preparation"]
+        allowed_preps = ("blkdiscard", "mkfs", "both", "none") if name in H5_NAMES else ("blkdiscard", "mkfs", "both")
+        require(prep in allowed_preps, "producer omitted drive preparation")
+        comparison.preparation = prep
         require(summary["cgroup_mode"] in ("dir", "systemd"), "unknown cgroup mode")
         comparison.memory = metric(summary, "mem_limit_bytes", True, True)
         expected_runs = metric(summary, "runs_requested", True, True)
@@ -1011,6 +1018,7 @@ def read_h5(root, comparisons, is_vm=False):
     run_counts = set()
     campaign_sizes = set()
     campaign_mounts = set()
+    campaign_preps = set()
     for workload in "ABC":
         ember, rocks = (comparisons[f"{system}-h5-ycsb-{workload.lower()}"]
                         for system in ("emberkv", "rocksdb"))
@@ -1023,6 +1031,9 @@ def read_h5(root, comparisons, is_vm=False):
             try:
                 require(ember.result.runs == rocks.result.runs, "unpaired run counts")
                 require(ember.memory == rocks.memory, "RAM limits differ")
+                require(ember.preparation == rocks.preparation,
+                        "drive preparation differs within H5 workload")
+                campaign_preps.add(ember.preparation)
                 require(ember.mount is not None and ember.mount == rocks.mount,
                         "filesystem or mount options differ within H5 workload")
                 campaign_mounts.add(ember.mount)
@@ -1078,6 +1089,25 @@ def read_h5(root, comparisons, is_vm=False):
                 if "record_bytes" in ember.config:
                     require(metric(ember.config, "record_bytes", True, True) == rec_size,
                             "H5 config.json record_bytes disagrees with benchmark report")
+                if "cpu_list" in ember.config or "cpu_list" in rocks.config:
+                    require(ember.config["cpu_list"] and ember.config["cpu_list"] == rocks.config["cpu_list"],
+                            "H5 CPU affinities differ")
+                    timing = ("conns", "seconds", "seed", "warmup_seconds", "warmup_max_seconds")
+                    for key in timing:
+                        require(metric(ember.config, key) == metric(rocks.config, key) == metric(p, key),
+                                f"H5 {key} differs between engines")
+                    require(metric(ember.config, "pipeline") == metric(rocks.config, "pipeline") == 1,
+                            "H5 pipeline depth must be 1")
+                    for index in range(1, count + 1):
+                        config = sources.json(f"rocksdb-h5-ycsb-{workload.lower()}/run-{index}-h5-config.json")
+                        require(config["sync"] is True and config["durability"] == "fsync-before-ack",
+                                "H5 RocksDB did not sync before acknowledging writes")
+                        for key in timing:
+                            actual, requested = metric(config, key), metric(rocks.config, key)
+                            tolerance = requested / 200000 if key in ("seconds", "warmup_seconds", "warmup_max_seconds") else 0
+                            require(abs(actual - requested) <= tolerance,
+                                    f"H5 RocksDB run {index} {key} disagrees with campaign")
+                    result.evidence.files.update(sources.files)
                 for report in ember.reports:
                     r = report["result"]
                     require(metric(r, "ops", True, True) >= MIN_OPS,
@@ -1113,17 +1143,23 @@ def read_h5(root, comparisons, is_vm=False):
         else:
             ratio_cell = tag_vm(render_number(w_ratio), is_vm)
             range_cell = tag_vm(f"{render_number(w_min)} .. {render_number(w_max)}", is_vm)
+        note = ("drive not wiped; same mounted file system for both"
+                if not reasons and ember.preparation == "none" else "Complete")
         rows.append((workload, count, ratio_cell, range_cell,
-                     ". ".join(reasons) or "Complete", sources.sources()))
+                     ". ".join(reasons) or note, sources.sources()))
     result.runs = min(row[1] for row in rows)
     if not result.issues:
         if len(campaign_sizes) != 1:
             result.issues.append("RAM limit or dataset size differs across workloads")
         elif len(campaign_mounts) != 1:
             result.issues.append("filesystem or mount options differ across workloads")
+        elif len(campaign_preps) != 1:
+            result.issues.append("drive preparation differs across workloads")
         elif len(run_counts) != 1:
             result.issues.append("run counts differ across workloads")
         else:
+            if campaign_preps == {"none"}:
+                result.notes.append("drive not wiped; same mounted file system for both")
             result.comparison = prod(item[0] for item in ratios)
             result.decision = cube_root(result.comparison)
             lo = cube_root(prod(item[1] for item in ratios))
@@ -1176,7 +1212,14 @@ def build(raw, limits):
     expected, env_issue = None, None
     try:
         expected = environment(machine, "env.json")
-    except (Invalid, KeyError, TypeError) as error:
+        if (raw / "emberkv-build.txt").exists():
+            receipt = dict(line.split("=", 1) for line in machine.lines("emberkv-build.txt"))
+            require(receipt.get("commit") == lookup(expected, "git.commit"),
+                    "build receipt commit differs from campaign environment")
+            for key in ("server", "bench"):
+                require(re.fullmatch(r"[0-9a-f]{64}", receipt.get(key, "")),
+                        f"invalid build receipt {key} digest")
+    except (Invalid, KeyError, TypeError, ValueError) as error:
         env_issue = str(error)
     is_vm = detect_is_vm(raw)
     names = list(COMPARISONS)
@@ -1219,8 +1262,8 @@ def build(raw, limits):
             losses.append(description)
         elif verdict.startswith("INCONCLUSIVE"):
             reasons.append(f"{key} is {verdict} ({ascii_cell(detail)}).")
-    for workload, _, value, _, status, _ in workload_rows:
-        if status == "Complete" and workload_ratios[workload] < 1:
+    for workload, _, value, _, _status, _ in workload_rows:
+        if workload in workload_ratios and workload_ratios[workload] < 1:
             losses.append(f"RocksDB was faster on workload {workload}{vm_suffix}. "
                           f"The emberkv-to-RocksDB ratio of medians was {value}.")
     for left, right in COMPARISON_PAIRS:
@@ -1371,9 +1414,33 @@ def check(report, generated, raw):
     check_raw_references(report, raw)
 
 
+def find_rehearsal(raw):
+    for p in sorted(raw.rglob("*")):
+        if not p.is_file():
+            continue
+        name = p.name
+        if name == "params.txt" or name == "report.txt" or name.endswith("-report.txt"):
+            if "rehearsal=1" in p.read_text(errors="replace").splitlines():
+                return p
+        elif name == "env.json" or name.endswith("-env.json"):
+            text = p.read_text(errors="replace")
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                if re.search(r'"rehearsal"\s*:\s*true\b', text):
+                    return p
+            else:
+                if isinstance(data, dict) and data.get("rehearsal") is True:
+                    return p
+    return None
+
+
 def main():
     design, operation, *args = sys.argv[1:]
     raw = Path(args[-1]).resolve()
+    rehearsed = find_rehearsal(raw)
+    if rehearsed is not None:
+        sys.exit(f"report: {rehearsed} is marked rehearsal=1: not a result")
     try:
         if operation == "check":
             report = Path(args[0]).read_text(encoding="utf-8")
