@@ -13,7 +13,7 @@
 | H7 | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING |
 | H8 | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING |
 
-| YCSB workload | Pairs | Median ratio | Ratio range (min .. max) | Reason | Raw files |
+| YCSB workload | Runs | Ratio of medians | Ratio range (min .. max) | Reason | Raw files |
 | --- | --- | --- | --- | --- | --- |
 | A | PENDING | PENDING | PENDING | PENDING | PENDING |
 | B | PENDING | PENDING | PENDING | PENDING | PENDING |
@@ -87,18 +87,19 @@ campaign so git metadata describes the measured build. Copy them under
 timestamp so archived reports can be checked after later repository commits.
 The run snapshots must agree on the commit and machine, and any recorded
 versions must match the campaign snapshot. Record device identity and software
-versions with the bench-env options. Capture `env.json` with `--path` while the
-campaign drive is mounted to include the filesystem and mount options. For an
-unmounted preflight capture, use `--device` and record the mount settings in the
-campaign commands and mounted run snapshots. Bench-env accepts release numbers
+versions with the bench-env options. Capture `env.json` with `--path` while the campaign drive is mounted to
+include the filesystem and mount options. For an unmounted preflight capture,
+use `--device` and record the mount settings in the campaign commands and
+mounted run snapshots; every `run-N-env.json` must record non-null
+`target.filesystem` and `target.mount_options`, all equal within a comparison. Bench-env accepts release numbers
 with two or three dotted components. Record versions it cannot parse in
 `commands.txt` alongside the original version output.
 
 | Producer | Raw paths relative to the campaign directory | Capture gaps |
 | --- | --- | --- |
 | `bench.sh` | `h1/run-N.log`, `h2/run-N.log`, `h3/run-N.log`, `h4/run-N.log`, `h7/run-N.log`, `h8/run-N.log`. Use `h2-h3/` to share the same replay logs. | Stdout lacks per-run commit and machine metadata, exit status, and complete settings. Retain stdout and stderr, including diagnostic markers. Record the exit status, exact command, non-default settings, trace identity, and any external drive preparation or RAM cap. H7 needs the approved ratio selection in `h7/selection.txt` as `batched` or `depth1`. |
-| `bench-h6.sh` | Keep the original `h6/env.json`, `h6/h6-summary.json`, `h6/fsync-floor-run-N.txt`, `h6/put-c1-run-N.txt`, `h6/put-c64-run-N.txt`, and `h6/put-half-run-N.txt`. Save campaign stdout as `h6/campaign.log` when available. | The summary records campaign validity and the PLP setting. The individual result files lack commit and machine metadata. Capture `h6/run-N-env.json` when measuring each floor and PUT set. Record how PLP was confirmed, the campaign memory limit, and the preparation procedure. |
-| `bench-run.sh` | Use its `--name` as the directory name. Retain `summary.json`, `run-N-metrics`, `run-N-measure.log`, and the original per-run output. H5 uses `emberkv-h5-ycsb-a` and `rocksdb-h5-ycsb-a` with parallel names for B and C. | Capture `run-N-env.json` during each repeat, for example in the load wrapper. The summary lacks workload, dataset size, durability, transport, versions, per-run p99, cache hit ratio, and measured RAM. Emit `p99_us=<value>`, `hit_rate_cache=<fraction>`, and `ram_peak_bytes=<cgroup memory.peak>` in measure stdout where applicable. The tool can read p99 and cache hit ratio from `emberkv-report-run-N.txt`. For `emberkv-trace`, it also reads hit ratio from `stats-before-run-N.txt` and `stats-after-run-N.txt`. |
+| `bench-h6.sh` | Keep the original `h6/env.json`, `h6/run-N-env.json`, `h6/h6-summary.json`, `h6/fsync-floor-run-N.txt`, `h6/put-c1-run-N.txt`, `h6/put-c64-run-N.txt`, and `h6/put-half-run-N.txt`. Save campaign stdout as `h6/campaign.log` when available. | The summary records campaign validity and the PLP setting. The individual result files lack commit and machine metadata (`run-N-env.json` captures per-run metadata). Record how PLP was confirmed, the campaign memory limit, and the preparation procedure. |
+| `bench-run.sh` | Use its `--name` as the directory name. Retain `summary.json`, `run-N-metrics`, `run-N-measure.log`, and the original per-run output. H5 uses `emberkv-h5-ycsb-a` and `rocksdb-h5-ycsb-a` with parallel names for B and C. | Capture `run-N-env.json` during each repeat, for example in the load wrapper. The summary lacks workload, dataset size, durability, transport, versions, per-run p99, cache hit ratio, and measured RAM. Emit `p99_us=<value>`, `hit_rate_cache=<fraction>`, and `ram_peak_bytes=<cgroup memory.peak>` in measure stdout where applicable. For emberkv benchmark comparisons (including H5), `emberkv-report-run-N.txt` is required for every run; the tool checks its `[params]` against `config.json` and H5 requirements and reads p99 and cache hit ratio from it. For `emberkv-trace`, it also reads hit ratio from `stats-before-run-N.txt` and `stats-after-run-N.txt`. |
 | `soak.sh` | Keep `soak.csv`, the verify output, and the check output as supporting evidence for the soak. | Samples contain process RSS and internal counters. They do not provide independent comparison repeats, cgroup peak RAM, device write deltas, or commit identity. The soak is outside the H1 to H8 calculations. |
 
 For each H5 configuration, record `config.json` alongside `summary.json`
@@ -107,18 +108,17 @@ at capture time. Include `workload` (A, B, or C), `zipf` (numeric),
 (`fsync-before-ack` for a qualifying run), and `transport` (`embedded` for
 H5). Keep the workload commands and source outputs behind these values for
 P10 review. If sizing rounded the key count down as specified in the runbook,
-include `record_bytes` (key plus value bytes) so the tool can check the size
-against the RAM limit. Capture the `rocksdb` version in the campaign and each
+include `record_bytes` (key plus value bytes, at most 8447) so the tool can
+check the size against the RAM limit. Capture the `rocksdb` version in the campaign and each
 RocksDB run snapshot. Use the same repeat numbering across both systems and
 all H5 workloads. Retain the other system comparisons under their runbook
 names or the matching `bench-run.sh --name` for additional configurations.
 
 Number runs consecutively starting with 1. H2 and H3 use the TTL-enabled
 counter deltas. H4 uses the Zipf run and includes checkpoint writes. H8 uses
-the individual recovery rounds within each complete 80 GB invocation. The
-per-run ratios and the aggregate values used for the H5 and H6 verdicts are
-shown separately where the two calculations differ. H5 takes the geometric
-mean of the median paired throughput ratios for A, B, and C.
+the individual recovery rounds within each complete 80 GB invocation. The aggregate values used for the H5 and H6 verdicts are ratios of medians.
+H5 takes the geometric mean of the workload throughput ratios
+`median(emberkv) / median(rocksdb)` for A, B, and C.
 
 Record the exact commands and parameters in raw `commands.txt`. For how to
 capture the comparisons, use the [benchmark runbooks](../bench/README.md).

@@ -25,6 +25,8 @@ from statistics import median
 
 MIN_RUNS = 3
 H8_ROUNDS = 10
+MAX_RECORD_BYTES = 255 + 8192
+YCSB_GET_PCT = {"A": 50, "B": 95, "C": 100}
 PARTS = ("Hypotheses", "Causes", "Where this store loses",
          "Machine configuration", "How to rerun")
 HARDWARE_FIELDS = (
@@ -38,6 +40,16 @@ MACHINE_FIELDS = (*HARDWARE_FIELDS, *MOUNT_FIELDS, "virtualization.is_vm", "virt
 MACHINE_NUMBERS = ("cpu.logical_cores", "cpu.physical_cores", "ram.total_bytes")
 H5_NAMES = tuple(f"{system}-h5-ycsb-{workload.lower()}"
                  for workload in "ABC" for system in ("emberkv", "rocksdb"))
+EMBERKV_REPORT_REQUIRED = (
+    "emberkv-h5-ycsb-a", "emberkv-h5-ycsb-b", "emberkv-h5-ycsb-c",
+    "emberkv-mixed-d30", "emberkv-tcp-durable-ycsb-a", "emberkv-ram-uniform-get",
+)
+COMPARISON_PAIRS = (
+    ("emberkv-trace", "cachelib-trace"),
+    ("emberkv-mixed-d30", "valkey-rocksdb-mixed-d30"),
+    ("emberkv-tcp-durable-ycsb-a", "garnet-durable-ycsb-a"),
+    ("emberkv-ram-uniform-get", "valkey-ram-uniform-get"),
+)
 COMPARISONS = (*H5_NAMES, "emberkv-trace", "cachelib-trace", "emberkv-mixed-d30",
                "valkey-rocksdb-mixed-d30", "garnet-durable-ycsb-a",
                "emberkv-tcp-durable-ycsb-a", "valkey-ram-uniform-get",
@@ -87,8 +99,20 @@ def ratio(numerator, denominator):
     return numerator / denominator
 
 
-def tokens(line):
-    return unique(re.findall(r"(?:^|\s)([A-Za-z0-9_]+)=([^\s]+)", line))
+def tokens(line, prefix="", suffix=""):
+    text = line
+    if prefix:
+        require(text.startswith(prefix), f"expected prefix {prefix.strip()}")
+        text = text[len(prefix):]
+    if suffix:
+        require(text.endswith(suffix), f"expected suffix {suffix.strip()}")
+        text = text[:-len(suffix)]
+    pairs = []
+    for part in text.split():
+        match = re.fullmatch(r"([A-Za-z0-9_]+)=([^\s]+)", part)
+        require(match is not None, f"unexpected token {part!r}")
+        pairs.append((match[1], match[2]))
+    return unique(pairs)
 
 
 def selected_line(lines, prefix):
@@ -200,7 +224,7 @@ class Evidence:
         return ", ".join(f"`{path}`" for path in sorted(self.files)) or "None"
 
 
-def environment(evidence, path, expected=None):
+def environment(evidence, path, expected=None, require_mount=False):
     data = evidence.json(path)
     require(type(data["schema_version"]) is int and data["schema_version"] == 1,
             "unsupported bench-env schema")
@@ -216,6 +240,14 @@ def environment(evidence, path, expected=None):
         valid = type(value) is int and value > 0 if key in MACHINE_NUMBERS else (
             isinstance(value, str) and bool(value.strip()))
         require(valid, f"missing or invalid machine metadata {key}")
+    for key in MOUNT_FIELDS:
+        value = lookup(data, key)
+        if require_mount:
+            require(isinstance(value, str) and bool(value.strip()),
+                    f"missing or invalid machine metadata {key}")
+        else:
+            require(value is None or (isinstance(value, str) and bool(value.strip())),
+                    f"invalid machine metadata {key}")
     try:
         timestamp = datetime.strptime(data["timestamp_utc"], "%Y-%m-%dT%H:%M:%SZ")
     except (TypeError, ValueError) as error:
@@ -238,6 +270,25 @@ def environment(evidence, path, expected=None):
     return data
 
 
+def mount_identity(env):
+    return tuple(lookup(env, key) for key in MOUNT_FIELDS)
+
+
+def check_no_extra_run_files(evidence, directory, ids):
+    id_set = set(ids)
+    target_dir = evidence.root / directory
+    if not target_dir.is_dir():
+        return
+    for entry in sorted(target_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        fname = entry.name
+        if fname.startswith("run-") or "-run-" in fname:
+            match = re.search(r"(?:^|-)run-([0-9]+)(?:[-.]|$)", fname)
+            require(match is not None and int(match[1]) in id_set,
+                    f"unexpected or extra run file {directory}/{fname}")
+
+
 def run_ids(evidence, directory, prefix, suffix):
     paths = evidence.paths(directory, f"{prefix}*{suffix}")
     ids = []
@@ -257,8 +308,8 @@ def reported_inconclusive(lines, pattern):
             raise Invalid(f"producer marked {line}")
 
 
-def confirm_rounded(lines, key, value, places):
-    reported = metric(tokens(selected_line(lines, key + "=")), key)
+def confirm_rounded(lines, key, value, places, suffix=""):
+    reported = metric(tokens(selected_line(lines, key + "="), suffix=suffix), key)
     require(abs(reported - value) <= Fraction(1, 2 * 10**places),
             f"{key} disagrees with its underlying metrics")
 
@@ -266,11 +317,11 @@ def confirm_rounded(lines, key, value, places):
 def legacy_run(hypothesis, lines, h7_mode):
     reported_inconclusive(lines, rf"^{hypothesis}(?:_NOTE)?=INCONCLUSIVE\b")
     if hypothesis == "H1":
-        config = tokens(selected_line(lines, "h1: "))
+        config = tokens(selected_line(lines, "h1: "), prefix="h1: ")
         used = metric(tokens(selected_line(lines, "index_used_slots=")), "index_used_slots", True, True)
         size = metric(tokens(selected_line(lines, "index_bytes=")), "index_bytes", True, True)
         require(used == metric(config, "keys", True, True), "index was not full")
-        confirm_rounded(lines, "H1", size / used, 4)
+        confirm_rounded(lines, "H1", size / used, 4, suffix=" bytes per key")
         config.pop("port", None)
         return config, [size / used]
     if hypothesis in ("H2", "H3"):
@@ -287,6 +338,7 @@ def legacy_run(hypothesis, lines, h7_mode):
                 "missing trace settings")
         config = {"trace_file": trace.split("=", 1)[1], **tokens("k=" + parameters)}
         seconds = metric(config, "trace_seconds", True, True)
+        require(seconds >= 86400, "H2/H3 trace duration must be at least 24 hours")
         speed = metric(config, "k", True, True)
         require(100 * metric(counters, "replayed_s", integer=True) >= 95 * seconds,
                 "trace ended early")
@@ -304,8 +356,9 @@ def legacy_run(hypothesis, lines, h7_mode):
         confirm_rounded(block, hypothesis, value, 4 if hypothesis == "H2" else 2)
         return config, [value]
     if hypothesis == "H4":
-        config = tokens(selected_line(lines, "h4: "))
+        config = tokens(selected_line(lines, "h4: "), prefix="h4: ")
         require(metric(config, "fill_pct") == 75, "SSD fill was not 75%")
+        require(metric(config, "overwrite_mult") >= 3, "H4 overwrite_mult must be at least 3")
         counters = tokens(selected_line(lines, "zipf099_ssd_bytes_d0="))
         for key in ("full_ssd", "err_corrupt", "err_read"):
             require(metric(counters, key, integer=True) == 0, f"overwrite reported {key}")
@@ -318,7 +371,7 @@ def legacy_run(hypothesis, lines, h7_mode):
         return config, [value]
     if hypothesis == "H7":
         require(h7_mode in ("BATCHED", "DEPTH1"), "H7 ratio selection awaits human approval")
-        config = tokens(selected_line(lines, "h7: "))
+        config = tokens(selected_line(lines, "h7: "), prefix="h7: ")
         require(metric(config, "physical_cores", True, True) >= 16, "H7 requires 16 physical cores")
         limit = tokens(selected_line(lines, f"H7_{h7_mode}_RATIO="))
         require(limit.get("limit") == "server", f"H7 {h7_mode.lower()} run was not server-limited")
@@ -328,7 +381,7 @@ def legacy_run(hypothesis, lines, h7_mode):
         value = ratio(*rates)
         confirm_rounded(lines, f"H7_{h7_mode}_RATIO", value, 4)
         return config, [100 * value]
-    config = tokens(selected_line(lines, "h8: "))
+    config = tokens(selected_line(lines, "h8: "), prefix="h8: ")
     require(metric(config, "gb") == 80, "recovery data was not 80 GB")
     require(config["platform"] == "Linux", "recovery requires native Linux")
     rounds = [tokens(line) for line in lines if line.startswith("round=")]
@@ -386,9 +439,16 @@ def read_legacy(root, expected, hypothesis):
     result = Result(Evidence(root))
     evidence = result.evidence
     directory = hypothesis.lower()
-    if hypothesis in ("H2", "H3") and not (root / directory).exists():
-        directory = "h2-h3"
+    if hypothesis in ("H2", "H3"):
+        has_own = (root / directory).exists()
+        has_shared = (root / "h2-h3").exists()
+        if has_own and has_shared:
+            result.issue(directory, f"conflicting directories {directory}/ and h2-h3/ both exist")
+            return result
+        if not has_own:
+            directory = "h2-h3"
     config = None
+    mount = None
     h7_mode = None
     try:
         ids = run_ids(evidence, directory, "run-", ".log")
@@ -402,7 +462,11 @@ def read_legacy(root, expected, hypothesis):
                 if hypothesis == "H8":
                     result.runs += sum(line.startswith("round=") for line in lines)
                 current, values = legacy_run(hypothesis, lines, h7_mode)
-                environment(evidence, f"{base}-env.json", expected)
+                env = environment(evidence, f"{base}-env.json", expected, require_mount=True)
+                current_mount = mount_identity(env)
+                if mount is None:
+                    mount = current_mount
+                require(current_mount == mount, "mount configuration differs across runs")
                 if config is None:
                     config = current
                 require(current == config, "mixed measurement configurations")
@@ -415,6 +479,7 @@ def read_legacy(root, expected, hypothesis):
             result.issues.append(f"requires at least {MIN_RUNS} runs")
         if set(run_ids(evidence, directory, "run-", "-env.json")) - set(ids):
             result.issues.append("run metadata exists without its measurement log")
+        check_no_extra_run_files(evidence, directory, ids)
         if result.values:
             result.decision = median(result.values)
     except (Invalid, KeyError, TypeError) as error:
@@ -438,7 +503,8 @@ def read_h6(root, expected):
             plp = info["plp"]
         ids = run_ids(evidence, directory, "fsync-floor-run-", ".txt")
         result.runs = len(ids)
-        require(info["schema_version"] == 1, "unsupported H6 summary schema")
+        require(type(info["schema_version"]) is int and info["schema_version"] == 1,
+                "unsupported H6 summary schema")
         require(info["validity"] == "bare_metal_ready" and info["diagnostic_reasons"] == [],
                 f"producer marked H6 {info['validity']}: {info['diagnostic_reasons']}")
         require(metric(info, "runs", True, True) == len(ids), "H6 summary run count differs")
@@ -447,11 +513,18 @@ def read_h6(root, expected):
                                ("put-half-run-", ".txt"), ("run-", "-env.json")):
             require(ids == run_ids(evidence, directory, prefix, suffix),
                     f"H6 run indices differ for {prefix}*{suffix}")
+        if evidence.paths(directory, "server-run-*.log"):
+            require(ids == run_ids(evidence, directory, "server-run-", ".log"),
+                    "H6 server logs do not match runs")
+        check_no_extra_run_files(evidence, directory, ids)
         require(plp, "drive power loss protection is unknown")
-        environment(evidence, f"{directory}/env.json", expected)
+        h6_env = environment(evidence, f"{directory}/env.json", expected, require_mount=True)
+        mount = mount_identity(h6_env)
         configs = {}
         for index in ids:
-            environment(evidence, f"{directory}/run-{index}-env.json", expected)
+            run_env = environment(evidence, f"{directory}/run-{index}-env.json",
+                                  expected, require_mount=True)
+            require(mount_identity(run_env) == mount, "mount configuration differs across runs")
             paths = [f"{directory}/{name}-run-{index}.txt"
                      for name in ("fsync-floor", "put-c1", "put-c64", "put-half")]
             runs = []
@@ -468,14 +541,21 @@ def read_h6(root, expected):
                     "H6 floor requires both modes and standard direct I/O")
             for run, conns, mode in ((c1, 1, "closed"), (c64, 64, "closed"), (half, 64, "open")):
                 p, r = run["params"], run["result"]
-                require(p["command"] == "mix" and metric(p, "conns") == conns and p["mode"] == mode
-                        and metric(p, "durable_pct") == 100 and metric(p, "get_pct") == 0,
+                require(p["command"] == "mix" and metric(p, "conns", True, True) == conns
+                        and p["mode"] == mode and metric(p, "durable_pct", integer=True) == 100
+                        and metric(p, "get_pct", integer=True) == 0,
                         "invalid H6 durable PUT configuration")
-                for key in ("err_full", "err_corrupt"):
-                    require(key not in r or metric(r, key, integer=True) == 0, f"H6 PUT saw {key}")
+                if "threads" in p:
+                    require(metric(p, "threads", True, True) == conns,
+                            "H6 PUT threads disagrees with conns")
+                for req_key in ("keys", "key_size", "value_size", "transport"):
+                    require(req_key in p, f"missing H6 PUT parameter {req_key}")
+                metric(r, "ops_per_s", True)
+                for key in ("err_full", "err_corrupt", "latency_over_100s"):
+                    require(metric(r, key, integer=True) == 0, f"H6 PUT saw {key}")
                 config = {key: value for key, value in p.items()
-                          if key not in ("port", "dir", "rate", "seed")}
-                require(config == configs.setdefault(conns if mode == "closed" else mode, config),
+                          if key not in ("port", "dir", "rate", "seed", "conns", "threads", "mode")}
+                require(config == configs.setdefault("shared", config),
                         "mixed H6 configurations")
             rate = metric(half["params"], "rate", True)
             saturation = metric(c64["result"], "ops_per_s", True)
@@ -506,6 +586,8 @@ class Comparison:
         "ops_per_s", "p99_us", "bytes_written", "hit_rate_cache", "ram_peak_bytes")})
     memory: Fraction = None
     config: dict = None
+    report_params: dict = None
+    mount: tuple = None
 
     def row(self, name):
         result = self.result
@@ -550,14 +632,16 @@ def trace_hit_rate(evidence, directory, index):
     return ratio(ram + ssd, get)
 
 
-def merge_bench_report(evidence, name, index, normalized, ops):
+def merge_bench_report(evidence, name, index, normalized, ops, required=False):
     path = f"{name}/emberkv-report-run-{index}.txt"
-    if not (evidence.root / path).exists():
-        return
+    if not required and not (evidence.root / path).exists():
+        return None
     lines = evidence.lines(path)
     reported_inconclusive(lines, r"=INCONCLUSIVE\b")
-    fields = sectioned(lines)["result"]
-    require(metric(fields, "ops_per_s") == ops, "benchmark report disagrees with throughput")
+    sections = sectioned(lines)
+    params = sections["params"]
+    fields = sections["result"]
+    require(metric(fields, "ops_per_s", True) == ops, "benchmark report disagrees with throughput")
     for key in ("err_full", "err_corrupt", "latency_over_100s"):
         require(metric(fields, key, integer=True) == 0, f"benchmark report saw {key}")
     for key in ("p99_us", "hit_rate_cache"):
@@ -566,6 +650,7 @@ def merge_bench_report(evidence, name, index, normalized, ops):
             require(normalized[key] == value == "na" or number(normalized[key]) == number(value),
                     f"measure log disagrees with benchmark report {key}")
         normalized[key] = value
+    return params
 
 
 def read_comparison(root, expected, name):
@@ -574,7 +659,8 @@ def read_comparison(root, expected, name):
     evidence = result.evidence
     try:
         summary = evidence.json(f"{name}/summary.json")
-        require(summary["schema_version"] == 1 and summary["name"] == name,
+        require(type(summary["schema_version"]) is int and summary["schema_version"] == 1
+                and summary["name"] == name,
                 "unsupported summary schema or name differs from directory")
         require(summary["status"] == "ok", f"producer status {summary['status']}: {summary['error']}")
         require(summary["preparation"] in ("blkdiscard", "mkfs", "both"),
@@ -588,10 +674,29 @@ def read_comparison(root, expected, name):
         require(len(ids) >= MIN_RUNS, f"requires at least {MIN_RUNS} runs")
         require(ids == run_ids(evidence, name, "run-", "-measure.log"), "measure logs do not match runs")
         require(ids == run_ids(evidence, name, "run-", "-env.json"), "environment snapshots do not match runs")
+        require(not evidence.paths(name, "run-*-counter-error"), "run recorded a drive counter error")
+        require_report = (name in EMBERKV_REPORT_REQUIRED
+                          or bool(evidence.paths(name, "emberkv-report-run-*.txt")))
+        if require_report:
+            require(ids == run_ids(evidence, name, "emberkv-report-run-", ".txt"),
+                    "benchmark reports do not match runs")
+        has_trace_stats = bool(evidence.paths(name, "stats-before-run-*.txt")
+                               or evidence.paths(name, "stats-after-run-*.txt"))
+        if has_trace_stats:
+            require(ids == run_ids(evidence, name, "stats-before-run-", ".txt"),
+                    "stats-before snapshots do not match runs")
+            require(ids == run_ids(evidence, name, "stats-after-run-", ".txt"),
+                    "stats-after snapshots do not match runs")
+        check_no_extra_run_files(evidence, name, ids)
         warmups = []
+        report_cfg = None
         for index in ids:
             base = f"{name}/run-{index}"
-            env = environment(evidence, f"{base}-env.json", expected)
+            env = environment(evidence, f"{base}-env.json", expected, require_mount=True)
+            current_mount = mount_identity(env)
+            if comparison.mount is None:
+                comparison.mount = current_mount
+            require(current_mount == comparison.mount, "mount configuration differs across runs")
             device = lookup(env, "target.device")
             partition = r"p[0-9]+" if device[-1].isdigit() else r"[0-9]+"
             require(re.fullmatch(rf"{re.escape(device)}(?:{partition})?", summary["drive"]),
@@ -600,7 +705,9 @@ def read_comparison(root, expected, name):
                 require(env["systems"].get("rocksdb"), "missing RocksDB version in run environment")
             fields = evidence.read(f"{base}-metrics").split()
             require(len(fields) == 3, "expected window count, ops/s and device bytes")
-            warm, ops, device_bytes = (number(value) for value in fields)
+            warm = number(fields[0], True)
+            ops = number(fields[1], True)
+            device_bytes = number(fields[2])
             require(metric(summary, "stable_window_count", True, True) == 3 and warm >= 3
                     and warm.denominator == 1 and device_bytes.denominator == 1 and device_bytes % 512 == 0,
                     "invalid warm-up or device counters")
@@ -614,8 +721,15 @@ def read_comparison(root, expected, name):
             bare_ops = [line.strip() for line in lines
                         if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", line.strip())]
             log_ops = normalized.get("ops_per_s", bare_ops[-1] if bare_ops else "")
-            require(number(log_ops) == ops, "measure log disagrees with throughput")
-            merge_bench_report(evidence, name, index, normalized, ops)
+            require(number(log_ops, True) == ops, "measure log disagrees with throughput")
+            params = merge_bench_report(evidence, name, index, normalized, ops, required=require_report)
+            if params is not None:
+                comparable = {key: value for key, value in params.items()
+                              if key not in ("port", "dir", "seed")}
+                if report_cfg is None:
+                    report_cfg = comparable
+                    comparison.report_params = params
+                require(comparable == report_cfg, "mixed benchmark report parameters across runs")
             comparison.metrics["ops_per_s"].append(ops)
             comparison.metrics["bytes_written"].append(device_bytes)
             for key in ("p99_us", "hit_rate_cache", "ram_peak_bytes"):
@@ -648,29 +762,39 @@ def read_comparison(root, expected, name):
 def read_h5(root, comparisons):
     result = Result(Evidence(root))
     rows = []
-    samples = []
+    workload_ratios = {}
+    ratios = []
+    run_counts = set()
     campaign_sizes = set()
+    campaign_mounts = set()
     for workload in "ABC":
         ember, rocks = (comparisons[f"{system}-h5-ycsb-{workload.lower()}"]
                         for system in ("emberkv", "rocksdb"))
         sources = Evidence(root, ember.result.evidence.files | rocks.result.evidence.files)
         result.evidence.files.update(sources.files)
         count = min(ember.result.runs, rocks.result.runs)
-        values = []
+        w_ratio = w_min = w_max = None
         reasons = ember.result.issues + rocks.result.issues
         if not reasons:
             try:
                 require(ember.result.runs == rocks.result.runs, "unpaired run counts")
                 require(ember.memory == rocks.memory, "RAM limits differ")
+                require(ember.mount is not None and ember.mount == rocks.mount,
+                        "filesystem or mount options differ within H5 workload")
+                campaign_mounts.add(ember.mount)
                 dataset_sizes = set()
                 for run in (ember, rocks):
                     require(run.config is not None, "missing H5 config.json workload evidence")
                     live = metric(run.config, "data_bytes", True, True)
                     target = 10 * run.memory
                     # The runbook rounds the key count down to whole records.
-                    if live != target:
+                    if "record_bytes" in run.config or live != target:
                         record = metric(run.config, "record_bytes", True, True)
-                        require(live % record == 0 and 0 < target - live < record,
+                        require(record <= MAX_RECORD_BYTES,
+                                "H5 record_bytes exceeds maximum record size")
+                    if live != target:
+                        require(live % record == 0 and 0 < target - live < record
+                                and 100 * live >= 99 * target,
                                 "H5 dataset size is not 10 times the RAM limit")
                     dataset_sizes.add(live)
                     require(run.config["workload"] == workload
@@ -680,28 +804,66 @@ def read_h5(root, comparisons):
                             "H5 workload, durability or transport does not match the spec")
                     require(run.metrics["p99_us"] and min(run.metrics["p99_us"]) > 0,
                             "H5 requires per-run p99")
-                values = [ratio(a, b) for a, b in zip(ember.metrics["ops_per_s"], rocks.metrics["ops_per_s"])]
-                require(min(values) > 0, "H5 throughput must be positive")
                 require(len(dataset_sizes) == 1, "H5 dataset sizes differ")
-                campaign_sizes.add((ember.memory, dataset_sizes.pop()))
-                samples.append(values)
+                live_size = dataset_sizes.pop()
+                require(ember.report_params is not None,
+                        "missing H5 emberkv benchmark report parameters")
+                p = ember.report_params
+                require(p.get("command") == "ycsb"
+                        and p.get("workload") == workload
+                        and p.get("transport") == "embedded"
+                        and metric(p, "durable_pct", integer=True) == 100
+                        and metric(p, "get_pct", integer=True) == YCSB_GET_PCT[workload]
+                        and metric(p, "zipf") == Fraction(99, 100)
+                        and p.get("mode", "closed") == "closed"
+                        and p.get("ttl", "none") in ("none", "0"),
+                        "H5 emberkv benchmark report params disagree with config.json or spec")
+                keys = metric(p, "keys", True, True)
+                key_size = metric(p, "key_size", True, True)
+                value_size = metric(p, "value_size", integer=True)
+                require(key_size <= 255 and value_size <= 8192,
+                        "H5 emberkv benchmark report key or value size out of bounds")
+                rec_size = key_size + value_size
+                require(keys * rec_size == live_size,
+                        "H5 emberkv benchmark report dataset size disagrees with config.json")
+                if "record_bytes" in ember.config:
+                    require(metric(ember.config, "record_bytes", True, True) == rec_size,
+                            "H5 config.json record_bytes disagrees with benchmark report")
+                ember_ops = ember.metrics["ops_per_s"]
+                rocks_ops = rocks.metrics["ops_per_s"]
+                require(min(ember_ops) > 0 and min(rocks_ops) > 0, "H5 throughput must be positive")
+                w_ratio = ratio(median(ember_ops), median(rocks_ops))
+                w_min = ratio(min(ember_ops), max(rocks_ops))
+                w_max = ratio(max(ember_ops), min(rocks_ops))
+                campaign_sizes.add((ember.memory, live_size))
+                run_counts.add(count)
+                ratios.append((w_ratio, w_min, w_max))
+                workload_ratios[workload] = w_ratio
             except (Invalid, KeyError, TypeError) as error:
                 reasons = [str(error)]
         if reasons:
             result.issue(f"Workload {workload}", ". ".join(reasons))
-        rows.append((workload, count, *(spread(values) if not reasons else ("Unavailable", "Unavailable")),
+            ratio_cell, range_cell = "Unavailable", "Unavailable"
+        else:
+            ratio_cell = render_number(w_ratio)
+            range_cell = f"{render_number(w_min)} .. {render_number(w_max)}"
+        rows.append((workload, count, ratio_cell, range_cell,
                      ". ".join(reasons) or "Complete", sources.sources()))
     result.runs = min(row[1] for row in rows)
     if not result.issues:
         if len(campaign_sizes) != 1:
             result.issues.append("RAM limit or dataset size differs across workloads")
-        elif len({len(values) for values in samples}) != 1:
+        elif len(campaign_mounts) != 1:
+            result.issues.append("filesystem or mount options differ across workloads")
+        elif len(run_counts) != 1:
             result.issues.append("run counts differ across workloads")
         else:
-            result.comparison = prod(median(values) for values in samples)
+            result.comparison = prod(item[0] for item in ratios)
             result.decision = cube_root(result.comparison)
-            result.values = [cube_root(prod(values)) for values in zip(*samples)]
-    return result, rows
+            lo = cube_root(prod(item[1] for item in ratios))
+            hi = cube_root(prod(item[2] for item in ratios))
+            result.values = [lo, result.decision, hi]
+    return result, rows, workload_ratios
 
 
 def ascii_cell(value):
@@ -718,7 +880,8 @@ def table(headers, rows):
 def machine_table(evidence, h6, plp):
     try:
         data = evidence.json("env.json")
-        require(data["schema_version"] == 1, "unsupported bench-env schema")
+        require(type(data["schema_version"]) is int and data["schema_version"] == 1,
+                "unsupported bench-env schema")
         rows = []
         for key in ("timestamp_utc", *MACHINE_FIELDS):
             value = lookup(data, key)
@@ -751,7 +914,13 @@ def build(raw, limits):
     if env_issue:
         for comparison in comparisons.values():
             comparison.result.issue("campaign environment", env_issue)
-    h5, workload_rows = read_h5(raw, comparisons)
+    h5, workload_rows, workload_ratios = read_h5(raw, comparisons)
+    for left, right in COMPARISON_PAIRS:
+        a, b = comparisons[left], comparisons[right]
+        if not a.result.issues and not b.result.issues and a.mount != b.mount:
+            msg = f"filesystem or mount options differ between {left} and {right}"
+            a.result.issue("comparison", msg)
+            b.result.issue("comparison", msg)
     h6, latencies, plp = read_h6(raw, expected)
     results = {f"H{i}": read_legacy(raw, expected, f"H{i}") for i in (1, 2, 3, 4, 7, 8)}
     results.update(H5=h5, H6=h6)
@@ -771,13 +940,20 @@ def build(raw, limits):
         elif verdict == "INCONCLUSIVE":
             reasons.append(f"{key} is INCONCLUSIVE ({ascii_cell(detail)}).")
     for workload, _, value, _, status, _ in workload_rows:
-        if status == "Complete" and Decimal(value) < 1:
+        if status == "Complete" and workload_ratios[workload] < 1:
             losses.append(f"RocksDB was faster on workload {workload}. "
-                          f"The median emberkv-to-RocksDB throughput ratio was {value}.")
+                          f"The emberkv-to-RocksDB ratio of medians was {value}.")
+    for left, right in COMPARISON_PAIRS:
+        a, b = comparisons[left], comparisons[right]
+        if not a.result.issues and not b.result.issues:
+            pair_ratio = ratio(median(a.metrics["ops_per_s"]), median(b.metrics["ops_per_s"]))
+            if pair_ratio < 1:
+                losses.append(f"{right} was faster than {left}. "
+                              f"The {left}-to-{right} ratio of medians was {render_number(pair_ratio)}.")
     hypothesis_table = table(
         ("ID", "Threshold", "Median", "Range (min .. max)", "Runs",
          "Value for verdict", "Verdict", "Reason", "Raw files"), rows)
-    workload_table = table(("YCSB workload", "Pairs", "Median ratio", "Ratio range (min .. max)",
+    workload_table = table(("YCSB workload", "Runs", "Ratio of medians", "Ratio range (min .. max)",
                             "Reason", "Raw files"), workload_rows)
     latency_table = table(("H6 latency (us)", "Median and range (min .. max)", "Raw files"),
                           [(label, interval(values), h6_sources) for label, values in latencies.items()]
@@ -799,8 +975,8 @@ def build(raw, limits):
     sections = {
         "Hypotheses": [
             hypothesis_table,
-            "H5 uses the geometric mean of the workload median throughput ratios. Its range and median "
-            "come from the geometric means of the corresponding numbered repeats across workloads.",
+            "H5 uses the geometric mean of the workload throughput ratios median(emberkv) / median(rocksdb). "
+            "Its range comes from the min/max endpoint ratios across independent runs.",
             workload_table,
             "H6 uses the ratio of the median half-load PUT p99 to the median fallocate fsync p99. "
             "Its range and median in the hypothesis table come from the paired run ratios.",

@@ -249,6 +249,7 @@ STUB
     ln -s /usr/bin/setsid "$d/bin/setsid"
     ln -s /usr/bin/sleep "$d/bin/sleep"
     ln -s /usr/bin/rm "$d/bin/rm"
+    ln -s /usr/bin/mv "$d/bin/mv"
     ln -s /usr/bin/mkfifo "$d/bin/mkfifo"
 
     cat >"$d/bin/python3" <<'STUB'
@@ -1655,6 +1656,11 @@ H6_EXEC_OUT="$("$H6_SCRIPT" \
 assert_contains "h6 stub exec computes H6_ratio 1.500" "H6_ratio=1.500" "$H6_EXEC_OUT"
 assert_contains "h6 stub exec passes half max rate 20000.00" "--mode open --zipf 0 --rate 20000.00" "$(cat "$H6E/invoked.log")"
 assert_contains "h6 stub exec records plp=no" "plp=no" "$H6_EXEC_OUT"
+if [[ -s "$H6E/out/run-1-env.json" && -s "$H6E/out/run-2-env.json" && -s "$H6E/out/run-3-env.json" ]]; then
+    pass "h6 stub exec writes per-run env snapshots"
+else
+    fail "h6 stub exec writes per-run env snapshots"
+fi
 
 echo "=== review T-9.3 tests (BENCH_RUN_INDEX) ==="
 RI="$(make_clean_wipe_env run_index_env)"
@@ -1681,7 +1687,7 @@ echo "=== review T-9.2-3 tests ==="
 # (nohup and some runners start the suite with SIGHUP ignored, which Bash
 # cannot trap afterwards.)
 SIG_WRAP=(python3 -c 'import os, signal, sys
-for name in ("SIGINT", "SIGHUP", "SIGTERM", "SIGPIPE"):
+for name in ("SIGINT", "SIGHUP", "SIGTERM", "SIGQUIT", "SIGPIPE"):
     signal.signal(getattr(signal, name), signal.SIG_DFL)
 os.execvp(sys.argv[1], sys.argv[1:])')
 wipe_args() {
@@ -2287,6 +2293,239 @@ out="$(PATH="$d/bin:$PATH" BENCH_PROC_ROOT="$d/proc" BENCH_SYS_ROOT="$d/sys" \
     STUB_FINDMNT_MAJMIN='253:0 ext4 rw,noatime' STUB_LSBLK_PKNAME=nvme0n1 \
     "$ENV_SCRIPT" --device "$d/dev/mapper-ssd")"
 assert_contains "bench_env finds the mount for a device-mapper link" '"filesystem": "ext4"' "$out"
+
+echo "=== review-tools Part A tests (A1..A6) ==="
+
+# A1, A3 (atomic status), A5 (thread turnover): supervisor unit checks
+if python3 - "$RUN_SCRIPT" "$TMP" <<'PY'
+import errno, io, os, pathlib, signal, sys, time, traceback
+from unittest.mock import patch
+
+source = pathlib.Path(sys.argv[1]).read_text()
+directory = pathlib.Path(sys.argv[2])
+supervisor = source.split("readonly SUPERVISOR_PY='", 1)[1].split("\n'\n", 1)[0]
+status_file = directory / "a3-status"
+args = ["", "", "", "", str(status_file), "5", "5", str(os.getpid())]
+sys.argv[1:] = args
+scope = {}
+exec(supervisor.split("\nquiet =", 1)[0], scope)
+
+
+def a1_listdir_eintr_retried():
+    calls = {"n": 0}
+    def flaky_listdir(path):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise InterruptedError(errno.EINTR, "Interrupted system call", path)
+        return ["1"]
+    with patch("os.listdir", side_effect=flaky_listdir):
+        assert scope["processes"]() == [1]
+
+    calls2 = {"n": 0}
+    def flaky_tasks(path):
+        calls2["n"] += 1
+        if calls2["n"] == 1:
+            raise InterruptedError(errno.EINTR, "Interrupted system call", path)
+        return ["42"]
+    with patch("os.listdir", side_effect=flaky_tasks), \
+            patch.dict(scope, read_stat=lambda p: ("S", 1, 1, b"100")):
+        assert scope["running"](42) is True
+
+
+def a1_sigchld_sa_restart():
+    assert "signal.siginterrupt(signal.SIGCHLD, False)" in supervisor, \
+        "SUPERVISOR_PY must set SA_RESTART on SIGCHLD"
+
+
+def a3_atomic_status_write():
+    replaced = []
+    real_replace = os.replace
+    def spy_replace(src, dst):
+        replaced.append((src, dst))
+        return real_replace(src, dst)
+    with patch("os.replace", side_effect=spy_replace), \
+            patch("os._exit", side_effect=SystemExit(0)):
+        try:
+            scope["finish"]("stopped", 0)
+        except SystemExit as exc:
+            assert exc.code == 0
+    assert len(replaced) == 1, f"expected atomic os.replace, got {replaced}"
+    assert replaced[0][0] != str(status_file) and replaced[0][1] == str(status_file)
+    assert status_file.read_text() == "stopped\n"
+
+
+def a5_running_thread_turnover():
+    snapshots = iter([["42", "43"], ["42", "44"]])
+    def fake_stat(path):
+        if path.endswith("/42/stat"):
+            return ("Z", 1, 1, b"100")
+        if path.endswith("/43/stat"):
+            return None
+        if path.endswith("/44/stat"):
+            return ("S", 1, 1, b"101")
+        return None
+    with patch("os.listdir", side_effect=lambda p: next(snapshots)), \
+            patch.dict(scope, read_stat=fake_stat):
+        assert scope["running"](42) is True, \
+            "retiring thread 43 must trigger rescan to find replacement thread 44"
+
+
+failed = False
+for check in (a1_listdir_eintr_retried, a1_sigchld_sa_restart, a3_atomic_status_write, a5_running_thread_turnover):
+    try:
+        check()
+    except Exception:
+        print("Failed " + check.__name__, file=sys.stderr, flush=True)
+        traceback.print_exc()
+        failed = True
+sys.exit(failed)
+PY
+then
+    pass "A1/A3/A5: supervisor EINTR retry, SA_RESTART, atomic status rename, thread turnover"
+else
+    fail "A1/A3/A5: supervisor EINTR retry, SA_RESTART, atomic status rename, thread turnover"
+fi
+
+# A1: EINTR during shutdown must not skip SIGKILL / cgroup.kill
+d="$(make_clean_wipe_env a1_eintr_shutdown)"
+sed -i 's/^readonly STOP_TERM_TENTHS=100$/readonly STOP_TERM_TENTHS=5/' "$d/bench-run"
+wipe_run "$d" --prepare-mode blkdiscard --load-cmd \
+    "setsid bash -c 'trap \"\" TERM; exec sleep 20' </dev/null >/dev/null 2>&1 &
+     daemon=\$!
+     echo \"\$daemon\" >>'$d/log/holders'
+     echo \"\$daemon\" >>'$d/cg/cgroup.procs'
+     for _ in \$(seq 1 15); do sleep 0.2 >/dev/null 2>&1 & done
+     sleep 20 >/dev/null 2>&1 &
+     echo \$! >>'$d/log/holders'"
+assert_eq "A1: a1_eintr_during_shutdown_cgroup_kill exits 0" "0" "$rc"
+assert_not_contains "A1: no Interrupted system call error" "Interrupted system call" "$err"
+assert_holders_stopped "A1: a1_eintr_during_shutdown_cgroup_kill" "$d"
+
+# A2: final run must not write status=ok before final unmount or cgroup restore
+d="$(make_clean_wipe_env a2_final_mount)"
+wipe_run "$d" --load-cmd \
+    "if [ \"\$BENCH_RUN_INDEX\" = 3 ]; then sed -i 's/^99 /100 /' '$d/proc/self/mountinfo'; fi"
+[[ "$rc" != 0 ]] && pass "A2: a2_final_run_replaced_mount_not_ok exits non-zero" ||
+    fail "A2: a2_final_run_replaced_mount_not_ok exits non-zero"
+assert_contains "A2: a2_final_run_replaced_mount_not_ok message" "prepared mount was replaced" "$err"
+if python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["status"] != "ok", d' "$d/out/summary.json"; then
+    pass "A2: a2_final_run_replaced_mount_not_ok summary status is not ok"
+else
+    fail "A2: a2_final_run_replaced_mount_not_ok summary status is not ok"
+fi
+
+d="$(make_clean_wipe_env a2_final_cgroup)"
+wipe_run "$d" --prepare-mode blkdiscard \
+    --measure-cmd "chmod 444 '$d/cg/memory.max'; echo ops_per_s=100"
+chmod 644 "$d/cg/memory.max"
+[[ "$rc" != 0 ]] && pass "A2: a2_final_run_cgroup_restore_fail_not_ok exits non-zero" ||
+    fail "A2: a2_final_run_cgroup_restore_fail_not_ok exits non-zero"
+assert_contains "A2: a2_final_run_cgroup_restore_fail_not_ok message" "cannot restore" "$err"
+if python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["status"] != "ok", d' "$d/out/summary.json"; then
+    pass "A2: a2_final_run_cgroup_restore_fail_not_ok summary status is not ok"
+else
+    fail "A2: a2_final_run_cgroup_restore_fail_not_ok summary status is not ok"
+fi
+
+# A3: jobs -r -p ignores exited (Done) job; controller reaps supervisor before exiting on signal
+if bash -c '
+    source "$1"
+    rc=0
+    check_done() {
+        if supervisor_is_running "$p"; then rc=1; fi
+    }
+    trap check_done USR1
+    true &
+    p=$!
+    while kill -0 "$p" 2>/dev/null; do :; done
+    kill -USR1 "$$"
+    wait "$p" 2>/dev/null || true
+    exit "$rc"
+' _ "$RUN_SCRIPT"; then
+    pass "A3: a3_jobs_r_p ignores exited Done job"
+else
+    fail "A3: a3_jobs_r_p ignores exited Done job"
+fi
+
+d="$(make_clean_wipe_env a3_reap_sup)"
+python3 - "$d/bench-run" "$d/log/sup_pid" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+sup_file = json.dumps(sys.argv[2])
+txt = p.read_text()
+old1 = "me = os.getpid()"
+new1 = f"me = os.getpid()\nwith open({sup_file}, \"w\") as _sf:\n    _sf.write(\"%d\\n\" % me)"
+old2 = "    os._exit(code)"
+new2 = "    time.sleep(0.4)\n    os._exit(code)"
+assert txt.count(old1) == 1 and txt.count(old2) == 1
+p.write_text(txt.replace(old1, new1, 1).replace(old2, new2, 1))
+PY
+signal_run "$d" TERM --load-cmd "$(grandchild_load "$d")"
+assert_eq "A3: a3_supervisor_reaped_before_exit status" "143" "$rc"
+sup_pid="$(cat "$d/log/sup_pid" 2>/dev/null || true)"
+if [[ -n "$sup_pid" ]] && ! pid_running "$sup_pid"; then
+    pass "A3: a3_supervisor_reaped_before_exit supervisor gone on controller exit"
+else
+    fail "A3: a3_supervisor_reaped_before_exit supervisor still running (pid=$sup_pid)"
+fi
+assert_holders_stopped "A3: a3_supervisor_reaped_before_exit" "$d"
+assert_machine_restored "A3: a3_supervisor_reaped_before_exit" "$d"
+
+# A4: zero measurement throughput is rejected
+for zero_val in 0 0.0; do
+    d="$(make_clean_wipe_env "a4_zero_${zero_val//./_}")"
+    wipe_run "$d" --prepare-mode blkdiscard --measure-cmd "echo ops_per_s=$zero_val"
+    [[ "$rc" != 0 ]] && pass "A4: a4_zero_measure_ops_rejected ($zero_val) exits non-zero" ||
+        fail "A4: a4_zero_measure_ops_rejected ($zero_val) exits non-zero"
+    if python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["status"] != "ok", d' "$d/out/summary.json"; then
+        pass "A4: a4_zero_measure_ops_rejected ($zero_val) summary status is not ok"
+    else
+        fail "A4: a4_zero_measure_ops_rejected ($zero_val) summary status is not ok"
+    fi
+done
+
+# A6: SIGQUIT handled like other signals; state flags set before writing cgroup limits
+d="$(make_clean_wipe_env a6_sigquit)"
+signal_run "$d" QUIT --load-cmd "$(grandchild_load "$d")"
+assert_eq "A6: a6_sigquit_cleanup exit status" "131" "$rc"
+assert_holders_stopped "A6: a6_sigquit_cleanup" "$d"
+assert_machine_restored "A6: a6_sigquit_cleanup" "$d"
+
+d="$(make_clean_wipe_env a6_flag_order)"
+if bash -c '
+    source "$1"
+    CGROUP_MODE=dir
+    CGROUP_DIR="$2/cg"
+    MEM_LIMIT_BYTES=1073741824
+    CHANGED_CGROUP_MEM_MAX=0
+    CHANGED_CGROUP_SWAP_MAX=0
+    mem_checked=0
+    swap_checked=0
+    bad=0
+    check_flag() {
+        case "$BASH_COMMAND" in
+            *"memory.max"*)
+                if [[ "$BASH_COMMAND" == *printf* ]]; then
+                    mem_checked=1
+                    ((CHANGED_CGROUP_MEM_MAX == 1)) || bad=1
+                fi ;;
+            *"memory.swap.max"*)
+                if [[ "$BASH_COMMAND" == *printf* ]]; then
+                    swap_checked=1
+                    ((CHANGED_CGROUP_SWAP_MAX == 1)) || bad=1
+                fi ;;
+        esac
+    }
+    set -T
+    trap check_flag DEBUG
+    prepare_cgroup_dir_for_run
+    trap - DEBUG
+    ((bad == 0 && mem_checked == 1 && swap_checked == 1))
+' _ "$RUN_SCRIPT" "$d"; then
+    pass "A6: a6_cgroup_flag_before_write sets flags before writing limits"
+else
+    fail "A6: a6_cgroup_flag_before_write sets flags before writing limits"
+fi
 
 echo "=== results: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 ((FAIL_COUNT == 0))

@@ -101,9 +101,20 @@ def say(text):
 
 
 def finish(state, code):
-    with open(status, "w") as out:
+    tmp = "%s.tmp.%d" % (status, me)
+    with open(tmp, "w") as out:
         out.write(state + "\n")
+        out.flush()
+    os.replace(tmp, status)
     os._exit(code)
+
+
+def listdir_retry(path):
+    while True:
+        try:
+            return os.listdir(path)
+        except InterruptedError:
+            continue
 
 
 def read_stat(path):
@@ -126,23 +137,30 @@ def stat(pid):
 
 
 def running(pid):
-    # A zombie leader can still have live threads.
+    # A zombie leader can still have live threads. Re-scan if a thread
+    # vanishes mid-pass so a retiring thread cannot hide its replacement.
     tasks = "/proc/%d/task" % pid
-    try:
-        for tid in os.listdir(tasks):
-            info = read_stat(tasks + "/" + tid + "/stat")
-            if info is not None and info[0] not in "ZXx":
-                return True
-    except (FileNotFoundError, ProcessLookupError):
-        return False
-    except (PermissionError, ValueError):
-        # For a known workload process, an unreadable state is unconfirmed.
-        return True
-    return False
+    for _ in range(32):
+        vanished = False
+        try:
+            for tid in listdir_retry(tasks):
+                info = read_stat(tasks + "/" + tid + "/stat")
+                if info is None:
+                    vanished = True
+                elif info[0] not in "ZXx":
+                    return True
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        except (PermissionError, ValueError):
+            # For a known workload process, an unreadable state is unconfirmed.
+            return True
+        if not vanished:
+            return False
+    return True
 
 
 def processes():
-    return [int(name) for name in os.listdir("/proc") if name.isdigit()]
+    return [int(name) for name in listdir_retry("/proc") if name.isdigit()]
 
 
 def cgroup():
@@ -270,13 +288,14 @@ if (libc.prctl(36, 1, 0, 0, 0) != 0 or not hasattr(os, "pidfd_open")
     finish("stopped", 126)
 os.setsid()
 # The supervisor needs only the control pipe on stdin and its output streams.
-for name in os.listdir("/proc/self/fd"):
+for name in listdir_retry("/proc/self/fd"):
     fd = int(name)
     if fd > 2:
         os.closerange(fd, fd + 1)
 wake_read, wake_write = os.pipe()
 os.set_blocking(wake_write, False)
 signal.signal(signal.SIGCHLD, lambda number, frame: None)
+signal.siginterrupt(signal.SIGCHLD, False)
 signal.set_wakeup_fd(wake_write, warn_on_full_buffer=False)
 try:
     worker = os.fork()
@@ -332,10 +351,13 @@ try:
 except Exception as error:
     say("error: cannot confirm that the workload stopped: %s" % error)
     try:
-        # The worker is still unreaped, so its group id is still ours.
-        os.killpg(worker, signal.SIGKILL)
-    except OSError:
-        pass
+        signal_all(signal.SIGKILL)
+    except Exception:
+        try:
+            # The worker is still unreaped, so its group id is still ours.
+            os.killpg(worker, signal.SIGKILL)
+        except OSError:
+            pass
     finish("unconfirmed", 125)
 finish("escaped" if escaped else "stopped", code if code >= 0 else 128 - code)
 '
@@ -1239,9 +1261,9 @@ prepare_cgroup_dir_for_run() {
     if [[ "$cur_mem" != "$MEM_LIMIT_BYTES" ]]; then
         if ((! CHANGED_CGROUP_MEM_MAX)); then
             ORIG_CGROUP_MEM_MAX="$cur_mem"
+            CHANGED_CGROUP_MEM_MAX=1
         fi
         printf '%s\n' "$MEM_LIMIT_BYTES" >"$CGROUP_DIR/memory.max" || die "cannot set memory.max"
-        CHANGED_CGROUP_MEM_MAX=1
     fi
 
     cur_swap="$(clean_exec "$SAFE_BIN/cat" -- "$CGROUP_DIR/memory.swap.max")" ||
@@ -1251,9 +1273,9 @@ prepare_cgroup_dir_for_run() {
     if [[ "$cur_swap" != 0 ]]; then
         if ((! CHANGED_CGROUP_SWAP_MAX)); then
             ORIG_CGROUP_SWAP_MAX="$cur_swap"
+            CHANGED_CGROUP_SWAP_MAX=1
         fi
         printf '0\n' >"$CGROUP_DIR/memory.swap.max" || die "cannot set memory.swap.max"
-        CHANGED_CGROUP_SWAP_MAX=1
     fi
 
     # Reclaim lingering clean page cache from prior runs in this reused cgroup
@@ -1302,7 +1324,7 @@ run_in_cgroup() {
 # Keep the wipe descriptor in the controller, outside arbitrary workload commands.
 launch_supervisor() {
     (
-        trap '' INT TERM HUP PIPE
+        trap '' INT TERM HUP QUIT PIPE
         exec {CONTROL_FD}>&-
         exec {CONTROL_READ_FD}<&-
         if [[ -n "$WIPE_DEV" ]]; then exec {WIPE_FD}<&-; fi
@@ -1402,12 +1424,19 @@ run_worker_cmd() {
     /bin/bash -c "$1"
 }
 
+write_atomic() {
+    local dest="$1" content="$2" tmp
+    tmp="${dest}.tmp.$$"
+    printf '%s\n' "$content" >"$tmp" || die "cannot write $dest"
+    "$SAFE_BIN/mv" -fT -- "$tmp" "$dest" || die "cannot rename $tmp to $dest"
+}
+
 run_workload() {
     local i="$1"
     export BENCH_RUN_INDEX="$i"
     verify_worker_cgroup
     # The supervisor uses this to find the scope during shutdown.
-    printf '%s\n' "$SYS_ROOT/fs/cgroup${WORKER_CGROUP_REL}" >"$OUT_DIR/run-${i}-cgroup"
+    write_atomic "$OUT_DIR/run-${i}-cgroup" "$SYS_ROOT/fs/cgroup${WORKER_CGROUP_REL}"
 
     echo "==> load"
     run_worker_cmd "$LOAD_CMD" >"$OUT_DIR/run-${i}-load.log" 2>&1
@@ -1446,14 +1475,16 @@ run_workload() {
     echo "    measure complete (sectors_written after=$sec_after)"
 
     if ! bytes_written="$(sector_delta_bytes "$sec_before" "$sec_after")"; then
-        printf '%s %s %s\n' "$w" "$sec_before" "$sec_after" >"$OUT_DIR/run-${i}-counter-error"
+        write_atomic "$OUT_DIR/run-${i}-counter-error" "$w $sec_before $sec_after"
         die "run $i: aborting due to invalid drive stat counter ($sec_before -> $sec_after)"
     fi
     m_ops="$(extract_metric "$m_out" ops_per_s)"
     [[ ${#m_ops} -le 64 && "$m_ops" =~ ^0*([0-9]+)(\.[0-9]+)?$ ]] ||
         die "run $i: measure command did not emit a valid ops_per_s"
     m_ops="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
-    printf '%s %s %s\n' "$w" "$m_ops" "$bytes_written" >"$OUT_DIR/run-${i}-metrics"
+    [[ "$m_ops" =~ [1-9] ]] ||
+        die "run $i: measure command emitted non-positive ops_per_s ($m_ops)"
+    write_atomic "$OUT_DIR/run-${i}-metrics" "$w $m_ops $bytes_written"
     echo "    result: ops_per_s=$m_ops bytes_written=$bytes_written"
 }
 
@@ -1579,13 +1610,13 @@ unmount_prepared() {
 
 supervisor_is_running() {
     local pid="${1:-$SUPERVISOR_PID}"
-    [[ $'\n'$(jobs -p)$'\n' == *$'\n'"$pid"$'\n'* ]]
+    [[ $'\n'$(jobs -r -p)$'\n' == *$'\n'"$pid"$'\n'* ]]
 }
 
 # Ask the supervisor to stop the workload and require its confirmation. Its own
 # limits bound the wait; this one only covers a supervisor that hangs.
 stop_workload() {
-    local waited="${1:-0}" tenths state=""
+    local waited="${1:-0}" tenths state="" still_running=0
     if ((WORKLOAD_LAUNCHING)); then
         adopt_supervisor || true
         WORKLOAD_LAUNCHING=0
@@ -1599,12 +1630,18 @@ stop_workload() {
         CONTROL_READ_FD=""
     fi
     [[ -n "$SUPERVISOR_PID" ]] || return 0
-    for ((tenths = 0; tenths < 2 * (STOP_TERM_TENTHS + STOP_KILL_TENTHS) + 100; tenths++)); do
-        [[ "$waited" == 0 && ! -s "$WORKLOAD_STATUS_FILE" ]] || break
-        supervisor_is_running || break
-        "$SAFE_BIN/sleep" 0.1
-    done
-    if [[ -s "$WORKLOAD_STATUS_FILE" ]]; then
+    if [[ "$waited" == 0 ]]; then
+        for ((tenths = 0; tenths < 2 * (STOP_TERM_TENTHS + STOP_KILL_TENTHS) + 100; tenths++)); do
+            supervisor_is_running || break
+            "$SAFE_BIN/sleep" 0.1
+        done
+        if supervisor_is_running; then
+            still_running=1
+        else
+            wait "$SUPERVISOR_PID" 2>/dev/null || true
+        fi
+    fi
+    if ((! still_running)) && [[ -s "$WORKLOAD_STATUS_FILE" ]]; then
         IFS= read -r state <"$WORKLOAD_STATUS_FILE" || state=""
     fi
     SUPERVISOR_PID=""
@@ -1655,13 +1692,15 @@ cleanup_trap() {
     set +e
     trap - EXIT
     # A second signal, or a closed output pipe, must not cut the cleanup short.
-    trap '' INT TERM HUP PIPE
+    trap '' INT TERM HUP QUIT PIPE
     if [[ "$sig" == INT ]]; then
         rc=130
     elif [[ "$sig" == TERM ]]; then
         rc=143
     elif [[ "$sig" == HUP ]]; then
         rc=129
+    elif [[ "$sig" == QUIT ]]; then
+        rc=131
     elif [[ "$sig" == PIPE ]]; then
         rc=141
     fi
@@ -1926,6 +1965,7 @@ execute_runs() {
     trap 'cleanup_trap INT' INT
     trap 'cleanup_trap TERM' TERM
     trap 'cleanup_trap HUP' HUP
+    trap 'cleanup_trap QUIT' QUIT
     trap 'cleanup_trap PIPE' PIPE
 
     check_cgroup
@@ -1945,7 +1985,7 @@ execute_runs() {
     local i worker w m_ops bytes_written sec_before sec_after stats run_rc
     worker="$(
         declare -p STABLE_WINDOW_COUNT STABLE_SPREAD_PCT SECTOR_BYTES MAX_SIGNED
-        declare -f die trim decimal_le is_stable_window read_sectors_written sector_delta_bytes extract_metric verify_worker_cgroup flush_drive_writes run_worker_cmd run_workload
+        declare -f die trim decimal_le is_stable_window read_sectors_written sector_delta_bytes extract_metric verify_worker_cgroup flush_drive_writes run_worker_cmd write_atomic run_workload
         cat <<'WORKER'
 export LC_ALL=C
 OUT_DIR="$2" SYS_ROOT="$3" PROC_ROOT="$4" DRIVE_NAME="$5"
@@ -1995,16 +2035,22 @@ WORKER
         bw_values+=("$bytes_written")
     done
 
+    local join_ops join_bw join_warm
+    join_ops="$(IFS=,; echo "${ops_values[*]}")"
+    join_bw="$(IFS=,; echo "${bw_values[*]}")"
+    join_warm="$(IFS=,; echo "${warm_counts[*]}")"
+
+    if ! cleanup_state; then
+        write_summary_json "error" "final cleanup failed" "" "" "" "" "" "" "" "" \
+            "$join_ops" "$join_bw" "$join_warm"
+        die "final cleanup failed"
+    fi
+
     local ops_med ops_min ops_max ops_range bw_med bw_min bw_max bw_range
     stats="$(compute_stats "${ops_values[@]}")" || die "cannot summarize throughput"
     read -r ops_med ops_min ops_max ops_range <<<"$stats"
     stats="$(compute_byte_stats "${bw_values[@]}")" || die "cannot summarize device writes"
     read -r bw_med bw_min bw_max bw_range <<<"$stats"
-
-    local join_ops join_bw join_warm
-    join_ops="$(IFS=,; echo "${ops_values[*]}")"
-    join_bw="$(IFS=,; echo "${bw_values[*]}")"
-    join_warm="$(IFS=,; echo "${warm_counts[*]}")"
 
     write_summary_json "ok" "" \
         "$ops_med" "$ops_min" "$ops_max" "$ops_range" \

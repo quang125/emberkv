@@ -57,7 +57,7 @@ for i in range(1, 4):
         "h1": ("h1: keys=1000 key_size=16 value_size=16 ram_gb=4 port=4000\n"
                "index_used_slots=1000\nindex_bytes=13000\nH1=13.0000 bytes per key\n"),
         "h2-h3": trace,
-        "h4": ("h4: fill_pct=75 seed=123 free_bytes=1000 platform=Linux\n"
+        "h4": ("h4: fill_pct=75 overwrite_mult=3 seed=123 free_bytes=1000 platform=Linux\n"
                "zipf099_ssd_bytes_d0=600 ssd_bytes_d1=400 ssd_bytes_d2=400 ssd_bytes_ckpt=600 "
                "client_bytes_durable=1000 full_ssd=0 err_corrupt=0 err_read=0 clean_segs=2\n"
                "H4=2.0000\n"),
@@ -78,8 +78,10 @@ for i in range(1, 4):
             ("c1", 1, "closed", 35), ("c64", 64, "closed", 45), ("half", 64, "open", 40)):
         rate = "rate=50\n" if mode == "open" else ""
         write(f"h6/put-{kind}-run-{i}.txt",
-              f"[params]\ncommand=mix\ndurable_pct=100\nget_pct=0\nconns={conns}\n"
-              f"mode={mode}\n{rate}[result]\nops_per_s=100\np99_us={latency}.0\n")
+              f"[params]\ncommand=mix\ntransport=tcp\nkeys=100000\nkey_size=16\nvalue_size=128\n"
+              f"durable_pct=100\nget_pct=0\nconns={conns}\nthreads={conns}\n"
+              f"mode={mode}\n{rate}[result]\nops_per_s=100\np99_us={latency}.0\n"
+              "err_full=0\nerr_corrupt=0\nlatency_over_100s=0\n")
 write("h8/run-1-env.json", env)
 write("h8/run-1.log", "h8: gb=80 keys=74626865 rounds=10 seed=42 platform=Linux\n"
       + "".join(f"round={i} recovery_s=10.000 recover_replayed=50 load_ssd_bytes_d0=100\n"
@@ -87,6 +89,7 @@ write("h8/run-1.log", "h8: gb=80 keys=74626865 rounds=10 seed=42 platform=Linux\
       + "H8_MEDIAN_S=10.000\nH8_MAX_S=10.000\n"
       + "ssd_bytes_ckpt=100 ssd_bytes_d0=1000 ckpt_count=1\n")
 
+get_pcts = {"A": 50, "B": 95, "C": 100}
 for workload, speed in zip("ABC", (200, 300, 450)):
     for system, rate in (("emberkv", speed), ("rocksdb", 100)):
         name = f"{system}-h5-ycsb-{workload.lower()}"
@@ -107,10 +110,16 @@ for workload, speed in zip("ABC", (200, 300, 450)):
         for i in range(1, 4):
             write(f"{name}/run-{i}-env.json", env)
             write(f"{name}/run-{i}-metrics", f"3 {rate} 512\n")
-            if name == "emberkv-h5-ycsb-c":
-                write(f"{name}/run-{i}-measure.log", f"ops_per_s={rate}\n")
-                write(f"{name}/emberkv-report-run-{i}.txt", "[params]\ncommand=ycsb\n[result]\n"
-                      f"ops_per_s={rate}\np99_us=12.0\nhit_rate_cache=na\n"
+            if system == "emberkv":
+                if name == "emberkv-h5-ycsb-c":
+                    write(f"{name}/run-{i}-measure.log", f"ops_per_s={rate}\n")
+                else:
+                    write(f"{name}/run-{i}-measure.log", f"ops_per_s={rate}\np99_us=12\n")
+                write(f"{name}/emberkv-report-run-{i}.txt",
+                      f"[params]\ncommand=ycsb\nworkload={workload}\ntransport=embedded\n"
+                      f"keys=102\nkey_size=16\nvalue_size=84\nget_pct={get_pcts[workload]}\n"
+                      "durable_pct=100\nttl=none\nmode=closed\nzipf=0.99\n"
+                      f"[result]\nops_per_s={rate}\np99_us=12.0\nhit_rate_cache=na\n"
                       "err_full=0\nerr_corrupt=0\nlatency_over_100s=0\n")
             else:
                 write(f"{name}/run-{i}-measure.log", f"ops_per_s={rate}\np99_us=12\n")
@@ -246,4 +255,446 @@ contains "damaged comparison summary" "ops_per_s summary median disagrees"
 mv "$RAW/h7/selection.txt" "$TMP/selection.txt"
 build
 contains "undecided H7 is inconclusive" "H7 ratio selection awaits human approval"
+
+# --- Review tools Part B regressions (B1..B7) ---
+# Start from a fresh clean raw tree for each finding so tests are independent.
+cp -R "$RAW" "$TMP/raw_damaged"
+rm -rf "$RAW"
+python3 - "$RAW" <<'PY'
+import json, sys
+from pathlib import Path
+
+raw = Path(sys.argv[1])
+def write(name, data):
+    path = raw / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="ascii")
+
+env = {
+    "schema_version": 1, "timestamp_utc": "2027-01-01T00:00:00Z",
+    "cpu": {"model": "Fixture CPU", "logical_cores": 32, "physical_cores": 16,
+            "frequency_governor": "performance"},
+    "ram": {"total_bytes": 8192}, "kernel": {"release": "fixture", "machine": "x86_64"},
+    "target": {"device": "nvme0n1", "ssd_model": "Fixture SSD", "ssd_firmware": "test",
+               "filesystem": "ext4", "mount_options": "rw"},
+    "virtualization": {"is_vm": False, "is_wsl": False},
+    "git": {"commit": "a" * 40, "dirty": False},
+    "systems": {"rocksdb": "1.2.3"}, "reasons": {},
+}
+write("env.json", env)
+write("commands.txt", "fixture campaign commands\n")
+write("h7/selection.txt", "batched\n")
+write("h6/env.json", {**env, "systems": {}})
+write("h6/h6-summary.json", {
+    "schema_version": 1, "runs": 3, "validity": "bare_metal_ready", "diagnostic_reasons": [],
+    "plp": "yes", "o_direct": True, "h6_ratio": 2,
+})
+trace = """h2: trace_file=fixture.csv k=60 trace_seconds=86400 ram_gb=1
+run=ttl_classes_on
+replayed_s=86400 behind_s=0
+H2=0.6000
+H3=70.00
+ssd_bytes_c=600 client_bytes_cache=1000
+cseg_freed_expired=70 cseg_freed_evicted=30
+err_corrupt=0 err_read=0 ram_drop_no_space=0 err_full=0
+run=ttl_classes_off
+H2=0.7000
+H3=60.00
+"""
+for i in range(1, 4):
+    logs = {
+        "h1": ("h1: keys=1000 key_size=16 value_size=16 ram_gb=4 port=4000\n"
+               "index_used_slots=1000\nindex_bytes=13000\nH1=13.0000 bytes per key\n"),
+        "h2-h3": trace,
+        "h4": ("h4: fill_pct=75 overwrite_mult=3 seed=123 free_bytes=1000 platform=Linux\n"
+               "zipf099_ssd_bytes_d0=600 ssd_bytes_d1=400 ssd_bytes_d2=400 ssd_bytes_ckpt=600 "
+               "client_bytes_durable=1000 full_ssd=0 err_corrupt=0 err_read=0 clean_segs=2\n"
+               "H4=2.0000\n"),
+        "h7": ("h7: physical_cores=16 logical_cpus=32 keys=100000 platform=Linux\n"
+               "H7_8SHARDS_BATCHED_UNIFORM_OPS_PER_S=100\n"
+               "H7_8SHARDS_BATCHED_ZIPF_OPS_PER_S=80\n"
+               "H7_BATCHED_RATIO=0.8000 limit=server\nH7_NOTE=physical_cores=16\n"),
+    }
+    for folder, log in logs.items():
+        write(f"{folder}/run-{i}.log", log)
+        write(f"{folder}/run-{i}-env.json", env)
+    write(f"h6/run-{i}-env.json", env)
+    write(f"h6/fsync-floor-run-{i}.txt",
+          "[params]\ncommand=fsync-floor\nmode=both\niters=100000\nblock_size=4096\n"
+          "[result]\niters=100000\nblock_size=4096\no_direct=true\n"
+          "fallocate_p99_us=20.0\noverwrite_p99_us=10.0\n")
+    for kind, conns, mode, latency in (
+            ("c1", 1, "closed", 35), ("c64", 64, "closed", 45), ("half", 64, "open", 40)):
+        rate = "rate=50\n" if mode == "open" else ""
+        write(f"h6/put-{kind}-run-{i}.txt",
+              f"[params]\ncommand=mix\ntransport=tcp\nkeys=100000\nkey_size=16\nvalue_size=128\n"
+              f"durable_pct=100\nget_pct=0\nconns={conns}\nthreads={conns}\n"
+              f"mode={mode}\n{rate}[result]\nops_per_s=100\np99_us={latency}.0\n"
+              "err_full=0\nerr_corrupt=0\nlatency_over_100s=0\n")
+write("h8/run-1-env.json", env)
+write("h8/run-1.log", "h8: gb=80 keys=74626865 rounds=10 seed=42 platform=Linux\n"
+      + "".join(f"round={i} recovery_s=10.000 recover_replayed=50 load_ssd_bytes_d0=100\n"
+                for i in range(1, 11))
+      + "H8_MEDIAN_S=10.000\nH8_MAX_S=10.000\n"
+      + "ssd_bytes_ckpt=100 ssd_bytes_d0=1000 ckpt_count=1\n")
+
+get_pcts = {"A": 50, "B": 95, "C": 100}
+for workload, speed in zip("ABC", (200, 300, 450)):
+    for system, rate in (("emberkv", speed), ("rocksdb", 100)):
+        name = f"{system}-h5-ycsb-{workload.lower()}"
+        def stats(value):
+            return {"runs": [value] * 3, "median": value, "min": value, "max": value, "range": 0}
+        write(f"{name}/summary.json", {
+            "schema_version": 1, "name": name, "status": "ok", "error": None, "preparation": "both",
+            "drive": "nvme0n1", "cgroup_mode": "dir", "mem_limit_bytes": 1024, "runs_requested": 3,
+            "stable_window_count": 3, "warmup_windows": [3, 3, 3],
+            "ops_per_s": stats(rate), "bytes_written": stats(512),
+        })
+        write(f"{name}/config.json", {
+            "workload": workload, "zipf": "0.99", "data_bytes": 10200, "record_bytes": 100,
+            "durability": "fsync-before-ack", "transport": "embedded",
+        })
+        for i in range(1, 4):
+            write(f"{name}/run-{i}-env.json", env)
+            write(f"{name}/run-{i}-metrics", f"3 {rate} 512\n")
+            write(f"{name}/run-{i}-measure.log", f"ops_per_s={rate}\np99_us=12\n")
+            if system == "emberkv":
+                write(f"{name}/emberkv-report-run-{i}.txt",
+                      f"[params]\ncommand=ycsb\nworkload={workload}\ntransport=embedded\n"
+                      f"keys=102\nkey_size=16\nvalue_size=84\nget_pct={get_pcts[workload]}\n"
+                      "durable_pct=100\nttl=none\nmode=closed\nzipf=0.99\n"
+                      f"[result]\nops_per_s={rate}\np99_us=12.0\nhit_rate_cache=na\n"
+                      "err_full=0\nerr_corrupt=0\nlatency_over_100s=0\n")
+PY
+cp -R "$RAW" "$TMP/clean_raw"
+
+reset_raw() {
+    rm -rf "$RAW"
+    cp -R "$TMP/clean_raw" "$RAW"
+}
+
+# B1: H5 ratio of medians median(emberkv)/median(rocksdb), invariant to run order
+set_h5_runs() {
+    python3 - "$RAW" "$@" <<'PY'
+import json, sys
+from pathlib import Path
+from statistics import median
+
+raw = Path(sys.argv[1])
+workloads = sys.argv[2]
+ember_vals = [int(x) for x in sys.argv[3].split(",")]
+rocks_vals = [int(x) for x in sys.argv[4].split(",")]
+get_pcts = {"A": 50, "B": 95, "C": 100}
+
+for w in workloads:
+    for system, vals in (("emberkv", ember_vals), ("rocksdb", rocks_vals)):
+        name = f"{system}-h5-ycsb-{w.lower()}"
+        s = json.loads((raw / name / "summary.json").read_text())
+        s["ops_per_s"] = {
+            "runs": vals, "median": median(vals),
+            "min": min(vals), "max": max(vals), "range": max(vals) - min(vals),
+        }
+        (raw / name / "summary.json").write_text(json.dumps(s))
+        for i, v in enumerate(vals, 1):
+            (raw / name / f"run-{i}-metrics").write_text(f"3 {v} 512\n")
+            (raw / name / f"run-{i}-measure.log").write_text(f"ops_per_s={v}\np99_us=12\n")
+            if system == "emberkv":
+                (raw / name / f"emberkv-report-run-{i}.txt").write_text(
+                    f"[params]\ncommand=ycsb\nworkload={w}\ntransport=embedded\n"
+                    f"keys=102\nkey_size=16\nvalue_size=84\nget_pct={get_pcts[w]}\n"
+                    "durable_pct=100\nttl=none\nmode=closed\nzipf=0.99\n"
+                    f"[result]\nops_per_s={v}\np99_us=12.0\nhit_rate_cache=na\n"
+                    "err_full=0\nerr_corrupt=0\nlatency_over_100s=0\n")
+PY
+}
+
+reset_raw
+set_h5_runs ABC 250,290,350 100,90,110
+build
+contains "B1: h5_ratio_of_medians_order_invariant misses at 2.9" "| H5 | >= 3 times | 2.9 |"
+contains "B1: h5_ratio_of_medians_order_invariant verdict MISSED" "| 2.9 | MISSED |"
+cp "$OUT" "$TMP/h5_order1.md"
+set_h5_runs ABC 250,290,350 110,100,90
+build
+if [[ "$(grep '^| H5 |' "$TMP/h5_order1.md")" == "$(grep '^| H5 |' "$OUT")" ]] &&
+   [[ "$(grep '^| A |' "$TMP/h5_order1.md")" == "$(grep '^| A |' "$OUT")" ]]; then
+    echo "PASS: B1: h5_ratio_of_medians_order_invariant across permutations"
+else
+    echo "FAIL: B1: h5_ratio_of_medians_order_invariant changed under permutation" >&2
+    exit 1
+fi
+
+reset_raw
+set_h5_runs A 90,95,115 100,90,110
+build
+contains "B1: h5_rocksdb_win_by_medians reported in losses" "RocksDB was faster on workload A."
+
+# B2: required emberkv-report-run-N.txt, [params] validation, no extra run files, record_bytes bound
+reset_raw
+rm -f "$RAW/emberkv-h5-ycsb-c/emberkv-report-run-3.txt"
+build
+contains "B2: h5_missing_emberkv_report rejected" "| H5 | >= 3 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+reset_raw
+cp "$RAW/emberkv-h5-ycsb-c/emberkv-report-run-3.txt" "$RAW/emberkv-h5-ycsb-c/emberkv-report-run-4.txt"
+build
+contains "B2: h5_extra_emberkv_report rejected" "| H5 | >= 3 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+reset_raw
+sed -i 's/durable_pct=100/durable_pct=0/; s/zipf=0.99/zipf=0/; s/transport=embedded/transport=tcp/; s/workload=A/workload=C/' \
+    "$RAW/emberkv-h5-ycsb-a/emberkv-report-run-1.txt" "$RAW/emberkv-h5-ycsb-a/emberkv-report-run-2.txt"
+build
+contains "B2: h5_params_mismatch_config rejected" "| H5 | >= 3 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+reset_raw
+python3 - "$RAW" <<'PY'
+import json, sys
+from pathlib import Path
+raw = Path(sys.argv[1])
+for w in "abc":
+    for sysname in ("emberkv", "rocksdb"):
+        p = raw / f"{sysname}-h5-ycsb-{w}" / "config.json"
+        c = json.loads(p.read_text())
+        c["data_bytes"] = 5121
+        c["record_bytes"] = 5121
+        p.write_text(json.dumps(c))
+        if sysname == "emberkv":
+            for i in range(1, 4):
+                rp = raw / f"{sysname}-h5-ycsb-{w}" / f"emberkv-report-run-{i}.txt"
+                txt = rp.read_text().replace("keys=102", "keys=1").replace("value_size=84", "value_size=5105")
+                rp.write_text(txt)
+PY
+build
+contains "B2: h5_5x_ram_via_large_record_bytes rejected" "| H5 | >= 3 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+reset_raw
+python3 - "$RAW" <<'PY'
+import json, sys
+from pathlib import Path
+raw = Path(sys.argv[1])
+for w in "abc":
+    for sysname in ("emberkv", "rocksdb"):
+        p = raw / f"{sysname}-h5-ycsb-{w}" / "config.json"
+        c = json.loads(p.read_text())
+        c["record_bytes"] = 9000
+        p.write_text(json.dumps(c))
+PY
+build
+contains "B2: h5_record_bytes_above_8447 rejected" "| H5 | >= 3 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+reset_raw
+printf 'stray\n' >"$RAW/emberkv-h5-ycsb-a/run-4-load.log"
+build
+contains "B2: extra_run_file_rejected" "| H5 | >= 3 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+# B3: non-null filesystem & mount_options on every run, equal within a comparison
+reset_raw
+sed -i 's/"filesystem": "ext4", "mount_options": "rw"/"filesystem": null, "mount_options": null/' "$RAW/env.json"
+sed -i 's/"filesystem": "ext4", "mount_options": "rw"/"filesystem": null, "mount_options": null/' "$RAW/emberkv-h5-ycsb-a/run-1-env.json"
+build
+contains "B3: run_null_mount_rejected" "| H5 | >= 3 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+reset_raw
+sed -i 's/"filesystem": "ext4", "mount_options": "rw"/"filesystem": null, "mount_options": null/' "$RAW/env.json"
+for w in a b c; do
+    for i in 1 2 3; do
+        sed -i 's/"filesystem": "ext4", "mount_options": "rw"/"filesystem": "tmpfs", "mount_options": "rw"/' "$RAW/emberkv-h5-ycsb-$w/run-$i-env.json"
+        sed -i 's/"filesystem": "ext4", "mount_options": "rw"/"filesystem": "ext4", "mount_options": "rw,noatime"/' "$RAW/rocksdb-h5-ycsb-$w/run-$i-env.json"
+    done
+done
+build
+contains "B3: h5_mismatched_mount_with_null_campaign_env rejected" "| H5 | >= 3 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+reset_raw
+sed -i 's/"filesystem": "ext4", "mount_options": "rw"/"filesystem": null, "mount_options": null/' "$RAW/env.json"
+sed -i 's/"mount_options": "rw"/"mount_options": "rw,nobarrier"/' "$RAW/h1/run-2-env.json"
+build
+contains "B3: legacy_mismatched_mount_across_runs rejected" "| H1 | <= 13 bytes | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+# B4: H4 overwrite_mult >= 3, H2/H3 trace_seconds >= 86400
+reset_raw
+sed -i 's/overwrite_mult=3/overwrite_mult=0.1/' "$RAW/h4"/run-*.log
+build
+contains "B4: h4_overwrite_mult_below_3 rejected" "| H4 | <= 2 | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+reset_raw
+sed -i 's/trace_seconds=86400/trace_seconds=3600/; s/replayed_s=86400/replayed_s=3600/' "$RAW/h2-h3"/run-*.log
+build
+contains "B4: h2_trace_below_24h rejected" "| H2 | <= 0.6 | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+contains "B4: h3_trace_below_24h rejected" "| H3 | >= 70% | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+# B5: H6 cross-level param parity, latency_over_100s, required error counters, ops_per_s validation
+reset_raw
+sed -i 's/value_size=128/value_size=8192/' "$RAW/h6"/put-c64-run-*.txt
+build
+contains "B5: h6_cross_level_param_mismatch rejected" "| H6 | <= 2 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+reset_raw
+sed -i 's/latency_over_100s=0/latency_over_100s=50/' "$RAW/h6/put-half-run-1.txt"
+build
+contains "B5: h6_latency_over_100s_nonzero rejected" "| H6 | <= 2 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+reset_raw
+sed -i '/^err_full=/d' "$RAW/h6/put-half-run-1.txt"
+build
+contains "B5: h6_missing_error_counters rejected" "| H6 | <= 2 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+reset_raw
+sed -i 's/ops_per_s=100/ops_per_s=broken/' "$RAW/h6/put-c1-run-1.txt"
+build
+contains "B5: h6_invalid_c1_ops_per_s rejected" "| H6 | <= 2 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+reset_raw
+sed -i 's/ops_per_s=100/ops_per_s=broken/' "$RAW/h6/put-half-run-1.txt"
+build
+contains "B5: h6_invalid_half_ops_per_s rejected" "| H6 | <= 2 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+# B6: tokens() rejects space-damaged numbers
+reset_raw
+sed -i 's/round=1 recovery_s=10.000/round=1 recovery_s=9 500/' "$RAW/h8/run-1.log"
+build
+contains "B6: space_damaged_number_rejected" "| H8 | <= 10 seconds | Unavailable | Unavailable | 10 | Unavailable | INCONCLUSIVE |"
+
+# B7: conflicting h2/ and h2-h3/, missing/extra trace stats, zero non-H5 ops_per_s, boolean schema_version
+reset_raw
+mkdir -p "$RAW/h2"
+cp "$RAW/h2-h3"/run-* "$RAW/h2/"
+build
+contains "B7: conflicting_h2_and_h2_h3_dirs rejected" "conflicting directories"
+
+reset_raw
+python3 - "$RAW" <<'PY'
+import json, sys
+from pathlib import Path
+raw = Path(sys.argv[1])
+env = json.loads((raw / "env.json").read_text())
+name = "emberkv-trace"
+def write(rel, data):
+    p = raw / name / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(data if isinstance(data, str) else json.dumps(data))
+def stats(v):
+    return {"runs": [v]*3, "median": v, "min": v, "max": v, "range": 0}
+write("summary.json", {
+    "schema_version": 1, "name": name, "status": "ok", "error": None, "preparation": "both",
+    "drive": "nvme0n1", "cgroup_mode": "dir", "mem_limit_bytes": 1024, "runs_requested": 3,
+    "stable_window_count": 3, "warmup_windows": [3, 3, 3],
+    "ops_per_s": stats(100), "bytes_written": stats(512),
+})
+for i in range(1, 4):
+    write(f"run-{i}-env.json", env)
+    write(f"run-{i}-metrics", "3 100 512\n")
+    write(f"run-{i}-measure.log", "ops_per_s=100\np99_us=10\nram_peak_bytes=512\n")
+    write(f"stats-before-run-{i}.txt", "get_cache=0\nhit_ram_cache=0\nhit_ssd_cache=0\nmiss_cache=0\n")
+    write(f"stats-after-run-{i}.txt", "get_cache=10\nhit_ram_cache=8\nhit_ssd_cache=1\nmiss_cache=1\n")
+PY
+rm -f "$RAW/emberkv-trace/stats-before-run-3.txt"
+build
+contains "B7: trace_missing_stats_before rejected" "| emberkv-trace | 3 | Unavailable |"
+
+reset_raw
+python3 - "$RAW" <<'PY'
+import json, sys
+from pathlib import Path
+raw = Path(sys.argv[1])
+env = json.loads((raw / "env.json").read_text())
+name = "emberkv-trace"
+def write(rel, data):
+    p = raw / name / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(data if isinstance(data, str) else json.dumps(data))
+def stats(v):
+    return {"runs": [v]*3, "median": v, "min": v, "max": v, "range": 0}
+write("summary.json", {
+    "schema_version": 1, "name": name, "status": "ok", "error": None, "preparation": "both",
+    "drive": "nvme0n1", "cgroup_mode": "dir", "mem_limit_bytes": 1024, "runs_requested": 3,
+    "stable_window_count": 3, "warmup_windows": [3, 3, 3],
+    "ops_per_s": stats(0), "bytes_written": stats(512),
+})
+for i in range(1, 4):
+    write(f"run-{i}-env.json", env)
+    write(f"run-{i}-metrics", "3 0 512\n")
+    write(f"run-{i}-measure.log", "ops_per_s=0\np99_us=10\nram_peak_bytes=512\n")
+PY
+build
+contains "B7: non_h5_zero_ops_rejected" "| emberkv-trace | 3 | Unavailable |"
+
+reset_raw
+sed -i 's/"schema_version": 1/"schema_version": true/' "$RAW/h6/h6-summary.json"
+sed -i 's/"schema_version": 1/"schema_version": true/' "$RAW/emberkv-h5-ycsb-a/summary.json"
+build
+contains "B7: boolean_schema_version_h6 rejected" "| H6 | <= 2 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+contains "B7: boolean_schema_version_comparison rejected" "| emberkv-h5-ycsb-a | 0 | Unavailable |"
+
+# B1 + B3 on a non-H5 comparison pair (emberkv-ram-uniform-get vs valkey-ram-uniform-get)
+reset_raw
+python3 - "$RAW" <<'PY'
+import json, sys
+from pathlib import Path
+from statistics import median
+raw = Path(sys.argv[1])
+env = json.loads((raw / "env.json").read_text())
+def make_cfg(name, ops_list, mount_opts, has_report):
+    def stats(vals):
+        return {"runs": vals, "median": median(vals), "min": min(vals), "max": max(vals), "range": max(vals) - min(vals)}
+    d = raw / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "summary.json").write_text(json.dumps({
+        "schema_version": 1, "name": name, "status": "ok", "error": None, "preparation": "both",
+        "drive": "nvme0n1", "cgroup_mode": "dir", "mem_limit_bytes": 1024, "runs_requested": 3,
+        "stable_window_count": 3, "warmup_windows": [3, 3, 3],
+        "ops_per_s": stats(ops_list), "bytes_written": stats([512, 512, 512]),
+    }))
+    run_env = json.loads(json.dumps(env))
+    run_env["target"]["mount_options"] = mount_opts
+    for i, ops in enumerate(ops_list, 1):
+        (d / f"run-{i}-env.json").write_text(json.dumps(run_env))
+        (d / f"run-{i}-metrics").write_text(f"3 {ops} 512\n")
+        (d / f"run-{i}-measure.log").write_text(f"ops_per_s={ops}\np99_us=10\nram_peak_bytes=512\n")
+        if has_report:
+            (d / f"emberkv-report-run-{i}.txt").write_text(
+                f"[params]\ncommand=mix\ntransport=tcp\nkeys=100\nkey_size=16\nvalue_size=16\n"
+                f"[result]\nops_per_s={ops}\np99_us=10.0\nhit_rate_cache=1.0000\n"
+                "err_full=0\nerr_corrupt=0\nlatency_over_100s=0\n")
+make_cfg("emberkv-ram-uniform-get", [90, 95, 115], "rw", True)
+make_cfg("valkey-ram-uniform-get", [100, 90, 110], "rw", False)
+PY
+build
+contains "B1: non_h5_comparison_pair_ratio_of_medians" "valkey-ram-uniform-get was faster than emberkv-ram-uniform-get. The emberkv-ram-uniform-get-to-valkey-ram-uniform-get ratio of medians was 0.95."
+sed -i 's/"filesystem": "ext4", "mount_options": "rw"/"filesystem": null, "mount_options": null/' "$RAW/env.json"
+sed -i 's/"mount_options": "rw"/"mount_options": "rw,noatime"/' "$RAW/valkey-ram-uniform-get"/run-*-env.json
+build
+contains "B3: non_h5_comparison_pair_mismatched_mount" "filesystem or mount options differ between emberkv-ram-uniform-get and valkey-ram-uniform-get"
+
+# B7: extra stats-before-run-4.txt rejected
+reset_raw
+python3 - "$RAW" <<'PY'
+import json, sys
+from pathlib import Path
+raw = Path(sys.argv[1])
+env = json.loads((raw / "env.json").read_text())
+name = "emberkv-trace"
+def write(rel, data):
+    p = raw / name / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(data if isinstance(data, str) else json.dumps(data))
+def stats(v):
+    return {"runs": [v]*3, "median": v, "min": v, "max": v, "range": 0}
+write("summary.json", {
+    "schema_version": 1, "name": name, "status": "ok", "error": None, "preparation": "both",
+    "drive": "nvme0n1", "cgroup_mode": "dir", "mem_limit_bytes": 1024, "runs_requested": 3,
+    "stable_window_count": 3, "warmup_windows": [3, 3, 3],
+    "ops_per_s": stats(100), "bytes_written": stats(512),
+})
+for i in range(1, 4):
+    write(f"run-{i}-env.json", env)
+    write(f"run-{i}-metrics", "3 100 512\n")
+    write(f"run-{i}-measure.log", "ops_per_s=100\np99_us=10\nram_peak_bytes=512\n")
+    write(f"stats-before-run-{i}.txt", "get_cache=0\nhit_ram_cache=0\nhit_ssd_cache=0\nmiss_cache=0\n")
+    write(f"stats-after-run-{i}.txt", "get_cache=10\nhit_ram_cache=8\nhit_ssd_cache=1\nmiss_cache=1\n")
+write("stats-before-run-4.txt", "get_cache=0\nhit_ram_cache=0\nhit_ssd_cache=0\nmiss_cache=0\n")
+PY
+build
+contains "B7: trace_extra_stats_before rejected" "| emberkv-trace | 3 | Unavailable |"
+
 echo "REPORT SCRIPT TESTS OK"

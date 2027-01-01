@@ -757,6 +757,9 @@ execute_campaign() {
     local i
     for ((i = 1; i <= RUNS; i++)); do
         echo "=== H6 run $i/$RUNS ==="
+        if [[ -x "$ENV_SCRIPT" ]]; then
+            "$ENV_SCRIPT" --path "$WORK_DIR" --out "$OUT_DIR/run-$i-env.json" || true
+        fi
 
         local floor_file="$WORK_DIR/fsync-floor-run-$i-$$.bin"
         local floor_out="$OUT_DIR/fsync-floor-run-$i.txt"
