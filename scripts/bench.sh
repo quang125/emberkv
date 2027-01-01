@@ -122,9 +122,11 @@ cleanup() {
 trap cleanup EXIT
 
 # A TCP port nothing accepts connections on right now.
+# Below 32768, where Linux starts to give ports to outgoing connections: one of those on
+# the chosen port makes the listen fail.
 free_port() {
     local port
-    for port in $(shuf -i 20000-60000 -n 50); do
+    for port in $(shuf -i 20000-32000 -n 50); do
         if ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
             echo "$port"
             return 0
@@ -137,7 +139,7 @@ free_port() {
 # $1 consecutive TCP ports (base .. base + $1 - 1) nothing accepts connections on right now.
 free_port_range() {
     local n="$1"
-    local max_base=$((60000 - n))
+    local max_base=$((32000 - n))
     local base offset busy
     for base in $(shuf -i "20000-$max_base" -n 80); do
         busy=0

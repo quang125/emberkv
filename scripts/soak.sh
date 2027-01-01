@@ -104,9 +104,11 @@ on_signal() {
     exit 143
 }
 
+# Below 32768, where Linux starts to give ports to outgoing connections: one of those on
+# the chosen port makes the listen fail.
 free_port() {
     local port
-    for port in $(shuf -i 20000-60000 -n 60); do
+    for port in $(shuf -i 20000-32000 -n 60); do
         if ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
             echo "$port"
             return 0
