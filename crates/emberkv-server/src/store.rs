@@ -814,7 +814,8 @@ mod tests {
 
     #[test]
     fn nbuckets_is_max_keys_over_seven_rounded_up_and_must_fit_u32() {
-        let buckets = |keys: u64| plan_format(1.0, keys).map(|p| p.nbuckets);
+        // A shard large enough to index any `u32` of buckets (D-40).
+        let buckets = |keys: u64| plan_format(1024.0, keys).map(|p| p.nbuckets);
         assert_eq!(buckets(1), Ok(1));
         assert_eq!(buckets(7), Ok(1));
         assert_eq!(buckets(8), Ok(2));
