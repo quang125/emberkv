@@ -146,6 +146,8 @@ stats_fields! {
     recover_replay_us,
     /// Latest opening: microseconds until the shard was `Ready`.
     recover_total_us,
+    /// Durable commands that waited for a free SSD segment (D-42).
+    space_waits,
 }
 
 impl Stats {
@@ -167,7 +169,7 @@ mod tests {
 
     /// Names of the table in `docs/architecture.md` section 19 up to T-7.3,
     /// in table order, written out by hand.
-    const NAMES: [&str; 57] = [
+    const NAMES: [&str; 58] = [
         "get_cache",
         "get_durable",
         "put_cache",
@@ -225,6 +227,7 @@ mod tests {
         "recover_ckpt_us",
         "recover_replay_us",
         "recover_total_us",
+        "space_waits",
     ];
 
     #[test]
@@ -293,6 +296,7 @@ mod tests {
             recover_ckpt_us: 55,
             recover_replay_us: 56,
             recover_total_us: 57,
+            space_waits: 58,
         };
         let text = s.render();
         assert!(text.ends_with('\n'));

@@ -138,8 +138,7 @@ pub struct DurableModes {
     /// Most durable commands of the double crash mode.
     pub double_cmds_max: u32,
     /// Percent of the seeds that format the store with `small_ssd_segs` segments instead
-    /// of the scenario's `ssd_segs`, so that the SSD reserve runs out and `ERR_FULL`
-    /// comes from it. The file keeps its size.
+    /// of the scenario's `ssd_segs` to reach the SSD reserve. The file keeps its size.
     pub small_ssd_pct: u8,
     /// Segments of such a store.
     pub small_ssd_segs: u32,
@@ -736,9 +735,7 @@ fn cache_ram() -> Scenario {
 const DURABLE_BASIC_RAM_SEGS: u32 = 32;
 /// Segments of the file of `durable-basic`.
 const DURABLE_BASIC_SSD_SEGS: u32 = 256;
-/// Segments of the store of the seeds that run the SSD reserve out: the reserve of a
-/// durable PUT is `RESERVE_PUT` (14), so such a seed refuses durable PUTs once 10
-/// are in use.
+/// Segments in stores whose workload reaches `RESERVE_PUT` (14) once 10 are in use.
 const DURABLE_BASIC_SMALL_SSD_SEGS: u32 = 24;
 /// Most keys of a class in `durable-basic`, collision table included.
 const DURABLE_BASIC_KEYS_MAX: u32 = 1024;

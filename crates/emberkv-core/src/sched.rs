@@ -44,6 +44,7 @@ impl Shard {
         let pending = self.ckpt_pending()
             || self.cleaner_pending()
             || self.ckpt_space_pending()
+            || self.space_wait_pending()
             || (!self.cache_is_quiet()
                 && (self.eviction_pending() || self.cache_reclaim_pending()));
         if self.phase != Phase::Stopped && pending {

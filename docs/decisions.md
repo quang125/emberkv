@@ -383,3 +383,15 @@ Consequence: results with a Zipf load that were measured before this change cann
 - **Choice:** B. (1) The cleaner sets a stuck sweep aside when it can sweep another segment, and asks for no wake-up while nothing can move. (2) The unused tail of a sealed segment counts as garbage, so partly filled segments get merged. A checkpoint that would seal the last copy segment for nothing waits, or is skipped at a shutdown. (3) On a store with files, a new cache key gets `ERR_FULL` when its overflow bucket would push the reserves above what is free.
 - **Cost:** On a nearly full store some cache writes are refused earlier. A shutdown in the middle of a sweep with no segment to spare leaves no clean superblock: the next open is a recovery (D-31), which keeps the durable data and drops the cache.
 - **Affects:** `architecture.md` sections 9.2, 12.1, 13.3, 14.1, 14.2, 14.3.
+
+## D-42: A durable write waits for space while reclaiming can make some
+
+- **Status:** DECIDED for BUG-7
+- **Date:** 2027-01-01
+- **Context:** BUG-7. The specification says a durable PUT is not refused while live data is up to 75% of the SSD, and on real NVMe it was: a closed-loop client took segments faster than a sweep and the checkpoint behind it gave them back.
+- **Options:** (A) Larger reserves, which a faster client still empties, and less usable space. (B) Refuse as before and let the client retry: every client needs a retry loop and cannot tell a full store from a busy one. (C) Make the command wait in the core.
+- **Choice:** C. A durable PUT or DELETE with too little space waits in a bounded FIFO queue while reclaiming can still make progress, and gets `ERR_FULL` when it cannot; the test is a function of the shard state, with no clock. Later commands on the key queue behind it. Waiting commands hold no key lock, so they do not stop the cleaner. Also, a checkpoint now runs at `LOW_WATER` when every segment the cleaner could take waits for one (row d2).
+- **Give-up bound:** `SPACE_WAIT_CKPTS_MAX = 4` checkpoints in a row that leave no more free segments than the best one since the queue formed or last admitted a write. It ends the wait of a store that only moves the same bytes around. `SPACE_WAIT_MAX = 4096` bounds the queue; a command beyond it is handled without waiting.
+- **Cost:** The latency of a waiting command includes sweeps and a checkpoint, and so does that of a GET on its key. A store near its limit can answer more slowly than it refused before. A clean shutdown refuses what still waits.
+- **Stage 7 acceptance:** The reserve tests distinguish space that can be reclaimed from a store full of live data. Row e lets the checkpoint run if parked writes need space and the cleaner has no more work.
+- **Affects:** `architecture.md` sections 6.3, 7.2, 9.3, 9.5, 12.1, 13.3, 15, 18, 19; `invariants.md` INV-22; `formats.md` section 1; `stages/stage-7.md` T-7.4.

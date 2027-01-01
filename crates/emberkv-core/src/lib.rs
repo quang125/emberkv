@@ -26,6 +26,7 @@ pub mod recover;
 pub mod sched;
 pub mod segtab;
 pub mod shard;
+mod space;
 pub mod stats;
 pub mod superblock;
 pub mod types;

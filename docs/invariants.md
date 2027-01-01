@@ -14,7 +14,7 @@ The "Checked by" column uses these terms: **model** (compare answers with the re
 | INV-4 | When the store reopens through the crash recovery path, every cache-class key is `NOT_FOUND` until it is written again | model | 3 |
 | INV-5 | GET never returns a record that has expired by the store's time (`architecture.md` section 4.1) | model | 2 |
 | INV-6 | Commands on the same key take effect in the order they arrived. After a crash, the state of each durable key is the result of the latest acknowledged command or of a command that arrived after it | model: reports when GET returns the value of a write that arrived after it, or when the post-crash state matches no permitted write (for example the value of a command that received an error code) | 2 for the GET part, 3 for the post-crash part |
-| INV-22 | Each request that is valid at the framing level receives exactly one response, unless the connection closes first | complete replies (`sim.md` section 6.6) | 2 |
+| INV-22 | Each request that is valid at the framing level receives exactly one response, unless the connection closes first. This includes durable commands parked for space during operation or shutdown (D-42, `architecture.md` section 7.2) | complete replies (`sim.md` section 6.6) | 2 |
 | INV-23 | The shard returns an error code only in the circumstances where it is allowed, and each command receives the kind of reply that belongs to it (`sim.md` section 6.7) | model, structure (from stage 4) | 2 |
 
 ## Group B: internal structure

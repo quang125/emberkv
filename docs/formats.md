@@ -51,6 +51,8 @@ Each constant is declared exactly once. Most are in `crates/emberkv-core/src/con
 | `CKPT_YIELD_DIV` | 2 | In that case, the checkpoint runs if the number of `PendingFree` segments is at least the margin divided by this number |
 | `CKPT_URGENT_DIV` | 4 | When the free count is not greater than `RESERVE_PUT`, the checkpoint runs if the number of `PendingFree` segments is at least the margin divided by this number |
 | `DURABLE_GARBAGE_PCT` | 33 | Garbage ratio of the durable class above which the cleaner runs while cache segments have to be evicted |
+| `SPACE_WAIT_MAX` | 4096 | Most durable commands waiting for a free SSD segment (D-42) |
+| `SPACE_WAIT_CKPTS_MAX` | 4 | Checkpoints in a row that free nothing more before waiting commands are refused (D-42) |
 | `CONN_PENDING_MAX` | 1024 | Maximum number of unanswered requests of one connection |
 | `TICK_WAKE_NS` | 1,000,000 | The `WakeAt` interval while background work is unfinished |
 | `NONE_U32` | 0xFFFF_FFFF | "None" for a u32 field |

@@ -420,6 +420,21 @@ impl Shard {
         }
         // For `N`, and with it `RESERVE_CKPT` and `LOW_WATER`.
         self.note_index_size();
+        let (picked, attempt_failed) = self.cleaner_choice();
+        // With a checkpoint running the cleaner rests: that is no attempt.
+        if self.ckpt.run.is_none() {
+            self.ckpt.cleaner_stuck = attempt_failed;
+        }
+        picked
+    }
+
+    /// `cleaner_select` without its records: the segment, and whether the cleaner
+    /// had a reason to start and found none. The size of the index must have been
+    /// noted.
+    pub(crate) fn cleaner_choice(&self) -> (Option<SegId>, bool) {
+        if self.phase != Phase::Ready || self.ckpt.run.is_some() {
+            return (None, false);
+        }
         let unused = |open: Option<SegId>| {
             let fill = open.and_then(|seg| Some(self.segs.meta(seg)?.fill));
             fill.map_or(0, |fill| SEG_SIZE.saturating_sub(fill))
@@ -441,18 +456,42 @@ impl Shard {
             dest_open_unused: DestOpenUnused { d1, d2 },
         };
         let picked = select_segment_where(&self.segs, &input, |seg| self.cleaner_allows(seg));
-        // With a checkpoint running the cleaner rests: that is no attempt.
-        if !input.ckpt_running {
-            // With no reason to start there was no attempt that failed.
-            self.ckpt.cleaner_stuck = picked.is_none() && should_start_segs(&self.segs, &input);
+        // With no reason to start there was no attempt that failed.
+        let failed = picked.is_none() && should_start_segs(&self.segs, &input);
+        (picked, failed)
+    }
+
+    /// Whether the next tick can start a sweep or retry a paused copy.
+    pub(crate) fn cleaner_can_start_or_resume(&self) -> bool {
+        if self.phase != Phase::Ready || self.ckpt.run.is_some() {
+            return false;
         }
-        picked
+        match self.cleaner.sweep.as_ref() {
+            None => self.cleaner_choice().0.is_some(),
+            Some(s) if s.stalled => {
+                !self.is_no_room_suppressed(s.seg)
+                    || self.stalled_record_may_have_died(s.seg, self.wall_floor)
+                    || self.cleaner_choice().0.is_some()
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn stalled_record_may_have_died(&self, seg: SegId, wall_s: u32) -> bool {
+        self.cleaner
+            .no_room
+            .get(&seg)
+            .is_some_and(|info| info.index_dropped != self.index.dropped() || wall_s > info.wall_s)
     }
 
     /// Eligibility rules that depend on the shard, in addition to `SegMeta`.
     pub(crate) fn cleaner_allows(&self, seg: SegId) -> bool {
-        self.ckpt_replay != Some(seg)
-            && !self.d0_closing.contains(&seg)
+        self.ckpt_replay != Some(seg) && self.cleaner_allows_except_replay(seg)
+    }
+
+    /// Eligibility rules that depend on the shard, excluding `ckpt_replay`.
+    pub(crate) fn cleaner_allows_except_replay(&self, seg: SegId) -> bool {
+        !self.d0_closing.contains(&seg)
             && !self.copy_in_flight(seg)
             && !self.cleaner.read_failed.contains(&seg)
             && !self.clean_read_in_flight(seg)
@@ -659,15 +698,11 @@ impl Shard {
         self.ckpt.cleaner_stuck = true;
         // Re-check once when a slot was dropped or store time advanced: the
         // specific record we stalled on may now be dead or expired.
-        let changed = self.cleaner.no_room.get_mut(&seg).is_some_and(|info| {
-            let moved = info.index_dropped != self.index.dropped() || now.wall_s > info.wall_s;
-            if moved {
+        if self.stalled_record_may_have_died(seg, now.wall_s) {
+            if let Some(info) = self.cleaner.no_room.get_mut(&seg) {
                 info.index_dropped = self.index.dropped();
                 info.wall_s = now.wall_s;
             }
-            moved
-        });
-        if changed {
             if let Some(s) = self.cleaner.sweep.as_mut() {
                 s.stalled = false;
             }
@@ -2210,12 +2245,18 @@ mod shard_tests {
                 rig.check();
             }
             // Even a sealed replay segment with garbage occupies space. An
-            // actual free segment is needed to cross the PUT admission level.
+            // actual free segment is needed to cross the PUT admission level:
+            // at `reserve_put`, a PUT is not admitted (no LSN); under D-42 it
+            // parks instead of returning ERR_FULL because a checkpoint can move
+            // `ckpt_replay` off `seg` so the cleaner can sweep it.
             let put = rig.shard.segs.reserve_put();
             rig.leave_free(put);
             let next = rig.next_lsn();
-            assert_eq!(rig.req(dput(b"more", b"v", 0)), Response::ErrFull);
+            let req = rig.send(dput(b"more", b"v", 0));
+            assert!(rig.take_replies().is_empty());
+            assert!(!rig.shard.wait.is_empty());
             assert_eq!(rig.next_lsn(), next);
+            assert_eq!(rig.shard.ckpt_replay, Some(seg));
             let free = rig
                 .shard
                 .ckpt
@@ -2224,10 +2265,20 @@ mod shard_tests {
                 .expect("a reserved fixture segment");
             rig.shard.segs.cancel_reserved(free);
             assert_eq!(rig.shard.segs.ssd_free(), put + 1);
-            assert_eq!(rig.req(dput(b"more", b"v", 0)), Response::Ok);
+            // Crossing `reserve_put` wakes the parked PUT on the next tick
+            // before any checkpoint takes effect; `ckpt_tick` in the same tick
+            // starts the checkpoint (Row d/d2) that moves `ckpt_replay` off
+            // `seg`.
+            rig.tick();
+            assert!(rig.shard.wait.is_empty());
+            assert_eq!(rig.next_lsn(), next + 1);
             assert_eq!(rig.shard.ckpt_replay, Some(seg));
-            // A later checkpoint has its replay point further on.
-            checkpoint(&mut rig);
+            assert!(rig.shard.ckpt.run.is_some());
+            rig.settle();
+            assert_eq!(rig.take_replies(), [(req, Response::Ok)]);
+            // That checkpoint moved the replay point further on, making `seg`
+            // a cleaner candidate.
+            assert_ne!(rig.shard.ckpt_replay, Some(seg));
             let low_water = rig.shard.segs.low_water();
             rig.leave_free(low_water);
             assert_eq!(rig.shard.cleaner_select(), Some(seg));
@@ -2809,7 +2860,8 @@ mod shard_tests {
             if rig.shard.segs.ssd_free() > clean_reserve {
                 rig.leave_free(clean_reserve);
             }
-            assert_eq!(rig.req(dput(b"probe_full", &big, 0)), Response::ErrFull);
+            rig.shard.note_index_size();
+            assert!(rig.shard.segs.ssd_free_counted() <= rig.shard.segs.reserve_put());
 
             // Repeat 12 consecutive clean shutdowns right in the middle of a sweep
             // (more than RESERVE_CLEAN_SEGS + RESERVE_DELETE_SEGS + RESERVE_PUT_SEGS).

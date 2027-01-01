@@ -375,6 +375,14 @@ impl Shard {
         current.is_some_and(|r| !matches!(r.phase, ReclaimPhase::Reading))
     }
 
+    /// A tick can reclaim a segment already under way or start another one.
+    pub(crate) fn cache_reclaim_can_act(&self) -> bool {
+        self.cache_reclaim_pending()
+            || (self.cstreams.reclaim.is_none()
+                && !self.cstreams.closed.is_empty()
+                && self.segs.ssd_free_counted() <= self.segs.low_water())
+    }
+
     /// The `Read` of `seg` in its use `seg_seq` is over. Ignored unless it is the
     /// one the current reclaim waits for. The walk itself runs in `tick`.
     pub(crate) fn cache_read_done(
@@ -3410,24 +3418,39 @@ mod reclaim_tests {
             rig.unchecked = false;
             rig.check();
 
-            // At RESERVE_PUT: refused, and nothing has changed.
-            let (before, lsn) = (trace(&rig), rig.next_lsn());
-            let id = rig.send(dput(b"late", b"v", 0));
-            assert_eq!(rig.take_replies(), [(id, Response::ErrFull)]);
-            assert_eq!(stats(&rig).full_ssd, 1);
-            rig.shard.stats.full_ssd = 0;
-            assert_eq!((trace(&rig), rig.next_lsn()), (before, lsn));
+            // At RESERVE_PUT with an eviction under way: the PUT waits (D-42),
+            // with no record and no LSN.
+            let lsn = rig.next_lsn();
+            let late = rig.send(dput(b"late", b"v", 0));
+            assert_eq!(rig.take_replies(), []);
+            assert_eq!((stats(&rig).full_ssd, stats(&rig).space_waits), (0, 1));
+            assert_eq!(rig.next_lsn(), lsn);
 
             // One segment reclaimed is enough.
             assert!(rig.step());
             assert!(is_free(&rig, evicted));
             assert_eq!(freed(&rig).0, 1);
             assert_eq!(rig.shard.segs.ssd_free(), rig.shard.segs.reserve_put() + 1);
-            assert_eq!(put(&mut rig, n), Response::Ok);
+            rig.settle();
+            assert_eq!(rig.take_replies(), [(late, Response::Ok)]);
+            assert_eq!(rig.req(dput(&n.to_le_bytes(), &value, 0)), Response::Ok);
             rig.settle();
             assert!(rig.shard.segs.ssd_free() > LOW + LOW_WATER_SLACK);
             assert_eq!(rig.req(dget(&0u32.to_le_bytes())), value_of(&value));
             assert_eq!(rig.req(dget(&n.to_le_bytes())), value_of(&value));
+        }
+
+        #[test]
+        fn a_put_waits_for_a_closed_cache_segment_to_be_evicted() {
+            let mut rig = cold_rig(&[(b"cached", b"value", 0)]);
+            let reserve = rig.shard.segs.reserve_put();
+            leave_free(&mut rig, reserve);
+            let put = rig.send(dput(b"durable", b"value", 0));
+            assert!(rig.take_replies().is_empty());
+            rig.settle();
+            assert_eq!(freed(&rig), (1, 0, 0));
+            assert_eq!(rig.take_replies(), [(put, Response::Ok)]);
+            assert_eq!(rig.req(cget(b"cached")), Response::NotFound);
         }
 
         // Acceptance 6.
