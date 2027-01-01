@@ -1270,7 +1270,7 @@ impl Shard {
                 return;
             }
             Some(Boot::Superblock { sb, .. }) => self.sb = Some(sb),
-            _ => {}
+            _ => return self.fail("a superblock synced that no opening wrote", out),
         }
         self.ckpt.last_ns = now.mono_ns;
         self.stats.recover_total_us = micros(self.opened_ns, now);
