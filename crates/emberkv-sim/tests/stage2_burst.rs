@@ -64,7 +64,9 @@ struct Drive {
 }
 
 impl Drive {
-    fn new(seed: u64) -> Drive {
+    /// `counts`: how many keys a seed may draw. `lossless`: the model takes a
+    /// lost cache record for a violation (D-43).
+    fn new(seed: u64, counts: [u64; 4], lossless: bool) -> Drive {
         let sc = scenario("cache-ram").expect("cache-ram exists");
         let cfg = sc.shard_config().expect("a shard scenario");
         let ram_segs = u64::from(cfg.ram_segs);
@@ -77,8 +79,8 @@ impl Drive {
         assert_eq!(shard.phase(), Phase::Ready);
         assert!(out.is_empty());
         let mut rng = Rng::new(seed);
-        // A few hundred to a few thousand keys, with the tag collision table in them.
-        let n = [300, 700, 1_500, 3_000][rng.below(4) as usize];
+        // With the tag collision table in them.
+        let n = counts[rng.below(4) as usize];
         let mut keys: Vec<Vec<u8>> = (0..n).map(|i| format!("key-{i:04}").into_bytes()).collect();
         for set in &COLLIDE_KEYS[usize::from(Class::Cache.code())] {
             keys.extend(set.iter().map(|k| k.as_bytes().to_vec()));
@@ -86,7 +88,13 @@ impl Drive {
         Drive {
             shard,
             disk: SimDisk::new(sc.disk_bytes),
-            checker: Checker::new(Model::new(ModelConfig::default()), sc.check_every),
+            checker: Checker::new(
+                Model::new(ModelConfig {
+                    cache_lossless: lossless,
+                    ..ModelConfig::default()
+                }),
+                sc.check_every,
+            ),
             now,
             next_req: 0,
             next_seq: 1,
@@ -204,8 +212,17 @@ fn burst_len(rng: &mut Rng) -> u32 {
     }
 }
 
+/// Key counts whose live data is larger than the RAM, so that eviction drops
+/// records by sections 8.3 and 8.4.
+const OVER_RAM: [u64; 4] = [3_000, 4_000, 5_000, 6_000];
+/// Key counts whose live data, at most 8 KiB a key, fits in the RAM (D-43).
+const UNDER_RAM: [u64; 4] = [100, 300, 600, 900];
+
 fn run_seed(seed: u64) -> Seen {
-    let mut d = Drive::new(seed);
+    drive(Drive::new(seed, OVER_RAM, false), seed)
+}
+
+fn drive(mut d: Drive, seed: u64) -> Seen {
     let mut seen = Seen::default();
     for burst in 0..BURSTS {
         let len = burst_len(&mut d.rng);
@@ -287,4 +304,16 @@ fn bursts_of_puts_run_the_emergency_eviction() {
     assert!(total.forced_bursts >= 10, "{total:?}");
     assert!(total.emergency_records > 1_000, "{total:?}");
     assert!(total.checks >= 60, "{total:?}");
+}
+
+// D-43: with live data that fits, bursts without a tick make room by compaction
+// inside `handle`, and no record is lost: a GET that misses one is a violation.
+#[test]
+fn bursts_of_puts_over_data_that_fits_lose_nothing() {
+    for seed in 0..SEEDS {
+        let d = Drive::new(seed, UNDER_RAM, true);
+        let s = drive(d, seed);
+        assert_eq!(s.err_full, 0, "seed {seed}: {s:?}");
+        assert!(s.forced_bursts > 0, "seed {seed}: {s:?}");
+    }
 }

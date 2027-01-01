@@ -47,7 +47,7 @@ use crate::dstream::COPY_STREAMS;
 use crate::index::Probe;
 use crate::io::IoPurpose;
 use crate::ops::{key_hash_of, Pending, Verify, WriteDur};
-use crate::record::{decode, decode_seg_header, encoded_len, RecordCrc, RecordRef};
+use crate::record::{decode, decode_seg_header, encoded_len, record_len, RecordCrc, RecordRef};
 use crate::segtab::{cold_range, decode_cold, ssd_offset, SegMeta, SegState, SegTab};
 use crate::shard::Shard;
 use crate::superblock::decode_superblock_at;
@@ -983,7 +983,54 @@ fn check_slots(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), S
         }
     }
     originals.find(shard, disk)?;
-    check_cache_rec_live(shard, &live)
+    check_cache_rec_live(shard, &live)?;
+    check_ram_live_bytes(shard)
+}
+
+/// INV-7 for bytes (D-43): in a RAM-only shard `live_bytes` of each segment is
+/// the sum of the lengths of the records slots point at, and the total of the
+/// shard is the sum over the segments.
+fn check_ram_live_bytes(shard: &Shard) -> Result<(), String> {
+    if !shard.cfg.ram_only {
+        if shard.segs.ram_live_bytes() != 0 {
+            return Err(format!(
+                "INV-7: non-RAM-only shard has ram_live_bytes {}",
+                shard.segs.ram_live_bytes()
+            ));
+        }
+        return Ok(());
+    }
+    let mut sums: BTreeMap<SegId, u64> = BTreeMap::new();
+    let mut addrs = Vec::new();
+    shard.index.for_each_slot(|_, s| addrs.push(s.addr()));
+    for addr in addrs {
+        // The header field alone: a damaged value is the other checks' affair.
+        let len = shard
+            .segs
+            .meta(addr.seg())
+            .and_then(|m| m.image.as_ref())
+            .and_then(|i| record_len(i.bytes().get(addr.offset() as usize..)?));
+        *sums.entry(addr.seg()).or_default() += u64::from(len.unwrap_or(0));
+    }
+    let mut total = 0;
+    for seg in shard.segs.ram_ids_in_use() {
+        let kept = shard.segs.meta(seg).map_or(0, |m| u64::from(m.live_bytes));
+        let sum = sums.get(&seg).copied().unwrap_or(0);
+        if kept != sum {
+            return Err(format!(
+                "INV-7: RAM segment {:#x} has live_bytes {kept} and its records take {sum}",
+                seg.0
+            ));
+        }
+        total += kept;
+    }
+    if total != shard.segs.ram_live_bytes() {
+        return Err(format!(
+            "INV-7: ram_live_bytes is {}, the segments hold {total}",
+            shard.segs.ram_live_bytes()
+        ));
+    }
+    Ok(())
 }
 
 /// INV-7: `rec_live` of each cache segment in use equals the slots that point into it.
@@ -1536,7 +1583,13 @@ mod tests {
         // Once the segment says it holds the record, the slot is fine.
         let len = encoded_len(5, 1, false);
         rig.shard.segs.meta_mut(seg).expect("segment").fill = fill + len;
+        rig.shard.segs.raise_live_bytes(addr);
         assert_eq!(both(&rig), (Ok(()), Ok(())));
+        // D-43: a wrong live byte count is reported.
+        rig.shard.segs.raise_live_bytes(addr);
+        let (f, q) = both(&rig);
+        starts_with(&f, "INV-7");
+        starts_with(&q, "INV-7");
     }
 
     // Acceptance 6: a second slot for one key.

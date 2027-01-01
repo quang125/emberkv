@@ -20,7 +20,7 @@ use crate::commit::D0Record;
 use crate::consts::{GHOST_SLOTS, KEY_MAX, KEY_MIN, REC_ALIGN, SEG_SIZE, VAL_MAX};
 use crate::index::{IndexFull, Probe};
 use crate::io::IoPurpose;
-use crate::ram::{OwnedRec, HOT_ENTRY_FREQ, HOT_ENTRY_NEW_FREQ};
+use crate::ram::{Area, OwnedRec, HOT_ENTRY_FREQ, HOT_ENTRY_NEW_FREQ};
 use crate::record::{encoded_len, RecordRef, RecordSpec};
 use crate::segtab::{cold_range, decode_cold, SegState, SegTab};
 use crate::shard::Shard;
@@ -933,7 +933,14 @@ impl Shard {
         // Step 1, the space. No room: emergency eviction (section 8.1) frees a
         // segment, but it changes the shard, so for now only the segment it
         // would free is found, read only. None: the write is refused.
+        let mut ram_eviction = None;
         let urgent = if self.has_room(len) {
+            None
+        } else if self.cfg.ram_only {
+            let Some(plan) = self.plan_ram_eviction(now) else {
+                return Response::ErrFull;
+            };
+            ram_eviction = Some(plan);
             None
         } else {
             match self.urgent_victim() {
@@ -956,6 +963,9 @@ impl Shard {
         let held = placeholder();
         if !overwrite && self.index.insert(probe, held, 0, 0).is_err() {
             return Response::ErrFull;
+        }
+        if let Some(plan) = ram_eviction {
+            self.run_ram_eviction(plan, now, out);
         }
         if let Some(victim) = urgent {
             self.evict_urgent(victim, now, out);
@@ -1018,6 +1028,9 @@ impl Shard {
         // `replace` keeps the old read counter; section 8.2 sets it.
         self.index.set_freq(probe, addr, freq);
         self.raise_live(addr.seg());
+        if self.cfg.ram_only {
+            self.segs.raise_live_bytes(addr);
+        }
 
         self.stats.put_cache += 1;
         // Lengths are at most KEY_MAX + VAL_MAX, far below u64::MAX.
@@ -1613,6 +1626,9 @@ impl Shard {
     }
 
     fn debit_record(&mut self, addr: Addr, home: Option<Addr>) {
+        if self.cfg.ram_only {
+            self.debit_ram_bytes(addr);
+        }
         self.lower_live(addr.seg());
         if let Some(home) = home {
             self.lower_live(home.seg());
@@ -1697,7 +1713,7 @@ impl Shard {
 
     /// True when `append_new` finds room for a record of `len` bytes: it fits
     /// in the open `RAM_NEW` segment, or a RAM segment is free. Changes nothing.
-    fn has_room(&self, len: u32) -> bool {
+    pub(crate) fn has_room(&self, len: u32) -> bool {
         let fits_open = self
             .open_new
             .and_then(|seg| self.segs.meta(seg))
@@ -1708,7 +1724,9 @@ impl Shard {
                         .checked_add(len)
                         .is_some_and(|end| end <= SEG_SIZE)
             });
-        fits_open || self.segs.ram_free() > 0
+        // While eviction copies every live record, one free segment is kept
+        // for the copies (D-43).
+        fits_open || self.segs.ram_free() > u32::from(self.keeps_live())
     }
 
     /// Appends `spec` to the open `RAM_NEW` segment. When the record does not
@@ -1722,10 +1740,13 @@ impl Shard {
                 return Some(addr);
             }
         }
+        if self.segs.ram_free() <= u32::from(self.keeps_live()) {
+            return None;
+        }
         let fresh = self.segs.alloc_ram(Stream::RamNew, now)?;
         if let Some(full) = self.open_new.replace(fresh) {
             self.segs.seal(full);
-            self.new_area.push_back(full);
+            self.queue_ram(Area::New, full);
         }
         // A fresh segment holds any record within the limits.
         self.segs.append(fresh, spec)
@@ -2808,7 +2829,9 @@ mod tests {
     fn index_full_put_skips_the_emergency_eviction_and_leaves_no_trace() {
         let v = value(VAL_MAX, 5);
         let mut probe = tiny_index_rig();
+        probe.shard.evict.keep_off = true;
         let mut control = tiny_index_rig();
+        control.shard.evict.keep_off = true;
         fill_tiny_rig(&mut probe, b"k0", &v);
         fill_tiny_rig(&mut control, b"k0", &v);
         assert!(probe.shard.urgent_victim().is_some());
@@ -2836,6 +2859,7 @@ mod tests {
     fn overwrite_whose_old_record_the_emergency_eviction_drops_keeps_the_key() {
         let v = value(VAL_MAX, 6);
         let mut rig = tiny_index_rig();
+        rig.shard.evict.keep_off = true;
         fill_tiny_rig(&mut rig, b"k0", &v);
         let old = slot_of(&rig, b"k0").expect("slot");
         assert_eq!(old.freq(), 0);
@@ -4331,6 +4355,7 @@ mod cold_tests {
             seg: parked_seg,
             left: std::collections::BTreeSet::new(),
             swept: false,
+            compact: false,
         });
         // Release the lock with no tick in between.
         for _ in 0..2 {

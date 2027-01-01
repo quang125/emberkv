@@ -395,3 +395,15 @@ Consequence: results with a Zipf load that were measured before this change cann
 - **Cost:** The latency of a waiting command includes sweeps and a checkpoint, and so does that of a GET on its key. A store near its limit can answer more slowly than it refused before. A clean shutdown refuses what still waits.
 - **Stage 7 acceptance:** The reserve tests distinguish space that can be reclaimed from a store full of live data. Row e lets the checkpoint run if parked writes need space and the cleaner has no more work.
 - **Affects:** `architecture.md` sections 6.3, 7.2, 9.3, 9.5, 12.1, 13.3, 15, 18, 19; `invariants.md` INV-22; `formats.md` section 1; `stages/stage-7.md` T-7.4.
+
+## D-43: A RAM-only shard drops no live record while its live data fits
+
+- **Status:** DECIDED by the coordinator, for the human to confirm
+- **Date:** 2027-01-01
+- **Context:** A RAM-only store of 768 MiB with 100,000 keys of 1 KiB (107 MB of records) under a SET-only Zipf 0.99 load kept 74,447 keys. Overwrites fill the append-only segments with garbage; eviction then takes the head of the new region, which is almost all garbage, and drops its few live records with `freq = 0` (108,040 drops in 3 million PUTs). Redis and Valkey keep every key.
+- **Options:** (A) Decide by the live share of the victim segment alone: it also changes the decisions for data larger than RAM, whose head segments are often mostly garbage. (B) Decide by the live bytes in RAM against the budget. (C) B and copy in FIFO order: cold data at the head of a queue is copied again and again, and the copying per freed segment has no small bound.
+- **Choice:** B with the emptiest queued segment as victim (`architecture.md` section 8.6): live bytes at most `RAM_FIT_PCT` = 85 percent of `ram_segs - RAM_FIT_SPARE_SEGS` segments. One free segment is kept for the copies.
+- **Stores with an SSD:** unchanged. There the drop of a `freq = 0` record is the admission policy of the SSD, and the bytes live in RAM say nothing about how large the data is, because records leave RAM for the SSD.
+- **Data larger than RAM:** the live bytes in RAM are then above the limit and sections 8.3 and 8.4 apply as before. A workload whose overwrites or DELETEs keep the live bytes in RAM below the limit now holds more records where it held garbage.
+- **Cost:** A live-byte count and preallocated FIFO and heap entries per RAM segment, with nothing per key. Each change of a slot of a RAM-only shard reads the length field of the record header. Updating the rank of a queued segment takes logarithmic time. Under overwrites, copying: at most about `p / (1 - p)` bytes per byte freed for `p` = 0.85. Data above the limit but below the budget is still subject to eviction. Records with a TTL that has run out count as live until their segment is walked.
+- **Affects:** `architecture.md` section 8; `formats.md` section 1; `sim.md` section 8.

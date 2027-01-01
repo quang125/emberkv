@@ -447,7 +447,7 @@ How to count (INV-15):
 - Not counted in `ram_segs` and INV-15 (a fixed part outside the budget, at most one of each kind per shard): the buffer that builds a CKPT segment, the read buffer for cache segment reclamation, the cleaner's read buffer, the read buffer used at startup.
 - An SSD stream that opens a new segment needs both a free SSD segment (section 7.2) and a free RAM segment for the image, except the CKPT stream. Missing either one means it cannot be given a segment.
 
-Eviction:
+Eviction (a RAM-only shard whose live data fits follows section 8.6 for the choice of the segment and the handling of its records):
 
 - When the number of free RAM segments falls below `RAM_FREE_MIN`, eviction runs: take the head of the new region's queue if the new region exceeds its limit, otherwise take the head of the hot region's queue. If the queue chosen for eviction is empty, take the other queue.
 - If no destination space can be given in RAM, the record is handled as if it had `freq = 0`: a cache record is admitted to the SSD if it qualifies, otherwise it is dropped; a hot copy has its slot point back to `home`; a cold GET does not create a copy in RAM.
@@ -513,6 +513,23 @@ Counters for sections 8.3 and 8.4: removing a slot because of expiry increases `
 ### 8.5 The "recently dropped" filter
 
 An array of `GHOST_SLOTS` values of type `u32`. Position: `hm % GHOST_SLOTS`. Stored value: `(tag << 16) | (hs)`, and 0 means empty (if the computed value is 0, store 1). Overwrite on position collision. A hit is when the values are equal. The filter affects only performance, not correctness.
+
+### 8.6 A RAM-only shard whose live data fits (D-43)
+
+Overwrites and DELETEs leave garbage in the append-only segments, so free segments run short long before RAM is full of data. A RAM-only shard therefore counts, for each RAM segment, `live_bytes` (the sum of `total_len` of the records slots point at) and keeps their total. The live data **fits** when
+
+`ram_live_bytes * 100 <= (ram_segs - RAM_FIT_SPARE_SEGS - parked) * SEG_SIZE * RAM_FIT_PCT`
+
+While it fits:
+
+- Eviction takes, instead of the head of a queue (section 8.1), the segment with the fewest `live_bytes` of both queues, the oldest (`seg_seq`) of equals. RAM-only queues maintain this order in indexed heaps alongside their FIFO links. Their storage is allocated at shard open. A slot removal updates the rank of its queued segment, and taking a victim removes it from both orders.
+- The walk of that segment copies every live record that has not expired to the open `RAM_HOT` segment with its `freq` unchanged (a copy from the new region counts in `ram_to_hot`). An expired record has its slot removed. Nothing is written into the "recently dropped" filter. The rule is fixed when the walk starts and holds to the end of that segment (including any records parked on a held lock); a record for which no segment can be given is handled by sections 8.3 and 8.4.
+- One free RAM segment is kept for those copies: a PUT opens a new `RAM_NEW` segment only if more than one is free. The same holds while such a walk is half done or parked.
+
+Bounds: a tick visits at most `TICK_BUDGET` records as before. The emptiest queued segment holds at most about `RAM_FIT_PCT` percent of live bytes, so each walk frees at least about 15% of a segment and one free segment costs at most about 7 walked segments, 6 MiB of copies, in the worst case of evenly spread live data; in the usual case the emptiest segment is nearly all garbage.
+
+While it does not fit, eviction uses sections 8.1 to 8.5. Under RAM pressure it can close the open `RAM_HOT` destination of a fit-mode walk and take it before the queued segments. Its records follow the hot-region policy in section 8.4. This returns the space occupied by a partial compaction destination to the eviction cycle. A shard with an SSD never uses the fit rule: a record leaving RAM there goes to the SSD or is refused by the admission rules, whatever the room in RAM.
+A RAM-only PUT that needs urgent eviction first plans whole unblocked walks. It searches a bounded prefix of each queue in victim order and plans at most 16 walks. The read-only plan accounts for copied records in walk order, including the space left unused at the end of each hot segment. It must show that the free count after those walks suffices for both the PUT and any reserve still needed. If it cannot, the PUT returns `ERR_FULL` and leaves no trace. Allocation of a fresh `RAM_NEW` segment checks the reserve again.
 
 ## 9. The path of each operation
 

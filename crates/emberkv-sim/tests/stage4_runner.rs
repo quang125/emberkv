@@ -77,6 +77,12 @@ fn cold_read_is_not_the_default_scenario_any_more() {
 // stores that sweep: a sweep that waits only for locks asks for no `WakeAt`, so
 // fewer of a run's steps are wakes and more are requests.
 //
+// Taken again with D-43, which changes seeds 0 and 42 of `cache-ram`: their live data
+// fits in RAM for a part of the run, where eviction now drops no live record. The
+// stores with a file keep their digests.
+// Reclaiming the partial RAM_HOT destination under pressure changes the same
+// two seeds when they grow past the fit limit.
+//
 // BUG-7 adds `space_waits` to STATS. Omitting that line restores the earlier
 // digests except for the two 24-segment stores. D-42 triggers reclamation
 // earlier and parks writes at their reserve, changing the actions and the
@@ -87,9 +93,9 @@ fn the_older_scenarios_match_their_recorded_digests_and_put_counts() {
         ("durable-basic", 0, 0x6754_91d5, 7404, 6868),
         ("durable-basic", 1, 0xa8ad_d01a, 7862, 7504),
         ("durable-basic", 42, 0xd7fc_059c, 2818, 2661),
-        ("cache-ram", 0, 0x8d37_746a, 0, 0),
+        ("cache-ram", 0, 0xe509_c436, 0, 0),
         ("cache-ram", 1, 0xa060_cbc6, 0, 0),
-        ("cache-ram", 42, 0xc598_f1bc, 0, 0),
+        ("cache-ram", 42, 0x7a6e_6668, 0, 0),
     ];
     for (name, seed, digest, puts, after_reopen) in golden {
         let sc = scenario(name).expect("exists");

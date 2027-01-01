@@ -14,8 +14,8 @@ use crate::consts::{
     SEG_HDR, SEG_ID_BITS, SEG_SIZE,
 };
 use crate::record::{
-    decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordError,
-    RecordRef, RecordSpec, SegHeader,
+    decode, decode_seg_header, encode, encode_seg_header, encoded_len, record_len, RecordCrc,
+    RecordError, RecordRef, RecordSpec, SegHeader,
 };
 use crate::types::{Addr, Lsn, SegId, Stream, Time};
 
@@ -156,6 +156,9 @@ pub struct SegMeta {
     pub rec_total: u32,
     /// Estimate of the records still pointed to by a slot.
     pub rec_live: u32,
+    /// Bytes of the records slots point at. Kept for the RAM segments of a
+    /// RAM-only shard (D-43), 0 elsewhere.
+    pub live_bytes: u32,
     /// Latest expiry of the records; 0 if some record never expires (and while
     /// the segment holds no record).
     pub max_expire: u32,
@@ -186,6 +189,7 @@ impl SegMeta {
             durable: 0,
             rec_total: 0,
             rec_live: 0,
+            live_bytes: 0,
             max_expire: 0,
             seg_seq: 0,
             chain_seq: 0,
@@ -229,6 +233,8 @@ pub struct SegTab {
     /// RAM segments counted against `ram_segs` (INV-15): the entries of `ram`
     /// and the images of SSD segments, CKPT ones excepted.
     ram_used: u32,
+    /// Sum of `live_bytes` over the RAM segments.
+    ram_live_bytes: u64,
     /// Image buffers of freed segments, kept for reuse. Never more than
     /// `ram_free`, so the buffers held within the budget never exceed `ram_segs`.
     spare: Vec<AlignedBuf>,
@@ -271,6 +277,7 @@ impl SegTab {
             ram: (0..ram_segs).map(|_| None).collect(),
             ram_free_idx: (0..ram_segs).collect(),
             ram_used: 0,
+            ram_live_bytes: 0,
             spare: Vec::new(),
             durable_rec_total: 0,
             durable_rec_live: 0,
@@ -605,6 +612,48 @@ impl SegTab {
         self.change(seg, |m| m.rec_live = m.rec_live.saturating_sub(1));
     }
 
+    /// A slot now points at the record at `addr` of a RAM segment: its bytes
+    /// count as live.
+    pub(crate) fn raise_live_bytes(&mut self, addr: Addr) {
+        if !addr.seg().is_ram_only() {
+            return;
+        }
+        let len = self.header_len(addr);
+        if let Some(meta) = self.meta_mut(addr.seg()) {
+            let add = len.min(u32::MAX - meta.live_bytes);
+            meta.live_bytes += add;
+            self.ram_live_bytes += u64::from(add);
+        }
+    }
+
+    /// No slot points at the record at `addr` of a RAM segment any more.
+    pub(crate) fn lower_live_bytes(&mut self, addr: Addr) {
+        if !addr.seg().is_ram_only() {
+            return;
+        }
+        let len = self.header_len(addr);
+        if let Some(meta) = self.meta_mut(addr.seg()) {
+            // A length damaged in RAM must not take the sums below zero.
+            let sub = len.min(meta.live_bytes);
+            meta.live_bytes -= sub;
+            self.ram_live_bytes -= u64::from(sub);
+        }
+    }
+
+    /// Bytes of the records slots point at in the RAM segments (D-43).
+    pub fn ram_live_bytes(&self) -> u64 {
+        self.ram_live_bytes
+    }
+
+    /// `total_len` in the header of the record at `addr`, without the checks of
+    /// `read`: 0 when there is no image.
+    fn header_len(&self, addr: Addr) -> u32 {
+        self.meta(addr.seg())
+            .and_then(|m| m.image.as_ref())
+            .and_then(|image| record_len(image.bytes().get(addr.offset() as usize..)?))
+            .unwrap_or(0)
+    }
+
     /// Sets `rec_live` of `seg` to what a recount of the slots found.
     pub(crate) fn set_live(&mut self, seg: SegId, rec_live: u32) {
         self.change(seg, |m| m.rec_live = rec_live);
@@ -918,6 +967,7 @@ impl SegTab {
             durable: 0,
             rec_total: 0,
             rec_live: 0,
+            live_bytes: 0,
             max_expire: 0,
             seg_seq,
             chain_seq: chain.chain_seq,
@@ -938,6 +988,15 @@ impl SegTab {
         let Some(meta) = self.ram[idx].take() else {
             return;
         };
+        debug_assert!(
+            self.ram_live_bytes >= u64::from(meta.live_bytes),
+            "ram_live_bytes {} below segment live_bytes {}",
+            self.ram_live_bytes,
+            meta.live_bytes
+        );
+        self.ram_live_bytes = self
+            .ram_live_bytes
+            .saturating_sub(u64::from(meta.live_bytes));
         // idx < ram.len() == ram_segs, which is a u32.
         self.ram_free_idx.insert(idx as u32);
         self.ram_used -= 1;
@@ -1329,36 +1388,232 @@ mod restore_tests {
     }
 }
 
-/// Queue of sealed segment ids, first in, first out.
+/// A compaction candidate, ordered by live bytes and then by age.
+pub(crate) type RamRank = (u32, u64, SegId);
+
+/// Queue of sealed segment ids, first in, first out. RAM-only shards also
+/// need to take segments out of order. Their queue uses indexed links and
+/// an indexed min-heap, both sized at shard open.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Fifo {
     q: VecDeque<SegId>,
+    ram: Option<RamQueue>,
+}
+
+const NO_HEAP_INDEX: usize = usize::MAX;
+
+#[derive(Debug, Clone, PartialEq)]
+struct RamLink {
+    prev: Option<SegId>,
+    next: Option<SegId>,
+    heap_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RamQueue {
+    links: Vec<RamLink>,
+    head: Option<SegId>,
+    tail: Option<SegId>,
+    heap: Vec<RamRank>,
+}
+
+impl RamQueue {
+    fn index(seg: SegId) -> usize {
+        (seg.0 - RAM_SEG_BASE) as usize
+    }
+
+    fn swap(&mut self, a: usize, b: usize) {
+        self.heap.swap(a, b);
+        self.links[Self::index(self.heap[a].2)].heap_index = a;
+        self.links[Self::index(self.heap[b].2)].heap_index = b;
+    }
+
+    fn sift(&mut self, mut i: usize) {
+        if i > 0 && self.heap[i] < self.heap[(i - 1) / 2] {
+            while i > 0 {
+                let parent = (i - 1) / 2;
+                if self.heap[parent] <= self.heap[i] {
+                    break;
+                }
+                self.swap(i, parent);
+                i = parent;
+            }
+            return;
+        }
+        while 2 * i + 1 < self.heap.len() {
+            let left = 2 * i + 1;
+            let right = left + 1;
+            let child = if right < self.heap.len() && self.heap[right] < self.heap[left] {
+                right
+            } else {
+                left
+            };
+            if self.heap[i] <= self.heap[child] {
+                break;
+            }
+            self.swap(i, child);
+            i = child;
+        }
+    }
+
+    fn push(&mut self, rank: RamRank) {
+        let seg = rank.2;
+        let i = Self::index(seg);
+        assert_eq!(self.links[i].heap_index, NO_HEAP_INDEX);
+        self.links[i] = RamLink {
+            prev: self.tail,
+            next: None,
+            heap_index: self.heap.len(),
+        };
+        if let Some(tail) = self.tail.replace(seg) {
+            self.links[Self::index(tail)].next = Some(seg);
+        } else {
+            self.head = Some(seg);
+        }
+        self.heap.push(rank);
+        self.sift(self.heap.len() - 1);
+    }
+
+    fn remove(&mut self, seg: SegId) {
+        let link = &mut self.links[Self::index(seg)];
+        let i = std::mem::replace(&mut link.heap_index, NO_HEAP_INDEX);
+        if i == NO_HEAP_INDEX {
+            return;
+        }
+        let (prev, next) = (link.prev.take(), link.next.take());
+        if let Some(prev) = prev {
+            self.links[Self::index(prev)].next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(next) = next {
+            self.links[Self::index(next)].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.heap.swap_remove(i);
+        if i < self.heap.len() {
+            self.links[Self::index(self.heap[i].2)].heap_index = i;
+            self.sift(i);
+        }
+    }
 }
 
 impl Fifo {
     pub fn new() -> Fifo {
-        Fifo { q: VecDeque::new() }
+        Fifo::default()
+    }
+
+    pub(crate) fn for_ram(ram_segs: u32) -> Fifo {
+        Fifo {
+            q: VecDeque::new(),
+            ram: Some(RamQueue {
+                links: vec![
+                    RamLink {
+                        prev: None,
+                        next: None,
+                        heap_index: NO_HEAP_INDEX
+                    };
+                    ram_segs as usize
+                ],
+                head: None,
+                tail: None,
+                heap: Vec::with_capacity(ram_segs as usize),
+            }),
+        }
     }
 
     pub fn push_back(&mut self, seg: SegId) {
+        // In tests the plain queue can also inject inconsistent entries.
+        debug_assert!(cfg!(test) || self.ram.is_none());
         self.q.push_back(seg);
     }
 
+    pub(crate) fn push_ranked(&mut self, rank: RamRank) {
+        if let Some(ram) = &mut self.ram {
+            ram.push(rank);
+        } else {
+            self.push_back(rank.2);
+        }
+    }
+
+    pub(crate) fn update_rank(&mut self, seg: SegId, live_bytes: u32) {
+        if let Some(ram) = &mut self.ram {
+            let i = ram.links[RamQueue::index(seg)].heap_index;
+            if i != NO_HEAP_INDEX {
+                ram.heap[i].0 = live_bytes;
+                ram.sift(i);
+            }
+        }
+    }
+
+    /// At most N ranks in ascending order. The frontier starts at the root
+    /// and gains at most one entry per visited node.
+    pub(crate) fn ranked<const N: usize>(&self) -> impl Iterator<Item = RamRank> + '_ {
+        let heap = self.ram.as_ref().map_or(&[][..], |ram| ram.heap.as_slice());
+        let mut frontier = [0; N];
+        let mut len = usize::from(!heap.is_empty() && N > 0);
+        std::iter::from_fn(move || {
+            let pos = (0..len).min_by_key(|&i| heap[frontier[i]])?;
+            let node = frontier[pos];
+            len -= 1;
+            frontier[pos] = frontier[len];
+            for child in [2 * node + 1, 2 * node + 2] {
+                if child < heap.len() && len < N {
+                    frontier[len] = child;
+                    len += 1;
+                }
+            }
+            Some(heap[node])
+        })
+        .take(N)
+    }
+
     pub fn pop_front(&mut self) -> Option<SegId> {
+        if let Some(ram) = &mut self.ram {
+            if let Some(seg) = ram.head {
+                ram.remove(seg);
+                return Some(seg);
+            }
+        }
         self.q.pop_front()
     }
 
     pub fn len(&self) -> usize {
-        self.q.len()
+        self.q.len() + self.ram.as_ref().map_or(0, |ram| ram.heap.len())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.q.is_empty()
+        self.len() == 0
     }
 
     /// The queued ids, oldest first.
     pub fn ids(&self) -> Vec<SegId> {
-        self.q.iter().copied().collect()
+        self.iter().collect()
+    }
+
+    /// Iterates over the queued ids, oldest first, without allocating.
+    pub fn iter(&self) -> impl Iterator<Item = SegId> + '_ {
+        self.ram
+            .iter()
+            .flat_map(|ram| {
+                std::iter::successors(ram.head, |&seg| ram.links[RamQueue::index(seg)].next)
+            })
+            .chain(self.q.iter().copied())
+    }
+
+    /// Removes `seg` from the queue, keeping the order of the rest.
+    pub fn remove(&mut self, seg: SegId) {
+        if let Some(ram) = &mut self.ram {
+            if seg.is_ram_only() {
+                ram.remove(seg);
+            }
+        }
+        if self.q.front() == Some(&seg) && !cfg!(test) {
+            self.q.pop_front();
+        } else if self.ram.is_none() || cfg!(test) {
+            self.q.retain(|&s| s != seg);
+        }
     }
 }
 
@@ -2852,5 +3107,39 @@ mod tests {
         assert_eq!(t.ram_used(), 0);
         assert!(t.drop_image(ckpt));
         assert_eq!(t.ram_used(), 0, "a CKPT image is outside the budget");
+    }
+
+    // D-43: live_bytes ignores SSD segments and clamps a corrupt header length.
+    #[test]
+    fn live_bytes_ignores_ssd_and_clamps_corrupt_header() {
+        let mut t = SegTab::new(4, 40, 9);
+        let ssd = t.alloc_ssd(Stream::C(0), at(1)).expect("ssd");
+        let ssd_addr = t.append(ssd, &spec_of_len(&[1u8; 100])).expect("append");
+        t.raise_live_bytes(ssd_addr);
+        assert_eq!(t.ram_live_bytes(), 0);
+        assert_eq!(t.meta(ssd).expect("in use").live_bytes, 0);
+        t.lower_live_bytes(ssd_addr);
+        assert_eq!(t.ram_live_bytes(), 0);
+
+        let r = t.alloc_ram(Stream::RamNew, at(1)).expect("ram");
+        let addr = t.append(r, &spec_of_len(&[2u8; 100])).expect("append");
+        let want = encoded_len(1, 100, false);
+        t.raise_live_bytes(addr);
+        assert_eq!(t.meta(r).expect("in use").live_bytes, want);
+        assert_eq!(t.ram_live_bytes(), u64::from(want));
+
+        if let Some(SegImage::Mutable(buf)) = t.meta_mut(r).and_then(|m| m.image.as_mut()) {
+            let off = addr.offset() as usize + HEAD_TOTAL_LEN;
+            buf.as_mut_slice()[off..off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        t.lower_live_bytes(addr);
+        assert_eq!(t.meta(r).expect("in use").live_bytes, 0);
+        assert_eq!(t.ram_live_bytes(), 0);
+
+        t.raise_live_bytes(addr);
+        assert_eq!(t.meta(r).expect("in use").live_bytes, u32::MAX);
+        assert_eq!(t.ram_live_bytes(), u64::from(u32::MAX));
+        t.free_ram(r);
+        assert_eq!(t.ram_live_bytes(), 0);
     }
 }

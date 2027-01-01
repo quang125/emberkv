@@ -147,6 +147,12 @@ pub fn encoded_len(key_len: usize, val_len: usize, hot_copy: bool) -> u32 {
         .unwrap_or(ENCODED_LEN_SATURATED)
 }
 
+/// The `total_len` field of the record that starts at `bytes`, unchecked.
+pub fn record_len(bytes: &[u8]) -> Option<u32> {
+    let field = bytes.get(REC_TOTAL_LEN..REC_TOTAL_LEN + 4)?;
+    Some(u32::from_le_bytes(field.try_into().ok()?))
+}
+
 /// Encode `spec` at the start of `out` as a record of the store of `crc`; return
 /// `total_len`. Padding is zero and
 /// bytes of `out` past `total_len` are left alone.

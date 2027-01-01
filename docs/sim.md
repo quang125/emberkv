@@ -337,6 +337,7 @@ Each scenario is a named set of parameters, declared in `crates/emberkv-sim/src/
 | `ckpt` | `ram_segs = 32`. Frequent checkpoints, crashes in the middle of a checkpoint, clean shutdowns. Index of 16 pages or more (`nbuckets` of 1024 or more), `ckpt_pages_per_tick = 1`, RAM smaller than the data, slow reads, cache streams on SSD enabled with remaining lifetime from 600 seconds, a workload with DELETE and re-PUT on the cache class, bit flips and read errors (also while `Booting`) | 6 |
 | `cleaner` | 64 SSD segments, `ram_segs = 32`, SSD nearly full, RAM smaller than the data, slow reads, bit flips and read errors, continuous sweeping, crashes in the middle of a sweep, forced crash right before a sweep pass | 7 |
 | `all` | Everything at once; `ram_segs` not below `RAM_SEGS_MIN_SSD` | 7 |
+| `keep-live` | `cache-ram` with at most 1,024 keys, mostly overwrites and `batch_max = 1536`, so the live data always fits in RAM (D-43): a GET that loses a cache record is a violation | D-43 |
 
 The full parameters of each scenario are in the task that creates it in the stage spec.
 

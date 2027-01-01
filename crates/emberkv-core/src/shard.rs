@@ -168,6 +168,14 @@ impl Shard {
                 SegTab::new(cfg.ram_segs, 0, 0),
             ),
         };
+        let area = || {
+            if cfg.ram_only && phase == Phase::Ready {
+                Fifo::for_ram(cfg.ram_segs)
+            } else {
+                Fifo::new()
+            }
+        };
+        let (new_area, hot_area) = (area(), area());
         let mut shard = Shard {
             cfg,
             phase,
@@ -179,9 +187,9 @@ impl Shard {
             index,
             segs,
             open_new: None,
-            new_area: Fifo::new(),
+            new_area,
             open_hot: None,
-            hot_area: Fifo::new(),
+            hot_area,
             evict: Evictor::new(),
             locks: KeyLocks::new(),
             ops: OpTable::new(),

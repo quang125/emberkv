@@ -48,6 +48,9 @@ pub struct ModelConfig {
     /// The scenario injects read faults. No rule depends on it: `ERR_CORRUPT`
     /// is always a violation (`docs/sim.md` section 6.7).
     pub read_faults: bool,
+    /// The live data fits in RAM (`keep-live`, D-43): a cache NOT_FOUND needs
+    /// a reason, as a durable one does.
+    pub cache_lossless: bool,
 }
 
 /// A broken rule: the invariant id (for example `"INV-3"`) and what was seen.
@@ -781,7 +784,7 @@ impl Model {
             Response::Value(v) => v,
             _ => {
                 // NOT_FOUND. The cache class may lose any record: always allowed.
-                let cache = class == Class::Cache;
+                let cache = class == Class::Cache && !self.cfg.cache_lossless;
                 if cache && !rule.cache_not_found_settles {
                     return Ok(());
                 }
@@ -1474,7 +1477,10 @@ mod tests {
             ];
             for op in ops {
                 for (phase, bad) in [(Phase::Ready, false), (Phase::Booting, true)] {
-                    let mut s = Sim::with(ModelConfig { read_faults });
+                    let mut s = Sim::with(ModelConfig {
+                        read_faults,
+                        ..ModelConfig::default()
+                    });
                     let r = s.send_full(op.clone(), T, phase, bad);
                     assert_eq!(inv(s.reply(r, Response::ErrCorrupt)), "INV-23", "{op:?}");
                 }

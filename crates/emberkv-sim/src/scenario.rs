@@ -335,6 +335,12 @@ pub struct Scenario {
 }
 
 impl Scenario {
+    /// True for `keep-live`, whose live data always fits in RAM, so that a
+    /// cache record may not get lost (D-43).
+    pub fn cache_is_lossless(&self) -> bool {
+        self.name == KEEP_LIVE
+    }
+
     /// True when a `Read` of the machine can fail (`read_flip` or `read_err`).
     pub fn injects_read_faults(&self) -> bool {
         self.read_flip.num > 0 || self.read_err.num > 0
@@ -728,6 +734,32 @@ fn cache_ram() -> Scenario {
         ckpt: None,
         sweep: None,
         vary: false,
+    }
+}
+
+/// Name of the scenario of `keep_live`.
+const KEEP_LIVE: &str = "keep-live";
+/// Most keys of `keep-live`, collision table included: at most 8 KiB each, so
+/// at worst some 8 MiB live, and 5 MiB on average, of 16 MiB of RAM.
+const KEEP_LIVE_KEYS_MAX: u32 = 1024;
+
+/// `cache-ram` with few keys and mostly overwrites (D-43): the RAM turns over
+/// several times on garbage while the live data fits, so no record may get
+/// lost.
+fn keep_live() -> Scenario {
+    Scenario {
+        name: KEEP_LIVE,
+        keys_min: KEEP_LIVE_KEYS_MAX / 2 - COLLIDE_KEYS_PER_CLASS,
+        keys_per_class: KEEP_LIVE_KEYS_MAX - COLLIDE_KEYS_PER_CLASS,
+        get_pct: 35,
+        put_pct: 58,
+        delete_pct: 5,
+        hot: None,
+        // Batches without a tick, so that a PUT also finds no room and
+        // compacts inside `handle`.
+        batch_max: 1536,
+        close_conn: Chance { num: 1, den: 2000 },
+        ..cache_ram()
     }
 }
 
@@ -1243,6 +1275,7 @@ const SCENARIOS: &[fn() -> Scenario] = &[
     ckpt,
     cleaner,
     all,
+    keep_live,
 ];
 
 /// The scenario called `name`, if there is one.
@@ -1288,6 +1321,7 @@ mod tests {
                 "ckpt",
                 "cleaner",
                 "all",
+                "keep-live",
             ]
         );
     }
@@ -1541,6 +1575,7 @@ mod tests {
                 "ckpt",
                 "cleaner",
                 "all",
+                "keep-live",
             ]
             .contains(&name)
             {
@@ -1633,7 +1668,7 @@ mod tests {
         assert!(s.checks_durable_puts());
         // All older scenarios keep single-event stepping.
         for name in scenario_names() {
-            if !["burst", "burst-fast"].contains(&name) {
+            if !["burst", "burst-fast", "keep-live"].contains(&name) {
                 assert_eq!(scenario(name).expect("exists").batch_max, 1, "{name}");
             }
         }
