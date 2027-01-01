@@ -1291,8 +1291,8 @@ fn hunt_damaged_valid_crc_absurd_fields_generator() {
 
 /// BUG-H1 (BLOCKER): `Shard::candidate` (`ops.rs:647`) and `Shard::judge_read` (`ops.rs:749`)
 /// do not check `rec.tombstone`. If a durable checkpoint slot points to a real durable DELETE
-/// tombstone record in D0, opening succeeds and `GET` returns `Response::Value(b"")` — a value
-/// that was NEVER written for that key — and a second cold GET promotes it into a non-tombstone
+/// tombstone record in D0, opening succeeds and `GET` returns `Response::Value(b"")` - a value
+/// that was NEVER written for that key - and a second cold GET promotes it into a non-tombstone
 /// `RAM_HOT` record.
 #[test]
 fn bug_h1_durable_slot_to_tombstone_serves_phantom_empty_value() {
