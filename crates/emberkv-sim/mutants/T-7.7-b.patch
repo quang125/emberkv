@@ -8,7 +8,7 @@ index da14798..22c5d80 100644
 @@ -442,7 +442,11 @@ impl Shard {
                          && a.d0_first_seg == b.d0_first_seg
                  });
-                 match pick_superblock(a, b) {
+                 match pick_superblock_in_place(a, b) {
 -                    Some(sb) => self.start_replay(sb, both_copies_valid, now, out),
 +                    Some(mut sb) => {
 +                        // Puts the next superblock over the copy just taken.

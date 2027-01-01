@@ -342,7 +342,11 @@ fn crash_in_each_drain_step_keeps_acknowledged_data_and_drops_cache() {
 #[test]
 fn one_bad_copy_forces_crash_recovery_even_without_a_new_durable_record() {
     let stopped = stop(populated());
-    let clean = stopped.read(superblock_offset(chosen(&stopped).sb_seq), SB_SIZE as u32);
+    // The first of the two clean copies: the one that stands in the other place.
+    let clean = stopped.read(
+        superblock_offset(chosen(&stopped).sb_seq - 1),
+        SB_SIZE as u32,
+    );
     let mut h = open(stopped);
     put_ok(&mut h, Class::Cache, b"later", b"cache only", 0);
     let dirty = chosen(&h.disk);
@@ -381,7 +385,7 @@ fn fallback_to_clean_copy_replays_newer_durable_writes_in_either_segment() {
             let saved = h.disk.read(at, SB_SIZE as u32);
             let disk = stop(h);
             let clean = chosen(&disk);
-            let clean_bytes = disk.read(superblock_offset(clean.sb_seq), SB_SIZE as u32);
+            let clean_bytes = disk.read(superblock_offset(clean.sb_seq - 1), SB_SIZE as u32);
             let mut h = open(disk);
             assert_eq!(superblock_offset(chosen(&h.disk).sb_seq), at);
 
@@ -403,7 +407,11 @@ fn fallback_to_clean_copy_replays_newer_durable_writes_in_either_segment() {
             // The other copy keeps the clean superblock.
             disk.poke(superblock_offset(clean.sb_seq - 1), &clean_bytes);
             disk.poke(at, if valid_older { &saved } else { &zero });
-            assert_eq!(chosen(&disk), clean);
+            let first = Superblock {
+                sb_seq: clean.sb_seq - 1,
+                ..clean.clone()
+            };
+            assert_eq!(chosen(&disk), first);
             let mut h = open(disk);
             assert_eq!(h.machine.shard.stats().recover_replayed, 2);
             assert!(
@@ -624,12 +632,12 @@ fn expired_cache_is_hidden_and_reclaimed_only_after_ready() {
 fn review_foreign_copy_cannot_confirm_clean() {
     let stopped = stop(populated());
     let clean = chosen(&stopped);
-    let clean_bytes = stopped.read(superblock_offset(clean.sb_seq), SB_SIZE as u32);
+    let clean_bytes = stopped.read(superblock_offset(clean.sb_seq - 1), SB_SIZE as u32);
     let mut h = open(stopped);
     put_ok(&mut h, Class::Cache, b"second", b"run", 0);
     let mut other = chosen(&h.disk);
     let at = superblock_offset(other.sb_seq);
-    other.sb_seq = clean.sb_seq - 1;
+    other.sb_seq = clean.sb_seq - 2;
     other.epoch -= 1;
     other.store_id[0] ^= 1;
     let mut bytes = [0; SB_SIZE as usize];
