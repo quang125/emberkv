@@ -5,7 +5,10 @@ use emberkv_buf::AlignedBuf;
 use emberkv_hash::crc32c;
 
 use crate::api::{Action, IoBuf, IoId};
-use crate::consts::{BLOCK, MAX_SSD_SEGS, NONE_U32, SB_SIZE, SEG_SIZE};
+use crate::consts::{
+    BLOCK, KEY_MIN, MAX_SSD_SEGS, NONE_U32, REC_ALIGN, REC_HDR, SB_SIZE, SEG_HDR, SEG_SIZE,
+    SLOTS_PER_BUCKET,
+};
 use crate::record::RecordError;
 use crate::types::{Lsn, SegId, Time};
 
@@ -165,6 +168,18 @@ pub fn decode_superblock(buf: &[u8]) -> Result<Superblock, RecordError> {
     })
 }
 
+/// Decode the superblock at `offset` (`0` for copy A, `SB_SIZE` for copy B) and
+/// verify its slot parity (`docs/formats.md` section 8.1: `sb_seq >= 1`, odd at
+/// copy A, even at copy B). A copy in the wrong place or with `sb_seq == 0` is
+/// `BadLimits`.
+pub fn decode_superblock_at(buf: &[u8], offset: u64) -> Result<Superblock, RecordError> {
+    let sb = decode_superblock(buf)?;
+    if sb.sb_seq == 0 || superblock_offset(sb.sb_seq) != offset {
+        return Err(RecordError::BadLimits);
+    }
+    Ok(sb)
+}
+
 /// The valid superblock with the highest `sb_seq` among the two copies; `None`
 /// when neither is valid.
 pub fn pick_superblock(a: &[u8], b: &[u8]) -> Option<Superblock> {
@@ -172,6 +187,44 @@ pub fn pick_superblock(a: &[u8], b: &[u8]) -> Option<Superblock> {
         (Some(a), Some(b)) => Some(if b.sb_seq > a.sb_seq { b } else { a }),
         (a, b) => a.or(b),
     }
+}
+
+/// Like [`pick_superblock`], but also requires each copy to be in its own slot
+/// (odd `sb_seq >= 1` at copy A / offset 0, even `sb_seq >= 2` at copy B /
+/// `SB_SIZE`). A copy in the wrong place is treated as invalid (`docs/formats.md`
+/// section 8.1).
+pub fn pick_superblock_in_place(a: &[u8], b: &[u8]) -> Option<Superblock> {
+    match (
+        decode_superblock_at(a, 0).ok(),
+        decode_superblock_at(b, SB_SIZE).ok(),
+    ) {
+        (Some(a), Some(b)) => Some(if b.sb_seq > a.sb_seq { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Upper bound on `nbuckets` derived purely from the file size (`ssd_segs`).
+///
+/// Reasoning:
+/// - Each SSD segment has `SEG_SIZE - SEG_HDR` = 1,048,512 bytes of record
+///   space (`docs/formats.md` sections 1 and 7.1).
+/// - The smallest valid record is `REC_MIN` = `round_up_8(REC_HDR + KEY_MIN)`
+///   = 40 bytes (`docs/formats.md` section 6), so one segment holds at most
+///   `(SEG_SIZE - SEG_HDR) / REC_MIN` = 26,212 records.
+/// - All `ssd_segs` segments together hold at most `ssd_segs * 26,212`
+///   records. Since the main index table is sized at
+///   `nbuckets = ceil(max_keys / SLOTS_PER_BUCKET)` with `SLOTS_PER_BUCKET = 7`
+///   (`docs/formats.md` section 5), the file never needs more than
+///   `ceil(ssd_segs * 26,212 / 7)` buckets (clamped to `u32::MAX`, at most
+///   ~22.9% of the file size).
+/// - `format` enforces this same bound on the writing side so every store
+///   created by `format` passes the check at open.
+pub fn max_nbuckets(ssd_segs: u32) -> u32 {
+    let rec_min = (REC_HDR + KEY_MIN as u32).next_multiple_of(REC_ALIGN);
+    let recs_per_seg = u64::from((SEG_SIZE - SEG_HDR) / rec_min);
+    let max_recs = u64::from(ssd_segs).saturating_mul(recs_per_seg);
+    let max_buckets = max_recs.div_ceil(SLOTS_PER_BUCKET as u64);
+    u32::try_from(max_buckets).unwrap_or(u32::MAX)
 }
 
 /// File offset of the superblock numbered `sb_seq`: odd numbers go to copy A,
@@ -229,11 +282,21 @@ pub fn format(
     now: Time,
     out: &mut Vec<Action>,
 ) {
-    if cfg.ssd_segs > MAX_SSD_SEGS {
+    if cfg.ssd_segs == 0 || cfg.ssd_segs > MAX_SSD_SEGS {
         out.push(Action::Fatal {
             reason: format!(
-                "format: ssd_segs {} above the limit {MAX_SSD_SEGS}",
+                "format: ssd_segs {} outside 1..={MAX_SSD_SEGS}",
                 cfg.ssd_segs
+            ),
+        });
+        return;
+    }
+    let max_buckets = max_nbuckets(cfg.ssd_segs);
+    if cfg.nbuckets == 0 || cfg.nbuckets > max_buckets {
+        out.push(Action::Fatal {
+            reason: format!(
+                "format: nbuckets {} outside 1..={max_buckets} for {} SSD segments",
+                cfg.nbuckets, cfg.ssd_segs
             ),
         });
         return;
@@ -522,5 +585,78 @@ mod tests {
             panic!("got {:?}", out[0]);
         };
         assert!(reason.contains("ssd_segs"), "{reason}");
+    }
+
+    #[test]
+    fn decode_at_and_pick_in_place_enforce_slot_parity_and_healthy_states() {
+        let with_seq = |sb_seq| Superblock { sb_seq, ..sample() };
+        // Right after format: copy A has sb_seq 1, copy B has sb_seq 2.
+        let (a1, b2) = (encoded(&with_seq(1)), encoded(&with_seq(2)));
+        assert_eq!(decode_superblock_at(&a1, 0), Ok(with_seq(1)));
+        assert_eq!(decode_superblock_at(&b2, SB_SIZE), Ok(with_seq(2)));
+        assert_eq!(pick_superblock_in_place(&a1, &b2), Some(with_seq(2)));
+
+        // Swapped copies: both are in the wrong slot and rejected.
+        assert_eq!(decode_superblock_at(&b2, 0), Err(RecordError::BadLimits));
+        assert_eq!(
+            decode_superblock_at(&a1, SB_SIZE),
+            Err(RecordError::BadLimits)
+        );
+        assert_eq!(pick_superblock_in_place(&b2, &a1), None);
+
+        // sb_seq = 0 is never valid in either slot.
+        let z = encoded(&with_seq(0));
+        assert_eq!(decode_superblock_at(&z, 0), Err(RecordError::BadLimits));
+        assert_eq!(
+            decode_superblock_at(&z, SB_SIZE),
+            Err(RecordError::BadLimits)
+        );
+
+        // Torn superblock write: whichever copy is undamaged in its own slot wins.
+        let mut torn = b2;
+        torn[100] = 1;
+        assert_eq!(pick_superblock_in_place(&a1, &torn), Some(with_seq(1)));
+        assert_eq!(pick_superblock_in_place(&torn, &b2), Some(with_seq(2)));
+
+        // One valid copy and one wrong-slot copy: only the in-place copy counts.
+        let odd_newer = encoded(&with_seq(5));
+        assert_eq!(pick_superblock_in_place(&a1, &odd_newer), Some(with_seq(1)));
+    }
+
+    #[test]
+    fn max_nbuckets_and_format_bound_index_size_from_file_size() {
+        assert_eq!(max_nbuckets(0), 0);
+        assert_eq!(max_nbuckets(1), 3_745);
+        assert_eq!(max_nbuckets(64), 239_653);
+        assert!(max_nbuckets(64) < 63 * 254 * 64);
+        assert!(max_nbuckets(300_000) < u32::MAX);
+        assert_eq!(max_nbuckets(MAX_SSD_SEGS), u32::MAX);
+
+        // format accepts nbuckets == max_nbuckets(ssd_segs) and refuses above it or 0.
+        let ok_cfg = FormatConfig {
+            shard_id: 0,
+            nshards: 1,
+            ssd_segs: 64,
+            nbuckets: max_nbuckets(64),
+        };
+        let mut out = Vec::new();
+        format(&ok_cfg, [1; 16], 0, NOW, &mut out);
+        assert_eq!(out.len(), 3);
+
+        for bad_nbuckets in [0, max_nbuckets(64) + 1] {
+            let mut out = Vec::new();
+            format(
+                &FormatConfig {
+                    nbuckets: bad_nbuckets,
+                    ..ok_cfg
+                },
+                [1; 16],
+                0,
+                NOW,
+                &mut out,
+            );
+            assert_eq!(out.len(), 1);
+            assert!(matches!(out[0], Action::Fatal { .. }), "{bad_nbuckets}");
+        }
     }
 }

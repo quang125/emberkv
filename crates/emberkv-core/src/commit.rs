@@ -150,6 +150,7 @@ impl D0Log {
     /// seal the segment open so far. `None`, with nothing changed, when either
     /// of the first two steps fails.
     fn open_next(&mut self, segtab: &mut SegTab, now: Time) -> Option<SegId> {
+        let next_chain_seq = self.next_chain_seq.checked_add(1)?;
         let seg = self.reserved;
         let next = segtab.reserve_ssd(Stream::D0)?;
         // The header carries the epoch of this log, like its records.
@@ -162,7 +163,7 @@ impl D0Log {
             segtab.seal(old);
         }
         self.reserved = next;
-        self.next_chain_seq = self.next_chain_seq.saturating_add(1);
+        self.next_chain_seq = next_chain_seq;
         Some(seg)
     }
 
@@ -907,5 +908,26 @@ mod tests {
         m.mark_installed(5);
         assert_eq!(m.mark(), 7);
         assert!(m.installed().is_empty());
+    }
+
+    #[test]
+    fn open_next_refuses_to_saturate_chain_seq_at_u64_max() {
+        let mut r = Rig::new(8, 20);
+        r.log = D0Log::resume(
+            Addr::new(SegId(0), SEG_HDR).unwrap(),
+            None,
+            1,
+            u64::MAX,
+            EPOCH,
+        );
+        let rec = D0Record {
+            expire_at: 0,
+            tombstone: false,
+            key: b"k",
+            value: b"v",
+        };
+        assert_eq!(r.log.append(&mut r.segs, &rec, NOW), None);
+        assert_eq!(r.log.open_seg(), None);
+        assert_eq!(r.log.next_lsn(), 1);
     }
 }

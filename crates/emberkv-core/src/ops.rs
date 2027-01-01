@@ -560,6 +560,18 @@ impl Shard {
     fn candidate(&self, slot: Slot, class: Class, key: &[u8]) -> Candidate {
         match self.segs.read(slot.addr()) {
             None if !self.cfg.ram_only => Candidate::Cold,
+            // No index slot points at a delete record (`finish_durable`,
+            // `install_replayed`, `put_cache`), and no SSD segment holds a hot
+            // copy (`D0Log::append`, `admit_cache`, `reinsert`).
+            Some(Ok(rec))
+                if rec.tombstone || (rec.home.is_some() && !slot.addr().seg().is_ram_only()) =>
+            {
+                if class == Class::Durable && !slot.addr().seg().is_ram_only() {
+                    Candidate::Damaged
+                } else {
+                    Candidate::Other
+                }
+            }
             Some(Ok(rec)) if rec.class == class && rec.key == key => Candidate::Same {
                 expire_at: rec.expire_at,
             },
@@ -711,6 +723,8 @@ impl Shard {
         }
         match decode_cold(buf.as_slice(), addr, self.segs.record_crc()) {
             Err(_) => ColdRead::Invalid,
+            // No slot points at a delete record, and SSD segments hold no hot copies.
+            Ok(rec) if rec.tombstone || rec.home.is_some() => ColdRead::Invalid,
             Ok(rec) if rec.class == class && rec.key == key => ColdRead::Match(rec),
             Ok(_) => ColdRead::Other,
         }

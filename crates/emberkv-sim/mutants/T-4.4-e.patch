@@ -27,7 +27,7 @@ diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recove
 --- a/crates/emberkv-core/src/recover.rs
 +++ b/crates/emberkv-core/src/recover.rs
 @@ -389,7 +389,7 @@
-                     .filter(|b| decode_superblock(b.as_slice()).is_ok());
+                     .filter(|b| decode_superblock_at(b.as_slice(), offset).is_ok());
                  match &valid {
                      Some(_) => {}
 -                    None if !reread => {

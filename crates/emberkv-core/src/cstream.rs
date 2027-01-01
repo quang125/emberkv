@@ -596,6 +596,9 @@ impl Shard {
         rec: &RecordRef<'_>,
     ) -> bool {
         let now = handling.now;
+        if rec.tombstone {
+            return false;
+        }
         // One lower with every copy, so a record nobody reads is not copied for ever.
         let Some(freq) = slot.freq().checked_sub(1) else {
             return false;
