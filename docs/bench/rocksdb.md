@@ -1,416 +1,259 @@
 # RocksDB benchmark runbook
 
-RocksDB is the required embedded baseline for **H5** (`docs/design.md` section
-6, `docs/stages/stage-9.md` T-9.3 and T-9.5 item 1): durable data sized to 10x
-the RAM limit, running YCSB workloads A, B, and C with Zipf 0.99 under the same
-cgroup v2 RAM limit and the same per-write sync durability level. RocksDB also
-serves as the durable half of the T-9.5 item 3 mixed-workload pair ("Valkey as
-the cache plus RocksDB as the durable store").
+H5 compares embedded RocksDB and file-backed, embedded emberkv on durable
+YCSB A, B, and C at Zipf 0.99 with 10 times the shared cgroup RAM cap in
+live key and value bytes. Report the throughput and p99 of each workload.
+H5 uses the geometric mean of the three median throughput ratios
+(emberkv / RocksDB), with a threshold of 3.
 
-Because RocksDB is an embedded library, it is compared against `emberkv-bench`
-in `--embedded --dir <path>` mode (T-9.3 item 3).
+## Pinned version and build
 
-## Version
+Use RocksDB [v11.14.0](https://github.com/facebook/rocksdb/tree/v11.14.0),
+commit [3f56cbf410d680da46af16e6f19ab10da52be2f5](https://github.com/facebook/rocksdb/commit/3f56cbf410d680da46af16e6f19ab10da52be2f5).
+The repository has moved to `meta/rocksdb`. The clone URL
+`https://github.com/facebook/rocksdb` redirects there. The annotated tag's
+peeled commit was checked with `git ls-remote`.
 
-- **Release tag:** `v11.14.0` (released 2026-12-02).
-- **Repository:** `meta/rocksdb` on GitHub (moved from `facebook/rocksdb`).
-- **Commit SHA:** `TO VERIFY` -- after cloning `meta/rocksdb` and checking out
-  tag `v11.14.0`, record `git rev-parse v11.14.0^{commit}`.
-- **Version command for `scripts/bench-env.sh`:** `TO VERIFY` -- check whether
-  `db_bench --version` prints a dotted release number on its first non-empty
-  line; if not, pass `rocksdb="git -C $BENCH_ROOT/rocksdb describe --tags --exact-match"`.
-
-## Install outside the repo
-
-Install RocksDB outside the emberkv workspace (for example under
-`BENCH_ROOT=/opt/bench-systems`). Never add RocksDB to emberkv's `Cargo.toml`
-(rule R5).
+On the Linux measurement host, build the static release library and the H5
+driver as an ordinary user. The script defaults to one build job and checks
+the required tools and C++ standard headers before cloning. Set
+`H5_BUILD_JOBS` to increase parallelism on a host with enough RAM.
 
 ```bash
-export BENCH_ROOT=/opt/bench-systems
-mkdir -p "$BENCH_ROOT"
-# TO VERIFY: confirm exact HTTPS clone URL for meta/rocksdb and build prerequisites
-# (C++ compiler, gflags, libsnappy/liblz4/libzstd/zlib) in INSTALL.md at v11.14.0.
-git clone https://github.com/meta/rocksdb.git "$BENCH_ROOT/rocksdb"
-cd "$BENCH_ROOT/rocksdb"
-git checkout v11.14.0
-# Check out the release tag BEFORE building.
-# IMPORTANT: pass DEBUG_LEVEL=0 so Makefile builds an optimized release binary
-# without debug assertions (default in RocksDB's Makefile is DEBUG_LEVEL=1).
-# TO VERIFY: confirm exact release build command (DEBUG_LEVEL=0 make db_bench
-# vs CMake -DCMAKE_BUILD_TYPE=Release, and whether PORTABLE=1 or EXTRA_CXXFLAGS
-# are needed) in INSTALL.md and Makefile at tag v11.14.0.
-DEBUG_LEVEL=0 make -j"$(nproc)" db_bench
-# TO VERIFY: verify release mode / assertions disabled (e.g., check compiler
-# flags logged during build for -O2/-O3 and -DNDEBUG, and confirm db_bench
-# output header does not report a debug build at v11.14.0).
+export BENCH_ROOT="$HOME/bench-systems"
+bench/rocksdb/build.sh "$BENCH_ROOT/h5"
+"$BENCH_ROOT/h5/h5_driver" --version
 ```
 
-## Durability setting
+[`INSTALL.md`](https://github.com/facebook/rocksdb/blob/v11.14.0/INSTALL.md)
+and the [Makefile](https://github.com/facebook/rocksdb/blob/v11.14.0/Makefile)
+specify `make static_lib` for a release archive and require a C++20 compiler.
+The script uses `DEBUG_LEVEL=0 PORTABLE=0` to retain native CPU optimizations.
+The public C++ headers require C++20, so the C++17 driver uses the
+[public C API](https://github.com/facebook/rocksdb/blob/v11.14.0/include/rocksdb/c.h).
+The script selects the platform link dependencies from the Makefile.
+Compression codecs and gflags are optional upstream and disabled for H5,
+which uses uncompressed data and builds the library without upstream tools.
+RocksDB stays outside the emberkv workspace and Cargo dependency graph.
 
-- **Meets the T-9.3 durability rule:** Yes.
-- **Primary parity settings (matching emberkv's `fdatasync`):**
-  - `--sync=1` -- every write waits for a WAL sync before acknowledging.
-  - `--use_fsync=0` -- use `fdatasync` on WAL sync, matching `emberkv-uring`,
-    which commits durable writes with `fdatasync`
-    (`types::FsyncFlags::DATASYNC` in `crates/emberkv-uring/src/driver.rs`) and
-    matching `emberkv-bench fsync-floor`. Using `--use_fsync=1` (full `fsync`,
-    flushing non-essential `mtime`/`ctime` metadata on every WAL commit) would
-    unfairly penalize RocksDB relative to emberkv.
-    (`TO VERIFY`: confirm in `db/db_impl/db_impl_write.cc` and
-    `env/io_posix.cc` at `v11.14.0` that `--use_fsync=0` calls `fdatasync`,
-    whether WAL files are preallocated or grow on write, and whether RocksDB's
-    WAL documentation or power-cut tests flag any caveat with `fdatasync` on
-    ext4; if so, also record a `--use_fsync=1` sensitivity run.)
-  - `--enable_pipelined_write=1` (default `true` in `v11.14.0`) -- keeps
-    RocksDB's pipelined write / group-commit path active so concurrent writers
-    batch WAL syncs instead of serializing one sync per thread.
-- **Verification before measuring (`TO VERIFY`):** Confirm in
-  `tools/db_bench_tool.cc` at `v11.14.0` that `--sync=1` applies to every write
-  operation in the selected read-write benchmark and that WAL writes are
-  grouped across threads when `--threads > 1`.
+## Workload and durability
+
+The driver ports the constant-memory rejection-inversion Zipf sampler,
+the rank-to-key permutation, SplitMix64, and emberkv's derived connection
+and warm-up window streams. A uses 50% GET, B uses 95% GET, and C uses
+100% GET. Each operation consumes the op-choice draw before the key draw,
+including on C. All runs use the durable class, TTL 0, and one outstanding
+operation per connection. Each worker sees the same ordered stream of
+operations in both generators. Runtime throughput determines how many
+operations each engine completes from that stream. Thread interleaving can
+differ.
+
+Initial load writes ascending key IDs with emberkv's zero-padded decimal
+keys and deterministic byte values, 512 records per synchronous batch.
+The scrambled mapping spreads popular ranks across that sequential layout.
+RocksDB flushes and finishes scheduled compactions before closing the load
+phase. The settled sorted layout favors RocksDB on read-only C by reducing
+overlapping SST reads. The emberkv path uses embedded prefill followed by one
+uniform read, since the current embedded CLI couples prefill to a benchmark
+command.
+
+On the pinned tag, the
+[write path](https://github.com/facebook/rocksdb/blob/v11.14.0/db/db_impl/db_impl_write.cc)
+passes a synced writer group through the WAL and syncs it before completion.
+[`WritableFileWriter`](https://github.com/facebook/rocksdb/blob/v11.14.0/file/writable_file_writer.cc)
+selects `Sync` with `use_fsync=false`, and
+[Linux `PosixWritableFile::Sync`](https://github.com/facebook/rocksdb/blob/v11.14.0/env/io_posix.cc)
+calls `fdatasync`. WAL creation
+[sets the preallocation block size](https://github.com/facebook/rocksdb/blob/v11.14.0/db/db_impl/db_impl_open.cc).
+The [POSIX file system](https://github.com/facebook/rocksdb/blob/v11.14.0/env/fs_posix.cc)
+specifies keep-size allocation for logs and disables mmap and direct WAL
+writes. The WAL therefore stays buffered even with direct SST I/O.
+Neither the source review nor H5 exercises power-cut recovery.
+
+The tag's
+[`db_bench_tool.cc`](https://github.com/facebook/rocksdb/blob/v11.14.0/tools/db_bench_tool.cc)
+has an exponential key-range option and the `mixgraph` distribution
+options. It has no flag for emberkv's Zipf sequence. The H5 driver also
+controls the exact point where measurement starts and verifies the returned
+bytes on every GET. A missing key, mismatched value, or RocksDB error fails
+the run.
 
 ## Configuration
 
-Every non-default parameter and its reason (T-9.2 item 6):
+The library defaults below come from
+[`options.h`](https://github.com/facebook/rocksdb/blob/v11.14.0/include/rocksdb/options.h),
+[`advanced_options.h`](https://github.com/facebook/rocksdb/blob/v11.14.0/include/rocksdb/advanced_options.h),
+and [`table.h`](https://github.com/facebook/rocksdb/blob/v11.14.0/include/rocksdb/table.h).
 
-| Parameter | Value | Default | Reason / status |
+| Setting | H5 default | RocksDB library default | Reason |
 |---|---|---|---|
-| `--sync` | `1` | `0` (`false`) | Required for durable-class parity: acknowledge writes only after WAL sync. Checked in `docs/bench/research.md`. |
-| `--use_fsync` | `0` (`fdatasync`) | `0` (`false`) | Matches emberkv's `fdatasync` (`FsyncFlags::DATASYNC`). Checked in `docs/bench/research.md`. Keep `--use_fsync=1` only as a `TO VERIFY` sensitivity check if RocksDB `v11.14.0` WAL docs indicate `fdatasync` is unsafe on ext4. |
-| `--enable_pipelined_write` | `1` | `1` (`true`) | Explicit record that group commit / pipelined write batching is enabled. Checked in `docs/bench/research.md`. |
-| `--use_direct_reads` | `1` | `0` (`false`) | Avoids double caching in Linux page cache and matches emberkv's `O_DIRECT` reads. Checked in `docs/bench/research.md`. |
-| `--use_direct_io_for_flush_and_compaction` | `1` | `0` (`false`) | Avoids page-cache pollution during flushes/compactions; matches emberkv's `O_DIRECT` writes. Checked in `docs/bench/research.md`. |
-| `--cache_size` | `<cache_bytes>` (fraction of cgroup `--mem-limit`) | small default | Sizes RocksDB's block cache within the shared cgroup v2 RAM limit. Checked in `docs/bench/research.md`. `TO VERIFY` safe fraction of `--mem-limit` after memtables, index/filter blocks, and WAL page cache (see RAM budget note below). |
-| `--compression_type` | `none` | `snappy` (`TO VERIFY`) | Match emberkv's uncompressed values. `TO VERIFY` flag name and value in `db_bench --help` at `v11.14.0`. |
-| `--cache_index_and_filter_blocks` | `1` | `0` (`TO VERIFY`) | Account SST index and bloom-filter memory inside `--cache_size` so total RAM stays predictable under cgroup v2. `TO VERIFY` exact flag name and default at `v11.14.0`. |
-| `--bloom_bits` | `10` | `-1` (`TO VERIFY`) | Standard point-lookup filter for LSM-tree reads; omitting it would force extra SST block reads on 10x-RAM point lookups. `TO VERIFY` exact flag name and default at `v11.14.0`. |
-| `--write_buffer_size` | `<wb_bytes>` (e.g. `67108864`) | `67108864` (`TO VERIFY`) | Explicitly bound per-memtable RAM inside cgroup v2 (`MemorySwapMax=0`). `TO VERIFY` flag name and default at `v11.14.0`. |
-| `--max_write_buffer_number` | `<wb_num>` (e.g. `4`) | `2` (`TO VERIFY`) | Bound total memtable RAM (`write_buffer_size * max_write_buffer_number`) inside `--mem-limit`. `TO VERIFY` flag name and default at `v11.14.0`. |
-| `--max_background_jobs` | `<bg_jobs>` (matched to core budget) | `2` (`TO VERIFY`) | Control flush/compaction background thread count and record it explicitly. `TO VERIFY` flag name and default at `v11.14.0`. |
-| Key distribution (Zipf 0.99) | see below | uniform | `docs/bench/research.md` found **no flag named `zipf`** in `db_bench_tool.cc`. `TO VERIFY` `--read_random_exp_range` and `--benchmarks=mixgraph` parameters in `tools/db_bench_tool.cc` at `v11.14.0`, or evaluate an external YCSB driver linked against RocksDB outside the repo. |
+| WriteOptions sync | true | false | Acknowledge after WAL sync, including on load. |
+| use_fsync | false | false | Match emberkv's fdatasync and avoid unnecessary metadata sync. |
+| `--enable-pipelined-write` | 1 | false | Let RocksDB overlap WAL and memtable groups and benefit from concurrent sync batching. The tag's db_bench also enables pipelining. |
+| use_direct_reads | true | false | Match emberkv's direct reads and avoid double caching. |
+| use_direct_io_for_flush_and_compaction | true | false | Keep SST writes from competing with the block cache for RAM. |
+| compression | none | Build-dependent | Match emberkv's uncompressed values. |
+| cache_index_and_filter_blocks | true | false | Include index and filter blocks in the LRU capacity. Keep the default metadata priority to help point lookups. |
+| `--bloom-bits` | 10 | No filter policy | Avoid SST data-block reads when a lookup misses a level. Use 0 to disable. |
+| `--write-buffer-size` | 64 MiB | 64 MiB | Reserve the standard per-memtable size. |
+| `--max-write-buffer-number` | 4 | 2 | Give RocksDB more buffering before stalls during flush or compaction. |
+| `--max-background-jobs` | Available cores (min 2) | 2 | Match the cores given to the server (RocksDB tuning guide) so flushes and compactions keep up with 64 writers without stalling. |
+| `--max-subcompactions` | `max(1, min(4, jobs / 2))` | 1 | Parallelize large L0-to-L1 and lower-level compactions in proportion to `--max-background-jobs`. |
+| `--block-size` | 4096 (4 KiB) | 4096 (4 KiB) | Match 4 KiB NVMe/filesystem page alignment and keep direct-read amplification low for 1 KiB point lookups without compression. Pass `8192` or `16384` for 8 KiB and 16 KiB sensitivity runs. |
+| `--ram-budget` | 8 GiB minus 512 MiB | Unset | Budget the block cache and memtables. The runner derives this from its cap and headroom. |
+| `--cache-size` | RAM budget minus memtables | 32 MiB internal cache | Give RocksDB the full remaining budget for cached blocks. The cgroup supplies the hard limit, including temporary cache pins. |
 
-**Sizing and RAM budget formulas:**
+`memtables = write_buffer_size * max_write_buffer_number`. Cache size plus
+memtables may use the full configured RocksDB RAM budget. The cgroup also
+charges client and worker memory, table-reader overhead, temporary
+compaction buffers, and buffered WAL pages. The 512 MiB default headroom
+covers those allocations and similar runtime overhead for emberkv. Check
+`memory.peak` on the measurement host. The runner sizes emberkv's record
+images to RAM cap minus headroom minus `13 * keys` for the index, and rounds
+SSD capacity up to whole GiB for 75% live occupancy with 64 extra bytes per
+record. The shared key count is
+`floor(10 * mem_limit_bytes / (key_size + value_size))`.
 
-- **Dataset size (`<keys>`):** For 10x RAM (for example 80 GiB live payload on
-  `--mem-limit 8G`), set
-  `keys = floor(10 * mem_limit_bytes / (key_bytes + val_bytes))`.
-- **RocksDB RAM cap (`TO VERIFY`):** Under `scripts/bench-run.sh`, cgroup v2
-  `MemoryMax` with `MemorySwapMax=0` is the binding RAM cap for all processes,
-  including buffered WAL pages. Size `--cache_size` plus memtables
-  (`--write_buffer_size * --max_write_buffer_number`) below `--mem-limit` with
-  headroom for compaction buffers and WAL page cache, and verify `memory.peak`
-  during a diagnostic run.
-- **emberkv SSD capacity (`<ssd_gb>`) and RAM (`<ram_gb>`):**
-  - `docs/design.md` section 5 requires live durable data `< 75%` of SSD
-    capacity (`>= 25%` cleaner headroom; `ERR_FULL` bursts begin near 80%). Set
-    `ssd_gb >= ceil((keys * (key_bytes + val_bytes + 64)) / 0.75 / 1073741824)`
-    (for example `>= 115` GiB for 80 GiB live data with ~1 KiB records).
-  - `emberkv-server`'s `--ram-gb` (`crates/emberkv-server/src/lib.rs`) sizes
-    record-image segments only; the hash index adds `~13 * max_keys` bytes
-    (H1) outside `--ram-gb`. Set:
-    `ram_gb = (mem_limit_bytes - 13 * keys - overhead_bytes) / 1073741824`
-    (with `overhead_bytes` of 256-512 MiB for I/O buffers and runtime
-    overhead), and verify `memory.peak < MemoryMax`.
+The campaign defaults are a shared 8 GiB cap, 16-byte keys, 1024-byte values,
+64 connections, the emberkv default seed `982441418477`, a 5-second warm-up
+window, a 100-second warm-up limit, and a 30-second measurement. Standalone
+driver runs default to 16-byte values, as in `emberkv-bench`. The paired
+runner passes the same explicit values to both binaries.
 
-## In-process warm-up for embedded `O_DIRECT` runs
+## Run on a mounted SSD
 
-Because `scripts/bench-run.sh` runs `--warmup-cmd` and `--measure-cmd` as
-separate processes, any in-process RAM cache (RocksDB's block cache and
-emberkv's RAM hot region) is discarded when `--warmup-cmd` exits; with
-`O_DIRECT` reads, the OS page cache does not preserve hot data across
-processes. Running `--measure-cmd` cold would violate T-9.2 item 3 and bias H5
-asymmetrically (emberkv promotes a durable key into its RAM hot region on the
-second read, whereas RocksDB caches whole SST blocks on the first read and
-reloads index/filter blocks).
-
-Therefore, both systems run an **in-process warm-up phase inside
-`--measure-cmd`** that requires **3 consecutive windows with relative spread
-`<= 5%`** (and fails nonzero if stability is not reached within the maximum
-warm-up time) before measuring:
-
-- **emberkv:** Pass `--warmup-seconds <window_sec> --warmup-max-seconds
-  <warmup_max_sec> --drive-stat /sys/block/$DEV_NAME/stat` to
-  `emberkv-bench ycsb --embedded --dir ...` in `MEASURE_CMD`. `emberkv-bench`
-  runs consecutive warm-up windows of `<window_sec>` on the open
-  `EmbeddedStore` until 3 consecutive windows have positive throughput with
-  `((max - min) / mean) * 100 <= 5%`, exiting nonzero if stability is not
-  reached within `<warmup_max_sec>`. Warm-up ops, latencies, and counter
-  increments are excluded from stdout, `[result]`, and
-  `[stats_after] - [stats_before]`. The `--out` report prints every warm-up
-  window in `[warmup]` and separates warm-up writes
-  (`warmup_device_bytes_written`, `warmup_ssd_bytes_written`) from measured
-  writes (`measure_device_bytes_written`, `measure_ssd_bytes_written`).
-- **RocksDB (`TO VERIFY`):** Run `db_bench` with periodic interval reporting
-  (`--report_interval_seconds=<window_sec>` with
-  `--report_file=$OUT/run-\$BENCH_RUN_INDEX-rocksdb-intervals.csv`, or
-  `--stats_interval_seconds=<window_sec>`, `TO VERIFY` exact flag names and
-  CSV/stdout column format in `tools/db_bench_tool.cc` at `v11.14.0`) over a
-  single open-DB run containing a warm-up prefix followed by `<measure_sec>`
-  (or comma-chained phases if `db_bench` supports independent durations,
-  `TO VERIFY`). After `db_bench` completes, check the saved interval output in
-  `MEASURE_CMD` using the exact same rule as `scripts/bench-run.sh` and
-  `emberkv-bench`:
-  1. Read the per-window throughputs (one per `<window_sec>` window) from the
-     warm-up prefix (up to `<warmup_max_windows>`).
-  2. Check that 3 consecutive windows immediately preceding the measured phase
-     all have `ops_per_s > 0` and relative spread
-     `((max - min) / mean) * 100 <= 5%`.
-  3. If stability was NOT reached within `<warmup_max_windows>`, exit nonzero
-     so `bench-run.sh` rejects the run instead of recording `"status": "ok"`.
-  4. Report throughput and latency ONLY from the measured window after the 3
-     stable warm-up windows (`TO VERIFY` whether `db_bench` resets histograms
-     between comma-chained benchmarks or requires an external RocksDB YCSB
-     driver for exact post-warm-up p99 and `/sys/block/<dev>/stat` phase
-     separation).
-- **Role of `scripts/bench-run.sh`'s external `--warmup-cmd`:** Keep the
-  external `--warmup-cmd` windows short and identical on both sides to verify
-  SSD/thermal repeatability before `--measure-cmd`. Device `bytes_written` in
-  `summary.json` spans the entire `--measure-cmd`; for emberkv, read
-  `measure_device_bytes_written` vs `warmup_device_bytes_written` from
-  `run-<i>-emberkv-report.txt`. For `db_bench`, note that `summary.json`'s
-  `bytes_written` includes warm-up writes unless an external RocksDB driver
-  snapshots `/sys/block/<dev>/stat` between warm-up and measure.
-
-## Load tool and commands wrapped in `scripts/bench-run.sh`
-
-The commands below wipe the disk. `bench-run.sh` refuses a disk that carries an
-on-disk signature, including the `ext4` left by the previous campaign: see
-"On-disk signatures" in [README.md](README.md) for `--erase-signature`.
-
-- **Load tool:** `db_bench` built from `meta/rocksdb` at `v11.14.0` with
-  `DEBUG_LEVEL=0`.
-- **Flags to verify before running (`TO VERIFY`):** Check `db_bench --help` and
-  `tools/db_bench_tool.cc` at `v11.14.0` for exact names and semantics of
-  `--db`, `--benchmarks`, `--use_existing_db`, `--num`, `--key_size`,
-  `--value_size`, `--threads`, `--duration`, `--histogram`, `--seed`,
-  `--readwritepercent`, `--bloom_bits`, `--write_buffer_size`,
-  `--max_write_buffer_number`, `--max_background_jobs`,
-  `--read_random_exp_range`, and `mixgraph` flags, plus the exact stdout line
-  format to parse `ops`, `elapsed_s`, `ops_per_s`, and p50/p99/p99.9 from the
-  second (measured) benchmark phase into `run-$BENCH_RUN_INDEX-measure.log`.
-
-### RocksDB command (H5 template)
-
-The command below runs in `--dry-run` mode by default; add `--execute` to run.
-Replace placeholders (`<...>`) with campaign values (for example 8G RAM limit,
-80G dataset for 10x RAM). Flags marked `TO VERIFY` must be checked against
-`db_bench --help` at `v11.14.0` before executing. Per-run outputs use
-`$BENCH_RUN_INDEX` exported by `scripts/bench-run.sh`.
+With the emberkv release binaries and the pinned RocksDB driver built, pass
+an existing writable directory on the mounted SSD and an empty or new
+results directory. The SSD needs room for the larger of the two fresh
+stores. With the default sizing, emberkv reserves 114 GiB.
 
 ```bash
-DB_BENCH="$BENCH_ROOT/rocksdb/db_bench"
-DEV_NAME="<nvme_dev>"
-MOUNT=/mnt/bench-ssd
-OUT=./bench-results/rocksdb-h5-ycsb-a
-
-# Common flags (checked flags from research: --use_direct_reads,
-# --use_direct_io_for_flush_and_compaction, --cache_size,
-# --enable_pipelined_write, --sync, --use_fsync;
-# TO VERIFY remaining flags in db_bench --help at v11.14.0).
-COMMON_FLAGS="--db=$MOUNT/rocksdb \
-  --num=<keys> --key_size=<key_bytes> --value_size=<val_bytes> \
-  --use_direct_reads=1 --use_direct_io_for_flush_and_compaction=1 \
-  --cache_size=<cache_bytes> --enable_pipelined_write=1 \
-  --compression_type=none --cache_index_and_filter_blocks=1 \
-  --bloom_bits=10 --write_buffer_size=<wb_bytes> \
-  --max_write_buffer_number=<wb_num> --max_background_jobs=<bg_jobs>"
-
-# Load phase: populate 10x RAM dataset (TO VERIFY --benchmarks=fillseq and
-# whether --sync=0 is acceptable for initial bulk load followed by flush/sync).
-LOAD_CMD="mkdir -p $MOUNT/rocksdb $OUT && \
-  $DB_BENCH $COMMON_FLAGS --use_existing_db=0 --sync=0 \
-  --benchmarks=fillseq --threads=1"
-
-# External stability check and in-process warm-up + measure (example: YCSB A =
-# 50% GET / 50% PUT). Uses --use_fsync=0 (fdatasync) to match emberkv.
-# TO VERIFY: exact benchmark name, Zipf 0.99 flags (no --zipf flag exists in
-# db_bench_tool.cc; check --benchmarks=mixgraph or --read_random_exp_range),
-# --report_interval_seconds / --report_file column layout, and awk parser.
-RUN_COMMON="$DB_BENCH $COMMON_FLAGS --use_existing_db=1 \
-  --sync=1 --use_fsync=0 --threads=<conns> --histogram=1 \
-  --readwritepercent=50 <TO_VERIFY_ZIPF_099_FLAGS>"
-
-WARMUP_CMD="set -o pipefail; \
-  $RUN_COMMON --benchmarks=<TO_VERIFY_YCSB_BENCH> --duration=<ext_warmup_sec> | \
-  tee -a $OUT/run-\$BENCH_RUN_INDEX-rocksdb-warmup.out | \
-  awk '<TO_VERIFY_PARSE_OPS_PER_S>'"
-
-# In-process warm-up + measured window on one open DB with interval reporting
-# (TO VERIFY --report_interval_seconds / --report_file / --benchmarks behavior
-# at v11.14.0). After db_bench exits, verify from the interval CSV that 3
-# consecutive warm-up windows before the measured phase stayed within 5%
-# spread (failing nonzero if not), then record cgroup memory.peak.
-MEASURE_CMD="set -o pipefail; rc=0; \
-  $RUN_COMMON --benchmarks=<TO_VERIFY_YCSB_BENCH>,<TO_VERIFY_YCSB_BENCH> \
-    --duration=<measure_sec> \
-    --report_interval_seconds=<window_sec> \
-    --report_file=$OUT/run-\$BENCH_RUN_INDEX-rocksdb-intervals.csv | \
-    tee $OUT/run-\$BENCH_RUN_INDEX-rocksdb-raw.out | \
-    awk '<TO_VERIFY_PARSE_SECOND_PHASE_OPS_AND_LAT>' || rc=\$?; \
-  if [ \"\$rc\" -eq 0 ]; then \
-    awk -F, -v max_w=<warmup_max_windows> '
-      # TO VERIFY: adjust NR>1 and column \$2 to match db_bench report_file CSV.
-      NR > 1 && \$2 ~ /^[0-9]+(\.[0-9]+)?$/ && \$2 + 0 > 0 {
-        n++; v[n] = \$2 + 0;
-        if (n >= 3 && n <= max_w) {
-          a = v[n-2]; b = v[n-1]; c = v[n];
-          lo = a; if (b < lo) lo = b; if (c < lo) lo = c;
-          hi = a; if (b > hi) hi = b; if (c > hi) hi = c;
-          mean = (a + b + c) / 3.0;
-          if ((hi - lo) * 100.0 <= 5.0 * mean) stable = 1;
-        }
-      }
-      END { exit(stable ? 0 : 1) }
-    ' $OUT/run-\$BENCH_RUN_INDEX-rocksdb-intervals.csv || rc=1; \
-  fi; \
-  ./scripts/bench-server.sh mem-peak \
-    --out $OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
-  exit \$rc"
-
-./scripts/bench-run.sh \
-  --name rocksdb-h5-ycsb-a \
-  --drive "/dev/$DEV_NAME" \
-  --mem-limit 8G \
-  --runs 3 \
-  --wipe "/dev/$DEV_NAME" \
-  --i-know-this-erases "/dev/$DEV_NAME" \
-  --prepare-mode both \
-  --fs ext4 \
-  --mount-opts noatime \
-  --mount-point "$MOUNT" \
-  --out-dir "$OUT" \
-  --load-cmd "$LOAD_CMD" \
-  --warmup-cmd "$WARMUP_CMD" \
-  --measure-cmd "$MEASURE_CMD"
+scripts/bench-h5.sh plan --out ./bench-results/h5 --work-dir /mnt/bench-ssd
+scripts/bench-h5.sh run --out ./bench-results/h5 --work-dir /mnt/bench-ssd
 ```
 
-For YCSB B and C, change the read/write ratio (`95%` GET for B; `100%` GET
-read-only benchmark for C) and `--name` / `--out-dir` accordingly.
+The runner uses a fresh scratch directory per attempt and removes that
+directory afterward. It runs three pairs per workload, with the leading
+system alternating in execution order. Format, load, warm-up, measurement,
+and peak-memory collection share one user systemd scope per attempt with
+the same `MemoryMax` and `MemorySwapMax=0` for both systems. The
+`emberkv-server` binary is used for its offline format command. The
+workloads run embedded.
 
-### Paired emberkv command (H5 embedded)
+Each process opens its DB once for warm-up and measurement. Three
+consecutive positive-throughput windows must have
+`100 * (max - min) / mean <= 5` before the limit. The measured window starts
+fresh per-thread RNG streams and histograms. The driver uses the same
+logarithmic nanosecond bins as emberkv and emits `INCONCLUSIVE` when a percentile
+falls beyond 100 seconds. It samples field 7 of the SSD's Linux stat file at
+the phase boundaries and multiplies differences by 512. Measured counters
+exclude warm-up and shutdown. Both measurements use live device counters
+with no file-system-wide sync at the boundaries. The counters cover all
+I/O to the device, so use an otherwise idle SSD.
 
-All `emberkv-server` and `emberkv-bench` flags below are checked against
-`crates/emberkv-server/src/lib.rs` and `crates/emberkv-bench/src/lib.rs`.
-Note that `emberkv-bench fill` is TCP-only; in `--embedded --dir` mode, running
-`ycsb` without `--no-prefill` prefills keys `0..keys` in batches of 512 and
-persists all durable writes on clean shutdown. Pass `--force` to
-`emberkv-server format` if running non-wipe diagnostic re-runs.
+WAL, flush, compaction, and stall metrics are deltas of `WAL_FILE_BYTES`,
+`FLUSH_WRITE_BYTES`, `COMPACT_WRITE_BYTES`, and `STALL_MICROS`
+(`rocksdb.stall.micros`) in RocksDB's
+[ticker definitions](https://github.com/facebook/rocksdb/blob/v11.14.0/include/rocksdb/statistics.h)
+and [ticker names](https://github.com/facebook/rocksdb/blob/v11.14.0/monitoring/statistics.cc).
+These describe RocksDB work credited during the window, including work
+originating earlier. Write-stall event snapshots from
+`rocksdb.cf-write-stall-stats` and `rocksdb.db-write-stall-stats` before and
+after the measured window are written to `run-<i>-rocksdb-stalls.txt`, with
+the event delta printed as `write_stall_events`. They supplement the physical
+device counter. At shutdown, `h5_driver` waits for remaining scheduled
+compactions (`wait_for_compact` with `flush=false`, `close_db=true`) and
+reports `shutdown_flush_bytes_written`, `shutdown_compaction_bytes_written`,
+and `shutdown_device_bytes_written` separately from the measured window,
+matching emberkv's measured/shutdown split.
+
+Raw directories use the `<system>-h5-ycsb-<profile>` names expected by
+`scripts/report.sh`. Each has per-run logs, metrics, environment, memory
+peak, status, and workload evidence. The RocksDB driver's
+`run-<i>-h5-config.json` is also accepted by `scripts/bench-run.sh` for
+building the series `config.json` in a prepared campaign. Failed attempts
+are retained in `run-order.tsv`, per-run status files, and series summaries.
+Any failed attempt causes a nonzero campaign exit and withholds that
+series' median and range. The mounted runner records `preparation: none`
+without falsifying it; `scripts/report.sh` accepts an H5 campaign when both
+systems in every pair share the same preparation and prints the limitation
+`drive not wiped; same mounted file system for both` next to the verdict.
+
+## Run with drive wipe (`bench-run.sh`)
+
+To wipe a dedicated NVMe drive before every run (recording
+`preparation: both`), use `scripts/bench-run.sh` with the same shared sizing
+as `scripts/bench-h5.sh` (for 8 GiB cap, 512 MiB headroom, 16-byte keys,
+1024-byte values: `KEYS=82595524`, `SHARD_GB=114`, `EMBER_RAM_GB=6.4998`,
+`ROCKS_BUDGET=8053063680`, `ROCKS_CACHE=7784628224`). Because both embedded
+drivers open the database once and run the 3-window stability warm-up
+in-process immediately before measurement, `--warmup-cmd` emits a constant
+placeholder line so `bench-run.sh`'s external loop advances without closing
+the warm database; real warm-up evidence is recorded by `--measure-cmd`.
+
+For emberkv (`emberkv-h5-ycsb-{a,b,c}`, uppercase `W` for `A`/`B`/`C`):
 
 ```bash
-EMBER_SRV=./target/release/emberkv-server
-EMBER_BENCH=./target/release/emberkv-bench
-DEV_NAME="<nvme_dev>"
-MOUNT=/mnt/bench-ssd
-OUT=./bench-results/emberkv-h5-ycsb-a
-
-# Format a 1-shard store (emberkv-server format currently supports --shards 1;
-# multi-shard arrives in Stage 8) and prefill 0..keys durable records.
-# Pass --zipf 0 so the 1 s throwaway read does not allocate an 8*keys Zipf CDF.
-# Add --force to format if running non-wipe diagnostic re-runs.
-LOAD_CMD="mkdir -p $OUT && \
-  $EMBER_SRV format --dir $MOUNT/emberkv --shards 1 \
-    --shard-gb <ssd_gb> --max-keys <keys> && \
-  $EMBER_BENCH ycsb --workload c --embedded --dir $MOUNT/emberkv \
-    --ram-gb <ram_gb> --keys <keys> --key-size <key_bytes> \
-    --value-size <val_bytes> --class durable --zipf 0 --seconds 1 --conns <conns>"
-
-WARMUP_CMD="$EMBER_BENCH ycsb --workload a --embedded --dir $MOUNT/emberkv \
-  --no-prefill --ram-gb <ram_gb> --keys <keys> --key-size <key_bytes> \
-  --value-size <val_bytes> --class durable --zipf 0.99 \
-  --seconds <ext_warmup_sec> --conns <conns>"
-
-# --warmup-seconds runs consecutive in-process warm-up windows until 3
-# consecutive windows stay within 5% spread (or fails nonzero after
-# --warmup-max-seconds). --drive-stat separates warmup_device_bytes_written
-# from measure_device_bytes_written in the report. On YCSB C (--workload c),
-# omitting --allow-misses causes any miss to fail nonzero.
-MEASURE_CMD="rc=0; \
-  $EMBER_BENCH ycsb --workload a --embedded --dir $MOUNT/emberkv \
-    --no-prefill --ram-gb <ram_gb> --keys <keys> --key-size <key_bytes> \
-    --value-size <val_bytes> --class durable --zipf 0.99 \
-    --warmup-seconds <window_sec> --warmup-max-seconds <warmup_max_sec> \
-    --seconds <measure_sec> --conns <conns> \
-    --drive-stat /sys/block/$DEV_NAME/stat \
-    --out $OUT/run-\$BENCH_RUN_INDEX-emberkv-report.txt || rc=\$?; \
-  ./scripts/bench-server.sh mem-peak \
-    --out $OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
-  exit \$rc"
-
-./scripts/bench-run.sh \
-  --name emberkv-h5-ycsb-a \
-  --drive "/dev/$DEV_NAME" \
-  --mem-limit 8G \
-  --runs 3 \
-  --wipe "/dev/$DEV_NAME" \
-  --i-know-this-erases "/dev/$DEV_NAME" \
-  --prepare-mode both \
-  --fs ext4 \
-  --mount-opts noatime \
-  --mount-point "$MOUNT" \
-  --out-dir "$OUT" \
-  --load-cmd "$LOAD_CMD" \
-  --warmup-cmd "$WARMUP_CMD" \
-  --measure-cmd "$MEASURE_CMD"
+export KEYS=82595524 SHARD_GB=114 EMBER_RAM_GB=6.4998
+for w in a b c; do
+  W=${w^^}
+  OUT="$RESULTS_DIR/emberkv-h5-ycsb-$w"
+  sig=(); [[ $w == a ]] || sig=(--erase-signature ext4)
+  sudo scripts/bench-run.sh --execute \
+    --name "emberkv-h5-ycsb-$w" --drive "$DRIVE" --mem-limit 8G --runs 3 \
+    --wipe "$DRIVE" --i-know-this-erases "$DRIVE" "${sig[@]}" \
+    --prepare-mode both --fs ext4 --mount-opts noatime --mount-point "$MNT" \
+    --out-dir "$OUT" \
+    --load-cmd "target/release/emberkv-server format --dir '$MNT/emberkv-db' --shards 1 --shard-gb $SHARD_GB --max-keys $KEYS && target/release/emberkv-bench ycsb --embedded --dir '$MNT/emberkv-db' --ram-gb $EMBER_RAM_GB --keys $KEYS --key-size 16 --value-size 1024 --class durable --workload C --zipf 0 --conns 1 --ops 1 --seed 982441418477" \
+    --warmup-cmd "echo ops_per_s=1" \
+    --measure-cmd "target/release/emberkv-bench ycsb --embedded --dir '$MNT/emberkv-db' --ram-gb $EMBER_RAM_GB --no-prefill --class durable --workload $W --keys $KEYS --key-size 16 --value-size 1024 --zipf 0.99 --seed 982441418477 --conns 64 --seconds 30 --warmup-seconds 5 --warmup-max-seconds 100 --out \"$OUT/run-\$BENCH_RUN_INDEX-emberkv-report.txt\" && scripts/bench-server.sh mem-peak --out \"$OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt\""
+done
 ```
 
-Use `--workload b` and `--workload c` for YCSB B and C. Size `<ssd_gb>` and
-`<ram_gb>` using the sizing formulas above so live durable data stays under 75%
-of SSD capacity and record images + hash index fit inside
-`--mem-limit 8G` without hitting OOM.
+For RocksDB (`rocksdb-h5-ycsb-{a,b,c}`):
 
-## Points where the workload is not equivalent
+```bash
+export KEYS=82595524 ROCKS_BUDGET=8053063680 ROCKS_CACHE=7784628224
+export ROCKS_DRIVER="$BENCH_ROOT/h5/h5_driver"
+for w in a b c; do
+  W=${w^^}
+  OUT="$RESULTS_DIR/rocksdb-h5-ycsb-$w"
+  sudo scripts/bench-run.sh --execute \
+    --name "rocksdb-h5-ycsb-$w" --drive "$DRIVE" --mem-limit 8G --runs 3 \
+    --wipe "$DRIVE" --i-know-this-erases "$DRIVE" --erase-signature ext4 \
+    --prepare-mode both --fs ext4 --mount-opts noatime --mount-point "$MNT" \
+    --out-dir "$OUT" \
+    --system-version "rocksdb=$ROCKS_DRIVER --version" \
+    --load-cmd "$ROCKS_DRIVER load --dir '$MNT/rocksdb-db' --keys $KEYS --key-size 16 --value-size 1024 --ram-budget $ROCKS_BUDGET --cache-size $ROCKS_CACHE --write-buffer-size 67108864 --max-write-buffer-number 4 --block-size 4096 --bloom-bits 10 --enable-pipelined-write 1" \
+    --warmup-cmd "echo ops_per_s=1" \
+    --measure-cmd "$ROCKS_DRIVER run --dir '$MNT/rocksdb-db' --workload $W --keys $KEYS --key-size 16 --value-size 1024 --zipf 0.99 --seed 982441418477 --conns 64 --seconds 30 --warmup-seconds 5 --warmup-max-seconds 100 --ram-budget $ROCKS_BUDGET --cache-size $ROCKS_CACHE --write-buffer-size 67108864 --max-write-buffer-number 4 --block-size 4096 --bloom-bits 10 --enable-pipelined-write 1 --out-dir '$OUT' --run-index \"\$BENCH_RUN_INDEX\" && scripts/bench-server.sh mem-peak --out \"$OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt\""
+done
+```
 
-1. **Key distribution (Zipf 0.99):** `emberkv-bench` samples ranks with exact
-   Zipf `1 / (rank + 1)^0.99` (top 10% of 1M ranks receive 80%-90% of accesses)
-   and scrambles them over the key space.
-   `db_bench_tool.cc` has no `--zipf` flag (`docs/bench/research.md`).
-   `--read_random_exp_range` is exponential, not Zipf; `mixgraph` uses a
-   two-term power-law model that must be checked and calibrated (`TO VERIFY`)
-   or replaced with an external YCSB driver.
-2. **In-process warm-up and device `bytes_written`:** Both systems require 3
-   consecutive stable in-process warm-up windows (`<= 5%` spread) inside
-   `--measure-cmd` before measuring (`--warmup-seconds` / `--warmup-max-seconds`
-   / `--drive-stat` in `emberkv-bench`; interval output check `TO VERIFY` in
-   `db_bench`). While throughput and latency exclude the warm-up phase,
-   `scripts/bench-run.sh` reads `/sys/block/<drive>/stat` around the entire
-   `--measure-cmd`. For emberkv, `run-<i>-emberkv-report.txt` separates
-   `warmup_device_bytes_written` from `measure_device_bytes_written` (and
-   `warmup_ssd_bytes_written` from `measure_ssd_bytes_written`). For
-   `db_bench`, `summary.json`'s `bytes_written` includes warm-up writes unless
-   an external RocksDB driver snapshots `/sys/block/<drive>/stat` between
-   warm-up and measure; state this explicitly in the report.
-3. **Sequential bulk load (`fillseq`) vs LSM layout on YCSB C:** Loading
-   RocksDB with `--benchmarks=fillseq` creates non-overlapping sorted SSTs with
-   minimal L0 overlap. Because YCSB C is 100% reads, warm-up adds no compaction
-   debt, measuring RocksDB on an idealized unfragmented LSM layout (consistent
-   with YCSB's sequential load phase, favorable to RocksDB on C). Consider a
-   `--benchmarks=fillrandom` (`TO VERIFY`) sensitivity check for YCSB C and
-   state the load method explicitly in the report.
-4. **Storage architecture (LSM-tree vs hash-indexed log):** RocksDB maintains
-   sorted SST files across levels (supporting range scans) and runs background
-   flushes and multi-level compactions. emberkv is an unsorted hash-indexed
-   segmented log with no range scans and single-copy durable storage (D0 ->
-   D1 -> D2).
-5. **Concurrency / sharding:** Until Stage 8 adds multi-shard support,
-   `emberkv-server format` and `emberkv-bench --embedded --dir` run a single
-   shard thread (`--shards 1`), while RocksDB serves all caller threads against
-   a shared DB plus `--max_background_jobs` flush/compaction threads. State
-   thread counts and shard counts explicitly in the report.
-6. **WAL I/O path:** emberkv writes D0 via `io_uring` with `O_DIRECT` and
-   `fdatasync`. RocksDB's WAL writes go through buffered filesystem I/O plus
-   `fdatasync` (`--use_fsync=0`) even when `--use_direct_reads` and
-   `--use_direct_io_for_flush_and_compaction` are set (`TO VERIFY` whether a
-   direct-I/O WAL option exists in `v11.14.0`), so WAL buffers count against
-   cgroup page cache.
-7. **Value verification and payload generation:** `emberkv-bench` verifies
-   every GET payload byte-for-byte against `value_for(i, size)`. `TO VERIFY`
-   whether `db_bench` generates random/incompressible values and whether it
-   verifies read payloads.
-8. **Open-loop pacing:** `emberkv-bench` supports `--mode open --rate <ops/s>`
-   with coordinated-omission-free latency from scheduled time; `TO VERIFY`
-   whether `db_bench` supports equivalent open-loop latency measurement
-   (H5 uses closed-loop throughput and p99).
-9. **TTL and two-class sharing:** RocksDB has no native per-key TTL in core
-   `DB` and no cache/durable class separation. H5 runs durable YCSB A/B/C
-   without TTL; the mixed workload (T-9.5 item 3) pairs RocksDB with Valkey.
+For an isolated driver check, `h5_driver selftest` prints fixed generator
+outputs without opening RocksDB. The vectors in
+`crates/emberkv-bench/tests/h5_vectors.rs` cover the default workload,
+64-bit uniform draws and value wraparound, and the Zipf theta 1 limit.
+The C++ self-test can also be compiled with `-DH5_SELFTEST_ONLY` and
+`-ffp-contract=off` using only the standard library.
+
+## Remaining differences
+
+- RocksDB is a sorted LSM with background flush and multi-level compaction.
+  emberkv is a hash-indexed log with a segmented cleaner and a single
+  file-backed shard in this campaign. RocksDB's caller threads can run
+  against a shared DB along with its background workers.
+- RocksDB caches SST blocks on access and retains metadata in its block
+  cache. emberkv promotes hot durable records into its RAM region and keeps
+  a separate key index. Their physical footprint, compaction and cleaning
+  debt, and effective cache hit rates differ under the same RAM cap.
+- RocksDB commits through a buffered WAL. emberkv writes D0 through
+  io_uring using direct I/O. Both wait for fdatasync before acknowledging
+  durable writes. Kernel page cache and file-system accounting can differ.
+- The RocksDB driver verifies pinned bytes in place and the emberkv client
+  verifies a returned value. Validation, scheduling, and call overhead
+  differ. Different warm-up rates can leave different operation counts and
+  background work at the measured phase boundary.
+- This driver covers durable A/B/C without expiry. A mixed-class
+  measurement would pair RocksDB with Valkey and needs a separate driver
+  for class routing and TTL.

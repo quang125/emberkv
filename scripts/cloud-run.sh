@@ -705,7 +705,7 @@ build_plan() {
     STEP_MODE[s9-emberkv-h5]="wait"
     STEP_EST_H[s9-emberkv-h5]="3.00"
     STEP_REASON[s9-emberkv-h5]="Stage 9 emberkv H5 (YCSB A/B/C, 10x RAM durable) requires clean-drive wipes via scripts/bench-run.sh; marked waiting so cloud-run never wipes a drive."
-    STEP_CMD[s9-emberkv-h5]="HUMAN_ACTION (requires root + drive wipe; see docs/bench/rocksdb.md): for w in a b c; do signature=(); [[ \"\$w\" == a ]] || signature=(--erase-signature ext4); sudo $q_scripts/bench-run.sh --execute --name emberkv-h5-ycsb-\$w --drive $q_drive --mem-limit $MEM_LIMIT --runs $PROTOCOL_RUNS --wipe $q_drive --i-know-this-erases $q_drive \"\${signature[@]}\" --prepare-mode both --fs ext4 --mount-opts noatime --mount-point $q_mnt --out-dir $q_out/stage9/raw/emberkv-h5-ycsb-\$w --load-cmd '<see docs/bench/rocksdb.md>' --warmup-cmd '<see docs/bench/rocksdb.md>' --measure-cmd '<see docs/bench/rocksdb.md>' || break; done"
+    STEP_CMD[s9-emberkv-h5]="HUMAN_ACTION (requires root + drive wipe; see docs/bench/rocksdb.md 'Run with drive wipe (bench-run.sh)'): for w in a b c; do signature=(); [[ \"\$w\" == a ]] || signature=(--erase-signature ext4); sudo $q_scripts/bench-run.sh --execute --name emberkv-h5-ycsb-\$w --drive $q_drive --mem-limit $MEM_LIMIT --runs $PROTOCOL_RUNS --wipe $q_drive --i-know-this-erases $q_drive \"\${signature[@]}\" --prepare-mode both --fs ext4 --mount-opts noatime --mount-point $q_mnt --out-dir $q_out/stage9/raw/emberkv-h5-ycsb-\$w --load-cmd '<see docs/bench/rocksdb.md: Run with drive wipe>' --warmup-cmd 'echo ops_per_s=1' --measure-cmd '<see docs/bench/rocksdb.md: Run with drive wipe>' || break; done"
     STEP_NOTE[s9-emberkv-h5]="needs human drive wipe"
 
     # 10. s9-emberkv-suite (needs human drive wipe via bench-run.sh)
