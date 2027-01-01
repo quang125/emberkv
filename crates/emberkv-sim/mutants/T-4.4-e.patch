@@ -90,8 +90,8 @@ diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recove
                      Seen::EpochConflict => {
                          return self.checkpoint_epoch_conflict(replay, SEG_HDR, out);
 @@ -738,7 +738,7 @@
-                     r.want = next_lsn;
                      r.prev_epoch = epoch;
+                     r.max_epoch = r.max_epoch.max(epoch);
                  }
 -                Seen::Damaged if !r.reread => {
 +                Seen::Damaged if false => {
