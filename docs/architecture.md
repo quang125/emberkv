@@ -843,7 +843,7 @@ Candidates: D0, D1, D2 segments in state `Sealed`, with `bad = false`, with `las
 
 Score: `(1 - u) * age / u`, with `u = rec_live / rec_total` and age being the current `seg_seq` minus the `seg_seq` of the segment. If `u = 0` (or `rec_total = 0`) the score is infinite. A segment with `u = 1` (score 0) is never chosen. Choose the highest score; on a tie, choose the smaller `seg_id`.
 
-If the segment read still fails after one reread, the cleaner counts one `err_read` and skips that segment in selection until the next open. It keeps the segment `Sealed` and leaves its data and remaining slots alone. Any records already copied keep their new locations. Other eligible segments can still be swept.
+If the segment read still fails after one reread, the cleaner counts one `err_read` and skips that segment in selection until the next checkpoint takes effect, which gives it one more try. It keeps the segment `Sealed` and leaves its data and remaining slots alone. Any records already copied keep their new locations. Other eligible segments can still be swept.
 
 ### 14.3 Sweeping one segment
 

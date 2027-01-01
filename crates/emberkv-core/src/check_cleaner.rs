@@ -388,6 +388,21 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_or_stray_replay_segment_is_inv_11() {
+        let mut rig = rig();
+        checkpoint(&mut rig);
+        assert_eq!(full(&rig), Ok(()));
+        let kept = rig.shard.ckpt_replay;
+        for wrong in [None, Some(SegId(20))] {
+            rig.shard.ckpt_replay = wrong;
+            assert_inv(full(&rig), "INV-11");
+            assert_inv(rig.shard.check_quick(&rig.disk), "INV-11");
+        }
+        rig.shard.ckpt_replay = kept;
+        assert_eq!(full(&rig), Ok(()));
+    }
+
+    #[test]
     fn a_slot_or_a_home_into_a_pending_free_segment_is_inv_12() {
         for hot in [false, true] {
             let mut rig = rig();

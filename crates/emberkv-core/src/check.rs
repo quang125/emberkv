@@ -491,6 +491,9 @@ fn check_chain(shard: &Shard, d0: &D0Log, disk: &dyn DiskView, depth: Depth) -> 
             open.0
         ));
     }
+    if shard.ckpt_lsn > 0 && shard.ckpt_replay.is_none() {
+        return Err("INV-11: a checkpoint is in effect with no replay segment".to_string());
+    }
     if let Some(replay) = shard
         .ckpt_replay
         .filter(|s| *s != reserved && !chain.contains(s))

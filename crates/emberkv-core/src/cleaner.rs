@@ -372,8 +372,9 @@ pub(crate) struct Cleaner {
     pub(crate) sweep: Option<Sweep>,
     /// A sweep has just ended: the next `tick` may have another to start.
     pub(crate) again: bool,
-    /// Sealed segments whose read failed twice during this open.
-    read_failed: BTreeSet<SegId>,
+    /// Sealed segments whose read failed twice since the last checkpoint took
+    /// effect (section 14.2).
+    pub(crate) read_failed: BTreeSet<SegId>,
 }
 
 /// One sweep in progress (`docs/architecture.md` sections 7.4 and 14.3). The
@@ -487,6 +488,8 @@ impl Shard {
     /// True when the next `tick` has sweeping to do without waiting for I/O.
     pub(crate) fn cleaner_pending(&self) -> bool {
         self.phase == Phase::Ready
+            // With a checkpoint running the cleaner rests; its end wakes the shard.
+            && self.ckpt.run.is_none()
             && (self.cleaner.again
                 || self
                     .cleaner
@@ -522,8 +525,9 @@ impl Shard {
         walk: Walk,
         out: &mut Vec<Action>,
     ) {
+        // A second read is of the SSD: the image would give the same bytes.
         let image = self.segs.meta(seg).and_then(|m| m.image.as_ref());
-        let phase = match image {
+        let phase = match image.filter(|_| !reread) {
             Some(image) => {
                 let Some(mut buf) = AlignedBuf::zeroed(SEG_SIZE as usize) else {
                     return; // No memory: a later tick selects the segment again.
@@ -1433,6 +1437,7 @@ mod shard_tests {
         use crate::consts::{RAM_SEGS_MIN_SSD, REC_HDR, TICK_BUDGET, VAL_MAX};
         use crate::ram::{Area, OwnedRec, Urgent};
         use crate::segtab::cold_range;
+        use crate::segtab::SegImage;
         use crate::shard::testkit::{at, cfg, ddel, dget, dput, D0Rig, Io, SEED};
         use crate::types::{Class, Slot};
 
@@ -2166,10 +2171,44 @@ mod shard_tests {
             assert!(clean_read(&rig, failed).is_none());
             assert_eq!(rig.shard.cleaner_select(), None);
 
-            rig.crash_and_reopen();
+            // The next checkpoint that takes effect gives it one more try.
+            checkpoint(&mut rig);
             let low_water = rig.shard.segs.low_water();
             rig.leave_free(low_water);
-            assert_eq!(rig.shard.cleaner_select(), Some(failed));
+            rig.tick();
+            assert!(clean_read(&rig, failed).is_some());
+        }
+
+        // The image in RAM is bad, the SSD is not: the second read is of the SSD.
+        #[test]
+        fn a_bad_image_is_read_again_from_the_ssd() {
+            let (mut rig, seg) = abc();
+            let at = slot(&rig, "b").expect("a slot").addr();
+            let meta = rig.shard.segs.meta_mut(seg).expect("in use");
+            let image = meta.image.take().expect("the segment has its image");
+            let mut buf = AlignedBuf::zeroed(SEG_SIZE as usize).expect("memory");
+            let bytes = image.bytes();
+            buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+            buf.as_mut_slice()[at.offset() as usize + REC_HDR as usize] ^= 1;
+            meta.image = Some(SegImage::Mutable(buf));
+            // The checks walk the image too, and would blame it.
+            rig.unchecked = true;
+            sweep(&mut rig, seg);
+            assert_eq!(rig.shard.stats.read_retries, 1);
+            assert_eq!(rig.shard.stats.ssd_reads_bg, 1);
+            assert_eq!(rig.shard.stats.clean_quarantined, 0);
+            gets(&mut rig, &abc_values());
+        }
+
+        // Section 14.1: a sweep rests while a checkpoint runs, without a timer.
+        #[test]
+        fn a_resting_sweep_asks_for_no_wake_up() {
+            let (mut rig, seg) = abc();
+            start(&mut rig, seg);
+            assert!(rig.shard.cleaner_pending());
+            let mut out = Vec::new();
+            assert!(rig.shard.start_ckpt(false, rig.now, &mut out));
+            assert!(!rig.shard.cleaner_pending());
         }
 
         // Acceptance 9: one `tick` with work for steps 1 to 3 and 5, then the

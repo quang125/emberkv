@@ -550,6 +550,8 @@ impl Shard {
         self.release_at_effect(&old, &run.returned, run.state.replay_seg, out);
         // The cleaner has not tried since.
         self.ckpt.cleaner_stuck = false;
+        // A segment that could not be read gets one more try (section 14.2).
+        self.cleaner.read_failed.clear();
         // What was submitted since the start is not in the checkpoint for sure.
         self.ckpt.d0_bytes = self.ckpt.d0_bytes.saturating_sub(run.d0_bytes_at_start);
         self.ckpt.last_ns = now.mono_ns;
