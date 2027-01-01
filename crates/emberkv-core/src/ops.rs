@@ -20,7 +20,7 @@ use crate::commit::D0Record;
 use crate::consts::{GHOST_SLOTS, KEY_MAX, KEY_MIN, REC_ALIGN, SEG_SIZE, VAL_MAX};
 use crate::index::{IndexFull, Probe};
 use crate::io::IoPurpose;
-use crate::ram::{OwnedRec, Urgent, HOT_ENTRY_FREQ, HOT_ENTRY_NEW_FREQ};
+use crate::ram::{Area, OwnedRec, HOT_ENTRY_FREQ, HOT_ENTRY_NEW_FREQ};
 use crate::record::{encoded_len, RecordRef, RecordSpec};
 use crate::segtab::{cold_range, decode_cold, SegState, SegTab};
 use crate::shard::Shard;
@@ -920,10 +920,15 @@ impl Shard {
         // Step 1, the space. No room: emergency eviction (section 8.1) frees a
         // segment, but it changes the shard, so for now only the segment it
         // would free is found, read only. None: the write is refused.
+        let mut ram_eviction = None;
         let urgent = if self.has_room(len) {
             None
-        } else if self.compacts_urgently() {
-            Some(Urgent::Compact { len })
+        } else if self.cfg.ram_only {
+            let Some(plan) = self.plan_ram_eviction(now) else {
+                return Response::ErrFull;
+            };
+            ram_eviction = Some(plan);
+            None
         } else {
             match self.urgent_victim() {
                 Some(victim) => Some(victim),
@@ -945,6 +950,9 @@ impl Shard {
         let held = placeholder();
         if !overwrite && self.index.insert(probe, held, 0, 0).is_err() {
             return Response::ErrFull;
+        }
+        if let Some(plan) = ram_eviction {
+            self.run_ram_eviction(plan, now, out);
         }
         if let Some(victim) = urgent {
             self.evict_urgent(victim, now, out);
@@ -1603,7 +1611,7 @@ impl Shard {
 
     fn debit_record(&mut self, addr: Addr, home: Option<Addr>) {
         if self.cfg.ram_only {
-            self.segs.lower_live_bytes(addr);
+            self.debit_ram_bytes(addr);
         }
         self.lower_live(addr.seg());
         if let Some(home) = home {
@@ -1683,10 +1691,13 @@ impl Shard {
                 return Some(addr);
             }
         }
+        if self.segs.ram_free() <= u32::from(self.keeps_live()) {
+            return None;
+        }
         let fresh = self.segs.alloc_ram(Stream::RamNew, now)?;
         if let Some(full) = self.open_new.replace(fresh) {
             self.segs.seal(full);
-            self.new_area.push_back(full);
+            self.queue_ram(Area::New, full);
         }
         // A fresh segment holds any record within the limits.
         self.segs.append(fresh, spec)

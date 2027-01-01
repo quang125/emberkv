@@ -80,15 +80,17 @@ fn cold_read_is_not_the_default_scenario_any_more() {
 // Taken again with D-43, which changes seeds 0 and 42 of `cache-ram`: their live data
 // fits in RAM for a part of the run, where eviction now drops no live record. The
 // stores with a file keep their digests.
+// Reclaiming the partial RAM_HOT destination under pressure changes the same
+// two seeds when they grow past the fit limit.
 #[test]
 fn the_older_scenarios_match_their_recorded_digests_and_put_counts() {
     let golden: [(&str, u64, u32, u64, u64); 6] = [
         ("durable-basic", 0, 0x71a0_4f66, 7404, 6868),
         ("durable-basic", 1, 0x654a_7a12, 7922, 7564),
         ("durable-basic", 42, 0xe0ec_1d06, 2698, 2541),
-        ("cache-ram", 0, 0x6592_4f65, 0, 0),
+        ("cache-ram", 0, 0x25f4_1e94, 0, 0),
         ("cache-ram", 1, 0x2a61_260c, 0, 0),
-        ("cache-ram", 42, 0x9202_9107, 0, 0),
+        ("cache-ram", 42, 0xc3f0_b92f, 0, 0),
     ];
     for (name, seed, digest, puts, after_reopen) in golden {
         let sc = scenario(name).expect("exists");

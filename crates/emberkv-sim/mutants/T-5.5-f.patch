@@ -20,4 +20,4 @@ index 7fdea60..cf9cdbb 100644
 +        }
          self.index.set_freq(probe, new, freq);
          if self.cfg.ram_only {
-             self.segs.lower_live_bytes(addr);
+             self.debit_ram_bytes(addr);

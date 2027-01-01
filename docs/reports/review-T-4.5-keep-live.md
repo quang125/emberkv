@@ -114,3 +114,70 @@ All BLOCKER (1-2) and SHOULD FIX (1-5) items plus NOTE 3 have been applied:
 - `crates/emberkv-core/src/check.rs`: asserted `ram_live_bytes == 0` for non-RAM-only shards.
 - `docs/architecture.md`: clarified section 8.6 on locked/parked segments and the bounded urgent compaction cap.
 - Lock-free RAM-only and SSD execution paths are bit-for-bit unchanged, so existing golden digests remain valid.
+
+## Follow-up review fixes
+
+### BLOCKER: The open compaction destination survived the transition out of fit mode
+
+A fit-mode walk could leave a small set of cold records in an open RAM_HOT
+segment. Once new writes exceeded the fit limit, FIFO eviction only considered
+sealed segments. The open destination kept a full segment of RAM budget out of
+the eviction cycle.
+
+Under pressure, the evictor can close that destination and walk it under the
+normal hot-region policy before taking a queued segment. This applies to ticks
+and urgent PUTs. The transition regression compares the hit count with the old
+policy after a fitting cache grows past the limit, both with ticks and in a
+burst.
+
+### SHOULD FIX: Victim selection and removal scaled with queue length
+
+RAM-only queues now pair FIFO links with a preallocated indexed min-heap. The
+heap uses live bytes and segment sequence to rank victims, updates when a
+queued record loses its slot, and removes a selected entry in logarithmic
+time. Urgent selection examines a fixed prefix in victim order. The bounded
+search regression pins the first candidates with injected locks. A separate
+test checks rank updates after overwrite and DELETE and verifies FIFO order
+after taking a middle segment.
+
+### BLOCKER: Urgent compaction could consume the copy reserve
+
+Freeing one victim can require allocating an entire RAM_HOT destination, so
+eligibility to release one segment is insufficient. Before inserting a
+placeholder or moving any record, the PUT previews complete unblocked walks,
+accounts for the copies and segment tail space, and checks the projected free
+count against the reserve. Opening RAM_NEW checks the reserve again. The
+lock-injection test checks that one unlocked victim cannot pay for both uses,
+that the refusal preserves shard state, and that two unlocked victims allow
+the PUT while leaving one free segment.
+
+### SHOULD FIX: The oversized simulator coverage could silently lose a case
+
+The coverage test pins cache-ram seeds 0, 8, 14, 19, and 22 and independently
+requires cold drops and copies into RAM_HOT for each seed. It still checks
+aggregate expiry and eviction counters over the original seed range.
+
+The exact cache-ram digest checks were refreshed for seeds 0 (`0x25f4_1e94`)
+and 42 (`0xc3f0_b92f`) after reclaiming the partial destination. Seeds 1
+and 2 reproduced their previous digests. Three existing mutant patches
+needed context updates to continue applying to the intended code.
+
+### Follow-up verification
+
+- Workspace Clippy with all targets and `-D warnings` passed on the VM.
+- Core passed 720 unit tests and one integration test. Simulator library,
+  stage2_check, stage2_burst, stage4_runner, and stage6_runner passed 369
+  tests. Three simulator tests marked ignored stayed skipped. The VM build
+  ran out of disk space before the final test rerun. Cleaning generated
+  artifacts in the test clone and disabling incremental compilation and
+  debug symbols resolved it.
+- keep-live and cache-ram both printed `PASS 200` for seeds 0 through 199.
+- Core lint passed, and all 42 simulator mutant patches passed
+  `git apply --check`. Long simulations and the full workspace test gate
+  remain for GitHub.
+- Negative controls failed at the intended assertions. Disabling destination
+  reclamation dropped the transition to 381 hits versus 508 under the old
+  policy. Removing the search bound, rank update, or reserve checks failed
+  their RAM regressions. Suppressing hot copies for seed 22 failed its
+  explicit assertion even though four oversized seeds still exercised both
+  behaviors.

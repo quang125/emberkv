@@ -7,7 +7,7 @@ index 0489fc1..e8789ee 100644
 +++ b/crates/emberkv-core/src/ops.rs
 @@ -22,7 +22,7 @@ use crate::index::{IndexFull, Probe};
  use crate::io::IoPurpose;
- use crate::ram::{OwnedRec, Urgent, HOT_ENTRY_FREQ, HOT_ENTRY_NEW_FREQ};
+ use crate::ram::{Area, OwnedRec, HOT_ENTRY_FREQ, HOT_ENTRY_NEW_FREQ};
  use crate::record::{encoded_len, RecordRef, RecordSpec};
 -use crate::segtab::{cold_range, decode_cold, SegState, SegTab};
 +use crate::segtab::{cold_range, decode_cold, decode_cold_with, SegState, SegTab};

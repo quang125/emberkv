@@ -32,7 +32,7 @@ use crate::consts::{
 use crate::index::Probe;
 use crate::ops::{is_expired, key_hash_of, lock_key, probe_of};
 use crate::record::{decode, encoded_len, walk_segment, RecordRef, RecordSpec, WalkStop};
-use crate::segtab::{Fifo, SegImage, SegState};
+use crate::segtab::{Fifo, RamRank, SegImage, SegState};
 use crate::shard::Shard;
 use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Stream, Time};
 
@@ -46,12 +46,18 @@ pub(crate) const HOT_ENTRY_NEW_FREQ: u8 = 1;
 /// Read counter from which a record leaving the hot area is copied again
 /// (section 8.4); the copy gets one less.
 const HOT_KEEP_FREQ: u8 = 1;
-/// Most segments one urgent compaction may walk inside `handle` (D-43).
-/// At `RAM_FIT_PCT` = 85%, freeing one net segment needs at most 7 queued
-/// walks (plus finishing a cursor or recovering from `ram_free == 0`), so 16
-/// never caps a fitting shard while keeping one `handle` call bounded
-/// regardless of `ram_segs`.
-const COMPACT_URGENT_MAX: u32 = 16;
+/// Bounds the number of urgent victims and the queue prefix searched (D-43).
+/// With no held locks, the 85% fit limit needs about seven queued walks to
+/// reclaim one net segment, plus any in-progress walk or exhausted reserve.
+const COMPACT_URGENT_MAX: usize = 16;
+
+fn wants_hot_copy(from_hot: bool, freq: u8) -> bool {
+    freq >= if from_hot {
+        HOT_KEEP_FREQ
+    } else {
+        HOT_ENTRY_FREQ
+    }
+}
 
 /// Size of the new area in segments: `max(1, ram_segs * NEW_AREA_PCT / 100)`,
 /// integer division (section 8.1). The hot area gets the rest.
@@ -135,9 +141,46 @@ pub enum Urgent {
     Parked(usize),
     /// A queued segment of this area.
     Queued(Area, SegId),
-    /// The live data fits (D-43): segments are compacted, the one with the
-    /// fewest live bytes first, until a record of `len` bytes has room.
-    Compact { len: u32 },
+    /// The partial hot destination of a fit-mode walk, reclaimed under pressure.
+    OpenHot(SegId),
+}
+
+#[derive(Clone, Copy)]
+struct RamVictim {
+    place: Urgent,
+    seg: SegId,
+    compact: bool,
+}
+
+/// A bounded, read-only admission plan for a RAM-only cache PUT.
+pub(crate) struct RamEviction {
+    victims: [Option<RamVictim>; COMPACT_URGENT_MAX],
+}
+
+struct RamRoom {
+    free: u32,
+    live: u64,
+    parked: usize,
+    compact_walks: usize,
+    // Only the original open hot segment can be selected by this plan.
+    hot_victim: Option<SegId>,
+    hot_left: u32,
+}
+
+impl RamRoom {
+    fn copy(&mut self, len: u32) -> bool {
+        if len > self.hot_left {
+            if self.free == 0 {
+                return false;
+            }
+            self.free -= 1;
+            self.hot_left = SEG_SIZE - SEG_HDR;
+        }
+        self.hot_left -= len;
+        // Once changed, this image is no longer available for read-only preview.
+        self.hot_victim = None;
+        true
+    }
 }
 
 /// Eviction state kept between ticks.
@@ -151,6 +194,8 @@ pub struct Evictor {
     pub walked: u64,
     /// Segments walked with `Cursor::compact` since the shard opened.
     pub compacted: u64,
+    /// The current open RAM_HOT segment received compaction copies.
+    compact_hot: bool,
     /// Tests of the eviction rules of sections 8.3 and 8.4 on a few records,
     /// and the comparison with them, turn the rule of D-43 off.
     #[cfg(test)]
@@ -280,22 +325,26 @@ impl Shard {
     pub(crate) fn eviction_pending(&self) -> bool {
         self.evict.cursor.is_some()
             || !self.evict.parked.is_empty()
-            || (self.segs.ram_free() < RAM_FREE_MIN && self.next_area().is_some())
+            || (self.segs.ram_free() < RAM_FREE_MIN
+                && (self.next_area().is_some() || self.open_hot_victim().is_some()))
     }
 
     /// True when the live records of a RAM-only shard leave enough of its RAM
     /// to garbage that eviction reclaims it and drops nothing live (D-43).
     pub(crate) fn live_data_fits(&self) -> bool {
+        self.live_bytes_fit(self.segs.ram_live_bytes(), self.evict.parked.len())
+    }
+
+    fn live_bytes_fit(&self, live: u64, parked: usize) -> bool {
         #[cfg(test)]
         if self.evict.keep_off {
             return false;
         }
-        let parked = u32::try_from(self.evict.parked.len()).unwrap_or(u32::MAX);
+        let parked = u32::try_from(parked).unwrap_or(u32::MAX);
         let spare = RAM_FIT_SPARE_SEGS.saturating_add(parked);
         let room = u64::from(self.cfg.ram_segs.saturating_sub(spare)) * u64::from(SEG_SIZE);
         self.cfg.ram_only
-            && u128::from(self.segs.ram_live_bytes()) * u128::from(PERCENT)
-                <= u128::from(room) * u128::from(RAM_FIT_PCT)
+            && u128::from(live) * u128::from(PERCENT) <= u128::from(room) * u128::from(RAM_FIT_PCT)
     }
 
     /// True while a free RAM segment is kept for the copies of a compaction.
@@ -305,96 +354,239 @@ impl Shard {
             || self.evict.parked.iter().any(|p| p.compact)
     }
 
-    /// True when a PUT without room can make room by compacting unblocked
-    /// segments. Read-only: false when every candidate holds a locked record,
-    /// so a refused PUT leaves no trace (D-22).
-    pub(crate) fn compacts_urgently(&self) -> bool {
-        self.keeps_live() && self.has_evictable_segment()
+    /// An open compaction destination can occupy most of a segment's budget
+    /// with little useful data after the shard leaves fit mode.
+    fn open_hot_victim(&self) -> Option<SegId> {
+        (self.evict.compact_hot && !self.live_data_fits())
+            .then_some(self.open_hot)
+            .flatten()
     }
 
-    /// Compacts whole unblocked segments until a record of `len` bytes has
-    /// room, bounded by `COMPACT_URGENT_MAX`. Each queued victim is the
-    /// emptiest unblocked one while fitting, so few walks are needed for one
-    /// free segment.
-    fn compact_until_room(&mut self, len: u32, now: Time, out: &mut Vec<Action>) {
-        for _ in 0..COMPACT_URGENT_MAX {
-            if self.has_room(len) {
-                return;
+    /// Prove that releasing the planned segments, after paying for their
+    /// copies, leaves enough room for both the new segment and any reserve.
+    /// The plan is replayed only after the index has admitted the PUT.
+    pub(crate) fn plan_ram_eviction(&self, now: Time) -> Option<RamEviction> {
+        let mut room = RamRoom {
+            free: self.segs.ram_free(),
+            live: self.segs.ram_live_bytes(),
+            parked: self.evict.parked.len(),
+            compact_walks: self.evict.parked.iter().take(COMPACT_URGENT_MAX)
+                .filter(|p| p.compact).count()
+                + usize::from(self.evict.cursor.as_ref().is_some_and(|c| c.compact))
+                // Plan conservatively if there are parked walks outside the search.
+                + usize::from(self.evict.parked.len() > COMPACT_URGENT_MAX),
+            hot_victim: self.evict.compact_hot.then_some(self.open_hot).flatten(),
+            hot_left: self
+                .open_hot
+                .and_then(|seg| self.segs.meta(seg))
+                .map_or(0, |m| SEG_SIZE - m.fill),
+        };
+        let mut victims = [None; COMPACT_URGENT_MAX];
+        for i in 0..victims.len() {
+            let compact = self.live_bytes_fit(room.live, room.parked);
+            let victim = self.plan_ram_victim(&victims[..i], &room, compact)?;
+            self.preview_ram_victim(victim, &mut room, now);
+            victims[i] = Some(victim);
+            let reserve = self.live_bytes_fit(room.live, room.parked) || room.compact_walks > 0;
+            if room.free > u32::from(reserve) {
+                return Some(RamEviction { victims });
             }
-            let cursor_ready =
-                self.evict.cursor.as_ref().is_some_and(|cur| {
-                    !self.walk_blocked(cur.seg, cur.next, cur.visited, &cur.left)
+        }
+        None
+    }
+
+    fn plan_ram_victim(
+        &self,
+        planned: &[Option<RamVictim>],
+        room: &RamRoom,
+        compact: bool,
+    ) -> Option<RamVictim> {
+        let unused = |seg| !planned.iter().flatten().any(|v| v.seg == seg);
+        let ready = |seg| unused(seg) && !self.walk_blocked(seg, SEG_HDR, 0, &BTreeSet::new());
+        if let Some(cur) = &self.evict.cursor {
+            if unused(cur.seg) && !self.walk_blocked(cur.seg, cur.next, cur.visited, &cur.left) {
+                return Some(RamVictim {
+                    place: Urgent::Cursor,
+                    seg: cur.seg,
+                    compact: cur.compact,
                 });
-            if cursor_ready {
-                if self.walk_cursor(None, now, out) == 0 {
-                    if let Some(last) = self.evict.parked.len().checked_sub(1) {
-                        self.recheck_one(last, None, now, out);
+            }
+        }
+        for (i, p) in self
+            .evict
+            .parked
+            .iter()
+            .take(COMPACT_URGENT_MAX)
+            .enumerate()
+        {
+            if unused(p.seg) && !self.parked_blocked(p) {
+                return Some(RamVictim {
+                    place: Urgent::Parked(i),
+                    seg: p.seg,
+                    compact: p.compact,
+                });
+            }
+        }
+        if !compact {
+            if let Some(seg) = room.hot_victim.filter(|&seg| ready(seg)) {
+                return Some(RamVictim {
+                    place: Urgent::OpenHot(seg),
+                    seg,
+                    compact,
+                });
+            }
+        }
+        let (area, seg) = if compact {
+            self.ranked_ram::<COMPACT_URGENT_MAX>()
+                .find(|&(_, seg)| ready(seg))?
+        } else {
+            let remaining = |area| {
+                self.area(area).len()
+                    - planned
+                        .iter()
+                        .flatten()
+                        .filter(|v| matches!(v.place, Urgent::Queued(a, _) if a == area))
+                        .count()
+            };
+            let first = pick_area(
+                remaining(Area::New),
+                remaining(Area::Hot),
+                new_area_quota(self.cfg.ram_segs),
+            )?;
+            let other = if first == Area::New {
+                Area::Hot
+            } else {
+                Area::New
+            };
+            [first, other].into_iter().find_map(|area| {
+                self.area(area)
+                    .iter()
+                    .take(COMPACT_URGENT_MAX)
+                    .find(|&seg| ready(seg))
+                    .map(|seg| (area, seg))
+            })?
+        };
+        Some(RamVictim {
+            place: Urgent::Queued(area, seg),
+            seg,
+            compact,
+        })
+    }
+
+    /// Account for copies in walk order so the tail that cannot fit a record
+    /// is charged to this plan before any indices or slots are changed.
+    fn preview_ram_victim(&self, victim: RamVictim, room: &mut RamRoom, now: Time) {
+        let RamVictim {
+            place,
+            seg,
+            compact,
+        } = victim;
+        let meta = self.segs.meta(seg).expect("RAM victim has metadata");
+        if matches!(place, Urgent::OpenHot(_)) {
+            room.hot_victim = None;
+            room.hot_left = 0;
+        }
+
+        let mut copied = 0;
+        let from_hot = meta.stream == Stream::RamHot;
+        let mut record = |addr| {
+            if let Inspect::Live {
+                total_len,
+                freq,
+                expire_at,
+                ..
+            } = self.inspect(addr)
+            {
+                if !is_expired(expire_at, now.wall_s)
+                    && (compact || wants_hot_copy(from_hot, freq))
+                    && room.copy(total_len)
+                {
+                    copied += u64::from(total_len);
+                }
+            }
+        };
+        let mut walk = |mut offset, mut visited| loop {
+            match self.next_record(seg, offset) {
+                Step::Record { addr, next } => {
+                    record(addr);
+                    offset = next;
+                    visited += 1;
+                }
+                Step::Skip { next } => offset = next,
+                Step::End => break visited == meta.rec_total,
+                Step::Invalid => break false,
+            }
+        };
+        match place {
+            Urgent::Cursor => {
+                let cur = self.evict.cursor.as_ref().expect("planned cursor");
+                if walk(cur.next, cur.visited) {
+                    cur.left
+                        .iter()
+                        .filter_map(|&o| Addr::new(seg, o))
+                        .for_each(record);
+                }
+                room.compact_walks -= usize::from(compact);
+            }
+            Urgent::Parked(i) => {
+                let parked = &self.evict.parked[i];
+                if !parked.swept {
+                    parked
+                        .left
+                        .iter()
+                        .filter_map(|&o| Addr::new(seg, o))
+                        .for_each(record);
+                }
+                room.parked -= 1;
+                room.compact_walks -= usize::from(compact);
+            }
+            Urgent::Queued(..) | Urgent::OpenHot(_) => {
+                walk(SEG_HDR, 0);
+            }
+        }
+        room.free += 1;
+        room.live = room.live.saturating_sub(u64::from(meta.live_bytes)) + copied;
+    }
+
+    pub(crate) fn run_ram_eviction(
+        &mut self,
+        mut plan: RamEviction,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
+        for i in 0..plan.victims.len() {
+            let Some(v) = plan.victims[i] else {
+                break;
+            };
+            if let Urgent::Parked(done) = v.place {
+                for later in plan.victims[i + 1..].iter_mut().flatten() {
+                    if let Urgent::Parked(index) = &mut later.place {
+                        *index -= usize::from(*index > done);
                     }
                 }
-                continue;
             }
-            if let Some(i) = self
-                .evict
-                .parked
-                .iter()
-                .position(|p| !self.parked_blocked(p))
-            {
-                self.recheck_one(i, None, now, out);
-                continue;
-            }
-            if !self.walk_next_unblocked(now, out) {
-                return;
-            }
+            self.run_urgent(v.place, v.compact, now, out);
         }
     }
 
-    /// Walks one unblocked queued segment to its end (emptiest first while
-    /// fitting, otherwise FIFO), keeping any blocked cursor untouched. False
-    /// when no queued segment can be freed whole.
-    fn walk_next_unblocked(&mut self, now: Time, out: &mut Vec<Action>) -> bool {
-        let compact = self.live_data_fits();
-        let chosen = if compact {
-            self.emptiest_unblocked_queued()
-        } else {
-            self.next_unblocked_queued()
-        };
-        let Some((area, seg)) = chosen else {
-            return false;
-        };
-        self.unqueue(area, seg);
-        let mut cur = Cursor::new(seg);
-        cur.compact = compact;
-        let saved = self.evict.cursor.replace(cur);
-        self.evict.compacted += u64::from(compact);
-        self.walk_cursor(None, now, out);
-        self.evict.cursor = saved;
-        true
-    }
-
-    /// The queued segment with the fewest live bytes, the oldest of equals.
-    fn emptiest_queued(&self) -> Option<(Area, SegId)> {
-        [Area::New, Area::Hot]
-            .into_iter()
-            .flat_map(|area| self.area(area).iter().map(move |s| (area, s)))
-            .min_by_key(|&(_, s)| {
-                self.segs
-                    .meta(s)
-                    .map_or((u32::MAX, u64::MAX), |m| (m.live_bytes, m.seg_seq))
-            })
-    }
-
-    /// The queued segment with the fewest live bytes that holds no locked
-    /// record, the oldest of equals.
-    fn emptiest_unblocked_queued(&self) -> Option<(Area, SegId)> {
-        [Area::New, Area::Hot]
-            .into_iter()
-            .flat_map(|area| self.area(area).iter().map(move |s| (area, s)))
-            .filter(|&(_, s)| !self.walk_blocked(s, SEG_HDR, 0, &BTreeSet::new()))
-            .min_by_key(|&(_, s)| {
-                self.segs
-                    .meta(s)
-                    .map_or((u32::MAX, u64::MAX), |m| (m.live_bytes, m.seg_seq))
-            })
+    /// The first N queued segments ordered by live bytes and then age.
+    fn ranked_ram<const N: usize>(&self) -> impl Iterator<Item = (Area, SegId)> + '_ {
+        let mut new = self.new_area.ranked::<N>().peekable();
+        let mut hot = self.hot_area.ranked::<N>().peekable();
+        std::iter::from_fn(move || {
+            let area = match (new.peek(), hot.peek()) {
+                (None, None) => return None,
+                (Some(a), Some(b)) if a <= b => Area::New,
+                (Some(_), None) => Area::New,
+                _ => Area::Hot,
+            };
+            let (_, _, seg) = match area {
+                Area::New => new.next(),
+                Area::Hot => hot.next(),
+            }?;
+            Some((area, seg))
+        })
+        .take(N)
     }
 
     /// The oldest unblocked queued segment in the queue `pick_area` chooses,
@@ -433,6 +625,11 @@ impl Shard {
         {
             return Some(Urgent::Parked(i));
         }
+        if let Some(seg) = self.open_hot_victim() {
+            if !self.walk_blocked(seg, SEG_HDR, 0, &BTreeSet::new()) {
+                return Some(Urgent::OpenHot(seg));
+            }
+        }
         self.next_unblocked_queued()
             .map(|(area, seg)| Urgent::Queued(area, seg))
     }
@@ -463,6 +660,10 @@ impl Shard {
     /// half-walked segment keeps its place as the cursor. Records admitted to a
     /// cache stream may fill its buffer, whose `Write` goes to `out`.
     pub(crate) fn evict_urgent(&mut self, victim: Urgent, now: Time, out: &mut Vec<Action>) {
+        self.run_urgent(victim, false, now, out);
+    }
+
+    fn run_urgent(&mut self, victim: Urgent, compact: bool, now: Time, out: &mut Vec<Action>) {
         match victim {
             Urgent::Cursor => {
                 if self.walk_cursor(None, now, out) == 0 {
@@ -476,16 +677,31 @@ impl Shard {
             Urgent::Parked(i) => {
                 self.recheck_one(i, None, now, out);
             }
-            Urgent::Compact { len } => self.compact_until_room(len, now, out),
             Urgent::Queued(area, seg) => {
                 self.unqueue(area, seg);
-                // A queued victim is one `urgent_victim` picked by the rules
-                // of sections 8.3 and 8.4.
-                let saved = self.evict.cursor.replace(Cursor::new(seg));
-                self.walk_cursor(None, now, out);
-                self.evict.cursor = saved;
+                self.walk_urgent_segment(seg, compact, now, out);
+            }
+            Urgent::OpenHot(seg) => {
+                self.close_open_hot(seg);
+                self.walk_urgent_segment(seg, compact, now, out);
             }
         }
+    }
+
+    fn walk_urgent_segment(&mut self, seg: SegId, compact: bool, now: Time, out: &mut Vec<Action>) {
+        let mut cur = Cursor::new(seg);
+        cur.compact = compact;
+        let saved = self.evict.cursor.replace(cur);
+        self.evict.compacted += u64::from(compact);
+        self.walk_cursor(None, now, out);
+        self.evict.cursor = saved;
+    }
+
+    fn close_open_hot(&mut self, seg: SegId) {
+        debug_assert_eq!(self.open_hot, Some(seg));
+        self.open_hot = None;
+        self.evict.compact_hot = false;
+        self.segs.seal(seg);
     }
 
     /// The queue of `area`, read only.
@@ -508,6 +724,27 @@ impl Shard {
     fn next_area(&self) -> Option<Area> {
         let quota = new_area_quota(self.cfg.ram_segs);
         pick_area(self.new_area.len(), self.hot_area.len(), quota)
+    }
+
+    pub(crate) fn queue_ram(&mut self, area: Area, seg: SegId) {
+        let meta = self.segs.meta(seg).expect("queued RAM segment");
+        let rank: RamRank = (meta.live_bytes, meta.seg_seq, seg);
+        self.area_mut(area).push_ranked(rank);
+    }
+
+    pub(crate) fn debit_ram_bytes(&mut self, addr: Addr) {
+        self.segs.lower_live_bytes(addr);
+        let seg = addr.seg();
+        let Some(meta) = self.segs.meta(seg) else {
+            return;
+        };
+        let area = if meta.stream == Stream::RamHot {
+            Area::Hot
+        } else {
+            Area::New
+        };
+        let live_bytes = meta.live_bytes;
+        self.area_mut(area).update_rank(seg, live_bytes);
     }
 
     /// Takes `seg` out of the queue of `area`, whose order is kept.
@@ -550,10 +787,13 @@ impl Shard {
     fn start_next_segment(&mut self) -> bool {
         let compact = self.live_data_fits();
         let seg = if compact {
-            let Some((area, seg)) = self.emptiest_queued() else {
+            let Some((area, seg)) = self.ranked_ram::<1>().next() else {
                 return false;
             };
             self.unqueue(area, seg);
+            seg
+        } else if let Some(seg) = self.open_hot_victim() {
+            self.close_open_hot(seg);
             seg
         } else {
             let Some(area) = self.next_area() else {
@@ -914,11 +1154,13 @@ impl Shard {
         // fall back to dropping the cache record under sections 8.3 and 8.4.
         if compact {
             if self.copy_from_image(probe, addr, freq, now) {
+                self.evict.compact_hot = true;
                 self.stats.ram_to_hot += u64::from(!from_hot);
                 return true;
             }
         } else if from_hot {
-            if freq >= HOT_KEEP_FREQ && self.copy_from_image(probe, addr, freq - HOT_KEEP_FREQ, now)
+            if wants_hot_copy(true, freq)
+                && self.copy_from_image(probe, addr, freq - HOT_KEEP_FREQ, now)
             {
                 return true;
             }
@@ -935,7 +1177,8 @@ impl Shard {
                 return true;
             }
         } else {
-            if freq >= HOT_ENTRY_FREQ && self.copy_from_image(probe, addr, HOT_ENTRY_NEW_FREQ, now)
+            if wants_hot_copy(false, freq)
+                && self.copy_from_image(probe, addr, HOT_ENTRY_NEW_FREQ, now)
             {
                 self.stats.ram_to_hot += 1;
                 return true;
@@ -1015,7 +1258,7 @@ impl Shard {
             .replace(probe, addr, new, span_of(new.offset(), total_len));
         self.index.set_freq(probe, new, freq);
         if self.cfg.ram_only {
-            self.segs.lower_live_bytes(addr);
+            self.debit_ram_bytes(addr);
             self.segs.raise_live_bytes(new);
         }
         // Without a `home` the copy is the record from now on, and the one at
@@ -1036,9 +1279,10 @@ impl Shard {
             }
         }
         let seg = self.segs.alloc_ram(Stream::RamHot, now)?;
+        self.evict.compact_hot = false;
         if let Some(old) = self.open_hot.replace(seg) {
             self.segs.seal(old);
-            self.hot_area.push_back(old);
+            self.queue_ram(Area::Hot, old);
         }
         self.segs.append(seg, spec)
     }
@@ -1238,13 +1482,8 @@ mod tests {
             s.segs.seal(seg);
             s.open_hot = None;
         } else {
-            for q in [&mut s.new_area, &mut s.hot_area] {
-                let kept: Vec<SegId> = queue(q).into_iter().filter(|&x| x != seg).collect();
-                *q = Fifo::new();
-                for x in kept {
-                    q.push_back(x);
-                }
-            }
+            s.unqueue(Area::New, seg);
+            s.unqueue(Area::Hot, seg);
         }
         s.evict.cursor = Some(Cursor {
             seg,
@@ -1392,6 +1631,102 @@ mod tests {
         assert!(state(&with.shard) == state(&without.shard));
     }
 
+    #[test]
+    fn a_cache_that_outgrows_ram_reclaims_the_partial_hot_destination() {
+        let run = |keep_off, ticks| {
+            let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+            rig.shard.evict.keep_off = keep_off;
+            assert_eq!(rig.put_no_tick(b"initial", b"cold", 0), Response::Ok);
+            let seg = rig.shard.open_new.take().unwrap();
+            rig.shard.segs.seal(seg);
+            rig.shard.queue_ram(Area::New, seg);
+            assert!(rig.shard.start_next_segment());
+            let now = rig.now;
+            assert_eq!(rig.shard.walk_cursor(None, now, &mut Vec::new()), 1);
+            assert_eq!(rig.shard.open_hot.is_some(), !keep_off);
+
+            // Unique writes exceed the fit threshold. They reach pressure one
+            // segment earlier with the hot copy, both on ticks and in a burst.
+            let len = encoded_len(key(0).len(), BIG, false);
+            let budget = RAM_SEGS_MIN - if ticks { RAM_FREE_MIN } else { 0 };
+            let keys = budget * ((SEG_SIZE - SEG_HDR) / len);
+            for i in 0..keys {
+                let (k, v) = (key(i), value_of(i, BIG));
+                let reply = if ticks {
+                    rig.put(&k, &v, 0)
+                } else {
+                    rig.put_no_tick(&k, &v, 0)
+                };
+                assert_eq!(reply, Response::Ok);
+            }
+            assert!(!rig.shard.live_data_fits());
+            let hits = (0..keys)
+                .filter(|&i| get_no_tick(&mut rig, &key(i)) == Response::Value(value_of(i, BIG)))
+                .count();
+            (hits, rig.shard.open_hot)
+        };
+        for ticks in [true, false] {
+            let (hits, hot) = run(false, ticks);
+            let (old_hits, _) = run(true, ticks);
+            assert!(
+                hits >= old_hits,
+                "after outgrowing RAM (ticks {ticks}): {hits} hits versus {old_hits}"
+            );
+            assert_eq!(hot, None);
+        }
+    }
+
+    #[test]
+    fn urgent_compaction_bounds_the_search_even_with_locked_candidates() {
+        let mut rig = Rig::new(cfg(32));
+        // The first 16 segments are the emptiest and every one is locked.
+        // Unlocked segments after them would make room if the search ran on.
+        let mut keys = Vec::new();
+        for i in 0..30 {
+            let k = key(i);
+            let value = vec![0; if i < 16 { 12 } else { 64 }];
+            assert_eq!(rig.put_no_tick(&k, &value, 0), Response::Ok);
+            let seg = rig.shard.open_new.take().unwrap();
+            rig.shard.segs.seal(seg);
+            rig.shard.queue_ram(Area::New, seg);
+            keys.push(k);
+        }
+        for k in &keys[..16] {
+            lock(&mut rig, k);
+        }
+        assert_eq!(rig.shard.segs.ram_free(), 2);
+        let mut next = 100;
+        fill_until_free(&mut rig, &mut next, BIG, 1);
+        let open = rig.shard.open_new.unwrap();
+        while rig.shard.segs.meta(open).unwrap().fill + encoded_len(key(next).len(), BIG, false)
+            <= SEG_SIZE
+        {
+            assert_eq!(
+                rig.put_no_tick(&key(next), &value_of(next, BIG), 0),
+                Response::Ok
+            );
+            next += 1;
+        }
+
+        let before = state(&rig.shard);
+        assert_eq!(
+            rig.put_no_tick(&key(next), &value_of(next, BIG), 0),
+            Response::ErrFull
+        );
+        assert!(state(&rig.shard) == before);
+        for k in &keys[..2] {
+            let h = hash(k);
+            let lk = lock_key(h.bucket(rig.shard.cfg.nbuckets), h.tag(), Class::Cache);
+            rig.shard.locks.queues.remove(&lk);
+        }
+        assert_eq!(
+            rig.put_no_tick(&key(next), &value_of(next, BIG), 0),
+            Response::Ok
+        );
+        assert_eq!(rig.shard.segs.ram_free(), 1);
+        assert_sound(&rig.shard);
+    }
+
     // D-43: a compaction takes the segment with the fewest live bytes, not the
     // head of a queue. Dies with the FIFO order, which copies the cold data at
     // the head again and again.
@@ -1427,7 +1762,7 @@ mod tests {
         let seg = seg_of(&rig, b"short");
         rig.shard.segs.seal(seg);
         rig.shard.open_new = None;
-        rig.shard.new_area.push_back(seg);
+        rig.shard.queue_ram(Area::New, seg);
         assert!(rig.shard.start_next_segment());
         let now = rig.now;
         assert_eq!(rig.shard.walk_cursor(None, now, &mut Vec::new()), 1);
@@ -1530,7 +1865,7 @@ mod tests {
         let new_seg = seg_of(&rig, b"f0");
         rig.shard.segs.seal(new_seg);
         rig.shard.open_new = None;
-        rig.shard.new_area.push_back(new_seg);
+        rig.shard.queue_ram(Area::New, new_seg);
         assert!(rig.shard.start_next_segment());
         let now = rig.now;
         assert_eq!(rig.shard.walk_cursor(None, now, &mut Vec::new()), 1);
@@ -1543,7 +1878,7 @@ mod tests {
         let hot_seg = seg_of(&rig, b"f0");
         rig.shard.segs.seal(hot_seg);
         rig.shard.open_hot = None;
-        rig.shard.hot_area.push_back(hot_seg);
+        rig.shard.queue_ram(Area::Hot, hot_seg);
         assert!(rig.shard.start_next_segment());
         assert_eq!(rig.shard.walk_cursor(None, now, &mut Vec::new()), 1);
         assert_eq!(rig.shard.stats.ram_to_hot, 4);
@@ -1567,13 +1902,13 @@ mod tests {
         let n1 = seg_of(&rig, b"n1a");
         rig.shard.segs.seal(n1);
         rig.shard.open_new = None;
-        rig.shard.new_area.push_back(n1);
+        rig.shard.queue_ram(Area::New, n1);
 
         assert_eq!(rig.put_no_tick(b"h1", &[2u8; 100], 0), Response::Ok);
         let tmp = seg_of(&rig, b"h1");
         rig.shard.segs.seal(tmp);
         rig.shard.open_new = None;
-        rig.shard.new_area.push_back(tmp);
+        rig.shard.queue_ram(Area::New, tmp);
         assert!(rig.shard.start_next_segment());
         assert_eq!(rig.shard.evict.cursor.as_ref().map(|c| c.seg), Some(tmp));
         let now = rig.now;
@@ -1582,13 +1917,13 @@ mod tests {
         assert_eq!(stream(&rig, h1), Stream::RamHot);
         rig.shard.segs.seal(h1);
         rig.shard.open_hot = None;
-        rig.shard.hot_area.push_back(h1);
+        rig.shard.queue_ram(Area::Hot, h1);
 
         assert_eq!(rig.put_no_tick(b"n2", &[3u8; 100], 0), Response::Ok);
         let n2 = seg_of(&rig, b"n2");
         rig.shard.segs.seal(n2);
         rig.shard.open_new = None;
-        rig.shard.new_area.push_back(n2);
+        rig.shard.queue_ram(Area::New, n2);
         assert_eq!(
             rig.shard.segs.meta(h1).expect("h1").live_bytes,
             rig.shard.segs.meta(n2).expect("n2").live_bytes
@@ -1603,6 +1938,39 @@ mod tests {
         assert_eq!((cursor.seg, cursor.compact), (h1, true));
     }
 
+    #[test]
+    fn queued_rank_tracks_replacement_and_deletion() {
+        let mut rig = Rig::new(cfg(16));
+        let mut segments = Vec::new();
+        for keys in [
+            &[(b"a", 10)][..],
+            &[(b"b", 100), (b"c", 100)][..],
+            &[(b"d", 50)][..],
+        ] {
+            for &(k, len) in keys {
+                assert_eq!(rig.put_no_tick(k, &vec![0; len], 0), Response::Ok);
+            }
+            let seg = rig.shard.open_new.take().unwrap();
+            rig.shard.segs.seal(seg);
+            rig.shard.queue_ram(Area::New, seg);
+            segments.push(seg);
+        }
+        assert_eq!(
+            rig.shard.ranked_ram::<1>().next(),
+            Some((Area::New, segments[0]))
+        );
+        assert_eq!(rig.put_no_tick(b"b", b"moved", 0), Response::Ok);
+        assert_eq!(rig.del(b"c"), Response::Ok);
+        assert_eq!(
+            rig.shard.ranked_ram::<1>().next(),
+            Some((Area::New, segments[1]))
+        );
+        assert!(rig.shard.start_next_segment());
+        assert_eq!(queue(&rig.shard.new_area), [segments[0], segments[2]]);
+        assert_sound(&rig.shard);
+        assert_live_bytes(&rig.shard);
+    }
+
     // D-43 + D-22 + INV-23: urgent compaction skips locked segments and refuses
     // with ERR_FULL without modifying the shard when every segment is locked.
     #[test]
@@ -1615,7 +1983,7 @@ mod tests {
             let seg = seg_of(&rig, &k);
             rig.shard.segs.seal(seg);
             rig.shard.open_new = None;
-            rig.shard.new_area.push_back(seg);
+            rig.shard.queue_ram(Area::New, seg);
             locked_keys.push((k, seg));
         }
         let mut next = 100u32;
@@ -1649,19 +2017,33 @@ mod tests {
         assert_eq!(rig.shard.urgent_evict_failed, None);
         assert_sound(&rig.shard);
 
-        let unlock_k = locked_keys[3].0.clone();
-        let unlock_seg = locked_keys[3].1;
-        let unlock_seq = seq(&rig, unlock_seg);
-        let h = hash(&unlock_k);
-        let lk = lock_key(h.bucket(rig.shard.cfg.nbuckets), h.tag(), Class::Cache);
-        rig.shard.locks.queues.remove(&lk);
+        let unlock = |rig: &mut Rig, k: &[u8]| {
+            let h = hash(k);
+            let lk = lock_key(h.bucket(rig.shard.cfg.nbuckets), h.tag(), Class::Cache);
+            rig.shard.locks.queues.remove(&lk);
+        };
+        let (unlock_k, unlock_seg) = &locked_keys[3];
+        let unlock_seq = seq(&rig, *unlock_seg);
+        unlock(&mut rig, unlock_k);
 
+        // The first victim needs a hot destination and only returns the
+        // segment spent opening it. That leaves no room for a PUT plus reserve.
+        let before = state(&rig.shard);
+        assert_eq!(
+            rig.put_no_tick(&key(next), &value_of(next, BIG), 0),
+            Response::ErrFull
+        );
+        assert!(state(&rig.shard) == before, "refused PUT spent the reserve");
+        assert_eq!(rig.shard.segs.ram_free(), 1);
+        assert_eq!(rig.shard.urgent_evict_failed, None);
+
+        unlock(&mut rig, &locked_keys[4].0);
         assert_eq!(
             rig.put_no_tick(&key(next), &value_of(next, BIG), 0),
             Response::Ok
         );
         assert_ne!(
-            seq(&rig, unlock_seg),
+            seq(&rig, *unlock_seg),
             unlock_seq,
             "unlocked segment compacted"
         );
@@ -1669,7 +2051,12 @@ mod tests {
         assert_eq!(rig.shard.stats.ram_drop_cold, 0);
         assert!(rig.shard.evict.parked.is_empty(), "locked segments skipped");
         assert_eq!(
-            get_no_tick(&mut rig, &unlock_k),
+            rig.shard.segs.ram_free(),
+            1,
+            "successful PUT kept the reserve"
+        );
+        assert_eq!(
+            get_no_tick(&mut rig, unlock_k),
             Response::Value(vec![1u8; 64])
         );
         assert_sound(&rig.shard);
@@ -1686,7 +2073,7 @@ mod tests {
         let lk = lock(&mut rig, b"pin");
         rig.shard.segs.seal(seg);
         rig.shard.open_new = None;
-        rig.shard.new_area.push_back(seg);
+        rig.shard.queue_ram(Area::New, seg);
         assert!(rig.shard.live_data_fits());
         assert!(rig.shard.start_next_segment());
         let now = rig.now;
@@ -2007,7 +2394,7 @@ mod tests {
         let hot = seg_of(&rig, b"h");
         rig.shard.segs.seal(hot);
         rig.shard.open_hot = None;
-        rig.shard.hot_area.push_back(hot);
+        rig.shard.queue_ram(Area::Hot, hot);
         while rig.shard.new_area.len() < 3 {
             let i = next;
             next += 1;
@@ -2017,7 +2404,7 @@ mod tests {
         assert_eq!(rig.shard.evict.cursor.as_ref().map(|c| c.seg), Some(hot));
         // Put it back and grow the new area past the quota.
         rig.shard.evict.cursor = None;
-        rig.shard.hot_area.push_back(hot);
+        rig.shard.queue_ram(Area::Hot, hot);
         while rig.shard.new_area.len() < 4 {
             let i = next;
             next += 1;
@@ -2110,7 +2497,7 @@ mod tests {
         assert_eq!(rig.put(b"k", b"old", 0), Response::Ok);
         let old_seg = seg_of(&rig, b"k");
         rig.shard.segs.seal(old_seg);
-        rig.shard.new_area.push_back(old_seg);
+        rig.shard.queue_ram(Area::New, old_seg);
         rig.shard.open_new = None;
         assert_eq!(rig.put(b"k", b"new", 0), Response::Ok);
         lock(&mut rig, b"k");
@@ -2293,7 +2680,7 @@ mod tests {
         let hot = seg_of(&rig, b"h");
         rig.shard.segs.seal(hot);
         rig.shard.open_hot = None;
-        rig.shard.hot_area.push_back(hot);
+        rig.shard.queue_ram(Area::Hot, hot);
         let hot_seq = seq(&rig, hot);
         let mut next = 0;
         fill_until_free(&mut rig, &mut next, BIG, 0);
@@ -2519,7 +2906,7 @@ mod tests {
         let seg = seg_of(&rig, &key(0));
         // A key in another segment is left alone.
         rig.shard.segs.seal(seg);
-        rig.shard.new_area.push_back(seg);
+        rig.shard.queue_ram(Area::New, seg);
         rig.shard.open_new = None;
         assert_eq!(rig.put(b"elsewhere", b"v", 0), Response::Ok);
         assert_ne!(seg_of(&rig, b"elsewhere"), seg);

@@ -1388,46 +1388,232 @@ mod restore_tests {
     }
 }
 
-/// Queue of sealed segment ids, first in, first out.
+/// A compaction candidate, ordered by live bytes and then by age.
+pub(crate) type RamRank = (u32, u64, SegId);
+
+/// Queue of sealed segment ids, first in, first out. RAM-only shards also
+/// need to take segments out of order. Their queue uses indexed links and
+/// an indexed min-heap, both sized at shard open.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Fifo {
     q: VecDeque<SegId>,
+    ram: Option<RamQueue>,
+}
+
+const NO_HEAP_INDEX: usize = usize::MAX;
+
+#[derive(Debug, Clone, PartialEq)]
+struct RamLink {
+    prev: Option<SegId>,
+    next: Option<SegId>,
+    heap_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RamQueue {
+    links: Vec<RamLink>,
+    head: Option<SegId>,
+    tail: Option<SegId>,
+    heap: Vec<RamRank>,
+}
+
+impl RamQueue {
+    fn index(seg: SegId) -> usize {
+        (seg.0 - RAM_SEG_BASE) as usize
+    }
+
+    fn swap(&mut self, a: usize, b: usize) {
+        self.heap.swap(a, b);
+        self.links[Self::index(self.heap[a].2)].heap_index = a;
+        self.links[Self::index(self.heap[b].2)].heap_index = b;
+    }
+
+    fn sift(&mut self, mut i: usize) {
+        if i > 0 && self.heap[i] < self.heap[(i - 1) / 2] {
+            while i > 0 {
+                let parent = (i - 1) / 2;
+                if self.heap[parent] <= self.heap[i] {
+                    break;
+                }
+                self.swap(i, parent);
+                i = parent;
+            }
+            return;
+        }
+        while 2 * i + 1 < self.heap.len() {
+            let left = 2 * i + 1;
+            let right = left + 1;
+            let child = if right < self.heap.len() && self.heap[right] < self.heap[left] {
+                right
+            } else {
+                left
+            };
+            if self.heap[i] <= self.heap[child] {
+                break;
+            }
+            self.swap(i, child);
+            i = child;
+        }
+    }
+
+    fn push(&mut self, rank: RamRank) {
+        let seg = rank.2;
+        let i = Self::index(seg);
+        assert_eq!(self.links[i].heap_index, NO_HEAP_INDEX);
+        self.links[i] = RamLink {
+            prev: self.tail,
+            next: None,
+            heap_index: self.heap.len(),
+        };
+        if let Some(tail) = self.tail.replace(seg) {
+            self.links[Self::index(tail)].next = Some(seg);
+        } else {
+            self.head = Some(seg);
+        }
+        self.heap.push(rank);
+        self.sift(self.heap.len() - 1);
+    }
+
+    fn remove(&mut self, seg: SegId) {
+        let link = &mut self.links[Self::index(seg)];
+        let i = std::mem::replace(&mut link.heap_index, NO_HEAP_INDEX);
+        if i == NO_HEAP_INDEX {
+            return;
+        }
+        let (prev, next) = (link.prev.take(), link.next.take());
+        if let Some(prev) = prev {
+            self.links[Self::index(prev)].next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(next) = next {
+            self.links[Self::index(next)].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.heap.swap_remove(i);
+        if i < self.heap.len() {
+            self.links[Self::index(self.heap[i].2)].heap_index = i;
+            self.sift(i);
+        }
+    }
 }
 
 impl Fifo {
     pub fn new() -> Fifo {
-        Fifo { q: VecDeque::new() }
+        Fifo::default()
+    }
+
+    pub(crate) fn for_ram(ram_segs: u32) -> Fifo {
+        Fifo {
+            q: VecDeque::new(),
+            ram: Some(RamQueue {
+                links: vec![
+                    RamLink {
+                        prev: None,
+                        next: None,
+                        heap_index: NO_HEAP_INDEX
+                    };
+                    ram_segs as usize
+                ],
+                head: None,
+                tail: None,
+                heap: Vec::with_capacity(ram_segs as usize),
+            }),
+        }
     }
 
     pub fn push_back(&mut self, seg: SegId) {
+        // In tests the plain queue can also inject inconsistent entries.
+        debug_assert!(cfg!(test) || self.ram.is_none());
         self.q.push_back(seg);
     }
 
+    pub(crate) fn push_ranked(&mut self, rank: RamRank) {
+        if let Some(ram) = &mut self.ram {
+            ram.push(rank);
+        } else {
+            self.push_back(rank.2);
+        }
+    }
+
+    pub(crate) fn update_rank(&mut self, seg: SegId, live_bytes: u32) {
+        if let Some(ram) = &mut self.ram {
+            let i = ram.links[RamQueue::index(seg)].heap_index;
+            if i != NO_HEAP_INDEX {
+                ram.heap[i].0 = live_bytes;
+                ram.sift(i);
+            }
+        }
+    }
+
+    /// At most N ranks in ascending order. The frontier starts at the root
+    /// and gains at most one entry per visited node.
+    pub(crate) fn ranked<const N: usize>(&self) -> impl Iterator<Item = RamRank> + '_ {
+        let heap = self.ram.as_ref().map_or(&[][..], |ram| ram.heap.as_slice());
+        let mut frontier = [0; N];
+        let mut len = usize::from(!heap.is_empty() && N > 0);
+        std::iter::from_fn(move || {
+            let pos = (0..len).min_by_key(|&i| heap[frontier[i]])?;
+            let node = frontier[pos];
+            len -= 1;
+            frontier[pos] = frontier[len];
+            for child in [2 * node + 1, 2 * node + 2] {
+                if child < heap.len() && len < N {
+                    frontier[len] = child;
+                    len += 1;
+                }
+            }
+            Some(heap[node])
+        })
+        .take(N)
+    }
+
     pub fn pop_front(&mut self) -> Option<SegId> {
+        if let Some(ram) = &mut self.ram {
+            if let Some(seg) = ram.head {
+                ram.remove(seg);
+                return Some(seg);
+            }
+        }
         self.q.pop_front()
     }
 
     pub fn len(&self) -> usize {
-        self.q.len()
+        self.q.len() + self.ram.as_ref().map_or(0, |ram| ram.heap.len())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.q.is_empty()
+        self.len() == 0
     }
 
     /// The queued ids, oldest first.
     pub fn ids(&self) -> Vec<SegId> {
-        self.q.iter().copied().collect()
+        self.iter().collect()
     }
 
     /// Iterates over the queued ids, oldest first, without allocating.
     pub fn iter(&self) -> impl Iterator<Item = SegId> + '_ {
-        self.q.iter().copied()
+        self.ram
+            .iter()
+            .flat_map(|ram| {
+                std::iter::successors(ram.head, |&seg| ram.links[RamQueue::index(seg)].next)
+            })
+            .chain(self.q.iter().copied())
     }
 
     /// Removes `seg` from the queue, keeping the order of the rest.
     pub fn remove(&mut self, seg: SegId) {
-        self.q.retain(|&s| s != seg);
+        if let Some(ram) = &mut self.ram {
+            if seg.is_ram_only() {
+                ram.remove(seg);
+            }
+        }
+        if self.q.front() == Some(&seg) && !cfg!(test) {
+            self.q.pop_front();
+        } else if self.ram.is_none() || cfg!(test) {
+            self.q.retain(|&s| s != seg);
+        }
     }
 }
 
