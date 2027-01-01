@@ -1,8 +1,9 @@
 //! T-2.10 acceptance: the real `emberkv-server run --ram-only` binary driven
 //! through `emberkv-client`, and stopped by signals.
 
+use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -13,16 +14,17 @@ use emberkv_proto::{
     encode_request, parse_response, Hello, Opcode, Parsed, RequestFrame, PROTO_VER,
 };
 
+#[path = "support/ports.rs"]
+mod test_ports;
+use test_ports::bind_consecutive;
+
 const SERVER: &str = env!("CARGO_BIN_EXE_emberkv-server");
 /// Longest to wait for a server to listen or a step to finish.
 const WAIT: Duration = Duration::from_secs(20);
 /// Acceptance 3: exit within this long after `SIGTERM`.
 const STOP_WITHIN: Duration = Duration::from_secs(2);
 
-/// Held while a child process is started and while [`free_port`] has its
-/// listener open. The tests run on several threads: a child forked by one in
-/// that moment inherits the listener of another until its `exec`, and a
-/// connection to the port would reach it instead of the server.
+/// Serializes process creation with temporary port reservations.
 static SPAWN: Mutex<()> = Mutex::new(());
 
 fn spawn_lock() -> MutexGuard<'static, ()> {
@@ -37,30 +39,74 @@ struct Server {
 
 impl Server {
     fn start(extra: &[&str]) -> Server {
-        let port = free_port();
-        let lock = spawn_lock();
-        let child = Command::new(SERVER)
-            .args(["run", "--ram-only", "--port", &port.to_string()])
-            .args(["--ram-gb", "0.25", "--max-keys", "100000"])
-            .args(extra)
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn server");
-        drop(lock);
-        let mut server = Server { child, port };
-        server.wait_listening();
-        server
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let lock = spawn_lock();
+            let (_, port) = bind_consecutive(1);
+            let child = Command::new(SERVER)
+                .args(["run", "--ram-only", "--port", &port.to_string()])
+                .args(["--ram-gb", "0.25", "--max-keys", "100000"])
+                .args(extra)
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn server");
+            drop(lock);
+            let mut server = Server { child, port };
+            loop {
+                if let Some(status) = server.child.try_wait().expect("try_wait") {
+                    let stderr = server.read_stderr();
+                    if Instant::now() < deadline && stderr.contains("Address already in use") {
+                        break;
+                    }
+                    panic!("server exited early with {status}: {stderr}");
+                }
+                if server.owns_listener() {
+                    return server;
+                }
+                if Instant::now() >= deadline {
+                    let _ = server.child.kill();
+                    server.child.wait().expect("wait after startup timeout");
+                    panic!("server never listened on {port}: {}", server.read_stderr());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
-    fn wait_listening(&mut self) {
-        let start = Instant::now();
-        while TcpStream::connect(("127.0.0.1", self.port)).is_err() {
-            if let Some(status) = self.child.try_wait().expect("try_wait") {
-                panic!("server exited early with {status}");
+    fn read_stderr(&mut self) -> String {
+        let mut stderr = String::new();
+        self.child
+            .stderr
+            .take()
+            .expect("piped stderr")
+            .read_to_string(&mut stderr)
+            .expect("read server stderr");
+        stderr
+    }
+
+    fn owns_listener(&self) -> bool {
+        // A connection could succeed on the test's chosen port while the
+        // child is still about to fail its bind. Check the listening inode.
+        let loopback = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+        let local_addr = format!("{loopback:08X}:{:04X}", self.port);
+        let tcp = fs::read_to_string("/proc/net/tcp").expect("read Linux TCP sockets");
+        let Some(inode) = tcp.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.nth(1)? == local_addr && fields.nth(1)? == "0A" {
+                return fields.nth(5);
             }
-            assert!(start.elapsed() < WAIT, "server never listened");
-            thread::sleep(Duration::from_millis(10));
-        }
+            None
+        }) else {
+            return false;
+        };
+        let Ok(entries) = fs::read_dir(format!("/proc/{}/fd", self.child.id())) else {
+            return false;
+        };
+        let socket = format!("socket:[{inode}]");
+        entries
+            .flatten()
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .any(|target| target.as_os_str() == socket.as_str())
     }
 
     fn client(&self) -> Client {
@@ -100,13 +146,6 @@ fn signal(child: &Child, sig: &str) {
         .status()
         .expect("run kill");
     assert!(status.success(), "kill -{sig} failed");
-}
-
-/// A port nobody listens on right now.
-fn free_port() -> u16 {
-    let _lock = spawn_lock();
-    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-    l.local_addr().expect("addr").port()
 }
 
 fn stat(text: &str, name: &str) -> u64 {
@@ -500,7 +539,10 @@ fn bad_command_lines_print_usage_and_exit_two() {
 #[test]
 fn a_shard_that_cannot_open_or_a_busy_port_exits_one_with_a_reason() {
     // Fewer than RAM_SEGS_MIN segments: `Shard::open` emits `Fatal`.
-    let port = free_port().to_string();
+    let port = {
+        let _lock = spawn_lock();
+        bind_consecutive(1).1.to_string()
+    };
     let (code, err) = run_bad(&[
         "run",
         "--ram-only",

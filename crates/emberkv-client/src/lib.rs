@@ -731,6 +731,10 @@ impl Pipeline<'_> {
 }
 
 #[cfg(test)]
+#[path = "../../emberkv-server/tests/support/ports.rs"]
+mod test_ports;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use emberkv_proto::{encode_response, parse_request};
@@ -909,9 +913,12 @@ mod tests {
             let f = serve(listener(), bad, Mode::Echo);
             assert!(Client::connect("127.0.0.1", f.port).is_err());
         }
-        // The port of a listener that is gone.
-        let port = listener().local_addr().expect("addr").port();
-        assert!(Client::connect("127.0.0.1", port).is_err());
+        // Keep a port bound with an outgoing connection so nobody listens on it.
+        let sink = listener();
+        let socket = TcpStream::connect(sink.local_addr().expect("addr")).expect("connect to sink");
+        let port = socket.local_addr().expect("addr").port();
+        let err = Client::connect("127.0.0.1", port).err().expect("dead port");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
     }
 
     #[test]
@@ -1027,17 +1034,8 @@ mod tests {
 
     #[test]
     fn commands_are_routed_to_the_shard_the_hash_names() {
-        // Two shards on consecutive ports; find a free pair.
-        let (l0, l1, base) = loop {
-            let l0 = listener();
-            let port = l0.local_addr().expect("addr").port();
-            if port == u16::MAX {
-                continue;
-            }
-            if let Ok(l1) = TcpListener::bind(("127.0.0.1", port + 1)) {
-                break (l0, l1, port);
-            }
-        };
+        let (listeners, base) = test_ports::bind_consecutive(2);
+        let [l0, l1] = listeners.try_into().expect("two listeners");
         let seed = 12345;
         let f0 = serve(l0, hello_payload(PROTO_VER, 0, 2, seed), Mode::Echo);
         let f1 = serve(l1, hello_payload(PROTO_VER, 1, 2, seed), Mode::Echo);
