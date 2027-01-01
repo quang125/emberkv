@@ -239,21 +239,32 @@ impl Replay {
 
     /// Walks `image`, the replay segment, from its first record to the replay
     /// point. Passes over what is not valid, as in `docs/architecture.md` section
-    /// 7.4: the tear of an earlier crash stays in a segment for good.
+    /// 7.4: the tear of an earlier crash stays in a segment for good. It passes
+    /// over a valid record that is not of the log too: durable, with an LSN past
+    /// the one before and at most `ckpt_lsn`, and no lower epoch.
     fn walk_before(&self, image: &[u8]) -> Before {
         let mut before = Before::default();
         let mut at = SEG_HDR;
+        let (mut last_lsn, mut last_epoch) = (0, 0);
         while at < self.start.off {
             let rest = image.get(at as usize..).unwrap_or_default();
-            if let Ok(rec) = decode(rest, self.start.off - at, &self.crc) {
-                before.max_expire =
-                    merge_expire(before.max_expire, before.rec_total, rec.expire_at);
-                before.rec_total += 1;
-                at += rec.total_len;
-                continue;
-            }
-            if !rest_of_block_is_zero(rest, at) {
-                before.bad_at = before.bad_at.or(Some(at));
+            match decode(rest, self.start.off - at, &self.crc) {
+                Ok(rec)
+                    if rec.class == Class::Durable
+                        && rec.lsn > last_lsn
+                        && rec.lsn <= self.start.ckpt_lsn
+                        && rec.epoch >= last_epoch =>
+                {
+                    before.max_expire =
+                        merge_expire(before.max_expire, before.rec_total, rec.expire_at);
+                    before.rec_total += 1;
+                    (last_lsn, last_epoch) = (rec.lsn, rec.epoch);
+                    at += rec.total_len;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(_) if rest_of_block_is_zero(rest, at) => {}
+                Err(_) => before.bad_at = before.bad_at.or(Some(at)),
             }
             at = (at / BLOCK + 1) * BLOCK;
         }
@@ -829,6 +840,7 @@ impl Shard {
                     r.at += len;
                     r.want = next_lsn;
                     r.prev_epoch = epoch;
+                    r.max_epoch = r.max_epoch.max(epoch);
                 }
                 Seen::Damaged if !r.reread => {
                     let at = r.at;
@@ -1417,16 +1429,91 @@ mod tests {
         assert_eq!(replay(5).durable_after(&[], SEG_HDR), None);
     }
 
+    // Section 13.5: only records of the log before the replay point are counted,
+    // not what a torn write of an earlier run left right behind one of them.
+    #[test]
+    fn a_stale_record_before_the_replay_point_is_not_counted() {
+        for (name, lsn, epoch) in [
+            ("an older run", 9, 1),
+            ("a number already passed", 1, 2),
+            ("a number past the checkpoint", 9, 2),
+        ] {
+            let image = image(&[
+                (SEG_HDR, 1, 2, 80),
+                (SEG_HDR + 80, lsn, epoch, 80),
+                (BLOCK, 2, 2, 80),
+            ]);
+            let mut r = replay(3);
+            r.start.off = BLOCK + 80;
+            r.start.ckpt_lsn = 2;
+            let before = r.walk_before(&image);
+            assert_eq!((before.rec_total, before.bad_at), (2, None), "{name}");
+        }
+    }
+
+    // Section 13.1: the epoch of a new run is above every epoch met in replay.
+    #[test]
+    fn the_new_epoch_is_above_every_accepted_record() {
+        use crate::shard::testkit::{at, cfg, MemDisk, SSD_SEGS};
+
+        let mut out = Vec::new();
+        let format = crate::superblock::FormatConfig {
+            shard_id: 0,
+            nshards: 1,
+            ssd_segs: SSD_SEGS,
+            nbuckets: 64,
+        };
+        crate::superblock::format(&format, STORE_ID, 0, at(1000), &mut out);
+        let mut disk = MemDisk::default();
+        for action in &out {
+            if let Action::Write {
+                offset,
+                buf: IoBuf::Owned(buf),
+                ..
+            } = action
+            {
+                disk.poke(*offset, buf.as_slice());
+            }
+        }
+        // The second record does not start a block, so only the walk meets it.
+        let mut log = image(&[(SEG_HDR, 1, 1, 80), (SEG_HDR + 80, 2, 5, 80)]);
+        let header = crate::record::SegHeader {
+            stream: Stream::D0,
+            seg_id: SegId(0),
+            created_s: 1000,
+            seg_seq: 1,
+            first_lsn: 1,
+            next_seg: Some(SegId(1)),
+            epoch: 1,
+            store_id: u64::from_le_bytes([7; 8]),
+            chain_seq: 1,
+        };
+        crate::record::encode_seg_header(&header, &mut log);
+        disk.poke(ssd_offset(SegId(0), 0), &log);
+
+        let mut config = cfg(crate::consts::RAM_SEGS_MIN_SSD);
+        config.ram_only = false;
+        let shard = reopen_on(&mut disk, config, at(1000), false);
+        assert_eq!(shard.stats().recover_replayed, 2);
+        assert_eq!(shard.epoch, 6);
+    }
+
     /// Drives a `Shard::open` against `disk` until `Ready` or `Fatal`.
     fn reopen_on(
         disk: &mut crate::shard::testkit::MemDisk,
         cfg: crate::api::ShardConfig,
         now: Time,
+        lifo: bool,
     ) -> Shard {
         let mut out = Vec::new();
         let mut shard = Shard::open(cfg, now, &mut out);
         let mut pending = std::collections::VecDeque::from(out);
-        while let Some(action) = pending.pop_front() {
+        let mut writes = Vec::new();
+        while let Some(action) = if lifo {
+            pending.pop_back()
+        } else {
+            pending.pop_front()
+        } {
             let mut next = Vec::new();
             match action {
                 Action::Read { io, offset, len } => {
@@ -1447,10 +1534,7 @@ mod tests {
                     offset,
                     buf: IoBuf::Owned(buf),
                 } => {
-                    let mut tmp = vec![0u8; buf.len()];
-                    tmp.copy_from_slice(buf.as_slice());
-                    // Write directly via superblock / disk helper.
-                    let _ = (offset, tmp);
+                    writes.push((offset, buf));
                     shard.handle(
                         now,
                         crate::api::Event::WriteDone { io, result: Ok(()) },
@@ -1458,6 +1542,9 @@ mod tests {
                     );
                 }
                 Action::Sync { io } => {
+                    for (offset, buf) in writes.drain(..) {
+                        disk.poke(offset, buf.as_slice());
+                    }
                     shard.handle(
                         now,
                         crate::api::Event::SyncDone { io, result: Ok(()) },
@@ -1478,7 +1565,10 @@ mod tests {
     // next_lsn == ckpt_lsn + 1.
     #[test]
     fn recovery_with_no_accepted_records_sets_mark_to_ckpt_lsn() {
-        let mut rig = crate::shard::testkit::D0Rig::new();
+        use crate::shard::testkit::{at, MemDisk};
+
+        let now = at(1000);
+        let mut disk = MemDisk::default();
         let sb_cfg = crate::superblock::FormatConfig {
             shard_id: 0,
             nshards: 1,
@@ -1490,7 +1580,7 @@ mod tests {
             &sb_cfg,
             [1; 16],
             crate::shard::testkit::SEED,
-            rig.now,
+            now,
             &mut fmt_out,
         );
         for act in fmt_out {
@@ -1500,24 +1590,19 @@ mod tests {
                 ..
             } = act
             {
-                rig.take_actions(vec![Action::Write {
-                    io: crate::api::IoId(99),
-                    offset,
-                    buf: IoBuf::Owned(buf),
-                }]);
+                disk.poke(offset, buf.as_slice());
             }
         }
-        rig.settle();
         let mut cfg = crate::shard::testkit::cfg(crate::consts::RAM_SEGS_MIN_SSD);
         cfg.ram_only = false;
-        let shard = reopen_on(&mut rig.disk, cfg, rig.now);
+        let shard = reopen_on(&mut disk, cfg, now, false);
         assert_eq!(shard.ckpt_lsn(), 0);
         assert_eq!(shard.install_mark(), 0);
         assert_eq!(shard.d0.as_ref().expect("d0").next_lsn(), 1);
         assert!(shard.uninstalled_lsns().is_empty());
         assert!(shard.install.installed().is_empty());
-        assert_eq!(shard.check_invariants(&rig.disk), Ok(()));
-        assert_eq!(shard.check_quick(&rig.disk), Ok(()));
+        assert_eq!(shard.check_invariants(&disk), Ok(()));
+        assert_eq!(shard.check_quick(&disk), Ok(()));
 
         // Also check non-zero ckpt_lsn in Replay::new.
         let sb = Superblock {
@@ -1549,42 +1634,9 @@ mod tests {
     #[test]
     fn recovery_with_accepted_records_advances_mark_to_last_lsn() {
         let mut rig = crate::shard::testkit::D0Rig::new();
-        // Format superblocks onto rig.disk matching store_id 0xABCD (used by ready_with_d0).
-        let mut store_id = [0u8; 16];
-        store_id[..8].copy_from_slice(&0xABCDu64.to_le_bytes());
-        let sb_cfg = crate::superblock::FormatConfig {
-            shard_id: 0,
-            nshards: 1,
-            ssd_segs: crate::shard::testkit::SSD_SEGS,
-            nbuckets: 64,
-        };
-        let mut fmt_out = Vec::new();
-        crate::superblock::format(
-            &sb_cfg,
-            store_id,
-            crate::shard::testkit::SEED,
-            rig.now,
-            &mut fmt_out,
-        );
-        for act in fmt_out {
-            if let Action::Write {
-                offset,
-                buf: IoBuf::Owned(buf),
-                ..
-            } = act
-            {
-                rig.take_actions(vec![Action::Write {
-                    io: crate::api::IoId(99),
-                    offset,
-                    buf: IoBuf::Owned(buf),
-                }]);
-            }
-        }
-        rig.settle();
 
         // Write durable PUTs across two segments so replay has cold verify reads,
         // plus an expired PUT and a DELETE of an absent key.
-        rig.unchecked = true;
         let big = vec![0x5Au8; crate::consts::VAL_MAX];
         for i in 0..10u32 {
             let k = format!("k{i:02}");
@@ -1611,53 +1663,13 @@ mod tests {
             );
         }
         let last_lsn = rig.next_lsn() - 1;
-        rig.unchecked = false;
-        rig.check();
 
         // Reopen after expiry time so "exp" takes the expired-record path during replay.
         let mut cfg = crate::shard::testkit::cfg(crate::consts::RAM_SEGS_MIN_SSD);
         cfg.ram_only = false;
         let later = crate::shard::testkit::at(1010);
-        let mut out = Vec::new();
-        let mut shard = Shard::open(cfg, later, &mut out);
         // Complete reads in LIFO order to exercise out-of-order replay installs.
-        let mut pending = std::collections::VecDeque::from(out);
-        while let Some(action) = pending.pop_back() {
-            let mut next = Vec::new();
-            match action {
-                Action::Read { io, offset, len } => {
-                    let mut buf = AlignedBuf::zeroed(len as usize).expect("buf");
-                    buf.as_mut_slice()
-                        .copy_from_slice(&rig.disk.read_at(offset, len as usize));
-                    shard.handle(
-                        later,
-                        crate::api::Event::ReadDone {
-                            io,
-                            result: Ok(buf),
-                        },
-                        &mut next,
-                    );
-                }
-                Action::Write { io, .. } => {
-                    shard.handle(
-                        later,
-                        crate::api::Event::WriteDone { io, result: Ok(()) },
-                        &mut next,
-                    );
-                }
-                Action::Sync { io } => {
-                    shard.handle(
-                        later,
-                        crate::api::Event::SyncDone { io, result: Ok(()) },
-                        &mut next,
-                    );
-                }
-                Action::Trim { .. } | Action::WakeAt { .. } => {}
-                Action::Fatal { reason } => panic!("unexpected Fatal: {reason}"),
-                other => panic!("unexpected action: {other:?}"),
-            }
-            pending.extend(next);
-        }
+        let shard = reopen_on(&mut rig.disk, cfg, later, true);
         assert_eq!(shard.phase(), Phase::Ready);
         assert_eq!(shard.install_mark(), last_lsn);
         assert_eq!(shard.d0.as_ref().expect("d0").next_lsn(), last_lsn + 1);

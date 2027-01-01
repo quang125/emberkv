@@ -155,6 +155,11 @@ impl Checker {
         self.model.on_crash();
     }
 
+    pub(crate) fn on_warm_crash(&mut self) {
+        self.close_all();
+        self.model.on_warm_crash();
+    }
+
     /// Clean shutdown and reopen: every connection is closed, then `Model::on_clean_restart`.
     pub fn on_clean_restart(&mut self) {
         self.close_all();

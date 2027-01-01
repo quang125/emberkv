@@ -792,6 +792,8 @@ Images during replay: the read buffer of the replay does not count toward `ram_s
 
 A start is warm only when both superblock copies are valid, the chosen one has `clean = 1`, its state entry has `has_cache = 1`, and the replay under `formats.md` section 7.6, `next_seg` included, accepts no record. Otherwise it is a crash recovery (D-32).
 
+A crash can leave this warm-start disk state after the clean superblock reaches the disk during shutdown, or before the dirty superblock reaches the disk during startup (D-36).
+
 1. Use the index in the checkpoint as it is. Do not remove cache class slots. The segment table is rebuilt per section 13.5.
 2. Read the D0 segment that holds the replay point to build the image of the open segment. Replay nothing: after a clean shutdown, the replay point coincides with the D0 tail, and the tail is set as in the case "no record was accepted" in section 13.2 step 5, including setting to 0 the part of the image from the tail onward and checking the part of the image before the replay point. If a record is accepted under `formats.md` section 7.6, at the replay point or at offset 64 of `next_seg`, then this superblock is not the latest: the shard abandons the warm path and takes the crash recovery path (section 13.2).
 3. Write a superblock with `clean = 0` and the new `epoch` (section 13.1), then fsync it **before** moving to `Ready` (INV-20). This way a later crash is not mistaken for a clean shutdown.
@@ -813,7 +815,7 @@ Details:
 - Item 3, "located before the replay segment": a D0 segment in the table with a `seg_seq` smaller than the `seg_seq` of the replay segment. The `seg_seq` of the replay segment is taken from its entry in the table when that entry is not `Reserved`, never from its header: a later run may have opened it anew with a larger number. Otherwise every D0 segment opened in the table lies before it. Another D0 entry in the table that the chain does not reach falls under item 5.
 - A segment that goes to `Free` under item 4 also gets `Trim`, merged together with item 5.
 - Values loaded from the table: `flushed = durable = fill`. A D0 segment located before the replay segment, and every D1, D2 segment, has `last_lsn = ckpt_lsn` and `first_lsn = 0`.
-- A D0 segment from the replay segment onward takes `first_lsn`, `last_lsn`, `fill` from the walk during replay: the chain found during replay wins over the segment table. Their `rec_total` is the number of valid records from offset 64 to `fill` (for the replay segment, the part before the replay point is also counted, but not applied again).
+- A D0 segment from the replay segment onward takes `first_lsn`, `last_lsn`, `fill` from the walk during replay: the chain found during replay wins over the segment table. Their `rec_total` is the number of records of the log from offset 64 to `fill`. For the replay segment, the part before the replay point is also counted, but not applied again: there a valid record counts only when it is durable, its `lsn` is greater than that of the record counted before it and at most `ckpt_lsn`, and its `epoch` is not lower. Any other valid record is left over from an earlier torn write and is passed over like an invalid region.
 - Every segment rebuilt when the store is opened has `bad = false`, `reserve_at_alloc = 0`, `free_at_alloc = NONE_U32`. This way the INV-16 check (`free_at_alloc > reserve_at_alloc`) does not report falsely after a reopen.
 - Warm startup goes through the same list. The D0 chain in item 2 then consists only of the segment holding the tail and its reserved segment.
 

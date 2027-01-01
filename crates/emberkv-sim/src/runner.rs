@@ -35,11 +35,11 @@ use emberkv_buf::AlignedBuf;
 use emberkv_core::api::{
     Action, DiskView, Event, IoBuf, IoError, IoId, Machine, Op, Phase, Response,
 };
-use emberkv_core::consts::{BLOCK, SB_SIZE, SEG_BASE, SEG_SIZE};
-use emberkv_core::record::decode_seg_header;
+use emberkv_core::consts::{BLOCK, SB_SIZE, SEG_BASE, SEG_HDR, SEG_SIZE};
+use emberkv_core::record::{self, decode_seg_header, RecordCrc, SegHeader};
 use emberkv_core::shard::Shard;
 use emberkv_core::superblock::{decode_superblock, format, FormatConfig, Superblock};
-use emberkv_core::types::{Class, Stream, Time};
+use emberkv_core::types::{Class, SegId, Stream, Time};
 use emberkv_hash::Crc32c;
 
 use crate::checker::Checker;
@@ -47,7 +47,7 @@ use crate::disk::{CrashProfile, SimDisk, SyncToken, WriteToken};
 use crate::model::{Model, ModelConfig, Violation, INV_22, INV_IDS};
 use crate::queue::EventQueue;
 use crate::rng::Rng;
-use crate::scenario::{CkptModes, DurableModes, Scenario};
+use crate::scenario::{CkptModes, DurableModes, MachineKind, Scenario};
 use crate::toy::{ToyConfig, ToyStore};
 use crate::workload::{WorkItem, Workload};
 
@@ -151,13 +151,14 @@ pub struct RunStats {
     pub checkpoints_multi: u32,
     /// Graceful shutdowns that ended in `Stopped`.
     pub shutdowns: u32,
-    /// Times the machine was opened after a graceful shutdown.
+    /// Times the machine was `Ready` again after a graceful shutdown, from a warm or a cold start.
     pub clean_reopens: u32,
     /// Crashes by `CkptPoint`, indexed by `CkptPoint::index`.
     pub crash_at: [u32; CKPT_POINTS],
     /// Crashes while the machine was `Stopping`.
     pub crash_in_stopping: u32,
-    /// Crashes within `warm_crash_window` steps after a clean reopen was `Ready`.
+    /// Crashes within `warm_crash_window` steps after a clean reopen was `Ready`. Whether that
+    /// start was warm is not visible here; `stage6_runner.rs` counts it on the real shard.
     pub crash_after_warm: u32,
     /// Cache keys found (a value, not `NOT_FOUND`) by the observation after a clean reopen.
     pub cache_found_after_clean: u32,
@@ -1169,7 +1170,6 @@ impl<M: Machine> Runner<M> {
         if reopen {
             self.stats.reopens += 1;
             if std::mem::take(&mut self.clean_next) {
-                self.stats.clean_reopens += 1;
                 self.clean_open = true;
                 self.warm_pending = true;
             }
@@ -1381,7 +1381,14 @@ impl<M: Machine> Runner<M> {
         self.machine = None;
         self.queue.clear();
         self.wakes.clear();
-        self.checker.on_crash();
+        // D-36 covers a crash before the store is `Ready` or while it stops. In any other mode
+        // the dirty superblock must be durable (INV-20), so a warm start is a bug to report.
+        let may_be_warm = matches!(self.mode, Mode::Stopping | Mode::Opening { .. });
+        if may_be_warm && disk_permits_warm_start(&self.disk) {
+            self.checker.on_warm_crash();
+        } else {
+            self.checker.on_crash();
+        }
         self.workload.reset_conns();
         self.note(Seen::Crash);
         self.mode = Mode::Opening { reopen: true };
@@ -1525,9 +1532,22 @@ impl<M: Machine> Runner<M> {
     fn draw_aim(&mut self) -> Option<Aim> {
         let c = self.sc.ckpt.filter(|c| c.aim_pct > 0)?;
         if self.fault_rng.chance(u32::from(c.aim_pct), PCT) {
-            let i = self.fault_rng.below(CKPT_POINTS as u64);
+            // Narrow checkpoints fit in one segment. Only the wide seeds can
+            // target the gap between two checkpoint writes.
+            let last = CKPT_POINTS as u64;
+            let i = match self.sc.machine {
+                MachineKind::ShardFile { nbuckets, .. } if c.wide_pct > 0 => {
+                    if nbuckets < c.wide_nbuckets {
+                        1 + self.fault_rng.below(last - 1)
+                    } else {
+                        // Give the point that only wide seeds can hit extra chances.
+                        self.fault_rng.below(last + 2) % last
+                    }
+                }
+                _ => self.fault_rng.below(last),
+            };
             Some(Aim::At {
-                target: CkptPoint::ALL[usize::try_from(i).unwrap_or(0)],
+                target: CkptPoint::ALL[i as usize],
                 left: c.aim_wait,
             })
         } else {
@@ -1701,6 +1721,7 @@ impl<M: Machine> Runner<M> {
         if !std::mem::take(&mut self.warm_pending) {
             return;
         }
+        self.stats.clean_reopens += 1;
         let Some(c) = self.sc.ckpt else {
             return;
         };
@@ -2583,6 +2604,151 @@ fn durable_copy(disk: &SimDisk, i: usize) -> Result<Superblock, String> {
         return Err("not durable".to_string());
     }
     decode_superblock(&disk.read_at(at, len)).map_err(|e| format!("durable but invalid ({e:?})"))
+}
+
+/// D-32 and D-36, checked on the disk after SimDisk has applied the crash.
+fn disk_permits_warm_start(disk: &SimDisk) -> bool {
+    if disk.size() < 2 * SB_SIZE {
+        return false;
+    }
+    let (Ok(a), Ok(b)) = (durable_copy(disk, 0), durable_copy(disk, 1)) else {
+        return false;
+    };
+    if a.store_id != b.store_id
+        || a.shard_id != b.shard_id
+        || a.nshards != b.nshards
+        || a.hash_seed != b.hash_seed
+        || a.ssd_segs != b.ssd_segs
+        || a.d0_first_seg != b.d0_first_seg
+        || a.nbuckets != b.nbuckets
+    {
+        return false;
+    }
+    let sb = if a.sb_seq >= b.sb_seq { a } else { b };
+    if !sb.clean {
+        return false;
+    }
+    let store_id = u64::from_le_bytes(sb.store_id[..8].try_into().unwrap());
+    warm_checkpoint_tail(disk, &sb, store_id)
+        .is_some_and(|tail| !d0_has_replay_record(disk, &sb, store_id, tail))
+}
+
+#[derive(Clone, Copy)]
+struct ReplayPoint {
+    seg: SegId,
+    off: u32,
+    chain_seq: u64,
+}
+
+/// Scan the checkpoint entry framing and its state record (formats.md §9).
+/// Index and segment-table consistency are checked separately at reopen.
+fn warm_checkpoint_tail(disk: &SimDisk, sb: &Superblock, store_id: u64) -> Option<ReplayPoint> {
+    const ENTRY_HEADER: usize = 16;
+    let mut next = sb.ckpt_first_seg;
+    let mut tail = None;
+    for chain_seq in 1..=u64::from(sb.ssd_segs) {
+        let (header, image) = read_segment(disk, sb, next?, Stream::Ckpt, store_id, chain_seq)?;
+        next = header.next_seg;
+        let mut bytes = &image[SEG_HDR as usize..];
+        while let Some(hdr) = bytes.first_chunk::<ENTRY_HEADER>() {
+            if *hdr == [0; ENTRY_HEADER] {
+                break;
+            }
+            let len = le_u32(&hdr[4..]) as usize;
+            let body = bytes.get(ENTRY_HEADER..ENTRY_HEADER + len)?;
+            let mut crc = Crc32c::new();
+            crc.update(&hdr[..12]);
+            crc.update(body);
+            if crc.finish() != le_u32(&hdr[12..]) || hdr[1..4] != [0; 3] {
+                return None;
+            }
+            match hdr[0] {
+                1..=3 if tail.is_none() => {}
+                4 if len == 64 && tail.is_none() => {
+                    let lsn = u64::from_le_bytes(body[..8].try_into().unwrap());
+                    let off = le_u32(&body[28..]);
+                    let seg = SegId(le_u32(&body[24..]));
+                    if body[48] != 1
+                        || le_u32(&body[52..]) != sb.epoch
+                        || lsn != sb.ckpt_lsn
+                        || seg.0 >= sb.ssd_segs
+                        || !(SEG_HDR..=SEG_SIZE).contains(&off)
+                        || !off.is_multiple_of(8)
+                    {
+                        return None;
+                    }
+                    tail = Some(ReplayPoint {
+                        seg,
+                        off,
+                        chain_seq: u64::from_le_bytes(body[56..64].try_into().unwrap()),
+                    });
+                }
+                5 if len == 0 => return tail,
+                _ => return None,
+            }
+            bytes = bytes.get(ENTRY_HEADER + len.next_multiple_of(8)..)?;
+        }
+    }
+    None
+}
+
+fn le_u32(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes[..4].try_into().unwrap())
+}
+
+fn read_segment(
+    disk: &SimDisk,
+    sb: &Superblock,
+    seg: SegId,
+    stream: Stream,
+    store_id: u64,
+    chain_seq: u64,
+) -> Option<(SegHeader, Vec<u8>)> {
+    if seg.0 >= sb.ssd_segs {
+        return None;
+    }
+    let at = SEG_BASE + u64::from(seg.0) * u64::from(SEG_SIZE);
+    disk.check_range(at, u64::from(SEG_SIZE)).ok()?;
+    let image = disk.read(at, SEG_SIZE);
+    let header = decode_seg_header(&image).ok()?;
+    (header.seg_id == seg
+        && header.stream == stream
+        && header.store_id == store_id
+        && header.chain_seq == chain_seq)
+        .then_some((header, image))
+}
+
+/// Only the first accepted record matters. Before that record, the replay
+/// rule can try the replay point, the next block boundary and next_seg.
+fn d0_has_replay_record(disk: &SimDisk, sb: &Superblock, store_id: u64, tail: ReplayPoint) -> bool {
+    let Some((header, image)) =
+        read_segment(disk, sb, tail.seg, Stream::D0, store_id, tail.chain_seq)
+    else {
+        return false;
+    };
+    let crc = RecordCrc::new(store_id);
+    let accepts = |image: &[u8], off: u32| {
+        record::decode(&image[off as usize..], SEG_SIZE - off, &crc).is_ok_and(|rec| {
+            rec.class == Class::Durable
+                && Some(rec.lsn) == sb.ckpt_lsn.checked_add(1)
+                && rec.epoch >= sb.epoch
+        })
+    };
+    if accepts(&image, tail.off) {
+        return true;
+    }
+    // With no record before the replay point, recovery looks no further.
+    if tail.off == SEG_HDR {
+        return false;
+    }
+    if !tail.off.is_multiple_of(BLOCK) && accepts(&image, tail.off.next_multiple_of(BLOCK)) {
+        return true;
+    }
+    header
+        .next_seg
+        .zip(tail.chain_seq.checked_add(1))
+        .and_then(|(seg, seq)| read_segment(disk, sb, seg, Stream::D0, store_id, seq))
+        .is_some_and(|(_, image)| accepts(&image, SEG_HDR))
 }
 
 /// `Ok` unless a `Write` of `len` bytes at `offset` breaks the rule of `formats.md`
