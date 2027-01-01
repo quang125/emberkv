@@ -249,7 +249,9 @@ Walking one segment, starting at `p` (offset 64, or `replay_off` for the replay 
 
 When a segment ends, for whatever reason, always consider its `next_seg`: its header must be valid per section 7.5 (CRC, `stream` is D0, `seg_id` exactly equal to the ID of the segment being read, `store_id` matches, `chain_seq` equals that of the previous segment plus 1) **and** the record at its offset 64 must be accepted. If both are met, keep walking that segment from offset 64. If not, the chain ends.
 
-The replay segment must also have a header that passes the checks above, with `chain_seq` equal to the expected value. If it does not pass, no record is accepted and the chain ends immediately.
+The replay segment must also have a header that passes the checks above, with `chain_seq` equal to the expected value. If it does not pass after the one reread of `architecture.md` section 13.2: when `replay_off` is greater than 64, the open ends with `Fatal` (D-33); when it is 64, no record is accepted and the chain ends immediately.
+
+One case ends the open instead of the chain. When the state entry of the checkpoint has a higher `epoch` than the chosen superblock (no writer leaves such a disk), a durable record with `lsn == want` and an `epoch` lower than that of the state entry is neither accepted nor passed over: the segment is read again once, and then the open ends with `Fatal`, before anything is written.
 
 Why this rule is correct: each commit batch starts at the start of a block, so after a torn batch, the first record of the next run is always exactly at the start of the block that follows the last accepted record. The leftover torn part lies in the middle of a block and is jumped over. An old record left at the start of a later block is rejected thanks to `lsn` or `epoch`. The start of the next block may also lie in the middle of the value of a torn record; the bytes there are chosen by the client, and are rejected thanks to the `crc` that includes `store_id` (section 6).
 
