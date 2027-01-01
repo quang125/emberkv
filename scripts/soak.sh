@@ -272,6 +272,7 @@ DURABLE_PORT='$DURABLE_PORT'
 MIXED_FATAL_ABORT='$MIXED_FATAL_ABORT'
 DURABLE_FATAL_ABORT='$DURABLE_FATAL_ABORT'
 MIXED_CRASHED='$MIXED_CRASHED'
+MIXED_CACHE_SEGS_BASE='${MIXED_CACHE_SEGS_BASE:-0}'
 EOF
     mv -f "$tmp" "$STATE_FILE"
 }
@@ -548,6 +549,31 @@ start_server_for_dir() {
     fi
 }
 
+# Returns the cache_segs value of the last CSV data row for phase $1, or
+# "unknown" if no numeric sample exists.
+last_csv_cache_segs() {
+    local phase="$1"
+    if [[ ! -f "$CSV_FILE" ]]; then
+        echo "unknown"
+        return 0
+    fi
+    LC_ALL=C awk -F, -v p="$phase" '
+        NR == 1 {
+            for (i = 1; i <= NF; i++) col[$i] = i
+            next
+        }
+        /^#/ { next }
+        ("phase" in col) && ("cache_segs" in col) && $(col["phase"]) == p {
+            last = $(col["cache_segs"])
+            found = 1
+        }
+        END {
+            if (found && last ~ /^[0-9]+$/) print last
+            else print "unknown"
+        }
+    ' "$CSV_FILE"
+}
+
 ensure_server_running() {
     local which="$1"
     local pid start port store_dir log_file
@@ -574,6 +600,9 @@ ensure_server_running() {
     # A new server has new counters: tell "check" if this phase has samples.
     local restarted=0
     if [[ "$PHASE" == "${which}_running" ]]; then
+        if [[ "$which" == "mixed" ]]; then
+            MIXED_CACHE_SEGS_BASE="$(last_csv_cache_segs mixed)"
+        fi
         echo "#RESTART phase=$which" >>"$CSV_FILE"
         restarted=1
     fi
@@ -642,24 +671,32 @@ sample_server() {
             ckpt_count="$(counter ckpt_count "$tmp_stats")"
             ckpt_count="${ckpt_count:-absent}"
 
-            # Direct counter if a future stage adds one; otherwise conservative
-            # lower bound: floor(ssd_bytes_c / 1 MiB) - freed cache segments.
+            # Direct counter if a future stage adds one; otherwise add counter
+            # deltas since server start to the pre-restart base (0 before any
+            # restart). Never report 0 when the count cannot be known.
             local direct_cseg
             direct_cseg="$(counter cseg_used "$tmp_stats")"
             if [[ -z "$direct_cseg" ]]; then
                 direct_cseg="$(counter cache_segs "$tmp_stats")"
             fi
+            local base="0"
+            if [[ "$phase" == "mixed" ]]; then
+                base="${MIXED_CACHE_SEGS_BASE:-0}"
+            fi
             if [[ "$direct_cseg" =~ ^[0-9]+$ ]]; then
                 cache_segs="$direct_cseg"
-            elif [[ "$ssd_bytes_c" =~ ^[0-9]+$ && "$cseg_exp" =~ ^[0-9]+$ &&
-                "$cseg_evict" =~ ^[0-9]+$ ]]; then
+            elif [[ "$base" =~ ^[0-9]+$ && "$ssd_bytes_c" =~ ^[0-9]+$ &&
+                "$cseg_exp" =~ ^[0-9]+$ && "$cseg_evict" =~ ^[0-9]+$ ]]; then
                 local written=$((ssd_bytes_c / 1048576))
                 local freed=$((cseg_exp + cseg_evict))
-                if ((written > freed)); then
-                    cache_segs=$((written - freed))
+                local total=$((base + written))
+                if ((total >= freed)); then
+                    cache_segs=$((total - freed))
                 else
-                    cache_segs=0
+                    cache_segs="unknown"
                 fi
+            else
+                cache_segs="unknown"
             fi
         fi
     fi
@@ -768,6 +805,7 @@ soak_run() {
         MIXED_SERVER_START="${MIXED_SERVER_START:-}"
         DURABLE_SERVER_START="${DURABLE_SERVER_START:-}"
         MIXED_CRASHED="${MIXED_CRASHED:-0}"
+        MIXED_CACHE_SEGS_BASE="${MIXED_CACHE_SEGS_BASE:-0}"
         if [[ "$PHASE" == "failed" ]]; then
             echo "soak: the run in $SOAK_DIR failed (see #FAILED in $CSV_FILE); it cannot be resumed, use a new SOAK_DIR" >&2
             exit 1
@@ -866,6 +904,7 @@ soak_run() {
         MIXED_FATAL_ABORT=0
         DURABLE_FATAL_ABORT=0
         MIXED_CRASHED=0
+        MIXED_CACHE_SEGS_BASE=0
         echo "$CSV_HEADER" >"$CSV_FILE"
         save_state
     fi
@@ -1309,8 +1348,12 @@ soak_check() {
             if (name == "alive" || name == "fatal") max = "1"
             if (name == "elapsed_s" || name == "rss_kb") max = exact
             value = name in col ? $(col[name]) : ""
-            sample[name] = parse(name, value, where, kind, min, max, 0)
-            if (sample[name] == "") invalid = 1
+            if (name == "cache_segs" && value == "unknown") {
+                sample[name] = "unknown"
+            } else {
+                sample[name] = parse(name, value, where, kind, min, max, 0)
+                if (sample[name] == "") invalid = 1
+            }
         }
         if (sample["err_corrupt"] == "" || sample["err_corrupt"] != "0")
             add_fail("no_err_corrupt", where ": err_corrupt=" sample["err_corrupt"])
@@ -1336,6 +1379,11 @@ soak_check() {
         if (p == "mixed") {
             rss[n] = sample["rss_kb"] + 0
             cache[n] = sample["cache_segs"]
+            if (cache[n] == "unknown") {
+                add_fail("cache_segs_unknown", where ": cache_segs is unknown (missing cache segment count sample; elapsed_s=" e ")")
+            }
+        } else if (sample["cache_segs"] == "unknown") {
+            add_fail("cache_segs_unknown", where ": cache_segs is unknown (missing cache segment count sample; elapsed_s=" e ")")
         }
     }
     function check_full(p, start,    i, value, prev, in_window, samples) {
@@ -1350,8 +1398,10 @@ soak_check() {
             if (in_window && (samples > 1 || restart[p, i] || p == "durable") && greater(value, prev))
                 add_fail(p "_full_ssd_increased", prev " -> " value " at " elapsed[p, i] "s")
             if (p == "mixed") {
-                if (min_cache == "" || greater(min_cache, cache[i])) min_cache = cache[i]
-                if (cache[i] == "0") add_fail("cache_segs_empty", "elapsed_s=" elapsed[p, i])
+                if (cache[i] != "unknown") {
+                    if (min_cache == "" || greater(min_cache, cache[i])) min_cache = cache[i]
+                    if (cache[i] == "0") add_fail("cache_segs_empty", "elapsed_s=" elapsed[p, i])
+                }
             }
             prev = value
         }

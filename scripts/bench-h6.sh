@@ -36,6 +36,9 @@ readonly MIN_FULL_RUNS=3
 readonly STANDARD_FSYNC_ITERS=100000
 readonly STANDARD_FSYNC_BLOCK_SIZE=4096
 readonly STANDARD_CONNS_SAT=64
+readonly MIN_H6_SECONDS=10
+readonly MIN_H6_OPS=1000
+readonly MAX_RATE_ERR_PCT=2
 
 # --- CLI defaults ---
 WORK_DIR=""
@@ -143,6 +146,30 @@ extract_kv() {
         END { if (found) print value }
     ' "$file")" || return 1
     trim "$val"
+}
+
+# Extract the value of "<key>=<value>" within section "[$2]" of file "$1".
+extract_section_kv() {
+    local file="$1" section="$2" key="$3"
+    local val
+    val="$(awk -v sec="[$section]" -v k="$key" '
+        /^\[/ { in_sec = ($0 == sec); next }
+        in_sec && index($0, k "=") == 1 { value = substr($0, length(k) + 2); found = 1 }
+        END { if (found) print value }
+    ' "$file")" || return 1
+    trim "$val"
+}
+
+# Return 0 iff achieved ($1) is within $3 percent of target ($2 > 0).
+rate_within_pct() {
+    local achieved="$1" target="$2" pct="$3"
+    [[ "$achieved" =~ ^[0-9]+(\.[0-9]+)?$ && "$target" =~ ^[0-9]+(\.[0-9]+)?$ ]] || return 1
+    awk -v a="$achieved" -v t="$target" -v p="$pct" 'BEGIN {
+        if (t + 0 <= 0) exit 1
+        d = a - t
+        if (d < 0) d = -d
+        exit (d * 100.0 <= p * t + 1e-9) ? 0 : 1
+    }'
 }
 
 # Compute "median min max range" from one or more numeric arguments.
@@ -399,6 +426,11 @@ print_dry_run_plan() {
         buf_flag=" --allow-buffered"
     fi
 
+    local emb_warmup_args=()
+    if awk -v w="$WARMUP_SECONDS" 'BEGIN { exit (w + 0 > 0) ? 0 : 1 }'; then
+        emb_warmup_args=(--warmup-seconds "$WARMUP_SECONDS")
+    fi
+
     echo "# dry-run: no commands will be executed (pass --execute to run)"
     echo "# work_dir=$WORK_DIR out_dir=$OUT_DIR runs=$RUNS transport=$TRANSPORT plp=$PLP smoke=$SMOKE"
     echo "# fsync_iters=$FSYNC_ITERS fsync_block_size=$FSYNC_BLOCK_SIZE seconds=$SECONDS_PER_LEVEL warmup_seconds=$WARMUP_SECONDS conns_sat=$CONNS_SAT"
@@ -410,14 +442,14 @@ print_dry_run_plan() {
         echo "$(format_cmd "$server_cmd" format --dir "$WORK_DIR/store-run-$i" --shards 1 --shard-gb "$SHARD_GB" --max-keys "$KEYS" --force)"
         if [[ "$TRANSPORT" == tcp ]]; then
             echo "${cg_prefix}$(format_cmd "$server_cmd" run --dir "$WORK_DIR/store-run-$i" --port "<free-port>" --ram-gb "$RAM_GB")${buf_flag} &"
-            echo "# level 1 (1 conn, closed): $(format_cmd "$bench_cmd" mix --port "<free-port>" --keys "$KEYS" --key-size "$KEY_SIZE" --value-size "$VALUE_SIZE" --class durable --get-pct 0 --seconds "$SECONDS_PER_LEVEL" --conns 1 --mode closed --zipf 0 --out "$OUT_DIR/put-c1-run-$i.txt")"
-            echo "# level 2 ($CONNS_SAT conns, closed): $(format_cmd "$bench_cmd" mix --port "<free-port>" --keys "$KEYS" --key-size "$KEY_SIZE" --value-size "$VALUE_SIZE" --class durable --get-pct 0 --seconds "$SECONDS_PER_LEVEL" --conns "$CONNS_SAT" --mode closed --zipf 0 --out "$OUT_DIR/put-c64-run-$i.txt")"
-            echo "# level 3 (half max, open): $(format_cmd "$bench_cmd" mix --port "<free-port>" --keys "$KEYS" --key-size "$KEY_SIZE" --value-size "$VALUE_SIZE" --class durable --get-pct 0 --seconds "$SECONDS_PER_LEVEL" --conns "$CONNS_SAT" --mode open --rate "${OPEN_RATE:-<level2_ops_per_s / 2>}" --zipf 0 --out "$OUT_DIR/put-half-run-$i.txt")"
+            echo "# level 1 (1 conn, closed): $(format_cmd "$bench_cmd" mix --port "<free-port>" --keys "$KEYS" --key-size "$KEY_SIZE" --value-size "$VALUE_SIZE" --class durable --get-pct 0 --seconds "$SECONDS_PER_LEVEL" --conns 1 --mode closed --zipf 0 --seed "$((i * 10 + 1))" --out "$OUT_DIR/put-c1-run-$i.txt")"
+            echo "# level 2 ($CONNS_SAT conns, closed): $(format_cmd "$bench_cmd" mix --port "<free-port>" --keys "$KEYS" --key-size "$KEY_SIZE" --value-size "$VALUE_SIZE" --class durable --get-pct 0 --seconds "$SECONDS_PER_LEVEL" --conns "$CONNS_SAT" --mode closed --zipf 0 --seed "$((i * 10 + 2))" --out "$OUT_DIR/put-c64-run-$i.txt")"
+            echo "# level 3 (half max, open): $(format_cmd "$bench_cmd" mix --port "<free-port>" --keys "$KEYS" --key-size "$KEY_SIZE" --value-size "$VALUE_SIZE" --class durable --get-pct 0 --seconds "$SECONDS_PER_LEVEL" --conns "$CONNS_SAT" --mode open --rate "${OPEN_RATE:-<level2_ops_per_s / 2>}" --zipf 0 --seed "$((i * 10 + 3))" --out "$OUT_DIR/put-half-run-$i.txt")"
             echo "# stop server PID cleanly and remove $WORK_DIR/store-run-$i"
         else
-            echo "# level 1 (1 conn, embedded): ${cg_prefix}$(format_cmd "$bench_cmd" mix --embedded --dir "$WORK_DIR/store-run-$i" --ram-gb "$RAM_GB" --no-prefill --keys "$KEYS" --key-size "$KEY_SIZE" --value-size "$VALUE_SIZE" --class durable --get-pct 0 --seconds "$SECONDS_PER_LEVEL" --conns 1 --mode closed --zipf 0 --out "$OUT_DIR/put-c1-run-$i.txt")"
-            echo "# level 2 ($CONNS_SAT conns, embedded): ${cg_prefix}$(format_cmd "$bench_cmd" mix --embedded --dir "$WORK_DIR/store-run-$i" --ram-gb "$RAM_GB" --no-prefill --keys "$KEYS" --key-size "$KEY_SIZE" --value-size "$VALUE_SIZE" --class durable --get-pct 0 --seconds "$SECONDS_PER_LEVEL" --conns "$CONNS_SAT" --mode closed --zipf 0 --out "$OUT_DIR/put-c64-run-$i.txt")"
-            echo "# level 3 (half max, open, embedded): ${cg_prefix}$(format_cmd "$bench_cmd" mix --embedded --dir "$WORK_DIR/store-run-$i" --ram-gb "$RAM_GB" --no-prefill --keys "$KEYS" --key-size "$KEY_SIZE" --value-size "$VALUE_SIZE" --class durable --get-pct 0 --seconds "$SECONDS_PER_LEVEL" --conns "$CONNS_SAT" --mode open --rate "${OPEN_RATE:-<level2_ops_per_s / 2>}" --zipf 0 --out "$OUT_DIR/put-half-run-$i.txt")"
+            echo "# level 1 (1 conn, embedded): ${cg_prefix}$(format_cmd "$bench_cmd" mix --embedded --dir "$WORK_DIR/store-run-$i" --ram-gb "$RAM_GB" --no-prefill --keys "$KEYS" --key-size "$KEY_SIZE" --value-size "$VALUE_SIZE" --class durable --get-pct 0 --conns 1 --mode closed --zipf 0 "${emb_warmup_args[@]}" --seed "$((i * 10 + 1))" --seconds "$SECONDS_PER_LEVEL" --out "$OUT_DIR/put-c1-run-$i.txt")"
+            echo "# level 2 ($CONNS_SAT conns, embedded): ${cg_prefix}$(format_cmd "$bench_cmd" mix --embedded --dir "$WORK_DIR/store-run-$i" --ram-gb "$RAM_GB" --no-prefill --keys "$KEYS" --key-size "$KEY_SIZE" --value-size "$VALUE_SIZE" --class durable --get-pct 0 --conns "$CONNS_SAT" --mode closed --zipf 0 "${emb_warmup_args[@]}" --seed "$((i * 10 + 2))" --seconds "$SECONDS_PER_LEVEL" --out "$OUT_DIR/put-c64-run-$i.txt")"
+            echo "# level 3 (half max, open, embedded): ${cg_prefix}$(format_cmd "$bench_cmd" mix --embedded --dir "$WORK_DIR/store-run-$i" --ram-gb "$RAM_GB" --no-prefill --keys "$KEYS" --key-size "$KEY_SIZE" --value-size "$VALUE_SIZE" --class durable --get-pct 0 --conns "$CONNS_SAT" --mode open --rate "${OPEN_RATE:-<level2_ops_per_s / 2>}" --zipf 0 "${emb_warmup_args[@]}" --seed "$((i * 10 + 3))" --seconds "$SECONDS_PER_LEVEL" --out "$OUT_DIR/put-half-run-$i.txt")"
         fi
     done
     echo "# compute medians/ranges and H6 = median(put_half_p99_us) / median(fsync_fallocate_p99_us) -> $OUT_DIR/h6-summary.json"
@@ -448,6 +480,7 @@ wait_for_server() {
 
 run_put_level() {
     local transport="$1" port="$2" store_dir="$3" conns="$4" mode="$5" rate="$6" out_file="$7"
+    local measure_seed="${8:-1}" warmup_seed="${9:-1000001}"
     local common=(
         mix
         --keys "$KEYS"
@@ -464,22 +497,18 @@ run_put_level() {
     fi
     if [[ "$transport" == tcp ]]; then
         common+=(--port "$port")
+        if awk -v w="$WARMUP_SECONDS" 'BEGIN { exit (w + 0 > 0) ? 0 : 1 }'; then
+            "$BENCH_BIN" "${common[@]}" --seed "$warmup_seed" --seconds "$WARMUP_SECONDS" >/dev/null
+        fi
+        "$BENCH_BIN" "${common[@]}" --seed "$measure_seed" --seconds "$SECONDS_PER_LEVEL" --out "$out_file"
     else
         common+=(--embedded --dir "$store_dir" --ram-gb "$RAM_GB" --no-prefill)
-    fi
-
-    if awk -v w="$WARMUP_SECONDS" 'BEGIN { exit (w + 0 > 0) ? 0 : 1 }'; then
-        if [[ "$transport" == tcp ]]; then
-            "$BENCH_BIN" "${common[@]}" --seconds "$WARMUP_SECONDS" >/dev/null
-        else
-            run_with_mem_limit "$BENCH_BIN" "${common[@]}" --seconds "$WARMUP_SECONDS" >/dev/null
+        local warmup_args=()
+        if awk -v w="$WARMUP_SECONDS" 'BEGIN { exit (w + 0 > 0) ? 0 : 1 }'; then
+            warmup_args=(--warmup-seconds "$WARMUP_SECONDS")
         fi
-    fi
-
-    if [[ "$transport" == tcp ]]; then
-        "$BENCH_BIN" "${common[@]}" --seconds "$SECONDS_PER_LEVEL" --out "$out_file"
-    else
-        run_with_mem_limit "$BENCH_BIN" "${common[@]}" --seconds "$SECONDS_PER_LEVEL" --out "$out_file"
+        run_with_mem_limit "$BENCH_BIN" "${common[@]}" "${warmup_args[@]}" --seed "$measure_seed" \
+            --seconds "$SECONDS_PER_LEVEL" --out "$out_file"
     fi
 }
 
@@ -511,9 +540,13 @@ summarize_results() {
     local c64_ops=() c64_p50s=() c64_p99s=() c64_p999s=()
     local half_rates=() half_ops=() half_p50s=() half_p99s=() half_p999s=()
     local all_o_direct=1
+    local all_iters_ok=1 all_block_size_ok=1 all_conns_sat_ok=1
+    local all_elapsed_ok=1 all_ops_ok=1 all_rate_ok=1 all_errors_zero=1
     local seen_iters="" seen_block_size="" seen_conns_sat=""
+    local iters_consistent=1 block_size_consistent=1 conns_sat_consistent=1
 
-    local i ff c1f c64f hf v
+    local i ff c1f c64f hf v run_iters run_param_iters run_bs run_param_bs run_c1_conns run_cs run_hf_conns
+    local lvl_f lvl_elapsed lvl_ops lvl_err_full lvl_err_corrupt lvl_over_100s hf_rate hf_ops_per_s
     for i in "${run_ids[@]}"; do
         ff="$dir/fsync-floor-run-$i.txt"
         c1f="$dir/put-c1-run-$i.txt"
@@ -523,33 +556,90 @@ summarize_results() {
             [[ -r "$req" ]] || die "missing run $i result file: $req"
         done
 
-        v="$(extract_kv "$ff" o_direct)"; [[ "$v" == true ]] || all_o_direct=0
-        seen_iters="$(extract_kv "$ff" iters)"
-        seen_block_size="$(extract_kv "$ff" block_size)"
-        seen_conns_sat="$(extract_kv "$c64f" conns)"
+        v="$(extract_section_kv "$ff" result o_direct)"; [[ "$v" == true ]] || all_o_direct=0
 
-        fa_p50s+=("$(extract_kv "$ff" fallocate_p50_us)")
-        fa_p99s+=("$(extract_kv "$ff" fallocate_p99_us)")
-        fa_p999s+=("$(extract_kv "$ff" fallocate_p999_us)")
-        ow_p50s+=("$(extract_kv "$ff" overwrite_p50_us)")
-        ow_p99s+=("$(extract_kv "$ff" overwrite_p99_us)")
-        ow_p999s+=("$(extract_kv "$ff" overwrite_p999_us)")
+        run_iters="$(extract_section_kv "$ff" result iters)"
+        run_param_iters="$(extract_section_kv "$ff" params iters)"
+        [[ "$run_iters" == "$STANDARD_FSYNC_ITERS" ]] || all_iters_ok=0
+        if [[ -n "$run_param_iters" && "$run_param_iters" != "$run_iters" ]]; then
+            all_iters_ok=0
+        fi
+        if [[ -z "$seen_iters" ]]; then
+            seen_iters="$run_iters"
+        elif [[ "$seen_iters" != "$run_iters" ]]; then
+            iters_consistent=0
+        fi
 
-        c1_ops+=("$(extract_kv "$c1f" ops_per_s)")
-        c1_p50s+=("$(extract_kv "$c1f" p50_us)")
-        c1_p99s+=("$(extract_kv "$c1f" p99_us)")
-        c1_p999s+=("$(extract_kv "$c1f" p999_us)")
+        run_bs="$(extract_section_kv "$ff" result block_size)"
+        run_param_bs="$(extract_section_kv "$ff" params block_size)"
+        [[ "$run_bs" == "$STANDARD_FSYNC_BLOCK_SIZE" ]] || all_block_size_ok=0
+        if [[ -n "$run_param_bs" && "$run_param_bs" != "$run_bs" ]]; then
+            all_block_size_ok=0
+        fi
+        if [[ -z "$seen_block_size" ]]; then
+            seen_block_size="$run_bs"
+        elif [[ "$seen_block_size" != "$run_bs" ]]; then
+            block_size_consistent=0
+        fi
 
-        c64_ops+=("$(extract_kv "$c64f" ops_per_s)")
-        c64_p50s+=("$(extract_kv "$c64f" p50_us)")
-        c64_p99s+=("$(extract_kv "$c64f" p99_us)")
-        c64_p999s+=("$(extract_kv "$c64f" p999_us)")
+        run_c1_conns="$(extract_section_kv "$c1f" params conns)"
+        run_cs="$(extract_section_kv "$c64f" params conns)"
+        run_hf_conns="$(extract_section_kv "$hf" params conns)"
+        if [[ "$run_c1_conns" != "1" || "$run_cs" != "$STANDARD_CONNS_SAT" || "$run_hf_conns" != "$STANDARD_CONNS_SAT" ]]; then
+            all_conns_sat_ok=0
+        fi
+        if [[ -z "$seen_conns_sat" ]]; then
+            seen_conns_sat="$run_cs"
+        elif [[ "$seen_conns_sat" != "$run_cs" ]]; then
+            conns_sat_consistent=0
+        fi
 
-        half_rates+=("$(extract_kv "$hf" rate)")
-        half_ops+=("$(extract_kv "$hf" ops_per_s)")
-        half_p50s+=("$(extract_kv "$hf" p50_us)")
-        half_p99s+=("$(extract_kv "$hf" p99_us)")
-        half_p999s+=("$(extract_kv "$hf" p999_us)")
+        for lvl_f in "$c1f" "$c64f" "$hf"; do
+            lvl_elapsed="$(extract_section_kv "$lvl_f" result elapsed_s)"
+            if [[ ! "$lvl_elapsed" =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
+                ! awk -v e="$lvl_elapsed" -v m="$MIN_H6_SECONDS" 'BEGIN { exit (e + 0 >= m + 0) ? 0 : 1 }'; then
+                all_elapsed_ok=0
+            fi
+            lvl_ops="$(extract_section_kv "$lvl_f" result ops)"
+            if [[ ! "$lvl_ops" =~ ^[0-9]+$ ]] || ((lvl_ops < MIN_H6_OPS)); then
+                all_ops_ok=0
+            fi
+            lvl_err_full="$(extract_section_kv "$lvl_f" result err_full)"
+            lvl_err_corrupt="$(extract_section_kv "$lvl_f" result err_corrupt)"
+            lvl_over_100s="$(extract_section_kv "$lvl_f" result latency_over_100s)"
+            if [[ "$lvl_err_full" != "0" || "$lvl_err_corrupt" != "0" || "$lvl_over_100s" != "0" ]]; then
+                all_errors_zero=0
+            fi
+        done
+
+        hf_rate="$(extract_section_kv "$hf" params rate)"
+        hf_ops_per_s="$(extract_section_kv "$hf" result ops_per_s)"
+        if ! rate_within_pct "$hf_ops_per_s" "$hf_rate" "$MAX_RATE_ERR_PCT"; then
+            all_rate_ok=0
+        fi
+
+        fa_p50s+=("$(extract_section_kv "$ff" result fallocate_p50_us)")
+        fa_p99s+=("$(extract_section_kv "$ff" result fallocate_p99_us)")
+        fa_p999s+=("$(extract_section_kv "$ff" result fallocate_p999_us)")
+        ow_p50s+=("$(extract_section_kv "$ff" result overwrite_p50_us)")
+        ow_p99s+=("$(extract_section_kv "$ff" result overwrite_p99_us)")
+        ow_p999s+=("$(extract_section_kv "$ff" result overwrite_p999_us)")
+
+        c1_ops+=("$(extract_section_kv "$c1f" result ops_per_s)")
+        c1_p50s+=("$(extract_section_kv "$c1f" result p50_us)")
+        c1_p99s+=("$(extract_section_kv "$c1f" result p99_us)")
+        c1_p999s+=("$(extract_section_kv "$c1f" result p999_us)")
+
+        c64_ops+=("$(extract_section_kv "$c64f" result ops_per_s)")
+        c64_p50s+=("$(extract_section_kv "$c64f" result p50_us)")
+        c64_p99s+=("$(extract_section_kv "$c64f" result p99_us)")
+        c64_p999s+=("$(extract_section_kv "$c64f" result p999_us)")
+
+        half_rates+=("$hf_rate")
+        half_ops+=("$hf_ops_per_s")
+        half_p50s+=("$(extract_section_kv "$hf" result p50_us)")
+        half_p99s+=("$(extract_section_kv "$hf" result p99_us)")
+        half_p999s+=("$(extract_section_kv "$hf" result p999_us)")
     done
 
     local fa_p50_st fa_p99_st fa_p999_st ow_p50_st ow_p99_st ow_p999_st
@@ -622,9 +712,13 @@ summarize_results() {
     if ((SMOKE == 1)); then diag_reasons+=("smoke_mode"); fi
     if ((${#run_ids[@]} < MIN_FULL_RUNS)); then diag_reasons+=("runs_below_${MIN_FULL_RUNS}"); fi
     if ((all_o_direct == 0)); then diag_reasons+=("buffered_io_used"); fi
-    if [[ "$seen_iters" != "$STANDARD_FSYNC_ITERS" ]]; then diag_reasons+=("fsync_iters_not_${STANDARD_FSYNC_ITERS}"); fi
-    if [[ "$seen_block_size" != "$STANDARD_FSYNC_BLOCK_SIZE" ]]; then diag_reasons+=("fsync_block_size_not_${STANDARD_FSYNC_BLOCK_SIZE}"); fi
-    if [[ "$seen_conns_sat" != "$STANDARD_CONNS_SAT" ]]; then diag_reasons+=("conns_sat_not_${STANDARD_CONNS_SAT}"); fi
+    if ((all_iters_ok == 0)); then diag_reasons+=("fsync_iters_not_${STANDARD_FSYNC_ITERS}"); fi
+    if ((all_block_size_ok == 0)); then diag_reasons+=("fsync_block_size_not_${STANDARD_FSYNC_BLOCK_SIZE}"); fi
+    if ((all_conns_sat_ok == 0)); then diag_reasons+=("conns_sat_not_${STANDARD_CONNS_SAT}"); fi
+    if ((all_elapsed_ok == 0)); then diag_reasons+=("elapsed_below_${MIN_H6_SECONDS}s"); fi
+    if ((all_ops_ok == 0)); then diag_reasons+=("ops_below_${MIN_H6_OPS}"); fi
+    if ((all_rate_ok == 0)); then diag_reasons+=("open_rate_outside_${MAX_RATE_ERR_PCT}pct"); fi
+    if ((all_errors_zero == 0)); then diag_reasons+=("put_errors_nonzero"); fi
     if [[ -r "$dir/env.json" ]]; then
         if grep -Eq '"is_wsl"[[:space:]]*:[[:space:]]*true' "$dir/env.json"; then diag_reasons+=("wsl_guest"); fi
         if grep -Eq '"is_vm"[[:space:]]*:[[:space:]]*true' "$dir/env.json"; then is_vm=1; fi
@@ -647,6 +741,11 @@ summarize_results() {
     local o_direct_json="true"
     ((all_o_direct == 1)) || o_direct_json="false"
 
+    local json_iters="null" json_block_size="null" json_conns_sat="null"
+    if ((iters_consistent == 1)) && [[ "$seen_iters" =~ ^[0-9]+$ ]]; then json_iters="$seen_iters"; fi
+    if ((block_size_consistent == 1)) && [[ "$seen_block_size" =~ ^[0-9]+$ ]]; then json_block_size="$seen_block_size"; fi
+    if ((conns_sat_consistent == 1)) && [[ "$seen_conns_sat" =~ ^[0-9]+$ ]]; then json_conns_sat="$seen_conns_sat"; fi
+
     local tmp_json
     tmp_json="$(mktemp -- "$dir/.h6-summary.XXXXXX")"
     {
@@ -661,8 +760,8 @@ summarize_results() {
         printf '  "h6_ratio": %s,\n' "$h6_ratio"
         printf '  "h6_ratio_vs_overwrite": %s,\n' "$h6_vs_overwrite"
         printf '  "fsync_floor": {\n'
-        printf '    "iters": %s,\n' "${seen_iters:-null}"
-        printf '    "block_size": %s,\n' "${seen_block_size:-null}"
+        printf '    "iters": %s,\n' "$json_iters"
+        printf '    "block_size": %s,\n' "$json_block_size"
         printf '    "fallocate": {\n'
         printf '      "p50_us_median": %s,\n' "$fa_p50_med"
         printf '      "p99_us_median": %s,\n' "$fa_p99_med"
@@ -691,7 +790,7 @@ summarize_results() {
         printf '      "p999_us_median": %s\n' "$c1_p999_med"
         printf '    },\n'
         printf '    "conns_sat": {\n'
-        printf '      "conns": %s,\n' "${seen_conns_sat:-null}"
+        printf '      "conns": %s,\n' "$json_conns_sat"
         printf '      "ops_per_s_median": %s,\n' "$c64_ops_med"
         printf '      "p50_us_median": %s,\n' "$c64_p50_med"
         printf '      "p99_us_median": %s,\n' "$c64_p99_med"
@@ -804,25 +903,25 @@ execute_campaign() {
 
         echo "==> level 1: durable PUT (conns=1, closed)"
         run_put_level "$TRANSPORT" "$port" "$ACTIVE_STORE_DIR" 1 closed "" \
-            "$OUT_DIR/put-c1-run-$i.txt"
+            "$OUT_DIR/put-c1-run-$i.txt" "$((i * 10 + 1))" "$((1000000 + i * 10 + 1))"
 
         echo "==> level 2: durable PUT (conns=$CONNS_SAT, closed)"
         run_put_level "$TRANSPORT" "$port" "$ACTIVE_STORE_DIR" "$CONNS_SAT" closed "" \
-            "$OUT_DIR/put-c64-run-$i.txt"
+            "$OUT_DIR/put-c64-run-$i.txt" "$((i * 10 + 2))" "$((1000000 + i * 10 + 2))"
 
         local target_rate
         if [[ -n "$OPEN_RATE" ]]; then
             target_rate="$OPEN_RATE"
         else
             local sat_ops
-            sat_ops="$(extract_kv "$OUT_DIR/put-c64-run-$i.txt" ops_per_s)"
+            sat_ops="$(extract_section_kv "$OUT_DIR/put-c64-run-$i.txt" result ops_per_s)"
             target_rate="$(compute_half_rate "$sat_ops")" ||
                 die "run $i: cannot compute half rate from level 2 ops_per_s='$sat_ops'"
         fi
 
         echo "==> level 3: durable PUT (conns=$CONNS_SAT, open, rate=$target_rate)"
         run_put_level "$TRANSPORT" "$port" "$ACTIVE_STORE_DIR" "$CONNS_SAT" open "$target_rate" \
-            "$OUT_DIR/put-half-run-$i.txt"
+            "$OUT_DIR/put-half-run-$i.txt" "$((i * 10 + 3))" "$((1000000 + i * 10 + 3))"
 
         stop_server
         cleanup_active_store

@@ -49,6 +49,10 @@ pub struct RunReport {
     pub err_corrupt: u64,
     /// Operations slower than 100 s, the largest latency that is measured.
     pub latency_over_100s: u64,
+    /// Open-loop pacing mode (`"spin"` or `"sleep"`), present only in open loop.
+    pub pacing: Option<&'static str>,
+    /// Open-loop sends that started later than 20 us after their schedule.
+    pub late_starts: Option<u64>,
     pub shard_ops: Vec<u64>,
     pub warmup_windows: Vec<f64>,
     pub warmup_elapsed_s: f64,
@@ -100,6 +104,12 @@ impl RunReport {
         let _ = writeln!(s, "err_full={}", self.err_full);
         let _ = writeln!(s, "err_corrupt={}", self.err_corrupt);
         let _ = writeln!(s, "latency_over_100s={}", self.latency_over_100s);
+        if let Some(p) = self.pacing {
+            let _ = writeln!(s, "pacing={p}");
+        }
+        if let Some(late) = self.late_starts {
+            let _ = writeln!(s, "late_starts={late}");
+        }
         let _ = writeln!(s, "hit_cache={}", self.hit_cache);
         let _ = writeln!(s, "miss_cache={}", self.miss_cache);
         let _ = writeln!(
@@ -201,6 +211,8 @@ mod tests {
             err_full: 7,
             err_corrupt: 0,
             latency_over_100s: 0,
+            pacing: None,
+            late_starts: None,
             shard_ops: vec![300, 200],
             warmup_windows: Vec::new(),
             warmup_elapsed_s: 0.0,
@@ -224,5 +236,43 @@ mod tests {
         ));
         assert!(text.contains("[stats_before:shard=0]\nget_cache=1\nput_cache=2\n"));
         assert!(text.contains("[stats_after:shard=0]\nget_cache=251\nput_cache=252\n"));
+    }
+
+    #[test]
+    fn report_renders_open_loop_pacing_and_late_starts() {
+        for pacing in ["spin", "sleep"] {
+            let report = RunReport {
+                params: vec![("mode".into(), "open".into())],
+                ops: 100,
+                requests: 100,
+                elapsed_s: 1.0,
+                ops_per_s: 100.0,
+                p50_us: 10.0,
+                p99_us: 20.0,
+                p999_us: 30.0,
+                hit_cache: 0,
+                miss_cache: 0,
+                hit_durable: 0,
+                miss_durable: 0,
+                err_full: 0,
+                err_corrupt: 0,
+                latency_over_100s: 0,
+                pacing: Some(pacing),
+                late_starts: Some(3),
+                shard_ops: Vec::new(),
+                warmup_windows: Vec::new(),
+                warmup_elapsed_s: 0.0,
+                warmup_stable_spread_pct: None,
+                warmup_ssd_bytes_written: None,
+                measure_ssd_bytes_written: None,
+                warmup_device_bytes_written: None,
+                measure_device_bytes_written: None,
+                shutdown_device_bytes_written: None,
+                stats_before: Vec::new(),
+                stats_after: Vec::new(),
+            };
+            let text = report.render();
+            assert!(text.contains(&format!("pacing={pacing}\nlate_starts=3\n")));
+        }
     }
 }

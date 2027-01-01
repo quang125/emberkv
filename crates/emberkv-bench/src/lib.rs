@@ -45,6 +45,7 @@ use crate::report::{collect_tcp_stats, format_hit_rate, format_us, RunReport, St
 use crate::trace::{replay_trace, TraceCfg, DEFAULT_MAX_SECONDS, DEFAULT_SPEED};
 use crate::workload::{
     choose_class, digits, key_for, value_for, Mode, Rng, TtlDist, Workload, Zipf, SEED,
+    WARMUP_SEED_SALT,
 };
 
 /// Exit code of a bad command line.
@@ -145,10 +146,6 @@ const RUN_VALUE_FLAGS: &[&str] = &[
     "dir",
 ];
 
-/// Seed salt XORed with `spec.seed` during the optional in-process warm-up
-/// phase so warm-up draws from the same distribution without replaying the
-/// exact sequence of the measured window.
-const WARMUP_SEED_SALT: u64 = 0x5741_524D_5550_5345;
 /// Consecutive warm-up windows required to declare steady state (T-9.2 item 3).
 const WARMUP_STABLE_WINDOWS: usize = 3;
 /// Maximum allowed relative spread `((max - min) / mean) * 100` across the
@@ -158,6 +155,11 @@ const WARMUP_STABLE_SPREAD_PCT: f64 = 5.0;
 const WARMUP_DEFAULT_MAX_MULTIPLIER: f64 = 20.0;
 /// Linux `/sys/block/<dev>/stat` sector unit in bytes.
 const SECTOR_BYTES: u64 = 512;
+/// Open-loop spin lead time before a scheduled send deadline (F1).
+const OPEN_SPIN_LEAD: Duration = Duration::from_micros(300);
+/// Open-loop pacing error threshold: sends starting later than this after
+/// their schedule increment `late_starts` (F1).
+const LATE_START_THRESHOLD: Duration = Duration::from_micros(20);
 
 /// Boolean flags shared by `mix` and `ycsb`.
 const RUN_BOOL_FLAGS: &[&str] = &[
@@ -281,6 +283,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError> {
                     ("skipped", s.skipped.to_string()),
                     ("skipped_pct", format!("{:.2}", s.skipped_pct())),
                     ("err_full", s.err_full.to_string()),
+                    ("speed", format!("{}", cfg.speed)),
                     ("replayed_s", s.span_s.to_string()),
                     ("behind_s", format!("{:.3}", s.behind_s)),
                 ],
@@ -354,6 +357,8 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
             err_full: r.err_full,
             err_corrupt: r.err_corrupt,
             latency_over_100s: r.over_max,
+            pacing: r.pacing,
+            late_starts: r.late_starts,
             shard_ops: r.shard_ops.clone(),
             warmup_windows: r.warmup_windows.clone(),
             warmup_elapsed_s: r.warmup_elapsed_s,
@@ -378,6 +383,9 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
     ];
     if r.over_max > 0 {
         summary.push(("latency_over_100s".to_string(), r.over_max.to_string()));
+    }
+    if let Some(late) = r.late_starts {
+        summary.push(("late_starts".to_string(), late.to_string()));
     }
     if spec.per_shard {
         for (shard, rate) in r.shard_ops_per_s.iter().enumerate() {
@@ -1570,6 +1578,8 @@ struct MixResult {
     err_corrupt: u64,
     /// Operations above the latency range of the histogram.
     over_max: u64,
+    pacing: Option<&'static str>,
+    late_starts: Option<u64>,
     shard_ops: Vec<u64>,
     shard_ops_per_s: Vec<f64>,
     warmup_windows: Vec<f64>,
@@ -1653,13 +1663,34 @@ fn sum_stat_opt(stats: &StatsSnapshot, name: &str) -> Option<u64> {
 fn total_ssd_bytes_written(stats: &StatsSnapshot) -> Option<u64> {
     let mut found = false;
     let mut total = 0u64;
-    for name in ["ssd_bytes_d0", "ssd_bytes_c", "ssd_bytes_ckpt"] {
+    for name in [
+        "ssd_bytes_d0",
+        "ssd_bytes_d1",
+        "ssd_bytes_d2",
+        "ssd_bytes_c",
+        "ssd_bytes_ckpt",
+    ] {
         if let Some(v) = sum_stat_opt(stats, name) {
             found = true;
             total = total.saturating_add(v);
         }
     }
     found.then_some(total)
+}
+
+fn available_generator_cores(spec: &RunSpec) -> usize {
+    if !spec.pin_cores.is_empty() {
+        return spec
+            .pin_cores
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .len();
+    }
+    emberkv_uring::sys::allowed_cores()
+        .map(|c| c.len())
+        .or_else(|_| thread::available_parallelism().map(usize::from))
+        .unwrap_or(1)
 }
 
 fn ssd_bytes_delta(before: &StatsSnapshot, after: &StatsSnapshot) -> Option<u64> {
@@ -1927,6 +1958,12 @@ fn execute_run_stoppable(
     if let (Some(path), Some(rec)) = (&spec.record, &record) {
         rec.mark_open(path).map_err(BenchError::Failed)?;
     }
+    let open_spin =
+        matches!(spec.mode, Mode::Open { .. }) && spec.conns <= available_generator_cores(spec);
+    let pacing =
+        matches!(spec.mode, Mode::Open { .. }).then_some(if open_spin { "spin" } else { "sleep" });
+    let late_starts_counter = AtomicU64::new(0);
+
     let phase = Phase {
         spec,
         zipf: &zipf,
@@ -1985,7 +2022,14 @@ fn execute_run_stoppable(
                 break;
             }
             let w_seed = Rng::stream(spec.seed ^ WARMUP_SEED_SALT, w_idx).0;
-            let w_results = phase.run(&mut sessions, w_seed, None, Some(window_dur));
+            let w_results = phase.run(
+                &mut sessions,
+                w_seed,
+                None,
+                Some(window_dur),
+                open_spin,
+                None,
+            );
 
             let mut w_ops = 0u64;
             let mut w_elapsed = Duration::ZERO;
@@ -2095,7 +2139,15 @@ fn execute_run_stoppable(
     };
 
     let results = if warmed && stats_err.is_none() && !interrupted() {
-        phase.run(&mut sessions, spec.seed, remaining_ops.as_ref(), duration)
+        let late_target = matches!(spec.mode, Mode::Open { .. }).then_some(&late_starts_counter);
+        phase.run(
+            &mut sessions,
+            spec.seed,
+            remaining_ops.as_ref(),
+            duration,
+            open_spin,
+            late_target,
+        )
     } else {
         Vec::new()
     };
@@ -2263,6 +2315,9 @@ fn execute_run_stoppable(
         err_full,
         err_corrupt,
         over_max: hist.over_max(),
+        pacing,
+        late_starts: matches!(spec.mode, Mode::Open { .. })
+            .then(|| late_starts_counter.load(Ordering::Relaxed)),
         shard_ops,
         shard_ops_per_s,
         warmup_windows,
@@ -2297,6 +2352,8 @@ impl Phase<'_> {
         seed: u64,
         remaining_ops: Option<&AtomicU64>,
         duration: Option<Duration>,
+        open_spin: bool,
+        late_starts: Option<&AtomicU64>,
     ) -> Vec<WorkerResult> {
         let start_line = Barrier::new(sessions.len());
         thread::scope(|scope| {
@@ -2320,6 +2377,8 @@ impl Phase<'_> {
                             duration,
                             record: self.record,
                             stop_flag: self.stop_flag,
+                            open_spin,
+                            late_starts,
                         })
                     })
                 })
@@ -2528,12 +2587,23 @@ struct WorkerCtx<'a> {
     duration: Option<Duration>,
     record: Option<&'a RecordTable>,
     stop_flag: Option<&'a AtomicBool>,
+    open_spin: bool,
+    late_starts: Option<&'a AtomicU64>,
 }
 
 /// Sleeps until `deadline`, waking periodically when `stop_flag` is present so
 /// an interrupted open-loop worker exits promptly and lets the run save its
-/// record. Returns `false` if `stop_flag` was set before `deadline`.
-fn sleep_until_stoppable(deadline: Instant, stop_flag: Option<&AtomicBool>) -> bool {
+/// record. When `spin` is true, sleeps until `OPEN_SPIN_LEAD` before `deadline`
+/// and then spins with a clock check to avoid Linux timer-slack overshoot.
+/// Increments `late_starts` when the wait finishes more than
+/// `LATE_START_THRESHOLD` past `deadline`. Returns `false` if `stop_flag` was
+/// set before `deadline`.
+fn sleep_until_stoppable(
+    deadline: Instant,
+    stop_flag: Option<&AtomicBool>,
+    spin: bool,
+    late_starts: &mut u64,
+) -> bool {
     const POLL: Duration = Duration::from_millis(50);
     loop {
         if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
@@ -2541,15 +2611,44 @@ fn sleep_until_stoppable(deadline: Instant, stop_flag: Option<&AtomicBool>) -> b
         }
         let now = Instant::now();
         if now >= deadline {
+            if now.saturating_duration_since(deadline) > LATE_START_THRESHOLD {
+                *late_starts += 1;
+            }
             return true;
         }
         let remaining = deadline - now;
-        let wait = if stop_flag.is_some() {
-            remaining.min(POLL)
+        if spin {
+            if remaining <= OPEN_SPIN_LEAD {
+                break;
+            }
+            let sleep_for = remaining - OPEN_SPIN_LEAD;
+            let wait = if stop_flag.is_some() {
+                sleep_for.min(POLL)
+            } else {
+                sleep_for
+            };
+            thread::sleep(wait);
         } else {
-            remaining
-        };
-        thread::sleep(wait);
+            let wait = if stop_flag.is_some() {
+                remaining.min(POLL)
+            } else {
+                remaining
+            };
+            thread::sleep(wait);
+        }
+    }
+    loop {
+        if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if now.saturating_duration_since(deadline) > LATE_START_THRESHOLD {
+                *late_starts += 1;
+            }
+            return true;
+        }
+        std::hint::spin_loop();
     }
 }
 
@@ -2617,6 +2716,7 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
     let begin = Instant::now();
     let mut last = begin;
     let mut step = 0u64;
+    let mut late_starts = 0u64;
 
     loop {
         if ctx.stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
@@ -2641,7 +2741,8 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
                     }
                 }
                 let scheduled = begin + offset;
-                if !sleep_until_stoppable(scheduled, ctx.stop_flag) {
+                if !sleep_until_stoppable(scheduled, ctx.stop_flag, ctx.open_spin, &mut late_starts)
+                {
                     break;
                 }
                 scheduled
@@ -2813,6 +2914,12 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
             if matches!(spec.mode, Mode::Closed) && now - begin >= dur {
                 break;
             }
+        }
+    }
+
+    if late_starts > 0 {
+        if let Some(total) = ctx.late_starts {
+            total.fetch_add(late_starts, Ordering::Relaxed);
         }
     }
 
@@ -4544,6 +4651,7 @@ mod tests {
                 "skipped",
                 "skipped_pct",
                 "err_full",
+                "speed",
                 "replayed_s",
                 "behind_s"
             ]
@@ -4553,6 +4661,7 @@ mod tests {
         assert_eq!(parsed[2].1, 1.0);
         assert_eq!(parsed[3].1, 25.0);
         assert_eq!(parsed[4].1, 0.0);
+        assert_eq!(parsed[5].1, 10.0);
 
         for bad in [
             &["trace"][..],
@@ -7421,5 +7530,152 @@ mod tests {
         let rec = RecordTable::load_complete(&rec_path).expect("record cleanly saved");
         assert_eq!(rec.keys(), 20);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F2: `total_ssd_bytes_written` and `ssd_bytes_delta` include `ssd_bytes_d1`
+    /// and `ssd_bytes_d2` alongside `d0`, `c`, and `ckpt`.
+    #[test]
+    fn f2_total_ssd_bytes_written_includes_d1_and_d2() {
+        let before: StatsSnapshot = vec![
+            (
+                0,
+                "ssd_bytes_d0=10\nssd_bytes_d1=20\nssd_bytes_d2=30\nssd_bytes_c=5\nssd_bytes_ckpt=15\n"
+                    .into(),
+            ),
+            (
+                1,
+                "ssd_bytes_d0=100\nssd_bytes_d1=200\nssd_bytes_d2=300\nssd_bytes_c=0\nssd_bytes_ckpt=50\n"
+                    .into(),
+            ),
+        ];
+        let after: StatsSnapshot = vec![
+            (
+                0,
+                "ssd_bytes_d0=110\nssd_bytes_d1=80\nssd_bytes_d2=70\nssd_bytes_c=5\nssd_bytes_ckpt=35\n"
+                    .into(),
+            ),
+            (
+                1,
+                "ssd_bytes_d0=100\nssd_bytes_d1=240\nssd_bytes_d2=310\nssd_bytes_c=0\nssd_bytes_ckpt=50\n"
+                    .into(),
+            ),
+        ];
+        assert_eq!(total_ssd_bytes_written(&before), Some(730));
+        assert_eq!(total_ssd_bytes_written(&after), Some(1000));
+        assert_eq!(ssd_bytes_delta(&before, &after), Some(270));
+        let only_cleaner: StatsSnapshot = vec![(0, "ssd_bytes_d1=60\nssd_bytes_d2=40\n".into())];
+        assert_eq!(total_ssd_bytes_written(&only_cleaner), Some(100));
+        let empty: StatsSnapshot = vec![(0, "get_cache=1\n".into())];
+        assert_eq!(total_ssd_bytes_written(&empty), None);
+    }
+
+    /// F1: open-loop pacing selects spin when threads <= cores and sleep when
+    /// threads > cores, and counts late starts (> 20 us past schedule) separately
+    /// from scheduled latency.
+    #[test]
+    fn f1_open_loop_pacing_modes_and_late_starts() {
+        let mut late = 0u64;
+        let past = Instant::now();
+        thread::sleep(Duration::from_micros(100));
+        assert!(sleep_until_stoppable(past, None, true, &mut late));
+        assert_eq!(late, 1);
+        assert!(sleep_until_stoppable(past, None, false, &mut late));
+        assert_eq!(late, 2);
+
+        let stopped = AtomicBool::new(true);
+        let future = Instant::now() + Duration::from_secs(10);
+        assert!(!sleep_until_stoppable(
+            future,
+            Some(&stopped),
+            true,
+            &mut late
+        ));
+        assert_eq!(late, 2);
+
+        let soon = Instant::now() + Duration::from_millis(1);
+        assert!(sleep_until_stoppable(soon, None, true, &mut late));
+        assert!(Instant::now() >= soon);
+
+        let dir = temp("f1-open-pacing");
+        let spin_report = dir.join("spin.txt");
+        let sleep_report = dir.join("sleep.txt");
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+
+        // 1 thread <= available cores -> pacing=spin.
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--allow-all-miss",
+                "--port",
+                &port,
+                "--keys",
+                "16",
+                "--get-pct",
+                "100",
+                "--seconds",
+                "0.1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--mode",
+                "open",
+                "--rate",
+                "100",
+                "--allow-misses",
+                "--out",
+                spin_report.to_str().expect("spin report"),
+            ]),
+            &mut out,
+        )
+        .expect("spin open run");
+        let spin_text = fs::read_to_string(&spin_report).expect("read spin report");
+        assert!(spin_text.contains("\npacing=spin\n"), "{spin_text}");
+        assert!(spin_text.contains("\nlate_starts="), "{spin_text}");
+
+        // 2 threads on 1 pinned core -> pacing=sleep; stall triggers late_starts >= 1.
+        let core = emberkv_uring::sys::allowed_cores().expect("allowed cores")[0].to_string();
+        let fake_stalled = Arc::new(Fake::default());
+        fake_stalled.delay_first_ms.store(80, Ordering::SeqCst);
+        let port2 = start_fake(&fake_stalled).to_string();
+        let mut out2 = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--allow-all-miss",
+                "--port",
+                &port2,
+                "--keys",
+                "16",
+                "--get-pct",
+                "100",
+                "--seconds",
+                "0.15",
+                "--conns",
+                "2",
+                "--pin-cores",
+                &core,
+                "--zipf",
+                "0",
+                "--mode",
+                "open",
+                "--rate",
+                "100",
+                "--allow-misses",
+                "--out",
+                sleep_report.to_str().expect("sleep report"),
+            ]),
+            &mut out2,
+        )
+        .expect("sleep open run");
+        let sleep_text = fs::read_to_string(&sleep_report).expect("read sleep report");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(sleep_text.contains("\npacing=sleep\n"), "{sleep_text}");
+        assert!(
+            report_value(&sleep_text, "late_starts") >= 1,
+            "expected late_starts >= 1 on stalled sleep run:\n{sleep_text}"
+        );
     }
 }
