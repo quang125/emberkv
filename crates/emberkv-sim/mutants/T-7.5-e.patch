@@ -1,6 +1,6 @@
 # scenario: cleaner
 # seeds: 2000
-# expect: INV-7, INV-9, INV-12, INV-1
+# expect: INV-7, INV-9, INV-12, INV-1, INV-23, IO
 diff --git a/crates/emberkv-core/src/cleaner.rs b/crates/emberkv-core/src/cleaner.rs
 index 83c5897..da9fe88 100644
 --- a/crates/emberkv-core/src/cleaner.rs
