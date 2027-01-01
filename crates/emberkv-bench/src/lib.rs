@@ -1984,7 +1984,7 @@ fn execute_run_stoppable(
             if stats_err.is_some() || interrupted() {
                 break;
             }
-            let w_seed = spec.seed ^ WARMUP_SEED_SALT ^ w_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let w_seed = Rng::stream(spec.seed ^ WARMUP_SEED_SALT, w_idx).0;
             let w_results = phase.run(&mut sessions, w_seed, None, Some(window_dur));
 
             let mut w_ops = 0u64;
@@ -2555,7 +2555,7 @@ fn sleep_until_stoppable(deadline: Instant, stop_flag: Option<&AtomicBool>) -> b
 
 fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
     let spec = ctx.spec;
-    let mut rng = Rng(ctx.seed ^ ctx.n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut rng = Rng::stream(ctx.seed, ctx.n);
     let mut hist = Histogram::new();
     let mut errors = Vec::new();
     let mut ops = 0u64;

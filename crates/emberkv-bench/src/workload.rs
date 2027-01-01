@@ -12,6 +12,17 @@ pub const SEED: u64 = 0x00E4_BE12_5EED;
 pub struct Rng(pub u64);
 
 impl Rng {
+    /// The generator of stream `n` of a run (one connection, one warm-up window).
+    ///
+    /// Splitmix64 walks one orbit in steps of its constant, so seeds that differ
+    /// by a multiple of that constant give the same sequence, shifted (BUG-6).
+    /// Both inputs go through the output mix here, which puts the streams at
+    /// unrelated places of the orbit.
+    pub fn stream(seed: u64, n: u64) -> Self {
+        let base = Rng(seed).next_u64();
+        Rng(Rng(base ^ n).next_u64())
+    }
+
     pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -601,6 +612,23 @@ mod tests {
             low < 40_000,
             "lowest tenth of the keys got {low} of 100000 draws"
         );
+    }
+
+    /// BUG-6: streams of one run must not be shifted copies of each other.
+    #[test]
+    fn bug6_streams_of_one_seed_share_no_draws() {
+        for seed in [0, 1, 2, SEED] {
+            let mut seen = std::collections::HashSet::new();
+            for n in 0..64 {
+                let mut rng = Rng::stream(seed, n);
+                for i in 0..2_000 {
+                    assert!(
+                        seen.insert(rng.next_u64()),
+                        "seed {seed}: draw {i} of stream {n} was drawn before"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
