@@ -46,6 +46,11 @@ The agent writes here when the documents are missing something or contradict eac
 - T-2.6: move the multi-event tests of T-2.4 (Rig) to the Harness in crates/emberkv-sim/tests/ when opening stage 2 (decision of the coordinator at review T-2.4, re-review 2)
   Answer (2026-12-25): done in T-2.6.
 
+- **T-9.5 H7 ratio:** Which server-limited series should set H7, batched or
+  depth 1? The measurement notes in `docs/reports/h7.md` leave this open.
+  The report tool keeps H7 INCONCLUSIVE until an approved selection is
+  recorded in the campaign raw files.
+
 ## ID counters
 
 | Kind | Next number |
