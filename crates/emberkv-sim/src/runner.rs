@@ -236,7 +236,7 @@ pub const SWEEP_POINTS: usize = 9;
 /// Steps the points that last "a moment" hold, the step they start in included.
 const SWEEP_MOMENT_STEPS: u32 = 3;
 /// Numbers of a `SweepHits` as a list.
-pub const SWEEP_HITS_LEN: usize = 2 * SWEEP_POINTS + 6;
+pub const SWEEP_HITS_LEN: usize = 2 * SWEEP_POINTS + 8;
 
 /// How often a run, or several summed, came to each `SweepPoint` and crashed there.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -257,6 +257,10 @@ pub struct SweepHits {
     pub skews: u64,
     /// Durable PUTs answered `ERR_FULL`.
     pub full_puts: u64,
+    /// Segments the sweep was seen to finish (`PendingFree` grew).
+    pub swept: u64,
+    /// Swept segments seen to be given back (`PendingFree` shrank).
+    pub returned: u64,
 }
 
 impl SweepHits {
@@ -270,6 +274,8 @@ impl SweepHits {
             self.forced,
             self.skews,
             self.full_puts,
+            self.swept,
+            self.returned,
         ];
         let all = head.into_iter().chain(self.reached).chain(self.crashed);
         for (to, from) in out.iter_mut().zip(all) {
@@ -280,7 +286,7 @@ impl SweepHits {
 
     /// The inverse of `to_list`.
     pub fn from_list(list: [u64; SWEEP_HITS_LEN]) -> SweepHits {
-        let [seeds, aimed, missed, forced, skews, full_puts, ..] = list;
+        let [seeds, aimed, missed, forced, skews, full_puts, swept, returned, ..] = list;
         let mut hits = SweepHits {
             seeds,
             aimed,
@@ -288,10 +294,12 @@ impl SweepHits {
             forced,
             skews,
             full_puts,
+            swept,
+            returned,
             ..SweepHits::default()
         };
-        hits.reached.copy_from_slice(&list[6..6 + SWEEP_POINTS]);
-        hits.crashed.copy_from_slice(&list[6 + SWEEP_POINTS..]);
+        hits.reached.copy_from_slice(&list[8..8 + SWEEP_POINTS]);
+        hits.crashed.copy_from_slice(&list[8 + SWEEP_POINTS..]);
         hits
     }
 
@@ -361,8 +369,15 @@ impl SweepTrack {
         }
     }
 
-    fn see(&mut self, view: (u32, u64)) {
+    /// Returns the segments that became `PendingFree` and those that left it
+    /// since the last look.
+    fn see(&mut self, view: (u32, u64)) -> (u32, u32) {
+        let mut moved = (0, 0);
         if let Some((pending, bytes)) = self.view {
+            moved = (
+                view.0.saturating_sub(pending),
+                pending.saturating_sub(view.0),
+            );
             if view.0 > pending {
                 self.ended_left = SWEEP_MOMENT_STEPS;
             }
@@ -371,6 +386,7 @@ impl SweepTrack {
             }
         }
         self.view = Some(view);
+        moved
     }
 
     fn holds(&self, point: SweepPoint, ckpt_active: bool) -> bool {
@@ -2118,7 +2134,9 @@ impl<M: Machine> Runner<M> {
             self.stats.sweep.skews += u64::from(m.skew_rec_live(draw));
         }
         if !matches!(m.phase(), Phase::Booting) {
-            self.sw.see(m.clean_view());
+            let (swept, returned) = self.sw.see(m.clean_view());
+            self.stats.sweep.swept += u64::from(swept);
+            self.stats.sweep.returned += u64::from(returned);
         }
         for point in SweepPoint::ALL {
             let holds = self.sw.holds(point, self.ck.active);

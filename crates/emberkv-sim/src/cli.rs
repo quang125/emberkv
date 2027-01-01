@@ -537,9 +537,17 @@ fn counts_line(counts: RunCounts) -> String {
 /// durable PUT counts: a point never reached shows as 0.
 fn sweep_line(hits: SweepHits) -> String {
     let mut line = format!(
-        "sweep: seeds {}, durable puts ERR_FULL {}, rec_live forced {}, crashes aimed {} \
+        "sweep: seeds {}, segments swept {}, returned {}, durable puts ERR_FULL {}, \
+         rec_live forced {}, crashes aimed {} \
          (missed {}), forced before a sweep {}; reached/crashed",
-        hits.seeds, hits.full_puts, hits.skews, hits.aimed, hits.missed, hits.forced
+        hits.seeds,
+        hits.swept,
+        hits.returned,
+        hits.full_puts,
+        hits.skews,
+        hits.aimed,
+        hits.missed,
+        hits.forced
     );
     for point in SweepPoint::ALL {
         let i = point.index();
