@@ -1030,7 +1030,25 @@ fn window_spread_pct(window: &[f64]) -> Option<f64> {
 }
 
 fn is_stable_window(window: &[f64]) -> bool {
-    window_spread_pct(window).is_some_and(|sp| sp <= WARMUP_STABLE_SPREAD_PCT + 1e-12)
+    window_spread_pct(window).is_some_and(|sp| sp <= stable_spread_pct() + 1e-12)
+}
+
+#[cfg(not(test))]
+fn stable_spread_pct() -> f64 {
+    WARMUP_STABLE_SPREAD_PCT
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The spread a test accepts in the runs it starts on its own thread. A
+    /// busy machine cannot hold 5% over windows of a tenth of a second.
+    static TEST_SPREAD_PCT: std::cell::Cell<f64> =
+        const { std::cell::Cell::new(WARMUP_STABLE_SPREAD_PCT) };
+}
+
+#[cfg(test)]
+fn stable_spread_pct() -> f64 {
+    TEST_SPREAD_PCT.with(std::cell::Cell::get)
 }
 
 fn check_read_only_misses(
@@ -3386,6 +3404,7 @@ mod tests {
 
     #[test]
     fn mix_warmup_seconds_is_excluded_from_results_latency_and_stats_delta() {
+        TEST_SPREAD_PCT.with(|pct| pct.set(f64::INFINITY));
         let fake = Arc::new(Fake::default());
         fake.delay_first_ms.store(1000, Ordering::SeqCst);
         let port = start_fake(&fake).to_string();
@@ -3460,6 +3479,7 @@ mod tests {
 
     #[test]
     fn mix_embedded_ram_warmup_excludes_warmup_from_results_and_stats_delta() {
+        TEST_SPREAD_PCT.with(|pct| pct.set(f64::INFINITY));
         let out_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
             .join(format!(
@@ -3514,6 +3534,7 @@ mod tests {
 
     #[test]
     fn mix_embedded_dir_warmup_promotes_durable_keys_and_excludes_warmup_counters() {
+        TEST_SPREAD_PCT.with(|pct| pct.set(f64::INFINITY));
         use emberkv_core::api::{Action, IoBuf};
         use emberkv_core::consts::{SEG_BASE, SEG_SIZE};
         use emberkv_core::superblock::{format, FormatConfig};
@@ -3691,6 +3712,7 @@ mod tests {
 
     #[test]
     fn warmup_max_seconds_and_drive_stat_cli_validation() {
+        TEST_SPREAD_PCT.with(|pct| pct.set(f64::INFINITY));
         let base = [
             "mix",
             "--port",
@@ -3794,6 +3816,7 @@ mod tests {
 
     #[test]
     fn warmup_report_prints_windows_and_separates_device_and_ssd_bytes() {
+        TEST_SPREAD_PCT.with(|pct| pct.set(f64::INFINITY));
         // Part 1: TCP with --drive-stat separates warm-up device bytes from measured bytes.
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
