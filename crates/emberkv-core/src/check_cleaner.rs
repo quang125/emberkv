@@ -152,6 +152,12 @@ pub(crate) fn clean_view(shard: &Shard) -> CleanView {
         ckpt_running: shard.ckpt.run.is_some(),
         copy_sync: shard.copy_sync_in_flight(),
         checkpoints: shard.stats.ckpt_count,
+        ckpt_first_seg: shard
+            .sb
+            .as_ref()
+            .and_then(|sb| sb.ckpt_first_seg)
+            .map(|s| s.0),
+        ckpt_lsn: shard.ckpt_lsn,
         ..CleanView::default()
     };
     for seg in shard.segs.ssd_ids_in_use() {

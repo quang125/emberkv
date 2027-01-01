@@ -541,6 +541,11 @@ pub struct CleanView {
     pub copy_sync: bool,
     /// Checkpoints that took effect since the opening.
     pub checkpoints: u64,
+    /// The checkpoint the machine takes to be in effect: its first segment, as
+    /// its superblock names it.
+    pub ckpt_first_seg: Option<u32>,
+    /// The LSN mark of that checkpoint, as replay uses it.
+    pub ckpt_lsn: u64,
     /// Every D0, D1 and D2 segment in use.
     pub durable: Vec<DurableSeg>,
 }

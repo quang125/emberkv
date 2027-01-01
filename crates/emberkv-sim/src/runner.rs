@@ -38,7 +38,7 @@ use emberkv_core::api::{
 use emberkv_core::consts::{BLOCK, SB_SIZE, SEG_BASE, SEG_HDR, SEG_SIZE};
 use emberkv_core::record::{self, decode_seg_header, RecordCrc, SegHeader};
 use emberkv_core::shard::Shard;
-use emberkv_core::superblock::{decode_superblock, format, FormatConfig, Superblock};
+use emberkv_core::superblock::{decode_superblock_at, format, FormatConfig, Superblock};
 use emberkv_core::types::{Class, SegId, Stream, Time};
 use emberkv_hash::Crc32c;
 
@@ -346,6 +346,11 @@ struct SweepTrack {
 }
 
 impl SweepTrack {
+    /// `Inv12Watch::took_effect`.
+    fn took_effect(&mut self, view: &CleanView) -> bool {
+        self.watch.took_effect(view)
+    }
+
     fn begin_step(&mut self) {
         self.read_left = self.read_left.saturating_sub(1);
         self.copied_left = self.copied_left.saturating_sub(1);
@@ -2200,10 +2205,22 @@ impl<M: Machine> Runner<M> {
         if let Err(detail) = m.check_key_locks() {
             return Err(self.fail(INV_24, detail));
         }
+        if m.phase() == Phase::Booting {
+            return Ok(());
+        }
+        let view = m.clean_view();
+        // Also in the call that stops the machine.
+        if self.sw.took_effect(&view) && self.sb_armed && m.mirrors_superblock() {
+            if let Err(detail) =
+                superblock_effect_problem(&self.disk, view.ckpt_first_seg, view.ckpt_lsn)
+            {
+                return Err(self.fail(INV_12, format!("INV-12: {detail}")));
+            }
+        }
         if !matches!(m.phase(), Phase::Ready | Phase::Draining) {
             return Ok(());
         }
-        match self.sw.see(m.clean_view()) {
+        match self.sw.see(view) {
             Ok((swept, returned)) => {
                 if self.sc.sweep.is_some() {
                     self.stats.sweep.swept += swept;
@@ -3100,7 +3117,7 @@ fn superblock_problem(
         } else if !disk.is_stable(at, len) {
             "not durable".to_string()
         } else {
-            match decode_superblock(&disk.read_at(at, len)) {
+            match decode_superblock_at(&disk.read_at(at, len), at) {
                 Ok(_) => return Ok(()),
                 Err(e) => format!("durable but invalid ({e:?})"),
             }
@@ -3117,7 +3134,8 @@ fn durable_copy(disk: &SimDisk, i: usize) -> Result<Superblock, String> {
     if !disk.is_stable(at, len) {
         return Err("not durable".to_string());
     }
-    decode_superblock(&disk.read_at(at, len)).map_err(|e| format!("durable but invalid ({e:?})"))
+    decode_superblock_at(&disk.read_at(at, len), at)
+        .map_err(|e| format!("durable but invalid ({e:?})"))
 }
 
 /// D-32 and D-36, checked on the disk after SimDisk has applied the crash.
@@ -3332,7 +3350,8 @@ fn superblock_ready_problem(disk: &SimDisk, unreadable: Option<usize>) -> Result
     let len = SB_SIZE as usize;
     let seen: Vec<(usize, u64)> = (0..SB_COPIES.len())
         .filter_map(|i| {
-            let sb = decode_superblock(&disk.read_at(SB_COPIES[i], len)).ok()?;
+            let at = SB_COPIES[i];
+            let sb = decode_superblock_at(&disk.read_at(at, len), at).ok()?;
             Some((i, sb.sb_seq))
         })
         .collect();
@@ -3343,6 +3362,35 @@ fn superblock_ready_problem(disk: &SimDisk, unreadable: Option<usize>) -> Result
         if !disk.is_stable(SB_COPIES[i], len) {
             return Err(format!(
                 "the machine is Ready but superblock copy {} (sb_seq {seq}), the newest on the disk, is not durable",
+                i + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// For a machine that mirrors its superblock (D-38), as a checkpoint takes effect and
+/// so before anything it frees may be trimmed or used again: both copies are durable and
+/// valid and name that checkpoint, the one at `first_seg` with the mark `ckpt_lsn`.
+fn superblock_effect_problem(
+    disk: &SimDisk,
+    first_seg: Option<u32>,
+    ckpt_lsn: u64,
+) -> Result<(), String> {
+    for i in 0..SB_COPIES.len() {
+        let named = match durable_copy(disk, i) {
+            Ok(sb) => (sb.ckpt_first_seg.map(|s| s.0), sb.ckpt_lsn),
+            Err(why) => {
+                return Err(format!(
+                    "a checkpoint is in effect but superblock copy {} is {why}",
+                    i + 1
+                ))
+            }
+        };
+        if named != (first_seg, ckpt_lsn) {
+            return Err(format!(
+                "the checkpoint (first segment, ckpt_lsn) {:?} is in effect but superblock copy {} names {named:?}",
+                (first_seg, ckpt_lsn),
                 i + 1
             ));
         }
@@ -5271,6 +5319,28 @@ mod superblock_tests {
         disk.submit_write(0, &sb_bytes(7)).expect("inside the file");
         assert_eq!(superblock_problem(&disk, true, None), Ok(()));
         assert!(superblock_problem(&disk, true, Some(1)).is_err());
+    }
+
+    #[test]
+    fn a_checkpoint_in_effect_wants_both_copies_to_name_it() {
+        let mut disk = two_copies();
+        let named = durable_copy(&disk, 0).expect("copy A");
+        let (first, lsn) = (named.ckpt_first_seg.map(|s| s.0), named.ckpt_lsn);
+        assert_eq!(superblock_effect_problem(&disk, first, lsn), Ok(()));
+        // One copy still names the checkpoint before.
+        assert!(superblock_effect_problem(&disk, first, lsn + 1).is_err());
+        let mut newer = named.clone();
+        newer.ckpt_lsn += 1;
+        newer.sb_seq += 2;
+        let mut bytes = [0; SB_SIZE as usize];
+        encode_superblock(&newer, &mut bytes);
+        let at = superblock_offset(newer.sb_seq);
+        let token = disk.submit_write(at, &bytes).expect("inside the file");
+        disk.complete_write(token);
+        let token = disk.submit_sync();
+        disk.complete_sync(token);
+        let e = superblock_effect_problem(&disk, first, lsn + 1).expect_err("one copy");
+        assert!(e.contains("names"), "{e}");
     }
 
     #[test]
