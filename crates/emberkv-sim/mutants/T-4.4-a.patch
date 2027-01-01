@@ -5,10 +5,12 @@ diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
 index 22fe226..139df5a 100644
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -686,7 +686,7 @@ impl Shard {
+@@ -698,9 +698,9 @@ impl Shard {
          }
          match decode_cold(buf.as_slice(), addr, self.segs.record_crc()) {
              Err(_) => ColdRead::Invalid,
+             // No slot points at a delete record, and SSD segments hold no hot copies.
+             Ok(rec) if rec.tombstone || rec.home.is_some() => ColdRead::Invalid,
 -            Ok(rec) if rec.class == class && rec.key == key => ColdRead::Match(rec),
 +            Ok(rec) if rec.class == class => ColdRead::Match(rec),
              Ok(_) => ColdRead::Other,

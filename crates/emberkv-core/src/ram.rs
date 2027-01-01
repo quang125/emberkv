@@ -612,6 +612,9 @@ impl Shard {
         let Some(Ok(rec)) = self.segs.read(addr) else {
             return Inspect::Unreadable;
         };
+        if rec.tombstone {
+            return Inspect::Dead;
+        }
         let h = key_hash_of(self.cfg.hash_seed, rec.class, rec.key);
         let probe = probe_of(h, rec.class);
         // Live: some slot points at exactly this address.

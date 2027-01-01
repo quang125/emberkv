@@ -16,7 +16,7 @@ use std::time::Instant;
 use emberkv_core::api::{Action, IoBuf, Machine, ShardConfig};
 use emberkv_core::consts::{MAX_SSD_SEGS, SEG_BASE, SEG_SIZE, SLOTS_PER_BUCKET};
 use emberkv_core::shard::Shard;
-use emberkv_core::superblock::{format, FormatConfig};
+use emberkv_core::superblock::{format, max_nbuckets, FormatConfig};
 use emberkv_core::types::Time;
 use emberkv_uring::store::{
     in_use, list_shard_files, open_store_until_or_stop as open_shard_store_until_or_stop,
@@ -100,11 +100,19 @@ pub(crate) fn plan_format(shard_gb: f64, max_keys: u64) -> Result<FormatPlan, St
     if nbuckets == 0 {
         return Err("--max-keys must be at least 1".to_string());
     }
-    Ok(FormatPlan {
-        // Checked above: a whole number from 1 to MAX_SSD_SEGS.
-        ssd_segs: segs as u32,
-        nbuckets,
-    })
+    // Checked above: a whole number from 1 to MAX_SSD_SEGS.
+    let ssd_segs = segs as u32;
+    // `superblock::format` refuses this too, but `--force` removes the old
+    // store before it gets there: every refusal belongs here.
+    let max = max_nbuckets(ssd_segs);
+    if nbuckets > max {
+        return Err(format!(
+            "--max-keys {max_keys} is more than a shard of {ssd_segs} segments can index \
+             (at most {}); use a larger --shard-gb",
+            u64::from(max) * SLOTS_PER_BUCKET as u64
+        ));
+    }
+    Ok(FormatPlan { ssd_segs, nbuckets })
 }
 
 /// Creates all shard files in `args.dir`. Errors never include the store ID.
@@ -806,7 +814,8 @@ mod tests {
 
     #[test]
     fn nbuckets_is_max_keys_over_seven_rounded_up_and_must_fit_u32() {
-        let buckets = |keys: u64| plan_format(1.0, keys).map(|p| p.nbuckets);
+        // A shard large enough to index any `u32` of buckets (D-40).
+        let buckets = |keys: u64| plan_format(1024.0, keys).map(|p| p.nbuckets);
         assert_eq!(buckets(1), Ok(1));
         assert_eq!(buckets(7), Ok(1));
         assert_eq!(buckets(8), Ok(2));

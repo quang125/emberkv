@@ -14,13 +14,15 @@ index 22fe226..02a3074 100644
  use crate::shard::Shard;
  use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Slot, Stream, Time};
  
-@@ -684,7 +684,7 @@ impl Shard {
+@@ -696,9 +696,9 @@ impl Shard {
          if buf.len() != cold_range(addr, span).1 as usize {
              return ColdRead::Invalid;
          }
 -        match decode_cold(buf.as_slice(), addr, self.segs.record_crc()) {
 +        match decode_cold_with(buf.as_slice(), addr, self.segs.record_crc(), false) {
              Err(_) => ColdRead::Invalid,
+             // No slot points at a delete record, and SSD segments hold no hot copies.
+             Ok(rec) if rec.tombstone || rec.home.is_some() => ColdRead::Invalid,
              Ok(rec) if rec.class == class && rec.key == key => ColdRead::Match(rec),
              Ok(_) => ColdRead::Other,
 diff --git a/crates/emberkv-core/src/record.rs b/crates/emberkv-core/src/record.rs
