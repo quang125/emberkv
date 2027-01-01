@@ -69,12 +69,15 @@ fn cold_read_is_not_the_default_scenario_any_more() {
 // lines STATS gives the digests of T-7.1: nothing else changes.
 // T-7.4 changes seeds 1 and 42 of `durable-basic`. Their 24-segment stores
 // reclaim space through checkpoints and accept more durable PUTs.
+//
+// Taken again with T-7.7 (D-38): every superblock is written twice, so the I/O of a
+// store with a file, and with it the whole run of a seed, is another one.
 #[test]
 fn the_older_scenarios_match_their_recorded_digests_and_put_counts() {
     let golden: [(&str, u64, u32, u64, u64); 6] = [
-        ("durable-basic", 0, 0x871a_2d3d, 7360, 7003),
-        ("durable-basic", 1, 0xb3a9_709b, 7869, 7511),
-        ("durable-basic", 42, 0x0113_1e7f, 2656, 2499),
+        ("durable-basic", 0, 0x71a0_4f66, 7404, 6868),
+        ("durable-basic", 1, 0x5158_6b71, 7862, 7504),
+        ("durable-basic", 42, 0x2fbc_a70c, 2570, 2413),
         ("cache-ram", 0, 0x4172_1797, 0, 0),
         ("cache-ram", 1, 0x2a61_260c, 0, 0),
         ("cache-ram", 42, 0x120a_27d9, 0, 0),

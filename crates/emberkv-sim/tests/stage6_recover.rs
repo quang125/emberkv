@@ -471,19 +471,20 @@ fn free_ranges(h: &H) -> Vec<Act> {
     ranges.collect()
 }
 
-/// The last thing an opening does: one superblock, one sync, the trims of everything
-/// free. Nothing else is written, and nothing before the last read.
+/// The last thing an opening does: the superblock and its sync, twice (D-38), then
+/// the trims of everything free. Nothing else is written, and nothing before the last read.
 fn assert_opened_in_order(h: &H) {
     let read = |a: &&Act| matches!(a, Act::Read { .. });
     let rest: Vec<Act> = h.machine.acts.iter().skip_while(read).copied().collect();
     let sb = superblock(&h.disk);
-    let want = Act::Write {
-        offset: if sb.sb_seq % 2 == 1 { 0 } else { SB_SIZE },
+    let write = |seq: u64| Act::Write {
+        offset: if seq % 2 == 1 { 0 } else { SB_SIZE },
         len: SB_SIZE,
     };
-    assert_eq!(rest[..2], [want, Act::Sync]);
+    let want = [write(sb.sb_seq - 1), Act::Sync, write(sb.sb_seq), Act::Sync];
+    assert_eq!(rest[..4], want);
     let trim = |a: &&Act| matches!(a, Act::Trim { .. });
-    let trims: Vec<Act> = rest[2..].iter().take_while(trim).copied().collect();
+    let trims: Vec<Act> = rest[4..].iter().take_while(trim).copied().collect();
     assert_eq!(trims, free_ranges(h));
 }
 
@@ -1794,11 +1795,11 @@ fn what_arrives_while_the_store_opens_and_how_long_it_takes() {
         assert!(h.step());
         steps += 1;
     }
-    assert_eq!(steps, 8);
+    assert_eq!(steps, 10);
     assert_ready(&h);
     let s = stats(&h);
     let parts = (s.recover_ckpt_us, s.recover_replay_us, s.recover_total_us);
-    assert_eq!(parts, (1_111, 110_000, 11_111_111));
+    assert_eq!(parts, (1_111, 110_000, 1_111_111_111));
 
     let disk = crash(h, &LOSE_ALL);
     let mut h = start_open(disk, cfg(nbuckets), clock0(), Faults::default());

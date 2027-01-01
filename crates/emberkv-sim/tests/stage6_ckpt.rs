@@ -398,9 +398,14 @@ fn checkpoints_of_several_segments_on_disk() {
             assert!(rest.iter().all(|&b| b == 0));
         }
         want.extend([Seen::Sync, Seen::SyncDone]);
-        let (offset, len) = (if n % 2 == 1 { 4_096 } else { 0 }, 4_096);
-        want.extend([Seen::Write { offset, len }, Seen::WriteDone { offset }]);
-        want.extend([Seen::Sync, Seen::SyncDone]);
+        // Number `3 + 2n` goes to copy A, its mirror to copy B (D-38).
+        for offset in [0, 4_096] {
+            want.extend([
+                Seen::Write { offset, len: 4_096 },
+                Seen::WriteDone { offset },
+            ]);
+            want.extend([Seen::Sync, Seen::SyncDone]);
+        }
         // The old chain goes back at the end, as one range.
         if let Some(&first) = old.first() {
             assert_eq!(old, [first, first + 1, first + 2]);
@@ -415,7 +420,7 @@ fn checkpoints_of_several_segments_on_disk() {
         assert!(old.iter().all(|s| !c.ids().contains(s)));
         old = c.ids();
         let sb = superblock(&h.disk);
-        assert_eq!((sb.sb_seq, sb.clean), (3 + u64::from(n), false));
+        assert_eq!((sb.sb_seq, sb.clean), (4 + 2 * u64::from(n), false));
         assert_eq!(sb.ckpt_lsn, u64_at(c.state(), 0));
     }
 }
