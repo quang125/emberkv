@@ -106,6 +106,11 @@ impl IoTable {
         IoId((u64::from(entry.generation) << INDEX_BITS) | u64::from(index))
     }
 
+    /// What is waiting for its completion, in table order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &IoPurpose> {
+        self.entries.iter().filter_map(|e| e.purpose.as_ref())
+    }
+
     /// Remove the entry of `io` and return its purpose; `None` for an id that
     /// is not waiting.
     pub fn take(&mut self, io: IoId) -> Option<IoPurpose> {
