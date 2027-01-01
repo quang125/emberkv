@@ -632,8 +632,17 @@ def trace_hit_rate(evidence, directory, index):
     return ratio(ram + ssd, get)
 
 
+def bench_report_name(evidence, name):
+    """(prefix, suffix) of the emberkv report files: the campaign name or the runbook name."""
+    runbook = bool(evidence.paths(name, "run-*-emberkv-report.txt"))
+    require(not (runbook and evidence.paths(name, "emberkv-report-run-*.txt")),
+            "benchmark reports under both file names")
+    return ("run-", "-emberkv-report.txt") if runbook else ("emberkv-report-run-", ".txt")
+
+
 def merge_bench_report(evidence, name, index, normalized, ops, required=False):
-    path = f"{name}/emberkv-report-run-{index}.txt"
+    prefix, suffix = bench_report_name(evidence, name)
+    path = f"{name}/{prefix}{index}{suffix}"
     if not required and not (evidence.root / path).exists():
         return None
     lines = evidence.lines(path)
@@ -675,10 +684,11 @@ def read_comparison(root, expected, name):
         require(ids == run_ids(evidence, name, "run-", "-measure.log"), "measure logs do not match runs")
         require(ids == run_ids(evidence, name, "run-", "-env.json"), "environment snapshots do not match runs")
         require(not evidence.paths(name, "run-*-counter-error"), "run recorded a drive counter error")
+        prefix, suffix = bench_report_name(evidence, name)
         require_report = (name in EMBERKV_REPORT_REQUIRED
-                          or bool(evidence.paths(name, "emberkv-report-run-*.txt")))
+                          or bool(evidence.paths(name, f"{prefix}*{suffix}")))
         if require_report:
-            require(ids == run_ids(evidence, name, "emberkv-report-run-", ".txt"),
+            require(ids == run_ids(evidence, name, prefix, suffix),
                     "benchmark reports do not match runs")
         has_trace_stats = bool(evidence.paths(name, "stats-before-run-*.txt")
                                or evidence.paths(name, "stats-after-run-*.txt"))

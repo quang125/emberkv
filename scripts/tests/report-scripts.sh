@@ -697,4 +697,32 @@ PY
 build
 contains "B7: trace_extra_stats_before rejected" "| emberkv-trace | 3 | Unavailable |"
 
+# The runbooks write run-N-emberkv-report.txt: read like the campaign name, and no less strictly.
+runbook_names() {
+    local f i
+    for f in "$RAW"/emberkv-h5-ycsb-*/emberkv-report-run-*.txt; do
+        i="${f##*-run-}"
+        mv "$f" "${f%/*}/run-${i%.txt}-emberkv-report.txt"
+    done
+}
+reset_raw
+build
+h5_clean="$(grep '^| H5 |' "$OUT" | sed 's/`[^`]*`//g')"
+runbook_names
+build
+if [[ "$(grep '^| H5 |' "$OUT" | sed 's/`[^`]*`//g')" == "$h5_clean" ]]; then
+    echo "PASS: runbook report names give the same H5 row"
+else
+    echo "FAIL: runbook report names change the H5 row" >&2
+    exit 1
+fi
+contains "runbook report is listed as a source" '`emberkv-h5-ycsb-c/run-3-emberkv-report.txt`'
+rm -f "$RAW/emberkv-h5-ycsb-c/run-3-emberkv-report.txt"
+build
+contains "missing runbook report rejected" "| H5 | >= 3 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+reset_raw
+cp "$RAW/emberkv-h5-ycsb-c/emberkv-report-run-3.txt" "$RAW/emberkv-h5-ycsb-c/run-3-emberkv-report.txt"
+build
+contains "reports under both names rejected" "benchmark reports under both file names"
+
 echo "REPORT SCRIPT TESTS OK"

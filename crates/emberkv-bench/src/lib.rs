@@ -7266,4 +7266,78 @@ mod tests {
         );
         assert!(String::from_utf8(out).unwrap().contains("err_full=2\n"));
     }
+
+    #[test]
+    fn warmup_until_stable_works_with_ops_threads_and_pipeline() {
+        TEST_SPREAD_PCT.with(|pct| pct.set(f64::INFINITY));
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        for extra in [
+            &["--ops", "40"][..],
+            &["--seconds", "0.1", "--pipeline", "8"][..],
+        ] {
+            let mut cmd = args(&[
+                "--port",
+                &port,
+                "--keys",
+                "20",
+                "--get-pct",
+                "0",
+                "--zipf",
+                "0",
+            ]);
+            cmd.extend(args(&["--threads", "2", "--warmup-seconds", "0.05"]));
+            cmd.extend(args(extra));
+            let spec = RunSpec::parse_mix(&cmd).expect("spec");
+            let r = execute_run(&spec).expect("run");
+            assert_eq!(r.warmup_windows.len(), WARMUP_STABLE_WINDOWS, "{extra:?}");
+            if let Some(ops) = spec.ops {
+                assert_eq!(r.ops, ops, "warm-up requests are not counted");
+            }
+        }
+    }
+
+    #[test]
+    fn interruption_during_warmup_fails_the_run_without_a_result() {
+        TEST_SPREAD_PCT.with(|pct| pct.set(f64::INFINITY));
+        let dir = temp("interrupt-warmup");
+        let rec_path = dir.join("durable.rec");
+        let stop = Arc::new(AtomicBool::new(false));
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        let spec = RunSpec::parse_mix(&args(&[
+            "--port",
+            &port,
+            "--keys",
+            "20",
+            "--get-pct",
+            "0",
+            "--zipf",
+            "0",
+            "--conns",
+            "1",
+            "--ops",
+            "40",
+            "--class",
+            "durable",
+            "--value-size",
+            "64",
+            "--warmup-seconds",
+            "0.5",
+            "--record",
+            rec_path.to_str().expect("rec"),
+        ]))
+        .expect("spec");
+        let signal = Arc::clone(&stop);
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            signal.store(true, Ordering::Release);
+        });
+        let res = execute_run_stoppable(&spec, &|_| Ok(()), Some(&stop));
+        sender.join().expect("sender");
+        let err = res.expect_err("interrupted warm-up must fail");
+        assert!(err.to_string().contains("interrupted"), "{err}");
+        assert!(rec_path.exists(), "the record is saved");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
