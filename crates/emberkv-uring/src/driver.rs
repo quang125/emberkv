@@ -3080,9 +3080,15 @@ mod tests {
         let signaled = wake_rx.signaled.clone();
         let (req_tx, req_rx) = mpsc::channel::<Option<u32>>();
         let (rep_tx, rep_rx) = mpsc::channel::<u32>();
-        let saw_stuck_flag = std::sync::Arc::new(AtomicBool::new(false));
-        let stuck_flag_check = saw_stuck_flag.clone();
-        let mut reqs_seen = 0u32;
+        // The driver may take a request on a turn of its own before `wake` sets the
+        // flag, so the flag may be set while a request is handled; it must not stay set.
+        let assert_flag_clears = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while signaled.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "wake.signaled stays true (P2)");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        };
 
         let driver_thread = std::thread::spawn(move || {
             let mut d =
@@ -3094,10 +3100,6 @@ mod tests {
                     while let Ok(item) = req_rx.try_recv() {
                         match item {
                             Some(id) => {
-                                if reqs_seen >= 1 && signaled.load(Ordering::SeqCst) {
-                                    stuck_flag_check.store(true, Ordering::SeqCst);
-                                }
-                                reqs_seen += 1;
                                 events.push(Event::Request {
                                     conn: 1,
                                     req_id: id,
@@ -3122,6 +3124,7 @@ mod tests {
             rep_rx.recv_timeout(Duration::from_secs(2)).expect("rep 1"),
             1
         );
+        assert_flag_clears();
 
         let mut wait_total = Duration::ZERO;
         for id in 2..=5u32 {
@@ -3135,15 +3138,12 @@ mod tests {
                 id
             );
             wait_total += t0.elapsed();
+            assert_flag_clears();
         }
         req_tx.send(None).expect("shutdown");
         waker.wake();
         driver_thread.join().expect("join driver");
 
-        assert!(
-            !saw_stuck_flag.load(Ordering::SeqCst),
-            "wake.signaled was still true when processing a subsequent wakeup (P2)"
-        );
         // Each missed wakeup sleeps IDLE_WAIT (100 ms), so 4 missed wakeups take ~400 ms.
         assert!(
             wait_total < Duration::from_millis(200),

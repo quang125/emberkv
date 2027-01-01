@@ -560,6 +560,20 @@ impl Shard {
     fn candidate(&self, slot: Slot, class: Class, key: &[u8]) -> Candidate {
         match self.segs.read(slot.addr()) {
             None if !self.cfg.ram_only => Candidate::Cold,
+            // No index slot points at a delete record (`finish_durable`,
+            // `install_replayed`, `put_cache`), and no SSD segment holds a hot
+            // copy (`D0Log::append`, `admit_cache`, `reinsert`).
+            Some(Ok(rec))
+                if rec.tombstone || (rec.home.is_some() && !slot.addr().seg().is_ram_only()) =>
+            {
+                if class != Class::Durable || slot.addr().seg().is_ram_only() {
+                    Candidate::Other
+                } else if self.is_ahead_of_replay(slot.addr()) {
+                    Candidate::Cold
+                } else {
+                    Candidate::Damaged
+                }
+            }
             Some(Ok(rec)) if rec.class == class && rec.key == key => Candidate::Same {
                 expire_at: rec.expire_at,
             },
@@ -711,6 +725,8 @@ impl Shard {
         }
         match decode_cold(buf.as_slice(), addr, self.segs.record_crc()) {
             Err(_) => ColdRead::Invalid,
+            // No slot points at a delete record, and SSD segments hold no hot copies.
+            Ok(rec) if rec.tombstone || rec.home.is_some() => ColdRead::Invalid,
             Ok(rec) if rec.class == class && rec.key == key => ColdRead::Match(rec),
             Ok(_) => ColdRead::Other,
         }
@@ -6232,5 +6248,41 @@ mod cold_tests {
         rig.settle();
         assert!(rig.shard.uninstalled_lsns().is_empty());
         assert_eq!(rig.shard.install_mark(), lsn);
+    }
+
+    // Review of T-8.4, finding 4: during replay the bytes ahead of the cursor
+    // are not checked yet, so what they say is read again before it counts.
+    #[test]
+    fn a_tombstone_ahead_of_the_replay_cursor_is_read_again_not_judged_damaged() {
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(b"k", b"v", 0)), Response::Ok);
+        assert_eq!(rig.req(ddel(b"k")), Response::Ok);
+        let mut found = None;
+        for seg in rig.shard.segs.ssd_ids_in_use() {
+            let Some(image) = &rig.shard.segs.meta(seg).expect("in use").image else {
+                continue;
+            };
+            let crc = rig.shard.segs.record_crc();
+            crate::record::walk_segment(image.bytes(), SEG_HDR, crc, |off, r| {
+                if r.tombstone {
+                    found = Some((seg, off));
+                }
+                true
+            });
+        }
+        let (seg, off) = found.expect("the delete record");
+        let addr = Addr::new(seg, off).expect("valid address");
+        let slot = Slot::new(addr, 0, Class::Durable, 0, 1);
+        let judge = |rig: &D0Rig| rig.shard.candidate(slot, Class::Durable, b"k");
+        rig.shard.phase = Phase::Booting;
+        assert!(
+            matches!(judge(&rig), Candidate::Damaged),
+            "behind the cursor"
+        );
+        rig.shard.segs.replayed_before(seg, off, 1, 0, 1);
+        assert!(
+            matches!(judge(&rig), Candidate::Cold),
+            "ahead of the cursor"
+        );
     }
 }

@@ -30,6 +30,11 @@ use emberkv_proto::{
 /// once it is empty.
 pub(crate) const READ_BUF_INIT: usize = 64 * 1024;
 
+/// Largest send buffer capacity kept once a send buffer drains; matches
+/// `READ_BUF_INIT` so a slow-reader burst does not leave megabytes retained on
+/// an idle connection.
+pub(crate) const SEND_BUF_KEEP: usize = READ_BUF_INIT;
+
 /// Largest read buffer: one whole request of the largest allowed `frame_len`
 /// plus its `u32` length prefix (`docs/protocol.md` section 1). A partial frame
 /// never needs more, because `parse_request` reports a longer `frame_len` as
@@ -246,6 +251,13 @@ impl Conn {
         }
     }
 
+    /// Gives back the memory of a grown send buffer once it holds no bytes.
+    fn shrink_send_buf(buf: &mut Vec<u8>) {
+        if buf.is_empty() && buf.capacity() > SEND_BUF_KEEP {
+            *buf = Vec::new();
+        }
+    }
+
     /// Appends one encoded response to the bytes waiting to be sent, and
     /// counts it as unanswered until its last byte is written.
     ///
@@ -283,7 +295,9 @@ impl Conn {
         if self.sent >= self.wbuf.len() {
             self.wbuf.clear();
             self.sent = 0;
+            Self::shrink_send_buf(&mut self.wbuf);
             std::mem::swap(&mut self.wbuf, &mut self.out);
+            Self::shrink_send_buf(&mut self.out);
         }
         let rest = self.wbuf.get(self.sent..)?;
         if rest.is_empty() {
@@ -299,6 +313,12 @@ impl Conn {
         match self.sent.checked_add(n) {
             Some(sent) if sent <= self.wbuf.len() => {
                 self.sent = sent;
+                if self.sent == self.wbuf.len() {
+                    self.wbuf.clear();
+                    self.sent = 0;
+                    Self::shrink_send_buf(&mut self.wbuf);
+                    Self::shrink_send_buf(&mut self.out);
+                }
                 let n = u64::try_from(n).unwrap_or(u64::MAX);
                 self.written_bytes = self.written_bytes.saturating_add(n);
                 while self
@@ -689,5 +709,40 @@ mod tests {
         assert!(c.on_send(n));
         assert!(!c.at_limit());
         assert_eq!(c.unanswered(), 1023);
+    }
+
+    // H8: send buffers shrink back after a slow-reader burst drains.
+    #[test]
+    fn send_buffers_shrink_after_burst() {
+        let (mut c, _peer) = conn();
+        // First burst goes into `wbuf` (well above SEND_BUF_KEEP = 64 KiB).
+        for id in 0..32u32 {
+            c.queue_response(&reply(id, 8_192), Answer::Driver);
+        }
+        let (_, first_len) = c.send_window().expect("first window");
+        assert!(c.wbuf.capacity() > SEND_BUF_KEEP);
+        c.send_in_flight = true;
+
+        // Second burst queues into `out` while the first send is in flight.
+        for id in 32..64u32 {
+            c.queue_response(&reply(id, 8_192), Answer::Driver);
+        }
+        assert!(c.out.capacity() > SEND_BUF_KEEP);
+
+        // Drain the first send: `wbuf` shrinks immediately on completion.
+        c.send_in_flight = false;
+        assert!(c.on_send(first_len));
+        assert!(c.wbuf.capacity() <= SEND_BUF_KEEP);
+
+        // Swap in the second burst and drain it: both buffers shrink.
+        let (_, second_len) = c.send_window().expect("second window");
+        assert!(c.out.capacity() <= SEND_BUF_KEEP);
+        assert!(c.wbuf.capacity() > SEND_BUF_KEEP);
+        c.send_in_flight = true;
+        c.send_in_flight = false;
+        assert!(c.on_send(second_len));
+        assert!(!c.has_unsent());
+        assert!(c.wbuf.capacity() <= SEND_BUF_KEEP);
+        assert!(c.out.capacity() <= SEND_BUF_KEEP);
     }
 }

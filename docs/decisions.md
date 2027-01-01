@@ -340,3 +340,13 @@ D-1 to D-19 were settled when the initial documentation package was written (202
 - **Choice:** B. When the stable disk state after a crash meets D-32, a warm start is allowed and cache keys may be found with values the model allows. In every other crash the cache must be empty.
 - **Safety:** The clean superblock is submitted only after the checkpoint and all data are fsynced, and no request is accepted after that point.
 - **Affects:** `sim.md` section 6.2; `architecture.md` section 13.4.
+
+## D-40: The largest index a superblock can ask for
+
+- **Status:** DECIDED by the coordinator, for the human to confirm
+- **Date:** 2027-01-01
+- **Context:** `nbuckets` of a superblock sizes an allocation at open, so it needs a bound. The first bound counted the 40-byte records the SSD can hold, but the index also holds keys that live only in RAM, so healthy stores were refused, for example `--shard-gb 0.0625 --max-keys 1750000`.
+- **Options:** (A) A bound from the records of the SSD. (B) The largest `nbuckets` whose main index pages fit in `ssd_segs` CKPT segments. (C) No bound.
+- **Choice:** B, `ssd_segs * 254 * 64`, at most 2^32 - 1. Its only purpose is that a superblock cannot ask for an absurd allocation. `format`, opening and recovery use one function, and `emberkv-server format` refuses before it touches a file.
+- **Cost:** A store above the bound, which an earlier build could format, is refused. Such a store can never write to its SSD: one checkpoint needs more segments than the file has, so the reserves leave none for the log or the cache. It could only serve a RAM cache, which `--ram-only` does.
+- **Affects:** `formats.md` section 8.1.

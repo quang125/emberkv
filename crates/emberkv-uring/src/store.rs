@@ -21,7 +21,9 @@ use emberkv_core::consts::{
     SEG_BASE, SEG_SIZE, VAL_MAX,
 };
 use emberkv_core::record::RecordError;
-use emberkv_core::superblock::{decode_superblock, pick_superblock, Superblock};
+use emberkv_core::superblock::{
+    decode_superblock, decode_superblock_at, max_nbuckets, pick_superblock_in_place, Superblock,
+};
 use emberkv_proto::{Hello, PROTO_VER};
 
 use crate::sys;
@@ -294,12 +296,12 @@ fn check_shard(
     nshards: u16,
 ) -> Result<Superblock, String> {
     let (copy_a, copy_b) = head.split_at(SB_SIZE as usize);
-    let Some(sb) = pick_superblock(copy_a, copy_b) else {
+    let Some(sb) = pick_superblock_in_place(copy_a, copy_b) else {
         return Err(format!(
             "{}: no valid superblock (copy A: {}; copy B: {})",
             path.display(),
-            why_invalid(copy_a),
-            why_invalid(copy_b)
+            why_invalid_at(copy_a, 0),
+            why_invalid_at(copy_b, SB_SIZE)
         ));
     };
     if path.file_name() != Some(shard_name(sb.shard_id).as_ref()) {
@@ -346,16 +348,28 @@ fn check_shard(
             sb.ssd_segs
         ));
     }
+    let max_buckets = max_nbuckets(sb.ssd_segs);
+    if sb.nbuckets == 0 || sb.nbuckets > max_buckets {
+        return Err(format!(
+            "{}: superblock nbuckets {} is outside 1..={max_buckets} for {} segments",
+            path.display(),
+            sb.nbuckets,
+            sb.ssd_segs
+        ));
+    }
     Ok(sb)
 }
 
-/// Why `copy` is not a superblock, without any of its content.
-fn why_invalid(copy: &[u8]) -> String {
-    match decode_superblock(copy) {
+/// Why `copy` is not a valid superblock at `offset`, without any of its content.
+fn why_invalid_at(copy: &[u8], offset: u64) -> String {
+    match decode_superblock_at(copy, offset) {
         Ok(_) => "valid".to_string(),
-        Err(RecordError::BadLimits) => {
-            "seg_size or block differs from this build, or ssd_segs is too large".to_string()
-        }
+        Err(RecordError::BadLimits) => match decode_superblock(copy) {
+            Ok(_) => "sb_seq is 0 or in the wrong superblock copy".to_string(),
+            Err(_) => {
+                "seg_size or block differs from this build, or ssd_segs is too large".to_string()
+            }
+        },
         Err(e) => format!("{e:?}"),
     }
 }
@@ -512,5 +526,71 @@ mod tests {
             .expect("stop during lock wait is not an error");
         assert!(result.is_none());
         drop(holder);
+    }
+
+    #[test]
+    fn check_shard_refuses_swapped_superblocks_and_oversized_nbuckets() {
+        use emberkv_core::superblock::{encode_superblock, max_nbuckets, Superblock};
+        use emberkv_core::types::SegId;
+
+        let tmp = TempDir::new("h4-h7");
+        let path = shard_path(&tmp.0, 0);
+        let ssd_segs = 16u32;
+        let file_len = SEG_BASE + u64::from(ssd_segs) * u64::from(SEG_SIZE);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .expect("create");
+        file.set_len(file_len).expect("size");
+
+        let sb1 = Superblock {
+            shard_id: 0,
+            nshards: 1,
+            store_id: [3; 16],
+            hash_seed: 7,
+            ssd_segs,
+            nbuckets: 64,
+            sb_seq: 1,
+            clean: false,
+            ckpt_first_seg: None,
+            d0_first_seg: SegId(0),
+            ckpt_lsn: 0,
+            wall_floor: 0,
+            epoch: 0,
+        };
+        let sb2 = Superblock { sb_seq: 2, ..sb1 };
+        let mut a = [0u8; SB_SIZE as usize];
+        let mut b = [0u8; SB_SIZE as usize];
+        encode_superblock(&sb1, &mut a);
+        encode_superblock(&sb2, &mut b);
+
+        // Normal order passes.
+        let mut head = [0u8; SB_PAIR_LEN];
+        head[..SB_SIZE as usize].copy_from_slice(&a);
+        head[SB_SIZE as usize..].copy_from_slice(&b);
+        assert!(check_shard(&path, &file, &head, 0, 1).is_ok());
+
+        // Swapped superblocks are refused.
+        let mut swapped = [0u8; SB_PAIR_LEN];
+        swapped[..SB_SIZE as usize].copy_from_slice(&b);
+        swapped[SB_SIZE as usize..].copy_from_slice(&a);
+        let err = check_shard(&path, &file, &swapped, 0, 1).expect_err("swapped refused");
+        assert!(err.contains("wrong superblock copy"), "{err}");
+
+        // Oversized nbuckets is refused.
+        let big = Superblock {
+            nbuckets: max_nbuckets(ssd_segs) + 1,
+            ..sb1
+        };
+        let big2 = Superblock { sb_seq: 2, ..big };
+        encode_superblock(&big, &mut a);
+        encode_superblock(&big2, &mut b);
+        head[..SB_SIZE as usize].copy_from_slice(&a);
+        head[SB_SIZE as usize..].copy_from_slice(&b);
+        let err = check_shard(&path, &file, &head, 0, 1).expect_err("oversized nbuckets refused");
+        assert!(err.contains("nbuckets"), "{err}");
     }
 }

@@ -22,7 +22,9 @@ use crate::ckpt_format::{
     decode_entry, seg_entry_at, slot_words, CkptEntry, CkptState, EntryError, SegEntry, ENTRY_HDR,
     KIND_SEGTAB, SEG_ENTRY_LEN,
 };
-use crate::consts::{BUCKETS_PER_PAGE, OFF_BITS, SEG_HDR, SEG_ID_BITS, SEG_SIZE};
+use crate::consts::{
+    BUCKETS_PER_PAGE, KEY_MIN, OFF_BITS, REC_ALIGN, REC_HDR, SEG_HDR, SEG_ID_BITS, SEG_SIZE,
+};
 use crate::index::{Index, PAGE_WORDS};
 use crate::record::decode_seg_header;
 use crate::segtab::SegState;
@@ -39,6 +41,9 @@ const ADDR_MASK: u64 = (1 << (SEG_ID_BITS + OFF_BITS)) - 1;
 const FREQ_BITS_MASK: u64 = 0b11 << (SEG_ID_BITS + OFF_BITS + 16 + 1);
 /// First reserved bit of a slot word (`formats.md` section 4).
 const RESERVED_SHIFT: u32 = 61;
+/// Length of the shortest valid record (`formats.md` section 6): no record can
+/// start past `SEG_SIZE - REC_MIN` (which also keeps `ops::placeholder()` out).
+const REC_MIN: u32 = (REC_HDR + KEY_MIN as u32).next_multiple_of(REC_ALIGN);
 
 const _: () = assert!(PAGE_WORDS == BUCKETS_PER_PAGE * BUCKET_WORDS);
 const _: () = assert!(RESERVED_SHIFT == SEG_ID_BITS + OFF_BITS + 16 + 1 + 2 + 2);
@@ -153,17 +158,23 @@ pub(crate) struct CkptLoad {
     ssd_segs: u32,
     /// Main table size, at least 1 (as `Index::new`).
     nbuckets: u32,
+    /// `ceil(nbuckets / BUCKETS_PER_PAGE)`, kept without allocating `Index`.
+    main_pages: u32,
     store_id: u64,
     ckpt_lsn: Lsn,
     /// The segment to read next.
     cur: SegId,
-    index: Index,
+    /// Allocated lazily after the first checkpoint segment passes validation,
+    /// so a blank or corrupt `ckpt_first_seg` allocates no index memory.
+    index: Option<Index>,
     prog: Progress,
     /// Words of the pending page, if `prog.pending` is set.
     pend: Option<PendData>,
     /// Most overflow buckets the index can hand out (`OVF_BUCKETS_MAX` of
     /// `index.rs`, which is private; lowered by tests only).
     ovf_limit: u64,
+    #[cfg(test)]
+    ovf_limit_test: Option<u32>,
     /// Overflow buckets that the pages imported so far use.
     ovf_buckets: u64,
     /// Most overflow words a checkpoint of this file can hold: the count of
@@ -193,10 +204,12 @@ fn check_slot(w: u64, ssd_segs: u32) -> Result<(), &'static str> {
     }
     match Addr::from_raw(w & ADDR_MASK) {
         Some(a) if !a.is_none() => {
-            if a.seg().0 < ssd_segs {
-                Ok(())
-            } else {
+            if a.seg().0 >= ssd_segs {
                 Err("a slot points past the last segment")
+            } else if a.offset() > SEG_SIZE - REC_MIN {
+                Err("a slot starts too close to the end of its segment")
+            } else {
+                Ok(())
             }
         }
         _ => Err("a slot has no valid address"),
@@ -260,15 +273,19 @@ impl CkptLoad {
             ));
         }
         let nbuckets = sb.nbuckets.max(1);
+        let main_pages = nbuckets.div_ceil(BUCKETS_PER_PAGE as u32);
         Ok(Some(CkptLoad {
             ssd_segs: sb.ssd_segs,
             nbuckets,
+            main_pages,
             store_id: short_store_id(sb),
             ckpt_lsn: sb.ckpt_lsn,
             cur: first,
-            index: Index::new(nbuckets),
+            index: None,
             pend: None,
             ovf_limit: u64::from(u32::MAX),
+            #[cfg(test)]
+            ovf_limit_test: None,
             ovf_buckets: 0,
             ovf_cap: (u64::from(sb.ssd_segs) * u64::from(SEG_SIZE) / 8).min(u64::from(u32::MAX)),
             prog: Progress {
@@ -324,27 +341,44 @@ impl CkptLoad {
         self.chain.push(self.cur);
         self.max_seg_seq = self.max_seg_seq.max(plan.seg_seq);
         let mut cur = plan.cur;
+        let index = self.index.get_or_insert_with(|| {
+            #[cfg(test)]
+            let mut ix = Index::new(self.nbuckets);
+            #[cfg(not(test))]
+            let ix = Index::new(self.nbuckets);
+            #[cfg(test)]
+            if let Some(limit) = self.ovf_limit_test {
+                ix.limit_overflow_for_test(limit);
+            }
+            ix
+        });
+        let mut broken_msg = None;
         for (im, demand) in plan.imports.into_iter().zip(demands) {
             let (words, ovf) = match im.words {
                 Some(w) => (w, im.ovf),
                 None => {
                     let Some(mut pd) = self.pend.take() else {
-                        return Err(self.break_with("a carried page has no words".to_string()));
+                        broken_msg = Some("a carried page has no words".to_string());
+                        break;
                     };
                     pd.ovf.extend_from_slice(&im.ovf);
                     (pd.words, pd.ovf)
                 }
             };
             self.ovf_buckets += demand;
-            let before = self.index.used_slots();
-            self.index.import_page(im.page, &words, &ovf);
-            let got = self.index.used_slots().saturating_sub(before);
+            let before = index.used_slots();
+            index.import_page(im.page, &words, &ovf);
+            let got = index.used_slots().saturating_sub(before);
             if got != im.slots {
-                return Err(self.break_with(format!(
+                broken_msg = Some(format!(
                     "page {}: {} slots imported of {} read (overflow area full)",
                     im.page, got, im.slots
-                )));
+                ));
+                break;
             }
+        }
+        if let Some(msg) = broken_msg {
+            return Err(self.break_with(msg));
         }
         // What is left of the pending page waits for the next segment.
         match (cur.words.take(), self.pend.as_mut()) {
@@ -363,10 +397,10 @@ impl CkptLoad {
                 Ok(LoadStep::More(next))
             }
             None => {
-                if self.index.used_slots() != self.prog.slots {
+                let used = self.index.as_ref().map_or(0, Index::used_slots);
+                if used != self.prog.slots {
                     return Err(self.break_with(format!(
-                        "index holds {} slots, the pages had {}",
-                        self.index.used_slots(),
+                        "index holds {used} slots, the pages had {}",
                         self.prog.slots
                     )));
                 }
@@ -404,7 +438,7 @@ impl CkptLoad {
             panic!("CkptLoad::finish: Done without a state entry");
         };
         Loaded {
-            index: self.index,
+            index: self.index.unwrap_or_else(|| Index::new(self.nbuckets)),
             table: self.table,
             state,
             chain: self.chain,
@@ -507,7 +541,7 @@ impl CkptLoad {
         imports: &mut Vec<Import>,
         entries: &mut Vec<SegEntry>,
     ) -> Result<(), String> {
-        let main_pages = self.index.main_pages();
+        let main_pages = self.main_pages;
         match entry {
             CkptEntry::MainPage { page, body } => {
                 if p.phase != Phase::Pages {
@@ -627,6 +661,18 @@ impl CkptLoad {
                             e.seg.0, e.fill
                         ));
                     }
+                    if e.state == SegState::Reserved && e.seg_seq != 0 {
+                        return Err(format!(
+                            "table entry of reserved segment {} has seg_seq {}",
+                            e.seg.0, e.seg_seq
+                        ));
+                    }
+                    if matches!(e.stream, Stream::C(_)) && e.seg_seq == 0 {
+                        return Err(format!(
+                            "table entry of cache segment {} has seg_seq 0",
+                            e.seg.0
+                        ));
+                    }
                     if p.last_seg.is_some_and(|l| e.seg.0 <= l) {
                         return Err(format!(
                             "table entry of segment {} is out of order",
@@ -655,10 +701,28 @@ impl CkptLoad {
                 }
                 // A full tail moves the replay point to offset 64 of the next
                 // segment (architecture.md 12.3 step 2), so SEG_SIZE is out too.
+                // A tail with less room than the shortest record is in.
                 if s.replay_off >= SEG_SIZE {
                     return Err(format!(
                         "replay_off {} is not inside the segment",
                         s.replay_off
+                    ));
+                }
+                if s.replay_chain_seq == 0 {
+                    return Err("replay_chain_seq is 0".to_string());
+                }
+                if s.replay_chain_seq == u64::MAX {
+                    return Err(
+                        "replay_chain_seq is at u64::MAX; D0 chain numbers are used up".to_string(),
+                    );
+                }
+                if s.next_seg_seq == 0 {
+                    return Err("next_seg_seq is 0".to_string());
+                }
+                if s.next_lsn <= s.ckpt_lsn {
+                    return Err(format!(
+                        "next_lsn {} is not greater than ckpt_lsn {}",
+                        s.next_lsn, s.ckpt_lsn
                     ));
                 }
                 p.state = Some(s);
@@ -706,7 +770,10 @@ impl CkptLoad {
 impl CkptLoad {
     /// Test hook: cap the overflow area of the index being built.
     pub(crate) fn limit_overflow_for_test(&mut self, n: u32) {
-        self.index.limit_overflow_for_test(n);
+        if let Some(ix) = self.index.as_mut() {
+            ix.limit_overflow_for_test(n);
+        }
+        self.ovf_limit_test = Some(n);
         self.ovf_limit = u64::from(n);
     }
 }
@@ -1937,5 +2004,86 @@ mod tests {
             let m = refused_entries(&f, &e);
             assert!(m.contains("can hold"), "{count}: {m}");
         }
+    }
+
+    #[test]
+    fn harden_checks_state_ranges_table_seg_seq_slot_end_and_lazy_index() {
+        let f = default_fix();
+        // H2: replay_chain_seq == 0 or u64::MAX, next_seg_seq == 0, next_lsn <= ckpt_lsn,
+        // replay_off == SEG_SIZE.
+        type Edit = fn(&mut CkptState);
+        let state_edits: [(&str, Edit); 6] = [
+            ("replay_chain_seq", |s| s.replay_chain_seq = 0),
+            ("replay_chain_seq", |s| s.replay_chain_seq = u64::MAX),
+            ("next_seg_seq", |s| s.next_seg_seq = 0),
+            ("next_lsn", |s| s.next_lsn = s.ckpt_lsn),
+            ("next_lsn", |s| s.next_lsn = 0),
+            ("replay_off", |s| s.replay_off = SEG_SIZE),
+        ];
+        for (what, edit) in state_edits {
+            let mut state = f.state;
+            edit(&mut state);
+            let e = entries_with(&f, &f.table, &state, |_, _, _| {});
+            let m = refused_entries(&f, &e);
+            assert!(m.contains(what), "{what}: {m}");
+        }
+
+        // A tail too short for a record is a healthy replay point.
+        let mut state = f.state;
+        state.replay_off = SEG_SIZE - REC_ALIGN;
+        let ok = pack(&entries_with(&f, &f.table, &state, |_, _, _| {}), &[]);
+        assert_eq!(
+            load_all(&sb_for(&f), &ok).state.replay_off,
+            SEG_SIZE - REC_ALIGN
+        );
+
+        // H3: cache table entry with seg_seq 0, or reserved entry with non-zero seg_seq.
+        let mut t = f.table.clone();
+        t[1].stream = Stream::C(1);
+        t[1].seg_seq = 0;
+        let m = refused_entries(&f, &entries_with(&f, &t, &f.state, |_, _, _| {}));
+        assert!(m.contains("seg_seq 0"), "{m}");
+
+        let mut t = f.table.clone();
+        t[0].state = SegState::Reserved;
+        t[0].seg_seq = 1;
+        let m = refused_entries(&f, &entries_with(&f, &t, &f.state, |_, _, _| {}));
+        assert!(m.contains("reserved"), "{m}");
+
+        // Reserved D0 entry with seg_seq == 0 is valid (every healthy checkpoint writes one).
+        let mut t = f.table.clone();
+        t[0].state = SegState::Reserved;
+        t[0].stream = Stream::D0;
+        t[0].fill = 0;
+        t[0].seg_seq = 0;
+        let ok = pack(&entries_with(&f, &t, &f.state, |_, _, _| {}), &[]);
+        assert_eq!(load_all(&sb_for(&f), &ok).table[0].seg_seq, 0);
+
+        // H5: slot past SEG_SIZE - REC_MIN (including placeholder at SEG_SIZE - 8) is refused;
+        // SEG_SIZE - REC_MIN itself is accepted.
+        let bad_slot = Addr::new(SegId(1), SEG_SIZE - REC_ALIGN).unwrap().raw() | (1u64 << 56);
+        let e = entries_with(&f, &f.table, &f.state, |page, words, _| {
+            if page == 0 {
+                words[0] = bad_slot;
+            }
+        });
+        let m = refused_entries(&f, &e);
+        assert!(m.contains("too close to the end"), "{m}");
+
+        let edge_slot = Addr::new(SegId(1), SEG_SIZE - REC_MIN).unwrap().raw() | (1u64 << 56);
+        let e = entries_with(&f, &f.table, &f.state, |page, words, _| {
+            if page == 0 {
+                words[0] = edge_slot;
+            }
+        });
+        let edge_ok = pack(&e, &[]);
+        assert_eq!(
+            load_all(&sb_for(&f), &edge_ok).index.used_slots(),
+            f.ix.used_slots() + 1
+        );
+
+        // H7: CkptLoad::new does not allocate Index before a valid segment is added.
+        let ld = CkptLoad::new(&sb_for(&f)).unwrap().expect("checkpoint");
+        assert!(ld.index.is_none());
     }
 }

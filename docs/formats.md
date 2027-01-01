@@ -295,7 +295,7 @@ File name: `shard-NNN.dat`, where `NNN` is the three-digit shard number. When th
 | 40 | 4 | `seg_size` | Must equal `SEG_SIZE` |
 | 44 | 4 | `block` | Must equal `BLOCK` |
 | 48 | 4 | `ssd_segs` | Number of segments in the file. Not greater than `MAX_SSD_SEGS` |
-| 52 | 4 | `nbuckets` | Size of the main index table |
+| 52 | 4 | `nbuckets` | Size of the main index table. From 1 to `ssd_segs * 254 * 64`, at most 2^32 - 1: the main index pages fit in `ssd_segs` CKPT segments of 254 pages (section 9). `format`, opening and recovery refuse a larger value (D-40) |
 | 56 | 8 | `sb_seq` | Sequence number of the superblock, increasing with each write |
 | 64 | 1 | `clean` | 1 if the most recent shutdown was a clean shutdown |
 | 65 | 7 | reserved | Equal to 0 |

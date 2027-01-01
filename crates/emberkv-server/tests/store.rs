@@ -1954,6 +1954,9 @@ impl CkptWatch {
     }
 }
 
+/// The most rounds `kill_rounds` adds to see a stop during a checkpoint.
+const EXTRA_ROUNDS: u32 = 12;
+
 /// The kill test: rounds of write load, stop the server (`stop`), start it
 /// again, wait for it, read every key. The servers run with `CKPT_FLAGS`.
 ///
@@ -1978,7 +1981,10 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
     let mut during_ckpt = 0u32;
     // Durable write operations observed on each shard across all rounds.
     let mut shard_durable_ops = vec![0u64; usize::from(nshards)];
-    for round in 0..cfg.rounds {
+    let mut round = 0;
+    // A loaded machine can miss the few milliseconds of every checkpoint: then more
+    // rounds of the kind that looks for one follow, up to `EXTRA_ROUNDS`.
+    while round < cfg.rounds || (during_ckpt == 0 && round < cfg.rounds + EXTRA_ROUNDS) {
         let ctx = format!("seed {seed}, {nshards} shards, {stop:?} round {round}");
         if round > 0 && round % cfg.format_every == 0 {
             drop(client);
@@ -1988,7 +1994,7 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
             server = Server::start_shards(dir.path(), nshards, &cfg.ram_gb, &CKPT_FLAGS);
             client = server.ready_client_n(nshards);
         }
-        let inside = round % 2 == 1;
+        let inside = round % 2 == 1 || round >= cfg.rounds;
         let budget = cfg.bytes_per_round
             + if inside {
                 (CKPT_TRIES as usize * usize::from(nshards)) << 20
@@ -2068,19 +2074,20 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
                 "{ctx}: shard {id} served no durable GETs during verify"
             );
         }
+        round += 1;
     }
     // A test that never got an answer proves nothing.
     assert!(
         model.acked >= batch_size as u64,
         "seed {seed}: only {} writes were answered in {} rounds",
         model.acked,
-        cfg.rounds
+        round
     );
     for (id, &ops) in shard_durable_ops.iter().enumerate() {
         assert!(
             ops >= BATCH as u64,
             "seed {seed}: shard {id} only saw {ops} durable ops in {} rounds",
-            cfg.rounds
+            round
         );
     }
     // Acceptance 4: a run in which no checkpoint ran proves nothing about them.
@@ -2088,13 +2095,13 @@ fn kill_rounds(name: &str, cfg: &KillCfg, stop: Stop) {
         ckpt_total > 0 && during_ckpt > 0,
         "seed {seed}: {ckpt_total} checkpoints ran in {} rounds with {CKPT_FLAGS:?}, \
          {during_ckpt} rounds were stopped during one",
-        cfg.rounds
+        round
     );
     println!(
         "{name}: {} writes answered across {nshards} shards in {} rounds, seed {seed}, \
          ckpt_count summed {ckpt_total}, {during_ckpt} rounds stopped during a checkpoint, \
          per-shard ops {shard_durable_ops:?}",
-        model.acked, cfg.rounds
+        model.acked, round
     );
 }
 
@@ -2208,7 +2215,21 @@ fn sigterm_under_write_load_exits_zero_and_keeps_every_confirmed_key() {
 // === T-8.2: one thread, ring, file and port per shard; --pin; Fatal ==========
 
 /// Reads `Cpus_allowed_list` for every `shard-*` thread of process `pid`.
+///
+/// A new io_uring worker carries the name of its parent until the kernel renames
+/// it, so a name seen twice is looked at again before it counts.
 fn shard_thread_cpus(pid: u32) -> std::collections::BTreeMap<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match try_shard_thread_cpus(pid) {
+            Ok(cpus) => return cpus,
+            Err(why) => assert!(Instant::now() < deadline, "{why}"),
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn try_shard_thread_cpus(pid: u32) -> Result<std::collections::BTreeMap<String, String>, String> {
     let mut out = std::collections::BTreeMap::new();
     let task_dir = format!("/proc/{pid}/task");
     for entry in fs::read_dir(&task_dir).expect("read /proc/<pid>/task") {
@@ -2220,19 +2241,20 @@ fn shard_thread_cpus(pid: u32) -> std::collections::BTreeMap<String, String> {
         if !name.starts_with("shard-") {
             continue;
         }
-        let status = fs::read_to_string(path.join("status")).expect("read thread status");
+        let Ok(status) = fs::read_to_string(path.join("status")) else {
+            continue; // The thread has ended.
+        };
         let cpus = status
             .lines()
             .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
             .expect("Cpus_allowed_list in /proc/<pid>/task/<tid>/status")
             .trim()
             .to_string();
-        assert!(
-            out.insert(name.to_string(), cpus).is_none(),
-            "duplicate thread name {name}"
-        );
+        if out.insert(name.to_string(), cpus).is_some() {
+            return Err(format!("duplicate thread name {name}"));
+        }
     }
-    out
+    Ok(out)
 }
 
 /// Counts open `io_uring` file descriptors of process `pid`.
@@ -3076,7 +3098,7 @@ fn raw_request(
     }
 }
 
-// Finding 4: real 8-shard server — a wrong-shard request is refused with
+// Finding 4: real 8-shard server - a wrong-shard request is refused with
 // ERR_WRONG_SHARD and creates no slot, and keys routed by Client reach the
 // exact right shard.
 #[test]
