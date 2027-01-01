@@ -3548,7 +3548,7 @@ mod tests {
 
     #[test]
     fn mix_pipeline_sends_the_same_requests_as_one_at_a_time() {
-        let sequences = |depth: &str, tag: &str| {
+        let sequences = |depth: &str, tag: &str, seconds: &str| {
             let (base, shards) = start_multi_fake(4, 0x5EED);
             mix_report(
                 base,
@@ -3557,7 +3557,7 @@ mod tests {
                     "--get-pct",
                     "70",
                     "--seconds",
-                    "0.2",
+                    seconds,
                     "--threads",
                     "1",
                     "--pipeline",
@@ -3569,12 +3569,20 @@ mod tests {
                 .map(|s| s.log.lock().unwrap().clone())
                 .collect::<Vec<_>>()
         };
-        let one = sequences("1", "seq1");
-        let many = sequences("9", "seq9");
+        // A busy machine sends little in a short time: then run longer.
+        let (one, many) = ["0.2", "2", "10"]
+            .iter()
+            .map(|seconds| {
+                (
+                    sequences("1", "seq1", seconds),
+                    sequences("9", "seq9", seconds),
+                )
+            })
+            .find(|(one, many)| one.iter().chain(many).all(|log| log.len() > 20))
+            .expect("enough requests to compare");
         for (shard, (a, b)) in one.iter().zip(&many).enumerate() {
             // The runs differ in length only.
             let n = a.len().min(b.len());
-            assert!(n > 20, "shard {shard}: only {n} requests to compare");
             assert_eq!(a[..n], b[..n], "shard {shard}");
         }
         let all: Vec<_> = many.iter().flatten().collect();
