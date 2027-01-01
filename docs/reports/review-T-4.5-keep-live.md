@@ -181,3 +181,24 @@ needed context updates to continue applying to the intended code.
   their RAM regressions. Suppressing hot copies for seed 22 failed its
   explicit assertion even though four oversized seeds still exercised both
   behaviors.
+
+## Third review
+
+- Commit reviewed: `c4256b19de77b73867b88ad26a2d945c3ffdac9e` (`git diff HEAD~1 HEAD`).
+- Verdict: **PASS** (0 BLOCKER, 1 SHOULD FIX, 3 NOTEs).
+
+### Checklist
+
+- **Four prior findings:** All four are closed. `open_hot_victim` / `evict.compact_hot` reclaims a partial compaction destination on both ticks and urgent PUTs after leaving fit mode; `Fifo::for_ram` (`RamQueue`) maintains preallocated FIFO links + indexed min-heap with O(log Q) updates/removals and bounded prefix search (`COMPACT_URGENT_MAX = 16`); `plan_ram_eviction` / `preview_ram_victim` proves net room including copy tail space and reserve before mutating state and `append_new` re-checks the reserve; `cache_ram_exercises_the_shard` pins oversized seeds `[0, 8, 14, 19, 22]` individually.
+- **Queue consistency & durable shards:** Consistent across all production RAM-only add/update/remove/park/free paths; production durable shards use `Fifo::new()` (`ram: None`), never set `compact_hot`, and bypass `plan_ram_eviction`/`debit_ram_bytes`. One test-only helper gap noted below (`ready_with_d0`).
+- **Determinism & allocations:** `RamRank = (live_bytes, seg_seq, seg)` has a strict total order; `Fifo::ranked::<N>` frontier selection is exact for all `k <= N` with stack storage `[0; N]`; `plan_ram_eviction` uses `[Option<RamVictim>; 16]`; zero hot-path heap allocations.
+- **Net-room proof at limits:** With `RAM_FIT_SPARE_SEGS = 6` and `RAM_FIT_PCT = 85`, `preview_ram_victim` matches execution in walk order (including `hot_left` tail waste, `ram_free == 0` copy fallbacks, cursor sweep skipping `cur.left`, `OpenHot` invalidation on copy, and conservative `parked.len() > 16` reserve accounting); lock-free compaction frees a net segment within at most 7 queued walks (<= 9 with cursor and `ram_free == 0`, under `16`).
+- **Mutants & digests:** `T-4.4-b`, `T-4.4-f`, and `T-5.5-f` each refreshed one context line and still seed the exact same faults. Only `cache-ram` seeds 0 (`0x25f4_1e94`) and 42 (`0xc3f0_b92f`) changed digests (both transition out of fit mode and reclaim `open_hot`); `cache-ram` 1, 2, `toy`, and all SSD digests are unchanged.
+
+### Findings
+
+- **SHOULD FIX** — `crates/emberkv-core/src/shard.rs:228-237` (`Shard::ready_with_d0`, `#[cfg(test)]`): opens with `ram_only: true` (giving `new_area`/`hot_area` a `RamQueue`) then flips `cfg.ram_only = false` without resetting them to `Fifo::new()`. In a `D0Rig` test mixing cache and durable writes, `append_new` pushes `RAM_NEW` into `ram` while `queue_durable_d0` pushes `D0` into `q`; `pop_front`/`iter` then drain all `RAM_NEW` ahead of `D0`, breaking FIFO order. Reset both queues to `Fifo::new()` in `ready_with_d0`.
+- **NOTE** — `crates/emberkv-core/src/segtab.rs:1540-1548` (`Fifo::update_rank`): unlike `Fifo::remove`, omits `if seg.is_ram_only()` before `RamQueue::index(seg)`. Safe today because `debit_ram_bytes` is gated on `self.cfg.ram_only`, but adding the guard prevents underflow if called on an SSD id in tests.
+- **NOTE** — `crates/emberkv-core/src/ram.rs:170-182`, `ram.rs:441-448` (`RamRoom::copy` / `plan_ram_victim`): a full `open_hot` sealed into `hot_area` during preview is not visible to later iterations of the same plan. Strictly conservative (never over-promises room), only slightly looser under multi-step urgent plans with locks.
+- **NOTE** — `crates/emberkv-core/src/ops.rs:965-968`: the unreachable INV-23 fallback message logs `urgent` (always `None` on the `ram_only` path). Cosmetic only.
+
