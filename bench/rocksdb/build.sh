@@ -66,6 +66,9 @@ fi
 # link the platform libraries selected by the pinned Makefile (e.g. liburing).
 export ROCKSDB_DISABLE_SNAPPY=1 ROCKSDB_DISABLE_ZLIB=1 ROCKSDB_DISABLE_BZIP=1
 export ROCKSDB_DISABLE_LZ4=1 ROCKSDB_DISABLE_ZSTD=1 ROCKSDB_DISABLE_GFLAGS=1
+# Without any compression library one parameter is unused; a warning of the pinned
+# tree on a newer compiler must not stop the build.
+export DISABLE_WARNING_AS_ERROR=1
 make -C "$src" -j "$jobs" CXX="$compiler" DEBUG_LEVEL=0 PORTABLE=0 static_lib
 make -C "$src" CXX="$compiler" DEBUG_LEVEL=0 PORTABLE=0 gen-pc
 read -r -a platform_libs <<<"$(sed -n 's/^Libs.private: //p' "$src/rocksdb.pc")"
