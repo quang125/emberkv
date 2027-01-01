@@ -26,18 +26,31 @@ CARGO_BUILD_JOBS=4 cargo build --release -p emberkv-server -p emberkv-bench
 ```bash
 export REDIS_SERVER=~/src/redis/src/redis-server
 export VALKEY_SERVER=~/src/valkey/src/valkey-server
-scripts/bench-compare-ram.sh plan                  # prints every command
-scripts/bench-compare-ram.sh run --out <dir> --server-cores 0-3 --gen-cores 4-7
+scripts/bench-compare-ram.sh plan                  # every command and an estimate
+scripts/bench-compare-ram.sh run --out <dir>       # again on <dir>: resumes
 scripts/bench-compare-ram.sh table --out <dir>
 ```
 
-Choose the core lists from `lscpu -e`: two logical CPUs of one physical core
-are not independent. The script writes the sibling lists of the chosen CPUs to
-`cpu-topology.txt`.
+The default machine has 16 physical cores (32 vCPU). Without `--server-cores`
+and `--gen-cores` the script reads `lscpu`: the server gets one logical CPU of
+each of `--threads` physical cores, the generator every logical CPU of the other
+cores, both on one NUMA node when it has enough cores. No physical core is
+shared. With fewer than twice `--threads` physical cores the script refuses.
+The choice is written to `params.txt` and `cpu-topology.txt`.
+
+Default matrix: 1M keys, values 100 B and 1 KB, GET 100, 95 and 0 percent, Zipf
+0.99, pipeline 1 and 16, single and multi, 3 runs of 3 s warm-up and 10 s
+window; uniform keys only for GET 100 percent with 1 KB. These are 252 runs.
+`plan` estimates the duration from the load times seen on a small VM
+(`FILL_*` in the script): about 79 minutes for the defaults. It is an
+estimate, not a measurement.
+
+A resumed `run` needs the same parameters and binaries. It skips every run that
+has a `result.tsv`, failed ones included; delete that file to repeat a run.
 
 `--out` holds `matrix.txt` (execution order), `params.txt`, `versions.txt`,
 `env.json` (`scripts/bench-env.sh`), and per run `commands.txt`, `report.txt`
-(raw), `server.log`, `fill.log`, `mix.log`, the server state after the load and
+(raw), `server.log`, `fill.log`, `warmup.log`, `mix.log`, the server state after the load and
 after the run, `rss.txt` and `result.tsv`.
 
 ## Server configuration
@@ -68,10 +81,14 @@ Redis and Valkey get the same command line:
 - The order of the systems rotates per run.
 - A fresh server and a full load for every run; warm-up before the window.
 - The memory budget is at least twice the data size.
-- A run is `FAILED` if the key count differs from `--keys` after the load or
-  after the window (`DBSIZE`; `index_used_slots` for emberkv), if a key was
-  evicted or left RAM, or if there is a miss or an error.
-- RSS is read from `/proc/<pid>/status` after the load.
+- A run is `FAILED` on an error, a dead server or an incomplete load.
+- Lost keys and misses are results. The table shows the keys kept after the load
+  and after the window (`DBSIZE`; `index_used_slots` for emberkv), the GET hit
+  ratio of the window and the evicted or dropped keys. A row below 100 percent
+  has a footnote: a miss transfers no value, so its throughput is not directly
+  comparable.
+- RSS is read from `/proc/<pid>/status` after the load and divided by the keys
+  stored then.
 
 ## What is not equivalent
 
@@ -81,21 +98,35 @@ Redis and Valkey get the same command line:
    IO threads according to load (`src/io_threads.c`). emberkv shards execute
    commands in parallel, each on its own part of the keys.
 2. **emberkv multi is not `--ram-only`.** RAM-only mode has one shard. The
-   multi config uses the store with a file per shard and cache-class keys; a
-   run in which a record goes to the SSD is `FAILED`. The store still writes
+   multi config uses the store with a file per shard and cache-class keys. A
+   row in which a record went to the SSD has a footnote. The store still writes
    superblocks and checkpoints.
 3. **Memory budget.** `maxmemory` covers keys, values and server overhead.
    emberkv `--ram-gb` covers record segments; the index comes on top. Compare
    RSS, not the budget.
-4. **Overwrites.** emberkv appends a new record for every `SET` and reclaims
-   the oldest segment first. A live record that was not read since it was
-   written can leave RAM when its segment is reclaimed, even if the live data
-   is much smaller than the budget. Redis and Valkey free the old value. Write
-   heavy runs of emberkv can therefore be `FAILED` on the key count; a larger
-   `--memory-mb` or a shorter `--seconds` changes that, and both must be the
-   same for all three systems.
+4. **Overwrites: a known weakness of emberkv.** See the next section.
 5. **Protocol.** emberkv uses its binary protocol (`docs/protocol.md`), Redis
    and Valkey use RESP2.
 6. **RSS per key** is the whole process divided by the number of keys. It
    includes fixed allocations, which weigh more with few keys.
 7. **Loopback only.** Client and server share one machine.
+
+## Known weakness: emberkv loses live keys under heavy overwrite
+
+Seen in `--ram-only` runs with only `SET` on 1 KB values: emberkv kept fewer
+keys than were loaded, with a budget several times the data size. Redis and
+Valkey kept all of them.
+
+Why (`docs/architecture.md` section 8):
+
+- A record is never changed in place. Every `SET` appends a new copy to the
+  open RAM segment. The old copy is dead space that cannot be used again yet.
+- Memory comes back only by evicting a whole segment, oldest first.
+- A live record in the evicted segment is copied on only if it was read at
+  least twice since it was written. Otherwise it is dropped. Without SSD there
+  is no other place for it.
+
+So a key that was written once and then not read or overwritten disappears when
+its turn comes, although much of the memory around it held dead copies of other
+keys. The more writes per live key and the fewer reads, the more keys are lost.
+A later `GET` of such a key is a miss.

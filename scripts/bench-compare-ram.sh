@@ -5,9 +5,11 @@
 # One load generator (emberkv-bench) drives all three systems: the emberkv
 # binary protocol for emberkv, --proto resp for Redis and Valkey.
 #
-# One run of one system = fresh server, fill of all keys, check that all keys
-# are stored, in-process warm-up plus measured window, check again, stop.
+# One run of one system = fresh server, fill of all keys, count the keys kept,
+# warm-up, measured window, count again, stop.
 # Only one server runs at a time. The order of the systems rotates per run.
+# Lost keys and GET misses are results. A run is FAILED only on an error, a
+# dead server or an incomplete load. "run" on the same --out resumes.
 #
 # SAFETY:
 #   - Default subcommand is "plan" (prints commands only; starts nothing).
@@ -26,6 +28,11 @@ readonly KEY_SIZE=16
 readonly HOST=127.0.0.1
 readonly EXPECT_REDIS=8.12.2
 readonly EXPECT_VALKEY=9.2.2
+# For the estimate of "plan": seconds to load a million keys (fixed part, and
+# per KiB of value) and seconds to start, check and stop in one run.
+readonly FILL_BASE_S=2.3
+readonly FILL_KIB_S=5
+readonly RUN_EXTRA_S=0.5
 
 # --- Defaults (environment, overridden by flags) ---
 REDIS_SERVER="${REDIS_SERVER:-redis-server}"
@@ -36,18 +43,21 @@ BENCH_BIN_DIR="${BENCH_BIN_DIR:-$ROOT/target/release}"
 KEYS="${KEYS:-1000000}"
 VALUE_SIZES="${VALUE_SIZES:-100 1024}"
 GET_PCTS="${GET_PCTS:-100 95 0}"
-ZIPFS="${ZIPFS:-0 0.99}"
+ZIPFS="${ZIPFS:-0.99}"
+UNIFORM_VALUES="${UNIFORM_VALUES-1024}"
+UNIFORM_GETS="${UNIFORM_GETS-100}"
 PIPELINES="${PIPELINES:-1 16}"
 CONFIGS="${CONFIGS:-single multi}"
 SYSTEMS="${SYSTEMS:-emberkv redis valkey}"
 CONNS="${CONNS:-32}"
-SECONDS_MEASURE="${SECONDS_MEASURE:-30}"
-WARMUP_SECONDS="${WARMUP_SECONDS:-5}"
+SECONDS_MEASURE="${SECONDS_MEASURE:-10}"
+WARMUP_SECONDS="${WARMUP_SECONDS:-3}"
 RUNS="${RUNS:-3}"
 MEMORY_MB="${MEMORY_MB:-4096}"
 THREADS="${THREADS:-4}"
-SERVER_CORES="${SERVER_CORES:-0-3}"
-GEN_CORES="${GEN_CORES:-4-7}"
+SERVER_CORES="${SERVER_CORES:-}"
+GEN_CORES="${GEN_CORES:-}"
+LSCPU="${LSCPU:-lscpu}"
 BASE_PORT="${BASE_PORT:-27100}"
 STORE_DIR="${STORE_DIR:-}"
 SHARD_GB="${SHARD_GB:-2}"
@@ -67,7 +77,8 @@ usage() {
 usage: scripts/bench-compare-ram.sh [plan|run|table] [options]
 
   plan               Print every command of every run; start nothing (default)
-  run --out <dir>    Execute the runs and write raw results to <dir>
+  run --out <dir>    Execute the runs and write raw results to <dir>; on a <dir>
+                     of the same campaign, skip the runs that have a result
   table --out <dir>  Print a Markdown table from the results in <dir>
 
 Options (environment variable in brackets; lists are quoted and space separated):
@@ -80,17 +91,21 @@ Options (environment variable in brackets; lists are quoted and space separated)
   --value-sizes <list>    [VALUE_SIZES="$VALUE_SIZES"]
   --get-pcts <list>       [GET_PCTS="$GET_PCTS"]
   --zipfs <list>          [ZIPFS="$ZIPFS"] 0 is uniform
+  --uniform-values <list> [UNIFORM_VALUES="$UNIFORM_VALUES"] and
+  --uniform-gets <list>   [UNIFORM_GETS="$UNIFORM_GETS"] extra uniform cells for these
   --pipelines <list>      [PIPELINES="$PIPELINES"]
   --configs <list>        [CONFIGS="$CONFIGS"]
   --systems <list>        [SYSTEMS="$SYSTEMS"]
   --conns <n>             [CONNS=$CONNS]
   --seconds <s>           [SECONDS_MEASURE=$SECONDS_MEASURE] measured window
-  --warmup-seconds <s>    [WARMUP_SECONDS=$WARMUP_SECONDS] warm-up window; 0 = none
+  --warmup-seconds <s>    [WARMUP_SECONDS=$WARMUP_SECONDS] unmeasured load before it; 0 = none
   --runs <n>              [RUNS=$RUNS]
   --memory-mb <n>         [MEMORY_MB=$MEMORY_MB] maxmemory and emberkv --ram-gb
   --threads <n>           [THREADS=$THREADS] multi: emberkv shards, Redis/Valkey io-threads
-  --server-cores <list>   [SERVER_CORES=$SERVER_CORES] single uses the first one
-  --gen-cores <list>      [GEN_CORES=$GEN_CORES] load generator; disjoint from server cores
+  --server-cores <list>   [SERVER_CORES] single uses the first one
+  --gen-cores <list>      [GEN_CORES] load generator; disjoint from server cores
+                          Without both lists they are chosen from lscpu so that
+                          no physical core is shared
   --base-port <n>         [BASE_PORT=$BASE_PORT] emberkv shard i uses base+i
   --store-dir <dir>       [STORE_DIR] parent of the emberkv multi store (default: temp dir)
   --shard-gb <gib>        [SHARD_GB=$SHARD_GB] file size of one emberkv multi shard
@@ -126,6 +141,53 @@ expand_cores() {
     printf '%s' "$out"
 }
 
+# Chooses SERVER_LIST and GEN_LIST so that no physical core is in both: one
+# logical CPU of each server core, every logical CPU of the generator cores.
+# Both stay on one NUMA node when one node has enough cores.
+detect_cores() {
+    local need="$1" allowed topology chosen
+    allowed="${CPUS_ALLOWED:-$(awk '/^Cpus_allowed_list:/ { print $2 }' /proc/self/status)}"
+    allowed="$(expand_cores "$allowed")" || die "cannot read the allowed CPUs"
+    topology="$("$LSCPU" -p=CPU,CORE,SOCKET,NODE)" || die "lscpu failed; give --server-cores and --gen-cores"
+    chosen="$(awk -F, -v need="$need" -v allowed="$allowed" '
+        BEGIN { n = split(allowed, a, ","); for (i = 1; i <= n; i++) ok[a[i]] = 1 }
+        /^#/ || !($1 in ok) { next }
+        {
+            node = ($4 == "") ? 0 : $4 + 0
+            core = $3 ":" $2
+            if (!(core in cpus)) {
+                order[node] = order[node] " " core
+                count[node]++
+                total++
+                first[core] = $1
+                cpus[core] = $1
+                if (node > last) last = node
+            } else cpus[core] = cpus[core] "," $1
+        }
+        END {
+            list = ""
+            for (i = 0; i <= last; i++)
+                if (count[i] >= 2 * need) { list = order[i]; where = "node " i; break }
+            if (list == "") {
+                if (total < 2 * need) { print "cores " total + 0; exit }
+                for (i = 0; i <= last; i++) list = list order[i]
+                where = "all nodes"
+            }
+            m = split(list, c, " ")
+            for (i = 1; i <= need; i++) server = server (i > 1 ? "," : "") first[c[i]]
+            for (i = need + 1; i <= m; i++) gen = gen (gen == "" ? "" : ",") cpus[c[i]]
+            print "ok " server " " gen " " where
+        }' <<<"$topology")"
+    case "$chosen" in
+        ok\ *)
+            read -r _ SERVER_LIST GEN_LIST NUMA_PLACEMENT <<<"$chosen"
+            ;;
+        *)
+            die "need $((2 * need)) physical cores ($need for the server, $need or more for the load generator), found ${chosen#cores }; use a larger machine, a smaller --threads, or give --server-cores and --gen-cores"
+            ;;
+    esac
+}
+
 parse_args() {
     SUBCOMMAND=plan
     case "${1:-}" in
@@ -153,6 +215,8 @@ parse_args() {
             --value-sizes) VALUE_SIZES="$2" ;;
             --get-pcts) GET_PCTS="$2" ;;
             --zipfs) ZIPFS="$2" ;;
+            --uniform-values) UNIFORM_VALUES="$2" ;;
+            --uniform-gets) UNIFORM_GETS="$2" ;;
             --pipelines) PIPELINES="$2" ;;
             --configs) CONFIGS="$2" ;;
             --systems) SYSTEMS="$2" ;;
@@ -207,8 +271,22 @@ validate() {
     ((MEMORY_MB * 1048576 >= 2 * data)) \
         || die_usage "--memory-mb $MEMORY_MB is below twice the data size ($((2 * data / 1048576 + 1)) MB needed)"
 
-    SERVER_LIST="$(expand_cores "$SERVER_CORES")" || die_usage "bad --server-cores: $SERVER_CORES"
-    GEN_LIST="$(expand_cores "$GEN_CORES")" || die_usage "bad --gen-cores: $GEN_CORES"
+    for v in $UNIFORM_VALUES $UNIFORM_GETS; do
+        [[ "$v" =~ ^[0-9]+$ ]] || die_usage "bad uniform value size or GET percentage: $v"
+    done
+    if [[ -z "$SERVER_CORES" && -z "$GEN_CORES" ]]; then
+        local need=1
+        [[ " $CONFIGS " != *" multi "* ]] || need="$THREADS"
+        CORE_SOURCE=lscpu
+        detect_cores "$need"
+    else
+        [[ -n "$SERVER_CORES" && -n "$GEN_CORES" ]] \
+            || die_usage "give both --server-cores and --gen-cores, or neither"
+        CORE_SOURCE=given
+        NUMA_PLACEMENT=unknown
+        SERVER_LIST="$(expand_cores "$SERVER_CORES")" || die_usage "bad --server-cores: $SERVER_CORES"
+        GEN_LIST="$(expand_cores "$GEN_CORES")" || die_usage "bad --gen-cores: $GEN_CORES"
+    fi
     for c in ${GEN_LIST//,/ }; do
         [[ ",$SERVER_LIST," != *",$c,"* ]] || die_usage "core $c is in both core lists"
     done
@@ -236,7 +314,7 @@ sibling() {
 # One line per run in execution order:
 #   run cell config value_size get_pct zipf pipeline system
 matrix() {
-    local run config v g z p i n cell
+    local run config v g z p i n cell zs
     local -a systems
     read -r -a systems <<<"$SYSTEMS"
     n=${#systems[@]}
@@ -244,7 +322,12 @@ matrix() {
         for config in $CONFIGS; do
             for v in $VALUE_SIZES; do
                 for g in $GET_PCTS; do
-                    for z in $ZIPFS; do
+                    zs="$ZIPFS"
+                    if [[ " $UNIFORM_VALUES " == *" $v "* && " $UNIFORM_GETS " == *" $g "* &&
+                        " $ZIPFS " != *" 0 "* ]]; then
+                        zs="0 $zs"
+                    fi
+                    for z in $zs; do
                         for p in $PIPELINES; do
                             cell="$config-v$v-g$g-z$z-p$p"
                             for ((i = 0; i < n; i++)); do
@@ -316,16 +399,22 @@ build_fill() {
         --value-size "$v" --class cache)
 }
 
+# Sets WARM_CMD (empty without warm-up) and MIX_CMD, the measured window.
 build_mix() {
-    local system="$1" v="$2" g="$3" z="$4" p="$5" report="$6" limit
+    local system="$1" v="$2" g="$3" z="$4" p="$5" report="$6"
+    local -a load
     proto_args "$system"
-    # Longest warm-up (20 windows) plus the measured window plus a margin.
-    limit=$((20 * WARMUP_SECONDS + SECONDS_MEASURE + 60))
-    MIX_CMD=(timeout "$limit" taskset -c "$GEN_LIST" "$BENCH_BIN_DIR/emberkv-bench" mix
+    load=(taskset -c "$GEN_LIST" "$BENCH_BIN_DIR/emberkv-bench" mix
         --port "$BASE_PORT" "${PROTO_ARGS[@]+"${PROTO_ARGS[@]}"}" --keys "$KEYS"
         --key-size "$KEY_SIZE" --value-size "$v" --class cache --get-pct "$g" --zipf "$z"
-        --pipeline "$p" --conns "$CONNS" --seconds "$SECONDS_MEASURE"
-        --warmup-seconds "$WARMUP_SECONDS" --pin-cores "$GEN_LIST" --out "$report")
+        --pipeline "$p" --conns "$CONNS" --pin-cores "$GEN_LIST")
+    # A miss is a result; only a read-only run refuses it without this flag.
+    [[ "$g" != 100 ]] || load+=(--allow-misses)
+    WARM_CMD=()
+    ((WARMUP_SECONDS == 0)) \
+        || WARM_CMD=(timeout "$((WARMUP_SECONDS + 60))" "${load[@]}" --seconds "$WARMUP_SECONDS")
+    MIX_CMD=(timeout "$((SECONDS_MEASURE + 60))" "${load[@]}" --seconds "$SECONDS_MEASURE"
+        --out "$report")
 }
 
 quote_cmd() {
@@ -336,11 +425,22 @@ quote_cmd() {
     printf '%s\n' "${out% }"
 }
 
+# Seconds of one run: warm-up, window, load of the keys (FILL_* seconds per
+# million keys, see docs/bench/redis.md) and start, checks and stop.
+estimate_minutes() {
+    matrix | awk -v k="$KEYS" -v w="$WARMUP_SECONDS" -v s="$SECONDS_MEASURE" \
+        -v base="$FILL_BASE_S" -v kib="$FILL_KIB_S" -v extra="$RUN_EXTRA_S" '
+        { t += w + s + extra + k / 1000000 * (base + kib * $4 / 1024) }
+        END { printf "%.0f\n", t / 60 }'
+}
+
 cmd_plan() {
     local run cell config v g z p system total
     total="$(matrix | wc -l)"
     echo "# plan: $total runs; nothing is executed"
+    echo "# estimated duration: $(estimate_minutes) minutes"
     echo "# server cores: $SERVER_LIST (single: ${SERVER_LIST%%,*}); generator cores: $GEN_LIST"
+    echo "# cores from: $CORE_SOURCE; placement: $NUMA_PLACEMENT"
     while read -r run cell config v g z p system; do
         echo "## run $run $cell $system"
         build_server "$system" "$config" "\$TMP" "\$STORE"
@@ -349,6 +449,7 @@ cmd_plan() {
         ((${#FORMAT_CMD[@]} == 0)) || quote_cmd "${FORMAT_CMD[@]}"
         quote_cmd "${SERVER_CMD[@]}"
         quote_cmd "${FILL_CMD[@]}"
+        ((${#WARM_CMD[@]} == 0)) || quote_cmd "${WARM_CMD[@]}"
         quote_cmd "${MIX_CMD[@]}"
         echo "stop server (SIGTERM to its PID)"
     done < <(matrix)
@@ -425,31 +526,41 @@ sum_counters() {
     ' "$file"
 }
 
-# All keys are stored, and none has left memory. Sets REASON on failure.
-check_data() {
-    local system="$1" config="$2" dir="$3" when="$4" count gone file
+# Sets ST_COUNT (keys stored), ST_DROPPED (evicted or dropped so far) and
+# ST_SSD (records emberkv moved to the SSD). Fails if the server cannot say.
+read_state() {
+    local system="$1" dir="$2" when="$3" file
     file="$dir/server-state-$when.txt"
+    ST_SSD=0
     if [[ "$system" == emberkv ]]; then
         timeout 30 "$BENCH_BIN_DIR/emberkv-bench" stats --port "$BASE_PORT" --shard all \
             >"$file" 2>&1 || { REASON="STATS failed $when"; return 1; }
-        count="$(sum_counters "$file" index_used_slots)" \
+        ST_COUNT="$(sum_counters "$file" index_used_slots)" \
             || { REASON="STATS has no index_used_slots $when"; return 1; }
-        gone="$(sum_counters "$file" \
-            "ram_drop_cold ram_drop_expired ram_drop_short_ttl ram_drop_no_space ram_to_ssd")" \
+        ST_DROPPED="$(sum_counters "$file" \
+            "ram_drop_cold ram_drop_expired ram_drop_short_ttl ram_drop_no_space")" \
             || { REASON="STATS has no drop counters $when"; return 1; }
+        ST_SSD="$(sum_counters "$file" ram_to_ssd)" \
+            || { REASON="STATS has no ram_to_ssd $when"; return 1; }
     else
         local cli
         cli="$(cli_of "$system")"
-        count="$(timeout 30 "$cli" -h "$HOST" -p "$BASE_PORT" dbsize 2>>"$file")" \
+        ST_COUNT="$(timeout 30 "$cli" -h "$HOST" -p "$BASE_PORT" dbsize 2>>"$file")" \
             || { REASON="DBSIZE failed $when"; return 1; }
-        count="${count%$'\r'}"
+        ST_COUNT="${ST_COUNT%$'\r'}"
         timeout 30 "$cli" -h "$HOST" -p "$BASE_PORT" info >>"$file" 2>&1 \
             || { REASON="INFO failed $when"; return 1; }
-        gone="$(tr -d '\r' <"$file" | awk -F: '$1 == "evicted_keys" { print $2 }')"
-        printf 'dbsize=%s\n' "$count" >>"$file"
+        ST_DROPPED="$(tr -d '\r' <"$file" | awk -F: '$1 == "evicted_keys" { print $2 }')"
+        printf 'dbsize=%s\n' "$ST_COUNT" >>"$file"
     fi
-    [[ "$count" == "$KEYS" ]] || { REASON="key count $when is $count, not $KEYS"; return 1; }
-    [[ "$gone" == 0 ]] || { REASON="keys left memory $when: ${gone:-unknown}"; return 1; }
+    [[ "$ST_COUNT" =~ ^[0-9]+$ ]] || { REASON="bad key count $when: $ST_COUNT"; return 1; }
+    [[ "$ST_DROPPED" =~ ^[0-9]+$ ]] || { REASON="no eviction count $when"; return 1; }
+}
+
+# part of whole in percent, rounded down: below 100 never prints as 100.
+percent() {
+    awk -v p="$1" -v w="$2" 'BEGIN {
+        if (w + 0 == 0) print "-"; else printf "%.2f\n", int(p * 10000 / w) / 100 }'
 }
 
 # Value of one line of the [result] section of a report.
@@ -460,10 +571,20 @@ result_value() {
     ' "$1"
 }
 
+# client_connections of the report, if it has that line; "-" otherwise.
+client_connections() {
+    awk -F= '
+        /^\[/ { keep = ($0 == "[params]" || $0 == "[result]"); next }
+        keep && $1 == "client_connections" && !n++ { v = $2 }
+        END { print n ? v : "-" }
+    ' "$1"
+}
+
 # One system once. Returns non-zero with REASON set; sets RESULT on success.
 run_one() {
     local dir="$1" system="$2" config="$3" v="$4" g="$5" z="$6" p="$7"
     local store="" shards i rss ops p50 p99 p999 key value
+    local load_count kept_load kept_run hit hits misses
 
     if [[ "$system" == emberkv && "$config" == multi ]]; then
         STORE_TMP="$(mktemp -d "${STORE_DIR:-$TMP_DIR}/store.XXXXXX")" \
@@ -477,6 +598,7 @@ run_one() {
         ((${#FORMAT_CMD[@]} == 0)) || quote_cmd "${FORMAT_CMD[@]}"
         quote_cmd "${SERVER_CMD[@]}"
         quote_cmd "${FILL_CMD[@]}"
+        ((${#WARM_CMD[@]} == 0)) || quote_cmd "${WARM_CMD[@]}"
         quote_cmd "${MIX_CMD[@]}"
     } >"$dir/commands.txt"
 
@@ -499,29 +621,44 @@ run_one() {
     done
     ((i < READY_TIMEOUT * 10)) || { REASON="server not ready in ${READY_TIMEOUT}s"; return 1; }
 
-    run_child "$dir/fill.log" "${FILL_CMD[@]}" || { REASON="fill failed"; return 1; }
-    check_data "$system" "$config" "$dir" after-load || return 1
+    run_child "$dir/fill.log" "${FILL_CMD[@]}" || { REASON="incomplete load: fill failed"; return 1; }
+    grep -qx "filled=$KEYS" "$dir/fill.log" || { REASON="incomplete load"; return 1; }
+    read_state "$system" "$dir" after-load || return 1
+    load_count="$ST_COUNT"
+    ((load_count > 0)) || { REASON="incomplete load: no key is stored"; return 1; }
     rss="$(awk '/^VmRSS:/ { print $2 }' "/proc/$SERVER_PID/status")" || rss=""
     [[ "$rss" =~ ^[0-9]+$ ]] || { REASON="cannot read server RSS"; return 1; }
     printf 'rss_kib_after_load=%s\n' "$rss" >"$dir/rss.txt"
 
+    if ((${#WARM_CMD[@]} > 0)); then
+        run_child "$dir/warmup.log" "${WARM_CMD[@]}" || { REASON="warm-up failed"; return 1; }
+    fi
     run_child "$dir/mix.log" "${MIX_CMD[@]}" || { REASON="load generator failed"; return 1; }
     alive "$SERVER_PID" || { REASON="server exited during the run"; return 1; }
     [[ -s "$dir/report.txt" ]] || { REASON="no report"; return 1; }
-    for key in miss_cache miss_durable err_full err_corrupt; do
+    for key in err_full err_corrupt; do
         value="$(result_value "$dir/report.txt" "$key")"
         [[ "$value" == 0 ]] || { REASON="$key=${value:-missing}"; return 1; }
     done
+    hits="$(result_value "$dir/report.txt" hit_cache)"
+    misses="$(result_value "$dir/report.txt" miss_cache)"
+    [[ "$hits" =~ ^[0-9]+$ && "$misses" =~ ^[0-9]+$ ]] || { REASON="report lacks hit counts"; return 1; }
     ops="$(result_value "$dir/report.txt" ops_per_s)"
     p50="$(result_value "$dir/report.txt" p50_us)"
     p99="$(result_value "$dir/report.txt" p99_us)"
     p999="$(result_value "$dir/report.txt" p999_us)"
     [[ "$ops" =~ ^[0-9]+(\.[0-9]+)?$ && "$ops" != 0 ]] || { REASON="bad ops_per_s: $ops"; return 1; }
     [[ -n "$p50" && -n "$p99" && -n "$p999" ]] || { REASON="report lacks latencies"; return 1; }
-    check_data "$system" "$config" "$dir" after-run || return 1
+    read_state "$system" "$dir" after-run || return 1
 
+    kept_load="$(percent "$load_count" "$KEYS")"
+    kept_run="$(percent "$ST_COUNT" "$KEYS")"
+    hit="$(percent "$hits" "$((hits + misses))")"
+    # RSS per key that is stored, not per key that was sent.
     RESULT="$ops"$'\t'"$p50"$'\t'"$p99"$'\t'"$p999"$'\t'
-    RESULT+="$(awk -v r="$rss" -v k="$KEYS" 'BEGIN { printf "%.1f", r * 1024 / k }')"
+    RESULT+="$(awk -v r="$rss" -v k="$load_count" 'BEGIN { printf "%.1f", r * 1024 / k }')"
+    RESULT+=$'\t'"$kept_load"$'\t'"$kept_run"$'\t'"$hit"$'\t'"$ST_DROPPED"$'\t'"$ST_SSD"
+    RESULT+=$'\t'"$(client_connections "$dir/report.txt")"
 }
 
 first_line() {
@@ -543,7 +680,15 @@ record_environment() {
         echo "emberkv=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
         sha256sum "$BENCH_BIN_DIR/emberkv-server" "$BENCH_BIN_DIR/emberkv-bench" \
             | awk '{ n = split($2, a, "/"); print "sha256_" a[n] "=" $1 }'
-    } >"$OUT/versions.txt"
+    } >"$OUT/versions.new"
+    # A resumed campaign must use the same binaries.
+    if [[ -f "$OUT/matrix.txt" ]]; then
+        cmp -s <(grep -v '^emberkv=' "$OUT/versions.txt") <(grep -v '^emberkv=' "$OUT/versions.new") \
+            || die "$OUT was measured with other binaries; use a new --out"
+        rm -f -- "$OUT/versions.new"
+        return
+    fi
+    mv -- "$OUT/versions.new" "$OUT/versions.txt"
     if [[ -n "$redis_v" ]]; then
         [[ "$redis_v" == *"v=$EXPECT_REDIS "* ]] \
             || echo "bench-compare-ram: warning: Redis is not $EXPECT_REDIS: $redis_v" >&2
@@ -557,6 +702,7 @@ record_environment() {
     "$ENV_SCRIPT" --out "$OUT/env.json" "${specs[@]+"${specs[@]}"}" \
         || die "scripts/bench-env.sh failed"
     {
+        "$LSCPU" -p=CPU,CORE,SOCKET,NODE 2>/dev/null || true
         for c in ${SERVER_LIST//,/ } ${GEN_LIST//,/ }; do
             printf 'cpu%s_siblings=%s\n' "$c" \
                 "$(cat "/sys/devices/system/cpu/cpu$c/topology/thread_siblings_list" 2>/dev/null || echo unknown)"
@@ -566,11 +712,12 @@ record_environment() {
 
 write_params() {
     local name
-    for name in KEYS KEY_SIZE VALUE_SIZES GET_PCTS ZIPFS PIPELINES CONFIGS SYSTEMS CONNS \
-        SECONDS_MEASURE WARMUP_SECONDS RUNS MEMORY_MB THREADS SERVER_LIST GEN_LIST SHARD_GB \
+    for name in KEYS KEY_SIZE VALUE_SIZES GET_PCTS ZIPFS UNIFORM_VALUES UNIFORM_GETS PIPELINES CONFIGS SYSTEMS CONNS \
+        SECONDS_MEASURE WARMUP_SECONDS RUNS MEMORY_MB THREADS SERVER_LIST GEN_LIST CORE_SOURCE \
+        NUMA_PLACEMENT SHARD_GB \
         EMBER_ALLOW_BUFFERED; do
         printf '%s=%s\n' "$name" "${!name}"
-    done >"$OUT/params.txt"
+    done >"$1"
 }
 
 cmd_run() {
@@ -589,7 +736,6 @@ cmd_run() {
         esac
     done
     command -v taskset >/dev/null || die "taskset is missing"
-    [[ ! -e "$OUT/matrix.txt" ]] || die "$OUT already holds a campaign; use a new --out"
     mkdir -p "$OUT"
     OUT="$(cd "$OUT" && pwd)"
 
@@ -599,9 +745,19 @@ cmd_run() {
     TMP_DIR="$(mktemp -d)"
     [[ -z "$STORE_DIR" ]] || mkdir -p "$STORE_DIR"
 
-    matrix >"$OUT/matrix.txt"
-    write_params
-    record_environment
+    # matrix.txt marks a campaign; it is written last.
+    if [[ -f "$OUT/matrix.txt" ]]; then
+        write_params "$TMP_DIR/params.txt"
+        matrix >"$TMP_DIR/matrix.txt"
+        cmp -s "$TMP_DIR/params.txt" "$OUT/params.txt" \
+            && cmp -s "$TMP_DIR/matrix.txt" "$OUT/matrix.txt" \
+            || die "$OUT holds a campaign with other parameters; use a new --out"
+        record_environment
+    else
+        write_params "$OUT/params.txt"
+        record_environment
+        matrix >"$OUT/matrix.txt"
+    fi
 
     local run cell config v g z p system dir failed=0 total done_n=0
     total="$(wc -l <"$OUT/matrix.txt")"
@@ -609,14 +765,24 @@ cmd_run() {
     while read -r run cell config v g z p system <&3; do
         done_n=$((done_n + 1))
         dir="$OUT/runs/$cell/$system/run-$run"
+        # A run with a result is done, failed or not; delete its result.tsv to
+        # repeat it. A run without one was interrupted and starts again.
+        if [[ -f "$dir/result.tsv" ]]; then
+            [[ "$(head -c 3 "$dir/result.tsv")" != fai ]] || failed=$((failed + 1))
+            echo "[$done_n/$total] $cell $system run $run: skipped, has a result"
+            continue
+        fi
+        rm -rf -- "$dir"
         mkdir -p "$dir"
         REASON=""
         RESULT=""
         if run_one "$dir" "$system" "$config" "$v" "$g" "$z" "$p"; then
-            printf 'ok\t%s\n' "$RESULT" >"$dir/result.tsv"
+            printf 'ok\t%s\n' "$RESULT" >"$dir/result.tmp"
+            mv -- "$dir/result.tmp" "$dir/result.tsv"
             echo "[$done_n/$total] $cell $system run $run: ok"
         else
-            printf 'failed\t%s\n' "$REASON" >"$dir/result.tsv"
+            printf 'failed\t%s\n' "$REASON" >"$dir/result.tmp"
+            mv -- "$dir/result.tmp" "$dir/result.tsv"
             echo "[$done_n/$total] $cell $system run $run: FAILED: $REASON"
             failed=$((failed + 1))
         fi
@@ -641,7 +807,7 @@ spread() {
     printf '%s\n' "$@" | sort -g | awk '
         { a[++n] = $1 }
         END {
-            m = (n % 2) ? a[(n + 1) / 2] : sprintf("%.1f", (a[n / 2] + a[n / 2 + 1]) / 2)
+            m = (n % 2) ? a[(n + 1) / 2] : sprintf("%.10g", (a[n / 2] + a[n / 2 + 1]) / 2)
             print m " (" a[1] "-" a[n] ")"
         }'
 }
@@ -671,19 +837,23 @@ cmd_table() {
     echo "- Redis and Valkey execute commands on one thread; io-threads covers only network I/O and parsing."
     echo "- emberkv multi is the sharded --dir store with cache-class keys; --ram-only has one shard."
     echo "- Values are median (min-max) of the runs. Latencies are in microseconds."
+    echo "- kept %: keys still stored, of the keys loaded, after the load and after the window."
+    echo "- hit %: GETs of the window that returned a value. dropped: keys evicted or dropped."
     echo
-    echo "| config | value B | GET % | zipf | pipeline | system | status | ops/s | p50 | p99 | p999 | RSS bytes/key |"
-    echo "|---|---|---|---|---|---|---|---|---|---|---|---|"
+    echo "| config | value B | GET % | zipf | pipeline | system | status | ops/s | p50 | p99 | p999 |" \
+        "RSS bytes/key | kept % load | kept % run | hit % | dropped | client conns |"
+    echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
 
-    local cell config v g z p system run file line status reason
-    local n ok bad ops p50 p99 p999 bpk
-    local -a a_ops a_p50 a_p99 a_p999 a_bpk
+    local cell config v g z p system run file line status reason mark lossy=0 spilled=0
+    local n ok bad ops p50 p99 p999 bpk kl kr hit dropped ssd conns
+    local -a a_ops a_p50 a_p99 a_p999 a_bpk a_kl a_kr a_hit a_drop a_conns
     while read -r cell config v g z p system <&3; do
         n=0
         ok=0
         bad=0
         reason=""
-        a_ops=() a_p50=() a_p99=() a_p999=() a_bpk=()
+        local low=0 ssd_used=0
+        a_ops=() a_p50=() a_p99=() a_p999=() a_bpk=() a_kl=() a_kr=() a_hit=() a_drop=() a_conns=()
         while read -r run <&4; do
             n=$((n + 1))
             file="$OUT/runs/$cell/$system/run-$run/result.tsv"
@@ -691,11 +861,15 @@ cmd_table() {
             [[ ! -f "$file" ]] || line="$(head -n 1 "$file")"
             case "$line" in
                 ok$'\t'*)
-                    IFS=$'\t' read -r status ops p50 p99 p999 bpk <<<"$line"
-                    if [[ -n "$bpk" ]]; then
+                    IFS=$'\t' read -r status ops p50 p99 p999 bpk kl kr hit dropped ssd conns <<<"$line"
+                    if [[ -n "$conns" ]]; then
                         ok=$((ok + 1))
                         a_ops+=("$ops") a_p50+=("$p50") a_p99+=("$p99")
-                        a_p999+=("$p999") a_bpk+=("$bpk")
+                        a_p999+=("$p999") a_bpk+=("$bpk") a_kl+=("$kl") a_kr+=("$kr")
+                        a_hit+=("$hit") a_drop+=("$dropped") a_conns+=("$conns")
+                        [[ "$kl" == 100.00 && "$kr" == 100.00 && ("$hit" == 100.00 || "$hit" == -) ]] \
+                            || low=1
+                        [[ "$ssd" == 0 ]] || ssd_used=1
                     fi
                     ;;
                 failed$'\t'*)
@@ -708,13 +882,25 @@ cmd_table() {
         printf '| %s | %s | %s | %s | %s | %s | ' \
             "$config" "$v" "$g" "$z" "$p" "$(system_label "$system" "$config" "$threads")"
         if ((bad > 0)); then
-            printf 'FAILED %d of %d (%s) | - | - | - | - | - |\n' "$bad" "$n" "${reason//|//}"
+            printf 'FAILED %d of %d (%s) | - | - | - | - | - | - | - | - | - | - |\n' \
+                "$bad" "$n" "${reason//|//}"
         elif ((ok < n)); then
-            printf 'INCOMPLETE %d of %d | - | - | - | - | - |\n' "$ok" "$n"
+            printf 'INCOMPLETE %d of %d | - | - | - | - | - | - | - | - | - | - |\n' "$ok" "$n"
         else
-            printf 'ok (%d runs) | %s | %s | %s | %s | %s |\n' "$n" \
-                "$(spread "${a_ops[@]}")" "$(spread "${a_p50[@]}")" "$(spread "${a_p99[@]}")" \
-                "$(spread "${a_p999[@]}")" "$(spread "${a_bpk[@]}")"
+            mark=""
+            if ((low)); then
+                mark+=" [1]"
+                lossy=1
+            fi
+            if ((ssd_used)); then
+                mark+=" [2]"
+                spilled=1
+            fi
+            printf 'ok (%d runs) | %s%s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n' "$n" \
+                "$(spread "${a_ops[@]}")" "$mark" "$(spread "${a_p50[@]}")" \
+                "$(spread "${a_p99[@]}")" "$(spread "${a_p999[@]}")" "$(spread "${a_bpk[@]}")" \
+                "$(spread "${a_kl[@]}")" "$(spread "${a_kr[@]}")" "$(spread_or_dash "${a_hit[@]}")" \
+                "$(spread "${a_drop[@]}")" "$(printf '%s\n' "${a_conns[@]}" | sort -u | paste -sd, -)"
         fi
     # One row per cell and system, systems in the configured order.
     done 3< <(awk -v order="$(sed -n 's/^SYSTEMS=//p' "$OUT/params.txt")" '
@@ -724,6 +910,15 @@ cmd_table() {
             for (i = 1; i <= nc; i++)
                 for (j = 1; j <= ns; j++) print cells[i], info[cells[i]], sys[j]
         }' "$OUT/matrix.txt")
+
+    ((lossy == 0 && spilled == 0)) || echo
+    ((lossy == 0)) || echo "[1] Keys were lost or GETs missed. A miss transfers no value, so the" \
+        "throughput of this row is not directly comparable."
+    ((spilled == 0)) || echo "[2] emberkv moved records to the SSD: this row is not in-memory only."
+}
+
+spread_or_dash() {
+    if [[ "$1" == - ]]; then echo -; else spread "$@"; fi
 }
 
 main() {

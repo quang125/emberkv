@@ -92,8 +92,9 @@ case "$sub" in
             echo "$c=0"
         done
         ;;
-    fill) echo filled=100 ;;
+    fill) echo "filled=${FAKE_FILLED:-100}" ;;
     mix)
+        [[ -n "$out" ]] || exit 0
         echo "mix $system $out" >>"$FAKE_EVENTS"
         [[ "${FAKE_FAIL:-}" != "$system" ]] || exit 1
         miss=0
@@ -101,7 +102,8 @@ case "$sub" in
         run="${out%/report.txt}"
         run="${run##*run-}"
         printf '[params]\nmiss_cache=99\n[result]\nops_per_s=%s000\np50_us=10.0\np99_us=20.0\n' "$run" >"$out"
-        printf 'p999_us=30.0\nerr_full=0\nerr_corrupt=0\nmiss_cache=%s\nmiss_durable=0\n' "$miss" >>"$out"
+        printf 'p999_us=30.0\nerr_full=0\nerr_corrupt=0\nmiss_cache=%s\nmiss_durable=0\nhit_cache=93\n' "$miss" >>"$out"
+        [[ "$system" != redis ]] || echo client_connections=8 >>"$out"
         printf '[info_after]\nops_per_s=1\n' >>"$out"
         ;;
 esac
@@ -114,11 +116,47 @@ COMMON=(--redis-server "$BIN/redis-server" --valkey-server "$BIN/valkey-server"
 SMALL=(--configs single --value-sizes 100 --get-pcts 95 --zipfs 0.99 --pipelines 16
     --seconds 1 --warmup-seconds 0)
 
+# A fake lscpu: CPU n and n + CORES are siblings; NODES equal NUMA nodes.
+cat >"$BIN/lscpu" <<'EOF'
+#!/bin/bash
+cores="${FAKE_CORES:-16}"
+nodes="${FAKE_NODES:-1}"
+echo "# CPU,Core,Socket,Node"
+for ((c = 0; c < 2 * cores; c++)); do
+    core=$((c % cores))
+    node=$((core * nodes / cores))
+    echo "$c,$core,$node,$node"
+done
+EOF
+chmod +x "$BIN/lscpu"
+
+# --- core choice ---
+AUTO=(env LSCPU="$BIN/lscpu" CPUS_ALLOWED=0-63 "$SCRIPT" plan --keys 100 --memory-mb 16)
+"${AUTO[@]}" >"$TMP/auto.txt"
+check "cores: server 0-3, generator gets the other cores with their siblings" grep -q \
+    '^# server cores: 0,1,2,3 (single: 0); generator cores: 4,20,5,21,.*15,31$' "$TMP/auto.txt"
+FAKE_NODES=2 "${AUTO[@]}" >"$TMP/numa.txt"
+check "cores stay on one NUMA node" grep -q \
+    'generator cores: 4,20,5,21,6,22,7,23$' "$TMP/numa.txt"
+FAKE_CORES=8 FAKE_NODES=2 "${AUTO[@]}" --threads 4 >"$TMP/span.txt"
+check "cores span the nodes when one is too small" grep -q 'placement: all nodes' "$TMP/span.txt"
+rc=0
+FAKE_CORES=6 "${AUTO[@]}" >/dev/null 2>"$TMP/few.txt" || rc=$?
+check "too few physical cores are refused" test "$rc" -eq 1
+check "the refusal says why" grep -q 'need 8 physical cores' "$TMP/few.txt"
+
 # --- plan ---
 : >"$EVENTS"
 "$SCRIPT" "${COMMON[@]}" --server-cores 0-3 --gen-cores 4-7 >"$TMP/plan.txt"
 check "plan is the default and starts nothing" test ! -s "$EVENTS"
-check "plan counts the whole matrix" grep -q '^# plan: 432 runs' "$TMP/plan.txt"
+check "plan counts the whole matrix" grep -q '^# plan: 252 runs' "$TMP/plan.txt"
+minutes="$(sed -n 's/^# estimated duration: \([0-9]*\) minutes$/\1/p' "$TMP/auto.txt")"
+"$SCRIPT" "${COMMON[@]}" --keys 1000000 --memory-mb 4096 --server-cores 0-3 --gen-cores 4-7 >"$TMP/full.txt"
+minutes="$(sed -n 's/^# estimated duration: \([0-9]*\) minutes$/\1/p' "$TMP/full.txt")"
+check "the default campaign is estimated at 80 minutes or less" test "${minutes:-999}" -le 80
+check "uniform only for GET 100 with 1 KB" test \
+    "$(grep -c '^## run 1 .*-z0-' "$TMP/full.txt")" -eq 12 -a \
+    "$(grep '^## run 1 .*-z0-' "$TMP/full.txt" | grep -vc 'v1024-g100-z0-')" -eq 0
 check "plan uses resp for redis" grep -q 'emberkv-bench mix --port 27911 --proto resp' "$TMP/plan.txt"
 check "plan turns persistence off" grep -q -- "--save '' --appendonly no" "$TMP/plan.txt"
 check "plan sets io-threads for multi" grep -q -- '--io-threads 4' "$TMP/plan.txt"
@@ -147,17 +185,30 @@ check "raw report, versions and env are kept" test -s \
 "$SCRIPT" table --out "$TMP/good" >"$TMP/good.md"
 check "table has median and range" grep -q \
     '| redis, io-threads 1 | ok (3 runs) | 2000 (1000-3000) | 10.0 (10.0-10.0) |' "$TMP/good.md"
+check "table has kept, hit, dropped and connections" grep -q \
+    'redis, io-threads 1 .*| 100.00 (100.00-100.00) | 100.00 (100.00-100.00) | 100.00 (100.00-100.00) | 0 (0-0) | 8 |$' "$TMP/good.md"
+check "a report without client_connections shows -" grep -q 'valkey, io-threads 1 .*| - |$' "$TMP/good.md"
+check "no footnote without losses" bash -c '! grep -q "\[1\]" "$1"' _ "$TMP/good.md"
 check "table is ASCII" bash -c '! grep -q "[^ -~]" "$1"' _ "$TMP/good.md"
+# --- resume ---
+: >"$EVENTS"
 rc=0
-"$SCRIPT" run --out "$TMP/good" "${COMMON[@]}" "${SMALL[@]}" >/dev/null 2>&1 || rc=$?
-check "an existing campaign is not overwritten" test "$rc" -ne 0
+"$SCRIPT" run --out "$TMP/good" "${COMMON[@]}" "${SMALL[@]}" >"$TMP/again.log" 2>&1 || rc=$?
+check "resume of a complete campaign starts nothing" test "$rc" -eq 0 -a ! -s "$EVENTS"
+rm "$TMP/good/runs/single-v100-g95-z0.99-p16/redis/run-2/result.tsv"
+"$SCRIPT" run --out "$TMP/good" "${COMMON[@]}" "${SMALL[@]}" >"$TMP/again.log" 2>&1
+check "resume repeats only the run without a result" test \
+    "$(grep -c '^mix ' "$EVENTS")" -eq 1 -a "$(grep -c 'skipped' "$TMP/again.log")" -eq 8
+rc=0
+"$SCRIPT" run --out "$TMP/good" "${COMMON[@]}" "${SMALL[@]}" --seconds 2 >/dev/null 2>&1 || rc=$?
+check "other parameters do not resume a campaign" test "$rc" -ne 0
 
 # --- missing run ---
 rm "$TMP/good/runs/single-v100-g95-z0.99-p16/valkey/run-2/result.tsv"
 "$SCRIPT" table --out "$TMP/good" >"$TMP/missing.md"
 check "a missing run is INCOMPLETE" grep -q '| valkey, io-threads 1 | INCOMPLETE 2 of 3 |' "$TMP/missing.md"
 
-# --- failed run, misses, eviction ---
+# --- failures, and losses that are results ---
 rc=0
 FAKE_FAIL=redis FAKE_MISS=valkey "$SCRIPT" run --out "$TMP/bad" "${COMMON[@]}" "${SMALL[@]}" \
     >"$TMP/bad.log" 2>&1 || rc=$?
@@ -165,17 +216,23 @@ check "a campaign with failures exits non-zero" test "$rc" -ne 0
 "$SCRIPT" table --out "$TMP/bad" >"$TMP/bad.md"
 check "a failed run is FAILED" grep -q \
     '| redis, io-threads 1 | FAILED 3 of 3 (run 1: load generator failed) |' "$TMP/bad.md"
-check "misses fail the run" grep -q \
-    '| valkey, io-threads 1 | FAILED 3 of 3 (run 1: miss_cache=7) |' "$TMP/bad.md"
-check "the other system is still measured" grep -q '1 thread | ok (3 runs)' "$TMP/bad.md"
+check "misses are a result with a hit ratio and a footnote" grep -q \
+    'valkey, io-threads 1 | ok (3 runs) | .* \[1\] | .*93.00 (93.00-93.00)' "$TMP/bad.md"
+check "the footnote is explained" grep -q '^\[1\] Keys were lost' "$TMP/bad.md"
 
-FAKE_DBSIZE=99 FAKE_SLOTS=98 "$SCRIPT" run --out "$TMP/short" "${COMMON[@]}" "${SMALL[@]}" \
-    --runs 1 >"$TMP/short.log" 2>&1 || true
-check "a short DBSIZE fails the run" grep -q 'redis run 1: FAILED: key count after-load is 99' "$TMP/short.log"
-check "lost emberkv keys fail the run" grep -q 'emberkv run 1: FAILED: key count after-load is 98' "$TMP/short.log"
-FAKE_EVICTED=3 "$SCRIPT" run --out "$TMP/evict" "${COMMON[@]}" "${SMALL[@]}" \
-    --runs 1 --systems valkey >"$TMP/evict.log" 2>&1 || true
-check "evictions fail the run" grep -q 'FAILED: keys left memory after-load: 3' "$TMP/evict.log"
+rc=0
+FAKE_DBSIZE=99 FAKE_SLOTS=98 FAKE_EVICTED=3 "$SCRIPT" run --out "$TMP/lost" "${COMMON[@]}" \
+    "${SMALL[@]}" --runs 1 >"$TMP/lost.log" 2>&1 || rc=$?
+check "lost keys do not fail a run" test "$rc" -eq 0
+"$SCRIPT" table --out "$TMP/lost" >"$TMP/lost.md"
+check "kept and evicted are reported" grep -q \
+    'redis, io-threads 1 .* \[1\] | .*| 99.00 (99.00-99.00) | 99.00 (99.00-99.00) | .*| 3 (3-3) |' "$TMP/lost.md"
+check "emberkv kept keys are reported" grep -q \
+    '1 thread .*| 98.00 (98.00-98.00) | 98.00 (98.00-98.00) |' "$TMP/lost.md"
+
+FAKE_FILLED=99 "$SCRIPT" run --out "$TMP/short" "${COMMON[@]}" "${SMALL[@]}" \
+    --runs 1 --systems valkey >"$TMP/short.log" 2>&1 || true
+check "an incomplete load fails the run" grep -q 'FAILED: incomplete load' "$TMP/short.log"
 
 echo "passed=$PASS_COUNT failed=$FAIL_COUNT"
 ((FAIL_COUNT == 0))
