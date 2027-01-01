@@ -1,6 +1,6 @@
 # BUG-7: Durable writes were refused while SSD space could be reclaimed
 
-- **Status:** OPEN pending the H4 pilots and simulation gates.
+- **Status:** FIXED. The fix is included in `b9b100b`.
 - **Found by:** The H4 pilots after BUG-6, with 2 GiB of SSD space, 0.5 GiB of RAM and a 75% fill.
 - **Symptom:** The overwrite phase returned `ERR_FULL` with live data at the target fill. The first refusal at 32 connections came with the free count at `RESERVE_PUT` (44), with 54 swept segments pending for Zipf or 16 for uniform. At eight connections, uniform had 17 segments pending.
 - **Root cause:** The client could consume free segments faster than the cleaner and checkpoint returned them. After the fill, a checkpoint had yet to cover the sealed D0 segments. The first space-triggered checkpoint started with only 74 free segments, leaving little headroom for the cleaner.
@@ -8,21 +8,23 @@
 
 ## H4 pilots
 
-Each pilot overwrites one SSD capacity after filling 75%. The table gives
-`ERR_FULL` counts for incomplete runs and total write amplification for completed
-runs. The before measurements were taken after BUG-6.
+Each pilot overwrites one SSD capacity after filling 75%. The before
+measurements were taken after BUG-6. All four `b9b100b` pilots completed
+with zero `ERR_FULL`.
 
-| Connections | Distribution | Before D-42 | After D-42 |
-|---:|---|---|---|
-| 8 | Zipf 0.99 | Complete, WAF 3.51 | Repeat running |
-| 8 | Uniform | Incomplete, 8 refusals | Repeat running |
-| 32 | Zipf 0.99 | Incomplete, 32 refusals | 0 refusals, WAF 2.6378 |
-| 32 | Uniform | Incomplete, 32 refusals | 0 refusals, WAF 4.1820 |
+| Connections | Distribution | Before D-42 | Early after D-42 | `b9b100b` total WAF |
+|---:|---|---|---|---:|
+| 8 | Zipf 0.99 | Complete, WAF 3.51 | - | 3.5124 |
+| 8 | Uniform | Incomplete, 8 refusals | - | 7.0689 |
+| 32 | Zipf 0.99 | Incomplete, 32 refusals | 0 refusals, WAF 2.6378 | 2.6288 |
+| 32 | Uniform | Incomplete, 32 refusals | 0 refusals, WAF 4.1820 | 4.0702 |
 
-The 32-connection runs each completed 2,003,250 overwrites. Both reported zero
-`space_waits`. The early checkpoint gave reclamation enough headroom in these
-pilots. The seeded regression requires actual waits in addition to zero
-refusals.
+An earlier note also assigned 2.64 to eight connections. That Zipf result
+was measured only at 32 connections (2.6378 rounded). Both early
+32-connection repeats completed 2,003,250 overwrites with zero `space_waits`.
+The early checkpoint gave reclamation enough headroom in these pilots. The
+seeded regression requires actual waits in addition to zero refusals.
+Per-stream counters for `b9b100b` are in the [pilot analysis](../reports/h4-few-connections.md).
 
 ```sh
 H4_SHARD_GB=2 H4_RAM_GB=0.5 H4_OVERWRITE_MULT=1 H4_CONNS=32 H4_DIR=/data/work/bp/h4 scripts/bench.sh h4
