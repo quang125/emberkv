@@ -48,6 +48,9 @@ impl Shard {
             if !self.cstreams.writing.is_empty() {
                 return;
             }
+            // `now` may come straight from the event; the header of a CKPT
+            // segment carries store time (section 4.1).
+            let now = self.store_time(now);
             self.start_ckpt(true, now, out);
             // start_ckpt can fail fatally if there is no replay point.
             if self.phase == Phase::Stopped {
@@ -108,6 +111,21 @@ mod tests {
         let mut out = Vec::new();
         rig.shard.flush_cache_seg(class, false, &mut out);
         rig.take_actions(out);
+    }
+
+    // Section 4.1: store time does not go back, whichever event starts the
+    // clean checkpoint.
+    #[test]
+    fn the_clean_checkpoint_is_dated_by_store_time() {
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(put(Class::Durable, b"k", b"v")), Response::Ok);
+        rig.now = at(500);
+        rig.event(Event::Shutdown);
+        rig.settle();
+        let first = rig.shard.sb.as_ref().unwrap().ckpt_first_seg.unwrap();
+        let ckpt = rig.disk_buf(ssd_offset(first, 0), SEG_SIZE);
+        let header = crate::record::decode_seg_header(ckpt.as_slice()).unwrap();
+        assert_eq!(header.created_s, 1000);
     }
 
     #[test]

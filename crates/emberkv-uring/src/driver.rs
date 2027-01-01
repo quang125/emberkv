@@ -309,10 +309,11 @@ fn open_ring_with<R>(
     match flagged() {
         Ok(ring) => Ok((ring, true)),
         Err(err) => {
-            eprintln!(
+            let warning = format!(
                 "emberkv-uring: warning: the kernel refused IORING_SETUP_SINGLE_ISSUER | \
-                 IORING_SETUP_DEFER_TASKRUN ({err}); opening the ring without them"
+                 IORING_SETUP_DEFER_TASKRUN ({err}); opening the ring without them\n"
             );
+            sys::try_write_stderr(warning.as_bytes());
             plain().map(|ring| (ring, false))
         }
     }
@@ -361,9 +362,16 @@ impl Waker {
     /// Wakes the driver thread if it is not already scheduled to wake.
     /// Push messages to the channel before calling this.
     pub fn wake(&self) {
-        if !self.signaled.swap(true, Ordering::SeqCst) {
-            let mut tx = &*self.tx;
-            let _ = tx.write(&[1]);
+        if self.signaled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Err(err) = (&*self.tx).write_all(&[1]) {
+            // A full socket already holds bytes that wake the driver, which
+            // clears the flag when it drains them. Any other failure may have
+            // left nothing to wake it, so the next call has to write again.
+            if err.kind() != io::ErrorKind::WouldBlock {
+                self.signaled.store(false, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -3039,6 +3047,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn full_wake_socket_keeps_the_flag_until_the_driver_drains_it() {
+        let (waker, receiver) = wake_pair().unwrap();
+        let mut tx = &*waker.tx;
+        loop {
+            match tx.write(&[0]) {
+                Ok(1) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                other => panic!("unexpected write result: {other:?}"),
+            }
+        }
+        waker.wake(); // The socket cannot accept even one byte.
+        assert!(receiver.signaled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn failed_wake_write_allows_later_notification() {
+        let (waker, receiver) = wake_pair().unwrap();
+        waker.tx.shutdown(std::net::Shutdown::Write).unwrap();
+        waker.wake();
+        assert!(!receiver.signaled.load(Ordering::SeqCst));
+    }
+
     // Kills P2 (`drain_wake` never clears flag) and P3 (wake poll never re-armed).
     #[test]
     fn run_embedded_wakes_promptly_and_clears_signaled_flag() {
@@ -3049,9 +3080,15 @@ mod tests {
         let signaled = wake_rx.signaled.clone();
         let (req_tx, req_rx) = mpsc::channel::<Option<u32>>();
         let (rep_tx, rep_rx) = mpsc::channel::<u32>();
-        let saw_stuck_flag = std::sync::Arc::new(AtomicBool::new(false));
-        let stuck_flag_check = saw_stuck_flag.clone();
-        let mut reqs_seen = 0u32;
+        // The driver may take a request on a turn of its own before `wake` sets the
+        // flag, so the flag may be set while a request is handled; it must not stay set.
+        let assert_flag_clears = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while signaled.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "wake.signaled stays true (P2)");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        };
 
         let driver_thread = std::thread::spawn(move || {
             let mut d =
@@ -3063,10 +3100,6 @@ mod tests {
                     while let Ok(item) = req_rx.try_recv() {
                         match item {
                             Some(id) => {
-                                if reqs_seen >= 1 && signaled.load(Ordering::SeqCst) {
-                                    stuck_flag_check.store(true, Ordering::SeqCst);
-                                }
-                                reqs_seen += 1;
                                 events.push(Event::Request {
                                     conn: 1,
                                     req_id: id,
@@ -3091,6 +3124,7 @@ mod tests {
             rep_rx.recv_timeout(Duration::from_secs(2)).expect("rep 1"),
             1
         );
+        assert_flag_clears();
 
         let mut wait_total = Duration::ZERO;
         for id in 2..=5u32 {
@@ -3104,15 +3138,12 @@ mod tests {
                 id
             );
             wait_total += t0.elapsed();
+            assert_flag_clears();
         }
         req_tx.send(None).expect("shutdown");
         waker.wake();
         driver_thread.join().expect("join driver");
 
-        assert!(
-            !saw_stuck_flag.load(Ordering::SeqCst),
-            "wake.signaled was still true when processing a subsequent wakeup (P2)"
-        );
         // Each missed wakeup sleeps IDLE_WAIT (100 ms), so 4 missed wakeups take ~400 ms.
         assert!(
             wait_total < Duration::from_millis(200),

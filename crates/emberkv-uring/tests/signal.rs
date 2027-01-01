@@ -1,8 +1,11 @@
-//! The signal-driven stop flag of `emberkv_uring::sys` (T-2.9 acceptance 6).
+//! Tests of the signal-driven stop flag of `emberkv_uring::sys`
+//! (T-2.9 acceptance 6 and T-8.4 acceptance 2).
 //!
-//! The flag is process-wide and its handlers stay installed, so every check
-//! that sends a signal lives in the one test below, alone in its own test
-//! binary: no other test can be hit by these signals or see the flag set.
+//! The stop flag and signal handlers are process-wide and stay installed once
+//! registered, so each test runs its signal-handling body in its own
+//! subprocess. Neither test installs handlers or delivers signals in the test
+//! runner process, so the tests cannot disturb each other even when run in
+//! parallel.
 
 use std::io;
 use std::net::SocketAddr;
@@ -163,35 +166,164 @@ fn flag_set(flag: &AtomicBool) -> bool {
 // process sets the flag and does not kill the process, and a second call
 // returns the same flag. With a running driver and no events at all, SIGTERM
 // makes run return Ok(()): sent to the process, and sent to the driver's own
-// thread, where it interrupts the ring wait with EINTR.
+// thread, where it interrupts the ring wait with EINTR. Runs in a subprocess
+// so signals and handlers never touch the parent test binary.
 #[test]
 fn c6_signals_set_the_stop_flag_and_stop_an_idle_driver() {
-    let flag = sys::stop_flag().expect("stop_flag");
-    assert!(std::ptr::eq(flag, sys::stop_flag().expect("stop_flag")));
+    const ENV_CHILD: &str = "EMBERKV_SIGNAL_C6_CHILD";
 
-    flag.store(false, Ordering::SeqCst);
-    signal_process("TERM");
-    wait_until("the flag after SIGTERM", || flag_set(flag));
-    flag.store(false, Ordering::SeqCst);
-    signal_process("INT");
-    wait_until("the flag after SIGINT", || flag_set(flag));
+    if std::env::var_os(ENV_CHILD).is_some() {
+        let flag = sys::stop_flag().expect("stop_flag");
+        assert!(std::ptr::eq(flag, sys::stop_flag().expect("stop_flag")));
 
-    // An idle driver, stopped by SIGTERM to the process.
-    flag.store(false, Ordering::SeqCst);
-    let running = start();
-    let sent = Instant::now();
-    signal_process("TERM");
-    running.expect_stopped(sent, "SIGTERM to the process");
+        flag.store(false, Ordering::SeqCst);
+        signal_process("TERM");
+        wait_until("the flag after SIGTERM", || flag_set(flag));
+        flag.store(false, Ordering::SeqCst);
+        signal_process("INT");
+        wait_until("the flag after SIGINT", || flag_set(flag));
 
-    // Idle drivers, each stopped by SIGTERM to its own thread while it waits.
-    for round in 0..THREAD_ROUNDS {
+        // An idle driver, stopped by SIGTERM to the process.
         flag.store(false, Ordering::SeqCst);
         let running = start();
         let sent = Instant::now();
-        sigterm_thread(&running.thread);
-        running.expect_stopped(
-            sent,
-            &format!("SIGTERM to the driver thread, round {round}"),
-        );
+        signal_process("TERM");
+        running.expect_stopped(sent, "SIGTERM to the process");
+
+        // Idle drivers, each stopped by SIGTERM to its own thread while it waits.
+        for round in 0..THREAD_ROUNDS {
+            flag.store(false, Ordering::SeqCst);
+            let running = start();
+            let sent = Instant::now();
+            sigterm_thread(&running.thread);
+            running.expect_stopped(
+                sent,
+                &format!("SIGTERM to the driver thread, round {round}"),
+            );
+        }
+        return;
     }
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "c6_signals_set_the_stop_flag_and_stop_an_idle_driver",
+            "--nocapture",
+        ])
+        .env(ENV_CHILD, "1")
+        .output()
+        .expect("spawn subprocess");
+    assert!(
+        out.status.success(),
+        "c6 signal subprocess failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+struct ChildGuard(Option<std::process::Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            if matches!(c.try_wait(), Ok(None)) {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+}
+
+// T-8.4 acceptance 2: a second SIGTERM while the stop flag is already set
+// terminates the process immediately with a non-zero exit code. Runs in a
+// subprocess so the test runner itself is never terminated and no signal
+// handler is installed in the parent process.
+#[test]
+fn second_sigterm_while_stopping_exits_immediately_with_nonzero_code() {
+    const ENV_MARKER: &str = "EMBERKV_SIGNAL_SECOND_SIGTERM_MARKER";
+
+    if let Ok(marker) = std::env::var(ENV_MARKER) {
+        let flag = sys::stop_flag().expect("stop_flag");
+        let ready = format!("{marker}.ready");
+        std::fs::write(&ready, b"ready").expect("write ready marker");
+        wait_until("first SIGTERM", || flag_set(flag));
+        // Signal the parent that the first SIGTERM was observed, then stay
+        // alive until the second SIGTERM terminates the process directly.
+        std::fs::write(&marker, b"stopping").expect("write stopping marker");
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            thread::sleep(POLL_STEP);
+        }
+        panic!("second SIGTERM never terminated the subprocess");
+    }
+
+    let marker_dir =
+        std::env::temp_dir().join(format!("emberkv-signal-second-term-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&marker_dir);
+    std::fs::create_dir_all(&marker_dir).expect("create marker dir");
+    let marker = marker_dir.join("state");
+    let ready = marker_dir.join("state.ready");
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let child = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "second_sigterm_while_stopping_exits_immediately_with_nonzero_code",
+        ])
+        .env(ENV_MARKER, &marker)
+        .spawn()
+        .expect("spawn subprocess");
+    let mut guard = ChildGuard(Some(child));
+
+    let send_sigterm = |pid: u32| {
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -TERM failed");
+    };
+
+    wait_until("subprocess ready", || ready.exists());
+    let pid = guard.0.as_ref().expect("child").id();
+    send_sigterm(pid);
+    wait_until("subprocess observed first SIGTERM", || marker.exists());
+    assert!(
+        guard
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait")
+            .is_none(),
+        "first SIGTERM must not exit the process"
+    );
+
+    send_sigterm(pid);
+    let deadline = Instant::now() + TIMEOUT;
+    let status = loop {
+        if let Some(status) = guard
+            .0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("try_wait")
+        {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second SIGTERM did not exit the subprocess"
+        );
+        thread::sleep(POLL_STEP);
+    };
+    guard.0.take();
+    let _ = std::fs::remove_dir_all(&marker_dir);
+
+    assert_eq!(
+        status.code(),
+        Some(128 + libc::SIGTERM),
+        "expected non-zero exit code from second SIGTERM, got {status:?}"
+    );
 }

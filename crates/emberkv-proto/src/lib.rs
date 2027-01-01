@@ -304,8 +304,9 @@ impl Hello {
         out.extend_from_slice(&self.val_max.to_le_bytes());
     }
 
-    /// `None` unless `payload` is exactly `HELLO_PAYLOAD_LEN` (24) bytes long.
-    /// Field values are returned as received; the reserved field is ignored.
+    /// `None` unless `payload` is exactly `HELLO_PAYLOAD_LEN` (24) bytes long
+    /// and the reserved field is 0 (`docs/protocol.md` section 4).
+    /// Other field values are returned as received.
     pub fn decode(payload: &[u8]) -> Option<Hello> {
         if payload.len() != HELLO_PAYLOAD_LEN {
             return None;
@@ -316,7 +317,9 @@ impl Hello {
         let nshards = r.u16()?;
         let hash_seed = r.u64()?;
         let key_max = r.u16()?;
-        r.u16()?; // reserved
+        if r.u16()? != HELLO_RESERVED {
+            return None;
+        }
         let val_max = r.u32()?;
         Some(Hello {
             proto_ver,
@@ -1185,6 +1188,21 @@ mod tests {
         h.encode(&mut out);
         assert_eq!(out.len(), 25);
         assert_eq!(out[1..], payload[..]);
+    }
+
+    #[test]
+    fn hello_decode_rejects_nonzero_reserved() {
+        let mut payload = Vec::new();
+        sample_hello().encode(&mut payload);
+        for (offset, bit) in [(18, 0x01), (18, 0x80), (19, 0x01), (19, 0xFF)] {
+            let mut bad = payload.clone();
+            bad[offset] |= bit;
+            assert_eq!(
+                Hello::decode(&bad),
+                None,
+                "offset={offset} bit={bit:#x} must be rejected"
+            );
+        }
     }
 
     // Criterion 8.

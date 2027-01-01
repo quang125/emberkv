@@ -353,3 +353,13 @@ D-1 to D-19 were settled when the initial documentation package was written (202
 - **Also:** Both copies carry the epoch of the run, so losing one cannot make the next run use that epoch again.
 - **Numbering:** D-37 is reserved for the Zipf decision.
 - **Affects:** `architecture.md` sections 12.3, 12.4, 13; `formats.md` section 8.1; `invariants.md` INV-12, INV-19; `sim.md` sections 3 and 4.
+
+## D-40: The largest index a superblock can ask for
+
+- **Status:** DECIDED by the coordinator, for the human to confirm
+- **Date:** 2027-01-01
+- **Context:** `nbuckets` of a superblock sizes an allocation at open, so it needs a bound. The first bound counted the 40-byte records the SSD can hold, but the index also holds keys that live only in RAM, so healthy stores were refused, for example `--shard-gb 0.0625 --max-keys 1750000`.
+- **Options:** (A) A bound from the records of the SSD. (B) The largest `nbuckets` whose main index pages fit in `ssd_segs` CKPT segments. (C) No bound.
+- **Choice:** B, `ssd_segs * 254 * 64`, at most 2^32 - 1. Its only purpose is that a superblock cannot ask for an absurd allocation. `format`, opening and recovery use one function, and `emberkv-server format` refuses before it touches a file.
+- **Cost:** A store above the bound, which an earlier build could format, is refused. Such a store can never write to its SSD: one checkpoint needs more segments than the file has, so the reserves leave none for the log or the cache. It could only serve a RAM cache, which `--ram-only` does.
+- **Affects:** `formats.md` section 8.1.

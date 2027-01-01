@@ -23,10 +23,27 @@ Reviewers do the same by hand: they plant bugs of their own and report which sur
 
 | Gate | What it runs |
 |---|---|
-| `check.sh` | Format, clippy without warnings, about 1,040 tests, the core lint |
-| `sim.sh quick` | Regression seeds plus 200 seeds, on every change |
-| `sim.sh full` | The full seed set of the stage when it closes: 120,000 seeds in stage 3, 180,000 in stage 4, 160,000 in stage 5 |
-| `mutants.sh all` | All planted bugs |
-| Kill test | A real server on a real file, killed with `kill -9` 200 times under write load, then checked for lost keys |
+| `scripts/check.sh` | Format (`cargo fmt`), clippy with no warnings, all workspace unit and integration tests, the core and shared-state lint (`scripts/lint-core.sh`), and checking that all 31 planted-bug patches still apply |
+| `scripts/sim.sh quick` | 200 seeds of the default scenario (`ckpt`) plus all regression seeds, on every change |
+| `scripts/sim.sh full` | The full seed set of the open stage when it closes: 120,000 seeds in stage 3 (`docs/reports/stage-3-close.md`), 180,000 in stage 4 (`docs/reports/stage-4-close.md`), 160,000 in stage 5 (`docs/reports/stage-5-close.md`) |
+| `scripts/mutants.sh all` | All 31 planted bugs (`crates/emberkv-sim/mutants/`: 4 for T-2.6, 6 for T-3.5, 6 for T-4.4, 8 for T-5.5, 7 for T-6.5) |
+| Kill tests | A real server on real files, killed with `kill -9` under write load, then checked for lost durable keys: 200 rounds on 1 shard (`docs/reports/stage-4-close.md`) and 100 rounds on 4 shards (`crates/emberkv-server/tests/store.rs`, marked `#[ignore]`) |
 
-The kill test covers process crashes only. Power loss is covered by the simulation until there is a machine to pull the plug on.
+## Scenarios
+
+`emberkv-sim` currently defines 13 scenarios (`SCENARIOS` in `crates/emberkv-sim/src/scenario.rs`):
+
+- **7 shard scenarios:** `cache-ram`, `durable-basic`, `cold-read`, `burst`, `burst-fast`, `cache-ssd`, and `ckpt` (default, added in T-6.5).
+- **6 stage-1 toy scenarios:** `toy`, `toy-StaleRead`, `toy-WrongKey`, `toy-AckBeforeSync`, `toy-IgnoreTtl`, and `toy-NonDeterministic`.
+
+The stage-7 scenarios (`cleaner` and `all`) are not added yet.
+
+## GitHub Actions
+
+Three simulation and build workflows run the same scripts as local development (decision D-29):
+
+- **CI** (`.github/workflows/ci.yml`): runs `scripts/check.sh` and `scripts/sim.sh quick` on every push and pull request.
+- **Nightly** (`.github/workflows/nightly.yml`): runs once a night on `main` with 2,000 seeds per scenario from a fresh seed range that no earlier night has used, across seven shard scenarios (`durable-basic`, `cache-ram`, `cold-read`, `cache-ssd`, `burst`, `burst-fast`, `ckpt`), plus `scripts/mutants.sh all`.
+- **Full simulation** (`.github/workflows/sim-full.yml`): started manually when closing a stage to split a large seed range across up to 20 runners.
+
+The kill tests cover process crashes only. Power loss is covered by the simulation until there is a machine to pull the plug on.

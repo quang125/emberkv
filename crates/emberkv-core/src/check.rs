@@ -49,7 +49,7 @@ use crate::ops::{key_hash_of, lock_key, Pending, Verify, WriteDur};
 use crate::record::{decode, decode_seg_header, encoded_len, RecordCrc, RecordRef};
 use crate::segtab::{cold_range, decode_cold, ssd_offset, SegMeta, SegState, SegTab};
 use crate::shard::Shard;
-use crate::superblock::decode_superblock;
+use crate::superblock::decode_superblock_at;
 use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Slot, Stream};
 
 // ---------------------------------------------------------------------------
@@ -74,10 +74,12 @@ const HEAD_MIN: usize = (REC_HDR as usize + KEY_MIN).next_multiple_of(REC_ALIGN 
 const HEAD_VERSION: u8 = 1;
 /// `flags` bit 0: durable group.
 const FLAG_DURABLE: u8 = 1 << 0;
+/// `flags` bit 1: delete record.
+const FLAG_TOMBSTONE: u8 = 1 << 1;
 /// `flags` bit 2: hot copy, whose key follows an 8-byte `home`.
 const FLAG_HOT_COPY: u8 = 1 << 2;
-/// `flags` bits with a meaning (bit 1 is the delete record); the rest are reserved.
-const FLAGS_KNOWN: u8 = FLAG_DURABLE | (1 << 1) | FLAG_HOT_COPY;
+/// `flags` bits with a meaning; the rest are reserved.
+const FLAGS_KNOWN: u8 = FLAG_DURABLE | FLAG_TOMBSTONE | FLAG_HOT_COPY;
 /// Size of the `home` field of a hot copy.
 const HOME_LEN: usize = 8;
 
@@ -89,6 +91,7 @@ const _: () = assert!(HEAD_KEY_LEN + 2 <= HEAD_FLAGS && HEAD_EPOCH + 4 <= HEAD_M
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Found<'a> {
     class: Class,
+    tombstone: bool,
     key: Cow<'a, [u8]>,
     home: Option<Addr>,
     lsn: Lsn,
@@ -100,6 +103,7 @@ impl<'a> Found<'a> {
     fn of(rec: &RecordRef<'a>) -> Found<'a> {
         Found {
             class: rec.class,
+            tombstone: rec.tombstone,
             key: Cow::Borrowed(rec.key),
             home: rec.home,
             lsn: rec.lsn,
@@ -167,7 +171,7 @@ fn check_ready_superblock(shard: &Shard, disk: &dyn DiskView) -> Result<(), Stri
     let newest = [0, SB_SIZE]
         .into_iter()
         .filter(|&offset| disk.is_stable(offset, len))
-        .filter_map(|offset| decode_superblock(&disk.read_at(offset, len)).ok())
+        .filter_map(|offset| decode_superblock_at(&disk.read_at(offset, len), offset).ok())
         // On a tie copy A wins, as in `pick_superblock`.
         .reduce(|a, b| if b.sb_seq > a.sb_seq { b } else { a });
     if !newest.as_ref().is_some_and(is_current) {
@@ -1119,6 +1123,9 @@ fn check_found<'a>(
     found: Found<'a>,
 ) -> Result<Found<'a>, String> {
     let fail = |why: String| format!("INV-7: {}: {why}", describe(bucket, slot));
+    if found.tombstone {
+        return Err(fail("the record is a delete record".to_string()));
+    }
     if found.class != slot.class() {
         return Err(fail(format!("the record is of group {:?}", found.class)));
     }
@@ -1260,6 +1267,7 @@ fn head_fields(rest: &[u8]) -> Result<Found<'_>, String> {
     };
     Ok(Found {
         class,
+        tombstone: flags & FLAG_TOMBSTONE != 0,
         key: Cow::Borrowed(key),
         home,
         lsn: u64_at(hdr, HEAD_LSN),
@@ -1743,6 +1751,7 @@ mod tests {
                 read_head(&image, 64, fill),
                 Ok(Found {
                     class,
+                    tombstone,
                     key: Cow::Borrowed(key),
                     home,
                     lsn,
@@ -2635,5 +2644,58 @@ mod cold_tests {
         // Also reported while Booting.
         rig.shard.phase = Phase::Booting;
         assert_both(&rig, "INV-23");
+    }
+
+    #[test]
+    fn slot_pointing_at_tombstone_is_reported_by_both_checks_and_never_served() {
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(b"k", b"val", 0)), Response::Ok);
+        assert_eq!(rig.req(ddel(b"k")), Response::Ok);
+        // Find the real D0 tombstone offset for "k".
+        let seg = rig.shard.d0.as_ref().unwrap().open_seg().unwrap();
+        let meta = rig.shard.segs.meta(seg).unwrap();
+        let img = meta.image.as_ref().unwrap().bytes();
+        let mut tomb = None;
+        let mut at = SEG_HDR;
+        while at < meta.fill {
+            if let Ok(rec) = decode(
+                &img[at as usize..],
+                meta.fill - at,
+                rig.shard.segs.record_crc(),
+            ) {
+                if rec.tombstone && rec.key == b"k" {
+                    tomb = Some((Addr::new(seg, at).unwrap(), span_of(at, rec.total_len)));
+                    break;
+                }
+                at += rec.total_len;
+            } else {
+                at = (at / BLOCK + 1) * BLOCK;
+            }
+        }
+        let (addr, span) = tomb.expect("tombstone in D0");
+        let h = key_hash_of(SEED, Class::Durable, b"k");
+        let p = probe_of(h, Class::Durable);
+        rig.shard.index.insert(p, addr, span, 0).expect("insert");
+        // Both invariant checks reject a slot pointing at a delete record.
+        assert_both(&rig, "INV-7");
+        // GET never serves a phantom empty value and never promotes it.
+        let mut out = Vec::new();
+        rig.shard.handle(
+            rig.now,
+            crate::api::Event::Request {
+                conn: 1,
+                req_id: 99,
+                op: dget(b"k"),
+            },
+            &mut out,
+        );
+        assert!(out.iter().any(|a| matches!(
+            a,
+            crate::api::Action::Reply {
+                req_id: 99,
+                resp: Response::ErrCorrupt,
+                ..
+            }
+        )));
     }
 }

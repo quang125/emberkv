@@ -217,7 +217,13 @@ impl EmbeddedStore {
     }
 
     fn open_dir(dir: &Path, ram_gb: f64, workers: usize) -> Result<EmbeddedStore, String> {
-        let opened = store::open_store(dir, ram_gb, false, false)?;
+        let shards = store::open_store(dir, ram_gb, false, false)?;
+        let [opened]: [_; 1] = shards.try_into().map_err(|shards: Vec<_>| {
+            format!(
+                "the store has {} shards: more than one shard is not supported yet",
+                shards.len()
+            )
+        })?;
         let shard_cfg = opened.cfg;
         let shard_id = shard_cfg.shard_id;
         let nshards = shard_cfg.nshards;
@@ -382,9 +388,19 @@ impl Drop for EmbeddedStore {
 }
 
 impl EmbeddedSession {
-    fn shard_of(&self, class: Class, key: &[u8]) -> usize {
+    /// Number of shards in the embedded store.
+    pub fn nshards(&self) -> u16 {
+        self.nshards
+    }
+
+    /// The shard id (`0..nshards`) that owns `key` of `class`.
+    pub fn shard_for(&self, class: Class, key: &[u8]) -> u16 {
         let h = KeyHash(key_hash(self.hash_seed, class.code(), key));
-        usize::from(h.shard(self.nshards))
+        h.shard(self.nshards)
+    }
+
+    fn shard_of(&self, class: Class, key: &[u8]) -> usize {
+        usize::from(self.shard_for(class, key))
     }
 
     fn call(&mut self, class: Class, key: &[u8], op: Op) -> Result<Response, String> {
@@ -796,7 +812,8 @@ mod tests {
         let mut actions = Vec::new();
         format(
             &fcfg,
-            [shard_id as u8; 16],
+            // One id for every shard: a store never mixes them.
+            [0x5A; 16],
             0xCAFE_BABE,
             Time {
                 mono_ns: 0,

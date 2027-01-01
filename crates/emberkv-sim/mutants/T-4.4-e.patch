@@ -2,10 +2,10 @@
 # seeds: 1000
 # expect: INV-23, INV-3, INV-1, INV-6, INV-19
 diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
-index 0eeed37..68e9731 100644
+index b0b8c21..a3dd828 100644
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -748,7 +748,7 @@ impl Shard {
+@@ -762,7 +762,7 @@ impl Shard {
          };
          let read = self.judge_read(&result, cur, slot.span(), probe.class, key);
          match read {
@@ -14,7 +14,7 @@ index 0eeed37..68e9731 100644
                  if let Some(Pending::GetCold { reread, .. }) = self.ops.get_mut(op) {
                      *reread = true;
                  }
-@@ -1252,7 +1252,7 @@ impl Shard {
+@@ -1266,7 +1266,7 @@ impl Shard {
              return; // Not reached: `waiting` counts this read.
          }
          let (is_match, is_damaged) = match self.judge_read(&result, addr, span, probe.class, key) {
@@ -24,10 +24,11 @@ index 0eeed37..68e9731 100644
                  return self.issue_verify_read(op, addr, span, true, out);
              }
 diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recover.rs
+index e6cef0b..6c86d36 100644
 --- a/crates/emberkv-core/src/recover.rs
 +++ b/crates/emberkv-core/src/recover.rs
-@@ -389,7 +389,7 @@
-                     .filter(|b| decode_superblock(b.as_slice()).is_ok());
+@@ -423,7 +423,7 @@ impl Shard {
+                     .filter(|b| decode_superblock_at(b.as_slice(), offset).is_ok());
                  match &valid {
                      Some(_) => {}
 -                    None if !reread => {
@@ -35,7 +36,7 @@ diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recove
                          self.boot = Some(Boot::Superblocks { copies, waiting });
                          return self.boot_read(item, true, out);
                      }
-@@ -438,7 +438,7 @@
+@@ -489,7 +489,7 @@ impl Shard {
                      Ok(LoadStep::Done) => {
                          self.ckpt_loaded(sb, load.finish(), both_copies_valid, now, out)
                      }
@@ -44,7 +45,7 @@ diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recove
                          self.boot = Some(Boot::Ckpt {
                              sb,
                              load,
-@@ -460,7 +460,7 @@
+@@ -511,7 +511,7 @@ impl Shard {
              (BootItem::D0(seg), Some(Boot::Replay(mut replay))) => {
                  let buf = match result {
                      Ok(buf) if buf.len() == SEG_SIZE as usize => buf,
@@ -53,7 +54,7 @@ diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recove
                          replay.reread = true;
                          self.boot = Some(Boot::Replay(replay));
                          return self.boot_read(item, true, out);
-@@ -639,7 +639,7 @@
+@@ -757,7 +757,7 @@ impl Shard {
                  }
                  Err(_) => {
                      let blank = image.iter().take(SEG_HDR as usize).all(|&b| b == 0);
@@ -62,7 +63,7 @@ diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recove
                          return self.read_again(replay, 0, out);
                      }
                      false
-@@ -647,7 +647,7 @@
+@@ -765,7 +765,7 @@ impl Shard {
              };
              // Confirm even a blank or unrelated header at the checkpoint cut.
              // Without a checkpoint a new store has a blank first segment by design.
@@ -71,7 +72,7 @@ diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recove
                  return self.read_again(replay, 0, out);
              }
              if !ours && inside {
-@@ -666,7 +666,7 @@
+@@ -784,7 +784,7 @@ impl Shard {
              let mut before = Before::default();
              if inside {
                  before = r.walk_before(image);
@@ -80,7 +81,7 @@ diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recove
                      return self.read_again(replay, bad_at, out);
                  }
              } else {
-@@ -676,7 +676,7 @@
+@@ -794,7 +794,7 @@ impl Shard {
                  // commit an earlier crash has torn, and name a `next_seg` that has
                  // another use since.
                  match r.look(image, SEG_HDR) {
@@ -89,16 +90,16 @@ diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recove
                      Seen::Accepted(_) => {}
                      Seen::EpochConflict => {
                          return self.checkpoint_epoch_conflict(replay, SEG_HDR, out);
-@@ -738,7 +738,7 @@
-                     r.want = next_lsn;
+@@ -864,7 +864,7 @@ impl Shard {
                      r.prev_epoch = epoch;
+                     r.max_epoch = r.max_epoch.max(epoch);
                  }
 -                Seen::Damaged if !r.reread => {
 +                Seen::Damaged if false => {
                      let at = r.at;
                      return self.read_again(replay, at, out);
                  }
-@@ -846,7 +846,7 @@
+@@ -1004,7 +1004,7 @@ impl Shard {
          from: u32,
          out: &mut Vec<Action>,
      ) {

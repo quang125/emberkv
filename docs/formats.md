@@ -249,7 +249,9 @@ Walking one segment, starting at `p` (offset 64, or `replay_off` for the replay 
 
 When a segment ends, for whatever reason, always consider its `next_seg`: its header must be valid per section 7.5 (CRC, `stream` is D0, `seg_id` exactly equal to the ID of the segment being read, `store_id` matches, `chain_seq` equals that of the previous segment plus 1) **and** the record at its offset 64 must be accepted. If both are met, keep walking that segment from offset 64. If not, the chain ends.
 
-The replay segment must also have a header that passes the checks above, with `chain_seq` equal to the expected value. If it does not pass, no record is accepted and the chain ends immediately.
+The replay segment must also have a header that passes the checks above, with `chain_seq` equal to the expected value. If it does not pass after the one reread of `architecture.md` section 13.2: when `replay_off` is greater than 64, the open ends with `Fatal` (D-33); when it is 64, no record is accepted and the chain ends immediately.
+
+One case ends the open instead of the chain. When the state entry of the checkpoint has a higher `epoch` than the chosen superblock (no writer leaves such a disk), a durable record with `lsn == want` and an `epoch` lower than that of the state entry is neither accepted nor passed over: the segment is read again once, and then the open ends with `Fatal`, before anything is written.
 
 Why this rule is correct: each commit batch starts at the start of a block, so after a torn batch, the first record of the next run is always exactly at the start of the block that follows the last accepted record. The leftover torn part lies in the middle of a block and is jumped over. An old record left at the start of a later block is rejected thanks to `lsn` or `epoch`. The start of the next block may also lie in the middle of the value of a torn record; the bytes there are chosen by the client, and are rejected thanks to the `crc` that includes `store_id` (section 6).
 
@@ -293,7 +295,7 @@ File name: `shard-NNN.dat`, where `NNN` is the three-digit shard number. When th
 | 40 | 4 | `seg_size` | Must equal `SEG_SIZE` |
 | 44 | 4 | `block` | Must equal `BLOCK` |
 | 48 | 4 | `ssd_segs` | Number of segments in the file. Not greater than `MAX_SSD_SEGS` |
-| 52 | 4 | `nbuckets` | Size of the main index table |
+| 52 | 4 | `nbuckets` | Size of the main index table. From 1 to `ssd_segs * 254 * 64`, at most 2^32 - 1: the main index pages fit in `ssd_segs` CKPT segments of 254 pages (section 9). `format`, opening and recovery refuse a larger value (D-40) |
 | 56 | 8 | `sb_seq` | Sequence number of the superblock, increasing with each write |
 | 64 | 1 | `clean` | 1 if the most recent shutdown was a clean shutdown |
 | 65 | 7 | reserved | Equal to 0 |

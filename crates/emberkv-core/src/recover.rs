@@ -54,19 +54,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use emberkv_buf::AlignedBuf;
 
 use crate::api::{Action, IoError, Phase};
-use crate::ckpt_format::{SegEntry, ENTRY_HDR};
+use crate::ckpt_format::SegEntry;
 use crate::ckpt_load::{CkptLoad, LoadStep, Loaded};
 use crate::commit::{D0Log, FIRST_CHAIN_SEQ};
-use crate::consts::{
-    BLOCK, BUCKETS_PER_PAGE, REC_HDR, REPLAY_READS_MAX, SB_SIZE, SEG_HDR, SEG_SIZE,
-};
+use crate::consts::{BLOCK, REC_HDR, REPLAY_READS_MAX, SB_SIZE, SEG_HDR, SEG_SIZE};
 use crate::index::{Index, IndexFull};
 use crate::io::{BootItem, IoPurpose};
 use crate::ops::{is_expired, key_hash_of, lock_key, probe_of, OpId, Pending, Verify};
 use crate::record::{decode, decode_seg_header, RecordCrc, RecordRef};
 use crate::segtab::{cold_range, merge_expire, ssd_offset, SegImage, SegState, SegTab};
 use crate::shard::Shard;
-use crate::superblock::{decode_superblock, pick_superblock, superblock_offset, Superblock};
+use crate::superblock::{
+    ckpt_main_segs, decode_superblock_at, max_nbuckets, pick_superblock_in_place,
+    superblock_offset, Superblock,
+};
 use crate::types::{span_of, Addr, Class, Lsn, SegId, Slot, Stream, Time};
 
 /// Superblock copies on disk.
@@ -195,6 +196,8 @@ enum Seen {
     NotNext(u32),
     /// The checkpoint claims a future epoch and would hide the expected LSN.
     EpochConflict,
+    /// A valid-CRC hot-copy record inside an on-disk D0 segment (only `RAM_HOT` holds hot copies).
+    HotCopy,
     /// Not a valid record, and not empty either.
     Damaged,
 }
@@ -242,21 +245,35 @@ impl Replay {
 
     /// Walks `image`, the replay segment, from its first record to the replay
     /// point. Passes over what is not valid, as in `docs/architecture.md` section
-    /// 7.4: the tear of an earlier crash stays in a segment for good.
+    /// 7.4: the tear of an earlier crash stays in a segment for good. It passes
+    /// over a valid record that is not of the log too: durable, with an LSN past
+    /// the one before and at most `ckpt_lsn`, and no lower epoch.
     fn walk_before(&self, image: &[u8]) -> Before {
         let mut before = Before::default();
         let mut at = SEG_HDR;
+        let (mut last_lsn, mut last_epoch) = (0, 0);
         while at < self.start.off {
             let rest = image.get(at as usize..).unwrap_or_default();
-            if let Ok(rec) = decode(rest, self.start.off - at, &self.crc) {
-                before.max_expire =
-                    merge_expire(before.max_expire, before.rec_total, rec.expire_at);
-                before.rec_total += 1;
-                at += rec.total_len;
-                continue;
-            }
-            if !rest_of_block_is_zero(rest, at) {
-                before.bad_at = before.bad_at.or(Some(at));
+            match decode(rest, self.start.off - at, &self.crc) {
+                Ok(rec)
+                    if rec.home.is_none()
+                        && rec.class == Class::Durable
+                        && rec.lsn > last_lsn
+                        && rec.lsn <= self.start.ckpt_lsn
+                        && rec.epoch >= last_epoch =>
+                {
+                    before.max_expire =
+                        merge_expire(before.max_expire, before.rec_total, rec.expire_at);
+                    before.rec_total += 1;
+                    (last_lsn, last_epoch) = (rec.lsn, rec.epoch);
+                    at += rec.total_len;
+                    continue;
+                }
+                // D0 never holds a hot copy.
+                Ok(rec) if rec.home.is_some() => before.bad_at = before.bad_at.or(Some(at)),
+                Ok(_) => {}
+                Err(_) if rest_of_block_is_zero(rest, at) => {}
+                Err(_) => before.bad_at = before.bad_at.or(Some(at)),
             }
             at = (at / BLOCK + 1) * BLOCK;
         }
@@ -278,6 +295,7 @@ impl Replay {
     fn look(&self, image: &[u8], at: u32) -> Seen {
         let rest = image.get(at as usize..).unwrap_or_default();
         match decode(rest, SEG_SIZE.saturating_sub(at), &self.crc) {
+            Ok(rec) if rec.home.is_some() => Seen::HotCopy,
             Ok(rec) if self.is_next(&rec) => Seen::Accepted(LogRecord {
                 epoch: rec.epoch,
                 expire_at: rec.expire_at,
@@ -401,9 +419,10 @@ impl Shard {
                 }),
             ) => {
                 let failed = result.is_err();
+                let offset = superblock_offset(copy as u64 + 1);
                 let valid = result
                     .ok()
-                    .filter(|b| decode_superblock(b.as_slice()).is_ok());
+                    .filter(|b| decode_superblock_at(b.as_slice(), offset).is_ok());
                 match &valid {
                     Some(_) => {}
                     None if !reread => {
@@ -424,7 +443,9 @@ impl Shard {
                 let [a, b] = copies
                     .each_ref()
                     .map(|c| c.as_ref().map_or(&[][..], AlignedBuf::as_slice));
-                let pair = decode_superblock(a).ok().zip(decode_superblock(b).ok());
+                let pair = decode_superblock_at(a, 0)
+                    .ok()
+                    .zip(decode_superblock_at(b, SB_SIZE).ok());
                 // The store's index size is fixed at format time.
                 if pair
                     .as_ref()
@@ -441,7 +462,7 @@ impl Shard {
                         && a.ssd_segs == b.ssd_segs
                         && a.d0_first_seg == b.d0_first_seg
                 });
-                match pick_superblock(a, b) {
+                match pick_superblock_in_place(a, b) {
                     Some(sb) => self.start_replay(sb, both_copies_valid, now, out),
                     None => self.fail("neither superblock is valid", out),
                 }
@@ -544,11 +565,17 @@ impl Shard {
         if sb.ckpt_lsn == Lsn::MAX {
             return self.fail("the D0 record numbers of the store are used up", out);
         }
-        // Each main page occupies one block plus its entry header and fits
-        // entirely in one CKPT segment (formats.md sections 9.1 and 9.2).
-        let pages_per_seg = (SEG_SIZE - SEG_HDR) / (BLOCK + ENTRY_HDR);
-        let main_pages = sb.nbuckets.div_ceil(BUCKETS_PER_PAGE as u32);
-        if sb.ckpt_first_seg.is_some() && main_pages.div_ceil(pages_per_seg) >= sb.ssd_segs {
+        // No absurd `Index` allocation, with or without a checkpoint (D-40).
+        let max_buckets = max_nbuckets(sb.ssd_segs);
+        if sb.nbuckets > max_buckets {
+            let reason = format!(
+                "superblock nbuckets {} exceeds the limit {max_buckets} for {} SSD segments (index cannot fit in the store)",
+                sb.nbuckets, sb.ssd_segs
+            );
+            return self.fail(&reason, out);
+        }
+        // A checkpoint needs segments for the main pages and one for the log.
+        if sb.ckpt_first_seg.is_some() && ckpt_main_segs(sb.nbuckets) >= sb.ssd_segs {
             return self.fail("the checkpoint index cannot fit in the store", out);
         }
         let load = match CkptLoad::new(&sb) {
@@ -770,6 +797,7 @@ impl Shard {
                     Seen::EpochConflict => {
                         return self.checkpoint_epoch_conflict(replay, SEG_HDR, out);
                     }
+                    Seen::HotCopy => return self.d0_hot_copy(replay, SEG_HDR, out),
                     _ if first && r.sb.ckpt_first_seg.is_none() => {}
                     _ => return self.leave_chain(replay, now, out),
                 }
@@ -832,6 +860,7 @@ impl Shard {
                     r.at += len;
                     r.want = next_lsn;
                     r.prev_epoch = epoch;
+                    r.max_epoch = r.max_epoch.max(epoch);
                 }
                 Seen::Damaged if !r.reread => {
                     let at = r.at;
@@ -840,6 +869,10 @@ impl Shard {
                 Seen::EpochConflict => {
                     let at = r.at;
                     return self.checkpoint_epoch_conflict(replay, at, out);
+                }
+                Seen::HotCopy => {
+                    let at = r.at;
+                    return self.d0_hot_copy(replay, at, out);
                 }
                 other => {
                     if let Seen::NotNext(epoch) = other {
@@ -945,6 +978,17 @@ impl Shard {
             "the checkpoint epoch would hide the next durable record",
             out,
         );
+    }
+
+    fn d0_hot_copy(&mut self, replay: Box<Replay>, at: u32, out: &mut Vec<Action>) {
+        if !replay.reread {
+            return self.read_again(replay, at, out);
+        }
+        let reason = format!(
+            "D0 segment {} contains a hot-copy record at offset {at}",
+            replay.seg.0
+        );
+        self.fail(&reason, out);
     }
 
     /// The segment of `replay` proves that the record of LSN `durable` was
@@ -1065,6 +1109,13 @@ impl Shard {
         if next_seg_seq == u64::MAX {
             return self.fail("the segment numbers of the store are used up", out);
         }
+        if let Some(bad) = r.table.iter().find(|e| e.seg_seq >= next_seg_seq) {
+            let reason = format!(
+                "checkpoint table entry for segment {} has seg_seq {} not below next_seg_seq {next_seg_seq}",
+                bad.seg.0, bad.seg_seq
+            );
+            return self.fail(&reason, out);
+        }
         self.stats.recover_replay_us = micros(r.began_ns, now);
         self.epoch = epoch;
         self.segs.set_epoch(epoch);
@@ -1165,6 +1216,12 @@ impl Shard {
                     e.seg.0
                 ));
             }
+            if e.seg_seq == 0 {
+                return Err(format!(
+                    "segment {} of the checkpoint's table has seg_seq 0",
+                    e.seg.0
+                ));
+            }
             if matches!(e.stream, Stream::C(_)) {
                 self.close_cache_seg(e.seg);
             }
@@ -1189,7 +1246,12 @@ impl Shard {
                     }
                     Class::Cache => matches!(m.stream, Stream::C(_)),
                 };
-                stream && m.state != SegState::Reserved && addr.offset() < m.fill
+                stream
+                    && m.state != SegState::Reserved
+                    && addr
+                        .offset()
+                        .checked_add(REC_MIN)
+                        .is_some_and(|end| end <= m.fill)
             });
             match live.get_mut(addr.seg().0 as usize) {
                 Some(n) if known => *n += 1,
@@ -1444,6 +1506,75 @@ mod tests {
         assert_eq!(replay(5).durable_after(&[], SEG_HDR), None);
     }
 
+    // Section 13.5: only records of the log before the replay point are counted,
+    // not what a torn write of an earlier run left right behind one of them.
+    #[test]
+    fn a_stale_record_before_the_replay_point_is_not_counted() {
+        for (name, lsn, epoch) in [
+            ("an older run", 9, 1),
+            ("a number already passed", 1, 2),
+            ("a number past the checkpoint", 9, 2),
+        ] {
+            let image = image(&[
+                (SEG_HDR, 1, 2, 80),
+                (SEG_HDR + 80, lsn, epoch, 80),
+                (BLOCK, 2, 2, 80),
+            ]);
+            let mut r = replay(3);
+            r.start.off = BLOCK + 80;
+            r.start.ckpt_lsn = 2;
+            let before = r.walk_before(&image);
+            assert_eq!((before.rec_total, before.bad_at), (2, None), "{name}");
+        }
+    }
+
+    // Section 13.1: the epoch of a new run is above every epoch met in replay.
+    #[test]
+    fn the_new_epoch_is_above_every_accepted_record() {
+        use crate::shard::testkit::{at, cfg, MemDisk, SSD_SEGS};
+
+        let mut out = Vec::new();
+        let format = crate::superblock::FormatConfig {
+            shard_id: 0,
+            nshards: 1,
+            ssd_segs: SSD_SEGS,
+            nbuckets: 64,
+        };
+        crate::superblock::format(&format, STORE_ID, 0, at(1000), &mut out);
+        let mut disk = MemDisk::default();
+        for action in &out {
+            if let Action::Write {
+                offset,
+                buf: IoBuf::Owned(buf),
+                ..
+            } = action
+            {
+                disk.poke(*offset, buf.as_slice());
+            }
+        }
+        // The second record does not start a block, so only the walk meets it.
+        let mut log = image(&[(SEG_HDR, 1, 1, 80), (SEG_HDR + 80, 2, 5, 80)]);
+        let header = crate::record::SegHeader {
+            stream: Stream::D0,
+            seg_id: SegId(0),
+            created_s: 1000,
+            seg_seq: 1,
+            first_lsn: 1,
+            next_seg: Some(SegId(1)),
+            epoch: 1,
+            store_id: u64::from_le_bytes([7; 8]),
+            chain_seq: 1,
+        };
+        crate::record::encode_seg_header(&header, &mut log);
+        disk.poke(ssd_offset(SegId(0), 0), &log);
+
+        let mut config = cfg(crate::consts::RAM_SEGS_MIN_SSD);
+        config.ram_only = false;
+        let shard = reopen_on(&mut disk, config, at(1000), false);
+        assert_eq!(shard.stats().recover_replayed, 2);
+        assert_eq!(shard.epoch, 6);
+    }
+
     /// Drives a `Shard::open` against `disk` until `Ready` or `Fatal`.
     fn reopen_on(
         disk: &mut crate::shard::testkit::MemDisk,
@@ -1649,7 +1780,7 @@ mod tests {
         for lost in [0, 4096, 0] {
             let epoch = last.epoch;
             for copy in [0, 4096] {
-                let on_disk = decode_superblock(&rig.disk.read_at(copy, 4096));
+                let on_disk = decode_superblock_at(&rig.disk.read_at(copy, 4096), copy);
                 assert_eq!(on_disk.expect("valid").epoch, epoch);
             }
             rig.disk.poke(lost, &[0; 4096]);
@@ -1658,5 +1789,75 @@ mod tests {
             assert_eq!(last.install_mark(), 1);
             assert_eq!(last.check_invariants(&rig.disk), Ok(()));
         }
+    }
+
+    #[test]
+    fn no_checkpoint_oversized_nbuckets_is_refused_before_allocating_index() {
+        use crate::shard::testkit::{at, MemDisk};
+        use crate::superblock::encode_superblock;
+
+        let now = at(1000);
+        let mut disk = MemDisk::default();
+        let sb_base = Superblock {
+            shard_id: 0,
+            nshards: 1,
+            store_id: STORE_ID,
+            hash_seed: 1,
+            ssd_segs: 64,
+            nbuckets: u32::MAX,
+            sb_seq: 1,
+            clean: false,
+            ckpt_first_seg: None,
+            d0_first_seg: SegId(0),
+            ckpt_lsn: 0,
+            wall_floor: 0,
+            epoch: 0,
+        };
+        let mut raw = [0u8; SB_SIZE as usize];
+        encode_superblock(&sb_base, &mut raw);
+        disk.poke(0, &raw);
+        let sb2 = Superblock {
+            sb_seq: 2,
+            ..sb_base
+        };
+        encode_superblock(&sb2, &mut raw);
+        disk.poke(SB_SIZE, &raw);
+
+        let mut cfg = crate::shard::testkit::cfg(crate::consts::RAM_SEGS_MIN_SSD);
+        cfg.ram_only = false;
+        let mut out = Vec::new();
+        let mut shard = Shard::open(cfg, now, &mut out);
+        let mut pending = std::collections::VecDeque::from(out);
+        let mut fatal = None;
+        let mut read_past_sb = false;
+        while let Some(act) = pending.pop_front() {
+            let mut next = Vec::new();
+            match act {
+                Action::Read { io, offset, len } => {
+                    if offset >= crate::consts::SEG_BASE {
+                        read_past_sb = true;
+                        break;
+                    }
+                    let mut buf = AlignedBuf::zeroed(len as usize).expect("buf");
+                    buf.as_mut_slice()
+                        .copy_from_slice(&disk.read_at(offset, len as usize));
+                    shard.handle(
+                        now,
+                        crate::api::Event::ReadDone {
+                            io,
+                            result: Ok(buf),
+                        },
+                        &mut next,
+                    );
+                }
+                Action::Fatal { reason } => fatal = Some(reason),
+                _ => {}
+            }
+            pending.extend(next);
+        }
+        assert!(!read_past_sb);
+        let reason = fatal.expect("must refuse oversized nbuckets without checkpoint");
+        assert!(reason.contains("nbuckets"), "{reason}");
+        assert_eq!(shard.phase(), Phase::Stopped);
     }
 }

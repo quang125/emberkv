@@ -2,12 +2,12 @@
 //! (`docs/architecture.md` sections 3 and 16).
 //!
 //! The raw clock fed to the core, the stop flag set by `SIGINT` and `SIGTERM`,
-//! opening the file of a shard with `O_DIRECT`, and allocating its space. Other
-//! crates call these instead of `libc`.
+//! opening the file of a shard with `O_DIRECT`, allocating its space, and
+//! pinning a thread to a core. Other crates call these instead of `libc`.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -68,15 +68,143 @@ static INSTALLED: OnceLock<Result<(), i32>> = OnceLock::new();
 #[cfg(not(target_has_atomic = "8"))]
 compile_error!("the stop flag needs lock-free byte atomics");
 
-/// Signal handler: only sets the flag (an async-signal-safe, lock-free store).
-extern "C" fn on_stop_signal(_signal: libc::c_int) {
-    STOP.store(true, Ordering::SeqCst);
+/// Signal handler: the first `SIGINT` or `SIGTERM` sets the stop flag so every
+/// shard shuts down gracefully; a second signal while the flag is already set
+/// exits the process immediately with a non-zero code (`128 + signal`). Both
+/// the lock-free atomic swap and the exit path are async-signal-safe.
+extern "C" fn on_stop_signal(signal: libc::c_int) {
+    if STOP.swap(true, Ordering::SeqCst) {
+        let code = if (1..=127).contains(&signal) {
+            128 + signal
+        } else {
+            1
+        };
+        exit_immediately(code, b"emberkv: second stop signal, exiting immediately\n");
+    }
 }
 
-/// Installs handlers for `SIGINT` and `SIGTERM`; either signal sets the
-/// returned flag instead of ending the process. Every call returns the same
-/// flag; the handlers are installed by the first call only. Fails if the
-/// kernel refuses a handler (then every call fails the same way).
+/// Makes one best-effort stderr write without taking Rust's stderr lock or
+/// waiting for the destination to accept the message. Safe in a signal handler.
+pub fn try_write_stderr(message: &[u8]) {
+    let stderr = libc::STDERR_FILENO;
+    let mut info = std::mem::MaybeUninit::<libc::statx>::uninit();
+    // SAFETY: statx reads a NUL-terminated path and fills the live output
+    // buffer. AT_EMPTY_PATH queries stderr itself, without remote sync.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::c_long::from(stderr),
+            c"".as_ptr(),
+            libc::c_long::from(libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC),
+            libc::c_long::from(libc::STATX_TYPE),
+            info.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return;
+    }
+    // SAFETY: statx succeeded and filled info.
+    let info = unsafe { info.assume_init() };
+    if info.stx_mask & libc::STATX_TYPE == 0 {
+        return;
+    }
+    match libc::mode_t::from(info.stx_mode) & libc::S_IFMT {
+        libc::S_IFSOCK => {
+            // SAFETY: send reads only the live slice and retains no pointer.
+            unsafe {
+                libc::send(
+                    stderr,
+                    message.as_ptr().cast(),
+                    message.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                );
+            }
+        }
+        libc::S_IFIFO => write_nonblocking_stderr(message, libc::O_RDWR),
+        libc::S_IFCHR => {
+            if is_terminal(stderr) {
+                write_terminal_stderr(message);
+            }
+        }
+        libc::S_IFREG => {
+            // A regular file has no reader to wait for, so a plain write is
+            // enough. It moves the descriptor's offset like any other write.
+            // SAFETY: write borrows the byte slice synchronously.
+            unsafe {
+                libc::write(stderr, message.as_ptr().cast(), message.len());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `isatty` is not on the list of async-signal-safe functions
+/// (`signal-safety(7)`), so this makes the `TCGETS` system call itself.
+fn is_terminal(fd: libc::c_int) -> bool {
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: TCGETS only writes into the buffer, which is at least as large
+    // as the termios structure of the kernel; nothing reads it afterwards.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_ioctl,
+            libc::c_long::from(fd),
+            libc::TCGETS as libc::c_long,
+            termios.as_mut_ptr(),
+        )
+    };
+    rc == 0
+}
+
+fn write_nonblocking_stderr(message: &[u8], access: libc::c_int) {
+    // Reopen so setting O_NONBLOCK does not change the inherited descriptor.
+    // O_RDWR for a pipe also prevents SIGPIPE if the original reader leaves.
+    // SAFETY: open reads a NUL-terminated path and takes no mode argument here.
+    let fd = unsafe {
+        libc::open(
+            c"/proc/self/fd/2".as_ptr(),
+            access | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return;
+    }
+    // SAFETY: write borrows the byte slice synchronously. We own and close fd.
+    unsafe {
+        libc::write(fd, message.as_ptr().cast(), message.len());
+        libc::close(fd);
+    }
+}
+
+fn write_terminal_stderr(message: &[u8]) {
+    let mut block = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    let mut previous = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: the signal-mask calls use live buffers and keep no pointers.
+    // SIGTTOU must be blocked so a background process can try the write even
+    // when its terminal has TOSTOP set.
+    unsafe {
+        if libc::sigemptyset(block.as_mut_ptr()) != 0
+            || libc::sigaddset(block.as_mut_ptr(), libc::SIGTTOU) != 0
+            || libc::pthread_sigmask(libc::SIG_BLOCK, block.as_ptr(), previous.as_mut_ptr()) != 0
+        {
+            return;
+        }
+        write_nonblocking_stderr(message, libc::O_WRONLY);
+        libc::pthread_sigmask(libc::SIG_SETMASK, previous.as_ptr(), std::ptr::null_mut());
+    }
+}
+
+/// Tries to report a fatal error and exits without flushing stdio or unwinding.
+pub fn exit_immediately(code: i32, message: &[u8]) -> ! {
+    try_write_stderr(message);
+    // SAFETY: _exit is async-signal-safe and terminates the whole process.
+    unsafe { libc::_exit(code) }
+}
+
+/// Installs handlers for `SIGINT` and `SIGTERM`: the first signal sets the
+/// returned flag so shards shut down cleanly, and a second signal while the
+/// flag is still set exits immediately with a non-zero code. Every call
+/// returns the same flag; the handlers are installed by the first call only.
+/// Fails if the kernel refuses a handler (then every call fails the same way).
 pub fn stop_flag() -> io::Result<&'static AtomicBool> {
     match INSTALLED.get_or_init(|| STOP_SIGNALS.iter().try_for_each(|&s| install(s))) {
         Ok(()) => Ok(&STOP),
@@ -101,8 +229,7 @@ fn install(signal: libc::c_int) -> Result<(), i32> {
     }
     // SAFETY: `action` is a fully initialised `sigaction` that the call only
     // reads; a null old-action pointer is allowed. The handler it installs
-    // touches nothing but a lock-free atomic, so it is async-signal-safe, and
-    // it is a `static` function, valid for the life of the process.
+    // uses only signal-safe operations and is valid for the life of the process.
     let rc = unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) };
     if rc != 0 {
         return Err(last_errno());
@@ -110,18 +237,77 @@ fn install(signal: libc::c_int) -> Result<(), i32> {
     Ok(())
 }
 
-/// Opens the file of a shard with `O_RDWR | O_DIRECT | O_CLOEXEC`. A file
-/// system without `O_DIRECT` refuses with `EINVAL`: then the file is opened
-/// without that flag if `allow_buffered`, else the error names `O_DIRECT`.
+/// Pins the inode without invoking its device or FIFO open operation.
+pub fn open_regular_path(path: &Path) -> io::Result<File> {
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(path);
+    let file = match opened {
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) =>
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file (dangling symlink)",
+            ));
+        }
+        result => result?,
+    };
+    check_regular(&file)?;
+    Ok(file)
+}
+
+fn check_regular(file: &File) -> io::Result<()> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(())
+}
+
+/// Opens the same pinned inode for a buffered, read-only access.
+pub fn open_regular_read(path: &Path) -> io::Result<File> {
+    let inode = open_regular_path(path)?;
+    reopen_regular(&inode, false, 0)
+}
+
+fn reopen_regular(inode: &File, write: bool, flags: i32) -> io::Result<File> {
+    reopen_through("/proc/self/fd", inode, write, flags)
+}
+
+fn reopen_through(fd_dir: &str, inode: &File, write: bool, flags: i32) -> io::Result<File> {
+    // The O_PATH handle stays live, so this never follows a replaced name.
+    // No O_NONBLOCK: the inode is known to be a regular file, and io_uring
+    // would answer EAGAIN on some file systems instead of waiting.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(write)
+        .custom_flags(flags)
+        .open(format!("{fd_dir}/{}", inode.as_raw_fd()))
+        .map_err(|e| {
+            if e.kind() != io::ErrorKind::NotFound {
+                return e;
+            }
+            // The descriptor is open, so it is the directory that is missing.
+            // Not `NotFound`: callers read that as "the shard file is gone".
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("cannot reopen the file through {fd_dir}: is /proc mounted? ({e})"),
+            )
+        })?;
+    check_regular(&file)?;
+    Ok(file)
+}
+
+/// Opens a regular shard file for reading and writing with `O_DIRECT`. If
+/// the filesystem refuses with EINVAL, retries without it when allowed.
 pub fn open_shard_file(path: &Path, allow_buffered: bool) -> io::Result<File> {
-    open_direct_or(allow_buffered, |flags| {
-        // std always adds O_CLOEXEC.
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(flags)
-            .open(path)
-    })
+    let inode = open_regular_path(path)?;
+    open_direct_or(allow_buffered, |flags| reopen_regular(&inode, true, flags))
 }
 
 /// The decision of [`open_shard_file`]; `open` gets the flags to add.
@@ -160,6 +346,59 @@ pub fn allocate(file: &File, len: u64) -> io::Result<()> {
             _ => Err(io::Error::last_os_error()),
         }
     })
+}
+
+/// Core numbers a `cpu_set_t` has room for.
+const CORE_LIMIT: usize = libc::CPU_SETSIZE as usize;
+
+/// The cores the calling thread may run on, in ascending order. Asked before
+/// any thread is pinned, these are the cores the process is allowed to use:
+/// `taskset` and a cpuset narrow the list.
+pub fn allowed_cores() -> io::Result<Vec<usize>> {
+    let mut set = no_cores();
+    // SAFETY: `set` is a live, writable `cpu_set_t` and the size passed is its
+    // own size, so the kernel writes inside it. Pid 0 is the calling thread.
+    let rc = unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(&set), &mut set) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((0..CORE_LIMIT)
+        // SAFETY: `core` is below `CPU_SETSIZE`, so the bit is inside `set`,
+        // which the call only reads.
+        .filter(|&core| unsafe { libc::CPU_ISSET(core, &set) })
+        .collect())
+}
+
+/// Lets the calling thread run on `core` only; other threads keep their cores.
+/// Fails if the process is not allowed to use `core`.
+pub fn pin_current_thread(core: usize) -> io::Result<()> {
+    if core >= CORE_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "core {core} is past the last core number {}",
+                CORE_LIMIT - 1
+            ),
+        ));
+    }
+    let mut set = no_cores();
+    // SAFETY: `core` is below `CPU_SETSIZE` (checked above), so the bit written
+    // is inside `set`.
+    unsafe { libc::CPU_SET(core, &mut set) };
+    // SAFETY: `set` is a live `cpu_set_t` that the call only reads, and the size
+    // passed is its own size. Pid 0 is the calling thread.
+    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A `cpu_set_t` without any core.
+fn no_cores() -> libc::cpu_set_t {
+    // SAFETY: `cpu_set_t` is a plain array of integers, for which all-zero bytes
+    // are a valid value: the empty set.
+    unsafe { std::mem::zeroed() }
 }
 
 /// Makes `call` again for as long as a signal interrupts it (`EINTR`).
@@ -268,6 +507,61 @@ mod tests {
             assert_eq!(result.err().and_then(|e| e.raw_os_error()), last);
             assert_eq!(calls, 3);
         }
+    }
+
+    #[test]
+    fn pinning_moves_only_the_calling_thread_to_an_allowed_core() {
+        let before = allowed_cores().expect("cores");
+        assert!(!before.is_empty());
+        assert!(before.windows(2).all(|w| w[0] < w[1]), "{before:?}");
+        for &core in [before.first(), before.last()].into_iter().flatten() {
+            let pinned = std::thread::spawn(move || {
+                pin_current_thread(core).expect("pin");
+                allowed_cores().expect("cores")
+            });
+            assert_eq!(pinned.join().expect("join"), [core]);
+        }
+        assert_eq!(allowed_cores().expect("cores"), before);
+    }
+
+    #[test]
+    fn pinning_to_a_core_that_cannot_be_used_is_an_error() {
+        let before = allowed_cores().expect("cores");
+        for core in [CORE_LIMIT, usize::MAX] {
+            let err = pin_current_thread(core).expect_err("no such number");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        if !before.contains(&(CORE_LIMIT - 1)) {
+            let err = pin_current_thread(CORE_LIMIT - 1).expect_err("no such core");
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        }
+        assert_eq!(allowed_cores().expect("cores"), before);
+    }
+
+    #[test]
+    fn a_missing_proc_is_not_reported_as_a_missing_file() {
+        let exe = std::env::current_exe().expect("test binary");
+        let inode = open_regular_path(&exe).expect("pin");
+        let err = reopen_through("/nonexistent/fd", &inode, false, 0).expect_err("no /proc");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("is /proc mounted?"), "{err}");
+    }
+
+    #[test]
+    fn a_shard_file_is_opened_in_blocking_mode() {
+        let path = std::env::temp_dir().join(format!("emberkv-blocking-{}", std::process::id()));
+        File::create(&path).expect("create");
+        let opened = open_shard_file(&path, true);
+        let _ = fs::remove_file(&path);
+        let file = opened.expect("open");
+        let info =
+            fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).expect("fdinfo");
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .expect("flags line");
+        let flags = i32::from_str_radix(flags.trim(), 8).expect("octal");
+        assert_eq!(flags & libc::O_NONBLOCK, 0, "{flags:o}");
     }
 
     #[test]
