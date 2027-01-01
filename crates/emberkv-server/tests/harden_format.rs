@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use emberkv_client::{Class, Client};
 use emberkv_core::consts::SB_SIZE;
 use emberkv_core::superblock::pick_superblock_in_place;
+use emberkv_proto::Status;
 
 const SERVER: &str = env!("CARGO_BIN_EXE_emberkv-server");
 const WAIT: Duration = Duration::from_secs(30);
@@ -132,17 +133,27 @@ impl Drop for Server {
     }
 }
 
+/// Repeats `ask` while the shard still opens its store: the server answers
+/// STATS before every shard is ready.
+fn when_ready<T>(mut ask: impl FnMut() -> Result<T, Status>) -> Result<T, Status> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match ask() {
+            Err(Status::ErrNotReady) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            done => return done,
+        }
+    }
+}
+
 fn put(server: &Server, class: Class, key: &[u8], value: &[u8]) {
-    let done = server.client().put(class, key, value, 0).expect("put");
+    let done = when_ready(|| server.client().put(class, key, value, 0).expect("put"));
     assert_eq!(done, Ok(()));
 }
 
 fn get(server: &Server, class: Class, key: &[u8]) -> Option<Vec<u8>> {
-    server
-        .client()
-        .get(class, key)
-        .expect("get io")
-        .expect("get")
+    when_ready(|| server.client().get(class, key).expect("get io")).expect("get")
 }
 
 #[test]
