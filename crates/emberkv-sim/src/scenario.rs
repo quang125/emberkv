@@ -24,7 +24,7 @@ const WIDE_MIX: u64 = 0x5749_4445_4E42_4B54;
 const ALL_MIX: u64 = 0x414C_4C5F_5041_5241;
 
 /// Scenario used when the command line names none (`docs/sim.md` section 7).
-pub const DEFAULT_SCENARIO: &str = "ckpt";
+pub const DEFAULT_SCENARIO: &str = "all";
 
 /// The machine a scenario runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1266,7 +1266,7 @@ mod tests {
     // Acceptance 8.
     #[test]
     fn lookup_by_name() {
-        assert_eq!(DEFAULT_SCENARIO, "ckpt");
+        assert_eq!(DEFAULT_SCENARIO, "all");
         let toy = scenario("toy").expect("toy exists");
         assert_eq!(toy.name, "toy");
         assert_eq!(scenario("khong-co"), None);

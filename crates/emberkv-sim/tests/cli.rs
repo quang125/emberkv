@@ -47,7 +47,11 @@ fn first_line(o: &Output) -> String {
 /// Parses `durable puts ok: <a>, after a reopen: <b>` from the line before `PASS <n>`.
 fn parse_pass_summary(o: &Output, expected_seeds: usize) -> (u64, u64) {
     let text = stdout(o);
-    let lines: Vec<&str> = text.lines().collect();
+    let mut lines: Vec<&str> = text.lines().collect();
+    // A scenario with a cleaner, as the default one, reports it first.
+    if lines.first().is_some_and(|l| l.starts_with("sweep: ")) {
+        lines.remove(0);
+    }
     assert_eq!(lines.len(), 2, "{text}");
     let rest = lines[0]
         .strip_prefix("durable puts ok: ")

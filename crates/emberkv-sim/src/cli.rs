@@ -1893,7 +1893,11 @@ mod tests {
     #[test]
     fn run_with_seed_passes_and_fails() {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run_with(&args("--seed 3 --steps 300"), &mut out, &mut err);
+        let code = run_with(
+            &args("--seed 3 --steps 300 --scenario ckpt"),
+            &mut out,
+            &mut err,
+        );
         assert_eq!(code, EXIT_PASS);
         let text = String::from_utf8(out).expect("utf-8");
         let lines: Vec<&str> = text.lines().collect();
@@ -1966,7 +1970,7 @@ mod tests {
     /// Short version of the default scenario that still sends durable PUTs and reopens
     /// the machine, so 100 seeds run quickly with the real shard.
     fn short_durable_sc() -> Scenario {
-        let mut sc = default_scenario();
+        let mut sc = scenario("ckpt").expect("exists");
         sc.steps = 600;
         sc.check_every = 64;
         // Few keys: after a crash every key is read once before the commands go on.
