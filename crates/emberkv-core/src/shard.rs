@@ -492,6 +492,10 @@ impl Machine for Shard {
         check_cleaner::clean_view(self)
     }
 
+    fn check_key_locks(&self) -> Result<(), String> {
+        check::check_pending_slots(self)
+    }
+
     fn skew_rec_live(&mut self, draw: u64) -> bool {
         check_cleaner::skew_rec_live(self, draw)
     }

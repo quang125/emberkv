@@ -181,7 +181,7 @@ fn check_ready_superblock(shard: &Shard, disk: &dyn DiskView) -> Result<(), Stri
 
 /// INV-24: each saved candidate address is still in the probe of the lock
 /// held by its operation. Replay uses the same locks during boot.
-fn check_pending_slots(shard: &Shard) -> Result<(), String> {
+pub(crate) fn check_pending_slots(shard: &Shard) -> Result<(), String> {
     for pending in shard.ops.iter() {
         let (probe, addr, damaged) = match pending {
             Pending::Queued(_) => continue,

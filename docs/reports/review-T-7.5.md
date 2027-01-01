@@ -22,3 +22,7 @@
 
 The summary line of `cleaner` and `all` counts the segments swept and returned, and how
 often each point was reached and crashed at.
+
+In `cleaner` and `all` the runner also asks for INV-24 after every step: the state it
+forbids lasts only while a lock is held, and the planted bug `T-7.5-g` was otherwise
+seen only later, as a lost write (INV-1).

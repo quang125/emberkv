@@ -73,6 +73,7 @@ const NS_PER_S: u64 = 1_000_000_000;
 const INV_10: &str = INV_IDS[9];
 const INV_13: &str = INV_IDS[12];
 const INV_12: &str = "INV-12";
+const INV_24: &str = "INV-24";
 const INV_19: &str = INV_IDS[18];
 /// First byte of the second superblock, and the size of each.
 const SB_COPIES: [u64; 2] = [0, SB_SIZE];
@@ -2134,6 +2135,11 @@ impl<M: Machine> Runner<M> {
         };
         if !matches!(m.phase(), Phase::Ready | Phase::Draining) {
             return Ok(());
+        }
+        if self.sc.sweep.is_some() {
+            if let Err(detail) = m.check_key_locks() {
+                return Err(self.fail(INV_24, detail));
+            }
         }
         match self.sw.see(m.clean_view()) {
             Ok((swept, returned)) => {

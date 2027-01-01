@@ -1235,6 +1235,13 @@ impl<M: Machine> Machine for PanicGuard<M> {
             .map_or_else(CleanView::default, Machine::clean_view)
     }
 
+    fn check_key_locks(&self) -> Result<(), String> {
+        self.inner
+            .as_ref()
+            .filter(|_| !self.dead.get())
+            .map_or(Ok(()), Machine::check_key_locks)
+    }
+
     fn skew_rec_live(&mut self, draw: u64) -> bool {
         self.live().is_some_and(|m| m.skew_rec_live(draw))
     }

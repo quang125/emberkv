@@ -567,6 +567,11 @@ pub trait Machine {
     fn clean_view(&self) -> CleanView {
         CleanView::default()
     }
+    /// INV-24 alone, cheap enough for a simulator to ask after every step: the
+    /// state it forbids lasts only while a lock is held.
+    fn check_key_locks(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// Fault injection of a simulator: makes the `rec_live` estimate of one
     /// durable segment, chosen by `draw`, wrong. The store must stay correct.
     /// False when nothing was changed.
