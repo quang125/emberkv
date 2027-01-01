@@ -150,7 +150,12 @@ impl D0Log {
     /// seal the segment open so far. `None`, with nothing changed, when either
     /// of the first two steps fails.
     fn open_next(&mut self, segtab: &mut SegTab, now: Time) -> Option<SegId> {
-        let next_chain_seq = self.next_chain_seq.checked_add(1)?;
+        // A checkpoint may name the number after the open segment as its
+        // replay point, and `u64::MAX` is not one: it is never reached.
+        let next_chain_seq = self
+            .next_chain_seq
+            .checked_add(1)
+            .filter(|&n| n < u64::MAX)?;
         let seg = self.reserved;
         let next = segtab.reserve_ssd(Stream::D0)?;
         // The header carries the epoch of this log, like its records.
@@ -929,5 +934,24 @@ mod tests {
         assert_eq!(r.log.append(&mut r.segs, &rec, NOW), None);
         assert_eq!(r.log.open_seg(), None);
         assert_eq!(r.log.next_lsn(), 1);
+    }
+
+    // Review of T-8.4, finding 3: the number after the last segment opened is
+    // written as `replay_chain_seq`, which is refused at `u64::MAX`.
+    #[test]
+    fn next_chain_seq_stays_below_the_value_a_checkpoint_refuses() {
+        let rec = D0Record {
+            expire_at: 0,
+            tombstone: false,
+            key: b"k",
+            value: b"v",
+        };
+        for (chain_seq, opens) in [(u64::MAX - 2, true), (u64::MAX - 1, false)] {
+            let mut r = Rig::new(8, 20);
+            let tail = Addr::new(SegId(0), SEG_HDR).unwrap();
+            r.log = D0Log::resume(tail, None, 1, chain_seq, EPOCH);
+            assert_eq!(r.log.append(&mut r.segs, &rec, NOW).is_some(), opens);
+            assert!(r.log.next_chain_seq() < u64::MAX);
+        }
     }
 }
