@@ -1386,11 +1386,31 @@ def check(report, generated, raw):
     check_raw_references(report, raw)
 
 
+def find_rehearsal(raw):
+    for p in sorted(raw.rglob("*")):
+        if not p.is_file():
+            continue
+        name = p.name
+        if name == "params.txt" or name == "report.txt" or name.endswith("-report.txt"):
+            if "rehearsal=1" in p.read_text(errors="replace").splitlines():
+                return p
+        elif name == "env.json" or name.endswith("-env.json"):
+            text = p.read_text(errors="replace")
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                if re.search(r'"rehearsal"\s*:\s*true\b', text):
+                    return p
+            else:
+                if isinstance(data, dict) and data.get("rehearsal") is True:
+                    return p
+    return None
+
+
 def main():
     design, operation, *args = sys.argv[1:]
     raw = Path(args[-1]).resolve()
-    rehearsed = next((p for p in raw.rglob("params.txt")
-                      if "rehearsal=1" in p.read_text(errors="replace").splitlines()), None)
+    rehearsed = find_rehearsal(raw)
     if rehearsed is not None:
         sys.exit(f"report: {rehearsed} is marked rehearsal=1: not a result")
     try:

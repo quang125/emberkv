@@ -1233,4 +1233,21 @@ if "$REPORT" build "$RAW" >"$OUT" 2>&1; then
 fi
 contains "report refuses a rehearsal=1 campaign" "not a result"
 
+reset_raw
+mkdir -p "$RAW/runs/cell/redis/run-1"
+printf '[result]\nops_per_s=100\n[rehearsal]\nrehearsal=1\n' >"$RAW/runs/cell/redis/run-1/report.txt"
+if "$REPORT" build "$RAW" >"$OUT" 2>&1; then
+    echo "FAIL: report accepted a rehearsal report.txt" >&2
+    exit 1
+fi
+contains "report refuses a rehearsal report.txt without params.txt" "not a result"
+
+reset_raw
+printf '{"schema_version": 1, "rehearsal": true}\n' >"$RAW/env.json"
+if "$REPORT" build "$RAW" >"$OUT" 2>&1; then
+    echo "FAIL: report accepted a rehearsal env.json" >&2
+    exit 1
+fi
+contains "report refuses a rehearsal env.json without params.txt" "not a result"
+
 echo "REPORT SCRIPT TESTS OK"

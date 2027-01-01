@@ -242,6 +242,7 @@ check "rehearsal plans on a small machine" grep -qx '# rehearsal=1: not a result
 "$SCRIPT" run --out "$TMP/reh" "${COMMON[@]}" "${SMALL[@]}" --runs 1 --systems redis --rehearsal \
     >"$TMP/reh.log" 2>&1
 check "rehearsal marks the parameters" grep -qx 'rehearsal=1' "$TMP/reh/params.txt"
+check "rehearsal marks env.json" grep -Eq '"rehearsal"[[:space:]]*:[[:space:]]*true' "$TMP/reh/env.json"
 check "rehearsal marks every report" \
     test -z "$(find "$TMP/reh/runs" -name report.txt -exec grep -L '^rehearsal=1$' {} +)"
 rc=0
@@ -249,6 +250,22 @@ rc=0
 check "table refuses a rehearsal" test "$rc" -ne 0
 "$SCRIPT" table --out "$TMP/reh" --rehearsal >"$TMP/reh.md"
 check "table --rehearsal marks the rows" grep -q '| rehearsal=1 ok (1 runs) |' "$TMP/reh.md"
+
+# Even if rehearsal=1 is removed from params.txt, env.json and report.txt
+# still prevent table or a real run from treating the directory as real.
+cp -a "$TMP/reh" "$TMP/reh-stripped"
+sed -i '/^rehearsal=1$/d' "$TMP/reh-stripped/params.txt"
+rc=0
+"$SCRIPT" table --out "$TMP/reh-stripped" >"$TMP/reh-stripped.md" 2>&1 || rc=$?
+check "table refuses rehearsal via env.json or report.txt when params.txt is stripped" test "$rc" -ne 0
+rc=0
+"$SCRIPT" run --out "$TMP/reh-stripped" "${COMMON[@]}" "${SMALL[@]}" --runs 1 --systems redis \
+    >/dev/null 2>&1 || rc=$?
+check "real run refuses to resume a rehearsal env.json" test "$rc" -ne 0
+rm -f "$TMP/reh-stripped/env.json"
+rc=0
+"$SCRIPT" table --out "$TMP/reh-stripped" >"$TMP/reh-stripped2.md" 2>&1 || rc=$?
+check "table refuses rehearsal via report.txt alone" test "$rc" -ne 0
 
 echo "passed=$PASS_COUNT failed=$FAIL_COUNT"
 ((FAIL_COUNT == 0))

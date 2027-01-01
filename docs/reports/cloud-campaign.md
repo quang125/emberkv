@@ -98,14 +98,17 @@ the others. Another job ran on the machine at the same time.
 
 Notes for the full runs:
 
-- `soak.sh` now stops at once on `ERR_FULL`, a server `err_corrupt` or `err_read`, server
-  memory more than 5% over its baseline for 15 samples in a row, less than 1 GiB free disk
-  or a load slice that hangs, beside lost or wrong keys and a dead server. The reason is in
-  the `#FAILED` line of `soak.csv`. `SOAK_ABORT_FULL_SSD=0` leaves `ERR_FULL` to the final
-  check, which only rejects it in the last 12 h of the mixed phase.
+- `soak.sh` stops early on `ERR_FULL` (at once in the durable phase and in the last 12 h
+  of the mixed phase, or after 3 consecutive slices earlier in mixed so a single transient
+  does not abort a healthy run), a server `err_corrupt`, `err_read`, or missing counter,
+  empty mixed `cache_segs`, server memory more than 15% over its baseline for 30 samples in
+  a row (`check` still enforces 5%), less than 1 GiB free disk, or a hung load slice,
+  beside lost or wrong keys and a dead server. The reason is in the `#FAILED` line of
+  `soak.csv`. `SOAK_ABORT_FULL_SSD=0` leaves `ERR_FULL` to the final check, which only
+  rejects it in the last 12 h of the mixed phase.
 - `bench-h5.sh`: RocksDB's throughput still swung after the load when the 100 s limit ran
-  out. Give `--warmup-max-seconds 1200` (the same limit applies to both systems). This value
-  was not tried here, and the limit in `docs/bench/rocksdb.md` is 100 s.
+  out. The H5 campaign default in `scripts/bench-h5.sh` and `docs/bench/rocksdb.md` is now
+  1200 s for both stores alike (not yet measured at full size here).
 - Do not change the checkout while a campaign runs. This rehearsal updated it in the middle
   of `bench-h5.sh`, and `report.sh` then rejected the rows as `stale or mixed commits`
   (correctly).

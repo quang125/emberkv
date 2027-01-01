@@ -706,11 +706,20 @@ fqdn=gcp-bench-vm-01.us-central1-a.c.my-cloud-proj-42.internal
 project_path=projects/other-proj-999/zones/us-central1-a
 user_path=/home/alice_bench/emberkv/target
 ip_pub=34.120.45.67
+ip_sentence=Connected to 34.120.45.68.
 ip_priv=10.128.0.42
 ip_loop=127.0.0.1
+host_loop=localhost
+host=127.0.0.1
+hostname=remote-vm-09
 ip6=2001:db8:85a3::8a2e:370:7334
+ip6_sentence=Peer at 2001:db8::99.
 mac=aa:bb:cc:dd:ee:ff
 email=alice@secret-company.example
+account=acct_secret_99
+gcloud --account ops_acct_77 --project unlisted-proj-8 compute
+{"project_id": "unlisted-proj-7", "account_id": "acct-json-42"}
+prose=This project directory must account for overhead.
 ts=2027-01-01T12:34:56Z
 token=secret-token-value
 Authorization: Bearer sensitive-bearer
@@ -723,7 +732,7 @@ remote=it@relay
 {"username": "a", "owner": "it"}
 sudo_invoker=fixture_sudo_login
 cmd=scripts/bench.sh h1 emberkv-bench
-login=bench@relay uid=1000(bench) user=bench
+login=bench@relay uid=1000(bench) user=bench LOGNAME=bench (user=bench) sudo: bench : TTY=pts/0
 command --password 'secret flag value'
 -----BEGIN PRIVATE KEY-----
 secret-key-body
@@ -784,8 +793,17 @@ assert_not_contains "pack: redacts GCP project ID" "my-cloud-proj-42" "$pii_clea
 assert_not_contains "pack: redacts projects/<id>" "other-proj-999" "$pii_clean"
 assert_not_contains "pack: redacts username" "alice_bench" "$pii_clean"
 assert_not_contains "pack: redacts public IP" "34.120.45.67" "$pii_clean"
+assert_not_contains "pack: redacts sentence-final IPv4" "34.120.45.68" "$pii_clean"
 assert_not_contains "pack: redacts private IP" "10.128.0.42" "$pii_clean"
 assert_not_contains "pack: redacts IPv6" "2001:db8" "$pii_clean"
+assert_not_contains "pack: redacts hostname field from remote host" "remote-vm-09" "$pii_clean"
+assert_not_contains "pack: redacts account field" "acct_secret_99" "$pii_clean"
+assert_not_contains "pack: redacts --account flag" "ops_acct_77" "$pii_clean"
+assert_not_contains "pack: redacts --project flag" "unlisted-proj-8" "$pii_clean"
+assert_not_contains "pack: redacts JSON project_id" "unlisted-proj-7" "$pii_clean"
+assert_not_contains "pack: redacts JSON account_id" "acct-json-42" "$pii_clean"
+assert_contains "pack: preserves prose words project and account" "prose=This project directory must account for overhead." "$pii_clean"
+assert_contains "pack: preserves host=127.0.0.1" "host=127.0.0.1" "$pii_clean"
 assert_not_contains "pack: redacts MAC" "aa:bb:cc:dd:ee:ff" "$pii_clean"
 assert_not_contains "pack: redacts email" "alice@secret-company.example" "$pii_clean"
 for secret in secret-token-value sensitive-bearer secret-password "Example Person" "Another Example" "secret flag value" secret-key-body; do
@@ -802,7 +820,7 @@ USER=bench LOGNAME=bench "$CLOUD_SCRIPT" pack --out "$TMP/run_env/out" \
     --archive "$bench_arch" --format gz >/dev/null
 bench_clean="$(tar -xzOf "$bench_arch" --wildcards '*steps/h1.log')"
 assert_contains "pack: a login that is a project word leaves script names alone" "cmd=scripts/bench.sh h1 emberkv-bench" "$bench_clean"
-assert_contains "pack: redacts a project-word login where it names a person" "login=<REDACTED_USER>@relay uid=1000(<REDACTED_USER>) user=<REDACTED_USER>" "$bench_clean"
+assert_contains "pack: redacts a project-word login where it names a person" "login=<REDACTED_USER>@relay uid=1000(<REDACTED_USER>) user=<REDACTED_USER> LOGNAME=<REDACTED_USER> (user=<REDACTED_USER>) sudo: <REDACTED_USER> : TTY=pts/0" "$bench_clean"
 assert_not_contains "pack: redacts invoking user recorded by sudo" "fixture_sudo_login" "$pii_clean"
 
 # Verify tar headers do not leak local username (numeric 0/0 ownership).

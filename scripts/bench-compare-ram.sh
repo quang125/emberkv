@@ -733,6 +733,18 @@ record_environment() {
     fi
     "$ENV_SCRIPT" --out "$OUT/env.json" "${specs[@]+"${specs[@]}"}" \
         || die "scripts/bench-env.sh failed"
+    if ((REHEARSAL)); then
+        python3 -I - "$OUT/env.json" <<'PY' || die "cannot mark rehearsal env.json"
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+data = json.loads(path.read_text(encoding="utf-8"))
+data["rehearsal"] = True
+path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+    fi
     {
         "$LSCPU" -p=CPU,CORE,SOCKET,NODE 2>/dev/null || true
         for c in ${SERVER_LIST//,/ } ${GEN_LIST//,/ }; do
@@ -782,6 +794,10 @@ cmd_run() {
 
     # matrix.txt marks a campaign; it is written last.
     if [[ -f "$OUT/matrix.txt" ]]; then
+        if ((REHEARSAL == 0)) && [[ -f "$OUT/env.json" ]] &&
+            grep -Eq '"rehearsal"[[:space:]]*:[[:space:]]*true' "$OUT/env.json"; then
+            die "$OUT holds a rehearsal (env.json); use a new --out"
+        fi
         write_params "$TMP_DIR/params.txt"
         matrix >"$TMP_DIR/matrix.txt"
         cmp -s "$TMP_DIR/params.txt" "$OUT/params.txt" \
@@ -812,7 +828,7 @@ cmd_run() {
         REASON=""
         RESULT=""
         if run_one "$dir" "$system" "$config" "$v" "$g" "$z" "$p"; then
-            ((REHEARSAL == 0)) || echo "rehearsal=1" >>"$dir/report.txt"
+            ((REHEARSAL == 0)) || printf '\n[rehearsal]\nrehearsal=1\n' >>"$dir/report.txt"
             printf 'ok\t%s\n' "$RESULT" >"$dir/result.tmp"
             mv -- "$dir/result.tmp" "$dir/result.tsv"
             echo "[$done_n/$total] $cell $system run $run: ok${REHEARSAL_TAG}"
@@ -862,8 +878,17 @@ cmd_table() {
     [[ -f "$OUT/matrix.txt" && -f "$OUT/params.txt" ]] || die "no campaign in $OUT"
     local threads
     threads="$(sed -n 's/^THREADS=//p' "$OUT/params.txt")"
-    local rehearsed=""
+    local rehearsed="" is_rehearsal=0
     if grep -qx 'rehearsal=1' "$OUT/params.txt"; then
+        is_rehearsal=1
+    elif [[ -f "$OUT/env.json" ]] &&
+        grep -Eq '"rehearsal"[[:space:]]*:[[:space:]]*true' "$OUT/env.json"; then
+        is_rehearsal=1
+    elif [[ -d "$OUT/runs" ]] &&
+        [[ -n "$(find "$OUT/runs" -type f -name report.txt -exec grep -lx 'rehearsal=1' {} +)" ]]; then
+        is_rehearsal=1
+    fi
+    if ((is_rehearsal)); then
         ((REHEARSAL)) || die "$OUT is a rehearsal (rehearsal=1), not a result; 'table --rehearsal' prints it"
         rehearsed="rehearsal=1 "
     fi
@@ -924,10 +949,10 @@ cmd_table() {
         printf '| %s | %s | %s | %s | %s | %s | ' \
             "$config" "$v" "$g" "$z" "$p" "$(system_label "$system" "$config" "$threads")"
         if ((bad > 0)); then
-            printf 'FAILED %d of %d (%s) | - | - | - | - | - | - | - | - | - | - |\n' \
-                "$bad" "$n" "${reason//|//}"
+            printf '%sFAILED %d of %d (%s) | - | - | - | - | - | - | - | - | - | - |\n' \
+                "$rehearsed" "$bad" "$n" "${reason//|//}"
         elif ((ok < n)); then
-            printf 'INCOMPLETE %d of %d | - | - | - | - | - | - | - | - | - | - |\n' "$ok" "$n"
+            printf '%sINCOMPLETE %d of %d | - | - | - | - | - | - | - | - | - | - |\n' "$rehearsed" "$ok" "$n"
         else
             mark=""
             if ((low)); then

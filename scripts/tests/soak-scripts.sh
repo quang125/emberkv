@@ -709,6 +709,8 @@ if [[ "$sub" == stats && -f "$ran.n" ]]; then\
     case "$mode" in\
         full_ssd) printf "full_ssd=%s\\nerr_corrupt=0\\nerr_read=0\\ncache_segs=10\\n" "$n"; exit 0 ;;\
         err_read) printf "full_ssd=0\\nerr_corrupt=0\\nerr_read=1\\ncache_segs=10\\n"; exit 0 ;;\
+        empty_cache) printf "full_ssd=0\\nerr_corrupt=0\\nerr_read=0\\ncache_segs=0\\n"; exit 0 ;;\
+        absent_corrupt) printf "full_ssd=0\\nerr_read=0\\ncache_segs=10\\n"; exit 0 ;;\
     esac\
 fi\
 [[ "$sub" == mix && ! -f "$ran.n" ]] && echo 0 >"$ran.n"\
@@ -732,8 +734,98 @@ fi' "$t/bin/emberkv-bench"
 early_case full_ssd "early stop: ERR_FULL.*full_ssd" full_ssd
 early_case client_err_full "early stop: ERR_FULL.*err_full=7" err_full
 early_case err_read "early stop: .*err_read=1" err_read
+early_case empty_cache "early stop: mixed cache_segs=0" empty_cache
+early_case absent_corrupt "early stop: .*err_corrupt=absent" absent_corrupt
 early_case disk_full "early stop: disk nearly full" none SOAK_MIN_FREE_MB=999999999
 early_case hung_slice "slice hung" hang SOAK_SLICE_GRACE_S=1
+
+# A single transient ERR_FULL before the mixed steady-state window must NOT
+# abort a healthy run, and soak.sh check must still PASS.
+T_TRANSIENT="$TMP/transient-full"
+mkdir -p "$T_TRANSIENT/run"
+: >"$T_TRANSIENT/events.log"
+make_stubs "$T_TRANSIENT/bin" "$T_TRANSIENT/events.log"
+sed -i "2a tf='$T_TRANSIENT/count'" "$T_TRANSIENT/bin/emberkv-bench"
+sed -i '/^case "\$sub" in$/i \
+if [[ "$sub" == mix && -n "${out_file:-}" ]]; then\
+    n=$(($(cat "$tf" 2>/dev/null || echo 0) + 1)); echo "$n" >"$tf"\
+    ef=0; [[ "$n" == 1 ]] && ef=2\
+    printf "[result]\\nelapsed_s=%s.000000\\nerr_corrupt=0\\nmiss_durable=0\\nerr_full=%s\\n" "$seconds" "$ef" >"$out_file"\
+    exit 0\
+fi\
+if [[ "$sub" == stats ]]; then\
+    n=$(cat "$tf" 2>/dev/null || echo 0)\
+    fs=0; [[ "$n" -ge 1 && ! -f "$tf.durable" ]] && fs=2\
+    printf "segs_free=100\\nsegs_pending=0\\nfull_ssd=%s\\ncache_segs=10\\nerr_corrupt=0\\nerr_read=0\\nssd_bytes_c=10485760\\ncseg_freed_expired=0\\ncseg_freed_evicted=0\\nckpt_count=1\\n" "$fs"\
+    exit 0\
+fi\
+[[ "$sub" == verify ]] && touch "$tf.durable"' "$T_TRANSIENT/bin/emberkv-bench"
+if BENCH_BIN_DIR="$T_TRANSIENT/bin" SOAK_SHARD_GB=0.0625 SOAK_RAM_GB=0.03125 \
+    SOAK_MIXED_SECONDS=6 SOAK_DURABLE_SECONDS=2 SOAK_SAMPLE_S=1 SOAK_VERIFY_KEYS=100 \
+    timeout 60 "$SOAK" run --dir "$T_TRANSIENT/run" >/dev/null 2>&1 &&
+    "$SOAK" check "$T_TRANSIENT/run" --mixed-min-s 6 --durable-min-s 2 --rss-base-s 1 \
+        --full-ssd-window-s 3 --min-verify-keys 100 >/dev/null 2>&1; then
+    pass "early stop: single transient ERR_FULL before steady-state window does not abort and passes check"
+else
+    fail "early stop: single transient ERR_FULL before steady-state window failed: $(tail -n 3 "$T_TRANSIENT/run/soak.csv" 2>/dev/null)"
+fi
+
+# Resuming a live server with prior full_ssd > 0 (no #RESTART) must not
+# false-trigger early stop when full_ssd stays unchanged.
+T_LIVE="$TMP/resume-live"
+mkdir -p "$T_LIVE/run/mixed-store"
+: >"$T_LIVE/events.log"
+make_stubs "$T_LIVE/bin" "$T_LIVE/events.log"
+sed -i 's/full_ssd=0/full_ssd=4/' "$T_LIVE/bin/emberkv-bench"
+"$T_LIVE/bin/emberkv-server" run --dir "$T_LIVE/run/mixed-store" --port 29995 >/dev/null 2>&1 &
+live_pid=$!
+sleep 0.1
+live_start="$(awk '{ sub(/.*\) /, ""); print $20 }' "/proc/$live_pid/stat")"
+cat >"$T_LIVE/run/soak.csv" <<'CSV'
+timestamp_utc,phase,elapsed_s,alive,fatal,rss_kb,segs_free,segs_pending,full_ssd,cache_segs,err_corrupt,err_read,ssd_bytes_c,cseg_freed_expired,cseg_freed_evicted,ckpt_count
+2027-01-01T00:00:00Z,mixed,0,1,0,10000,100,0,4,10,0,0,10485760,0,0,1
+2027-01-01T00:00:01Z,mixed,1,1,0,10000,100,0,4,10,0,0,10485760,0,0,1
+CSV
+sed \
+    -e "s|^PHASE=.*$|PHASE='mixed_running'|" \
+    -e "s|^MIXED_TARGET_S=.*$|MIXED_TARGET_S='3'|" \
+    -e "s|^MIXED_ELAPSED_S=.*$|MIXED_ELAPSED_S='1'|" \
+    -e "s|^MIXED_ELAPSED_MS=.*$|MIXED_ELAPSED_MS='1000'|" \
+    -e "s|^MIXED_SERVER_PID=.*$|MIXED_SERVER_PID='$live_pid'|" \
+    -e "s|^MIXED_SERVER_START=.*$|MIXED_SERVER_START='$live_start'|" \
+    -e "s|^MIXED_PORT=.*$|MIXED_PORT='29995'|" \
+    -e "s|^MIXED_CRASHED=.*$|MIXED_CRASHED='0'|" \
+    -e "s|^DURABLE_ELAPSED_S=.*$|DURABLE_ELAPSED_S='0'|" \
+    -e "s|^DURABLE_ELAPSED_MS=.*$|DURABLE_ELAPSED_MS='0'|" \
+    "$DIR1/state.env" >"$T_LIVE/run/state.env"
+# Durable store has full_ssd=0 once mixed finishes (verify creates a marker).
+sed -i "2a lf='$T_LIVE/dur'" "$T_LIVE/bin/emberkv-bench"
+sed -i '/^case "\$sub" in$/i \
+[[ "$sub" == verify ]] && touch "$lf"\
+if [[ "$sub" == stats && -f "$lf" ]]; then\
+    printf "segs_free=100\\nsegs_pending=0\\nfull_ssd=0\\ncache_segs=10\\nerr_corrupt=0\\nerr_read=0\\nssd_bytes_c=10485760\\ncseg_freed_expired=0\\ncseg_freed_evicted=0\\nckpt_count=1\\n"\
+    exit 0\
+fi' "$T_LIVE/bin/emberkv-bench"
+if BENCH_BIN_DIR="$T_LIVE/bin" timeout 60 "$SOAK" run --dir "$T_LIVE/run" >/dev/null 2>&1; then
+    pass "early stop: resuming a live server with unchanged full_ssd=4 does not false-stop"
+else
+    fail "early stop: resuming live server false-stopped: $(tail -n 2 "$T_LIVE/run/soak.csv" 2>/dev/null)"
+fi
+kill -KILL "$live_pid" 2>/dev/null || true
+
+# Slow graceful shutdown respects SOAK_STOP_TIMEOUT_S.
+T_STOP="$TMP/slow-stop"
+mkdir -p "$T_STOP/run"
+: >"$T_STOP/events.log"
+make_stubs "$T_STOP/bin" "$T_STOP/events.log"
+sed -i 's/^    exit 0$/    sleep 1; exit 0/' "$T_STOP/bin/emberkv-server"
+if BENCH_BIN_DIR="$T_STOP/bin" SOAK_SHARD_GB=0.0625 SOAK_RAM_GB=0.03125 \
+    SOAK_MIXED_SECONDS=2 SOAK_DURABLE_SECONDS=2 SOAK_SAMPLE_S=1 SOAK_VERIFY_KEYS=100 \
+    SOAK_STOP_TIMEOUT_S=5 timeout 60 "$SOAK" run --dir "$T_STOP/run" >/dev/null 2>&1; then
+    pass "slow graceful shutdown succeeds within SOAK_STOP_TIMEOUT_S"
+else
+    fail "slow graceful shutdown failed unexpectedly: $(tail -n 2 "$T_STOP/run/soak.csv" 2>/dev/null)"
+fi
 
 # Memory growth: a server that keeps allocating while the load runs.
 T_RSS="$TMP/early-rss"

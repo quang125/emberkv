@@ -118,6 +118,7 @@ done
 "$runner" --out "$tmp/plan output" --work-dir "$tmp/plan work" >"$tmp/plan"
 [[ ! -e "$tmp/plan output" && ! -e "$tmp/plan work" && ! -e $H5_TEST_LOG ]]
 [[ $(awk '/^YCSB / { n++ } END { print n }' "$tmp/plan") == 18 ]]
+[[ $(grep -c -- '--warmup-max-seconds 1200' "$tmp/plan") == 18 ]]
 
 rc=0
 "$runner" run --out "$tmp/results" --work-dir "$work" --mem-limit 1G --headroom-mib 128 \
@@ -156,6 +157,8 @@ for flags in measure:
     assert flags["--keys"] == str(10 * 1073741824 // 1040)
     assert flags["--zipf"] == "0.99" and flags["--conns"] == "64"
     assert flags["--seed"] == str(0x00E4BE125EED)
+    assert flags["--warmup-seconds"] == "5"
+    assert flags["--warmup-max-seconds"] == "1200"
     assert flags["--drive-stat"] == str(root / "sys/block/fakessd/stat")
 rocks_calls = [flags for binary, cmd, flags in calls if binary == "rocks-driver" and cmd in {"load", "run"}]
 assert len(rocks_calls) == 18
@@ -191,6 +194,13 @@ for bs in 8192 16384; do
 done
 if "$runner" plan --out "$tmp/plan-bs" --work-dir "$tmp/work-bs" --block-size 2048 >/dev/null 2>&1; then
     echo "expected invalid --block-size 2048 to fail" >&2
+    exit 1
+fi
+# Explicit --warmup-max-seconds applies identically to both stores; below 3*window fails.
+plan_wm="$("$runner" plan --out "$tmp/plan-wm" --work-dir "$tmp/work-wm" --warmup-max-seconds 300)"
+[[ $(grep -c -- '--warmup-max-seconds 300' <<<"$plan_wm") == 18 ]]
+if "$runner" plan --out "$tmp/plan-wm" --work-dir "$tmp/work-wm" --warmup-seconds 5 --warmup-max-seconds 10 >/dev/null 2>&1; then
+    echo "expected --warmup-max-seconds below 3*warmup-seconds to fail" >&2
     exit 1
 fi
 

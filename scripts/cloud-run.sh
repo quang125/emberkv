@@ -84,7 +84,7 @@ declare -Ar SMOKE_SETTINGS=(
     [h4]="H4_SHARD_GB=0.25 H4_RAM_GB=0.125 H4_FILL_PCT=75 H4_OVERWRITE_MULT=0.25 H4_CONNS=8 H4_READY_TIMEOUT_S=60 H4_SETTLE_TIMEOUT_S=30"
     [h8]="H8_GB=0.075 H8_ROUNDS=2 H8_KILL_MIN_S=5 H8_KILL_MAX_S=6 H8_RAM_GB=0.125 H8_CKPT_D0_MB=32 H8_CKPT_INTERVAL_S=2 H8_READY_TIMEOUT_S=60 H8_WRITE_MBS=300 H8_SEED=1"
     [h2-h3]="TRACE_SMOKE=1 TRACE_SECONDS=8 TRACE_SPEED=1 TRACE_RAM_GB=0.0625 TRACE_SSD_GB=0.25 TRACE_MAX_KEYS=2048"
-    [soak]="SOAK_SHARD_GB=0.25 SOAK_RAM_GB=0.0625 SOAK_MIXED_SECONDS=60 SOAK_DURABLE_SECONDS=20 SOAK_SAMPLE_S=5 SOAK_VERIFY_KEYS=1000 SOAK_READY_TIMEOUT_S=60"
+    [soak]="SOAK_SHARD_GB=0.25 SOAK_RAM_GB=0.0625 SOAK_MIXED_SECONDS=60 SOAK_DURABLE_SECONDS=20 SOAK_SAMPLE_S=5 SOAK_RSS_BASE_S=20 SOAK_VERIFY_KEYS=1000 SOAK_READY_TIMEOUT_S=60"
 )
 readonly SMOKE_H6_ARGS=(--smoke --fsync-iters 100 --seconds 3 --warmup-seconds 1
     --keys 4096 --shard-gb 0.25 --ram-gb 0.125)
@@ -1859,15 +1859,29 @@ PROJECT_WORDS = {
     "bench", "soak", "cloud", "test", "report", "client", "server", "data", "work", "emberkv",
 }
 
-RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+RE_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 RE_GCP_HOST = re.compile(
     r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:c\.[a-z][a-z0-9-]{4,29}\.internal|compute\.internal|google\.internal|googleusercontent\.com)\b"
 )
 RE_GCP_PROJ = re.compile(r"\bprojects/[a-z][a-z0-9-]{4,29}\b")
+RE_PROJ_FIELD = re.compile(
+    r"""(?i)((?<![\w.-])(?:(?:google_cloud_|gcloud_|cloudsdk_core_|gcp_)?project(?:_?id)?["']?[ \t]*[:=][ \t]*|"""
+    r"""--project(?:-id)?(?:[ \t]*=[ \t]*|[ \t]+)))"""
+    r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"',;})\]\\]+)"""
+)
+RE_ACCT_FIELD = re.compile(
+    r"""(?i)((?<![\w.-])(?:account(?:_?id)?["']?[ \t]*[:=][ \t]*|"""
+    r"""--account(?:[ \t]*=[ \t]*|[ \t]+)))"""
+    r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"',;})\]\\]+)"""
+)
+RE_HOST_FIELD = re.compile(
+    r"""(?i)((?<![\w.-])(?:host(?:_?name)?)["']?[ \t]*[:=][ \t]*["']?)"""
+    r"""([A-Za-z0-9._-]+)"""
+)
 RE_MAC = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")
 RE_IPV4 = re.compile(
     r"(?<![A-Za-z0-9_.])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}"
-    r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![A-Za-z0-9_.])"
+    r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![A-Za-z0-9_]|\.[A-Za-z0-9_])"
 )
 RE_IPV6 = re.compile(r"(?<![A-Za-z0-9:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*(?![A-Za-z0-9:])")
 RE_HOME_PATH = re.compile(r"(/(?:home|Users)/)[^/\s'\"`,;:]+")
@@ -1882,15 +1896,37 @@ def scrub_ipv4(match):
 
 def scrub_ipv6(match):
     token = match.group(0)
-    if token in ("::1", "::"):
+    core = token.rstrip(".")
+    suffix = token[len(core):]
+    if core in ("::1", "::"):
         return token
     try:
-        addr = ipaddress.IPv6Address(token)
+        addr = ipaddress.IPv6Address(core)
     except ValueError:
         return token
     if addr.is_loopback or addr.is_unspecified:
         return token
-    return "<REDACTED_IP6>"
+    return "<REDACTED_IP6>" + suffix
+
+
+def scrub_host_field(match):
+    prefix, val = match.group(1), match.group(2)
+    if val.lower() in ("127.0.0.1", "0.0.0.0", "localhost", "localhost.localdomain"):
+        return match.group(0)
+    if val.startswith("<REDACTED_"):
+        return match.group(0)
+    return prefix + "<REDACTED_HOST>"
+
+
+def scrub_tagged_field(tag):
+    def _replace(match):
+        prefix = match.group(1)
+        val = match.group(0)[len(prefix):]
+        if val.strip("'\"").startswith("<REDACTED_"):
+            return match.group(0)
+        quote = val[0] if val[:1] in "'\"" else ""
+        return prefix + quote + tag + quote
+    return _replace
 
 
 RE_PRIVATE_KEY = re.compile(
@@ -1908,7 +1944,7 @@ RE_SECRET_FLAG = re.compile(
 )
 RE_PERSON = re.compile(r"(?im)^(\s*(?:owner|author|user_?name|full_?name)\s*[:=]\s*)[^\r\n]+")
 RE_NAME_FIELD = (
-    r"""(?<![\w.-])(?i:owner|author|(?:sudo_)?user(?:_?name)?|login(?:_?name)?|full_?name|name)"""
+    r"""(?<![\w.-])(?i:owner|author|(?:sudo_)?user(?:_?name)?|log(?:in|name)(?:_?name)?|account(?:_?id)?|full_?name|name)"""
     r"""["']?[ \t]*[:=][ \t]*["']?"""
 )
 RE_URL_AUTH = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@]+@")
@@ -1932,32 +1968,39 @@ def sanitize_text(text):
     text = RE_EMAIL.sub("<REDACTED_EMAIL>", text)
     text = RE_GCP_HOST.sub("<REDACTED_HOST>", text)
     text = RE_GCP_PROJ.sub("projects/<REDACTED_PROJECT>", text)
+    text = RE_PROJ_FIELD.sub(scrub_tagged_field("<REDACTED_PROJECT>"), text)
+    text = RE_ACCT_FIELD.sub(scrub_tagged_field("<REDACTED_USER>"), text)
     text = RE_MAC.sub("<REDACTED_MAC>", text)
     text = RE_IPV4.sub(scrub_ipv4, text)
     text = RE_IPV6.sub(scrub_ipv6, text)
+    text = RE_HOST_FIELD.sub(scrub_host_field, text)
     text = RE_HOME_PATH.sub(r"\1<REDACTED_USER>", text)
 
     for p in sorted(projects, key=len, reverse=True):
         text = re.sub(re.escape(p), "<REDACTED_PROJECT>", text)
     for h in sorted(hosts, key=len, reverse=True):
-        text = re.sub(r"(?<![A-Za-z0-9_-])" + re.escape(h) + r"(?![A-Za-z0-9_-])", "<REDACTED_HOST>", text)
+        if h.lower() in PROJECT_WORDS:
+            text = re.sub(r"(@)" + re.escape(h) + r"(?![A-Za-z0-9_.-])", r"\1<REDACTED_HOST>", text)
+        else:
+            text = re.sub(r"(?<![A-Za-z0-9_-])" + re.escape(h) + r"(?![A-Za-z0-9_-])", "<REDACTED_HOST>", text)
     for u in sorted(users, key=len, reverse=True):
         if not u or u.lower() in COMMON_SAFE_WORDS:
             continue
         name = re.escape(u)
         if u.lower() in PROJECT_WORDS:
             text = re.sub(r"(?<![\w.+@-])" + name + r"(?=@[A-Za-z0-9<])", "<REDACTED_USER>", text)
-            text = re.sub("(" + RE_NAME_FIELD + ")" + name + r"""(?=$|[\s'",;}])""",
+            text = re.sub("(" + RE_NAME_FIELD + ")" + name + r"""(?=$|[\s'",;})\]])""",
                           r"\1<REDACTED_USER>", text, flags=re.M)
             text = re.sub(r"(\b[ug]id=\d+\()" + name + r"(?=\))", r"\1<REDACTED_USER>", text)
+            text = re.sub(r"(\bsudo:\s*)" + name + r"(?=\s*:)", r"\1<REDACTED_USER>", text)
         elif len(u) >= 3:
             text = re.sub(r"(?<![A-Za-z0-9_-])" + name + r"(?![A-Za-z0-9_-])", "<REDACTED_USER>", text)
         else:
-            text = re.sub(r"((?<!/)/)" + name + r"""(?=$|[/\s'"\x60,;:)])""",
+            text = re.sub(r"((?<!/)/)" + name + r"""(?=$|[/\s'"\x60,;:)\]])""",
                           r"\1<REDACTED_USER>", text)
             text = re.sub(r"""(^|[\s='"\x60])""" + name + r"(?=/)", r"\1<REDACTED_USER>", text)
             text = re.sub(r"(?<![\w.+@-])" + name + r"(?=@[A-Za-z0-9<])", "<REDACTED_USER>", text)
-            text = re.sub("(" + RE_NAME_FIELD + ")" + name + r"""(?=$|[\s'",;}])""",
+            text = re.sub("(" + RE_NAME_FIELD + ")" + name + r"""(?=$|[\s'",;})\]])""",
                           r"\1<REDACTED_USER>", text)
     return text
 

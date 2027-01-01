@@ -38,7 +38,7 @@ Usage: scripts/bench-h5.sh [plan|run] --out DIR --work-dir DIR [options]
   --headroom-mib 512             Reserve per engine outside configured RAM
   --key-size 16 --value-size 1024
   --conns 64 --seconds 30 --seed 982441418477
-  --warmup-seconds 5 --warmup-max-seconds <20 times window>
+  --warmup-seconds 5 --warmup-max-seconds 1200
   --ember-format PATH --ember-bench PATH --rocksdb-driver PATH
   --write-buffer-size 67108864 --max-write-buffer-number 4
   --max-background-jobs <available cores> --max-subcompactions <min(4, jobs/2)>
@@ -152,8 +152,9 @@ try:
     real(seconds, 10, 86400)
     real(bloom, 0, 100)
     warm = real(warm, 1e-6, 86400)
-    warm_max = real(warm_max, 3 * warm, 1e6) if warm_max else min(20 * warm, 1e6)
-    print(mem_bytes, keys, ember_images / gib, shard_gb, budget, cache, warm_max, jobs, subcomp, block_size)
+    warm_max = real(warm_max, 3 * warm, 1e6) if warm_max else min(max(1200.0, 3 * warm), 1e6)
+    warm_max_out = int(warm_max) if warm_max == int(warm_max) else warm_max
+    print(mem_bytes, keys, ember_images / gib, shard_gb, budget, cache, warm_max_out, jobs, subcomp, block_size)
 except ValueError as error:
     sys.exit(f"bench-h5: {error}")
 PY
