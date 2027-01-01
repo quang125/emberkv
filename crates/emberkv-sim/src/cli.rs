@@ -45,7 +45,7 @@ use std::sync::mpsc;
 use std::sync::Once;
 use std::time::Instant;
 
-use emberkv_core::api::{Action, DiskView, Event, Machine, Phase};
+use emberkv_core::api::{Action, CleanView, DiskView, Event, Machine, Phase};
 use emberkv_core::shard::Shard;
 use emberkv_core::types::Time;
 
@@ -1228,11 +1228,11 @@ impl<M: Machine> Machine for PanicGuard<M> {
         }
     }
 
-    fn clean_view(&self) -> (u32, u64) {
+    fn clean_view(&self) -> CleanView {
         self.inner
             .as_ref()
             .filter(|_| !self.dead.get())
-            .map_or((0, 0), Machine::clean_view)
+            .map_or_else(CleanView::default, Machine::clean_view)
     }
 
     fn skew_rec_live(&mut self, draw: u64) -> bool {

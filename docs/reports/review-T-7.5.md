@@ -1,0 +1,24 @@
+# Review of T-7.5 (part 2 of the second review)
+
+- **Commits reviewed:** `940ec7c..648971b`
+- **Verdict:** `BLOCK`
+
+## Findings and resolution
+
+| ID | Level | Finding | Resolution on `stage/7` |
+|---|---|---|---|
+| P2-1 | BLOCKER | INV-18 accepted a copy in a `Free` segment. | Only D0, D1 and D2 segments in use are searched. |
+| P2-2 | BLOCKER | INV-18 accepted the old bytes of a reused segment. | A segment is walked up to `durable`, and only under a header with its own `seg_seq`. Test `the_old_bytes_of_a_reused_segment_are_no_copy`. |
+| P2-3 | BLOCKER | Leaving `Sealed` and reuse (clauses 1 and 4 of INV-12) were not checked. | The runner keeps the durable segments between steps (`inv12::Inv12Watch`), with unit tests. A `PendingFree` segment of another stream is rejected. |
+| P2-4 | NOTE | `Originals::want` keys by LSN alone. | Left: an LSN belongs to one record. |
+| P2-5 | BLOCKER | The `Sync` of the copies was lost or taken for a commit's. | The machine says when it is in flight; any `Sync` makes the written copies durable. Test `the_copy_points_follow_the_machine_and_any_sync`. |
+| P2-6 | BLOCKER | Crashes meant to interrupt a shutdown waited for a step of the sweep. | They never aim at the sweep. Test `a_shutdown_crash_does_not_aim_at_the_sweep`. |
+| P2-7 | SHOULD FIX | `read-done` and `copying` struck after the sweep was over. | Both hold only while the machine says the sweep is walking. |
+| P2-8 | SHOULD FIX | A checkpoint was seen only from its first write. | The machine says when one is under way. |
+| P2-9 | SHOULD FIX | A second read could force the crash that belongs before a sweep. | It does not. A sweep from RAM has no read and no such crash. |
+| P2-10 | BLOCKER | `DEFAULT_SCENARIO` unchanged and no planted bugs. | The seven patches `T-7.5-a` to `-g` are added. `DEFAULT_SCENARIO` stays until the human decides. |
+| P2-11 | NOTE | In `all`, a slow read could be faster than an ordinary one, and colliding keys were asked for with another bucket count. | Fixed in `draw_parameters` and `for_seed`. |
+| P2-12 | NOTE | Limits of the model: no final read of every key; replies to closed connections are ignored. | Left as is. |
+
+The summary line of `cleaner` and `all` counts the segments swept and returned, and how
+often each point was reached and crashed at.

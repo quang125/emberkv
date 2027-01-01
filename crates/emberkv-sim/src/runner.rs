@@ -33,7 +33,7 @@ use std::fmt;
 
 use emberkv_buf::AlignedBuf;
 use emberkv_core::api::{
-    Action, DiskView, Event, IoBuf, IoError, IoId, Machine, Op, Phase, Response,
+    Action, CleanView, DiskView, Event, IoBuf, IoError, IoId, Machine, Op, Phase, Response,
 };
 use emberkv_core::consts::{BLOCK, SB_SIZE, SEG_BASE, SEG_HDR, SEG_SIZE};
 use emberkv_core::record::{self, decode_seg_header, RecordCrc, SegHeader};
@@ -44,6 +44,7 @@ use emberkv_hash::Crc32c;
 
 use crate::checker::Checker;
 use crate::disk::{CrashProfile, SimDisk, SyncToken, WriteToken};
+use crate::inv12::Inv12Watch;
 use crate::model::{Model, ModelConfig, Violation, INV_22, INV_IDS};
 use crate::queue::EventQueue;
 use crate::rng::Rng;
@@ -71,6 +72,7 @@ pub const OBSERVER_CONN: u64 = 0;
 const NS_PER_S: u64 = 1_000_000_000;
 const INV_10: &str = INV_IDS[9];
 const INV_13: &str = INV_IDS[12];
+const INV_12: &str = "INV-12";
 const INV_19: &str = INV_IDS[18];
 /// First byte of the second superblock, and the size of each.
 const SB_COPIES: [u64; 2] = [0, SB_SIZE];
@@ -320,19 +322,24 @@ struct SweepTrack {
     reads: Vec<IoId>,
     /// `Write`s of D1 and D2 in flight.
     writes: Vec<IoId>,
-    /// Completed `Write`s of D1 and D2 that no `Sync` has covered.
-    unsynced: u32,
-    /// `Sync`s in flight: how many of those each covers, and whether it is the
-    /// `Sync` of the copies.
-    syncs: Vec<(IoId, u32, bool)>,
-    /// `Machine::clean_view` of the last step; `None` before the first one.
-    view: Option<(u32, u64)>,
+    /// `Write`s of D1 and D2 that completed, and how many of them a `Sync`
+    /// covers: any `Sync` of the file makes them durable.
+    written: u64,
+    synced: u64,
+    /// `Sync`s in flight, each with `written` when it was submitted.
+    syncs: Vec<(IoId, u64)>,
+    /// `Machine::clean_view` of the last step.
+    view: CleanView,
+    /// False before the first view of this opening.
+    seen: bool,
     /// Steps left of `ReadDone`, `Copying` and `SweepEnd`.
     read_left: u32,
     copied_left: u32,
     ended_left: u32,
     /// The points that held after the last step.
     held: [bool; SWEEP_POINTS],
+    /// The durable segments, for INV-12.
+    watch: Inv12Watch,
 }
 
 impl SweepTrack {
@@ -345,62 +352,62 @@ impl SweepTrack {
     fn on_read_done(&mut self, io: IoId) {
         if let Some(i) = self.reads.iter().position(|&r| r == io) {
             self.reads.swap_remove(i);
-            self.read_left = SWEEP_MOMENT_STEPS;
         }
     }
 
     fn on_write_done(&mut self, io: IoId) {
         if let Some(i) = self.writes.iter().position(|&w| w == io) {
             self.writes.swap_remove(i);
-            self.unsynced += 1;
+            self.written += 1;
         }
     }
 
-    fn on_sync(&mut self, io: IoId, of_copies: bool) {
-        if self.unsynced > 0 {
-            self.syncs.push((io, self.unsynced, of_copies));
+    fn on_sync(&mut self, io: IoId) {
+        if self.written > self.synced {
+            self.syncs.push((io, self.written));
         }
     }
 
     fn on_sync_done(&mut self, io: IoId) {
         if let Some(i) = self.syncs.iter().position(|s| s.0 == io) {
-            let covered = self.syncs.remove(i).1;
-            self.unsynced = self.unsynced.saturating_sub(covered);
+            self.synced = self.synced.max(self.syncs.remove(i).1);
         }
     }
 
-    /// Returns the segments that became `PendingFree` and those that left it
-    /// since the last look.
-    fn see(&mut self, view: (u32, u64)) -> (u32, u32) {
+    /// Takes the view after a step. Returns the segments that became
+    /// `PendingFree` and those that left it, or how INV-12 was broken.
+    fn see(&mut self, view: CleanView) -> Result<(u64, u64), String> {
+        let (swept, returned) = self.watch.see(&view)?;
         let mut moved = (0, 0);
-        if let Some((pending, bytes)) = self.view {
-            moved = (
-                view.0.saturating_sub(pending),
-                pending.saturating_sub(view.0),
-            );
-            if view.0 > pending {
+        if self.seen {
+            moved = (swept, returned);
+            if swept > 0 {
                 self.ended_left = SWEEP_MOMENT_STEPS;
             }
-            if view.1 > bytes {
+            if view.walking && !self.view.walking {
+                self.read_left = SWEEP_MOMENT_STEPS;
+            }
+            if view.copy_bytes > self.view.copy_bytes {
                 self.copied_left = SWEEP_MOMENT_STEPS;
             }
         }
-        self.view = Some(view);
-        moved
+        (self.view, self.seen) = (view, true);
+        Ok(moved)
     }
 
-    fn holds(&self, point: SweepPoint, ckpt_active: bool) -> bool {
-        let pending = self.view.is_some_and(|v| v.0 > 0);
+    fn holds(&self, point: SweepPoint) -> bool {
+        let pending = self.view.durable.iter().any(|d| d.pending);
         match point {
             SweepPoint::ReadInFlight => !self.reads.is_empty(),
-            SweepPoint::ReadDone => self.read_left > 0,
-            SweepPoint::Copying => self.copied_left > 0,
+            // Both are of a sweep that is not over.
+            SweepPoint::ReadDone => self.view.walking && self.read_left > 0,
+            SweepPoint::Copying => self.view.walking && self.copied_left > 0,
             SweepPoint::CopyWrite => !self.writes.is_empty(),
-            SweepPoint::CopyUnsynced => self.unsynced > 0,
-            SweepPoint::CopySync => self.syncs.iter().any(|s| s.2),
+            SweepPoint::CopyUnsynced => self.written > self.synced,
+            SweepPoint::CopySync => self.view.copy_sync,
             SweepPoint::SweepEnd => self.ended_left > 0,
-            SweepPoint::SweptBeforeCkpt => pending && !ckpt_active,
-            SweepPoint::CkptWithPending => pending && ckpt_active,
+            SweepPoint::SweptBeforeCkpt => pending && !self.view.ckpt_running,
+            SweepPoint::CkptWithPending => pending && self.view.ckpt_running,
         }
     }
 }
@@ -1605,9 +1612,9 @@ impl<M: Machine> Runner<M> {
             && self.crash_plan.pop_back().is_some()
         {
             let aim = if self.crash_plan.is_empty() {
-                self.plan_aim.take().or_else(|| self.draw_aim())
+                self.plan_aim.take().or_else(|| self.draw_aim(false))
             } else {
-                self.draw_aim()
+                self.draw_aim(false)
             };
             self.count_aim(aim);
         }
@@ -1624,8 +1631,7 @@ impl<M: Machine> Runner<M> {
         }
         self.stats.crash_in_stopping += u32::from(matches!(self.mode, Mode::Stopping));
         for point in SweepPoint::ALL {
-            self.stats.sweep.crashed[point.index()] +=
-                u64::from(self.sw.holds(point, self.ck.active));
+            self.stats.sweep.crashed[point.index()] += u64::from(self.sw.holds(point));
         }
         if self.warm_until.is_some_and(|until| self.step <= until) {
             self.stats.crash_after_warm += 1;
@@ -1778,7 +1784,7 @@ impl<M: Machine> Runner<M> {
     /// Consume the next plan immediately, with the same aim draw as at its
     /// ordinary due step. An aim only hits if this step reaches its point.
     fn force_planned_crash(&mut self) {
-        let aim = self.plan_aim.or_else(|| self.draw_aim());
+        let aim = self.plan_aim.or_else(|| self.draw_aim(false));
         self.count_aim(aim);
         self.pop_planned_crash();
     }
@@ -1790,9 +1796,11 @@ impl<M: Machine> Runner<M> {
         self.plan_cache_wait = None;
     }
 
-    fn draw_aim(&mut self) -> Option<Aim> {
+    /// The aim of the next planned crash; `stop` for one that is to interrupt a
+    /// shutdown, during which the cleaner does not run.
+    fn draw_aim(&mut self, stop: bool) -> Option<Aim> {
         let sweep = self.sc.sweep.filter(|s| s.aim_pct > 0);
-        if let Some(s) = sweep {
+        if let Some(s) = sweep.filter(|_| !stop) {
             if self.fault_rng.chance(u32::from(s.aim_pct), PCT) {
                 let i = self.fault_rng.below(SWEEP_POINTS as u64);
                 return Some(Aim::Sweep {
@@ -1836,7 +1844,7 @@ impl<M: Machine> Runner<M> {
             }
             Some(Aim::Sweep { target, .. }) => {
                 self.stats.sweep.aimed += 1;
-                self.stats.sweep.missed += u64::from(!self.sw.holds(target, self.ck.active));
+                self.stats.sweep.missed += u64::from(!self.sw.holds(target));
             }
             Some(Aim::Free) | None => {}
         }
@@ -1848,7 +1856,7 @@ impl<M: Machine> Runner<M> {
     /// waited `aim_wait` steps. The draw is made once per crash, from the stream of the faults.
     fn aim_gate(&mut self, stop: bool) -> Option<bool> {
         let cur = if stop { self.stop_aim } else { self.plan_aim };
-        let aim = cur.or_else(|| self.draw_aim())?;
+        let aim = cur.or_else(|| self.draw_aim(stop))?;
         let (left, there, later) = match aim {
             Aim::Free => {
                 self.set_aim(stop, aim);
@@ -1864,7 +1872,7 @@ impl<M: Machine> Runner<M> {
             ),
             Aim::Sweep { target, left } => (
                 left,
-                self.sw.holds(target, self.ck.active),
+                self.sw.holds(target),
                 Aim::Sweep {
                     target,
                     left: left.saturating_sub(1),
@@ -2118,6 +2126,27 @@ impl<M: Machine> Runner<M> {
 
     /// Looks at the cleaner after a step and counts the points that began to hold;
     /// now and then makes an estimate of the machine wrong.
+    /// Looks at the durable segments after a step, for INV-12 and for the
+    /// points of the sweep.
+    fn watch_segments(&mut self) -> Result<(), Failure> {
+        let Some(m) = self.machine.as_ref() else {
+            return Ok(());
+        };
+        if !matches!(m.phase(), Phase::Ready | Phase::Draining) {
+            return Ok(());
+        }
+        match self.sw.see(m.clean_view()) {
+            Ok((swept, returned)) => {
+                if self.sc.sweep.is_some() {
+                    self.stats.sweep.swept += swept;
+                    self.stats.sweep.returned += returned;
+                }
+                Ok(())
+            }
+            Err(detail) => Err(self.fail(INV_12, detail)),
+        }
+    }
+
     fn watch_sweep(&mut self) {
         let Some(modes) = self.sc.sweep else {
             return;
@@ -2133,13 +2162,8 @@ impl<M: Machine> Runner<M> {
             let draw = self.fault_rng.next_u64();
             self.stats.sweep.skews += u64::from(m.skew_rec_live(draw));
         }
-        if !matches!(m.phase(), Phase::Booting) {
-            let (swept, returned) = self.sw.see(m.clean_view());
-            self.stats.sweep.swept += u64::from(swept);
-            self.stats.sweep.returned += u64::from(returned);
-        }
         for point in SweepPoint::ALL {
-            let holds = self.sw.holds(point, self.ck.active);
+            let holds = self.sw.holds(point);
             let i = point.index();
             self.stats.sweep.reached[i] += u64::from(holds && !self.sw.held[i]);
             self.sw.held[i] = holds;
@@ -2162,7 +2186,15 @@ impl<M: Machine> Runner<M> {
             .is_ok_and(|h| matches!(h.stream, Stream::D0 | Stream::D1 | Stream::D2));
         if durable {
             self.sw.reads.push(io);
-            if modes.pre_sweep.num > 0 && self.feeding && modes.pre_sweep.hit(&mut self.fault_rng) {
+            let again = self
+                .machine
+                .as_ref()
+                .is_some_and(|m| m.clean_view().rereading);
+            if !again
+                && modes.pre_sweep.num > 0
+                && self.feeding
+                && modes.pre_sweep.hit(&mut self.fault_rng)
+            {
                 self.pre_sweep = true;
             }
         }
@@ -2461,6 +2493,7 @@ impl<M: Machine> Runner<M> {
             .workload
             .clock_jump()
             .unwrap_or((self.sc.clock_jump, self.sc.clock_jump_max_s));
+        self.watch_segments()?;
         self.watch_sweep();
         // The shutdown that is under way may be interrupted by a crash.
         // A shutdown whose `Stopped` is out is completed: no crash takes its place.
@@ -2805,9 +2838,7 @@ impl<M: Machine> Runner<M> {
                 Action::Sync { io } => {
                     let token = self.disk.submit_sync();
                     self.syncs_in_flight += 1;
-                    // Neither a commit's nor the checkpoint's: that of the copies.
-                    let of_copies = self.batch_segs.is_empty() && cause.is_none();
-                    self.sw.on_sync(io, of_copies);
+                    self.sw.on_sync(io);
                     if i < from_handle && !matches!(self.mode, Mode::Opening { .. }) {
                         self.ck.on_sync(io, cause);
                     }
@@ -3728,6 +3759,44 @@ mod tests {
             let last = f.trace.last().expect("a trace");
             assert!(last.starts_with(&format!("step={step} ")), "{last}");
         }
+    }
+
+    // The Sync of the copies is what the machine says it is; a Sync of a commit
+    // makes the written copies durable and is none.
+    #[test]
+    fn the_copy_points_follow_the_machine_and_any_sync() {
+        let mut t = SweepTrack::default();
+        t.writes.push(IoId(1));
+        t.on_write_done(IoId(1));
+        assert!(t.holds(SweepPoint::CopyUnsynced) && !t.holds(SweepPoint::CopySync));
+        t.on_sync(IoId(2));
+        t.writes.push(IoId(3));
+        t.on_write_done(IoId(3));
+        t.on_sync_done(IoId(2));
+        assert!(
+            t.holds(SweepPoint::CopyUnsynced),
+            "the second write is not covered"
+        );
+        t.on_sync(IoId(4));
+        t.on_sync_done(IoId(4));
+        assert!(!t.holds(SweepPoint::CopyUnsynced));
+        let view = CleanView {
+            copy_sync: true,
+            ..CleanView::default()
+        };
+        assert!(t.see(view).is_ok());
+        assert!(t.holds(SweepPoint::CopySync));
+    }
+
+    // The cleaner does not run during a shutdown: a crash that is to interrupt
+    // one never waits for a step of the sweep.
+    #[test]
+    fn a_shutdown_crash_does_not_aim_at_the_sweep() {
+        let mut r = shard_runner(&crate::scenario::scenario("cleaner").expect("exists"), 0)
+            .expect("a shard");
+        let swept = |aim: Option<Aim>| matches!(aim, Some(Aim::Sweep { .. }));
+        assert!((0..200).all(|_| !swept(r.draw_aim(true))));
+        assert!((0..200).any(|_| swept(r.draw_aim(false))));
     }
 
     #[test]

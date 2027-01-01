@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use emberkv_buf::AlignedBuf;
 
-use crate::api::{Action, DiskView, Event, IoError, IoId, Machine, Phase, Response, ShardConfig};
+use crate::api::{
+    Action, CleanView, DiskView, Event, IoError, IoId, Machine, Phase, Response, ShardConfig,
+};
 use crate::check;
 use crate::check_cleaner;
 use crate::ckpt::Checkpointer;
@@ -486,7 +488,7 @@ impl Machine for Shard {
         Shard::phase(self)
     }
 
-    fn clean_view(&self) -> (u32, u64) {
+    fn clean_view(&self) -> CleanView {
         check_cleaner::clean_view(self)
     }
 

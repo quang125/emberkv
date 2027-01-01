@@ -14,9 +14,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::api::DiskView;
+use crate::api::{CleanView, DiskView, DurableSeg};
 use crate::consts::{BLOCK, SEG_HDR, SEG_SIZE};
-use crate::record::{walk_segment, WalkStop};
+use crate::record::{decode_seg_header, walk_segment, WalkStop};
 use crate::segtab::{ssd_offset, SegState};
 use crate::shard::Shard;
 use crate::types::{Addr, Class, Lsn, SegId, Stream};
@@ -31,6 +31,12 @@ pub(crate) fn check_pending_free(shard: &Shard) -> Result<(), String> {
         let Some(meta) = shard.segs.meta(seg) else {
             continue;
         };
+        if meta.state == SegState::PendingFree && !is_durable_stream(meta.stream) {
+            return Err(format!(
+                "INV-12: {:?} segment {} is PendingFree",
+                meta.stream, seg.0
+            ));
+        }
         if meta.state == SegState::PendingFree && meta.last_lsn > shard.ckpt_lsn {
             return Err(format!(
                 "INV-12: {:?} segment {} is PendingFree with last_lsn {}, past the ckpt_lsn {}",
@@ -78,8 +84,8 @@ impl Originals {
     }
 
     /// INV-18: looks for an fsynced copy of every wanted record in the D0, D1
-    /// and D2 segments in use, each up to its `fill`. A segment that was handed
-    /// out again holds only new records below that, and a returned one has been
+    /// and D2 segments in use: the synced bytes of each, under a header of its own
+    /// `seg_seq`. What an earlier use left behind does not count, and a returned one has been
     /// trimmed: neither counts.
     pub(crate) fn find(mut self, shard: &Shard, disk: &dyn DiskView) -> Result<(), String> {
         if self.wanted.is_empty() {
@@ -88,9 +94,14 @@ impl Originals {
         let in_use = (0..shard.segs.ssd_segs()).map(SegId).filter_map(|seg| {
             let m = shard.segs.meta(seg)?;
             let holds = is_durable_stream(m.stream) && m.state != SegState::Reserved;
-            holds.then_some((seg, m.fill))
+            holds.then_some((seg, m.seg_seq, m.durable))
         });
-        for (seg, end) in in_use {
+        for (seg, seg_seq, end) in in_use {
+            // The header of an earlier use means the bytes are not this one's.
+            let header = decode_seg_header(&disk.read_at(ssd_offset(seg, 0), SEG_HDR as usize));
+            if !header.is_ok_and(|h| h.seg_id == seg && h.seg_seq == seg_seq) {
+                continue;
+            }
             self.walk(shard, disk, seg, end.min(SEG_SIZE));
             if self.wanted.is_empty() {
                 return Ok(());
@@ -132,22 +143,35 @@ impl Originals {
     }
 }
 
-/// What a simulator watches to aim its crashes at the steps of the sweep: the
-/// `PendingFree` segments, and the bytes appended to the D1 and D2 segments.
-pub(crate) fn clean_view(shard: &Shard) -> (u32, u64) {
-    let (mut pending_free, mut copy_bytes) = (0, 0);
+/// What a simulator watches of the cleaner and of the durable segments.
+pub(crate) fn clean_view(shard: &Shard) -> CleanView {
+    let (walking, rereading) = shard.sweep_progress();
+    let mut view = CleanView {
+        walking,
+        rereading,
+        ckpt_running: shard.ckpt.run.is_some(),
+        copy_sync: shard.copy_sync_in_flight(),
+        checkpoints: shard.stats.ckpt_count,
+        ..CleanView::default()
+    };
     for seg in shard.segs.ssd_ids_in_use() {
         let Some(meta) = shard.segs.meta(seg) else {
             continue;
         };
-        if meta.state == SegState::PendingFree {
-            pending_free += 1;
+        if !is_durable_stream(meta.stream) {
+            continue;
         }
         if matches!(meta.stream, Stream::D1 | Stream::D2) {
-            copy_bytes += u64::from(meta.fill);
+            view.copy_bytes += u64::from(meta.fill);
         }
+        view.durable.push(DurableSeg {
+            seg: seg.0,
+            seq: meta.seg_seq,
+            sealed: meta.state == SegState::Sealed,
+            pending: meta.state == SegState::PendingFree,
+        });
     }
-    (pending_free, copy_bytes)
+    view
 }
 
 /// Sets `rec_live` of one `Sealed` durable segment, chosen by `draw`, to 0:
@@ -308,10 +332,10 @@ mod tests {
         flip(&mut rig, first);
         assert_eq!(full(&rig), Ok(()));
         // Its segment handed out again, with nothing appended yet: no copy is left.
-        let kept = meta(&mut rig, second.seg()).fill;
-        meta(&mut rig, second.seg()).fill = SEG_HDR;
+        let kept = meta(&mut rig, second.seg()).durable;
+        meta(&mut rig, second.seg()).durable = SEG_HDR;
         assert_inv(full(&rig), "INV-18");
-        meta(&mut rig, second.seg()).fill = kept;
+        meta(&mut rig, second.seg()).durable = kept;
         flip(&mut rig, second);
         assert_inv(full(&rig), "INV-18");
     }
@@ -365,6 +389,29 @@ mod tests {
         assert!(rig.shard.segs.drop_image(second.seg()));
         assert!(rig.shard.segs.mark_pending_free(second.seg()));
         assert!(rig.shard.segs.free_pending(second.seg()));
+        assert_inv(full(&rig), "INV-18");
+    }
+
+    // A segment handed out again and not yet synced holds the old bytes on the
+    // disk: they are no copy.
+    #[test]
+    fn the_old_bytes_of_a_reused_segment_are_no_copy() {
+        let mut rig = rig();
+        let first = slot_of(&rig).addr();
+        let (second, len) = copy(&mut rig, first, Stream::D1);
+        repoint(&mut rig, second, len);
+        checkpoint(&mut rig);
+        let (third, len) = copy(&mut rig, second, Stream::D2);
+        repoint(&mut rig, third, len);
+        flip(&mut rig, first);
+        assert_eq!(full(&rig), Ok(()));
+        let m = meta(&mut rig, second.seg());
+        let (seq, durable) = (m.seg_seq, m.durable);
+        // Handed out again, filled past the old end, nothing synced.
+        (m.seg_seq, m.durable) = (seq + 100, 0);
+        assert_inv(full(&rig), "INV-18");
+        // Synced as far as before, but the header is the old use's.
+        meta(&mut rig, second.seg()).durable = durable;
         assert_inv(full(&rig), "INV-18");
     }
 
@@ -447,8 +494,8 @@ mod tests {
         meta(&mut rig, new.seg()).state = SegState::Sealed;
         assert!(skew_rec_live(&mut rig.shard, 7));
         assert_eq!(meta(&mut rig, new.seg()).rec_live, 0);
-        let (pending_free, copy_bytes) = clean_view(&rig.shard);
-        assert_eq!(pending_free, 0);
-        assert!(copy_bytes > u64::from(SEG_HDR));
+        let view = clean_view(&rig.shard);
+        assert!(view.durable.iter().all(|d| !d.pending));
+        assert!(view.copy_bytes > u64::from(SEG_HDR));
     }
 }

@@ -386,6 +386,10 @@ impl Scenario {
                 *nbuckets = c.wide_nbuckets;
             }
         }
+        // The colliding keys are made for the scenario's own bucket count.
+        if self.vary {
+            sc.collide_tags = false;
+        }
         sc
     }
 
@@ -441,6 +445,12 @@ impl Scenario {
             (self.gap_min_ns, self.gap_max_ns) = (0, if r.chance(1, 2) { 40_000 } else { 200_000 });
             (self.io_lat_min_ns, self.io_lat_max_ns) =
                 (10_000, if r.chance(2, 3) { 90_000 } else { 6_000_000 });
+        }
+
+        // A slow read is slower than any ordinary one.
+        if self.slow_lat_min_ns <= self.io_lat_max_ns {
+            self.slow_lat_min_ns = self.io_lat_max_ns + 1_000_000;
+            self.slow_lat_max_ns = self.io_lat_max_ns + 5_000_000;
         }
 
         if !r.chance(3, 4) {

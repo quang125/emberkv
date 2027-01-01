@@ -151,6 +151,11 @@ impl Shard {
         }
     }
 
+    /// True while the `Sync` of `sync_copies` is in flight.
+    pub(crate) fn copy_sync_in_flight(&self) -> bool {
+        !self.copies.syncing.is_empty()
+    }
+
     /// True while a `Write` of `seg`, or a `Sync` that covers it, is in flight.
     pub(crate) fn copy_in_flight(&self, seg: SegId) -> bool {
         self.copies.writing.contains_key(&seg) || self.copies.syncing.iter().any(|&(s, _)| s == seg)

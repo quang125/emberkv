@@ -504,6 +504,14 @@ impl Shard {
                     .is_some_and(|s| matches!(s.phase, SweepPhase::Working { .. })))
     }
 
+    /// For a simulator: whether a sweep is walking its segment, and whether the
+    /// sweep under way has read it a second time.
+    pub(crate) fn sweep_progress(&self) -> (bool, bool) {
+        self.cleaner.sweep.as_ref().map_or((false, false), |s| {
+            (matches!(s.phase, SweepPhase::Working { .. }), s.reread)
+        })
+    }
+
     fn start_sweep(&mut self, seg: SegId, out: &mut Vec<Action>) {
         // A D0 segment whose last commit is not over is not for the cleaner yet.
         // Not reached: its `last_lsn` is covered by a checkpoint.

@@ -513,6 +513,38 @@ pub trait DiskView {
     fn is_stable(&self, offset: u64, len: usize) -> bool;
 }
 
+/// A D0, D1 or D2 segment in use, as `Machine::clean_view` shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurableSeg {
+    /// Segment id.
+    pub seg: u32,
+    /// `seg_seq` of this use of the segment.
+    pub seq: u64,
+    /// In state `Sealed`.
+    pub sealed: bool,
+    /// In state `PendingFree`.
+    pub pending: bool,
+}
+
+/// The cleaner and the durable segments at one moment (`Machine::clean_view`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanView {
+    /// Bytes appended to the D1 and D2 segments in use.
+    pub copy_bytes: u64,
+    /// A sweep has its segment read and is not over.
+    pub walking: bool,
+    /// The sweep under way has asked for its segment a second time.
+    pub rereading: bool,
+    /// A checkpoint is under way.
+    pub ckpt_running: bool,
+    /// The `Sync` of the copies is in flight.
+    pub copy_sync: bool,
+    /// Checkpoints that took effect since the opening.
+    pub checkpoints: u64,
+    /// Every D0, D1 and D2 segment in use.
+    pub durable: Vec<DurableSeg>,
+}
+
 /// What the control layer runs; both the real shard and the toy store implement it.
 pub trait Machine {
     /// Processes one event, appending the resulting actions to `out`.
@@ -529,11 +561,11 @@ pub trait Machine {
     }
     /// Current lifecycle stage.
     fn phase(&self) -> Phase;
-    /// What a simulator watches of the cleaner to aim its crashes at the steps
-    /// of the sweep (`docs/sim.md` section 4): the segments swept and not yet
-    /// returned, and the bytes appended to D1 and D2. Changes nothing.
-    fn clean_view(&self) -> (u32, u64) {
-        (0, 0)
+    /// What a simulator watches of the cleaner and of the durable segments: to
+    /// aim its crashes at the steps of the sweep (`docs/sim.md` section 4) and
+    /// to check what of INV-12 takes two states. Changes nothing.
+    fn clean_view(&self) -> CleanView {
+        CleanView::default()
     }
     /// Fault injection of a simulator: makes the `rec_live` estimate of one
     /// durable segment, chosen by `draw`, wrong. The store must stay correct.
@@ -1044,8 +1076,8 @@ mod tests {
             );
         }
         // Op, Event, Action, IoBuf, IoId, IoError, Phase, ShardConfig, DiskView,
-        // Machine, Response.
-        assert_eq!(seen, 11);
+        // Machine, Response, DurableSeg, CleanView.
+        assert_eq!(seen, 13);
     }
 
     /// Fake disk: one flat byte image, stable up to `stable_end`.
