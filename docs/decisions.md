@@ -341,6 +341,16 @@ D-1 to D-19 were settled when the initial documentation package was written (202
 - **Safety:** The clean superblock is submitted only after the checkpoint and all data are fsynced, and no request is accepted after that point.
 - **Affects:** `sim.md` section 6.2; `architecture.md` section 13.4.
 
+## D-37: Zipf ranks are scrambled over the keys
+
+Date: 2027-01-01. Decided by the coordinator, for the human to confirm.
+
+In `mix` and in YCSB A, B, C and F the load generator used rank k of the Zipf distribution as key number k, so the hottest keys had neighbouring numbers and had been loaded next to each other, in the same segments. Real workloads and YCSB itself do not have that. The rank now goes through a fixed bijection (a small Feistel network with cycle walking) that gives every rank exactly one key number. The distribution of the accesses does not change, only which keys are hot.
+
+Workload D keeps its ranks, because there "hot" means "written last".
+
+Consequence: results with a Zipf load that were measured before this change cannot be compared with later ones and have to be measured again.
+
 ## D-38: Both superblock copies name a checkpoint before anything is released
 
 - **Status:** APPROVED (by the coordinator, under the human's delegation); for the human to confirm

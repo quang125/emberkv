@@ -41,6 +41,8 @@ cold: ram_hit=0.7489 reads_per_cold_get=1.0000 gets=401185 cold_gets=100724 read
 
 A cold GET costs one read, inside the accepted 1.00 to 1.01. 160 000 durable keys of 4 KiB over 64 MiB of RAM segments, about ten times the RAM, Zipf 0.99.
 
+This Zipf result was measured with unscrambled ranks (hot keys adjacent) and is not comparable with later ones (`review-measurement.md`).
+
 Machine: AMD Ryzen AI 9 365, WSL2 (kernel 6.18.58.1-microsoft-standard-WSL2), ext4 on a virtual disk. Counts are exact; latency and throughput on this machine say nothing about a real SSD.
 
 ## Deviations from the documents

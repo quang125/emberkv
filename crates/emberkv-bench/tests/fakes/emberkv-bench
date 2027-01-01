@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Stands in for emberkv-bench in the script tests (tests/scripts_review.rs).
+# FAKE_DIR holds its state; the other FAKE_* variables pick a behaviour.
+set -eu
+sub="$1"
+shift
+echo "$sub $*" >>"$FAKE_DIR/calls"
+seconds="" out="" class="" record="" keys=0 port="" ops="" key_size=16 value_size=16
+while (($#)); do
+    case "$1" in
+    --seconds) seconds="$2" ;;
+    --out) out="$2" ;;
+    --class) class="$2" ;;
+    --record) record="$2" ;;
+    --keys) keys="$2" ;;
+    --ops) ops="$2" ;;
+    --key-size) key_size="$2" ;;
+    --value-size) value_size="$2" ;;
+    esac
+    shift
+done
+
+case "$sub" in
+stats)
+    if [[ -n "${FAKE_NO_READ_AFTER_LOAD:-}" && -e "$FAKE_DIR/loaded" ]]; then
+        FAKE_DROP=err_read
+    fi
+    n=$(($(cat "$FAKE_DIR/stats-calls" 2>/dev/null || echo 0) + 1))
+    echo "$n" >"$FAKE_DIR/stats-calls"
+    l=0
+    if [[ -e "$FAKE_DIR/loaded" ]]; then
+        l=1
+    fi
+    fill_k="$(cat "$FAKE_DIR/filled_keys" 2>/dev/null || echo 0)"
+    fill_b="$(cat "$FAKE_DIR/filled_bytes" 2>/dev/null || echo 0)"
+    fill_c="$(cat "$FAKE_DIR/filled_cache_keys" 2>/dev/null || echo 0)"
+    m_ops=0
+    m_bytes=0
+    if ((l == 1)); then
+        m_ops="${FAKE_PUT_DURABLE:-$(cat "$FAKE_DIR/mix_ops" 2>/dev/null || echo 10)}"
+        m_bytes="${FAKE_CLIENT_BYTES:-$(cat "$FAKE_DIR/mix_bytes" 2>/dev/null || echo 1000)}"
+    fi
+    put_durable=$((fill_k + m_ops))
+    client_bytes_durable=$((fill_b + m_bytes))
+    d0="$m_bytes"
+    d1=0
+    if [[ -n "${FAKE_RESTLESS:-}" ]]; then
+        d0="$n"
+    fi
+    # Cleaner writes that are still arriving during the first looks.
+    if [[ -n "${FAKE_LATE:-}" ]] && ((l == 1)); then
+        late=$(($(cat "$FAKE_DIR/late" 2>/dev/null || echo 0) + 1))
+        echo "$late" >"$FAKE_DIR/late"
+        d1=$((late < 3 ? late * m_bytes : 3 * m_bytes))
+    fi
+    total_slots=$((fill_k + fill_c))
+    if ((total_slots == 0)); then
+        total_slots=10
+    fi
+    text="ssd_bytes_d0=$d0
+ssd_bytes_d1=$d1
+ssd_bytes_d2=0
+ssd_bytes_ckpt=$((m_bytes / 10))
+ssd_bytes_c=$((l * 500))
+ckpt_count=$((l * ${FAKE_CKPTS:-1}))
+put_durable=$put_durable
+client_bytes_durable=$client_bytes_durable
+client_bytes_cache=$((l * 1000))
+cseg_freed_expired=$((l * 7))
+cseg_freed_evicted=$((l * 3))
+cseg_used=5
+segs_free=10
+segs_pending=0
+full_ssd=0
+err_corrupt=0
+err_read=$((${FAKE_FILL_ERR_READ:-0} + l * ${FAKE_ERR_READ:-0}))
+recover_replayed=${FAKE_REPLAYED:-5}
+recover_ckpt_us=1
+recover_replay_us=1
+recover_total_us=2
+recover_verify_reads=1
+index_used_slots=$total_slots
+index_bytes=$((total_slots * 12))
+miss_cache=${FAKE_MISS_CACHE:-0}
+hit_ssd_cache=0
+ram_to_ssd=0
+ram_drop_cold=0
+ram_drop_no_space=0
+get_durable=$((n * 10))
+hit_ram_durable=$((n * 5))
+hit_ssd_durable=$((n * 5))
+miss_durable=0
+ssd_reads_get=$((n * 5))
+read_retries=0"
+    if [[ -n "${FAKE_DROP:-}" ]]; then
+        text="$(grep -v "^$FAKE_DROP=" <<<"$text")"
+    fi
+    for ((i = 0; i < $(cat "$FAKE_DIR/shards" 2>/dev/null || echo 1); i++)); do
+        echo "$text"
+    done
+    ;;
+fill)
+    if [[ -n "${FAKE_FILL_FULL:-}" && "$class" == durable && -z "$record" ]]; then
+        echo "PUT of key 9 answered ErrFull" >&2
+        exit 1
+    fi
+    if [[ "$class" == durable ]]; then
+        echo "$keys" >"$FAKE_DIR/filled_keys"
+        echo $((keys * (key_size + value_size))) >"$FAKE_DIR/filled_bytes"
+    else
+        echo "$keys" >"$FAKE_DIR/filled_cache_keys"
+    fi
+    echo "filled=${FAKE_FILLED_KEYS:-$keys}"
+    ;;
+mix)
+    if [[ -n "${FAKE_QUIET_FAILURE:-}" && -n "$seconds" && -n "$out" && "$class" == durable ]]; then
+        if [[ "$FAKE_QUIET_FAILURE" == misses ]]; then
+            echo "GET misses: 1" >&2
+        fi
+        exit 137
+    fi
+    if [[ -n "${FAKE_MIX_DELAY:-}" ]]; then
+        sleep "$FAKE_MIX_DELAY"
+    fi
+    if [[ -n "$ops" ]]; then
+        ops_done="${FAKE_OPS_DONE:-$ops}"
+        echo "$ops_done" >"$FAKE_DIR/mix_ops"
+        echo $((ops_done * (key_size + value_size))) >"$FAKE_DIR/mix_bytes"
+    fi
+    touch "$FAKE_DIR/loaded"
+    case "${FAKE_LOAD:-}" in
+    stay)
+        trap 'exit 0' TERM
+        while true; do
+            sleep 0.05 >/dev/null 2>&1 &
+            wait $!
+        done
+        ;;
+    disconnect)
+        trap 'echo "emberkv-bench: 4 error(s) during the run, first: GET of key 7: server closed the connection" >&2; exit 1' TERM
+        while true; do
+            sleep 0.05 >/dev/null 2>&1 &
+            wait $!
+        done
+        ;;
+    bad_exit1)
+        trap 'echo "emberkv-bench: 1 error(s) during the run, first: GET of key 7: invalid frame" >&2; exit 1' TERM
+        while true; do
+            sleep 0.05 >/dev/null 2>&1 &
+            wait $!
+        done
+        ;;
+    panic)
+        trap 'echo "thread '\''main'\'' panicked at src/lib.rs:1:1: boom" >&2; exit 101' TERM
+        while true; do
+            sleep 0.05 >/dev/null 2>&1 &
+            wait $!
+        done
+        ;;
+    sigsegv)
+        trap 'exit 139' TERM
+        while true; do
+            sleep 0.05 >/dev/null 2>&1 &
+            wait $!
+        done
+        ;;
+    esac
+    if [[ -n "${FAKE_HANG:-}" && -n "$record" ]]; then
+        trap 'echo TERM >>"$FAKE_DIR/signals"; exit 1' TERM
+        trap 'echo INT >>"$FAKE_DIR/signals"' INT
+        touch "$FAKE_DIR/hanging"
+        while true; do
+            sleep 0.05 >/dev/null 2>&1 &
+            wait $! || true
+        done
+    fi
+    if [[ -n "${FAKE_HANG_AFTER:-}" && -n "$record" ]]; then
+        seen=$(($(cat "$FAKE_DIR/rec-slices" 2>/dev/null || echo 0) + 1))
+        echo "$seen" >"$FAKE_DIR/rec-slices"
+        if ((seen > FAKE_HANG_AFTER)); then
+            trap 'echo TERM >>"$FAKE_DIR/signals"; exit 1' TERM
+            trap 'echo INT >>"$FAKE_DIR/signals"' INT
+            touch "$FAKE_DIR/hanging"
+            while true; do
+                sleep 0.05 >/dev/null 2>&1 &
+                wait $! || true
+            done
+        fi
+    fi
+    if [[ -n "${FAKE_MIX_FAIL:-}" && -n "$seconds" && -n "$out" ]]; then
+        echo "durable GET of key 42 lost confirmed version 1" >&2
+        exit 1
+    fi
+    if [[ -n "$out" ]]; then
+        printf '[result]\nops=%s\nelapsed_s=%s\nerr_corrupt=0\nmiss_durable=%s\n' \
+            "${FAKE_OPS_DONE:-${ops:-1000}}" "${FAKE_ELAPSED:-${seconds:-1}}" "${FAKE_MISSED:-0}" >"$out"
+        printf '[stats_after:shard=0]\nerr_corrupt=0\nmiss_durable=7\n' >>"$out"
+    fi
+    mix_text="ops_per_s=1000
+p50_us=1.0
+p99_us=2.0
+p999_us=3.0"
+    for i in 0 1 2 3 4 5 6 7; do
+        mix_text="${mix_text}
+shard_${i}_ops_per_s=100"
+    done
+    if [[ -n "${FAKE_MIX_DROP:-}" ]]; then
+        mix_text="$(grep -v "^${FAKE_MIX_DROP}=" <<<"$mix_text")"
+    fi
+    printf '%s\n' "$mix_text"
+    ;;
+verify)
+    printf 'checked=1000000\nok=1000000\nlost=%s\nold=0\nwrong=0\ncorrupt=0\nerrors=0\n' \
+        "${FAKE_LOST:-0}"
+    if [[ -n "${FAKE_LOST:-}" ]]; then
+        echo "verify found failures" >&2
+        exit 1
+    fi
+    ;;
+trace)
+    if [[ -n "${FAKE_TRACE_ERROR:-}" ]]; then
+        exit 1
+    fi
+    touch "$FAKE_DIR/loaded"
+    printf 'total=10\nsent=10\nskipped=0\nskipped_pct=0.00\nerr_full=0\nreplayed_s=%s\nbehind_s=%s\n' \
+        "${FAKE_SPAN:-100}" "${FAKE_BEHIND:-0}"
+    ;;
+esac

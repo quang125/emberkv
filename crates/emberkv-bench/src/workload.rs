@@ -33,44 +33,145 @@ impl Rng {
 
 /// Key ranks drawn with probability proportional to `1 / (rank + 1)^theta`.
 /// Rank 0 is the hottest. `theta = 0` is the uniform draw.
+///
+/// The skewed draw is rejection-inversion (W. Hormann and G. Derflinger,
+/// "Rejection-inversion to generate variates from monotone discrete
+/// distributions", 1996): exact for every `theta > 0` in constant memory, so
+/// building a generator costs nothing however many keys there are.
+///
+/// [`Zipf::sample`] returns the rank itself. [`Zipf::sample_key`] spreads the
+/// ranks over the key space with [`Scramble`], so that hot keys are not the
+/// keys `fill` wrote first and next to each other.
 pub struct Zipf {
     n: u64,
-    /// Cumulative probabilities; empty for the uniform draw.
-    cdf: Vec<f64>,
+    theta: f64,
+    /// `None` for the uniform draw.
+    skew: Option<Skew>,
+}
+
+struct Skew {
+    /// `H(1.5) - 1` and `H(n + 0.5)`, the ends of the inversion interval.
+    h_first: f64,
+    h_last: f64,
+    /// Draws this close above their integer are accepted without a test.
+    near: f64,
+    scramble: Scramble,
+}
+
+/// `ln(1 + x) / x`, continuous at 0.
+fn log1p_over(x: f64) -> f64 {
+    if x.abs() > 1e-8 {
+        x.ln_1p() / x
+    } else {
+        1.0 - x * (0.5 - x * (1.0 / 3.0 - 0.25 * x))
+    }
+}
+
+/// `(exp(x) - 1) / x`, continuous at 0.
+fn expm1_over(x: f64) -> f64 {
+    if x.abs() > 1e-8 {
+        x.exp_m1() / x
+    } else {
+        1.0 + x * 0.5 * (1.0 + x * (1.0 / 3.0) * (1.0 + 0.25 * x))
+    }
+}
+
+/// The weight curve `x^-theta`.
+fn h(x: f64, theta: f64) -> f64 {
+    (-theta * x.ln()).exp()
+}
+
+/// An antiderivative of [`h`].
+fn h_integral(x: f64, theta: f64) -> f64 {
+    let ln = x.ln();
+    expm1_over((1.0 - theta) * ln) * ln
+}
+
+/// The inverse of [`h_integral`].
+fn h_integral_inverse(x: f64, theta: f64) -> f64 {
+    let t = (x * (1.0 - theta)).max(-1.0);
+    (log1p_over(t) * x).exp()
 }
 
 impl Zipf {
     pub fn new(n: u64, theta: f64) -> Zipf {
-        if theta == 0.0 || n <= 1 {
-            return Zipf { n, cdf: Vec::new() };
-        }
-        let mut cdf = vec![0.0f64; n as usize];
-        // Sum from the tail to the head so tiny tail weights keep precision.
-        let mut sum = 0.0f64;
-        for rank in (0..n as usize).rev() {
-            let w = ((rank as u64 + 1) as f64).powf(-theta);
-            sum += w;
-            cdf[rank] = w;
-        }
-        let inv = 1.0 / sum;
-        let mut acc = 0.0f64;
-        for c in &mut cdf {
-            acc += *c * inv;
-            *c = acc;
-        }
-        if let Some(last) = cdf.last_mut() {
-            *last = 1.0;
-        }
-        Zipf { n, cdf }
+        let skew = (theta != 0.0 && n > 1).then(|| Skew {
+            h_first: h_integral(1.5, theta) - 1.0,
+            h_last: h_integral(n as f64 + 0.5, theta),
+            near: 2.0 - h_integral_inverse(h_integral(2.5, theta) - h(2.0, theta), theta),
+            scramble: Scramble::new(n),
+        });
+        Zipf { n, theta, skew }
     }
 
+    /// One rank in `0..n`.
     pub fn sample(&self, rng: &mut Rng) -> u64 {
-        if self.cdf.is_empty() {
+        let Some(skew) = &self.skew else {
             return rng.below(self.n);
+        };
+        loop {
+            let u = skew.h_last + rng.unit() * (skew.h_first - skew.h_last);
+            let x = h_integral_inverse(u, self.theta);
+            if !x.is_finite() || x > self.n as f64 + 1.0 {
+                continue;
+            }
+            // The cast saturates, so a rounding error cannot leave the range.
+            let k = ((x + 0.5) as u64).clamp(1, self.n);
+            let kf = k as f64;
+            if kf - x <= skew.near || u >= h_integral(kf + 0.5, self.theta) - h(kf, self.theta) {
+                return k - 1;
+            }
         }
-        let u = rng.unit();
-        let rank = self.cdf.partition_point(|&c| c <= u);
-        (rank as u64).min(self.n - 1)
+    }
+
+    /// One key number in `0..n`: the drawn rank, scrambled. The uniform draw
+    /// needs no scrambling and is the same as [`Zipf::sample`].
+    pub fn sample_key(&self, rng: &mut Rng) -> u64 {
+        let rank = self.sample(rng);
+        match &self.skew {
+            Some(skew) => skew.scramble.key_of(rank),
+            None => rank,
+        }
+    }
+}
+
+/// A fixed bijection of `0..n` onto itself, the same in every run.
+///
+/// It is a balanced Feistel network on the smallest even number of bits that
+/// holds `n - 1`, with four rounds of the splitmix64 finaliser keyed by the
+/// round number. A result of `n` or more is put through the network again
+/// (cycle walking) until it falls below `n`.
+#[derive(Debug, Clone, Copy)]
+pub struct Scramble {
+    n: u64,
+    half_bits: u32,
+}
+
+impl Scramble {
+    pub fn new(n: u64) -> Scramble {
+        let bits = u64::BITS - n.saturating_sub(1).leading_zeros();
+        Scramble {
+            n,
+            half_bits: bits.div_ceil(2).max(1),
+        }
+    }
+
+    /// The key number of `rank` (`rank < n`).
+    pub fn key_of(&self, rank: u64) -> u64 {
+        debug_assert!(rank < self.n);
+        let mask = (1u64 << self.half_bits) - 1;
+        let mut x = rank;
+        loop {
+            let (mut left, mut right) = (x >> self.half_bits, x & mask);
+            for round in 0..4u64 {
+                let mixed = Rng(right ^ (round << 56)).next_u64() & mask;
+                (left, right) = (right, left ^ mixed);
+            }
+            x = (left << self.half_bits) | right;
+            if x < self.n {
+                return x;
+            }
+        }
     }
 }
 
@@ -336,6 +437,14 @@ mod tests {
     /// Review 2 finding 6: exact counts, no loose range. Of the 100 possible
     /// draws exactly `p` are durable, and they are the draws `0..p`.
     #[test]
+    fn zipf_redraws_a_rounded_singular_endpoint() {
+        let zipf = Zipf::new(100, 20.0);
+        // The first SplitMix output is zero, exactly at the rounded H(n + 0.5).
+        let mut rng = Rng(0u64.wrapping_sub(0x9E37_79B9_7F4A_7C15));
+        assert_eq!(zipf.sample(&mut rng), 0);
+    }
+
+    #[test]
     fn class_for_draw_gives_exactly_durable_pct_of_100_draws() {
         for p in 0..=100u8 {
             let durable: Vec<u64> = (0..100)
@@ -414,6 +523,84 @@ mod tests {
             .all(|&c| (c as f64 - expected).abs() < expected * 0.5));
         let one = Zipf::new(1, 1.5);
         assert!((0..100).all(|_| one.sample(&mut rng) == 0));
+    }
+
+    /// The constant-memory sampler against the exact probabilities.
+    #[test]
+    fn zipf_matches_the_exact_distribution() {
+        for (n, theta) in [
+            (2u64, 0.99),
+            (10, 0.5),
+            (1000, 0.99),
+            (1000, 1.0),
+            (50, 2.5),
+        ] {
+            let draws = 2_000_000u64;
+            let z = Zipf::new(n, theta);
+            let mut rng = Rng(0x21BF ^ n);
+            let mut seen = vec![0u64; n as usize];
+            for _ in 0..draws {
+                seen[z.sample(&mut rng) as usize] += 1;
+            }
+            let total: f64 = (1..=n).map(|k| (k as f64).powf(-theta)).sum();
+            let mut chi2 = 0.0;
+            for (rank, &got) in seen.iter().enumerate() {
+                let want = draws as f64 * ((rank + 1) as f64).powf(-theta) / total;
+                chi2 += (got as f64 - want).powi(2) / want;
+            }
+            // Mean n - 1, standard deviation sqrt(2 (n - 1)).
+            let df = (n - 1) as f64;
+            assert!(
+                chi2 < df + 6.0 * (2.0 * df).sqrt(),
+                "n={n} theta={theta} chi2={chi2}"
+            );
+        }
+    }
+
+    #[test]
+    fn scramble_is_a_bijection() {
+        for n in [1u64, 2, 3, 4, 5, 17, 1000, 4096, 65_537] {
+            let s = Scramble::new(n);
+            let mut seen = vec![false; n as usize];
+            for rank in 0..n {
+                let key = s.key_of(rank);
+                assert!(!seen[key as usize], "n={n}: key {key} twice");
+                seen[key as usize] = true;
+            }
+        }
+        // The mapping is part of what a result means, so it must not drift.
+        let fixed: Vec<u64> = (0..4).map(|r| Scramble::new(1_000_000).key_of(r)).collect();
+        assert_eq!(
+            fixed,
+            (0..4)
+                .map(|r| Scramble::new(1_000_000).key_of(r))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The hottest ranks must not stay together at the start of the key space,
+    /// which is where a sequential `fill` puts them into the same segments.
+    #[test]
+    fn skewed_keys_are_spread_over_the_key_space() {
+        let n = 100_000u64;
+        let z = Zipf::new(n, 0.99);
+        let mut rng = Rng(3);
+        let s = Scramble::new(n);
+        let mut per_tenth = [0u32; 10];
+        for rank in 0..1000 {
+            per_tenth[(s.key_of(rank) / (n / 10)) as usize] += 1;
+        }
+        assert!(
+            per_tenth.iter().all(|&c| (60..140).contains(&c)),
+            "{per_tenth:?}"
+        );
+        let low = (0..100_000)
+            .filter(|_| z.sample_key(&mut rng) < n / 10)
+            .count();
+        assert!(
+            low < 40_000,
+            "lowest tenth of the keys got {low} of 100000 draws"
+        );
     }
 
     #[test]

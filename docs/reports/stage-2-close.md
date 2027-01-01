@@ -41,6 +41,8 @@ Machine: AMD Ryzen AI 9 365 (20 logical CPUs), 13.8 GB RAM, WSL2, kernel 6.18.58
 |---|---|---|---|
 | 33226 | 461.8 | 755.7 | 1069.1 |
 
+This Zipf result was measured with unscrambled ranks (hot keys adjacent) and is not comparable with later ones (`review-measurement.md`).
+
 Throughput is lower than the spec's 100,000 milestone, so it was investigated. The server spends about 50 microseconds in the kernel and 3 microseconds in project code per operation. A single-thread echo server on the same machine (`poll`, `read`, `write`, 40-byte frames, no emberkv code) reached 34,675 operations per second with 16 connections, measured right after `mix`. So the limit is the TCP loopback of WSL2, not the driver. Batched sending (`fill`): 1,000,000 PUTs in 2.47 seconds, about 400,000 commands per second. This needs re-measuring on native Linux running directly on the machine.
 
 ## Deviations from the documents

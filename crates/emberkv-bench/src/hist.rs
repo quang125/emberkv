@@ -4,7 +4,8 @@
 //! into `SUB_BINS` (128) equal bins, so a bin is at most 1/128 (0.78 %) wide
 //! relative to its lower edge; a percentile reads the middle of the bin that
 //! holds the wanted sample, which is within 0.4 % of the real value. A sample
-//! below 1 µs counts in the first bin and one above 100 s in the last.
+//! below 1 µs counts in the first bin. One above 100 s is counted apart as
+//! well: a percentile that falls among those samples has no value.
 
 /// Bins per power of two.
 const SUB_BINS: usize = 128;
@@ -26,6 +27,8 @@ const BINS: usize = (MAX_EXP - MIN_EXP + 1) as usize * SUB_BINS;
 pub struct Histogram {
     bins: Vec<u64>,
     count: u64,
+    /// Samples above `MAX_NANOS`.
+    over_max: u64,
 }
 
 /// Bin of a sample (clamped into the covered range).
@@ -52,6 +55,7 @@ impl Histogram {
         Histogram {
             bins: vec![0; BINS],
             count: 0,
+            over_max: 0,
         }
     }
 
@@ -59,6 +63,7 @@ impl Histogram {
     pub fn record(&mut self, nanos: u64) {
         self.bins[bin_of(nanos)] += 1;
         self.count += 1;
+        self.over_max += u64::from(nanos > MAX_NANOS);
     }
 
     /// Adds every sample of `other`; the result is the histogram of both
@@ -68,6 +73,7 @@ impl Histogram {
             *mine += *theirs;
         }
         self.count += other.count;
+        self.over_max += other.over_max;
     }
 
     /// The value below which `p` percent of the samples lie, for `p` in
@@ -92,6 +98,20 @@ impl Histogram {
         mid_of(BINS - 1)
     }
 
+    /// Samples above 100 s.
+    pub fn over_max(&self) -> u64 {
+        self.over_max
+    }
+
+    /// [`Histogram::percentile`], or `None` when the wanted sample is above
+    /// 100 s and therefore unknown.
+    pub fn known_percentile(&self, p: f64) -> Option<u64> {
+        let value = self.percentile(p);
+        let known = self.count - self.over_max;
+        let wanted = (p.min(100.0) / 100.0 * self.count as f64).ceil() as u64;
+        (self.over_max == 0 || wanted <= known).then_some(value)
+    }
+
     /// Number of samples recorded.
     pub fn count(&self) -> u64 {
         self.count
@@ -107,6 +127,22 @@ impl Default for Histogram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_percentile_above_the_range_is_unknown_and_counted() {
+        let mut h = Histogram::new();
+        for _ in 0..98 {
+            h.record(2_000);
+        }
+        h.record(MAX_NANOS + 1);
+        let mut other = Histogram::new();
+        other.record(u64::MAX);
+        h.merge(&other);
+        assert_eq!(h.over_max(), 2);
+        assert!(h.known_percentile(50.0).is_some());
+        assert!(h.known_percentile(98.0).is_some());
+        assert_eq!(h.known_percentile(99.0), None);
+    }
 
     /// Deterministic generator (splitmix64).
     struct Rng(u64);
