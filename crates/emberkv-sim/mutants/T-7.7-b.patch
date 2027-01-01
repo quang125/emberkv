@@ -1,0 +1,20 @@
+# scenario: ckpt
+# seeds: 100
+# expect: INV-19
+diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recover.rs
+index da14798..22c5d80 100644
+--- a/crates/emberkv-core/src/recover.rs
++++ b/crates/emberkv-core/src/recover.rs
+@@ -442,7 +442,11 @@ impl Shard {
+                         && a.d0_first_seg == b.d0_first_seg
+                 });
+                 match pick_superblock(a, b) {
+-                    Some(sb) => self.start_replay(sb, both_copies_valid, now, out),
++                    Some(mut sb) => {
++                        // Puts the next superblock over the copy just taken.
++                        sb.sb_seq += u64::from(!both_copies_valid);
++                        self.start_replay(sb, both_copies_valid, now, out)
++                    }
+                     None => self.fail("neither superblock is valid", out),
+                 }
+             }
