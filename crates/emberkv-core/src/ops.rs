@@ -436,7 +436,7 @@ impl Shard {
                 return reply(req.conn, req_id, Response::ErrFull, out);
             }
             let id = self.ops.insert(Pending::Queued(req));
-            self.wait.queue(lock, [(id, is_write)]);
+            self.wait.queue(lock, id, is_write);
         } else if self.locks.is_held(lock) {
             let id = self.ops.insert(Pending::Queued(req));
             self.locks.enqueue(lock, id);
@@ -1498,6 +1498,9 @@ impl Shard {
             return;
         }
         self.install.mark_installed(write.lsn);
+        if write.is_delete && old.is_some() {
+            self.wait.reset_progress();
+        }
         reply(write.conn, write.req_id, Response::Ok, out);
         let checked = Checked {
             h: key_hash_of(self.cfg.hash_seed, Class::Durable, &write.key),
@@ -1528,9 +1531,6 @@ impl Shard {
         }
         if let Some((addr, _)) = new {
             self.raise_live(addr.seg());
-        }
-        if probe.class == Class::Durable && old.is_some() {
-            self.wait.reset_progress();
         }
         Ok(())
     }
@@ -1644,15 +1644,20 @@ impl Shard {
     ) {
         loop {
             if self.wait.has(lock) {
-                let ops = &self.ops;
-                let items = waiting.into_iter().map(|id| {
-                    let is_write = matches!(
-                        ops.get(id),
-                        Some(Pending::Queued(req)) if is_durable_write(&req.op)
-                    );
-                    (id, is_write)
-                });
-                return self.wait.queue(lock, items);
+                for id in waiting {
+                    let Some(Pending::Queued(req)) = self.ops.get(id) else {
+                        continue;
+                    };
+                    let is_write = is_durable_write(&req.op);
+                    if is_write && self.wait.is_full() {
+                        self.stats.full_ssd += 1;
+                        reply(req.conn, req.req_id, Response::ErrFull, out);
+                        self.ops.remove(id);
+                    } else {
+                        self.wait.queue(lock, id, is_write);
+                    }
+                }
+                return;
             }
             if self.locks.is_held(lock) {
                 if !waiting.is_empty() {
