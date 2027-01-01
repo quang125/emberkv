@@ -1,6 +1,6 @@
 # scenario: ckpt
 # seeds: 1000
-# expect: INV-20, INV-4
+# expect: INV-19, INV-20, INV-4
 diff --git a/crates/emberkv-core/src/recover.rs b/crates/emberkv-core/src/recover.rs
 index 8027e0c..99c011c 100644
 --- a/crates/emberkv-core/src/recover.rs
