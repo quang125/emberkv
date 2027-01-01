@@ -330,3 +330,13 @@ D-1 to D-19 were settled when the initial documentation package was written (202
 - **Choice:** B. `recover_ckpt_us`, `recover_replay_us` and `recover_total_us`, after `recover_verify_reads`, in microseconds of `mono_ns`. The core gets the time from events, so it stays deterministic.
 - **Cost:** Three more counters.
 - **Affects:** `architecture.md` section 19; `stages/stage-6.md` T-6.3, T-6.6.
+
+## D-37: Zipf ranks are scrambled over the keys
+
+Date: 2027-01-01. Decided by the coordinator, for the human to confirm.
+
+In `mix` and in YCSB A, B, C and F the load generator used rank k of the Zipf distribution as key number k, so the hottest keys had neighbouring numbers and had been loaded next to each other, in the same segments. Real workloads and YCSB itself do not have that. The rank now goes through a fixed bijection (a small Feistel network with cycle walking) that gives every rank exactly one key number. The distribution of the accesses does not change, only which keys are hot.
+
+Workload D keeps its ranks, because there "hot" means "written last".
+
+Consequence: results with a Zipf load that were measured before this change cannot be compared with later ones and have to be measured again.
