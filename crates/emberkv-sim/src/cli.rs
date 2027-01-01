@@ -1239,6 +1239,10 @@ impl<M: Machine> Machine for PanicGuard<M> {
         self.live().is_some_and(|m| m.skew_rec_live(draw))
     }
 
+    fn mirrors_superblock(&self) -> bool {
+        self.inner.as_ref().is_some_and(M::mirrors_superblock)
+    }
+
     fn phase(&self) -> Phase {
         let Some(m) = self.inner.as_ref().filter(|_| !self.dead.get()) else {
             return Phase::Stopped;

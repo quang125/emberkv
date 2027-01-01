@@ -1474,7 +1474,8 @@ impl<M: Machine> Runner<M> {
             return;
         }
         let lost = self.sb_rng.below(2) as usize;
-        if copies[1 - lost].is_none() {
+        // A copy that is already unreadable or torn cannot be lost once more.
+        if copies.iter().any(Option::is_none) {
             return;
         }
         if self.sb_rng.chance(1, 2) {
@@ -1531,8 +1532,13 @@ impl<M: Machine> Runner<M> {
                 }
                 // The newest superblock is durable before the machine is `Ready`.
                 if self.sb_armed {
-                    if let Err(detail) = superblock_ready_problem(&self.disk) {
+                    if let Err(detail) = superblock_ready_problem(&self.disk, self.sb_unreadable) {
                         return Err(self.fail(INV_19, detail));
+                    }
+                    if self.machine.as_ref().is_some_and(M::mirrors_superblock) {
+                        if let Err(detail) = superblock_mirror_problem(&self.disk) {
+                            return Err(self.fail(INV_19, detail));
+                        }
                     }
                 }
                 if !reopen {
@@ -1655,7 +1661,7 @@ impl<M: Machine> Runner<M> {
                 return Err(self.failure(v));
             }
         }
-        if let Err(detail) = superblock_problem(&self.disk, self.sb_armed) {
+        if let Err(detail) = superblock_problem(&self.disk, self.sb_armed, self.sb_unreadable) {
             return Err(self.fail(INV_19, detail));
         }
         if matches!(kind, CrashKind::Straddle | CrashKind::Double)
@@ -2031,7 +2037,7 @@ impl<M: Machine> Runner<M> {
                 return Err(self.failure(v));
             }
         }
-        if let Err(detail) = superblock_problem(&self.disk, self.sb_armed) {
+        if let Err(detail) = superblock_problem(&self.disk, self.sb_armed, self.sb_unreadable) {
             return Err(self.fail(INV_19, detail));
         }
         self.stats.shutdowns += 1;
@@ -2259,16 +2265,23 @@ impl<M: Machine> Runner<M> {
     /// of 0 draws nothing. The same range read again has no such block (D-30).
     /// Nothing is kept or drawn in a scenario without read faults.
     fn read_fate(&mut self, offset: u64, len: u32) -> ReadFault {
+        // The unreadable copy fails in every scenario, whatever the read chances are.
+        let lost = self.sb_unreadable.is_some_and(|i| {
+            offset < SB_COPIES[i] + SB_SIZE && SB_COPIES[i] < offset + u64::from(len)
+        });
         if !self.sc.injects_read_faults() {
-            return ReadFault::None;
+            return if lost {
+                ReadFault::Err
+            } else {
+                ReadFault::None
+            };
         }
         let block = u64::from(BLOCK);
         let blocks = offset / block..(offset + u64::from(len)).div_ceil(block);
         let fresh = blocks.clone().any(|b| !self.read_blocks.contains(&b));
         self.read_blocks.extend(blocks);
         let mut fault = ReadFault::None;
-        let lost = self.sb_unreadable.map(|i| SB_COPIES[i]);
-        if lost == Some(offset) {
+        if lost {
             fault = ReadFault::Err;
         } else if fresh {
             if self.sc.read_err.num > 0 && self.sc.read_err.hit(&mut self.read_rng) {
@@ -2674,7 +2687,9 @@ impl<M: Machine> Runner<M> {
                 self.sw.on_sync_done(io);
                 self.syncs_in_flight = self.syncs_in_flight.saturating_sub(1);
                 // After every `SyncDone` a valid superblock is durable (INV-19).
-                if let Err(detail) = superblock_problem(&self.disk, self.sb_armed) {
+                if let Err(detail) =
+                    superblock_problem(&self.disk, self.sb_armed, self.sb_unreadable)
+                {
                     return Err(self.fail(INV_19, detail));
                 }
                 match self.ck.on_sync_done(io) {
@@ -2811,18 +2826,24 @@ impl<M: Machine> Runner<M> {
                         let detail = format!("IO: write {io:?} at {offset} {read}");
                         return Err(self.fail(IO, detail));
                     }
-                    // Writing the lost copy anew loses nothing, whatever it held.
-                    let repairs = self.sb_unreadable.is_some_and(|i| SB_COPIES[i] == offset);
-                    if repairs {
-                        self.sb_unreadable = None;
-                    }
-                    if self.sb_armed && !repairs {
-                        if let Err(detail) =
-                            superblock_write_problem(&self.disk, offset, bytes.len())
-                        {
+                    if self.sb_armed {
+                        if let Err(detail) = superblock_write_problem(
+                            &self.disk,
+                            offset,
+                            bytes.len(),
+                            self.sb_unreadable,
+                        ) {
                             let detail = format!("write {io:?} at {offset}: {detail}");
                             return Err(self.fail(INV_19, detail));
                         }
+                    }
+                    // A whole copy written anew can be read again.
+                    let end = offset + bytes.len() as u64;
+                    if self
+                        .sb_unreadable
+                        .is_some_and(|i| offset <= SB_COPIES[i] && SB_COPIES[i] + SB_SIZE <= end)
+                    {
+                        self.sb_unreadable = None;
                     }
                     let token = match self.disk.submit_write(offset, bytes) {
                         Ok(token) => token,
@@ -3026,15 +3047,21 @@ impl<M: Machine> Runner<M> {
 /// `None` when at least one of the two superblocks is valid and durable, or the
 /// check has not begun (`armed` is false: `format` has not made them durable yet);
 /// otherwise what the two copies look like. A copy counts when its 4096 bytes are
-/// all durable and it decodes (`docs/sim.md` section 3).
-fn superblock_problem(disk: &SimDisk, armed: bool) -> Result<(), String> {
+/// all durable and it decodes (`docs/sim.md` section 3), and it is not `unreadable`.
+fn superblock_problem(
+    disk: &SimDisk,
+    armed: bool,
+    unreadable: Option<usize>,
+) -> Result<(), String> {
     if !armed {
         return Ok(());
     }
     let mut seen = Vec::new();
     for (i, &at) in SB_COPIES.iter().enumerate() {
         let len = SB_SIZE as usize;
-        let state = if !disk.is_stable(at, len) {
+        let state = if unreadable == Some(i) {
+            "unreadable".to_string()
+        } else if !disk.is_stable(at, len) {
             "not durable".to_string()
         } else {
             match decode_superblock(&disk.read_at(at, len)) {
@@ -3206,8 +3233,14 @@ fn d0_has_replay_record(disk: &SimDisk, sb: &Superblock, store_id: u64, tail: Re
 /// section 8.1 (INV-19, `docs/sim.md` section 3): a write that touches one copy needs the
 /// other to be durable, valid, and not older than the copy it overwrites, so that the
 /// durable valid copy with the highest `sb_seq` survives it. A write that touches both
-/// copies leaves none.
-fn superblock_write_problem(disk: &SimDisk, offset: u64, len: usize) -> Result<(), String> {
+/// copies leaves none. An `unreadable` copy does not count as valid: a write over it alone
+/// is not compared with its `sb_seq`, and the other copy must not be written.
+fn superblock_write_problem(
+    disk: &SimDisk,
+    offset: u64,
+    len: usize,
+    unreadable: Option<usize>,
+) -> Result<(), String> {
     let end = offset.saturating_add(len as u64);
     let hit: Vec<usize> = (0..SB_COPIES.len())
         .filter(|&i| offset < SB_COPIES[i] + SB_SIZE && SB_COPIES[i] < end)
@@ -3218,6 +3251,13 @@ fn superblock_write_problem(disk: &SimDisk, offset: u64, len: usize) -> Result<(
         _ => return Err("it touches both superblock copies at once".to_string()),
     };
     let other = 1 - target;
+    if unreadable == Some(other) {
+        return Err(format!(
+            "it touches superblock copy {} while copy {} is unreadable",
+            target + 1,
+            other + 1
+        ));
+    }
     let kept = durable_copy(disk, other).map_err(|why| {
         format!(
             "it touches superblock copy {} while copy {} is {why}",
@@ -3225,6 +3265,9 @@ fn superblock_write_problem(disk: &SimDisk, offset: u64, len: usize) -> Result<(
             other + 1
         )
     })?;
+    if unreadable == Some(target) {
+        return Ok(());
+    }
     if let Ok(old) = durable_copy(disk, target) {
         if old.sb_seq > kept.sb_seq {
             return Err(format!(
@@ -3241,8 +3284,15 @@ fn superblock_write_problem(disk: &SimDisk, offset: u64, len: usize) -> Result<(
 
 /// `Ok` unless the machine is `Ready` while the copy with the highest `sb_seq` on the
 /// disk, as a read would return it, is not durable (INV-19, `docs/sim.md` section 3).
-/// A disk with no readable copy is not judged here.
-fn superblock_ready_problem(disk: &SimDisk) -> Result<(), String> {
+/// A disk with no readable copy is not judged here. An `unreadable` copy that the machine
+/// has not written again by then is a breach too.
+fn superblock_ready_problem(disk: &SimDisk, unreadable: Option<usize>) -> Result<(), String> {
+    if let Some(i) = unreadable {
+        return Err(format!(
+            "the machine is Ready but it has not repaired superblock copy {}, which is unreadable",
+            i + 1
+        ));
+    }
     let len = SB_SIZE as usize;
     let seen: Vec<(usize, u64)> = (0..SB_COPIES.len())
         .filter_map(|i| {
@@ -3260,6 +3310,30 @@ fn superblock_ready_problem(disk: &SimDisk) -> Result<(), String> {
                 i + 1
             ));
         }
+    }
+    Ok(())
+}
+
+/// For a machine that mirrors its superblock (D-38): `Ok` only when, as it becomes `Ready`
+/// after an opening, both copies are durable and valid, name one epoch and one checkpoint,
+/// and say that the store is not clean.
+fn superblock_mirror_problem(disk: &SimDisk) -> Result<(), String> {
+    let copy = |i: usize| {
+        durable_copy(disk, i).map_err(|why| {
+            format!(
+                "the machine is Ready but superblock copy {} is {why}",
+                i + 1
+            )
+        })
+    };
+    let (a, b) = (copy(0)?, copy(1)?);
+    let state = |sb: &Superblock| (sb.epoch, sb.ckpt_first_seg, sb.ckpt_lsn, sb.clean);
+    if state(&a) != state(&b) || a.clean {
+        return Err(format!(
+            "the machine is Ready but the superblock copies are (epoch, checkpoint, ckpt_lsn, clean) {:?} and {:?}",
+            state(&a),
+            state(&b)
+        ));
     }
     Ok(())
 }
@@ -5026,14 +5100,14 @@ mod superblock_tests {
         }
         let token = disk.submit_sync();
         disk.complete_sync(token);
-        assert_eq!(superblock_problem(&disk, true), Ok(()));
+        assert_eq!(superblock_problem(&disk, true, None), Ok(()));
         // Copy A is being overwritten: copy B counts.
         disk.submit_write(0, &sb_bytes(3)).expect("inside");
-        assert_eq!(superblock_problem(&disk, true), Ok(()));
+        assert_eq!(superblock_problem(&disk, true, None), Ok(()));
         // Copy B too: none is durable.
         disk.submit_write(COPY_B, &sb_bytes(4)).expect("inside");
-        assert!(superblock_problem(&disk, true).is_err());
-        assert_eq!(superblock_problem(&disk, false), Ok(()));
+        assert!(superblock_problem(&disk, true, None).is_err());
+        assert_eq!(superblock_problem(&disk, false, None), Ok(()));
     }
 
     // Legal: a crash in the middle of a superblock write, whatever its fate.
@@ -5051,27 +5125,86 @@ mod superblock_tests {
             let token = disk.submit_sync();
             disk.complete_sync(token);
             // Number 3 goes to copy A: allowed, copy B is durable and the newest.
-            assert_eq!(superblock_write_problem(&disk, 0, 4096), Ok(()));
+            assert_eq!(superblock_write_problem(&disk, 0, 4096, None), Ok(()));
             let token = disk.submit_write(0, &sb_bytes(3)).expect("inside the file");
             disk.complete_write(token);
-            assert!(superblock_ready_problem(&disk).is_err());
+            assert!(superblock_ready_problem(&disk, None).is_err());
             let profile = CrashProfile {
                 lose_pct,
                 torn_pct,
                 holes_pct,
             };
             disk.crash(&mut Rng::new(seed as u64), &profile);
-            assert_eq!(superblock_ready_problem(&disk), Ok(()), "{profile:?}");
+            assert_eq!(superblock_ready_problem(&disk, None), Ok(()), "{profile:?}");
             // The reopened machine takes the newest valid copy and writes the next number.
             let best = pick_superblock(&disk.read(0, 4096), &disk.read(COPY_B, 4096))
                 .expect("a valid copy");
             let next = superblock_offset(best.sb_seq + 1);
             assert_eq!(
-                superblock_write_problem(&disk, next, 4096),
+                superblock_write_problem(&disk, next, 4096, None),
                 Ok(()),
                 "{profile:?}"
             );
         }
+    }
+
+    /// A disk with superblock number 5 in copy A and 6 in copy B, both durable.
+    fn two_copies() -> SimDisk {
+        let mut disk = SimDisk::new(SEG_BASE);
+        for (at, seq) in [(0, 5), (COPY_B, 6)] {
+            let token = disk
+                .submit_write(at, &sb_bytes(seq))
+                .expect("inside the file");
+            disk.complete_write(token);
+        }
+        let token = disk.submit_sync();
+        disk.complete_sync(token);
+        disk
+    }
+
+    // The lost copy is injected also in a scenario with no other read fault, and for
+    // every read that covers a byte of it.
+    #[test]
+    fn the_unreadable_copy_fails_without_other_read_faults() {
+        let mut r = toy_runner(&sc(), SEED);
+        assert!(!r.sc.injects_read_faults());
+        r.sb_unreadable = Some(1);
+        assert_eq!(r.read_fate(COPY_B, 4096), ReadFault::Err);
+        assert_eq!(r.read_fate(0, 8192), ReadFault::Err);
+        assert_eq!(r.read_fate(0, 4096), ReadFault::None);
+    }
+
+    // Only the comparison with the unreadable copy's number is dropped for its repair.
+    #[test]
+    fn a_repair_keeps_the_rest_of_the_write_check() {
+        let mut disk = two_copies();
+        let lost = Some(1);
+        assert_eq!(superblock_write_problem(&disk, COPY_B, 4096, lost), Ok(()));
+        assert!(superblock_write_problem(&disk, COPY_B, 4096, None).is_err());
+        assert!(superblock_write_problem(&disk, 0, 8192, Some(0)).is_err());
+        // The other copy is not durable.
+        disk.submit_write(0, &sb_bytes(7)).expect("inside the file");
+        assert!(superblock_write_problem(&disk, COPY_B, 4096, lost).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_copy_does_not_count_as_valid() {
+        let mut disk = two_copies();
+        // Over the only readable copy, which is older than the unreadable one.
+        assert_eq!(superblock_write_problem(&disk, 0, 4096, None), Ok(()));
+        assert!(superblock_write_problem(&disk, 0, 4096, Some(1)).is_err());
+        assert!(superblock_ready_problem(&disk, Some(1)).is_err());
+        disk.submit_write(0, &sb_bytes(7)).expect("inside the file");
+        assert_eq!(superblock_problem(&disk, true, None), Ok(()));
+        assert!(superblock_problem(&disk, true, Some(1)).is_err());
+    }
+
+    #[test]
+    fn a_mirrored_store_is_ready_with_two_agreeing_copies() {
+        let mut disk = two_copies();
+        assert_eq!(superblock_mirror_problem(&disk), Ok(()));
+        disk.poke(COPY_B + 100, &[0xFF; 8]);
+        assert!(superblock_mirror_problem(&disk).is_err());
     }
 }
 

@@ -490,6 +490,10 @@ impl Machine for Shard {
         check_cleaner::clean_view(self)
     }
 
+    fn mirrors_superblock(&self) -> bool {
+        true
+    }
+
     fn skew_rec_live(&mut self, draw: u64) -> bool {
         check_cleaner::skew_rec_live(self, draw)
     }

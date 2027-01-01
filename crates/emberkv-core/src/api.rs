@@ -529,6 +529,11 @@ pub trait Machine {
     }
     /// Current lifecycle stage.
     fn phase(&self) -> Phase;
+    /// Whether both superblock copies carry the state of the opening once the
+    /// machine is `Ready` (D-38): a simulator then checks the two.
+    fn mirrors_superblock(&self) -> bool {
+        false
+    }
     /// What a simulator watches of the cleaner to aim its crashes at the steps
     /// of the sweep (`docs/sim.md` section 4): the segments swept and not yet
     /// returned, and the bytes appended to D1 and D2. Changes nothing.
