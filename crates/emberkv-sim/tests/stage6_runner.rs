@@ -818,7 +818,8 @@ fn no_older_scenario_has_ckpt_modes() {
 /// And after T-7.1, which adds two lines to STATS and changes nothing else, and after
 /// T-7.3, which adds five. T-7.4 enables space-triggered checkpoints in the
 /// 24-segment store of `durable-basic` seed 1. T-7.7 (D-38) writes every superblock twice,
-/// which changes the run of every seed of a store with a file.
+/// which changes the run of every seed of a store with a file. BUG-5 changes seed 1 of
+/// `durable-basic`, the store that sweeps (see `stage4_runner.rs`).
 const GOLDEN: [(&str, u64, u32); 21] = [
     ("toy", 0, 0xdbab_b10c),
     ("toy", 1, 0x928d_8397),
@@ -827,7 +828,7 @@ const GOLDEN: [(&str, u64, u32); 21] = [
     ("cache-ram", 1, 0x2a61_260c),
     ("cache-ram", 2, 0x2097_04ff),
     ("durable-basic", 0, 0x71a0_4f66),
-    ("durable-basic", 1, 0x5158_6b71),
+    ("durable-basic", 1, 0x654a_7a12),
     ("durable-basic", 2, 0x4b24_c35c),
     ("cold-read", 0, 0x7ff1_5b47),
     ("cold-read", 1, 0x8367_0439),
@@ -873,7 +874,7 @@ fn the_older_scenarios_match_their_recorded_digests_and_checkpoint_counts() {
                 read_faults_ready: st.read_faults_ready,
                 read_slows: st.read_slows,
                 checkpoints: match (name, seed) {
-                    ("durable-basic", 1) => 42,
+                    ("durable-basic", 1) => 43,
                     _ => 0,
                 },
                 ..RunStats::default()
