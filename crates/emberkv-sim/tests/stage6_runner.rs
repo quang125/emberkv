@@ -798,7 +798,11 @@ fn nothing_is_counted_while_opening() {
 
 #[test]
 fn no_older_scenario_has_ckpt_modes() {
-    for name in scenario_names().into_iter().filter(|&name| name != "ckpt") {
+    // `ckpt`, `cleaner` and `all` have them.
+    for name in scenario_names()
+        .into_iter()
+        .filter(|n| !["ckpt", "cleaner", "all"].contains(n))
+    {
         let sc = scenario(name).expect("listed");
         assert_eq!(sc.ckpt, None, "{name}");
         // A seed of such a scenario is the scenario.

@@ -529,6 +529,18 @@ pub trait Machine {
     }
     /// Current lifecycle stage.
     fn phase(&self) -> Phase;
+    /// What a simulator watches of the cleaner to aim its crashes at the steps
+    /// of the sweep (`docs/sim.md` section 4): the segments swept and not yet
+    /// returned, and the bytes appended to D1 and D2. Changes nothing.
+    fn clean_view(&self) -> (u32, u64) {
+        (0, 0)
+    }
+    /// Fault injection of a simulator: makes the `rec_live` estimate of one
+    /// durable segment, chosen by `draw`, wrong. The store must stay correct.
+    /// False when nothing was changed.
+    fn skew_rec_live(&mut self, _draw: u64) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

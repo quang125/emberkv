@@ -37,10 +37,6 @@ pub(crate) struct CopyStreams {
     unsynced: BTreeSet<SegId>,
     /// What the `Sync` in flight confirms: segments, each with its `flushed`.
     syncing: Vec<(SegId, u32)>,
-    /// For every record moved to a copy that no sync has confirmed: the address
-    /// of the copy, and of the synced record it was copied from. The INV-18 check
-    /// verifies the latter on the disk.
-    pub(crate) sources: BTreeMap<u64, Addr>,
 }
 
 /// What step 1 of a checkpoint waits for.
@@ -153,21 +149,6 @@ impl Shard {
                 meta.durable = flushed;
             }
         }
-        let segs = &self.segs;
-        self.copies.sources.retain(|&copy, _| {
-            let synced = Addr::from_raw(copy).and_then(|a| {
-                let meta = segs.meta(a.seg())?;
-                Some(a.offset() < meta.durable)
-            });
-            synced == Some(false)
-        });
-    }
-
-    /// The record at `old` now lives on as the copy at `new`. A copy of a copy
-    /// that is not synced keeps the source of the first one.
-    pub(crate) fn note_copy(&mut self, old: Addr, new: Addr) {
-        let source = self.copies.sources.get(&old.raw()).copied().unwrap_or(old);
-        self.copies.sources.insert(new.raw(), source);
     }
 
     /// True while a `Write` of `seg`, or a `Sync` that covers it, is in flight.

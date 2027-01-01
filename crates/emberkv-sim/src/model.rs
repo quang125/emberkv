@@ -1665,6 +1665,35 @@ mod tests {
         assert_eq!(inv(s.get(Durable, K1, val(1))), "INV-6");
     }
 
+    // T-7.5: a durable command refused with ERR_FULL changes nothing, before a
+    // crash and after it. The older value stays; the refused one never shows.
+    #[test]
+    fn a_refused_durable_command_changes_nothing() {
+        for refused in [put_op(Durable, K1, 2, 0), del_op(Durable, K1)] {
+            let shows_change = match &refused {
+                Op::Put { .. } => (val(2), "INV-6", "INV-6"),
+                _ => (Response::NotFound, "INV-3", "INV-1"),
+            };
+            let (changed, live, after) = shows_change;
+            let setup = || {
+                let mut s = Sim::new();
+                let p = s.send(put_op(Durable, K1, 1, 0));
+                assert_eq!(s.reply(p, Response::Ok), Ok(()));
+                let r = s.send(refused.clone());
+                assert_eq!(s.reply(r, Response::ErrFull), Ok(()));
+                s
+            };
+            assert_eq!(setup().get(Durable, K1, val(1)), Ok(()));
+            assert_eq!(inv(setup().get(Durable, K1, changed.clone())), live);
+            let mut s = setup();
+            s.m.on_crash();
+            assert_eq!(s.observe(Durable, K1, val(1)), Ok(()));
+            let mut s = setup();
+            s.m.on_crash();
+            assert_eq!(inv(s.observe(Durable, K1, changed)), after);
+        }
+    }
+
     // 16. ERR_FULL for PUT and for durable DELETE: fine. For GET or cache DELETE: INV-23.
     #[test]
     fn err_full_by_command() {

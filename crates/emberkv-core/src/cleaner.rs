@@ -783,7 +783,6 @@ impl Shard {
             // The slot stays on the hot copy, whose `home` moves.
             let moved = self.segs.set_home(slot_addr, new);
             debug_assert!(moved, "a hot copy is in a mutable image");
-            self.note_copy(addr, new);
             self.lower_live(seg);
             self.raise_live(new.seg());
         } else {
@@ -797,7 +796,6 @@ impl Shard {
     pub(crate) fn move_to_copy(&mut self, probe: Probe, old: Addr, new: Addr, total_len: u32) {
         let span = span_of(new.offset(), total_len);
         if self.index.replace(probe, old, new, span) {
-            self.note_copy(old, new);
             self.lower_live(old.seg());
             self.raise_live(new.seg());
         }
@@ -1807,7 +1805,6 @@ mod shard_tests {
             sweep(&mut rig, d1);
             assert_eq!(stream(&rig, seg_of(&rig, "a")), Stream::D2);
             checkpoint(&mut rig);
-            assert!(rig.shard.copies.sources.is_empty());
 
             let d2 = close(&mut rig, 1);
             rig.settle();

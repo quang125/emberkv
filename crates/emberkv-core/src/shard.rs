@@ -13,6 +13,7 @@ use emberkv_buf::AlignedBuf;
 
 use crate::api::{Action, DiskView, Event, IoError, IoId, Machine, Phase, Response, ShardConfig};
 use crate::check;
+use crate::check_cleaner;
 use crate::ckpt::Checkpointer;
 use crate::cleaner::Cleaner;
 use crate::commit::{D0Log, InstallMark};
@@ -483,6 +484,14 @@ impl Machine for Shard {
 
     fn phase(&self) -> Phase {
         Shard::phase(self)
+    }
+
+    fn clean_view(&self) -> (u32, u64) {
+        check_cleaner::clean_view(self)
+    }
+
+    fn skew_rec_live(&mut self, draw: u64) -> bool {
+        check_cleaner::skew_rec_live(self, draw)
     }
 }
 

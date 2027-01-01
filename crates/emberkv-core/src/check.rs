@@ -22,8 +22,11 @@
 //! - INV-17: every record up to `durable_lsn`, and no less than what `durable`
 //!   says of each segment, is synced; every record past it has a durable write
 //!   still waiting for its reply;
-//! - INV-18: a durable slot is backed by a synced original on disk; what counts as
-//!   durable of a D1 or D2 segment is synced;
+//! - INV-12: no slot and no `home` points into a `PendingFree` segment, which
+//!   was old enough to be swept (`check_cleaner.rs`); the durable totals match;
+//! - INV-18: the record a durable slot leads to has a synced copy in a segment
+//!   not reused (`check_cleaner.rs`); what counts as durable of a D1 or D2
+//!   segment is synced;
 //! - INV-24: slots remembered by pending operations still belong to their
 //!   key lock.
 //!
@@ -34,6 +37,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::api::{DiskView, Phase};
+use crate::check_cleaner::{self, Originals};
 use crate::commit::D0Log;
 use crate::consts::{
     BLOCK, KEY_MAX, KEY_MIN, NONE_U32, REC_ALIGN, REC_HDR, SB_SIZE, SEG_HDR, SEG_SIZE, VAL_MAX,
@@ -146,6 +150,7 @@ fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String>
     }
     check_slots(shard, disk, depth)?;
     check_ram_places(shard)?;
+    check_cleaner::check_pending_free(shard)?;
     check_durable_totals(shard)
 }
 
@@ -886,7 +891,9 @@ fn check_slots(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), S
     let mut keys: BTreeSet<(u8, Cow<[u8]>)> = BTreeSet::new();
     // Slots per SSD segment, indexed by segment id (a RAM-only id is out of range).
     let mut live = vec![0u32; shard.segs.ssd_segs() as usize];
+    let mut originals = Originals::default();
     for (bucket, slot) in slots {
+        check_cleaner::check_reference(shard, slot.addr(), || describe(bucket, slot))?;
         let found = check_slot(shard, disk, depth, bucket, slot)?;
         if let Some(n) = live.get_mut(slot.addr().seg().0 as usize) {
             *n += 1;
@@ -900,9 +907,13 @@ fn check_slots(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), S
             ));
         }
         if found.class == Class::Durable {
-            check_durable_slot(shard, disk, depth, bucket, slot, &found)?;
+            if let Some(home) = found.home {
+                check_cleaner::check_reference(shard, home, || describe(bucket, slot))?;
+            }
+            check_durable_slot(shard, disk, depth, (bucket, slot), &found, &mut originals)?;
         }
     }
+    originals.find(shard, disk)?;
     check_cache_rec_live(shard, &live)
 }
 
@@ -931,15 +942,17 @@ fn check_cache_rec_live(shard: &Shard, live: &[u32]) -> Result<(), String> {
     Ok(())
 }
 
-/// INV-9 and INV-18: locate the original of a durable slot and check its SSD
-/// bytes and sync status.
+/// INV-9 and INV-18: locate the original of a durable slot, check it, and note
+/// it in `originals` when it is not synced there. A home that its segment still
+/// holds in RAM is checked there for INV-9: a copy the cleaner just made need
+/// not be on the disk yet.
 fn check_durable_slot(
     shard: &Shard,
     disk: &dyn DiskView,
     depth: Depth,
-    bucket: u32,
-    slot: Slot,
+    (bucket, slot): (u32, Slot),
     found: &Found<'_>,
+    originals: &mut Originals,
 ) -> Result<(), String> {
     let inv9 = |why: &str| format!("INV-9: {}: {why}", describe(bucket, slot));
     let inv18 = |why: &str| format!("INV-18: {}: {why}", describe(bucket, slot));
@@ -965,62 +978,45 @@ fn check_durable_slot(
         }
         (slot.addr(), found.total_len)
     };
-    // A copy of the cleaner that no sync has confirmed, written or not: the
-    // fsynced copy that INV-18 asks for is then the record it was copied from,
-    // which is checked in its place.
-    let at = unsynced_source(shard, addr).unwrap_or(addr);
-    let offset = ssd_offset(at.seg(), at.offset());
-    if !disk.is_stable(offset, total_len as usize) {
-        return Err(inv18("its record is not synced"));
-    }
+    let offset = ssd_offset(addr.seg(), addr.offset());
 
-    let same = |on_disk: Found| {
-        on_disk.home.is_none()
-            && (on_disk.class, &on_disk.key, on_disk.lsn, on_disk.total_len)
+    let same = |other: Found| {
+        other.home.is_none()
+            && (other.class, &other.key, other.lsn, other.total_len)
                 == (found.class, &found.key, found.lsn, total_len)
     };
-    let matches = match depth {
+    let holds = |bytes: &[u8]| match depth {
         Depth::Full => {
-            let bytes = disk.read_at(offset, total_len as usize);
-            decode(&bytes, total_len, shard.segs.record_crc())
-                .is_ok_and(|rec| same(Found::of(&rec)))
+            decode(bytes, total_len, shard.segs.record_crc()).is_ok_and(|rec| same(Found::of(&rec)))
         }
-        Depth::Quick => {
-            let head = REC_HDR as usize + HOME_LEN + found.key.len();
-            let bytes = disk.read_at(offset, head.min(total_len as usize));
-            head_fields(&bytes).is_ok_and(same)
-        }
+        Depth::Quick => head_fields(bytes).is_ok_and(same),
     };
-    if !matches {
-        let why = format!(
-            "the disk does not hold the record of LSN {} there",
-            found.lsn
-        );
-        return Err(if found.home.is_some() {
-            inv9(&why)
-        } else {
-            inv18(&why)
-        });
+    let len = match depth {
+        Depth::Full => total_len as usize,
+        Depth::Quick => (REC_HDR as usize + HOME_LEN + found.key.len()).min(total_len as usize),
+    };
+    let on_disk = holds(&disk.read_at(offset, len));
+    if found.home.is_some() {
+        let start = addr.offset() as usize;
+        let image = shard.segs.meta(addr.seg()).and_then(|m| m.image.as_ref());
+        let original = match image {
+            Some(image) => image
+                .bytes()
+                .get(start..start + total_len as usize)
+                .is_some_and(holds),
+            None => on_disk,
+        };
+        if !original {
+            return Err(inv9(&format!(
+                "its home does not hold the record of LSN {}",
+                found.lsn
+            )));
+        }
+    }
+    if !(on_disk && disk.is_stable(offset, total_len as usize)) {
+        originals.want(found.lsn, &found.key, describe(bucket, slot));
     }
     Ok(())
-}
-
-/// The record that the unsynced D1 or D2 record at `addr` was copied from, when
-/// it lies in a durable segment in use. Whether that segment still holds it, and
-/// synced, the caller reads from the disk.
-fn unsynced_source(shard: &Shard, addr: Addr) -> Option<Addr> {
-    let meta = shard.segs.meta(addr.seg())?;
-    if !matches!(meta.stream, Stream::D1 | Stream::D2) || addr.offset() < meta.durable {
-        return None;
-    }
-    let source = *shard.copies.sources.get(&addr.raw())?;
-    let of = shard.segs.meta(source.seg())?;
-    let held = matches!(of.stream, Stream::D0 | Stream::D1 | Stream::D2)
-        && matches!(
-            of.state,
-            SegState::Open | SegState::Sealed | SegState::PendingFree
-        );
-    held.then_some(source)
 }
 
 /// INV-7 for one slot, found in primary bucket `bucket`. Returns the record it
