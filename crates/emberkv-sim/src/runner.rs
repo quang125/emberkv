@@ -78,6 +78,8 @@ const SB_COPIES: [u64; 2] = [0, SB_SIZE];
 const SMALL_SSD_MIX: u64 = 0x5353_4453_4D41_4C4C;
 /// Mixed into the seed for the stream that decides on a seed of mostly durable commands.
 const HEAVY_MIX: u64 = 0x4845_4156_5944_5552;
+/// Mixed into the seed for the generator of `sb_fault`.
+const SB_MIX: u64 = 0x5b5b_0d38_c0de_4d38;
 /// Bytes of the store id.
 const STORE_ID_LEN: usize = 16;
 /// Percentages are out of this.
@@ -135,6 +137,8 @@ pub struct RunStats {
     pub reads_booting: u32,
     /// `Read`s submitted while the machine was `Ready`.
     pub reads_ready: u32,
+    /// Reopens that got one superblock copy damaged or unreadable (`sb_fault`).
+    pub sb_faults: u32,
     /// `Read`s made to fail by `read_flip`, and by `read_err`.
     pub read_flips: u32,
     /// See `read_flips`.
@@ -1004,6 +1008,12 @@ pub struct Runner<M: Machine> {
     /// Fate of every `Read` (T-4.4): split off after `fault_rng`, drawn only when the
     /// matching chance of the scenario is not 0, so the older scenarios keep their digests.
     read_rng: Rng,
+    /// Draws of `sb_fault`, apart from the other streams.
+    sb_rng: Rng,
+    /// The copy whose reads fail in this boot, until the machine writes it again.
+    sb_unreadable: Option<usize>,
+    /// This boot lost a superblock copy: it may not start warm (D-32).
+    sb_faulted: bool,
     /// Batch sizes (when `sc.batch_max > 1`): split off after `read_rng`, drawn
     /// only when batching is enabled, so all existing scenarios keep their digests.
     batch_rng: Rng,
@@ -1166,6 +1176,9 @@ impl<M: Machine> Runner<M> {
             lat_rng,
             fault_rng,
             read_rng,
+            sb_rng: Rng::new(seed ^ SB_MIX),
+            sb_unreadable: None,
+            sb_faulted: false,
             batch_rng,
             read_blocks: BTreeSet::new(),
             reads_in_flight: Vec::new(),
@@ -1427,6 +1440,11 @@ impl<M: Machine> Runner<M> {
             }
         }
         self.mode = Mode::Opening { reopen };
+        self.sb_unreadable = None;
+        self.sb_faulted = false;
+        if reopen {
+            self.fault_superblock();
+        }
         let now = self.time();
         let mut out = std::mem::take(&mut self.out);
         let machine = (self.open)(now, &mut out);
@@ -1434,6 +1452,36 @@ impl<M: Machine> Runner<M> {
         self.out = out;
         self.execute(now)?;
         self.settle()
+    }
+
+    /// With the chance of `sb_fault`, loses one of the two superblock copies for this
+    /// boot: one bit of it is flipped on the disk, or its reads fail. Only after a
+    /// completed checkpoint, and only while the other copy is durable and valid: one
+    /// failure at a time.
+    fn fault_superblock(&mut self) {
+        let chance = self.sc.sb_fault;
+        if chance.num == 0 {
+            return;
+        }
+        let copies = [0, 1].map(|i| durable_copy(&self.disk, i).ok());
+        let newest = copies.iter().flatten().max_by_key(|sb| sb.sb_seq);
+        if newest.is_none_or(|sb| sb.ckpt_first_seg.is_none()) || !chance.hit(&mut self.sb_rng) {
+            return;
+        }
+        let lost = self.sb_rng.below(2) as usize;
+        if copies[1 - lost].is_none() {
+            return;
+        }
+        if self.sb_rng.chance(1, 2) {
+            self.sb_unreadable = Some(lost);
+        } else {
+            let mut bytes = self.disk.read_at(SB_COPIES[lost], SB_SIZE as usize);
+            let bit = self.sb_rng.below(SB_SIZE * 8);
+            flip_bit(&mut bytes, bit);
+            self.disk.poke(SB_COPIES[lost], &bytes);
+        }
+        self.sb_faulted = true;
+        self.stats.sb_faults += 1;
     }
 
     /// Moves on from opening and observing as far as the machine allows:
@@ -1491,6 +1539,11 @@ impl<M: Machine> Runner<M> {
                     if let Err(v) = self.checker.check_now(m, &self.disk) {
                         return Err(self.failure(v));
                     }
+                }
+                // Without both copies the start is cold: no cache key may be found.
+                if std::mem::take(&mut self.sb_faulted) {
+                    self.checker.on_crash();
+                    self.clean_open = false;
                 }
                 self.on_warm_ready();
                 self.start_observation();
@@ -2210,7 +2263,10 @@ impl<M: Machine> Runner<M> {
         let fresh = blocks.clone().any(|b| !self.read_blocks.contains(&b));
         self.read_blocks.extend(blocks);
         let mut fault = ReadFault::None;
-        if fresh {
+        let lost = self.sb_unreadable.map(|i| SB_COPIES[i]);
+        if lost == Some(offset) {
+            fault = ReadFault::Err;
+        } else if fresh {
             if self.sc.read_err.num > 0 && self.sc.read_err.hit(&mut self.read_rng) {
                 fault = ReadFault::Err;
                 self.stats.read_errs += 1;
@@ -2751,7 +2807,12 @@ impl<M: Machine> Runner<M> {
                         let detail = format!("IO: write {io:?} at {offset} {read}");
                         return Err(self.fail(IO, detail));
                     }
-                    if self.sb_armed {
+                    // Writing the lost copy anew loses nothing, whatever it held.
+                    let repairs = self.sb_unreadable.is_some_and(|i| SB_COPIES[i] == offset);
+                    if repairs {
+                        self.sb_unreadable = None;
+                    }
+                    if self.sb_armed && !repairs {
                         if let Err(detail) =
                             superblock_write_problem(&self.disk, offset, bytes.len())
                         {
