@@ -16,7 +16,7 @@ two hours only, every machine deletes itself. Estimated price: 0.47 USD/h for be
 1.7 USD/h for bench-2 (an estimate, not a quote from the price list). Spot machines were not
 used: the quota for preemptible local SSD is 0, and a 24-hour run must not be interrupted.
 
-Commit measured: `3c3bd42`. Build on bench-1: 22 s.
+Commits: `3c3bd42` for the smoke run and the pilots up to 14:13 (**invalid as measurements**, see BUG-6 below), `1de7400` from 14:16 on. Build on bench-1: 22 s.
 
 ## Deviations from the plan
 
@@ -48,22 +48,29 @@ at the real size (below) show no `ERR_FULL`. The smoke sizes are too small for t
 `full_ssd` 0, no corrupt or failed read, cache on the SSD in every mixed sample,
 1,000,000 of 1,000,000 keys correct after `kill -9` (0 lost, 0 old, 0 wrong).
 
-### H4 pilot: write amplification on a 2 GiB store, overwrite 1x capacity (13:50)
+### H4 pilot on a 2 GiB store, overwrite 1x capacity (13:50 to 14:12): found BUG-6
 
-Not the H4 result (the acceptance asks for an overwrite of 3x). 1 KB values.
+INVALID numbers, kept because they show how the bug was found. 1 KB values, no `ERR_FULL`.
 
-| Connections | Fill | Zipf 0.99 data / total | Uniform data / total | `ERR_FULL` |
-|---|---|---|---|---|
-| 8 | 75% | 1.82 / **2.11** | 2.55 / 2.98 | 0 |
+| Connections | Fill | Zipf 0.99 data / total | Uniform data / total |
+|---|---|---|---|
+| 8 | 75% | 1.82 / 2.11 | 2.55 / 2.98 |
+| 8 | 60% | 1.76 / 1.96 | 2.12 / 2.38 |
+| 32 | 75% | 1.18 / 1.37 | 1.21 / 1.41 |
 
+At 32 connections the cleaned segments were only 6% live under uniform overwrites at 75%
+fill, which cannot be. The connections of `emberkv-bench` drew shifted copies of one random
+sequence and wrote the same keys together: [BUG-6](../bugs/BUG-6.md). The store and the
+simulator are not affected. Everything was stopped, fixed and started again.
 
 ### H4, three runs at the default size (8 GiB, overwrite 3x)
 
-Queued.
+Queued on `1de7400`, after a repeat of the pilot with 8 and 32 connections.
 
 ### 24-hour run (T-7.6 acceptance 4 and 5)
 
-Started 14:05, running.
+First start 14:05 on `3c3bd42`, stopped at 14:14 after 420 s because of BUG-6 (no failure until then).
+Second start 14:16 on `1de7400`, running.
 
 ### Public cache trace for H2 and H3
 
