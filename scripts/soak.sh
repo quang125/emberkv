@@ -89,6 +89,20 @@ cleanup_exit() {
     fi
 }
 
+# True while process $1 runs (a zombie has ended).
+is_running() {
+    local stat
+    { read -r stat <"/proc/$1/stat"; } 2>/dev/null || return 1
+    stat="${stat##*) }"
+    [[ "${stat%% *}" != "Z" ]]
+}
+
+# True if server log $1 contains a fatal error or panic.
+server_log_has_fatal() {
+    local log_file="$1"
+    [[ -f "$log_file" ]] && grep -Eqi '(^|[^a-z])(fatal|panicked)([^a-z]|$)' "$log_file"
+}
+
 # The load generator and the servers run in their own sessions (setsid), so a
 # signal from the terminal reaches only this script, which then sends the
 # generator one TERM: it saves its record and exits. (A second signal would
@@ -119,24 +133,44 @@ free_port() {
 }
 
 # One last sample of the running phase, so that what the server counted since
-# the previous one (full_ssd) is not lost with it, then stops the server.
+# the previous one (full_ssd) is not lost with it, then stops the server and
+# verifies its shutdown exit status and log.
 sample_and_stop_server() {
     case "${PHASE:-}" in
     mixed_running)
         if is_soak_server "$MIXED_SERVER_PID"; then
             sample_server mixed "$MIXED_ELAPSED_S" "$MIXED_SERVER_PID" "$MIXED_PORT" \
                 "$SOAK_DIR/mixed-server.log"
+            if ((LAST_SAMPLE_ALIVE == 0 || LAST_SAMPLE_FATAL != 0)); then
+                fail_run "mixed server unhealthy on interrupt (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL)"
+            fi
         fi
         ;;
     durable_running)
         if is_soak_server "$DURABLE_SERVER_PID"; then
             sample_server durable "$DURABLE_ELAPSED_S" "$DURABLE_SERVER_PID" "$DURABLE_PORT" \
                 "$SOAK_DIR/durable-server.log"
+            if ((LAST_SAMPLE_ALIVE == 0 || LAST_SAMPLE_FATAL != 0)); then
+                fail_run "durable server unhealthy on interrupt (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL)"
+            fi
         fi
         ;;
     esac
-    stop_pid_graceful "${MIXED_SERVER_PID:-}"
-    stop_pid_graceful "${DURABLE_SERVER_PID:-}"
+    if [[ -n "${MIXED_SERVER_PID:-}" ]]; then
+        stop_and_check_server mixed "$MIXED_SERVER_PID" "$SOAK_DIR/mixed-server.log" "${MIXED_SERVER_OWNED:-0}"
+        MIXED_SERVER_PID=""
+        MIXED_PORT=""
+        MIXED_SERVER_OWNED=0
+    fi
+    if [[ -n "${DURABLE_SERVER_PID:-}" ]]; then
+        stop_and_check_server durable "$DURABLE_SERVER_PID" "$SOAK_DIR/durable-server.log" "${DURABLE_SERVER_OWNED:-0}"
+        DURABLE_SERVER_PID=""
+        DURABLE_PORT=""
+        DURABLE_SERVER_OWNED=0
+    fi
+    if [[ -n "${STATE_FILE:-}" && -f "${STATE_FILE:-}" ]]; then
+        save_state
+    fi
 }
 
 # Ends the run as failed, for good: "check" sees the CSV line, and a resume is
@@ -149,10 +183,14 @@ fail_run() {
     reason="$(tr '\n,' '  ' <<<"$reason")"
     echo "#FAILED phase=$PHASE elapsed_s=$elapsed reason=$reason" >>"$CSV_FILE"
     stop_active_bench
-    stop_pid_graceful "${MIXED_SERVER_PID:-}"
-    stop_pid_graceful "${DURABLE_SERVER_PID:-}"
+    local m_pid="${MIXED_SERVER_PID:-}" d_pid="${DURABLE_SERVER_PID:-}"
+    local m_owned="${MIXED_SERVER_OWNED:-0}" d_owned="${DURABLE_SERVER_OWNED:-0}"
     MIXED_SERVER_PID=""
     DURABLE_SERVER_PID=""
+    MIXED_SERVER_OWNED=0
+    DURABLE_SERVER_OWNED=0
+    stop_pid_graceful "$m_pid" "$m_owned" || true
+    stop_pid_graceful "$d_pid" "$d_owned" || true
     PHASE="failed"
     save_state
     echo "SOAK=FAILED reason=$reason" >&2
@@ -254,21 +292,88 @@ is_soak_server() {
     tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | grep -Eq '/(mixed|durable)-store$'
 }
 
-# Stop a server strictly by its own PID and wait until it exits.
+# Stop a server strictly by its own PID, wait until it exits, and check its
+# exit status when it is a child of this shell ($2 = 1). Sets STOP_FAILURE and
+# STOP_EXIT_CODE; returns non-zero if shutdown failed or timed out.
 stop_pid_graceful() {
-    local pid="$1"
-    if is_soak_server "$pid"; then
+    local pid="$1" owned="${2:-0}"
+    STOP_FAILURE=""
+    STOP_EXIT_CODE=0
+    [[ -n "$pid" ]] || return 0
+    if ((owned)); then
+        if ! is_running "$pid"; then
+            local rc=0
+            wait "$pid" 2>/dev/null || rc=$?
+            STOP_EXIT_CODE="$rc"
+            STOP_FAILURE="exited unexpectedly before shutdown (exit $rc)"
+            return 1
+        fi
         kill -TERM "$pid" 2>/dev/null || true
         local tries=0
-        while kill -0 "$pid" 2>/dev/null; do
+        while is_running "$pid"; do
             tries=$((tries + 1))
             if ((tries > 600)); then
                 kill -KILL "$pid" 2>/dev/null || true
-                break
+                wait "$pid" 2>/dev/null || true
+                STOP_EXIT_CODE=137
+                STOP_FAILURE="did not exit after SIGTERM (killed with SIGKILL)"
+                return 1
             fi
             sleep 0.05
         done
-        wait "$pid" 2>/dev/null || true
+        local rc=0
+        wait "$pid" 2>/dev/null || rc=$?
+        STOP_EXIT_CODE="$rc"
+        if ((rc != 0)); then
+            STOP_FAILURE="exited with status $rc during shutdown"
+            return 1
+        fi
+        return 0
+    fi
+    if is_soak_server "$pid"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        local tries=0
+        while is_running "$pid"; do
+            tries=$((tries + 1))
+            if ((tries > 600)); then
+                kill -KILL "$pid" 2>/dev/null || true
+                STOP_EXIT_CODE=137
+                STOP_FAILURE="did not exit after SIGTERM (killed with SIGKILL)"
+                return 1
+            fi
+            sleep 0.05
+        done
+    fi
+    return 0
+}
+
+# Stop a server gracefully and fail the run if shutdown exited non-zero, timed
+# out, or left a fatal/panic entry in the server log.
+stop_and_check_server() {
+    local which="$1" pid="$2" log_file="$3" owned="${4:-0}"
+    if ! stop_pid_graceful "$pid" "$owned"; then
+        if [[ "$which" == "mixed" ]]; then
+            MIXED_SERVER_PID=""
+            MIXED_PORT=""
+            MIXED_SERVER_OWNED=0
+        else
+            DURABLE_SERVER_PID=""
+            DURABLE_PORT=""
+            DURABLE_SERVER_OWNED=0
+        fi
+        fail_run "$which server failed during shutdown: $STOP_FAILURE"
+    fi
+    if server_log_has_fatal "$log_file"; then
+        if [[ "$which" == "mixed" ]]; then
+            MIXED_SERVER_PID=""
+            MIXED_PORT=""
+            MIXED_SERVER_OWNED=0
+        else
+            DURABLE_SERVER_PID=""
+            DURABLE_PORT=""
+            DURABLE_SERVER_OWNED=0
+        fi
+        fail_run "$which server logged fatal or panic during shutdown"
     fi
 }
 
@@ -297,7 +402,7 @@ start_server_for_dir() {
     STARTED_PID=$!
     STARTED_PORT="$port"
     if ! wait_server_ready "$STARTED_PID" "$STARTED_PORT" "$log_file"; then
-        stop_pid_graceful "$STARTED_PID"
+        stop_pid_graceful "$STARTED_PID" 1 || true
         return 1
     fi
 }
@@ -324,18 +429,34 @@ ensure_server_running() {
     fi
 
     # A new server has new counters: tell "check" if this phase has samples.
+    local restarted=0
     if [[ "$PHASE" == "${which}_running" ]]; then
         echo "#RESTART phase=$which" >>"$CSV_FILE"
+        restarted=1
     fi
     start_server_for_dir "$store_dir" "$log_file" || fail_run "the $which server did not become ready"
     if [[ "$which" == "mixed" ]]; then
         MIXED_SERVER_PID="$STARTED_PID"
         MIXED_PORT="$STARTED_PORT"
+        MIXED_SERVER_OWNED=1
     else
         DURABLE_SERVER_PID="$STARTED_PID"
         DURABLE_PORT="$STARTED_PORT"
+        DURABLE_SERVER_OWNED=1
     fi
     save_state
+    # Give a resumed server an initial baseline sample right after #RESTART so
+    # even a single remaining slice has a baseline RSS and counter reading.
+    if ((restarted)); then
+        if [[ "$which" == "mixed" ]]; then
+            sample_server mixed "$MIXED_ELAPSED_S" "$MIXED_SERVER_PID" "$MIXED_PORT" "$log_file"
+        else
+            sample_server durable "$DURABLE_ELAPSED_S" "$DURABLE_SERVER_PID" "$DURABLE_PORT" "$log_file"
+        fi
+        if ((LAST_SAMPLE_ALIVE == 0 || LAST_SAMPLE_FATAL != 0)); then
+            fail_run "$which server unhealthy after restart (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL)"
+        fi
+    fi
 }
 
 # Appends one sample row to $CSV_FILE.
@@ -348,7 +469,7 @@ sample_server() {
     local ssd_bytes_c="absent" cseg_exp="absent" cseg_evict="absent" ckpt_count="absent"
 
     ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    if [[ -f "$log_file" ]] && grep -Eqi '(^|[^a-z])(fatal|panicked)([^a-z]|$)' "$log_file"; then
+    if server_log_has_fatal "$log_file"; then
         fatal=1
     fi
 
@@ -489,6 +610,9 @@ soak_run() {
     trap 'on_signal TERM' TERM
     trap 'on_signal HUP' HUP
 
+    MIXED_SERVER_OWNED=0
+    DURABLE_SERVER_OWNED=0
+
     if [[ -f "$STATE_FILE" ]]; then
         # Resume existing run without destroying any files or counters.
         # shellcheck disable=SC1090
@@ -618,14 +742,22 @@ soak_run() {
         ensure_server_running mixed
         run_bench fill --port "$MIXED_PORT" --keys "$MIXED_DURABLE_KEYS" \
             --key-size "$SOAK_KEY_SIZE" --value-size "$SOAK_VALUE_SIZE" \
-            --class durable --record "$RECORD_FILE" --record-seed "$SOAK_SEED" >/dev/null ||
-            fail_run "the recorded durable fill failed"
+            --class durable --record "$RECORD_FILE" --record-seed "$SOAK_SEED" \
+            >"$SOAK_DIR/mixed-durable-fill.out" 2>"$SOAK_DIR/mixed-durable-fill.err" ||
+            fail_run "the recorded durable fill failed: $(tail -n 1 "$SOAK_DIR/mixed-durable-fill.err" 2>/dev/null || true)"
+        if [[ "$(counter filled "$SOAK_DIR/mixed-durable-fill.out")" != "$MIXED_DURABLE_KEYS" ]]; then
+            fail_run "recorded durable fill did not store $MIXED_DURABLE_KEYS keys"
+        fi
 
         # Load cache keys and run a brief GET pass so freq >= 1 records spill
         # from RAM into SSD cache streams before elapsed_s=0.
         run_bench fill --port "$MIXED_PORT" --keys "$MIXED_CACHE_KEYS" \
             --key-size "$SOAK_KEY_SIZE" --value-size "$SOAK_VALUE_SIZE" \
-            --class cache >/dev/null || fail_run "the cache fill failed"
+            --class cache >"$SOAK_DIR/mixed-cache-fill.out" 2>"$SOAK_DIR/mixed-cache-fill.err" ||
+            fail_run "the cache fill failed: $(tail -n 1 "$SOAK_DIR/mixed-cache-fill.err" 2>/dev/null || true)"
+        if [[ "$(counter filled "$SOAK_DIR/mixed-cache-fill.out")" != "$MIXED_CACHE_KEYS" ]]; then
+            fail_run "cache fill did not store $MIXED_CACHE_KEYS keys"
+        fi
 
         run_bench mix --port "$MIXED_PORT" --keys "$MIXED_CACHE_KEYS" \
             --key-size "$SOAK_KEY_SIZE" --value-size "$SOAK_VALUE_SIZE" \
@@ -634,13 +766,19 @@ soak_run() {
             --seed "$SOAK_SEED" >/dev/null || fail_run "the cache warm-up failed"
 
         sample_server mixed 0 "$MIXED_SERVER_PID" "$MIXED_PORT" "$SOAK_DIR/mixed-server.log"
+        if ((LAST_SAMPLE_ALIVE == 0 || LAST_SAMPLE_FATAL != 0)); then
+            MIXED_FATAL_ABORT=1
+            fail_run "mixed server unhealthy after fill (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL)"
+        fi
         PHASE="mixed_running"
         save_state
     fi
 
     # --- Phase 1c: mixed workload sampled every SOAK_SAMPLE_S seconds ---
     if [[ "$PHASE" == "mixed_running" ]]; then
-        ensure_server_running mixed
+        if ((MIXED_ELAPSED_MS < MIXED_TARGET_S * 1000)); then
+            ensure_server_running mixed
+        fi
         while ((MIXED_ELAPSED_MS < MIXED_TARGET_S * 1000)); do
             run_slice mixed "$((MIXED_TARGET_S * 1000 - MIXED_ELAPSED_MS))" \
                 --port "$MIXED_PORT" \
@@ -677,12 +815,14 @@ soak_run() {
         kill9_pid "$MIXED_SERVER_PID"
         MIXED_SERVER_PID=""
         MIXED_PORT=""
+        MIXED_SERVER_OWNED=0
         save_state
 
         start_server_for_dir "$SOAK_DIR/mixed-store" "$SOAK_DIR/mixed-server.log" ||
             fail_run "the server did not come back after kill -9"
         MIXED_SERVER_PID="$STARTED_PID"
         MIXED_PORT="$STARTED_PORT"
+        MIXED_SERVER_OWNED=1
         save_state
 
         local verify_rc=0
@@ -695,9 +835,10 @@ soak_run() {
             fail_run "verify after kill -9 failed (exit $verify_rc): $(tail -n 1 "$SOAK_DIR/verify.err" 2>/dev/null || true)"
         fi
 
-        stop_pid_graceful "$MIXED_SERVER_PID"
+        stop_and_check_server mixed "$MIXED_SERVER_PID" "$SOAK_DIR/mixed-server.log" "$MIXED_SERVER_OWNED"
         MIXED_SERVER_PID=""
         MIXED_PORT=""
+        MIXED_SERVER_OWNED=0
         PHASE="durable_init"
         save_state
     fi
@@ -718,13 +859,19 @@ soak_run() {
             fail_run "durable-only fill did not store $DURABLE_FILL_KEYS keys"
         fi
         sample_server durable 0 "$DURABLE_SERVER_PID" "$DURABLE_PORT" "$SOAK_DIR/durable-server.log"
+        if ((LAST_SAMPLE_ALIVE == 0 || LAST_SAMPLE_FATAL != 0)); then
+            DURABLE_FATAL_ABORT=1
+            fail_run "durable server unhealthy after fill (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL)"
+        fi
         PHASE="durable_running"
         save_state
     fi
 
     # --- Phase 3b: durable-only workload sampled every SOAK_SAMPLE_S seconds ---
     if [[ "$PHASE" == "durable_running" ]]; then
-        ensure_server_running durable
+        if ((DURABLE_ELAPSED_MS < DURABLE_TARGET_S * 1000)); then
+            ensure_server_running durable
+        fi
         while ((DURABLE_ELAPSED_MS < DURABLE_TARGET_S * 1000)); do
             run_slice durable "$((DURABLE_TARGET_S * 1000 - DURABLE_ELAPSED_MS))" \
                 --port "$DURABLE_PORT" \
@@ -751,9 +898,10 @@ soak_run() {
             fi
         done
 
-        stop_pid_graceful "$DURABLE_SERVER_PID"
+        stop_and_check_server durable "$DURABLE_SERVER_PID" "$SOAK_DIR/durable-server.log" "$DURABLE_SERVER_OWNED"
         DURABLE_SERVER_PID=""
         DURABLE_PORT=""
+        DURABLE_SERVER_OWNED=0
         PHASE="done"
         save_state
     fi
@@ -828,7 +976,7 @@ soak_check() {
         shift
     done
 
-    local csv_path="$target" need_verify=0 run_phase=""
+    local csv_path="$target" need_verify=0 run_phase="" mixed_log_fatal=0 durable_log_fatal=0
     if [[ -d "$target" ]]; then
         need_verify=1
         if [[ -f "$target/state.env" ]]; then
@@ -837,6 +985,12 @@ soak_check() {
         csv_path="$target/soak.csv"
         if [[ -z "$verify_file" && -f "$target/verify.txt" ]]; then
             verify_file="$target/verify.txt"
+        fi
+        if server_log_has_fatal "$target/mixed-server.log"; then
+            mixed_log_fatal=1
+        fi
+        if server_log_has_fatal "$target/durable-server.log"; then
+            durable_log_fatal=1
         fi
     fi
     if [[ ! -f "$csv_path" ]]; then
@@ -853,7 +1007,8 @@ soak_check() {
         -v custom_mixed_hours="$custom_mixed_hours" \
         -v verify_file="$verify_file" -v need_verify="$need_verify" \
         -v max_gap_s="$max_gap_s" -v run_phase="$run_phase" \
-        -v min_verify_keys="$min_verify_keys" '
+        -v min_verify_keys="$min_verify_keys" \
+        -v mixed_log_fatal="$mixed_log_fatal" -v durable_log_fatal="$durable_log_fatal" '
     function add_fail(name, detail) {
         if (!(name in fail_msg)) {
             fails[++nfail] = name
@@ -985,7 +1140,7 @@ soak_check() {
                 add_fail(p "_full_ssd_increased", "counter decreased without #RESTART at " elapsed[p, i] "s")
             if (in_window && (samples > 1 || restart[p, i] || p == "durable") && greater(value, prev))
                 add_fail(p "_full_ssd_increased", prev " -> " value " at " elapsed[p, i] "s")
-            if (p == "mixed" && in_window) {
+            if (p == "mixed") {
                 if (min_cache == "" || greater(min_cache, cache[i])) min_cache = cache[i]
                 if (cache[i] == "0") add_fail("cache_segs_empty", "elapsed_s=" elapsed[p, i])
             }
@@ -1002,6 +1157,14 @@ soak_check() {
             rss_base = rss[first]
             rss_end = rss[last]
         }
+    }
+    # Compares the last sample of a server with its baseline. False when the
+    # stretch has no progress to compare.
+    function end_stretch(last) {
+        if (base && elapsed["mixed", last] > elapsed["mixed", base]) check_rss(base, last)
+        else if (start != first && elapsed["mixed", last] > elapsed["mixed", start]) check_rss(first, last)
+        else return 0
+        return 1
     }
     function check_verify(    line, result, parts, key, pos, count, value, values, seen) {
         while ((result = (getline line < verify_file)) > 0) {
@@ -1038,6 +1201,8 @@ soak_check() {
         if (!NR) add_fail("csv_format", "empty CSV")
         if (need_verify && run_phase != "done") add_fail("run_incomplete", "phase=" run_phase)
         if (need_verify && verify_file == "") add_fail("verify_missing", "no verify.txt in the run directory")
+        if (mixed_log_fatal) add_fail("no_fatal", "mixed-server.log contains fatal or panic")
+        if (durable_log_fatal) add_fail("no_fatal", "durable-server.log contains fatal or panic")
         if (verify_file != "") check_verify()
 
         mixed_n = counts["mixed"]
@@ -1051,22 +1216,25 @@ soak_check() {
         if (restarting["mixed"] || restarting["durable"]) add_fail("csv_format", "restart without a sample")
         check_full("mixed", mixed_end - window_s)
         check_full("durable", 0)
-        # Use the first sample at/after hour 2, then a fresh baseline at
-        # each restart. A restart cannot erase growth in the preceding stretch.
+        # The baseline is the first sample at or after hour 2. A server that
+        # was started again gets its own baseline once it has run that long:
+        # a young server has touched little of its memory. A stretch too
+        # short for that is compared with the first baseline. A restart cannot
+        # erase growth in the stretch before it.
         for (i = 1; i <= mixed_n; i++) {
             if (elapsed["mixed", i] < rss_base_s) continue
             if (!first) {
-                first = base = i
+                first = base = start = i
             } else if (restart["mixed", i]) {
-                if (elapsed["mixed", i - 1] > elapsed["mixed", base]) check_rss(base, i - 1)
+                end_stretch(i - 1)
+                start = i
+                base = 0
+            } else if (!base && elapsed["mixed", i] - elapsed["mixed", start] >= rss_base_s) {
                 base = i
             }
         }
-        if (base && elapsed["mixed", mixed_n] > elapsed["mixed", base]) {
-            check_rss(base, mixed_n)
-        } else if (base && restart["mixed", base]) {
+        if (first && !end_stretch(mixed_n) && restart["mixed", start])
             add_fail("rss_baseline_missing", "no final RSS comparison after restart")
-        }
         if (!first || elapsed["mixed", first] > rss_base_s * 1.5 + 60 || !worst_ratio)
             add_fail("rss_baseline_missing", "no usable RSS comparison from base_s=" rss_base_s)
 
@@ -1153,8 +1321,8 @@ soak_stop() {
     source "$STATE_FILE"
     MIXED_ELAPSED_MS="${MIXED_ELAPSED_MS:-0}"
     DURABLE_ELAPSED_MS="${DURABLE_ELAPSED_MS:-0}"
-    stop_pid_graceful "${MIXED_SERVER_PID:-}"
-    stop_pid_graceful "${DURABLE_SERVER_PID:-}"
+    stop_pid_graceful "${MIXED_SERVER_PID:-}" 0 || true
+    stop_pid_graceful "${DURABLE_SERVER_PID:-}" 0 || true
     MIXED_SERVER_PID=""
     DURABLE_SERVER_PID=""
     save_state

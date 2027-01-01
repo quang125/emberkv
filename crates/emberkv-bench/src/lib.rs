@@ -792,6 +792,15 @@ impl FillCfg {
 /// versioned values and persists confirmed keys atomically so an interrupted
 /// fill can resume without losing progress.
 fn fill(cfg: &FillCfg) -> Result<u64, BenchError> {
+    let stop = if cfg.record.is_some() {
+        emberkv_uring::sys::stop_flag().ok()
+    } else {
+        None
+    };
+    fill_stoppable(cfg, stop)
+}
+
+fn fill_stoppable(cfg: &FillCfg, stop: Option<&AtomicBool>) -> Result<u64, BenchError> {
     let mut client = cfg.target.connect()?;
     if let Some(path) = &cfg.record {
         let rec = if path.exists() {
@@ -817,7 +826,6 @@ fn fill(cfg: &FillCfg) -> Result<u64, BenchError> {
             RecordTable::new(cfg.keys, cfg.key_size, cfg.value_size, cfg.record_seed)
                 .map_err(BenchError::Failed)?
         };
-        let stop = emberkv_uring::sys::stop_flag().ok();
         let seed = rec.seed();
         let mut since_save = 0u64;
         let mut pending: Vec<u64> = Vec::with_capacity(FILL_BATCH);
@@ -900,6 +908,9 @@ fn fill(cfg: &FillCfg) -> Result<u64, BenchError> {
         }
         rec.close();
         rec.save_atomic(path).map_err(BenchError::Failed)?;
+        if fill_err.is_none() && stop.is_some_and(|f| f.load(Ordering::Acquire)) {
+            fill_err = Some(BenchError::Failed("fill interrupted by signal".into()));
+        }
         if let Some(err) = fill_err {
             return Err(err);
         }
@@ -1854,6 +1865,9 @@ fn execute_run_stoppable(
     if let Some(store) = embedded_store.as_mut() {
         store.shutdown().map_err(BenchError::Failed)?;
     }
+    if interrupted() {
+        return failed("the run was interrupted by a signal; the record is saved, no result");
+    }
 
     if embedded_prefilled && spec.get_pct == 100 {
         check_read_only_misses(
@@ -2540,6 +2554,9 @@ fn pipeline_worker(
                 done.err_full += 1;
                 continue;
             }
+            if reply.status == Status::ErrCorrupt {
+                done.err_corrupt += 1;
+            }
             if let Err(msg) = check_reply(r, &reply, spec.value_size) {
                 done.errors.push(msg);
                 continue;
@@ -2629,6 +2646,8 @@ mod tests {
         refused_at_first_put: Mutex<Option<bool>>,
         close_first_workers: usize,
         close_stats_after_put: bool,
+        signal_on_stats_after_put: Option<Arc<AtomicBool>>,
+        signal_on_put: Option<Arc<AtomicBool>>,
     }
 
     fn start_fake(fake: &Arc<Fake>) -> u16 {
@@ -2710,6 +2729,9 @@ mod tests {
                                     if connection < fake.close_first_workers {
                                         return;
                                     }
+                                    if let Some(flag) = &fake.signal_on_put {
+                                        flag.store(true, Ordering::Release);
+                                    }
                                     fake.puts.fetch_add(1, Ordering::SeqCst);
                                     thread::sleep(Duration::from_millis(
                                         fake.put_delay_ms.load(Ordering::SeqCst),
@@ -2745,6 +2767,11 @@ mod tests {
                                     let p = fake.puts.load(Ordering::SeqCst);
                                     if fake.close_stats_after_put && p > 0 {
                                         return;
+                                    }
+                                    if p > 0 {
+                                        if let Some(flag) = &fake.signal_on_stats_after_put {
+                                            flag.store(true, Ordering::Release);
+                                        }
                                     }
                                     resp.payload =
                                         format!("get_cache={g}\nput_cache={p}\n").into_bytes();
@@ -6282,5 +6309,88 @@ mod tests {
             matches!(err, BenchError::Failed(ref m) if m.contains("warm-up")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn interruption_during_final_stats_fails_run_without_writing_result_file() {
+        let dir = temp("interrupt-final-stats");
+        let rec_path = dir.join("durable.rec");
+        let out_path = dir.join("result.txt");
+        let stop = Arc::new(AtomicBool::new(false));
+        let fake = Arc::new(Fake {
+            signal_on_stats_after_put: Some(Arc::clone(&stop)),
+            ..Fake::default()
+        });
+        let port = start_fake(&fake).to_string();
+        let spec = RunSpec::parse_mix(&args(&[
+            "--port",
+            &port,
+            "--keys",
+            "1",
+            "--class",
+            "durable",
+            "--value-size",
+            "64",
+            "--get-pct",
+            "0",
+            "--ops",
+            "1",
+            "--conns",
+            "1",
+            "--zipf",
+            "0",
+            "--record",
+            rec_path.to_str().expect("rec"),
+            "--out",
+            out_path.to_str().expect("out"),
+        ]))
+        .expect("spec");
+
+        let mut stdout = Vec::new();
+        let res = execute_run_stoppable(&spec, &|_| Ok(()), Some(&stop))
+            .and_then(|r| write_run_output(&spec, &r, &mut stdout));
+        let err = res.expect_err("interruption during final STATS must fail");
+        assert!(err.to_string().contains("interrupted"), "{err}");
+        assert!(
+            !out_path.exists(),
+            "no result file may be written on interruption"
+        );
+        assert!(stdout.is_empty(), "no result lines on stdout");
+        let rec = RecordTable::load_complete(&rec_path).expect("record cleanly saved");
+        assert_eq!(rec.total_confirmed(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interruption_during_final_fill_batch_fails_and_saves_record() {
+        let dir = temp("interrupt-final-fill");
+        let rec_path = dir.join("durable.rec");
+        let stop = Arc::new(AtomicBool::new(false));
+        let fake = Arc::new(Fake {
+            signal_on_put: Some(Arc::clone(&stop)),
+            ..Fake::default()
+        });
+        let port = start_fake(&fake).to_string();
+        let cfg = FillCfg::parse(&args(&[
+            "--port",
+            &port,
+            "--keys",
+            "1",
+            "--key-size",
+            "16",
+            "--value-size",
+            "64",
+            "--class",
+            "durable",
+            "--record",
+            rec_path.to_str().expect("rec"),
+        ]))
+        .expect("cfg");
+        let err = fill_stoppable(&cfg, Some(&stop))
+            .expect_err("interruption during final fill batch must fail");
+        assert!(err.to_string().contains("interrupted"), "{err}");
+        let rec = RecordTable::load_complete(&rec_path).expect("record cleanly saved");
+        assert_eq!(rec.confirmed_key_count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

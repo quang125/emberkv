@@ -186,6 +186,265 @@ fn a_stop_by_the_user_lets_the_generator_save_and_the_run_resumes() {
     let (code, out) = s.soak_run(&[]);
     assert_eq!(code, Some(0), "resume: {out}");
     assert!(s.read("soak/soak.csv").contains("#RESTART"), "{out}");
+    let (code, out) = s.soak_check();
+    assert_eq!(code, Some(0), "check resumed run: {out}");
+}
+
+// ----- Third review reproducing tests -----
+
+#[test]
+fn soak_run_and_check_fail_when_server_fails_during_shutdown() {
+    for (tag, env) in [
+        (
+            "durable-shutdown-exit",
+            vec![
+                ("FAKE_SERVER_SHUTDOWN_PHASE", "durable"),
+                ("FAKE_SERVER_SHUTDOWN_EXIT", "1"),
+            ],
+        ),
+        (
+            "mixed-shutdown-exit",
+            vec![
+                ("FAKE_SERVER_SHUTDOWN_PHASE", "mixed"),
+                ("FAKE_SERVER_SHUTDOWN_EXIT", "1"),
+            ],
+        ),
+        (
+            "durable-shutdown-fatal-log",
+            vec![
+                ("FAKE_SERVER_SHUTDOWN_PHASE", "durable"),
+                ("FAKE_SERVER_SHUTDOWN_LOG", "Fatal: shutdown write failed"),
+            ],
+        ),
+    ] {
+        let s = Scratch::new(&format!("soak-{tag}"));
+        let (code, out) = s.soak_run(&env);
+        assert_eq!(code, Some(1), "{tag}: {out}");
+        assert!(out.contains("SOAK=FAILED"), "{tag}: {out}");
+        assert!(s.read("soak/soak.csv").contains("#FAILED"), "{tag}");
+        let (code, out) = s.soak_check();
+        assert_eq!(code, Some(1), "{tag}: check must fail: {out}");
+    }
+
+    // Even if soak.csv has no #FAILED and state.env says done, a fatal line
+    // written to a server log after the last sample must fail soak.sh check.
+    for log_name in ["mixed-server.log", "durable-server.log"] {
+        let s = Scratch::new(&format!("soak-post-log-{log_name}"));
+        let (code, out) = s.soak_run(&[]);
+        assert_eq!(code, Some(0), "{out}");
+        fs::write(
+            s.path(&format!("soak/{log_name}")),
+            "emberkv-server: Fatal: post-sample crash\n",
+        )
+        .expect("write log");
+        let (code, out) = s.soak_check();
+        assert_eq!(code, Some(1), "{log_name}: {out}");
+        assert!(out.contains("no_fatal"), "{log_name}: {out}");
+    }
+}
+
+#[test]
+fn soak_check_checks_cache_segs_across_whole_mixed_phase() {
+    for row_idx in [0usize, 1, 6, 11] {
+        let mut rows = complete_rows();
+        change_field(&mut rows[row_idx], 9, "0");
+        let (code, out) = check_rows(&format!("early-cache-empty-{row_idx}"), &rows);
+        assert_eq!(code, Some(1), "row {row_idx}: {out}");
+        assert!(out.contains("cache_segs_empty"), "row {row_idx}: {out}");
+    }
+    // Durable-only phase is allowed to have cache_segs=0.
+    let mut rows = complete_rows();
+    for sample in &mut rows[25..28] {
+        change_field(sample, 9, "0");
+    }
+    let (code, out) = check_rows("durable-cache-zero", &rows);
+    assert_eq!(code, Some(0), "{out}");
+}
+
+#[test]
+fn soak_interrupted_before_last_slice_and_resumed_passes_check() {
+    let s = Scratch::new("soak-resume-last-slice");
+    let dir = s.path("soak");
+    let mut cmd = Command::new("setsid");
+    cmd.arg("bash")
+        .arg(script("soak.sh"))
+        .args(["run", "--dir", dir.to_str().expect("utf8")])
+        .env("BENCH_BIN_DIR", crate_dir().join("tests/fakes"))
+        .env("FAKE_DIR", &s.0)
+        .env("FAKE_HANG_AFTER", "3")
+        .envs(s.soak_env(&[]))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().expect("spawn");
+    let start = Instant::now();
+    while !s.path("hanging").exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "no hang on slice 4"
+        );
+        assert!(child.try_wait().expect("wait").is_none(), "soak exited");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let group = format!("-{}", child.id());
+    let sent = Command::new("bash")
+        .args(["-c", "kill -INT -- \"$0\"", &group])
+        .status()
+        .expect("kill");
+    assert!(sent.success());
+    assert_eq!(child.wait().expect("wait").code(), Some(143));
+
+    let (code, out) = s.soak_run(&[]);
+    assert_eq!(code, Some(0), "resume: {out}");
+    assert!(s.read("soak/soak.csv").contains("#RESTART"), "{out}");
+    let (code, out) = s.soak_check();
+    assert_eq!(
+        code,
+        Some(0),
+        "check resumed run: {out}\nCSV:\n{}",
+        s.read("soak/soak.csv")
+    );
+}
+
+#[test]
+fn h4_refuses_mismatched_ops_or_implausible_client_bytes() {
+    for (tag, env) in [
+        ("h4-short-ops", ("FAKE_OPS_DONE", "10")),
+        ("h4-short-put-durable", ("FAKE_PUT_DURABLE", "10")),
+        ("h4-bad-client-bytes", ("FAKE_CLIENT_BYTES", "1000")),
+        ("h4-missing-put-durable", ("FAKE_DROP", "put_durable")),
+        ("h4-short-fill", ("FAKE_FILLED_KEYS", "10")),
+    ] {
+        let (code, out) = h4(tag, &[env]);
+        assert_ne!(code, Some(0), "{tag}: {out}");
+        assert!(out.contains("H4=INCONCLUSIVE"), "{tag}: {out}");
+        assert!(!out.contains("H4_ZIPF099_TOTAL_WAF="), "{tag}: {out}");
+        assert!(!out.contains("H4=1."), "{tag}: {out}");
+    }
+}
+
+#[test]
+fn h8_checks_load_exit_status_diagnostics_and_recovery_fields() {
+    // A clean disconnect caused by kill -9 of the server is fine.
+    let (code, out) = h8("h8-disconnect", &[("FAKE_LOAD", "disconnect")]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("H8_MEDIAN_S="), "{out}");
+
+    // A crashing or failing load generator must produce no median.
+    for (tag, mode) in [
+        ("h8-panic", "panic"),
+        ("h8-sigsegv", "sigsegv"),
+        ("h8-bad-exit1", "bad_exit1"),
+    ] {
+        let (code, out) = h8(tag, &[("FAKE_LOAD", mode)]);
+        assert_eq!(code, Some(3), "{tag}: {out}");
+        assert!(out.contains("H8=INCONCLUSIVE"), "{tag}: {out}");
+        assert!(!out.contains("H8_MEDIAN_S="), "{tag}: {out}");
+    }
+
+    // Missing any required recovery field must produce no median.
+    for field in [
+        "recover_ckpt_us",
+        "recover_replay_us",
+        "recover_total_us",
+        "recover_verify_reads",
+        "ckpt_count",
+    ] {
+        let (code, out) = h8(&format!("h8-drop-{field}"), &[("FAKE_DROP", field)]);
+        assert_eq!(code, Some(3), "{field}: {out}");
+        assert!(out.contains("H8=INCONCLUSIVE"), "{field}: {out}");
+        assert!(!out.contains("H8_MEDIAN_S="), "{field}: {out}");
+    }
+
+    // Errors during fill must also make h8 inconclusive.
+    let (code, out) = h8("h8-fill-err", &[("FAKE_FILL_ERR_READ", "1")]);
+    assert_eq!(code, Some(3), "{out}");
+    assert!(out.contains("H8=INCONCLUSIVE"), "{out}");
+    assert!(!out.contains("H8_MEDIAN_S="), "{out}");
+}
+
+#[test]
+fn extra_audit_server_shutdown_and_missing_fields_across_bench_scripts() {
+    // Dropped server shutdown exit status in h4, h8, h2, h7, cold.
+    let (code, out) = h4("h4-shutdown-fail", &[("FAKE_SERVER_SHUTDOWN_EXIT", "1")]);
+    assert_ne!(code, Some(0), "h4 shutdown: {out}");
+    assert!(!out.contains("H4_ZIPF099_TOTAL_WAF="), "{out}");
+
+    let (code, out) = h4(
+        "h4-shutdown-fatal",
+        &[("FAKE_SERVER_SHUTDOWN_LOG", "Fatal: flush failed")],
+    );
+    assert_ne!(code, Some(0), "h4 shutdown log: {out}");
+    assert!(!out.contains("H4_ZIPF099_TOTAL_WAF="), "{out}");
+
+    let (code, out) = h8("h8-shutdown-fail", &[("FAKE_SERVER_SHUTDOWN_EXIT", "1")]);
+    assert_ne!(code, Some(0), "h8 shutdown: {out}");
+    assert!(!out.contains("H8_MEDIAN_S="), "{out}");
+
+    let s = Scratch::new("h2-shutdown-fail");
+    let trace = s.path("trace.csv");
+    fs::write(&trace, "x\n").expect("trace");
+    let (code, out) = s.run(
+        "bench.sh",
+        &["h2"],
+        &[
+            ("TRACE_FILE", trace.to_str().expect("utf8")),
+            ("TRACE_SECONDS", "100"),
+            ("FAKE_SPAN", "100"),
+            ("FAKE_SERVER_SHUTDOWN_EXIT", "1"),
+        ],
+    );
+    assert_eq!(code, Some(3), "h2 shutdown: {out}");
+    assert!(out.contains("H2=INCONCLUSIVE"), "{out}");
+
+    // h1: missing index_bytes must fail instead of printing H1=0.0000.
+    let s = Scratch::new("h1-missing-bytes");
+    let (code, out) = s.run(
+        "bench.sh",
+        &["h1"],
+        &[("H1_KEYS", "10"), ("FAKE_DROP", "index_bytes")],
+    );
+    assert_ne!(code, Some(0), "h1 missing index_bytes: {out}");
+    assert!(!out.contains("H1="), "{out}");
+
+    // cold: err_read during fill/warmup must fail instead of being ignored.
+    let s = Scratch::new("cold-fill-err");
+    let (code, out) = s.run("bench.sh", &["cold"], &[("FAKE_FILL_ERR_READ", "1")]);
+    assert_ne!(code, Some(0), "cold fill err_read: {out}");
+    assert!(!out.contains("cold: ram_hit="), "{out}");
+
+    // h7: missing p99_us or err_read in stats must fail.
+    let s = Scratch::new("h7-missing-p99");
+    let (code, out) = s.run(
+        "bench.sh",
+        &["h7"],
+        &[
+            ("H7_DIR", s.0.to_str().expect("utf8")),
+            ("H7_WARMUP_SECONDS", "0"),
+            ("FAKE_MIX_DROP", "p99_us"),
+        ],
+    );
+    assert_ne!(code, Some(0), "h7 missing p99_us: {out}");
+    assert!(!out.contains("H7_BATCHED_RATIO="), "{out}");
+
+    let s = Scratch::new("h7-err-read");
+    let (code, out) = s.run(
+        "bench.sh",
+        &["h7"],
+        &[
+            ("H7_DIR", s.0.to_str().expect("utf8")),
+            ("H7_WARMUP_SECONDS", "0"),
+            ("FAKE_ERR_READ", "1"),
+        ],
+    );
+    assert_eq!(code, Some(3), "h7 err_read: {out}");
+    assert!(out.contains("H7=INCONCLUSIVE"), "{out}");
+    assert!(!out.contains("H7_BATCHED_RATIO="), "{out}");
+
+    // soak: mixed durable fill reporting wrong filled count must fail.
+    let s = Scratch::new("soak-short-mixed-fill");
+    let (code, out) = s.soak_run(&[("FAKE_FILLED_KEYS", "1")]);
+    assert_eq!(code, Some(1), "soak mixed fill mismatch: {out}");
+    assert!(out.contains("SOAK=FAILED"), "{out}");
 }
 
 const CSV_HEADER: &str = "timestamp_utc,phase,elapsed_s,alive,fatal,rss_kb,segs_free,segs_pending,full_ssd,cache_segs,err_corrupt,err_read,ssd_bytes_c,cseg_freed_expired,cseg_freed_evicted,ckpt_count";
@@ -580,6 +839,26 @@ fn soak_check_uses_a_distinct_rss_baseline_for_each_server() {
         let (got, out) = check_rows("rss-restart", &rows);
         assert_eq!(got, code, "{out}");
         if leak {
+            assert!(out.contains("rss_growth"), "{out}");
+        }
+    }
+}
+
+#[test]
+fn soak_check_does_not_take_a_young_server_as_the_rss_baseline() {
+    // Started again at hour 20 or 23. The first samples are low, as the
+    // server has touched little of its memory.
+    for (at, end, code) in [(20, "1000", 0), (23, "1000", 0), (23, "2000", 1)] {
+        let mut rows = complete_rows();
+        for sample in &mut rows[2..25] {
+            change_field(sample, 5, "1000");
+        }
+        change_field(&mut rows[at], 5, "300");
+        change_field(&mut rows[24], 5, end);
+        rows.insert(at, "#RESTART phase=mixed\n".into());
+        let (got, out) = check_rows("rss-young", &rows);
+        assert_eq!(got, Some(code), "restart at hour {at}: {out}");
+        if code != 0 {
             assert!(out.contains("rss_growth"), "{out}");
         }
     }

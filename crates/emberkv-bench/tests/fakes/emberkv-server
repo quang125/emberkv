@@ -20,11 +20,32 @@ if [[ "$cmd" == format ]]; then
     mkdir -p "$dir"
     : >"$dir/shard-000.dat"
     echo "$shards" >"$FAKE_DIR/shards"
+    rm -f "$FAKE_DIR/filled_keys" "$FAKE_DIR/filled_bytes" "$FAKE_DIR/filled_cache_keys" \
+        "$FAKE_DIR/mix_ops" "$FAKE_DIR/mix_bytes" "$FAKE_DIR/loaded" "$FAKE_DIR/late"
     exit 0
 fi
 # A new server has seen no load.
-rm -f "$FAKE_DIR/loaded" "$FAKE_DIR/late"
-trap 'exit 0' TERM INT
+rm -f "$FAKE_DIR/loaded" "$FAKE_DIR/late" "$FAKE_DIR/mix_ops" "$FAKE_DIR/mix_bytes"
+
+on_shutdown() {
+    local apply=1
+    if [[ -n "${FAKE_SERVER_SHUTDOWN_PHASE:-}" ]]; then
+        case "$dir" in
+        */"${FAKE_SERVER_SHUTDOWN_PHASE}"-store) apply=1 ;;
+        *) apply=0 ;;
+        esac
+    fi
+    if ((apply)); then
+        if [[ -n "${FAKE_SERVER_SHUTDOWN_LOG:-}" ]]; then
+            echo "$FAKE_SERVER_SHUTDOWN_LOG" >&2
+        fi
+        if [[ -n "${FAKE_SERVER_SHUTDOWN_EXIT:-}" ]]; then
+            exit "$FAKE_SERVER_SHUTDOWN_EXIT"
+        fi
+    fi
+    exit 0
+}
+trap 'on_shutdown' TERM INT
 while true; do
     sleep 0.05 >/dev/null 2>&1 &
     wait $!
