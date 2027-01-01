@@ -2410,18 +2410,24 @@ mod tests {
             }
         }
 
-        for full in [true, false] {
-            let dir = TempDir::new(&format!("{env_child}-{full}"));
+        for mode in ["full-pipe", "pipe", "file"] {
+            let dir = TempDir::new(&format!("{env_child}-{mode}"));
+            let log = dir.0.join("stderr.log");
             let (mut reader, writer) = io::pipe().expect("stderr pipe");
-            if full {
+            if mode == "full-pipe" {
                 fill_stderr_pipe(&writer);
             }
+            let stderr = if mode == "file" {
+                Stdio::from(File::create(&log).expect("stderr file"))
+            } else {
+                Stdio::from(writer)
+            };
             let mut child = KillOnDrop(
                 Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", test_name, "--nocapture"])
                     .env(env_child, &dir.0)
                     .stdout(Stdio::null())
-                    .stderr(Stdio::from(writer))
+                    .stderr(stderr)
                     .spawn()
                     .expect("spawn subprocess"),
             );
@@ -2435,9 +2441,13 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             };
             assert_eq!(code, Some(expected_code));
-            if !full {
+            if mode != "full-pipe" {
                 let mut stderr = String::new();
-                reader.read_to_string(&mut stderr).unwrap();
+                if mode == "file" {
+                    stderr = fs::read_to_string(&log).expect("stderr file");
+                } else {
+                    reader.read_to_string(&mut stderr).unwrap();
+                }
                 assert!(stderr.contains(diagnostic), "{stderr}");
             }
         }

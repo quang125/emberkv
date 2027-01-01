@@ -93,10 +93,10 @@ pub fn try_write_stderr(message: &[u8]) {
     let rc = unsafe {
         libc::syscall(
             libc::SYS_statx,
-            stderr,
+            libc::c_long::from(stderr),
             c"".as_ptr(),
-            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
-            libc::STATX_TYPE,
+            libc::c_long::from(libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC),
+            libc::c_long::from(libc::STATX_TYPE),
             info.as_mut_ptr(),
         )
     };
@@ -122,33 +122,37 @@ pub fn try_write_stderr(message: &[u8]) {
         }
         libc::S_IFIFO => write_nonblocking_stderr(message, libc::O_RDWR),
         libc::S_IFCHR => {
-            // SAFETY: isatty only queries this descriptor.
-            if unsafe { libc::isatty(stderr) } == 1 {
+            if is_terminal(stderr) {
                 write_terminal_stderr(message);
             }
         }
         libc::S_IFREG => {
-            let iov = libc::iovec {
-                iov_base: message.as_ptr().cast_mut().cast(),
-                iov_len: message.len(),
-            };
-            // SAFETY: Linux pwritev2 reads the live iovec and byte slice
-            // synchronously. Both offset halves are -1 to use stderr's
-            // current offset. The raw syscall has no libc fallback.
+            // A regular file has no reader to wait for, so a plain write is
+            // enough. It moves the descriptor's offset like any other write.
+            // SAFETY: write borrows the byte slice synchronously.
             unsafe {
-                libc::syscall(
-                    libc::SYS_pwritev2,
-                    stderr,
-                    &iov as *const libc::iovec,
-                    1,
-                    -1i64,
-                    -1i64,
-                    libc::RWF_NOWAIT,
-                );
+                libc::write(stderr, message.as_ptr().cast(), message.len());
             }
         }
         _ => {}
     }
+}
+
+/// `isatty` is not on the list of async-signal-safe functions
+/// (`signal-safety(7)`), so this makes the `TCGETS` system call itself.
+fn is_terminal(fd: libc::c_int) -> bool {
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: TCGETS only writes into the buffer, which is at least as large
+    // as the termios structure of the kernel; nothing reads it afterwards.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_ioctl,
+            libc::c_long::from(fd),
+            libc::TCGETS as libc::c_long,
+            termios.as_mut_ptr(),
+        )
+    };
+    rc == 0
 }
 
 fn write_nonblocking_stderr(message: &[u8], access: libc::c_int) {
@@ -272,12 +276,29 @@ pub fn open_regular_read(path: &Path) -> io::Result<File> {
 }
 
 fn reopen_regular(inode: &File, write: bool, flags: i32) -> io::Result<File> {
+    reopen_through("/proc/self/fd", inode, write, flags)
+}
+
+fn reopen_through(fd_dir: &str, inode: &File, write: bool, flags: i32) -> io::Result<File> {
     // The O_PATH handle stays live, so this never follows a replaced name.
+    // No O_NONBLOCK: the inode is known to be a regular file, and io_uring
+    // would answer EAGAIN on some file systems instead of waiting.
     let file = OpenOptions::new()
         .read(true)
         .write(write)
-        .custom_flags(flags | libc::O_NONBLOCK)
-        .open(format!("/proc/self/fd/{}", inode.as_raw_fd()))?;
+        .custom_flags(flags)
+        .open(format!("{fd_dir}/{}", inode.as_raw_fd()))
+        .map_err(|e| {
+            if e.kind() != io::ErrorKind::NotFound {
+                return e;
+            }
+            // The descriptor is open, so it is the directory that is missing.
+            // Not `NotFound`: callers read that as "the shard file is gone".
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("cannot reopen the file through {fd_dir}: is /proc mounted? ({e})"),
+            )
+        })?;
     check_regular(&file)?;
     Ok(file)
 }
@@ -515,6 +536,32 @@ mod tests {
             assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
         }
         assert_eq!(allowed_cores().expect("cores"), before);
+    }
+
+    #[test]
+    fn a_missing_proc_is_not_reported_as_a_missing_file() {
+        let exe = std::env::current_exe().expect("test binary");
+        let inode = open_regular_path(&exe).expect("pin");
+        let err = reopen_through("/nonexistent/fd", &inode, false, 0).expect_err("no /proc");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("is /proc mounted?"), "{err}");
+    }
+
+    #[test]
+    fn a_shard_file_is_opened_in_blocking_mode() {
+        let path = std::env::temp_dir().join(format!("emberkv-blocking-{}", std::process::id()));
+        File::create(&path).expect("create");
+        let opened = open_shard_file(&path, true);
+        let _ = fs::remove_file(&path);
+        let file = opened.expect("open");
+        let info =
+            fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())).expect("fdinfo");
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .expect("flags line");
+        let flags = i32::from_str_radix(flags.trim(), 8).expect("octal");
+        assert_eq!(flags & libc::O_NONBLOCK, 0, "{flags:o}");
     }
 
     #[test]

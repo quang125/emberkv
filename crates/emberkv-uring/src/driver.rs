@@ -362,8 +362,16 @@ impl Waker {
     /// Wakes the driver thread if it is not already scheduled to wake.
     /// Push messages to the channel before calling this.
     pub fn wake(&self) {
-        if !self.signaled.swap(true, Ordering::SeqCst) && (&*self.tx).write_all(&[1]).is_err() {
-            self.signaled.store(false, Ordering::SeqCst);
+        if self.signaled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Err(err) = (&*self.tx).write_all(&[1]) {
+            // A full socket already holds bytes that wake the driver, which
+            // clears the flag when it drains them. Any other failure may have
+            // left nothing to wake it, so the next call has to write again.
+            if err.kind() != io::ErrorKind::WouldBlock {
+                self.signaled.store(false, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -3040,23 +3048,26 @@ mod tests {
     }
 
     #[test]
-    fn failed_wake_write_allows_later_notification() {
-        let (waker, mut receiver) = wake_pair().unwrap();
+    fn full_wake_socket_keeps_the_flag_until_the_driver_drains_it() {
+        let (waker, receiver) = wake_pair().unwrap();
         let mut tx = &*waker.tx;
-        let mut filled = 0;
         loop {
             match tx.write(&[0]) {
-                Ok(1) => filled += 1,
+                Ok(1) => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 other => panic!("unexpected write result: {other:?}"),
             }
         }
         waker.wake(); // The socket cannot accept even one byte.
-        receiver.rx.read_exact(&mut vec![0; filled]).unwrap();
+        assert!(receiver.signaled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn failed_wake_write_allows_later_notification() {
+        let (waker, receiver) = wake_pair().unwrap();
+        waker.tx.shutdown(std::net::Shutdown::Write).unwrap();
         waker.wake();
-        let mut byte = [0];
-        receiver.rx.read_exact(&mut byte).unwrap();
-        assert_eq!(byte, [1]);
+        assert!(!receiver.signaled.load(Ordering::SeqCst));
     }
 
     // Kills P2 (`drain_wake` never clears flag) and P3 (wake poll never re-armed).
