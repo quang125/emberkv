@@ -4,8 +4,10 @@
 //! workloads A, B, C, D, and F, and `trace` replays Twitter cache-trace CSV
 //! files. Supports closed-loop and open-loop pacing, mixed durable/cache
 //! classes with configurable TTL distributions, optional result files with full
-//! `STATS` snapshots, and an in-process embedded mode backed by `emberkv-core`
-//! and `emberkv-uring` without TCP.
+//! `STATS` snapshots, an in-process embedded mode backed by `emberkv-core` and
+//! `emberkv-uring` without TCP, and `--proto <ember|resp>` (default `ember`)
+//! for TCP `fill` and `mix` runs so one load generator can measure emberkv,
+//! Redis, and Valkey.
 
 #![forbid(unsafe_code)]
 
@@ -14,6 +16,7 @@ pub mod fsync_floor;
 pub mod hist;
 pub mod record;
 pub mod report;
+pub mod resp;
 pub mod trace;
 pub mod workload;
 
@@ -42,6 +45,7 @@ use crate::record::{
     classify_value, versioned_value, RecordTable, VerifyOutcome, MIN_RECORD_VALUE_SIZE,
 };
 use crate::report::{collect_tcp_stats, format_hit_rate, format_us, RunReport, StatsSnapshot};
+use crate::resp::{RespClient, RespReply};
 use crate::trace::{replay_trace, TraceCfg, DEFAULT_MAX_SECONDS, DEFAULT_SPEED};
 use crate::workload::{
     choose_class, digits, key_for, value_for, Mode, Rng, TtlDist, Workload, Zipf, SEED,
@@ -54,9 +58,13 @@ pub const EXIT_FAILURE: i32 = 1;
 
 /// How to run the program, printed on a bad command line.
 pub const USAGE: &str = "usage:
-  emberkv-bench fill --port <base port> [--host <host>] --keys <n> --key-size <bytes> --value-size <bytes> [--class cache|durable] [--record <path>] [--record-seed <u64>]
+  emberkv-bench fill --port <base port> [--host <host>] [--proto ember|resp] --keys <n> --key-size <bytes> --value-size <bytes> [--class cache|durable] [--record <path>] [--record-seed <u64>]
   emberkv-bench stats --port <base port> [--host <host>] [--shard <id|all>]
   emberkv-bench mix  (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
+                     [--proto ember|resp]
+                       resp is TCP only (single port); accepts --class cache (or --durable-pct 0)
+                       and --class durable (plain SET; server durability config); --record and
+                       --per-shard are usage errors and emberkv STATS are reported as absent
                      --keys <n> --get-pct <0..100> (--seconds <s> | --ops <n>) (--conns <c> | --threads <t>) --zipf <theta>
                      [--warmup-seconds <s, default 0>] [--warmup-max-seconds <s, default 20 * warmup-seconds>]
                        warm-up runs in windows of --warmup-seconds until 3 in a row are stable
@@ -215,7 +223,15 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError> {
         "fill" => {
             let cfg = FillCfg::parse(rest)?;
             let done = fill(&cfg)?;
-            write_lines(out, &[("filled", done.to_string())])
+            write_lines(out, &[("filled", done.to_string())])?;
+            if cfg.proto == Proto::Resp && cfg.class == Class::Durable {
+                if let Err(e) = writeln!(out, "resp_class=durable durability=server_config") {
+                    return failed(format!("cannot write the result: {e}"));
+                }
+                out.flush()
+                    .or_else(|e| failed(format!("cannot write the result: {e}")))?;
+            }
+            Ok(())
         }
         "stats" => {
             let flags = Flags::parse(rest, &["host", "port", "shard"], &[])?;
@@ -354,7 +370,11 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
             err_full: r.err_full,
             err_corrupt: r.err_corrupt,
             latency_over_100s: r.over_max,
-            shard_ops: r.shard_ops.clone(),
+            shard_ops: if spec.proto == Proto::Resp {
+                Vec::new()
+            } else {
+                r.shard_ops.clone()
+            },
             warmup_windows: r.warmup_windows.clone(),
             warmup_elapsed_s: r.warmup_elapsed_s,
             warmup_stable_spread_pct: r.warmup_stable_spread_pct,
@@ -365,6 +385,10 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
             shutdown_device_bytes_written: r.shutdown_device_bytes_written,
             stats_before: r.stats_before.clone(),
             stats_after: r.stats_after.clone(),
+            resp_durable: spec.proto == Proto::Resp && spec.durable_pct == 100,
+            emberkv_stats_absent: spec.proto == Proto::Resp,
+            info_before: r.info_before.clone(),
+            info_after: r.info_after.clone(),
         };
         if let Err(e) = report.write_to(path) {
             return failed(e);
@@ -390,6 +414,11 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
     }
     for (name, value) in &summary {
         if let Err(e) = writeln!(out, "{name}={value}") {
+            return failed(format!("cannot write the result: {e}"));
+        }
+    }
+    if spec.proto == Proto::Resp && spec.durable_pct == 100 {
+        if let Err(e) = writeln!(out, "resp_class=durable durability=server_config") {
             return failed(format!("cannot write the result: {e}"));
         }
     }
@@ -487,6 +516,37 @@ impl Flags {
     }
 }
 
+/// Wire protocol spoken over TCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proto {
+    Ember,
+    Resp,
+}
+
+impl Proto {
+    fn parse(text: &str) -> Result<Proto, BenchError> {
+        match text {
+            "ember" => Ok(Proto::Ember),
+            "resp" => Ok(Proto::Resp),
+            other => usage(format!("--proto: `{other}` is neither ember nor resp")),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Proto::Ember => "ember",
+            Proto::Resp => "resp",
+        }
+    }
+}
+
+fn proto_of(flags: &Flags) -> Result<Proto, BenchError> {
+    match flags.text("proto") {
+        None => Ok(Proto::Ember),
+        Some(t) => Proto::parse(t),
+    }
+}
+
 /// Where a TCP server is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
@@ -508,6 +568,16 @@ impl Target {
 
     fn connect(&self) -> Result<Client, BenchError> {
         match Client::connect(&self.host, self.port) {
+            Ok(c) => Ok(c),
+            Err(e) => failed(format!(
+                "cannot connect to {}:{}: {e}",
+                self.host, self.port
+            )),
+        }
+    }
+
+    fn connect_resp(&self) -> Result<RespClient, BenchError> {
+        match RespClient::connect(&self.host, self.port) {
             Ok(c) => Ok(c),
             Err(e) => failed(format!(
                 "cannot connect to {}:{}: {e}",
@@ -779,6 +849,7 @@ fn parse_fsync_floor_cfg(args: &[String]) -> Result<FsyncFloorCfg, BenchError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FillCfg {
     target: Target,
+    proto: Proto,
     keys: u64,
     key_size: usize,
     value_size: usize,
@@ -794,6 +865,7 @@ impl FillCfg {
             &[
                 "host",
                 "port",
+                "proto",
                 "keys",
                 "key-size",
                 "value-size",
@@ -803,10 +875,12 @@ impl FillCfg {
             ],
             &[],
         )?;
+        let proto = proto_of(&flags)?;
         let record = flags.text("record").map(PathBuf::from);
         let record_seed: u64 = flags.optional("record-seed")?.unwrap_or(SEED);
         let cfg = FillCfg {
             target: Target::from(&flags)?,
+            proto,
             keys: flags.require("keys")?,
             key_size: flags.require("key-size")?,
             value_size: flags.require("value-size")?,
@@ -815,6 +889,14 @@ impl FillCfg {
             record_seed,
         };
         check_sizes(cfg.keys, cfg.key_size, cfg.value_size)?;
+        if cfg.proto == Proto::Resp {
+            if cfg.record.is_some() {
+                return usage("--record cannot be used with --proto resp");
+            }
+            if flags.text("record-seed").is_some() {
+                return usage("--record-seed cannot be used with --proto resp");
+            }
+        }
         if cfg.record.is_some() {
             if cfg.class != Class::Durable {
                 return usage("--record in fill requires --class durable");
@@ -843,6 +925,44 @@ fn fill(cfg: &FillCfg) -> Result<u64, BenchError> {
 }
 
 fn fill_stoppable(cfg: &FillCfg, stop: Option<&AtomicBool>) -> Result<u64, BenchError> {
+    if cfg.proto == Proto::Resp {
+        let mut client = cfg.target.connect_resp()?;
+        let mut next = 0u64;
+        while next < cfg.keys {
+            if stop.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return failed("fill interrupted by signal");
+            }
+            let end = cfg.keys.min(next + FILL_BATCH as u64);
+            let mut pipe = client.pipeline();
+            for i in next..end {
+                pipe.set(
+                    &key_for(i, cfg.key_size),
+                    &value_for(i, cfg.value_size),
+                    None,
+                );
+            }
+            let replies = match pipe.finish() {
+                Ok(r) => r,
+                Err(e) => return failed(format!("batch at key {next}: {e}")),
+            };
+            for (i, r) in (next..end).zip(&replies) {
+                match r {
+                    RespReply::Simple(s) if s == "OK" => {}
+                    RespReply::Error(msg) => {
+                        return failed(format!("PUT of key {i} answered -{msg}"));
+                    }
+                    other => {
+                        return failed(format!(
+                            "PUT of key {i} answered unexpected reply {other:?}"
+                        ));
+                    }
+                }
+            }
+            next = end;
+        }
+        return Ok(next);
+    }
+
     let mut client = cfg.target.connect()?;
     if let Some(path) = &cfg.record {
         let rec = if path.exists() {
@@ -1216,6 +1336,7 @@ struct RunSpec {
     command: &'static str,
     workload: Option<Workload>,
     target: TargetCfg,
+    proto: Proto,
     keys: u64,
     cache_keys: u64,
     get_pct: u8,
@@ -1250,6 +1371,7 @@ impl RunSpec {
         let mut allowed = RUN_VALUE_FLAGS.to_vec();
         allowed.push("get-pct");
         allowed.push("pipeline");
+        allowed.push("proto");
         let flags = Flags::parse(args, &allowed, RUN_BOOL_FLAGS)?;
         let get_pct: u8 = flags.require("get-pct")?;
         if get_pct > 100 {
@@ -1351,7 +1473,24 @@ impl RunSpec {
         let per_shard = flags.flag("per-shard");
         let allow_err_full = flags.flag("allow-err-full");
         let allow_all_miss = flags.flag("allow-all-miss");
+        let proto = proto_of(flags)?;
         let record = flags.text("record").map(PathBuf::from);
+        if proto == Proto::Resp {
+            if flags.flag("embedded") {
+                return usage("--proto resp requires TCP mode (--port), not --embedded");
+            }
+            if record.is_some() {
+                return usage("--record cannot be used with --proto resp");
+            }
+            if per_shard {
+                return usage("--per-shard cannot be used with --proto resp");
+            }
+            if flags.text("durable-pct").is_some() && durable_pct > 0 {
+                return usage(
+                    "--durable-pct > 0 cannot be used with --proto resp; use --class cache or --class durable",
+                );
+            }
+        }
         if record.is_some() {
             if durable_pct == 0 {
                 return usage(
@@ -1398,6 +1537,7 @@ impl RunSpec {
             command,
             workload,
             target,
+            proto,
             keys,
             cache_keys,
             get_pct,
@@ -1433,6 +1573,9 @@ impl RunSpec {
         match &self.target {
             TargetCfg::Tcp(t) => {
                 p.push(("transport".into(), "tcp".into()));
+                if self.proto == Proto::Resp {
+                    p.push(("proto".into(), self.proto.name().into()));
+                }
                 p.push(("host".into(), t.host.clone()));
                 p.push(("port".into(), t.port.to_string()));
             }
@@ -1494,9 +1637,10 @@ impl RunSpec {
     }
 }
 
-/// Connection handle for either TCP or embedded mode.
+/// Connection handle for ember TCP, RESP2 TCP, or embedded mode.
 enum Session {
     Tcp(Client),
+    Resp(RespClient),
     Embedded(EmbeddedSession),
 }
 
@@ -1504,6 +1648,7 @@ impl Session {
     fn nshards(&self) -> u16 {
         match self {
             Session::Tcp(c) => c.nshards(),
+            Session::Resp(_) => 1,
             Session::Embedded(s) => s.nshards(),
         }
     }
@@ -1511,6 +1656,7 @@ impl Session {
     fn shard_for(&self, class: Class, key: &[u8]) -> u16 {
         match self {
             Session::Tcp(c) => c.shard_for(class, key),
+            Session::Resp(_) => 0,
             Session::Embedded(s) => s.shard_for(class, key),
         }
     }
@@ -1518,6 +1664,11 @@ impl Session {
     fn get(&mut self, class: Class, key: &[u8]) -> Result<Result<Option<Vec<u8>>, Status>, String> {
         match self {
             Session::Tcp(c) => c.get(class, key).map_err(|e| e.to_string()),
+            Session::Resp(c) => match c.get(key) {
+                Ok(Ok(val)) => Ok(Ok(val)),
+                Ok(Err(msg)) => Err(format!("answered -{msg}")),
+                Err(e) => Err(e.to_string()),
+            },
             Session::Embedded(s) => s.get(class, key),
         }
     }
@@ -1531,9 +1682,28 @@ impl Session {
     ) -> Result<Result<(), Status>, String> {
         match self {
             Session::Tcp(c) => c.put(class, key, value, ttl_s).map_err(|e| e.to_string()),
+            Session::Resp(c) => {
+                let ttl_ms = if ttl_s == 0 {
+                    None
+                } else {
+                    Some(u64::from(ttl_s) * 1000)
+                };
+                match c.set(key, value, ttl_ms) {
+                    Ok(Ok(())) => Ok(Ok(())),
+                    Ok(Err(msg)) => Err(format!("answered -{msg}")),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
             Session::Embedded(s) => s.put(class, key, value, ttl_s),
         }
     }
+}
+
+/// Separate connection used to capture server counters or `INFO` before and
+/// after a measured run when `--out` is given.
+enum StatsClient {
+    Ember(Client),
+    Resp(RespClient),
 }
 
 /// What one worker saw, including per-shard completed operations (T-8.5).
@@ -1582,6 +1752,8 @@ struct MixResult {
     shutdown_device_bytes_written: Option<u64>,
     stats_before: StatsSnapshot,
     stats_after: StatsSnapshot,
+    info_before: Option<String>,
+    info_after: Option<String>,
 }
 
 fn prefill_classes(durable_pct: u8) -> Vec<Class> {
@@ -1858,20 +2030,32 @@ fn execute_run_stoppable(
     }
 
     let want_stats = spec.out_path.is_some();
-    let (mut sessions, mut embedded_store, mut stats_client) = match &spec.target {
-        TargetCfg::Tcp(target) => {
+    let (mut sessions, mut embedded_store, mut stats_client) = match (&spec.target, spec.proto) {
+        (TargetCfg::Tcp(target), Proto::Ember) => {
             let mut sessions = Vec::with_capacity(spec.conns);
             for _ in 0..spec.conns {
                 sessions.push(Session::Tcp(target.connect()?));
             }
             let stats_client = if want_stats {
-                Some(target.connect()?)
+                Some(StatsClient::Ember(target.connect()?))
             } else {
                 None
             };
             (sessions, None, stats_client)
         }
-        TargetCfg::Embedded(ecfg) => {
+        (TargetCfg::Tcp(target), Proto::Resp) => {
+            let mut sessions = Vec::with_capacity(spec.conns);
+            for _ in 0..spec.conns {
+                sessions.push(Session::Resp(target.connect_resp()?));
+            }
+            let stats_client = if want_stats {
+                Some(StatsClient::Resp(target.connect_resp()?))
+            } else {
+                None
+            };
+            (sessions, None, stats_client)
+        }
+        (TargetCfg::Embedded(ecfg), Proto::Ember) => {
             let mut store = EmbeddedStore::open(ecfg, spec.conns).map_err(BenchError::Failed)?;
             if ecfg.prefill {
                 prefill_store(&store, spec)?;
@@ -1881,6 +2065,9 @@ fn execute_run_stoppable(
                 .map(|i| Session::Embedded(store.take_session(i)))
                 .collect();
             (sessions, Some(store), None)
+        }
+        (TargetCfg::Embedded(_), Proto::Resp) => {
+            unreachable!("RunSpec rejects --proto resp with --embedded")
         }
     };
 
@@ -1938,10 +2125,18 @@ fn execute_run_stoppable(
     };
     // Nothing below returns before the record is saved: failures are kept here.
     let interrupted = || stop_flag.is_some_and(|f| f.load(Ordering::Acquire));
-    let capture = |sc: &mut Option<Client>, es: &Option<EmbeddedStore>| match (sc, es) {
-        (Some(c), _) => collect_tcp_stats(c),
+    let capture = |sc: &mut Option<StatsClient>, es: &Option<EmbeddedStore>| match (sc, es) {
+        (Some(StatsClient::Ember(c)), _) => collect_tcp_stats(c),
         (None, Some(store)) => store.stats_all(),
         _ => Ok(Vec::new()),
+    };
+    let capture_info = |sc: &mut Option<StatsClient>| match sc {
+        Some(StatsClient::Resp(c)) => match c.info() {
+            Ok(Ok(text)) => Ok(Some(text.replace("\r\n", "\n"))),
+            Ok(Err(msg)) => Err(format!("INFO answered -{msg}")),
+            Err(e) => Err(format!("INFO: {e}")),
+        },
+        _ => Ok(None),
     };
     let sectors = |ds: &Option<PathBuf>| {
         ds.as_deref()
@@ -2070,6 +2265,17 @@ fn execute_run_stoppable(
     } else {
         Vec::new()
     };
+    let info_before = if want_stats && warmed && stats_err.is_none() && !interrupted() {
+        match capture_info(&mut stats_client) {
+            Ok(i) => i,
+            Err(e) => {
+                stats_err = Some(e);
+                None
+            }
+        }
+    } else {
+        None
+    };
     let sectors_before_measure = if warmed && stats_err.is_none() && !interrupted() {
         sectors(&spec.drive_stat).unwrap_or_else(|e| {
             stats_err = Some(e);
@@ -2174,6 +2380,11 @@ fn execute_run_stoppable(
     } else {
         Vec::new()
     };
+    let info_after = if want_stats {
+        capture_info(&mut stats_client).map_err(BenchError::Failed)?
+    } else {
+        None
+    };
     let sectors_after_measure = match &spec.drive_stat {
         Some(ds) => Some(read_drive_sectors(ds)?),
         None => None,
@@ -2275,6 +2486,8 @@ fn execute_run_stoppable(
         shutdown_device_bytes_written,
         stats_before,
         stats_after,
+        info_before,
+        info_after,
     })
 }
 
@@ -2592,6 +2805,9 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
         match (ctx.session, ctx.duration) {
             (Session::Tcp(client), Some(duration)) => {
                 return pipeline_worker(spec, client, rng, ctx.zipf, ctx.cache_zipf, duration);
+            }
+            (Session::Resp(client), Some(duration)) => {
+                return resp_pipeline_worker(spec, client, rng, ctx.zipf, ctx.cache_zipf, duration);
             }
             // `RunSpec` parsing refuses every other combination.
             _ => unreachable!("--pipeline needs a server and --seconds"),
@@ -2961,6 +3177,137 @@ fn check_reply(r: &Planned, reply: &Reply, value_size: usize) -> Result<(), Stri
         (true, Status::Ok | Status::NotFound) | (false, Status::Ok) => Ok(()),
         (true, status) => Err(format!("GET of key {key_id} answered {status:?}")),
         (false, status) => Err(format!("PUT of key {key_id} answered {status:?}")),
+    }
+}
+
+/// The closed loop of `mix --proto resp --pipeline <d>`, `d > 1`: sends
+/// batches of `d` RESP2 requests on one connection until `duration` elapses,
+/// drawing from the RNG in the same order as `pipeline_worker`.
+fn resp_pipeline_worker(
+    spec: &RunSpec,
+    client: &mut RespClient,
+    mut rng: Rng,
+    zipf: &Zipf,
+    cache_zipf: &Zipf,
+    duration: Duration,
+) -> WorkerResult {
+    let depth = spec.pipeline;
+    let mut done = WorkerResult {
+        hist: Histogram::new(),
+        ops: 0,
+        requests: 0,
+        hit_cache: 0,
+        miss_cache: 0,
+        hit_durable: 0,
+        miss_durable: 0,
+        err_full: 0,
+        err_corrupt: 0,
+        shard_ops: vec![0],
+        elapsed: Duration::ZERO,
+        errors: Vec::new(),
+    };
+    let mut batch = Vec::with_capacity(depth);
+    let mut read_at = vec![None; depth];
+    let begin = Instant::now();
+    loop {
+        batch.clear();
+        for _ in 0..depth {
+            let class = choose_class(spec.durable_pct, &mut rng);
+            let is_get = rng.below(100) < u64::from(spec.get_pct);
+            let key_id = match class {
+                Class::Durable => zipf.sample_key(&mut rng),
+                Class::Cache => cache_zipf.sample_key(&mut rng),
+            };
+            let key = key_for(key_id, spec.key_size);
+            let ttl_s = if is_get { 0 } else { spec.ttl.sample(&mut rng) };
+            batch.push(Planned {
+                class,
+                is_get,
+                key_id,
+                key,
+                shard: 0,
+                ttl_s,
+            });
+        }
+        let mut pipe = client.pipeline();
+        for r in &batch {
+            if r.is_get {
+                pipe.get(&r.key);
+            } else {
+                let value = value_for(r.key_id, spec.value_size);
+                let ttl_ms = if r.ttl_s == 0 {
+                    None
+                } else {
+                    Some(u64::from(r.ttl_s) * 1000)
+                };
+                pipe.set(&r.key, &value, ttl_ms);
+            }
+        }
+        read_at.fill(None);
+        let sent = Instant::now();
+        let replies = pipe.finish_with(|i| read_at[i] = Some(Instant::now()));
+        let now = Instant::now();
+        done.elapsed = now - begin;
+        done.requests += depth as u64;
+        let replies = match replies {
+            Ok(replies) => replies,
+            Err(e) => {
+                done.errors.push(format!("batch of {depth} requests: {e}"));
+                break;
+            }
+        };
+        for ((r, reply), &at) in batch.iter().zip(replies).zip(&read_at) {
+            let hit = match check_resp_reply(r, &reply, spec.value_size) {
+                Ok(hit) => hit,
+                Err(msg) => {
+                    done.errors.push(msg);
+                    continue;
+                }
+            };
+            if r.is_get {
+                match (r.class, hit) {
+                    (Class::Cache, true) => done.hit_cache += 1,
+                    (Class::Cache, false) => done.miss_cache += 1,
+                    (Class::Durable, true) => done.hit_durable += 1,
+                    (Class::Durable, false) => done.miss_durable += 1,
+                }
+            }
+            let lat = at.unwrap_or(now).saturating_duration_since(sent);
+            done.hist
+                .record(u64::try_from(lat.as_nanos()).unwrap_or(u64::MAX));
+            done.ops += 1;
+            done.shard_ops[0] += 1;
+        }
+        if !done.errors.is_empty() || done.elapsed >= duration {
+            break;
+        }
+    }
+    done
+}
+
+/// Validates one pipelined RESP2 reply; returns `Ok(true)` for a GET hit or
+/// SET OK, `Ok(false)` for a GET null-bulk miss, and `Err` for wrong values,
+/// RESP error replies, or unexpected reply types.
+fn check_resp_reply(r: &Planned, reply: &RespReply, value_size: usize) -> Result<bool, String> {
+    let key_id = r.key_id;
+    match (r.is_get, reply) {
+        (true, RespReply::Bulk(payload)) => {
+            if *payload != value_for(key_id, value_size) {
+                Err(format!("GET of key {key_id} returned a wrong value"))
+            } else {
+                Ok(true)
+            }
+        }
+        (true, RespReply::NullBulk) => Ok(false),
+        (true, RespReply::Error(msg)) => Err(format!("GET of key {key_id} answered -{msg}")),
+        (true, other) => Err(format!(
+            "GET of key {key_id} answered unexpected reply {other:?}"
+        )),
+        (false, RespReply::Simple(s)) if s == "OK" => Ok(true),
+        (false, RespReply::Error(msg)) => Err(format!("PUT of key {key_id} answered -{msg}")),
+        (false, other) => Err(format!(
+            "PUT of key {key_id} answered unexpected reply {other:?}"
+        )),
     }
 }
 
@@ -7420,6 +7767,701 @@ mod tests {
         );
         let rec = RecordTable::load_complete(&rec_path).expect("record cleanly saved");
         assert_eq!(rec.keys(), 20);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ----- RESP2 mode tests (T-9.8) -----
+
+    #[derive(Default)]
+    struct FakeResp {
+        store: Mutex<std::collections::HashMap<Vec<u8>, Vec<u8>>>,
+        gets: AtomicU64,
+        sets: AtomicU64,
+        infos: AtomicU64,
+        px_ms: Mutex<Vec<u64>>,
+        force_err: Mutex<Option<String>>,
+    }
+
+    fn parse_resp_request(buf: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
+        if buf.first() != Some(&b'*') {
+            return None;
+        }
+        let crlf = buf.windows(2).position(|w| w == b"\r\n")?;
+        let argc: usize = std::str::from_utf8(&buf[1..crlf]).ok()?.parse().ok()?;
+        let mut pos = crlf + 2;
+        let mut cmd = Vec::with_capacity(argc);
+        for _ in 0..argc {
+            if buf.get(pos) != Some(&b'$') {
+                return None;
+            }
+            let rel = buf[pos + 1..].windows(2).position(|w| w == b"\r\n")?;
+            let len: usize = std::str::from_utf8(&buf[pos + 1..pos + 1 + rel])
+                .ok()?
+                .parse()
+                .ok()?;
+            pos += 1 + rel + 2;
+            if buf.len() < pos + len + 2 {
+                return None;
+            }
+            cmd.push(buf[pos..pos + len].to_vec());
+            pos += len + 2;
+        }
+        Some((cmd, pos))
+    }
+
+    fn start_fake_resp(fake: &Arc<FakeResp>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let fake = Arc::clone(fake);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { return };
+                let _ = s.set_nodelay(true);
+                let fake = Arc::clone(&fake);
+                thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 65536];
+                    loop {
+                        while let Some((cmd, consumed)) = parse_resp_request(&buf) {
+                            buf.drain(..consumed);
+                            let mut out = Vec::new();
+                            let forced = fake.force_err.lock().expect("lock").clone();
+                            match cmd.first().map(Vec::as_slice) {
+                                Some(b"GET") if cmd.len() == 2 => {
+                                    if let Some(err) = forced {
+                                        out.extend_from_slice(format!("-{err}\r\n").as_bytes());
+                                    } else {
+                                        fake.gets.fetch_add(1, Ordering::SeqCst);
+                                        match fake.store.lock().expect("lock").get(&cmd[1]) {
+                                            Some(v) => {
+                                                out.extend_from_slice(
+                                                    format!("${}\r\n", v.len()).as_bytes(),
+                                                );
+                                                out.extend_from_slice(v);
+                                                out.extend_from_slice(b"\r\n");
+                                            }
+                                            None => out.extend_from_slice(b"$-1\r\n"),
+                                        }
+                                    }
+                                }
+                                Some(b"SET")
+                                    if cmd.len() == 3
+                                        || (cmd.len() == 5
+                                            && cmd[3].eq_ignore_ascii_case(b"PX")) =>
+                                {
+                                    if let Some(err) = forced {
+                                        out.extend_from_slice(format!("-{err}\r\n").as_bytes());
+                                    } else {
+                                        fake.sets.fetch_add(1, Ordering::SeqCst);
+                                        if cmd.len() == 5 {
+                                            let ms: u64 = std::str::from_utf8(&cmd[4])
+                                                .expect("px utf8")
+                                                .parse()
+                                                .expect("px u64");
+                                            fake.px_ms.lock().expect("lock").push(ms);
+                                        }
+                                        fake.store
+                                            .lock()
+                                            .expect("lock")
+                                            .insert(cmd[1].clone(), cmd[2].clone());
+                                        out.extend_from_slice(b"+OK\r\n");
+                                    }
+                                }
+                                Some(b"INFO") if cmd.len() == 1 => {
+                                    fake.infos.fetch_add(1, Ordering::SeqCst);
+                                    let body = b"# Server\r\nredis_version:fake-resp\r\n";
+                                    out.extend_from_slice(
+                                        format!("${}\r\n", body.len()).as_bytes(),
+                                    );
+                                    out.extend_from_slice(body);
+                                    out.extend_from_slice(b"\r\n");
+                                }
+                                Some(b"DBSIZE") if cmd.len() == 1 => {
+                                    let n = fake.store.lock().expect("lock").len();
+                                    out.extend_from_slice(format!(":{n}\r\n").as_bytes());
+                                }
+                                _ => {
+                                    out.extend_from_slice(b"-ERR unknown command\r\n");
+                                }
+                            }
+                            if s.write_all(&out).is_err() {
+                                return;
+                            }
+                        }
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn resp_proto_usage_errors_and_class_rules() {
+        let bad_cmds: &[&[&str]] = &[
+            &[
+                "fill",
+                "--proto",
+                "bogus",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--key-size",
+                "16",
+                "--value-size",
+                "16",
+            ],
+            &[
+                "mix",
+                "--proto",
+                "bogus",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ],
+            &[
+                "mix",
+                "--proto",
+                "resp",
+                "--embedded",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ],
+            &[
+                "fill",
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--key-size",
+                "16",
+                "--value-size",
+                "64",
+                "--class",
+                "durable",
+                "--record",
+                "/tmp/rec",
+            ],
+            &[
+                "fill",
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--key-size",
+                "16",
+                "--value-size",
+                "16",
+                "--record-seed",
+                "42",
+            ],
+            &[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--class",
+                "durable",
+                "--value-size",
+                "64",
+                "--record",
+                "/tmp/rec",
+            ],
+            &[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--per-shard",
+            ],
+            &[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--durable-pct",
+                "50",
+            ],
+            &[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--durable-pct",
+                "100",
+            ],
+            &["stats", "--proto", "resp", "--port", "6379"],
+            &[
+                "trace",
+                "--proto",
+                "resp",
+                "--file",
+                "/tmp/t.csv",
+                "--port",
+                "6379",
+            ],
+            &[
+                "verify", "--proto", "resp", "--port", "6379", "--record", "/tmp/r",
+            ],
+            &[
+                "ycsb",
+                "--proto",
+                "resp",
+                "--workload",
+                "a",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--seconds",
+                "1",
+                "--conns",
+                "1",
+            ],
+        ];
+        for cmd in bad_cmds {
+            let err = run(&args(cmd), &mut Vec::new()).expect_err("must be usage error");
+            assert!(
+                matches!(err, BenchError::Usage(_)),
+                "expected Usage for {cmd:?}, got {err:?}"
+            );
+        }
+
+        // Valid RESP configurations.
+        let fill_default = FillCfg::parse(&args(&[
+            "--port",
+            "6379",
+            "--keys",
+            "10",
+            "--key-size",
+            "16",
+            "--value-size",
+            "16",
+        ]))
+        .expect("default fill");
+        assert_eq!(fill_default.proto, Proto::Ember);
+
+        let fill_resp_dur = FillCfg::parse(&args(&[
+            "--proto",
+            "resp",
+            "--port",
+            "6379",
+            "--keys",
+            "10",
+            "--key-size",
+            "16",
+            "--value-size",
+            "16",
+            "--class",
+            "durable",
+        ]))
+        .expect("resp fill durable");
+        assert_eq!(fill_resp_dur.proto, Proto::Resp);
+        assert_eq!(fill_resp_dur.class, Class::Durable);
+
+        for (extra, want_dpct) in [
+            (&[] as &[&str], 0u8),
+            (&["--class", "cache"][..], 0u8),
+            (&["--durable-pct", "0"][..], 0u8),
+            (&["--class", "durable"][..], 100u8),
+        ] {
+            let mut cmd = args(&[
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ]);
+            cmd.extend(args(extra));
+            let spec = RunSpec::parse_mix(&cmd).expect("valid resp mix");
+            assert_eq!(spec.proto, Proto::Resp);
+            assert_eq!(spec.durable_pct, want_dpct);
+        }
+    }
+
+    #[test]
+    fn resp_end_to_end_fill_mix_depth1_pipeline8_durable_null_and_errors() {
+        let dir = temp("resp-e2e");
+        let fake = Arc::new(FakeResp::default());
+        let port = start_fake_resp(&fake).to_string();
+
+        // 1. fill over RESP2.
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "fill",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "32",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+            ]),
+            &mut out,
+        )
+        .expect("resp fill");
+        assert_eq!(out, b"filled=32\n");
+        {
+            let map = fake.store.lock().expect("lock");
+            assert_eq!(map.len(), 32);
+            assert_eq!(map.get(&key_for(0, 16)), Some(&value_for(0, 24)));
+            assert_eq!(map.get(&key_for(31, 16)), Some(&value_for(31, 24)));
+        }
+        let mut direct = RespClient::connect("127.0.0.1", port.parse().expect("port"))
+            .expect("direct resp connect");
+        assert_eq!(direct.dbsize().expect("dbsize io"), Ok(32));
+
+        // 2. mix depth 1 with --ops, --ttl, and --out.
+        let out_file = dir.join("resp_depth1.txt");
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "32",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+                "--get-pct",
+                "50",
+                "--ops",
+                "64",
+                "--conns",
+                "2",
+                "--zipf",
+                "0",
+                "--ttl",
+                "5",
+                "--out",
+                out_file.to_str().expect("out_file"),
+            ]),
+            &mut out,
+        )
+        .expect("resp mix depth 1");
+        let depth1_stdout = String::from_utf8(out).expect("utf8");
+        assert!(depth1_stdout.contains("ops_per_s="), "{depth1_stdout}");
+        assert!(depth1_stdout.contains("p50_us="), "{depth1_stdout}");
+        assert!(depth1_stdout.contains("p99_us="), "{depth1_stdout}");
+        assert!(depth1_stdout.contains("p999_us="), "{depth1_stdout}");
+        assert!(
+            !depth1_stdout.contains("resp_class=durable"),
+            "{depth1_stdout}"
+        );
+        assert!(fake.gets.load(Ordering::SeqCst) > 0);
+        assert!(fake.sets.load(Ordering::SeqCst) > 32);
+        assert!(fake.infos.load(Ordering::SeqCst) >= 2);
+        assert!(fake
+            .px_ms
+            .lock()
+            .expect("lock")
+            .iter()
+            .all(|&ms| ms == 5000));
+        assert!(!fake.px_ms.lock().expect("lock").is_empty());
+
+        let report_text = fs::read_to_string(&out_file).expect("read report");
+        assert!(report_text.contains("proto=resp\n"), "{report_text}");
+        assert!(
+            report_text.contains("emberkv_stats=absent\n"),
+            "{report_text}"
+        );
+        assert!(
+            report_text.contains("[info_before]\n# Server\nredis_version:fake-resp\n"),
+            "{report_text}"
+        );
+        assert!(
+            report_text.contains("[info_after]\n# Server\nredis_version:fake-resp\n"),
+            "{report_text}"
+        );
+        assert!(!report_text.contains("[stats_before:"), "{report_text}");
+        assert!(!report_text.contains("[per_shard]"), "{report_text}");
+
+        // 3. mix with --pipeline 8.
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "32",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "0.15",
+                "--conns",
+                "2",
+                "--zipf",
+                "0",
+                "--pipeline",
+                "8",
+            ]),
+            &mut out,
+        )
+        .expect("resp mix pipeline 8");
+        let parsed = lines(&out);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].0, "ops_per_s");
+        assert!(parsed[0].1 > 0.0);
+
+        // 4. mix with --class durable prints resp_class=durable durability=server_config.
+        let dur_file = dir.join("resp_durable.txt");
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "32",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+                "--get-pct",
+                "50",
+                "--ops",
+                "20",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--class",
+                "durable",
+                "--out",
+                dur_file.to_str().expect("dur_file"),
+            ]),
+            &mut out,
+        )
+        .expect("resp mix durable");
+        let dur_stdout = String::from_utf8(out).expect("utf8");
+        assert!(
+            dur_stdout.contains("resp_class=durable durability=server_config\n"),
+            "{dur_stdout}"
+        );
+        let dur_report = fs::read_to_string(&dur_file).expect("read dur report");
+        assert!(
+            dur_report.contains("resp_class=durable durability=server_config\n"),
+            "{dur_report}"
+        );
+
+        // 5. RESP null bulk counts as a miss.
+        fake.store.lock().expect("lock").clear();
+        let miss_err = run(
+            &args(&[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "10",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+                "--get-pct",
+                "100",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ]),
+            &mut Vec::new(),
+        )
+        .expect_err("all-miss read-only run must fail");
+        assert!(
+            matches!(miss_err, BenchError::Failed(ref m) if m.contains("every GET missed")),
+            "{miss_err:?}"
+        );
+        let miss_spec = RunSpec::parse_mix(&args(&[
+            "--proto",
+            "resp",
+            "--port",
+            &port,
+            "--keys",
+            "10",
+            "--key-size",
+            "16",
+            "--value-size",
+            "24",
+            "--get-pct",
+            "100",
+            "--ops",
+            "10",
+            "--conns",
+            "1",
+            "--zipf",
+            "0",
+            "--allow-all-miss",
+        ]))
+        .expect("miss spec");
+        let miss_res = execute_run(&miss_spec).expect("allow-all-miss run");
+        assert_eq!(miss_res.hit_cache, 0);
+        assert_eq!(miss_res.miss_cache, 10);
+
+        // 6. -ERR, -OOM, -LOADING count as errors at depth 1 and --pipeline 8.
+        for reply in ["ERR simulated", "OOM maxmemory", "LOADING busy"] {
+            *fake.force_err.lock().expect("lock") = Some(reply.to_string());
+            let err = run(
+                &args(&[
+                    "mix",
+                    "--proto",
+                    "resp",
+                    "--port",
+                    &port,
+                    "--keys",
+                    "10",
+                    "--key-size",
+                    "16",
+                    "--value-size",
+                    "24",
+                    "--get-pct",
+                    "50",
+                    "--ops",
+                    "4",
+                    "--conns",
+                    "1",
+                    "--zipf",
+                    "0",
+                ]),
+                &mut Vec::new(),
+            )
+            .expect_err("RESP error reply must fail mix");
+            assert!(
+                matches!(err, BenchError::Failed(ref m) if m.contains(&format!("-{reply}"))),
+                "expected -{reply} in {err:?}"
+            );
+        }
+        *fake.force_err.lock().expect("lock") = Some("OOM maxmemory".to_string());
+        let pipe_err = run(
+            &args(&[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "10",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "0.1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--pipeline",
+                "8",
+            ]),
+            &mut Vec::new(),
+        )
+        .expect_err("RESP error reply must fail pipelined mix");
+        assert!(
+            matches!(pipe_err, BenchError::Failed(ref m) if m.contains("-OOM maxmemory")),
+            "{pipe_err:?}"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

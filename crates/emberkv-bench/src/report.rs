@@ -60,6 +60,10 @@ pub struct RunReport {
     pub shutdown_device_bytes_written: Option<u64>,
     pub stats_before: StatsSnapshot,
     pub stats_after: StatsSnapshot,
+    pub resp_durable: bool,
+    pub emberkv_stats_absent: bool,
+    pub info_before: Option<String>,
+    pub info_after: Option<String>,
 }
 
 /// A latency in microseconds; `INCONCLUSIVE` when it is not finite, which
@@ -114,6 +118,12 @@ impl RunReport {
             "hit_rate_durable={}",
             format_hit_rate(self.hit_durable, self.miss_durable)
         );
+        if self.resp_durable {
+            let _ = writeln!(s, "resp_class=durable durability=server_config");
+        }
+        if self.emberkv_stats_absent {
+            let _ = writeln!(s, "emberkv_stats=absent");
+        }
         if let Some(b) = self.measure_ssd_bytes_written {
             let _ = writeln!(s, "measure_ssd_bytes_written={b}");
         }
@@ -166,6 +176,20 @@ impl RunReport {
                 s.push('\n');
             }
         }
+        if let Some(text) = &self.info_before {
+            let _ = writeln!(s, "[info_before]");
+            s.push_str(text);
+            if !text.ends_with('\n') {
+                s.push('\n');
+            }
+        }
+        if let Some(text) = &self.info_after {
+            let _ = writeln!(s, "[info_after]");
+            s.push_str(text);
+            if !text.ends_with('\n') {
+                s.push('\n');
+            }
+        }
         s
     }
 
@@ -212,6 +236,10 @@ mod tests {
             shutdown_device_bytes_written: None,
             stats_before: vec![(0, "get_cache=1\nput_cache=2\n".into())],
             stats_after: vec![(0, "get_cache=251\nput_cache=252\n".into())],
+            resp_durable: false,
+            emberkv_stats_absent: false,
+            info_before: None,
+            info_after: None,
         };
         let text = report.render();
         assert!(text.contains("[params]\ncommand=ycsb\nworkload=A\nkeys=1000\n"));
