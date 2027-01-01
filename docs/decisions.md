@@ -340,3 +340,16 @@ D-1 to D-19 were settled when the initial documentation package was written (202
 - **Choice:** B. When the stable disk state after a crash meets D-32, a warm start is allowed and cache keys may be found with values the model allows. In every other crash the cache must be empty.
 - **Safety:** The clean superblock is submitted only after the checkpoint and all data are fsynced, and no request is accepted after that point.
 - **Affects:** `sim.md` section 6.2; `architecture.md` section 13.4.
+
+## D-38: Both superblock copies name a checkpoint before anything is released
+
+- **Status:** APPROVED (by the coordinator, under the human's delegation); for the human to confirm
+- **Date:** 2027-01-01
+- **Context:** Recovery falls back to the older superblock copy when the newer one is damaged or cannot be read twice. Since stage 7 the older copy can name a checkpoint whose CKPT segments and returned segments have been trimmed and reused, so the fallback loses confirmed durable records without a sign, or refuses to open.
+- **Options:** (A) Refuse the fallback: a superblock torn by a crash looks like a damaged one, so a crash could leave a store that does not open (INV-19). (B) Hold returned segments for one more checkpoint: a larger reserve, later reclaim and new state on disk. (C) Write every new superblock to both copies before releasing anything.
+- **Choice:** C. After the superblock `sb_seq = k + 1` of a checkpoint is durable, `k + 2` with the same content goes to the other copy and is synced; only then does the checkpoint take effect and release segments. Recovery and warm start do the same before `Trim` and `Ready`. No format change.
+- **Cost:** One 4 KiB write and one sync more per checkpoint and per opening. `sb_seq` grows by 2.
+- **Safety:** While one copy is written the other is durable, valid and the newest (INV-19). A clean close still starts warm (D-32); a crash between its two writes leaves the newest copy clean and both valid, and the checkpoint it names is complete.
+- **Also:** Both copies carry the epoch of the run, so losing one cannot make the next run use that epoch again.
+- **Numbering:** D-37 is reserved for the Zipf decision.
+- **Affects:** `architecture.md` sections 12.3, 12.4, 13; `formats.md` section 8.1; `invariants.md` INV-12, INV-19; `sim.md` sections 3 and 4.
