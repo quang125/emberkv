@@ -24,6 +24,8 @@
 #       Print a table of steps (done, failed, running, waiting, skipped, left)
 #       with start/end UTC timestamps, elapsed seconds, estimates, and exit
 #       codes.
+#   scripts/cloud-run.sh report --out <dir>
+#       Rebuild reports from the available raw evidence.
 #   scripts/cloud-run.sh pack   --out <dir> [options]
 #       Create one tar.zst (or tar.gz) archive of results, logs, and machine
 #       description, excluding store files and traces, and redacting host
@@ -52,7 +54,7 @@
 #   CLOUD_ODIRECT_PROBE      (optional test override: ok|einval)
 #   CLOUD_FREE_GB_OVERRIDE   (optional test override for free GiB on --data-dir)
 #   CLOUD_REDACT_HOST        (optional extra hostname to scrub in pack)
-#   CLOUD_REDACT_USER        (optional extra username to scrub in pack)
+#   CLOUD_REDACT_USER        (optional extra username or full name to scrub in pack)
 #   CLOUD_REDACT_PROJECT     (optional extra project ID to scrub in pack)
 set -euo pipefail
 
@@ -82,6 +84,7 @@ TRACE_FILE_ARG="${TRACE_FILE:-}"
 PLP="unknown"
 MEM_LIMIT="8G"
 RUNS="3"
+PROTOCOL_RUNS="3"
 BIN_DIR="${BENCH_BIN_DIR:-$ROOT/target/release}"
 BENCH_ROOT="${BENCH_ROOT:-/opt/bench-systems}"
 ARCHIVE_PATH=""
@@ -106,20 +109,21 @@ declare -A STEP_CMD=()
 declare -A STEP_NOTE=()
 
 # --- Runtime state for cleanup ---
-LOCK_FILE=""
+LOCK_FD=""
 ACTIVE_STEP=""
 ACTIVE_CHILD_PID=""
 PACK_STAGE=""
 
 usage() {
     cat <<'EOF'
-usage: scripts/cloud-run.sh <plan|check|run|status|pack> [options]
+usage: scripts/cloud-run.sh <plan|check|run|status|report|pack> [options]
 
 Subcommands:
   plan    Print ordered steps with exact commands, estimated hours, and reasons
   check   Read-only machine fitness check (exit 1 with list of issues if unfit)
   run     Run plan sequentially under --out DIR (skips done, never wipes drives)
   status  Show step status table (done, failed, running, waiting, skipped, left)
+  report  Rebuild and verify reports, including available bench-run.sh results
   pack    Pack sanitized tar.zst or tar.gz without store files, traces, or PII
 
 Options:
@@ -166,13 +170,13 @@ validate_pos_int() {
 }
 
 parse_args() {
-    (($# >= 1)) || die_usage "missing subcommand (plan|check|run|status|pack)"
+    (($# >= 1)) || die_usage "missing subcommand (plan|check|run|status|report|pack)"
     case "$1" in
     -h | --help)
         usage
         exit 0
         ;;
-    plan | check | run | status | pack)
+    plan | check | run | status | report | pack)
         SUBCMD="$1"
         shift
         ;;
@@ -244,6 +248,7 @@ parse_args() {
     [[ -z "$ARG_CORES" ]] || validate_pos_int "--cores" "$ARG_CORES"
     [[ -z "$ARG_RAM_GB" ]] || validate_pos_int "--ram-gb" "$ARG_RAM_GB"
     validate_pos_int "--runs" "$RUNS"
+    if ((RUNS > PROTOCOL_RUNS)); then PROTOCOL_RUNS="$RUNS"; fi
     validate_pos_int "--min-free-gb" "$MIN_FREE_GIB"
 
     case "$PLP" in
@@ -261,7 +266,7 @@ parse_args() {
     fi
 
     case "$SUBCMD" in
-    run | status | pack)
+    run | status | report | pack)
         [[ -n "$OUT_DIR" ]] || die_usage "$SUBCMD requires --out <dir>"
         ;;
     plan)
@@ -272,6 +277,49 @@ parse_args() {
     if [[ -z "$DATA_DIR" && -n "$OUT_DIR" ]]; then
         DATA_DIR="$OUT_DIR/work"
     fi
+}
+
+disk_for_id() {
+    local entry
+    entry="$(readlink -e -- "$SYS_ROOT/dev/block/$1")" || return 1
+    [[ ! -e "$entry/partition" ]] || entry="${entry%/*}"
+    printf '%s' "${entry##*/}"
+}
+
+# Follow a device-mapper or RAID stack down to its physical disks.
+disk_contains() {
+    local disk="$1" target="$2" slave
+    [[ "$disk" != "$target" ]] || return 0
+    for slave in "$SYS_ROOT/block/$disk/slaves/"*; do
+        [[ -e "$slave" ]] || continue
+        disk_contains "$(whole_disk_name "${slave##*/}")" "$target" && return 0
+    done
+    return 1
+}
+
+system_disk() {
+    local disk="$1" id target backing
+    disk_contains "$DET_ROOT_DISK" "$disk" && return 0
+    while read -r _ _ id _ target _; do
+        case "$target" in
+        /boot | /boot/* | /etc | /usr | /var | /home)
+            backing="$(disk_for_id "$id" 2>/dev/null)" || continue
+            disk_contains "$backing" "$disk" && return 0
+            ;;
+        esac
+    done <"$PROC_ROOT/self/mountinfo"
+    return 1
+}
+
+wipe_candidate() {
+    local name="$1" part
+    [[ -n "$DET_ROOT_DISK" && "$name" =~ ^nvme[0-9]+n[0-9]+$ &&
+        -r "$SYS_ROOT/block/$name/dev" ]] || return 1
+    ! system_disk "$name" || return 1
+    for part in "$SYS_ROOT/block/$name/${name}p"*; do
+        [[ ! -e "$part/partition" ]] || return 1
+    done
+    [[ -z "$(device_use_reason "$name")" ]]
 }
 
 # --- Machine detection helpers (strictly read-only) ---
@@ -357,7 +405,7 @@ detect_root_disk() {
     DET_ROOT_DISK=""
     local mi="$PROC_ROOT/self/mountinfo"
     [[ -r "$mi" ]] || return 0
-    local line dev target tail rest src majmin entry base
+    local line dev target tail rest src base
     while IFS= read -r line; do
         [[ "$line" == *' - '* ]] || continue
         read -r _ _ dev _ target _ <<<"${line%% - *}"
@@ -365,20 +413,15 @@ detect_root_disk() {
         tail="${line#* - }"
         rest="${tail#* }"
         src="${rest%% *}"
-        if [[ "$src" == /dev/* ]]; then
-            DET_ROOT_DISK="$(whole_disk_name "$src")"
+        if DET_ROOT_DISK="$(disk_for_id "$dev" 2>/dev/null)"; then
             return 0
         fi
-        majmin="$dev"
-        if [[ "$majmin" =~ ^[1-9][0-9]*:[0-9]+$ && -e "$SYS_ROOT/dev/block/$majmin" ]]; then
-            entry="$(readlink -e -- "$SYS_ROOT/dev/block/$majmin" 2>/dev/null || true)"
-            if [[ -n "$entry" ]]; then
-                [[ ! -e "$entry/partition" ]] || entry="${entry%/*}"
-                base="${entry##*/}"
-                DET_ROOT_DISK="$(whole_disk_name "$base")"
-                return 0
-            fi
+        if [[ "$src" == /dev/* ]]; then
+            base="$(readlink -f -- "$src" 2>/dev/null || printf '%s' "$src")"
+            base="$(whole_disk_name "$base")"
+            if [[ -r "$SYS_ROOT/block/$base/dev" ]]; then DET_ROOT_DISK="$base"; fi
         fi
+        return 0
     done <"$mi"
 }
 
@@ -459,7 +502,7 @@ detect_nvme_drives() {
     PRIMARY_WIPE_DRIVE=""
     detect_root_disk
 
-    local list=() d name reason
+    local list=() d name
     if [[ -n "$ARG_DRIVES" ]]; then
         IFS=, read -r -a list <<<"$ARG_DRIVES"
         for d in "${list[@]}"; do
@@ -468,11 +511,7 @@ detect_nvme_drives() {
             name="${d#/dev/}"
             [[ "$name" != */* ]] || die_usage "invalid drive name: $d"
             DET_ALL_NVME+=("/dev/$name")
-            if [[ "$name" == "$DET_ROOT_DISK" ]]; then
-                continue
-            fi
-            reason="$(device_use_reason "$name")"
-            if [[ -z "$reason" ]]; then
+            if wipe_candidate "$name"; then
                 DET_FREE_NVME+=("/dev/$name")
             fi
         done
@@ -482,11 +521,7 @@ detect_nvme_drives() {
             name="${d##*/}"
             [[ ! -e "$d/partition" ]] || continue
             DET_ALL_NVME+=("/dev/$name")
-            if [[ "$name" == "$DET_ROOT_DISK" ]]; then
-                continue
-            fi
-            reason="$(device_use_reason "$name")"
-            if [[ -z "$reason" ]]; then
+            if wipe_candidate "$name"; then
                 DET_FREE_NVME+=("/dev/$name")
             fi
         done
@@ -495,10 +530,6 @@ detect_nvme_drives() {
 
     if ((${#DET_FREE_NVME[@]} > 0)); then
         PRIMARY_WIPE_DRIVE="${DET_FREE_NVME[0]}"
-    elif ((${#DET_ALL_NVME[@]} > 0)); then
-        PRIMARY_WIPE_DRIVE="${DET_ALL_NVME[0]}"
-    else
-        PRIMARY_WIPE_DRIVE="/dev/nvme0n1"
     fi
 }
 
@@ -521,6 +552,7 @@ build_plan() {
         h4
         h8
         h2-h3
+        h4-repeat
         s9-emberkv-h5
         s9-emberkv-suite
         s9-compare-external
@@ -529,10 +561,7 @@ build_plan() {
     )
 
     local env_target_flag="--path $(printf '%q' "$DATA_DIR")"
-    if [[ ! -d "$DATA_DIR" && -n "$PRIMARY_WIPE_DRIVE" ]]; then
-        env_target_flag="--device $(printf '%q' "$PRIMARY_WIPE_DRIVE")"
-    fi
-    local q_scripts q_out q_data q_bin q_mnt q_drive q_bench_root
+    local q_scripts q_out q_data q_bin q_mnt q_drive q_bench_root shard_env=""
     q_scripts="$(printf '%q' "$SCRIPTS_DIR")"
     q_out="$(printf '%q' "$OUT_DIR")"
     q_data="$(printf '%q' "$DATA_DIR")"
@@ -540,6 +569,7 @@ build_plan() {
     q_mnt="$(printf '%q' "$MOUNT_POINT")"
     q_drive="$(printf '%q' "$PRIMARY_WIPE_DRIVE")"
     q_bench_root="$(printf '%q' "$BENCH_ROOT")"
+    [[ -n "$PRIMARY_WIPE_DRIVE" ]] || q_drive="'<verified-unmounted-nvme>'"
 
     # 1. env
     STEP_MODE[env]="run"
@@ -552,41 +582,48 @@ build_plan() {
     STEP_MODE[h1]="run"
     STEP_EST_H[h1]="0.15"
     STEP_REASON[h1]="Pure-RAM and shortest hypothesis check; verifies binaries and loopback TCP before any SSD work."
-    STEP_CMD[h1]="for i in \$(seq 1 $RUNS); do BENCH_BIN_DIR=$q_bin $q_scripts/bench.sh h1 > $q_out/raw/h1/run-\${i}.log && $q_scripts/bench-env.sh --path $q_data --out $q_out/raw/h1/run-\${i}-env.json; done"
+    STEP_CMD[h1]="set -e; for i in \$(seq 1 $RUNS); do BENCH_BIN_DIR=$q_bin $q_scripts/bench.sh h1 > $q_out/raw/h1/run-\${i}.log; $q_scripts/bench-env.sh --path $q_data --out $q_out/raw/h1/run-\${i}-env.json; done"
     STEP_NOTE[h1]="$RUNS runs, RAM-only"
 
     # 3. cold
     STEP_MODE[cold]="run"
     STEP_EST_H[cold]="0.10"
     STEP_REASON[cold]="Short SSD read-amplification check that exercises io_uring and O_DIRECT before longer SSD steps."
-    STEP_CMD[cold]="BENCH_BIN_DIR=$q_bin $q_scripts/bench.sh cold > $q_out/raw/cold/run-1.log && $q_scripts/bench-env.sh --path $q_data --out $q_out/raw/cold/run-1-env.json"
-    STEP_NOTE[cold]="uses repo target/ (bench.sh:267)"
+    STEP_CMD[cold]="BENCH_BIN_DIR=$q_bin COLD_DIR=$q_data/cold-work $q_scripts/bench.sh cold > $q_out/raw/cold/run-1.log && $q_scripts/bench-env.sh --path $q_data --out $q_out/raw/cold/run-1-env.json"
+    STEP_NOTE[cold]="temporary store under --data-dir"
 
     # 4. h7
     STEP_MODE[h7]="run"
     STEP_EST_H[h7]="0.25"
     if ((DET_CORES < 16)); then
-        STEP_REASON[h7]="Short RAM multi-shard scaling test; on $DET_CORES physical cores bench.sh runs 8, 4, and 1 shards (4-shard numbers reported alongside INCONCLUSIVE 8-shard note)."
+        STEP_REASON[h7]="Measure four shards alone on $DET_CORES physical cores. The H7 verdict stays INCONCLUSIVE."
         STEP_NOTE[h7]="$RUNS runs; 4-shard on ${DET_CORES}c"
+        shard_env=" H7_SHARDS=4"
     else
         STEP_REASON[h7]="Short RAM multi-shard scaling test; runs early while machine is quiet and before heavy SSD writes."
         STEP_NOTE[h7]="$RUNS runs; 8-shard on ${DET_CORES}c"
     fi
-    STEP_CMD[h7]="for i in \$(seq 1 $RUNS); do BENCH_BIN_DIR=$q_bin H7_DIR=$q_data/h7-work $q_scripts/bench.sh h7 > $q_out/raw/h7/run-\${i}.log && $q_scripts/bench-env.sh --path $q_data --out $q_out/raw/h7/run-\${i}-env.json; done"
+    STEP_CMD[h7]="set -e; for i in \$(seq 1 $RUNS); do BENCH_BIN_DIR=$q_bin H7_DIR=$q_data/h7-work H7_OUT_DIR=''$shard_env $q_scripts/bench.sh h7 > $q_out/raw/h7/run-\${i}.log; $q_scripts/bench-env.sh --path $q_data --out $q_out/raw/h7/run-\${i}-env.json; done"
 
     # 5. h6
     STEP_MODE[h6]="run"
     STEP_EST_H[h6]="0.50"
     STEP_REASON[h6]="Stage 9 H6 fsync floor and durable PUT latency on regular files; exposes drive fsync/PLP behavior early without wiping."
-    STEP_CMD[h6]="$q_scripts/bench-h6.sh --execute --work-dir $q_data/h6-work --out-dir $q_out/raw/h6 --runs $RUNS --plp $PLP --bin-dir $q_bin"
-    STEP_NOTE[h6]="$RUNS runs, plp=$PLP"
+    STEP_CMD[h6]="$q_scripts/bench-h6.sh --execute --work-dir $q_data/h6-work --out-dir $q_out/raw/h6 --runs $PROTOCOL_RUNS --plp $PLP --bin-dir $q_bin"
+    STEP_NOTE[h6]="$PROTOCOL_RUNS runs, plp=$PLP"
 
     # 6. h4
     STEP_MODE[h4]="run"
-    STEP_EST_H[h4]="1.00"
-    STEP_REASON[h4]="Durable cleaner WAF at 75% SSD fill; risky for ERR_FULL or cleaner stalls, so run before H8 and the 24-hour soak."
-    STEP_CMD[h4]="for i in \$(seq 1 $RUNS); do BENCH_BIN_DIR=$q_bin H4_DIR=$q_data/h4-work $q_scripts/bench.sh h4 > $q_out/raw/h4/run-\${i}.log && $q_scripts/bench-env.sh --path $q_data --out $q_out/raw/h4/run-\${i}-env.json; done"
-    STEP_NOTE[h4]="$RUNS runs, 75% fill"
+    STEP_EST_H[h4]="8.00"
+    STEP_REASON[h4]="Run both H4 workloads once to catch cleaner failures before spending time on repetitions."
+    STEP_CMD[h4]="BENCH_BIN_DIR=$q_bin H4_DIR=$q_data/h4-work $q_scripts/bench.sh h4 > $q_out/raw/h4/run-1.log && $q_scripts/bench-env.sh --path $q_data --out $q_out/raw/h4/run-1-env.json"
+    STEP_NOTE[h4]="first Zipf 0.99 and uniform run, 75% fill"
+    STEP_MODE[h4-repeat]="run"
+    STEP_EST_H[h4-repeat]="$((8 * (RUNS - 1))).00"
+    STEP_REASON[h4-repeat]="Repeat H4 after the first run completes and H8 and trace replay have had their turn."
+    STEP_CMD[h4-repeat]="set -e; for i in \$(seq 2 $RUNS); do BENCH_BIN_DIR=$q_bin H4_DIR=$q_data/h4-work $q_scripts/bench.sh h4 > $q_out/raw/h4/run-\${i}.log; $q_scripts/bench-env.sh --path $q_data --out $q_out/raw/h4/run-\${i}-env.json; done"
+    STEP_NOTE[h4-repeat]="$((RUNS - 1)) H4 repetitions"
+    if ((RUNS == 1)); then STEP_MODE[h4-repeat]="skip"; fi
 
     # 7. h8
     STEP_MODE[h8]="run"
@@ -602,7 +639,7 @@ build_plan() {
         STEP_MODE[h2-h3]="run"
         STEP_EST_H[h2-h3]="2.40"
         STEP_REASON[h2-h3]="Cache trace replay measures both H2 and H3 together (TTL on/off); runs before Stage 9 and soak."
-        STEP_CMD[h2-h3]="for i in \$(seq 1 $RUNS); do BENCH_BIN_DIR=$q_bin TRACE_FILE=$q_trace $q_scripts/bench.sh h2 > $q_out/raw/h2-h3/run-\${i}.log && $q_scripts/bench-env.sh --path $q_data --out $q_out/raw/h2-h3/run-\${i}-env.json; done"
+        STEP_CMD[h2-h3]="set -e; for i in \$(seq 1 $RUNS); do BENCH_BIN_DIR=$q_bin TRACE_DIR=$q_data/trace-work TRACE_FILE=$q_trace $q_scripts/bench.sh h2 > $q_out/raw/h2-h3/run-\${i}.log; $q_scripts/bench-env.sh --path $q_data --out $q_out/raw/h2-h3/run-\${i}-env.json; done"
         STEP_NOTE[h2-h3]="$RUNS runs with trace"
     else
         STEP_MODE[h2-h3]="skip"
@@ -620,22 +657,30 @@ build_plan() {
     STEP_MODE[s9-emberkv-h5]="wait"
     STEP_EST_H[s9-emberkv-h5]="3.00"
     STEP_REASON[s9-emberkv-h5]="Stage 9 emberkv H5 (YCSB A/B/C, 10x RAM durable) requires clean-drive wipes via scripts/bench-run.sh; marked waiting so cloud-run never wipes a drive."
-    STEP_CMD[s9-emberkv-h5]="HUMAN_ACTION (requires root + drive wipe; see docs/bench/rocksdb.md): for w in a b c; do sudo $q_scripts/bench-run.sh --execute --name emberkv-h5-ycsb-\$w --drive $q_drive --mem-limit $MEM_LIMIT --runs $RUNS --wipe $q_drive --i-know-this-erases $q_drive --prepare-mode both --fs ext4 --mount-opts noatime --mount-point $q_mnt --out-dir $q_out/raw/emberkv-h5-ycsb-\$w --load-cmd '<see docs/bench/rocksdb.md>' --warmup-cmd '<see docs/bench/rocksdb.md>' --measure-cmd '<see docs/bench/rocksdb.md>'; done"
+    STEP_CMD[s9-emberkv-h5]="HUMAN_ACTION (requires root + drive wipe; see docs/bench/rocksdb.md): for w in a b c; do sudo $q_scripts/bench-run.sh --execute --name emberkv-h5-ycsb-\$w --drive $q_drive --mem-limit $MEM_LIMIT --runs $PROTOCOL_RUNS --wipe $q_drive --i-know-this-erases $q_drive --prepare-mode both --fs ext4 --mount-opts noatime --mount-point $q_mnt --out-dir $q_out/stage9/raw/emberkv-h5-ycsb-\$w --load-cmd '<see docs/bench/rocksdb.md>' --warmup-cmd '<see docs/bench/rocksdb.md>' --measure-cmd '<see docs/bench/rocksdb.md>'; done"
     STEP_NOTE[s9-emberkv-h5]="needs human drive wipe"
 
     # 10. s9-emberkv-suite (needs human drive wipe via bench-run.sh)
     STEP_MODE[s9-emberkv-suite]="wait"
     STEP_EST_H[s9-emberkv-suite]="2.50"
     STEP_REASON[s9-emberkv-suite]="Stage 9 emberkv TCP/RAM/mixed/trace baselines require clean-drive wipes via scripts/bench-run.sh; marked waiting for human wipe confirmation."
-    STEP_CMD[s9-emberkv-suite]="HUMAN_ACTION (requires root + drive wipe; see docs/bench/{garnet,valkey,cachelib}.md): run sudo $q_scripts/bench-run.sh --execute --wipe $q_drive --i-know-this-erases $q_drive --prepare-mode both --fs ext4 --mount-opts noatime --mount-point $q_mnt --mem-limit $MEM_LIMIT --runs $RUNS for emberkv-tcp-durable-ycsb-a, emberkv-ram-uniform-get, emberkv-mixed-d30, and emberkv-trace (if TRACE_FILE set) into $q_out/raw/<name>"
+    STEP_CMD[s9-emberkv-suite]="HUMAN_ACTION (requires root + drive wipe; see docs/bench/{garnet,valkey,cachelib}.md): run sudo $q_scripts/bench-run.sh --execute --wipe $q_drive --i-know-this-erases $q_drive --prepare-mode both --fs ext4 --mount-opts noatime --mount-point $q_mnt --mem-limit $MEM_LIMIT --runs $PROTOCOL_RUNS for emberkv-tcp-durable-ycsb-a, emberkv-ram-uniform-get, emberkv-mixed-d30, and emberkv-trace (if TRACE_FILE set) into $q_out/stage9/raw/<name>"
     STEP_NOTE[s9-emberkv-suite]="needs human drive wipe"
 
     # 11. s9-compare-external (needs TO VERIFY resolution + out-of-repo install + wipe)
     STEP_MODE[s9-compare-external]="wait"
     STEP_EST_H[s9-compare-external]="6.00"
     STEP_REASON[s9-compare-external]="External stores (RocksDB, Valkey, Garnet, CacheLib) have TO VERIFY flags/parsers in docs/bench/*.md and require out-of-repo installs plus root drive wipes."
-    STEP_CMD[s9-compare-external]="HUMAN_ACTION (unattended run blocked by TO VERIFY items and drive wipes): install external systems under $q_bench_root, resolve TO VERIFY items in docs/bench/{rocksdb,valkey,garnet,cachelib}.md, then run sudo $q_scripts/bench-run.sh --execute --wipe $q_drive --i-know-this-erases $q_drive --mount-point $q_mnt --out-dir $q_out/raw/<name> for rocksdb-h5-ycsb-{a,b,c}, valkey-ram-uniform-get, garnet-durable-ycsb-a, cachelib-trace, and valkey-rocksdb-mixed-d30"
+    STEP_CMD[s9-compare-external]="HUMAN_ACTION (unattended run blocked by TO VERIFY items and drive wipes): install external systems under $q_bench_root, resolve TO VERIFY items in docs/bench/{rocksdb,valkey,garnet,cachelib}.md, then run sudo $q_scripts/bench-run.sh --execute --wipe $q_drive --i-know-this-erases $q_drive --mount-point $q_mnt --out-dir $q_out/stage9/raw/<name> for rocksdb-h5-ycsb-{a,b,c}, valkey-ram-uniform-get, garnet-durable-ycsb-a, cachelib-trace, and valkey-rocksdb-mixed-d30"
     STEP_NOTE[s9-compare-external]="needs verify + human wipe"
+
+    if [[ -z "$PRIMARY_WIPE_DRIVE" ]]; then
+        local id
+        for id in s9-emberkv-h5 s9-emberkv-suite s9-compare-external; do
+            STEP_CMD[$id]="HUMAN_ACTION: identify a verified, unmounted, non-system whole NVMe drive before preparing this step."
+            STEP_NOTE[$id]="needs a verified wipe drive"
+        done
+    fi
 
     # 12. soak (24h mixed + kill -9 verify + 2h 75% durable)
     STEP_MODE[soak]="run"
@@ -648,7 +693,7 @@ build_plan() {
     STEP_MODE[report]="run"
     STEP_EST_H[report]="0.02"
     STEP_REASON[report]="Aggregates all collected raw outputs into report.md after measurements finish."
-    STEP_CMD[report]="$q_scripts/report.sh build $q_out/raw > $q_out/report.md"
+    STEP_CMD[report]="$(printf '%q' "$ROOT/scripts/cloud-run.sh") report --out $q_out"
     STEP_NOTE[report]="final report build"
 }
 
@@ -867,6 +912,11 @@ PY
         issues+=("o_direct: $odirect_detail")
     fi
 
+    if ! checked_run_path "$DATA_DIR" >/dev/null; then
+        echo "[FAIL] data_mount: --data-dir must be on a dedicated mounted NVMe filesystem"
+        issues+=("data_mount: --data-dir must be on a dedicated mounted NVMe filesystem")
+    fi
+
     # 5. Unmounted non-system local NVMe drive (must exist in sysfs)
     local verified_free_nvme=() d name why
     for d in "${DET_FREE_NVME[@]+"${DET_FREE_NVME[@]}"}"; do
@@ -888,7 +938,7 @@ PY
                     details+=("$d=not_found")
                 elif [[ "$name" != nvme* ]]; then
                     details+=("$d=not_nvme")
-                elif [[ "$name" == "$DET_ROOT_DISK" ]]; then
+                elif system_disk "$name"; then
                     details+=("$d=system_drive")
                 else
                     why="$(device_use_reason "$name")"
@@ -930,7 +980,7 @@ PY
 
     # 8. Required packages and binaries
     local req_cmds=(
-        bash python3 awk sort df findmnt lsblk taskset tar git
+        bash python3 awk sort df findmnt lsblk taskset tar git flock realpath
         systemd-run mkfs.ext4 blkdiscard wipefs mount umount sync
     )
     local missing=() cmd
@@ -988,11 +1038,58 @@ step_meta_file()   { printf '%s/steps/%s.meta' "$OUT_DIR" "$1"; }
 step_log_file()    { printf '%s/steps/%s.log' "$OUT_DIR" "$1"; }
 step_cmd_file()    { printf '%s/steps/%s.cmd' "$OUT_DIR" "$1"; }
 
+manual_step_complete() {
+    local raw="$OUT_DIR/stage9/raw" names=()
+    case "$1" in
+    s9-emberkv-h5) names=(emberkv-h5-ycsb-{a,b,c}) ;;
+    s9-emberkv-suite)
+        names=(emberkv-tcp-durable-ycsb-a emberkv-ram-uniform-get emberkv-mixed-d30)
+        if [[ -f "$TRACE_FILE_ARG" ]]; then names+=(emberkv-trace); fi
+        ;;
+    s9-compare-external)
+        names=(rocksdb-h5-ycsb-{a,b,c} valkey-ram-uniform-get garnet-durable-ycsb-a valkey-rocksdb-mixed-d30)
+        if [[ -f "$TRACE_FILE_ARG" ]]; then names+=(cachelib-trace); fi
+        ;;
+    *) return 0 ;;
+    esac
+    [[ -s "$raw/env.json" ]] || return 1
+    python3 -I - "$raw" "${names[@]}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+raw = Path(sys.argv[1])
+try:
+    for name in sys.argv[2:]:
+        result = raw / name
+        with (result / "summary.json").open() as src:
+            summary = json.load(src)
+        runs = summary["runs_requested"]
+        if (summary["name"] != name or summary["status"] != "ok"
+                or summary["preparation"] not in ("mkfs", "blkdiscard", "both")
+                or type(runs) is not int or runs < 3
+                or len(list(result.glob("run-*-metrics"))) != runs):
+            sys.exit(1)
+        if "-h5-ycsb-" in name and (result / "config.json").stat().st_size == 0:
+            sys.exit(1)
+        for i in range(1, runs + 1):
+            for suffix in ("metrics", "measure.log", "env.json"):
+                if (result / f"run-{i}-{suffix}").stat().st_size == 0:
+                    sys.exit(1)
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+PY
+}
+
 read_step_status() {
-    local sf
+    local sf status
     sf="$(step_status_file "$1")"
     if [[ -r "$sf" ]]; then
-        trim "$(cat "$sf" 2>/dev/null || true)"
+        status="$(trim "$(cat "$sf" 2>/dev/null || true)")"
+        if [[ "$status" == "done" ]] && ! manual_step_complete "$1"; then
+            status=waiting
+        fi
+        printf '%s' "$status"
     else
         printf 'left'
     fi
@@ -1002,6 +1099,19 @@ read_meta_field() {
     local mf="$1" key="$2"
     [[ -r "$mf" ]] || return 0
     awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$mf" 2>/dev/null || true
+}
+
+completed_evidence_present() {
+    case "$1" in
+    env)       [[ -s "$OUT_DIR/raw/env.json" ]] ;;
+    h6)        [[ -s "$OUT_DIR/raw/h6/h6-summary.json" ]] ;;
+    soak)      [[ -s "$OUT_DIR/soak/soak-check.txt" ]] ;;
+    h4-repeat) [[ -s "$OUT_DIR/raw/h4/run-$RUNS.log" && -s "$OUT_DIR/raw/h4/run-$RUNS-env.json" ]] ;;
+    h1 | h7 | h2-h3)
+        [[ -s "$OUT_DIR/raw/$1/run-$RUNS.log" && -s "$OUT_DIR/raw/$1/run-$RUNS-env.json" ]]
+        ;;
+    *)         [[ -s "$OUT_DIR/raw/$1/run-1.log" && -s "$OUT_DIR/raw/$1/run-1-env.json" ]] ;;
+    esac
 }
 
 write_step_state() {
@@ -1035,23 +1145,17 @@ record_command() {
 }
 
 cleanup_run() {
-    if [[ -n "$ACTIVE_CHILD_PID" ]] && kill -0 "$ACTIVE_CHILD_PID" 2>/dev/null; then
-        kill -TERM "$ACTIVE_CHILD_PID" 2>/dev/null || true
+    if [[ -n "$ACTIVE_CHILD_PID" ]]; then
+        kill -TERM -- "-$ACTIVE_CHILD_PID" 2>/dev/null || true
         wait "$ACTIVE_CHILD_PID" 2>/dev/null || true
-    fi
-    if [[ -n "$LOCK_FILE" && -f "$LOCK_FILE" ]]; then
-        local recorded
-        recorded="$(cat "$LOCK_FILE" 2>/dev/null || true)"
-        if [[ "$recorded" == "$$" ]]; then
-            rm -f -- "$LOCK_FILE"
-        fi
     fi
 }
 
 on_run_signal() {
     local sig="$1"
     trap '' INT TERM HUP
-    trap - EXIT
+    cleanup_run
+    ACTIVE_CHILD_PID=""
     if [[ -n "$ACTIVE_STEP" ]]; then
         local now_utc now_ep start_ep started_utc elapsed
         now_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -1065,115 +1169,216 @@ on_run_signal() {
         write_step_state "$ACTIVE_STEP" "failed" "$started_utc" "$now_utc" \
             "${start_ep:-$now_ep}" "$now_ep" "$elapsed" "143" "interrupted by SIG$sig"
     fi
-    cleanup_run
     echo "cloud-run: interrupted by SIG$sig; state saved in $OUT_DIR" >&2
     exit 143
 }
 
-# Execute one non-wipe step by calling existing scripts directly.
-exec_step_action() {
-    local id="$1"
-    local env_target_args=(--path "$DATA_DIR")
-    if [[ ! -d "$DATA_DIR" && -n "$PRIMARY_WIPE_DRIVE" ]]; then
-        env_target_args=(--device "$PRIMARY_WIPE_DRIVE")
-    fi
+# Check both trees before creating any campaign files. A verified local NVMe
+# mount must already exist, even when the requested subdirectory does not.
+checked_run_path() {
+    local path real parent mount id fs disk line target unsafe
+    path="$(realpath -ms -- "$1")" || return 1
+    real="$(realpath -m -- "$1")" || return 1
+    [[ "$path" == "$real" ]] || { echo "symlink in path: $1" >&2; return 1; }
+    parent="$path"
+    while [[ ! -e "$parent" ]]; do
+        parent="${parent%/*}"
+        parent="${parent:-/}"
+    done
+    [[ -d "$parent" && -n "$DET_ROOT_DISK" ]] || return 1
+    mount="$(findmnt -n -T "$parent" -o MAJ:MIN,FSTYPE)" || return 1
+    read -r id fs <<<"$mount"
+    [[ "$fs" == ext4 || "$fs" == xfs ]] || return 1
+    disk="$(disk_for_id "$id")" || return 1
+    [[ "$disk" =~ ^nvme[0-9]+n[0-9]+$ ]] || return 1
+    ! system_disk "$disk" || return 1
 
+    while IFS= read -r line; do
+        read -r _ _ _ _ target _ <<<"$line"
+        target="$(printf '%b' "$target")"
+        if [[ "$target" == "$path/"* ]]; then
+            echo "nested mount under $path: $target" >&2
+            return 1
+        fi
+    done <"$PROC_ROOT/self/mountinfo"
+
+    if [[ -d "$path" ]]; then
+        unsafe="$(find "$path" -xdev \( -type l -o -type b -o -type c -o -type p -o -type f -links +1 \) -print -quit)" ||
+            return 1
+        [[ -z "$unsafe" ]] || { echo "unsafe entry under $path: $unsafe" >&2; return 1; }
+    fi
+    printf '%s' "$path"
+}
+
+run_legacy() {
+    local sub="$1" dest="$2" start="$3" end="$4" i log rc
+    shift 4
+    mkdir -p -- "$dest"
+    for ((i = start; i <= end; i++)); do
+        log="$dest/.run-$i.log"
+        rc=0
+        env BENCH_BIN_DIR="$BIN_DIR" "$@" "$SCRIPTS_DIR/bench.sh" "$sub" >"$log" 2>&1 || rc=$?
+        if ((rc != 0)); then
+            cat -- "$log"
+            echo "cloud-run: $sub run $i exited $rc" >&2
+            return "$rc"
+        fi
+        case "$sub" in
+        h1)   grep -Eq '^H1=[0-9]+\.[0-9]+ bytes per key$' "$log" ;;
+        cold) grep -q '^cold: ram_hit=' "$log" ;;
+        h2)   [[ "$(grep -Ec '^H[23]=[0-9]+\.[0-9]+$' "$log")" == 4 ]] &&
+              awk -F'[= ]' '/^replayed_s=/ { if ($2 + 1 >= 86400 * .95) n++ } END { exit n != 2 }' "$log" ;;
+        h4)   grep -Eq '^H4_ZIPF099_TOTAL_WAF=[0-9]+\.[0-9]+$' "$log" &&
+              grep -Eq '^H4_UNIFORM_TOTAL_WAF=[0-9]+\.[0-9]+$' "$log" &&
+              grep -Eq '^h4: .* fill_pct=75 ' "$log" &&
+              awk -F'[= ]' '/^h4: / { for (i = 1; i < NF; i++) if ($i == "overwrite_mult" && $(i+1) >= 3) ok = 1 } END { exit !ok }' "$log" ;;
+        h7)   grep -Eq '^(H7_4SHARDS_DEPTH1_RATIO|H7_SCALING_8_VS_1)=[0-9]' "$log" ;;
+        h8)   grep -Eq '^h8: .*gb=80 ' "$log" &&
+              [[ "$(grep -c '^round=' "$log")" -ge 10 ]] && grep -q '^H8_MEDIAN_S=' "$log" ;;
+        esac || { cat -- "$log"; die "$sub run $i did not complete the campaign workload"; }
+        "$SCRIPTS_DIR/bench-env.sh" --path "$DATA_DIR" --out "$dest/run-$i-env.json"
+        [[ -s "$dest/run-$i-env.json" ]] || die "missing environment for $sub run $i"
+        mv -fT -- "$log" "$dest/run-$i.log"
+    done
+}
+
+build_report() (
+    local raw="$1" output="$2" tmp
+    tmp="$(mktemp -- "${output}.XXXXXX")"
+    trap 'rm -f -- "$tmp"' EXIT
+    "$SCRIPTS_DIR/report.sh" build "$raw" >"$tmp"
+    [[ -s "$tmp" ]] || die "report builder produced empty output"
+    "$SCRIPTS_DIR/report.sh" check "$tmp" "$raw"
+    mv -fT -- "$tmp" "$output"
+)
+
+cmd_report() {
+    [[ -d "$OUT_DIR/raw" ]] || die "missing raw campaign evidence in $OUT_DIR"
+    build_report "$OUT_DIR/raw" "$OUT_DIR/report.md"
+    local raw="$OUT_DIR/stage9/raw"
+    if [[ -f "$raw/env.json" ]]; then
+        build_report "$raw" "$OUT_DIR/stage9/report.md"
+    elif [[ -d "$raw" ]] && compgen -G "$raw/*/summary.json" >/dev/null; then
+        die "missing Stage 9 campaign environment: $raw/env.json"
+    fi
+}
+
+# Use a fresh directory per attempt. A failed or interrupted attempt contributes
+# no files to the report directory. Keep its logs for diagnosis.
+exec_step_action() {
+    local id="$1" stage dest previous shard_args=()
     case "$id" in
     env)
-        mkdir -p -- "$OUT_DIR/raw"
-        "$SCRIPTS_DIR/bench-env.sh" "${env_target_args[@]}" --out "$OUT_DIR/raw/env.json"
-        ;;
-    h1)
-        mkdir -p -- "$OUT_DIR/raw/h1"
-        local i
-        for ((i = 1; i <= RUNS; i++)); do
-            BENCH_BIN_DIR="$BIN_DIR" "$SCRIPTS_DIR/bench.sh" h1 >"$OUT_DIR/raw/h1/run-${i}.log"
-            "$SCRIPTS_DIR/bench-env.sh" "${env_target_args[@]}" --out "$OUT_DIR/raw/h1/run-${i}-env.json"
-        done
-        ;;
-    cold)
-        mkdir -p -- "$OUT_DIR/raw/cold"
-        BENCH_BIN_DIR="$BIN_DIR" "$SCRIPTS_DIR/bench.sh" cold >"$OUT_DIR/raw/cold/run-1.log"
-        "$SCRIPTS_DIR/bench-env.sh" "${env_target_args[@]}" --out "$OUT_DIR/raw/cold/run-1-env.json"
-        ;;
-    h7)
-        mkdir -p -- "$OUT_DIR/raw/h7" "$DATA_DIR/h7-work"
-        local i
-        for ((i = 1; i <= RUNS; i++)); do
-            BENCH_BIN_DIR="$BIN_DIR" H7_DIR="$DATA_DIR/h7-work" \
-                "$SCRIPTS_DIR/bench.sh" h7 >"$OUT_DIR/raw/h7/run-${i}.log"
-            "$SCRIPTS_DIR/bench-env.sh" "${env_target_args[@]}" --out "$OUT_DIR/raw/h7/run-${i}-env.json"
-        done
-        ;;
-    h6)
-        mkdir -p -- "$OUT_DIR/raw/h6" "$DATA_DIR/h6-work"
-        "$SCRIPTS_DIR/bench-h6.sh" --execute \
-            --work-dir "$DATA_DIR/h6-work" \
-            --out-dir "$OUT_DIR/raw/h6" \
-            --runs "$RUNS" \
-            --plp "$PLP" \
-            --bin-dir "$BIN_DIR"
-        ;;
-    h4)
-        mkdir -p -- "$OUT_DIR/raw/h4" "$DATA_DIR/h4-work"
-        local i
-        for ((i = 1; i <= RUNS; i++)); do
-            BENCH_BIN_DIR="$BIN_DIR" H4_DIR="$DATA_DIR/h4-work" \
-                "$SCRIPTS_DIR/bench.sh" h4 >"$OUT_DIR/raw/h4/run-${i}.log"
-            "$SCRIPTS_DIR/bench-env.sh" "${env_target_args[@]}" --out "$OUT_DIR/raw/h4/run-${i}-env.json"
-        done
-        ;;
-    h8)
-        mkdir -p -- "$OUT_DIR/raw/h8" "$DATA_DIR/h8-work"
-        BENCH_BIN_DIR="$BIN_DIR" H8_DIR="$DATA_DIR/h8-work" \
-            "$SCRIPTS_DIR/bench.sh" h8 >"$OUT_DIR/raw/h8/run-1.log"
-        "$SCRIPTS_DIR/bench-env.sh" "${env_target_args[@]}" --out "$OUT_DIR/raw/h8/run-1-env.json"
-        ;;
-    h2-h3)
-        mkdir -p -- "$OUT_DIR/raw/h2-h3"
-        local i
-        for ((i = 1; i <= RUNS; i++)); do
-            BENCH_BIN_DIR="$BIN_DIR" TRACE_FILE="$TRACE_FILE_ARG" \
-                "$SCRIPTS_DIR/bench.sh" h2 >"$OUT_DIR/raw/h2-h3/run-${i}.log"
-            "$SCRIPTS_DIR/bench-env.sh" "${env_target_args[@]}" --out "$OUT_DIR/raw/h2-h3/run-${i}-env.json"
-        done
-        ;;
-    soak)
-        mkdir -p -- "$OUT_DIR/soak" "$DATA_DIR/soak-run"
-        BENCH_BIN_DIR="$BIN_DIR" SOAK_DIR="$DATA_DIR/soak-run" \
-            "$SCRIPTS_DIR/soak.sh" run --dir "$DATA_DIR/soak-run"
-        "$SCRIPTS_DIR/soak.sh" check "$DATA_DIR/soak-run" >"$OUT_DIR/soak/soak-check.txt"
-        local f
-        for f in soak.csv verify.txt state.env mixed-server.log durable-server.log; do
-            if [[ -f "$DATA_DIR/soak-run/$f" ]]; then
-                cp -f -- "$DATA_DIR/soak-run/$f" "$OUT_DIR/soak/$f"
-            fi
-        done
+        "$SCRIPTS_DIR/bench-env.sh" --path "$DATA_DIR" --out "$OUT_DIR/raw/env.json"
+        [[ -s "$OUT_DIR/raw/env.json" ]]
+        return
         ;;
     report)
-        "$SCRIPTS_DIR/report.sh" build "$OUT_DIR/raw" >"$OUT_DIR/report.md"
-        ;;
-    *)
-        die "internal error: no runner for step $id"
+        cmd_report
+        return
         ;;
     esac
+
+    dest="$OUT_DIR/raw/${id%-repeat}"
+    if [[ "$id" == "soak" ]]; then dest="$OUT_DIR/soak"; fi
+    if [[ -d "$dest" && "$id" != "h4-repeat" ]]; then
+        previous="$(mktemp -d -- "$OUT_DIR/steps/previous-$id.XXXXXX")"
+        mv -T -- "$dest" "$previous/evidence"
+    fi
+    stage="$(mktemp -d -- "$OUT_DIR/steps/attempt-$id.XXXXXX")"
+    case "$id" in
+    h1)     run_legacy h1 "$stage" 1 "$RUNS" ;;
+    cold)   run_legacy cold "$stage" 1 1 COLD_DIR="$DATA_DIR/cold-work" ;;
+    h7)
+        if ((DET_CORES < 16)); then shard_args=(H7_SHARDS=4); fi
+        run_legacy h7 "$stage" 1 "$RUNS" H7_DIR="$DATA_DIR/h7-work" H7_OUT_DIR= "${shard_args[@]}"
+        ;;
+    h6)
+        "$SCRIPTS_DIR/bench-h6.sh" --execute --work-dir "$DATA_DIR/h6-work" \
+            --out-dir "$stage" --runs "$PROTOCOL_RUNS" --plp "$PLP" --bin-dir "$BIN_DIR"
+        python3 -I - "$stage" "$PROTOCOL_RUNS" <<'PYH6'
+import configparser
+import json
+import sys
+from decimal import Decimal
+from pathlib import Path
+
+root = Path(sys.argv[1])
+runs = int(sys.argv[2])
+with (root / "h6-summary.json").open() as src:
+    summary = json.load(src)
+if summary["validity"] not in ("vm", "bare_metal_ready") or summary["runs"] != runs:
+    sys.exit("H6 did not complete a full campaign")
+if (root / "env.json").stat().st_size == 0:
+    sys.exit("empty H6 campaign environment")
+for i in range(1, runs + 1):
+    for name in (f"run-{i}-env.json", f"fsync-floor-run-{i}.txt",
+                 f"put-c1-run-{i}.txt", f"put-c64-run-{i}.txt", f"put-half-run-{i}.txt"):
+        if (root / name).stat().st_size == 0:
+            sys.exit(f"empty H6 evidence: {name}")
+    for level in ("c1", "c64", "half"):
+        evidence = configparser.ConfigParser(interpolation=None)
+        path = root / f"put-{level}-run-{i}.txt"
+        with path.open() as src:
+            evidence.read_file(src)
+        requested = Decimal(evidence["params"]["seconds"])
+        elapsed = Decimal(evidence["result"]["elapsed_s"])
+        if requested <= 0 or elapsed < requested * Decimal("0.9"):
+            sys.exit(f"short H6 measurement: {path.name}")
+PYH6
+        ;;
+    h4)     run_legacy h4 "$stage" 1 1 H4_DIR="$DATA_DIR/h4-work" ;;
+    h4-repeat)
+        run_legacy h4 "$stage" 2 "$RUNS" H4_DIR="$DATA_DIR/h4-work"
+        cp -- "$OUT_DIR/raw/h4/run-1.log" "$OUT_DIR/raw/h4/run-1-env.json" "$stage/"
+        ;;
+    h8)     run_legacy h8 "$stage" 1 1 H8_DIR="$DATA_DIR/h8-work" ;;
+    h2-h3)  run_legacy h2 "$stage" 1 "$RUNS" TRACE_FILE="$TRACE_FILE_ARG" TRACE_DIR="$DATA_DIR/trace-work" ;;
+    soak)
+        local soak_dir="$DATA_DIR/soak-run"
+        if [[ ! -f "$soak_dir/state.env" ]] || ! grep -qx "PHASE='done'" "$soak_dir/state.env"; then
+            BENCH_BIN_DIR="$BIN_DIR" "$SCRIPTS_DIR/soak.sh" run --dir "$soak_dir"
+        fi
+        "$SCRIPTS_DIR/soak.sh" check "$soak_dir" >"$stage/soak-check.txt"
+        grep -qx 'SOAK CHECK PASS' "$stage/soak-check.txt"
+        cp -- "$soak_dir/"{soak.csv,verify.txt,state.env} "$stage/"
+        ;;
+    *) die "internal error: no runner for step $id" ;;
+    esac
+    if [[ -d "$dest" ]]; then
+        previous="$(mktemp -d -- "$OUT_DIR/steps/previous-$id.XXXXXX")"
+        mv -T -- "$dest" "$previous/evidence"
+    fi
+    mv -T -- "$stage" "$dest"
 }
 
 # --- Subcommand: run ---
 
 cmd_run() {
     build_plan
-    mkdir -p -- "$OUT_DIR/steps" "$OUT_DIR/raw" "$DATA_DIR"
-
-    LOCK_FILE="$OUT_DIR/cloud-run.pid"
-    if [[ -f "$LOCK_FILE" ]]; then
-        local existing_pid
-        existing_pid="$(trim "$(cat "$LOCK_FILE" 2>/dev/null || true)")"
-        if [[ "$existing_pid" =~ ^[0-9]+$ && "$existing_pid" != "$$" ]] && kill -0 "$existing_pid" 2>/dev/null; then
-            die "another cloud-run.sh (pid $existing_pid) is already running in $OUT_DIR"
-        fi
+    OUT_DIR="$(checked_run_path "$OUT_DIR")" || die "--out must be on a dedicated mounted NVMe filesystem"
+    DATA_DIR="$(checked_run_path "$DATA_DIR")" || die "--data-dir must be on a dedicated mounted NVMe filesystem"
+    BIN_DIR="$(realpath -e -- "$BIN_DIR")" || die "missing --bin-dir"
+    [[ -x "$BIN_DIR/emberkv-server" && -x "$BIN_DIR/emberkv-bench" ]] ||
+        die "--bin-dir must contain both prebuilt benchmark binaries"
+    if [[ -f "$TRACE_FILE_ARG" ]]; then
+        TRACE_FILE_ARG="$(realpath -e -- "$TRACE_FILE_ARG")"
     fi
-    printf '%s\n' "$$" >"$LOCK_FILE"
+    build_plan
+    mkdir -p -- "$OUT_DIR" "$DATA_DIR"
+    # Open directory descriptors keep the mounted filesystems busy during a run.
+    local output_mount_fd data_mount_fd
+    exec {output_mount_fd}<"$OUT_DIR"
+    exec {data_mount_fd}<"$DATA_DIR"
+    exec {LOCK_FD}>"$OUT_DIR/.cloud-run.lock"
+    flock -n "$LOCK_FD" || die "another campaign operation is active in $OUT_DIR"
+    if [[ "$DATA_DIR" != "$OUT_DIR" ]]; then
+        local data_lock_fd
+        exec {data_lock_fd}>"$DATA_DIR/.cloud-run.lock"
+        flock -n "$data_lock_fd" || die "another campaign operation is active in $DATA_DIR"
+    fi
+    export TMPDIR="$DATA_DIR/.tmp"
+    mkdir -p -- "$OUT_DIR/steps" "$OUT_DIR/raw" "$TMPDIR"
     trap cleanup_run EXIT
     trap 'on_run_signal INT' INT
     trap 'on_run_signal TERM' TERM
@@ -1187,7 +1392,12 @@ cmd_run() {
         log_f="$(step_log_file "$id")"
         cmd_f="$(step_cmd_file "$id")"
 
-        if [[ "$cur_status" == "done" ]]; then
+        if [[ "$cur_status" == "done" && "$mode" == "wait" ]]; then
+            echo "[skip] $id (marked done by operator)"
+            continue
+        fi
+        if [[ "$cur_status" == "done" && "$mode" == "run" && "$id" != "report" && -f "$cmd_f" &&
+              "$(<"$cmd_f")" == "$cmd" ]] && completed_evidence_present "$id"; then
             echo "[skip] $id (already done)"
             continue
         fi
@@ -1203,7 +1413,11 @@ cmd_run() {
             continue
         fi
 
-        if [[ "$mode" == "wait" ]]; then
+        if [[ "$mode" == "wait" || ( "$id" == "h4-repeat" && "$(read_step_status h4)" != "done" ) ]]; then
+            if [[ "$mode" != "wait" ]]; then
+                STEP_NOTE[$id]="first H4 run must complete before repetitions"
+                cmd="Re-run cloud-run after addressing the first H4 run."
+            fi
             now_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             now_ep="$(date +%s)"
             {
@@ -1227,11 +1441,16 @@ cmd_run() {
         echo "[run ] $id (est ${STEP_EST_H[$id]} h; log: $log_f)"
 
         rc=0
+        # Give this step and its children a private process group so a signal
+        # reaches the foreground workload as well as its wrapper shell.
+        set -m
         (
+            set +m
             set -euo pipefail
             exec_step_action "$id"
         ) >"$log_f" 2>&1 &
         ACTIVE_CHILD_PID=$!
+        set +m
         wait "$ACTIVE_CHILD_PID" || rc=$?
         ACTIVE_CHILD_PID=""
         ACTIVE_STEP=""
@@ -1247,6 +1466,7 @@ cmd_run() {
             any_failed=1
             write_step_state "$id" "failed" "$now_utc" "$end_utc" "$now_ep" "$end_ep" "$elapsed" "$rc" "exit $rc (see $id.log)"
             echo "[fail] $id (exit $rc after ${elapsed}s; see $log_f; continuing to next independent step)" >&2
+            if [[ "$id" == "env" ]]; then break; fi
         fi
     done
 
@@ -1342,7 +1562,7 @@ cmd_pack() {
         fi
     fi
 
-    PACK_STAGE="$(mktemp -d)"
+    PACK_STAGE="$(mktemp -d -- "$OUT_DIR/.pack.XXXXXX")"
     trap '[[ -n "${PACK_STAGE:-}" ]] && rm -rf -- "$PACK_STAGE"' EXIT
 
     local trace_base=""
@@ -1351,7 +1571,6 @@ cmd_pack() {
     fi
 
     python3 -I - "$OUT_DIR" "$PACK_STAGE/results" "$PROJECT_ID" "$trace_base" <<'PY'
-import fnmatch
 import ipaddress
 import os
 import pwd
@@ -1365,15 +1584,23 @@ dst_root = Path(sys.argv[2]).resolve()
 extra_project = sys.argv[3].strip()
 trace_base = sys.argv[4].strip()
 
-SKIP_DIRS = {
-    "work", "mixed-store", "durable-store", "soak-run",
-    "h4-work", "h6-work", "h7-work", "h8-work",
+STEPS = {
+    "env", "h1", "cold", "h7", "h6", "h4", "h8", "h2-h3", "h4-repeat",
+    "s9-emberkv-h5", "s9-emberkv-suite", "s9-compare-external", "soak", "report",
 }
-SKIP_DIR_GLOBS = ("store-run-*", "bench-cold.*", "bench-trace.*", "bench-h7-*", "*-store")
-SKIP_FILE_GLOBS = (
-    "*.dat", "*.bin", "*.rec", "*.sst", "*.ldb", "*.wal", "*.pid",
-    "*.tar.zst", "*.tar.gz", "*.zst", "*.gz", "*.xz",
-    "*trace*.csv", "CURRENT", "LOCK", "MANIFEST-*",
+RAW_DIRS = {
+    "h1", "cold", "h7", "h6", "h4", "h8", "h2-h3",
+    "emberkv-tcp-durable-ycsb-a", "emberkv-ram-uniform-get", "emberkv-mixed-d30",
+    "emberkv-trace", "valkey-ram-uniform-get", "valkey-rocksdb-mixed-d30",
+    "garnet-durable-ycsb-a", "cachelib-trace",
+} | {f"{system}-h5-ycsb-{w}" for system in ("emberkv", "rocksdb") for w in "abc"}
+RE_RUN_FILE = re.compile(
+    r"run-[1-9][0-9]*(?:\.log|-(?:env|h5-config)\.json|-metrics"
+    r"|-(?:load|measure|warmup-[1-9][0-9]*)\.(?:log|err)"
+    r"|-(?:emberkv-report|memory-peak|trace-summary|stats-before|stats-after)\.txt"
+    r"|-rocksdb-(?:raw\.out|warmup\.out|intervals\.csv))"
+    r"|(?:fsync-floor|put-c1|put-c64|put-half|emberkv-report|stats-before|stats-after)"
+    r"-run-[1-9][0-9]*\.txt|server-run-[1-9][0-9]*\.log"
 )
 
 # Collect exact sensitive strings to redact.
@@ -1393,7 +1620,9 @@ for h in (
 
 users = set()
 try:
-    users.add(pwd.getpwuid(os.getuid()).pw_name)
+    account = pwd.getpwuid(os.getuid())
+    users.add(account.pw_name)
+    users.add(account.pw_gecos.split(",", 1)[0].strip())
 except KeyError:
     pass
 for u in (os.environ.get("USER", ""), os.environ.get("LOGNAME", ""), os.environ.get("CLOUD_REDACT_USER", "")):
@@ -1453,7 +1682,38 @@ def scrub_ipv6(match):
     return "<REDACTED_IP6>"
 
 
+RE_PRIVATE_KEY = re.compile(
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\Z)",
+    re.DOTALL,
+)
+RE_AUTH = re.compile(r"""(?i)(\b(?:authorization|proxy-authorization)\s*[:=]\s*)(?:basic|bearer)\s+[^\s'"\\,;]+""")
+RE_CREDENTIAL = re.compile(
+    r"(?i)(\b(?:[\w.-]*[-_.])?(?:password|passwd|pwd|token|secret|api[-_]?key|"
+    r"access[-_]?key(?:[-_]?id)?|client[-_]?secret|private[-_]?key|authorization)\b"
+    r"""["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"',;&]+)"""
+)
+RE_SECRET_FLAG = re.compile(
+    r"""(?i)(--(?:password|passwd|token|secret|api[-_]?key|client[-_]?secret)\s+)(?:"[^"]*"|'[^']*'|[^\s;,]+)"""
+)
+RE_PERSON = re.compile(r"(?im)^(\s*(?:owner|author|user_?name|full_?name)\s*[:=]\s*)[^\r\n]+")
+RE_URL_AUTH = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@]+@")
+RE_KNOWN_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{35})\b")
+
+
+def redact_credential(match):
+    value = match.group(0)[len(match.group(1)):]
+    quote = value[0] if value[0] in "'\"" else ""
+    return match.group(1) + quote + "<REDACTED_SECRET>" + quote
+
+
 def sanitize_text(text):
+    text = RE_PRIVATE_KEY.sub("<REDACTED_KEY>", text)
+    text = RE_AUTH.sub(r"\1<REDACTED_SECRET>", text)
+    text = RE_CREDENTIAL.sub(redact_credential, text)
+    text = RE_SECRET_FLAG.sub(redact_credential, text)
+    text = RE_PERSON.sub(r"\1<REDACTED_USER>", text)
+    text = RE_URL_AUTH.sub(r"\1<REDACTED_SECRET>@", text)
+    text = RE_KNOWN_TOKEN.sub("<REDACTED_SECRET>", text)
     text = RE_EMAIL.sub("<REDACTED_EMAIL>", text)
     text = RE_GCP_HOST.sub("<REDACTED_HOST>", text)
     text = RE_GCP_PROJ.sub("projects/<REDACTED_PROJECT>", text)
@@ -1467,40 +1727,52 @@ def sanitize_text(text):
     for h in sorted(hosts, key=len, reverse=True):
         text = re.sub(r"(?<![A-Za-z0-9_-])" + re.escape(h) + r"(?![A-Za-z0-9_-])", "<REDACTED_HOST>", text)
     for u in sorted(users, key=len, reverse=True):
-        if len(u) >= 3 and u.lower() not in COMMON_SAFE_WORDS:
+        if u and u.lower() not in COMMON_SAFE_WORDS:
             text = re.sub(r"(?<![A-Za-z0-9_-])" + re.escape(u) + r"(?![A-Za-z0-9_-])", "<REDACTED_USER>", text)
     return text
 
 
-def should_skip_dir(name):
-    if name in SKIP_DIRS:
-        return True
-    return any(fnmatch.fnmatch(name, pat) for pat in SKIP_DIR_GLOBS)
+def allowed_path(parts):
+    if parts[:1] == ("stage9",):
+        parts = parts[1:]
+    if len(parts) == 1:
+        return parts[0] in {"report.md", "commands.txt"}
+    area = parts[0]
+    name = parts[-1]
+    if len(parts) == 2:
+        if area == "raw":
+            return name in {"env.json", "commands.txt"}
+        if area == "soak":
+            return name in {"soak.csv", "verify.txt", "state.env", "soak-check.txt"}
+        if area == "steps":
+            step, _, suffix = name.rpartition(".")
+            return step in STEPS and suffix in {"status", "meta", "log"}
+    return (len(parts) == 3 and area == "raw" and parts[1] in RAW_DIRS
+            and (name in {"config.json", "summary.json", "env.json", "h6-summary.json",
+                          "campaign.log", "selection.txt"} or RE_RUN_FILE.fullmatch(name)))
 
 
-def should_skip_file(name):
-    if trace_base and name == trace_base:
-        return True
-    return any(fnmatch.fnmatch(name, pat) for pat in SKIP_FILE_GLOBS)
-
-
+allowed_dirs = {(), ("raw",), ("soak",), ("steps",), ("stage9",), ("stage9", "raw")}
+allowed_dirs.update((prefix + ("raw", name))
+                    for prefix in ((), ("stage9",)) for name in RAW_DIRS)
 dst_root.mkdir(parents=True, exist_ok=True)
 count = 0
 for dirpath, dirnames, filenames in os.walk(src_root):
-    dirnames[:] = sorted(d for d in dirnames if not should_skip_dir(d))
     rel_dir = Path(dirpath).relative_to(src_root)
+    dirnames[:] = sorted(d for d in dirnames if (*rel_dir.parts, d) in allowed_dirs)
     for fname in sorted(filenames):
-        if should_skip_file(fname):
+        if fname == trace_base or not allowed_path((*rel_dir.parts, fname)):
             continue
         src_file = Path(dirpath) / fname
         if src_file.is_symlink() or not src_file.is_file():
             continue
+        info = src_file.stat()
+        if info.st_nlink != 1 or info.st_size > 16 * 1024 * 1024:
+            sys.exit(f"pack: refusing linked or oversized evidence: {rel_dir / fname}")
         raw = src_file.read_bytes()
-        # Skip binary files (NUL byte) so no stray store or binary blob enters pack.
         if b"\x00" in raw:
-            continue
-        text = raw.decode("utf-8", errors="replace")
-        clean = sanitize_text(text)
+            sys.exit(f"pack: refusing binary evidence: {rel_dir / fname}")
+        clean = sanitize_text(raw.decode("utf-8", errors="replace"))
         out_file = dst_root / rel_dir / fname
         out_file.parent.mkdir(parents=True, exist_ok=True)
         out_file.write_text(clean, encoding="utf-8")
@@ -1510,15 +1782,18 @@ print(f"staged_files={count}")
 PY
 
     mkdir -p -- "$(dirname -- "$ARCHIVE_PATH")"
-    local tmp_arch="${ARCHIVE_PATH}.tmp.$$"
+    local tmp_arch
+    tmp_arch="$(mktemp -- "${ARCHIVE_PATH}.XXXXXX")"
+    trap 'rm -rf -- "$PACK_STAGE"; rm -f -- "$tmp_arch"' EXIT
     if [[ "$fmt" == "zst" ]]; then
-        tar --owner=0 --group=0 --numeric-owner -cf - -C "$PACK_STAGE" results | zstd -q -o "$tmp_arch"
+        tar --owner=0 --group=0 --numeric-owner -cf - -C "$PACK_STAGE" results | zstd -q -c >"$tmp_arch"
     else
         tar --owner=0 --group=0 --numeric-owner -czf "$tmp_arch" -C "$PACK_STAGE" results
     fi
-    mv -f -- "$tmp_arch" "$ARCHIVE_PATH"
+    mv -fT -- "$tmp_arch" "$ARCHIVE_PATH"
     rm -rf -- "$PACK_STAGE"
     PACK_STAGE=""
+    trap - EXIT
 
     local bytes
     bytes="$(stat -c %s -- "$ARCHIVE_PATH" 2>/dev/null || wc -c <"$ARCHIVE_PATH")"
@@ -1533,6 +1808,12 @@ main() {
     check)  cmd_check ;;
     run)    cmd_run ;;
     status) cmd_status ;;
+    report)
+        [[ -d "$OUT_DIR" ]] || die "output directory does not exist: $OUT_DIR"
+        exec {LOCK_FD}>"$OUT_DIR/.cloud-run.lock"
+        flock -n "$LOCK_FD" || die "another campaign operation is active in $OUT_DIR"
+        cmd_report
+        ;;
     pack)   cmd_pack ;;
     esac
 }

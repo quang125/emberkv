@@ -867,12 +867,15 @@ for path in raw.rglob("*env.json"):
     d = json.loads(path.read_text())
     d["virtualization"]["is_vm"] = True
     path.write_text(json.dumps(d))
-h6 = raw / "h6" / "h6-summary.json"
-s = json.loads(h6.read_text())
-s["validity"] = "vm"
-s["diagnostic_reasons"] = ["virtual_machine"]
-h6.write_text(json.dumps(s))
+for path in (raw / "h6").glob("fsync-floor-run-*.txt"):
+    with path.open("a") as file:
+        file.write("fallocate_p50_us=10\nfallocate_p999_us=30\n"
+                   "overwrite_p50_us=5\noverwrite_p999_us=15\n")
+for path in (raw / "h6").glob("put-*-run-*.txt"):
+    with path.open("a") as file:
+        file.write("p50_us=25\np999_us=60\n")
 PY
+"$ROOT/scripts/bench-h6.sh" --summarize "$RAW/h6" --plp yes >"$TMP/h6-vm-summarize.log"
 build
 contains "VM: top banner states not bare metal" "did not run on bare metal"
 contains "VM: H1 carries VM label on numbers and verdict" "| H1 | <= 13 bytes | 13 (VM) | 13 .. 13 (VM) | 3 | 13 (VM) | MET (VM) |"
@@ -904,6 +907,9 @@ h6.write_text(json.dumps(s))
 PY
 build
 contains "VM: H6 validity=diagnostic_only still rejected" "| H6 | <= 2 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE (VM) |"
+sed -i 's/"diagnostic_only"/"bare_metal_ready"/' "$RAW/h6/h6-summary.json"
+build
+contains "VM: H6 validity=bare_metal_ready rejected" "| H6 | <= 2 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE (VM) |"
 
 # H7 with < 16 physical cores stays INCONCLUSIVE and prints 4-shard numbers (on VM and bare metal)
 reset_raw

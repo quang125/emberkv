@@ -432,6 +432,15 @@ runnable.write_text(script)
 runnable.chmod(0o700)
 PYTEST
 
+    cat >"$d/bench-env.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$3" == --out ]]
+printf '{"target":{"argument":"%s","path":"%s"},"systems":{"rocksdb":"11.14.0"}}\n' "$1" "$2" >"$4"
+STUB
+    chmod +x "$d/bench-env.sh"
+    ln -sf /usr/bin/env "$d/bin/env"
+
     printf '%s' "$d"
 }
 
@@ -906,6 +915,16 @@ assert d["warmup_windows"] == [6, 3, 3], d["warmup_windows"]
 print("E2E_SUMMARY_OK")
 PY
 pass "e2e summary.json verified (median, range, bytes_written, warmup_windows)"
+assert_eq "summary uses normal output file permissions under sudo" \
+    "$(printf '%o' $((0666 & ~8#$(umask))))" "$(stat -c %a "$EX/out/summary.json")"
+for i in 1 2 3; do
+    if [[ -f "$EX/out/run-$i-env.json" ]]; then
+        assert_contains "e2e run $i snapshots the prepared mount" "\"argument\":\"--path\",\"path\":\"$EX/mnt\"" \
+            "$(cat "$EX/out/run-$i-env.json")"
+    else
+        fail "e2e run $i snapshots the prepared mount"
+    fi
+done
 
 # End-to-end counter goes backwards -> fails loudly and records error in summary.json
 EB="$(make_stub_env exec_backwards)"
@@ -1466,6 +1485,110 @@ err="$(
     fail "cgroup_busy should fail"
 
 echo "=== bench-h6.sh tests (T-9.4) ==="
+echo "=== benchmark store paths and H7 topology ==="
+bench_dir_test="$TMP/bench-dir"
+mkdir -p "$bench_dir_test/bin"
+cat >"$bench_dir_test/bin/emberkv-server" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" == format && "$2" == --dir ]] || exit 99
+printf '%s\n' "$3" >&2
+exit "${FORMAT_RC:-71}"
+STUB
+chmod +x "$bench_dir_test/bin/emberkv-server"
+touch "$bench_dir_test/trace.csv"
+for sub in cold h2 h3; do
+    rc=0
+    test_out="$(BENCH_BIN_DIR="$bench_dir_test/bin" COLD_DIR="$bench_dir_test/cold work" \
+        TRACE_DIR="$bench_dir_test/trace work" TRACE_FILE="$bench_dir_test/trace.csv" \
+        "$ROOT/scripts/bench.sh" "$sub" 2>&1)" || rc=$?
+    assert_eq "$sub reaches stub format and propagates its failure" 71 "$rc"
+    if [[ "$sub" == cold ]]; then
+        assert_contains "$sub puts store under COLD_DIR" "$bench_dir_test/cold work/bench-cold." "$test_out"
+    else
+        assert_contains "$sub puts store under TRACE_DIR" "$bench_dir_test/trace work/bench-trace." "$test_out"
+    fi
+done
+
+# Stop after CPU assignment, before launching the server.
+awk '/^case "\$\{1:-\}" in/ {exit}
+     /^    "\$\{server_prefix\[@\]\}" "\$SERVER_BIN" run/ {print "    exit 0"}
+     {print}' "$ROOT/scripts/bench.sh" >"$bench_dir_test/functions"
+test_h7_pin() {
+    FORMAT_RC=0 BENCH_BIN_DIR="$bench_dir_test/bin" H7_DIR="$bench_dir_test" H7_SHARDS=4 \
+        bash -c '
+    source "$1"
+    detect_cpus() {
+        mapfile -t PHYS_CPUS < <(seq 0 "$last_cpu")
+        LOGICAL_CPUS=("${PHYS_CPUS[@]}")
+        CORE_CPUS=("${PHYS_CPUS[@]}")
+    }
+    last_cpu="$2"
+    free_port_range() { echo 10001; }
+    bench_h7
+' _ "$bench_dir_test/functions" "$1"
+}
+h7_pin="$(test_h7_pin 7)"
+assert_contains "H7-only mode starts four shards" "h7_config=h7_4shards shards=4 port=10001 cores_separated=yes" "$h7_pin"
+assert_contains "H7 assigns disjoint physical cores" "server_cores=0,1,2,3 gen_cores=4,5,6,7" "$h7_pin"
+h7_pin="$(test_h7_pin 15)"
+assert_contains "H7 keeps the eight-shard split at 16 cores" \
+    "server_cores=0,1,2,3,4,5,6,7 gen_cores=8,9,10,11,12,13,14,15" "$h7_pin"
+h7_summary="$(BENCH_BIN_DIR="$bench_dir_test/bin" H7_SHARDS=4 bash -c '
+    source "$1"
+    detect_cpus() { PHYS_CPUS=(0 1 2 3 4 5 6 7); LOGICAL_CPUS=("${PHYS_CPUS[@]}"); }
+    h7_run_config() {
+        echo "measured_shards=$1"
+        H7_LAST_UNIFORM=100 H7_LAST_ZIPF=90 H7_LAST_RATIO=0.9000 H7_LAST_LIMIT=server
+        H7_LAST_D1_RATIO=0.8000 H7_LAST_D1_LIMIT=server
+    }
+    bench_h7
+' _ "$bench_dir_test/functions")"
+assert_contains "four-shard H7 supplies report numbers" "H7_4SHARDS_DEPTH1_RATIO=0.8000" "$h7_summary"
+assert_contains "four-shard H7 remains inconclusive" "H7_NOTE=INCONCLUSIVE" "$h7_summary"
+assert_not_contains "four-shard H7 leaves out 8 and 1" "H7_8SHARDS" "$h7_summary"
+
+h5_cfg="$TMP/h5-config"
+mkdir -p "$h5_cfg"
+for i in 1 2 3; do
+    cat >"$h5_cfg/run-$i-emberkv-report.txt" <<EOF
+[params]
+command=ycsb
+workload=B
+transport=embedded
+durable_pct=100
+zipf=0.99
+dir=$h5_cfg/store
+keys=12345
+key_size=23
+value_size=823
+EOF
+done
+h5_config() {
+    (OUT_DIR="$h5_cfg"; RUN_NAME="$1"; RUNS=3; write_h5_config)
+}
+h5_config emberkv-h5-ycsb-b
+assert_contains "H5 config derives dataset from measured parameters" '"data_bytes": 10443870' "$(cat "$h5_cfg/config.json")"
+assert_eq "H5 config uses normal output file permissions" \
+    "$(printf '%o' $((0666 & ~8#$(umask))))" "$(stat -c %a "$h5_cfg/config.json")"
+sed -i 's/^keys=12345$/keys=12344/' "$h5_cfg/run-2-emberkv-report.txt"
+if h5_config emberkv-h5-ycsb-b >/dev/null 2>&1; then
+    fail "H5 config rejects mixed dataset sizes"
+else
+    pass "H5 config rejects mixed dataset sizes"
+fi
+for i in 1 2 3; do
+    printf '{"keys":12345,"key_size":23,"value_size":823,"workload":"B","zipf":0.99,"transport":"embedded","durability":"fsync-before-ack"}\n' >"$h5_cfg/run-$i-h5-config.json"
+    printf '{"systems":{"rocksdb":"11.14.0"}}\n' >"$h5_cfg/run-$i-env.json"
+done
+h5_config rocksdb-h5-ycsb-b
+assert_contains "RocksDB H5 config uses external driver evidence" '"record_bytes": 846' "$(cat "$h5_cfg/config.json")"
+rm -- "$h5_cfg/run-3-h5-config.json"
+if h5_config rocksdb-h5-ycsb-b >/dev/null 2>&1; then
+    fail "H5 config refuses absent external evidence"
+else
+    pass "H5 config refuses absent external evidence"
+fi
+
 # Unit tests for H6 math helpers in a clean subshell.
 assert_eq "h6 compute_half_rate normal" "4200.50" "$(bash -c 'source "$1"; compute_half_rate 8401' _ "$H6_SCRIPT")"
 assert_eq "h6 compute_half_rate floor" "1.00" "$(bash -c 'source "$1"; compute_half_rate 0.5' _ "$H6_SCRIPT")"
@@ -1598,6 +1721,11 @@ EOF
 H6_WSL_OUT="$("$H6_SCRIPT" --summarize "$H6S" --plp unknown)"
 assert_contains "h6 summarize flags WSL as diagnostic_only" "validity=diagnostic_only" "$H6_WSL_OUT"
 assert_contains "h6 summarize records wsl_guest reason" "wsl_guest" "$H6_WSL_OUT"
+printf '{"virtualization":{"is_vm":true,"is_wsl":false}}\n' >"$H6S/env.json"
+H6_VM_OUT="$("$H6_SCRIPT" --summarize "$H6S" --plp yes)"
+assert_contains "h6 clean VM reports validity=vm" "validity=vm" "$H6_VM_OUT"
+H6_VM_SMOKE_OUT="$("$H6_SCRIPT" --summarize "$H6S" --plp yes --smoke)"
+assert_contains "h6 VM with another diagnostic remains diagnostic_only" "validity=diagnostic_only" "$H6_VM_SMOKE_OUT"
 
 # Stubbed end-to-end --execute with embedded transport verifies half-rate handoff.
 H6E="$TMP/h6_stub_exec"

@@ -618,8 +618,7 @@ summarize_results() {
         h6_vs_overwrite="null"
     fi
 
-    # Determine whether the run meets bare-metal Stage 9 requirements.
-    local diag_reasons=()
+    local diag_reasons=() is_vm=0
     if ((SMOKE == 1)); then diag_reasons+=("smoke_mode"); fi
     if ((${#run_ids[@]} < MIN_FULL_RUNS)); then diag_reasons+=("runs_below_${MIN_FULL_RUNS}"); fi
     if ((all_o_direct == 0)); then diag_reasons+=("buffered_io_used"); fi
@@ -627,14 +626,17 @@ summarize_results() {
     if [[ "$seen_block_size" != "$STANDARD_FSYNC_BLOCK_SIZE" ]]; then diag_reasons+=("fsync_block_size_not_${STANDARD_FSYNC_BLOCK_SIZE}"); fi
     if [[ "$seen_conns_sat" != "$STANDARD_CONNS_SAT" ]]; then diag_reasons+=("conns_sat_not_${STANDARD_CONNS_SAT}"); fi
     if [[ -r "$dir/env.json" ]]; then
-        if grep -q '"is_wsl": true' "$dir/env.json"; then diag_reasons+=("wsl_guest"); fi
-        if grep -q '"is_vm": true' "$dir/env.json"; then diag_reasons+=("virtual_machine"); fi
+        if grep -Eq '"is_wsl"[[:space:]]*:[[:space:]]*true' "$dir/env.json"; then diag_reasons+=("wsl_guest"); fi
+        if grep -Eq '"is_vm"[[:space:]]*:[[:space:]]*true' "$dir/env.json"; then is_vm=1; fi
     fi
 
     local validity="bare_metal_ready"
     if ((${#diag_reasons[@]} > 0)); then
         validity="diagnostic_only"
+    elif ((is_vm)); then
+        validity="vm"
     fi
+    if ((is_vm)); then diag_reasons+=("virtual_machine"); fi
 
     local reasons_json=""
     local r
@@ -739,7 +741,10 @@ summarize_results() {
 }
 
 execute_campaign() {
-    trap cleanup EXIT INT TERM
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
     resolve_bins
 
     mkdir -p -- "$WORK_DIR" "$OUT_DIR"

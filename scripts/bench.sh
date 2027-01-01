@@ -13,6 +13,7 @@
 #                          (default 160 000, 16-byte keys, 4 096-byte values), warm the hot
 #                          area, run Zipf 0.99 GETs for COLD_SECONDS (default 30), and print
 #                          ram_hit and reads_per_cold_get from STATS deltas.
+#                          COLD_DIR selects the temporary store parent (default target/).
 #   scripts/bench.sh h2    cache write amplification (docs/stages/stage-5.md, T-5.6): replay
 #   scripts/bench.sh h3    a public Twitter cache trace (unpacked CSV, never in the repo) twice,
 #                          with TTL classes on and with --no-ttl-classes, each on a new
@@ -23,7 +24,8 @@
 #                          which line is first. Variables: TRACE_FILE (required), TRACE_SPEED
 #                          (default 60, the server's --wall-scale and the replay's --speed),
 #                          TRACE_SECONDS (default 86400, trace time replayed), TRACE_RAM_GB,
-#                          TRACE_SSD_GB, TRACE_MAX_KEYS. Prints no verdict. A missing
+#                          TRACE_SSD_GB, TRACE_MAX_KEYS, TRACE_DIR (default target/).
+#                          Prints no verdict. A missing
 #                          TRACE_FILE or a denominator of 0 prints H2=INCONCLUSIVE reason=...
 #                          (H3=...) and exits with code 3; so do err_corrupt, err_read or
 #                          err_full, a trace that covers under 95% of TRACE_SECONDS, and a
@@ -60,7 +62,8 @@
 #                          logical CPU each of the first physical cores, the generator all logical
 #                          CPUs of the others, the same set for every shard count. If
 #                          physical_cores < 16, marks H7 as INCONCLUSIVE and also runs a 4-shard
-#                          configuration. Any miss, SSD hit, spill or eviction, or a shard that
+#                          configuration. Set H7_SHARDS=4 to run only that configuration
+#                          on these hosts. Any miss, SSD hit, spill or eviction, or a shard that
 #                          does not report those counters, prints H7=INCONCLUSIVE and exits
 #                          with code 3. If physical_cores >= 8, also runs a 1-shard uniform
 #                          configuration and prints the 8-shard / 1-shard uniform scaling ratio
@@ -120,6 +123,9 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # A TCP port nothing accepts connections on right now.
 # Below 32768, where Linux starts to give ports to outgoing connections: one of those on
@@ -263,8 +269,9 @@ bench_cold() {
     local server="$bin_dir/emberkv-server"
     local bench="$bin_dir/emberkv-bench"
 
-    mkdir -p "$ROOT/target"
-    DATA_DIR="$(mktemp -d "$ROOT/target/bench-cold.XXXXXX")"
+    local parent="${COLD_DIR:-$ROOT/target}"
+    mkdir -p -- "$parent"
+    DATA_DIR="$(mktemp -d -- "$parent/bench-cold.XXXXXX")"
 
     "$server" format --dir "$DATA_DIR" --shards 1 --shard-gb "$shard_gb" --max-keys "$keys"
 
@@ -431,8 +438,8 @@ trace_run() {
         flags=(--no-ttl-classes)
     fi
 
-    mkdir -p "$ROOT/target"
-    DATA_DIR="$(mktemp -d "$ROOT/target/bench-trace.XXXXXX")"
+    mkdir -p -- "$TRACE_DIR"
+    DATA_DIR="$(mktemp -d -- "$TRACE_DIR/bench-trace.XXXXXX")"
     "$SERVER_BIN" format --dir "$DATA_DIR" --shards 1 --shard-gb "$TRACE_SSD_GB" \
         --max-keys "$TRACE_MAX_KEYS" >/dev/null
 
@@ -575,6 +582,7 @@ bench_trace() {
     TRACE_RAM_GB="${TRACE_RAM_GB:-1}"
     TRACE_SSD_GB="${TRACE_SSD_GB:-8}"
     TRACE_MAX_KEYS="${TRACE_MAX_KEYS:-4000000}"
+    TRACE_DIR="${TRACE_DIR:-$ROOT/target}"
 
     if [[ -z "${TRACE_FILE:-}" ]]; then
         echo "$upper=INCONCLUSIVE reason=TRACE_FILE is not set (no public trace available)"
@@ -1235,7 +1243,7 @@ h7_run_config() {
     # The same generator CPUs for every shard count: the logical CPUs of the
     # physical cores that the largest configuration leaves free.
     local reserve=8
-    if ((phys_count < 8)); then
+    if ((phys_count < 8 || H7_FOUR_ONLY)); then
         reserve=4
     fi
     local cores_separated="no" server_cpus="unpinned" gen_cpus="shared"
@@ -1412,6 +1420,17 @@ bench_h7() {
     detect_cpus
     local phys_count="${#PHYS_CPUS[@]}"
     local logical_count="${#LOGICAL_CPUS[@]}"
+    local H7_FOUR_ONLY=0
+    case "${H7_SHARDS:-}" in
+    "") ;;
+    4)
+        if ((phys_count < 16)); then H7_FOUR_ONLY=1; fi
+        ;;
+    *)
+        echo "h7: H7_SHARDS must be unset or 4" >&2
+        exit 2
+        ;;
+    esac
     local platform="Linux"
     if grep -qi microsoft /proc/version 2>/dev/null; then
         platform="WSL2"
@@ -1430,10 +1449,13 @@ bench_h7() {
     SERVER_BIN="$bin_dir/emberkv-server"
     BENCH_BIN="$bin_dir/emberkv-bench"
 
-    h7_run_config 8 h7_8shards 1
-    local u8="$H7_LAST_UNIFORM" z8="$H7_LAST_ZIPF" r8="$H7_LAST_RATIO" l8="$H7_LAST_LIMIT"
-    local du8="$H7_LAST_D1_UNIFORM" dz8="$H7_LAST_D1_ZIPF" dr8="$H7_LAST_D1_RATIO" dl8="$H7_LAST_D1_LIMIT"
-    local scale_limit8="$H7_UNIFORM_LIMIT"
+    local u8="" z8="" r8="" l8="" du8="" dz8="" dr8="" dl8="" scale_limit8=""
+    if ((H7_FOUR_ONLY == 0)); then
+        h7_run_config 8 h7_8shards 1
+        u8="$H7_LAST_UNIFORM" z8="$H7_LAST_ZIPF" r8="$H7_LAST_RATIO" l8="$H7_LAST_LIMIT"
+        du8="$H7_LAST_D1_UNIFORM" dz8="$H7_LAST_D1_ZIPF" dr8="$H7_LAST_D1_RATIO" dl8="$H7_LAST_D1_LIMIT"
+        scale_limit8="$H7_UNIFORM_LIMIT"
+    fi
 
     local u4="" z4="" r4="" l4="" dr4="" dl4=""
     if ((phys_count < 16)); then
@@ -1443,7 +1465,7 @@ bench_h7() {
     fi
 
     local u1="" scaling="" scale_limit=""
-    if ((phys_count >= 8)); then
+    if ((phys_count >= 8 && H7_FOUR_ONLY == 0)); then
         h7_run_config 1 h7_1shard 0
         u1="$H7_LAST_UNIFORM"
         scaling="$(LC_ALL=C awk -v a="$u8" -v b="$u1" 'BEGIN { printf "%.2f", a / b }')"
@@ -1451,12 +1473,14 @@ bench_h7() {
     fi
 
     # Which of the two ratios is H7 is an open question (docs/reports/h7.md).
-    echo "H7_8SHARDS_BATCHED_UNIFORM_OPS_PER_S=$u8"
-    echo "H7_8SHARDS_BATCHED_ZIPF_OPS_PER_S=$z8"
-    echo "H7_BATCHED_RATIO=$r8 limit=$l8"
-    echo "H7_8SHARDS_DEPTH1_UNIFORM_OPS_PER_S=$du8"
-    echo "H7_8SHARDS_DEPTH1_ZIPF_OPS_PER_S=$dz8"
-    echo "H7_DEPTH1_RATIO=$dr8 limit=$dl8"
+    if ((H7_FOUR_ONLY == 0)); then
+        echo "H7_8SHARDS_BATCHED_UNIFORM_OPS_PER_S=$u8"
+        echo "H7_8SHARDS_BATCHED_ZIPF_OPS_PER_S=$z8"
+        echo "H7_BATCHED_RATIO=$r8 limit=$l8"
+        echo "H7_8SHARDS_DEPTH1_UNIFORM_OPS_PER_S=$du8"
+        echo "H7_8SHARDS_DEPTH1_ZIPF_OPS_PER_S=$dz8"
+        echo "H7_DEPTH1_RATIO=$dr8 limit=$dl8"
+    fi
     if ((phys_count < 16)); then
         echo "H7_NOTE=INCONCLUSIVE reason=physical_cores_below_16 physical_cores=$phys_count"
         echo "H7_4SHARDS_BATCHED_UNIFORM_OPS_PER_S=$u4"
@@ -1466,7 +1490,9 @@ bench_h7() {
     else
         echo "H7_NOTE=physical_cores=$phys_count"
     fi
-    if ((phys_count >= 8)); then
+    if ((H7_FOUR_ONLY)); then
+        return 0
+    elif ((phys_count >= 8)); then
         echo "H7_1SHARD_BATCHED_UNIFORM_OPS_PER_S=$u1"
         echo "H7_SCALING_8_VS_1=${scaling}x limit=$scale_limit"
     else
