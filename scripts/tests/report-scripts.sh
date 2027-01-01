@@ -74,13 +74,16 @@ for i in range(1, 4):
           "[params]\ncommand=fsync-floor\nmode=both\niters=100000\nblock_size=4096\n"
           "[result]\niters=100000\nblock_size=4096\no_direct=true\n"
           "fallocate_p99_us=20.0\noverwrite_p99_us=10.0\n")
-    for kind, conns, mode, latency in (
-            ("c1", 1, "closed", 35), ("c64", 64, "closed", 45), ("half", 64, "open", 40)):
+    for kind, conns, mode, latency, ops_per_s in (
+            ("c1", 1, "closed", 35, 100),
+            ("c64", 64, "closed", 45, 100),
+            ("half", 64, "open", 40, 50)):
         rate = "rate=50\n" if mode == "open" else ""
         write(f"h6/put-{kind}-run-{i}.txt",
               f"[params]\ncommand=mix\ntransport=tcp\nkeys=100000\nkey_size=16\nvalue_size=128\n"
               f"durable_pct=100\nget_pct=0\nconns={conns}\nthreads={conns}\n"
-              f"mode={mode}\n{rate}[result]\nops_per_s=100\np99_us={latency}.0\n"
+              f"mode={mode}\n{rate}[result]\nops={ops_per_s * 20}\nelapsed_s=20.000000\n"
+              f"ops_per_s={ops_per_s}\np99_us={latency}.0\n"
               "err_full=0\nerr_corrupt=0\nlatency_over_100s=0\n")
 write("h8/run-1-env.json", env)
 write("h8/run-1.log", "h8: gb=80 keys=74626865 rounds=10 seed=42 platform=Linux\n"
@@ -330,13 +333,16 @@ for i in range(1, 4):
           "[params]\ncommand=fsync-floor\nmode=both\niters=100000\nblock_size=4096\n"
           "[result]\niters=100000\nblock_size=4096\no_direct=true\n"
           "fallocate_p99_us=20.0\noverwrite_p99_us=10.0\n")
-    for kind, conns, mode, latency in (
-            ("c1", 1, "closed", 35), ("c64", 64, "closed", 45), ("half", 64, "open", 40)):
+    for kind, conns, mode, latency, ops_per_s in (
+            ("c1", 1, "closed", 35, 100),
+            ("c64", 64, "closed", 45, 100),
+            ("half", 64, "open", 40, 50)):
         rate = "rate=50\n" if mode == "open" else ""
         write(f"h6/put-{kind}-run-{i}.txt",
               f"[params]\ncommand=mix\ntransport=tcp\nkeys=100000\nkey_size=16\nvalue_size=128\n"
               f"durable_pct=100\nget_pct=0\nconns={conns}\nthreads={conns}\n"
-              f"mode={mode}\n{rate}[result]\nops_per_s=100\np99_us={latency}.0\n"
+              f"mode={mode}\n{rate}[result]\nops={ops_per_s * 20}\nelapsed_s=20.000000\n"
+              f"ops_per_s={ops_per_s}\np99_us={latency}.0\n"
               "err_full=0\nerr_corrupt=0\nlatency_over_100s=0\n")
 write("h8/run-1-env.json", env)
 write("h8/run-1.log", "h8: gb=80 keys=74626865 rounds=10 seed=42 platform=Linux\n"
@@ -570,7 +576,7 @@ build
 contains "B5: h6_invalid_c1_ops_per_s rejected" "| H6 | <= 2 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
 
 reset_raw
-sed -i 's/ops_per_s=100/ops_per_s=broken/' "$RAW/h6/put-half-run-1.txt"
+sed -i 's/ops_per_s=50/ops_per_s=broken/' "$RAW/h6/put-half-run-1.txt"
 build
 contains "B5: h6_invalid_half_ops_per_s rejected" "| H6 | <= 2 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
 
@@ -825,7 +831,7 @@ for i in range(1, 4):
     write(f"run-{i}-stats-before.txt", "get_cache=0\nhit_ram_cache=0\nhit_ssd_cache=0\nmiss_cache=0\n")
     write(f"run-{i}-stats-after.txt", "get_cache=10\nhit_ram_cache=8\nhit_ssd_cache=1\nmiss_cache=1\n")
     write(f"run-{i}-memory-peak.txt", "memory_peak_bytes=67108864\nmemory_current_bytes=33554432\n")
-    write(f"run-{i}-trace-summary.txt", "total=100\nsent=100\nskipped=0\nskipped_pct=0.00\nerr_full=0\nreplayed_s=86400\nbehind_s=0.125\n")
+    write(f"run-{i}-trace-summary.txt", "total=100\nsent=100\nskipped=0\nskipped_pct=0.00\nerr_full=0\nspeed=60\nreplayed_s=86400\nbehind_s=0.125\n")
 PY
 build
 contains "Should Fix 1: runbook trace stats and memory-peak populate hit ratio and peak RAM" \
@@ -858,7 +864,7 @@ def make_trace(name, ops, mem_bytes):
         if name == "emberkv-trace":
             (d / f"run-{i}-measure.log").write_text(f"ops_per_s={ops}\n")
             (d / f"run-{i}-trace-summary.txt").write_text(
-                "total=100\nsent=100\nskipped=0\nskipped_pct=0.00\nerr_full=0\nreplayed_s=86400\nbehind_s=0.125\n")
+                "total=100\nsent=100\nskipped=0\nskipped_pct=0.00\nerr_full=0\nspeed=60\nreplayed_s=86400\nbehind_s=0.125\n")
         else:
             (d / f"run-{i}-measure.log").write_text(
                 f"ops={ops * 60}\nelapsed_s=60.000000\nops_per_s={ops}\n")
@@ -1032,7 +1038,7 @@ for i in range(1, 4):
     (d / f"run-{i}-metrics").write_text("3 100 512\n")
     (d / f"run-{i}-measure.log").write_text("ops_per_s=100\n")
     (d / f"run-{i}-trace-summary.txt").write_text(
-        "total=100\nsent=100\nskipped=0\nskipped_pct=0.00\nerr_full=0\nreplayed_s=86400\nbehind_s=72.000\n")
+        "total=100\nsent=100\nskipped=0\nskipped_pct=0.00\nerr_full=0\nspeed=60\nreplayed_s=86400\nbehind_s=72.000\n")
 PY
 build
 contains "Finding 7: trace summary at exact bench.sh lag limit 72.000 passes" "| emberkv-trace | 3 | 100 (100 .. 100) |"
@@ -1095,5 +1101,68 @@ PY
 build
 contains "Bare metal: null frequency_governor still rejected" "missing or invalid machine metadata cpu.frequency_governor"
 reject "Bare metal: report check exits nonzero when frequency_governor is null" "$OUT" "campaign environment rejected"
+
+# --- T-9.10 regressions (F3, F5) ---
+
+# F3: trace summary without speed= is refused (no default to 60); speed=120 with
+# behind_s=60.0 exceeds 5% lag and is rejected, whereas speed=60 passes.
+reset_raw
+python3 - "$RAW" <<'PY'
+import json, sys
+from pathlib import Path
+raw = Path(sys.argv[1])
+env = json.loads((raw / "env.json").read_text())
+d = raw / "emberkv-trace"
+d.mkdir(parents=True, exist_ok=True)
+def stats(v):
+    return {"runs": [v]*3, "median": v, "min": v, "max": v, "range": 0}
+(d / "summary.json").write_text(json.dumps({
+    "schema_version": 1, "name": "emberkv-trace", "status": "ok", "error": None,
+    "preparation": "both", "drive": "nvme0n1", "cgroup_mode": "dir",
+    "mem_limit_bytes": 2147483648, "runs_requested": 3,
+    "stable_window_count": 3, "warmup_windows": [3, 3, 3],
+    "ops_per_s": stats(100), "bytes_written": stats(512),
+}))
+for i in range(1, 4):
+    (d / f"run-{i}-env.json").write_text(json.dumps(env))
+    (d / f"run-{i}-metrics").write_text("3 100 512\n")
+    (d / f"run-{i}-measure.log").write_text("ops_per_s=100\n")
+    (d / f"run-{i}-trace-summary.txt").write_text(
+        "total=100\nsent=100\nskipped=0\nskipped_pct=0.00\nerr_full=0\nreplayed_s=86400\nbehind_s=60.0\n")
+PY
+build
+contains "F3: trace summary without speed is refused" "trace summary missing speed"
+for i in 1 2 3; do
+    printf 'speed=120\n' >>"$RAW/emberkv-trace/run-$i-trace-summary.txt"
+done
+build
+contains "F3: speed=120 with behind_s=60.0 exceeds 5% lag and is rejected" "trace replay fell behind the server clock"
+for i in 1 2 3; do
+    sed -i 's/^speed=120$/speed=60/' "$RAW/emberkv-trace/run-$i-trace-summary.txt"
+done
+build
+contains "F3: speed=60 with behind_s=60.0 passes" "| emberkv-trace | 3 | 100 (100 .. 100) |"
+
+# F5: H6 rejects elapsed_s < 10, ops < 1000, and open-loop rate > 2% off target.
+reset_raw
+sed -i 's/^ops=1000$/ops=450/; s/^elapsed_s=20.000000$/elapsed_s=9.000000/' "$RAW/h6/put-half-run-1.txt"
+build
+contains "F5: H6 elapsed_s < 10 rejected" "H6 PUT completed too few operations"
+reset_raw
+sed -i 's/^ops=2000$/ops=900/; s/^elapsed_s=20.000000$/elapsed_s=9.000000/' "$RAW/h6/put-c1-run-1.txt"
+build
+contains "F5: H6 c1 ops < 1000 rejected" "| H6 | <= 2 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+reset_raw
+sed -i 's/^ops=2000$/ops=1000/; s/^elapsed_s=20.000000$/elapsed_s=9.500000/; s/^ops_per_s=100$/ops_per_s=105.26/' "$RAW/h6/put-c1-run-1.txt"
+build
+contains "F5: H6 elapsed_s=9.5 with ops=1000 rejected" "H6 PUT measured duration too short"
+reset_raw
+sed -i 's/^ops=1000$/ops=1022/; s/^ops_per_s=50$/ops_per_s=51.1/' "$RAW/h6/put-half-run-1.txt"
+build
+contains "F5: H6 open-loop achieved rate > 2% off target rejected" "H6 open-loop achieved rate differs from requested rate by more than 2%"
+reset_raw
+sed -i 's/^ops=1000$/ops=1020/; s/^ops_per_s=50$/ops_per_s=51/' "$RAW/h6/put-half-run-1.txt"
+build
+contains "F5: H6 open-loop achieved rate at exact 2% boundary passes" "| H6 | <= 2 times | 2 | 2 .. 2 | 3 | 2 | MET |"
 
 echo "REPORT SCRIPT TESTS OK"

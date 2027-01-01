@@ -528,5 +528,167 @@ fi
 kill -TERM "$own_pid" 2>/dev/null || true
 wait "$own_pid" 2>/dev/null || true
 
+# Test 6 (F6): Resuming mixed_running after #RESTART preserves the pre-restart
+# cache_segs base when the server has no direct cache_segs/cseg_used counter
+# and its Stats counters reset to 0; when cache_segs cannot be known, soak.sh
+# writes "unknown" and check reports cache_segs_unknown (never cache_segs_empty).
+T6="$TMP/t6"
+BIN6="$T6/bin"
+DIR6="$T6/soak"
+EVT6="$T6/events.log"
+STATS6="$T6/stats.env"
+mkdir -p "$DIR6"
+: >"$EVT6"
+make_stubs "$BIN6" "$EVT6"
+# Override stub emberkv-bench stats to omit direct cache_segs/cseg_used and
+# serve counters from $STATS6 (simulating real emberkv-core counter reset).
+cat >"$BIN6/emberkv-bench" <<EOF
+#!/bin/bash
+set -euo pipefail
+sub="\${1:-}"
+shift || true
+keys="100"
+seconds="1"
+out_file=""
+sample="100"
+while ((\$# > 0)); do
+    case "\$1" in
+        --keys) keys="\$2"; shift 2 ;;
+        --seconds) seconds="\$2"; shift 2 ;;
+        --out) out_file="\$2"; shift 2 ;;
+        --sample) sample="\$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+case "\$sub" in
+    stats)
+        # shellcheck disable=SC1090
+        source "$STATS6"
+        cat <<STATS
+segs_free=100
+segs_pending=0
+full_ssd=0
+err_corrupt=0
+err_read=0
+ssd_bytes_c=\${SSD_BYTES_C}
+cseg_freed_expired=\${CSEG_EXP}
+cseg_freed_evicted=\${CSEG_EVICT}
+ckpt_count=1
+STATS
+        ;;
+    fill)
+        echo "filled=\$keys"
+        ;;
+    mix)
+        if [[ -n "\$out_file" ]]; then
+            cat >"\$out_file" <<REPORT
+[result]
+elapsed_s=\${seconds}.000000
+err_corrupt=0
+miss_durable=0
+REPORT
+        fi
+        ;;
+    verify)
+        cat <<VERIFY
+checked=\$sample
+ok=\$sample
+lost=0
+old=0
+wrong=0
+corrupt=0
+errors=0
+VERIFY
+        ;;
+    *)
+        exit 2
+        ;;
+esac
+EOF
+chmod +x "$BIN6/emberkv-bench"
+
+# Prepare a mixed_running state with prior sample cache_segs=17 and dead server
+# so resuming emits #RESTART phase=mixed and starts a fresh server at 0 counters.
+cp -R "$DIR1/mixed-store" "$DIR6/mixed-store"
+cat >"$DIR6/soak.csv" <<'CSV'
+timestamp_utc,phase,elapsed_s,alive,fatal,rss_kb,segs_free,segs_pending,full_ssd,cache_segs,err_corrupt,err_read,ssd_bytes_c,cseg_freed_expired,cseg_freed_evicted,ckpt_count
+2027-01-01T00:00:00Z,mixed,1,1,0,10000,100,0,0,17,0,0,20971520,2,1,1
+CSV
+sed \
+    -e "s|^PHASE=.*$|PHASE='mixed_running'|" \
+    -e "s|^MIXED_ELAPSED_S=.*$|MIXED_ELAPSED_S='1'|" \
+    -e "s|^MIXED_ELAPSED_MS=.*$|MIXED_ELAPSED_MS='1000'|" \
+    -e "s|^MIXED_SERVER_PID=.*$|MIXED_SERVER_PID=''|" \
+    -e "s|^MIXED_SERVER_START=.*$|MIXED_SERVER_START=''|" \
+    -e "s|^MIXED_PORT=.*$|MIXED_PORT=''|" \
+    -e "s|^MIXED_CRASHED=.*$|MIXED_CRASHED='0'|" \
+    -e "s|^DURABLE_ELAPSED_S=.*$|DURABLE_ELAPSED_S='0'|" \
+    -e "s|^DURABLE_ELAPSED_MS=.*$|DURABLE_ELAPSED_MS='0'|" \
+    "$DIR1/state.env" >"$DIR6/state.env"
+cat >"$STATS6" <<'SENV'
+SSD_BYTES_C=0
+CSEG_EXP=0
+CSEG_EVICT=0
+SENV
+
+BENCH_BIN_DIR="$BIN6" "$SOAK" run --dir "$DIR6" >/dev/null 2>&1
+post_restart_cseg="$(awk -F, '
+    /^#RESTART phase=mixed$/ { seen = 1; next }
+    seen && !/^#/ { print $10; exit }
+' "$DIR6/soak.csv")"
+if [[ "$post_restart_cseg" == "17" ]]; then
+    pass "F6: sample right after #RESTART preserves pre-restart cache_segs=17"
+else
+    fail "F6: expected cache_segs=17 right after #RESTART, got '$post_restart_cseg'"
+fi
+if chk6="$("$SOAK" check "$DIR6" --mixed-min-s 2 --durable-min-s 2 --rss-base-s 1 --full-ssd-window-s 1 --min-verify-keys 100 2>&1)"; then
+    pass "F6: resumed run with reset server counters passes soak.sh check"
+else
+    fail "F6: resumed run failed soak.sh check: $chk6"
+fi
+
+# F6 unknown case: freed > base + written after restart emits "unknown" (never 0)
+# and soak.sh check reports cache_segs_unknown (never cache_segs_empty).
+DIR6U="$T6/soak-unknown"
+mkdir -p "$DIR6U"
+cp -R "$DIR1/mixed-store" "$DIR6U/mixed-store"
+cat >"$DIR6U/soak.csv" <<'CSV'
+timestamp_utc,phase,elapsed_s,alive,fatal,rss_kb,segs_free,segs_pending,full_ssd,cache_segs,err_corrupt,err_read,ssd_bytes_c,cseg_freed_expired,cseg_freed_evicted,ckpt_count
+2027-01-01T00:00:00Z,mixed,1,1,0,10000,100,0,0,2,0,0,2097152,0,0,1
+CSV
+sed \
+    -e "s|^PHASE=.*$|PHASE='mixed_running'|" \
+    -e "s|^MIXED_ELAPSED_S=.*$|MIXED_ELAPSED_S='1'|" \
+    -e "s|^MIXED_ELAPSED_MS=.*$|MIXED_ELAPSED_MS='1000'|" \
+    -e "s|^MIXED_SERVER_PID=.*$|MIXED_SERVER_PID=''|" \
+    -e "s|^MIXED_SERVER_START=.*$|MIXED_SERVER_START=''|" \
+    -e "s|^MIXED_PORT=.*$|MIXED_PORT=''|" \
+    -e "s|^MIXED_CRASHED=.*$|MIXED_CRASHED='0'|" \
+    -e "s|^DURABLE_ELAPSED_S=.*$|DURABLE_ELAPSED_S='0'|" \
+    -e "s|^DURABLE_ELAPSED_MS=.*$|DURABLE_ELAPSED_MS='0'|" \
+    "$DIR1/state.env" >"$DIR6U/state.env"
+cat >"$STATS6" <<'SENV'
+SSD_BYTES_C=0
+CSEG_EXP=5
+CSEG_EVICT=0
+SENV
+BENCH_BIN_DIR="$BIN6" "$SOAK" run --dir "$DIR6U" >/dev/null 2>&1
+post_unk_cseg="$(awk -F, '
+    /^#RESTART phase=mixed$/ { seen = 1; next }
+    seen && !/^#/ { print $10; exit }
+' "$DIR6U/soak.csv")"
+if [[ "$post_unk_cseg" == "unknown" ]]; then
+    pass "F6: underflowing cache_segs after #RESTART writes unknown, never 0"
+else
+    fail "F6: expected unknown after underflow, got '$post_unk_cseg'"
+fi
+rc6u=0
+chk6u="$("$SOAK" check "$DIR6U" --mixed-min-s 2 --durable-min-s 2 --rss-base-s 1 --full-ssd-window-s 1 --min-verify-keys 100 2>&1)" || rc6u=$?
+if [[ "$rc6u" != 0 && "$chk6u" == *"cache_segs_unknown"* && "$chk6u" != *"cache_segs_empty"* ]]; then
+    pass "F6: soak.sh check treats unknown as missing sample (cache_segs_unknown, not cache_segs_empty)"
+else
+    fail "F6: unexpected check result for unknown cache_segs (rc=$rc6u): $chk6u"
+fi
+
 echo "=== soak-scripts results: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 ((FAIL_COUNT == 0))

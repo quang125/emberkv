@@ -1718,19 +1718,29 @@ EOF
 [params]
 conns=1
 [result]
+ops=45000
+elapsed_s=10.000000
 ops_per_s=4500
 p50_us=200.0
 p99_us=260.0
 p999_us=310.0
+err_full=0
+err_corrupt=0
+latency_over_100s=0
 EOF
     cat >"$H6S/put-c64-run-$r.txt" <<EOF
 [params]
 conns=64
 [result]
+ops=1200000
+elapsed_s=10.000000
 ops_per_s=120000
 p50_us=450.0
 p99_us=600.0
 p999_us=800.0
+err_full=0
+err_corrupt=0
+latency_over_100s=0
 EOF
     cat >"$H6S/put-half-run-$r.txt" <<EOF
 [params]
@@ -1738,10 +1748,15 @@ conns=64
 mode=open
 rate=60000.00
 [result]
+ops=600000
+elapsed_s=10.000000
 ops_per_s=60000
 p50_us=240.0
 p99_us=${half_p99}.0
 p999_us=410.0
+err_full=0
+err_corrupt=0
+latency_over_100s=0
 EOF
 done
 
@@ -1816,7 +1831,7 @@ elif [[ "$sub" == mix ]]; then
     else
         ops="40000"; p99="520.0"
     fi
-    body=$'[params]\nconns='"$conns"$'\nmode='"$mode"$'\nrate='"$rate"$'\n[result]\nops_per_s='"$ops"$'\np50_us=180.0\np99_us='"$p99"$'\np999_us=400.0'
+    body=$'[params]\nconns='"$conns"$'\nmode='"$mode"$'\nrate='"$rate"$'\n[result]\nops=10000\nelapsed_s=10.000000\nops_per_s='"$ops"$'\np50_us=180.0\np99_us='"$p99"$'\np999_us=400.0\nerr_full=0\nerr_corrupt=0\nlatency_over_100s=0'
     [[ -n "$out_file" ]] && printf '%s\n' "$body" >"$out_file"
     printf 'ops_per_s=%s\np50_us=180.0\np99_us=%s\np999_us=400.0\n' "$ops" "$p99"
 fi
@@ -1841,6 +1856,60 @@ if [[ -s "$H6E/out/run-1-env.json" && -s "$H6E/out/run-2-env.json" && -s "$H6E/o
 else
     fail "h6 stub exec writes per-run env snapshots"
 fi
+
+# F4: embedded warm-up runs in one process via --warmup-seconds; TCP warm-up uses a different seed.
+H6_F4="$TMP/h6_f4"
+mkdir -p "$H6_F4/work" "$H6_F4/out"
+: >"$H6E/invoked.log"
+"$H6_SCRIPT" \
+    --work-dir "$H6_F4/work" \
+    --out-dir "$H6_F4/out" \
+    --bin-dir "$H6E/bin" \
+    --transport embedded \
+    --runs 1 \
+    --smoke \
+    --warmup-seconds 2 \
+    --seconds 10 \
+    --plp no \
+    --execute >/dev/null
+f4_mix_count="$(grep -c '^bench mix ' "$H6E/invoked.log")"
+assert_eq "F4: embedded warm-up invokes mix once per level (3 total, not 6)" "3" "$f4_mix_count"
+assert_contains "F4: embedded mix receives --warmup-seconds 2" "--warmup-seconds 2" "$(cat "$H6E/invoked.log")"
+assert_contains "F4: embedded mix receives explicit --seed" "--seed 11" "$(cat "$H6E/invoked.log")"
+
+# F4 TCP: run_put_level uses distinct seeds for warm-up and measurement.
+H6_F4_TCP="$TMP/h6_f4_tcp.log"
+bash -c '
+    source "$1"
+    BENCH_BIN="$2"
+    KEYS=100 KEY_SIZE=16 VALUE_SIZE=128 WARMUP_SECONDS=2 SECONDS_PER_LEVEL=10
+    run_put_level tcp 19999 "" 1 closed "" "$3/out.txt" 11 1000011 >/dev/null
+' _ "$H6_SCRIPT" "$H6E/bin/emberkv-bench" "$H6_F4"
+tcp_seeds="$(grep '^bench mix ' "$H6E/invoked.log" | tail -n 2 | sed -n 's/.*--seed \([0-9]*\).*/\1/p' | tr '\n' ',')"
+assert_eq "F4: TCP warm-up and measurement use different seeds" "1000011,11," "$tcp_seeds"
+
+# F5: --summarize checks every run (run-1 bad with runs 2-3 good still fails validity).
+for f5_case in \
+    "elapsed_lt_10:put-c1-run-1.txt:s/^elapsed_s=10.000000$/elapsed_s=9.500000/:elapsed_below_10s" \
+    "ops_lt_1000:put-c1-run-1.txt:s/^ops=45000$/ops=999/:ops_below_1000" \
+    "rate_off_gt_2pct:put-half-run-1.txt:s/^ops_per_s=60000$/ops_per_s=61300/:open_rate_outside_2pct" \
+    "iters_bad_run1:fsync-floor-run-1.txt:s/^iters=100000$/iters=100/:fsync_iters_not_100000" \
+    "err_full_run1:put-c64-run-1.txt:s/^err_full=0$/err_full=1/:put_errors_nonzero"; do
+    IFS=':' read -r f5_name f5_file f5_sed f5_reason <<<"$f5_case"
+    f5_dir="$TMP/h6_f5_$f5_name"
+    cp -R "$H6S" "$f5_dir"
+    printf '{"virtualization":{"is_vm":false,"is_wsl":false}}\n' >"$f5_dir/env.json"
+    sed -i "$f5_sed" "$f5_dir/$f5_file"
+    f5_out="$("$H6_SCRIPT" --summarize "$f5_dir" --plp yes)"
+    assert_contains "F5[$f5_name] marks diagnostic_only" "validity=diagnostic_only" "$f5_out"
+    assert_contains "F5[$f5_name] records $f5_reason" "$f5_reason" "$f5_out"
+done
+f5_ok="$TMP/h6_f5_rate_2pct_ok"
+cp -R "$H6S" "$f5_ok"
+printf '{"virtualization":{"is_vm":false,"is_wsl":false}}\n' >"$f5_ok/env.json"
+sed -i 's/^ops_per_s=60000$/ops_per_s=61200/' "$f5_ok/put-half-run-1.txt"
+f5_ok_out="$("$H6_SCRIPT" --summarize "$f5_ok" --plp yes)"
+assert_contains "F5[rate_at_2pct] stays bare_metal_ready" "validity=bare_metal_ready" "$f5_ok_out"
 
 echo "=== review T-9.3 tests (BENCH_RUN_INDEX) ==="
 RI="$(make_clean_wipe_env run_index_env)"

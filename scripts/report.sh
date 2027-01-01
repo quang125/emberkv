@@ -31,7 +31,6 @@ MIN_SECONDS = 10
 WARMUP_STABLE_WINDOWS = 3
 WARMUP_STABLE_SPREAD_PCT = 5
 TRACE_MIN_SECONDS = 86400
-TRACE_DEFAULT_SPEED = 60
 YCSB_GET_PCT = {"A": 50, "B": 95, "C": 100}
 PARTS = ("Hypotheses", "Causes", "Where this store loses",
          "Machine configuration", "How to rerun")
@@ -663,7 +662,10 @@ def read_h6(root, expected, is_vm=False):
                             "H6 PUT threads disagrees with conns")
                 for req_key in ("keys", "key_size", "value_size", "transport"):
                     require(req_key in p, f"missing H6 PUT parameter {req_key}")
-                metric(r, "ops_per_s", True)
+                done_ops = metric(r, "ops", True, True)
+                elapsed_s = metric(r, "elapsed_s", True)
+                ops_per_s = metric(r, "ops_per_s", True)
+                validate_completed_work(done_ops, elapsed_s, ops_per_s, "H6 PUT")
                 for key in ("err_full", "err_corrupt", "latency_over_100s"):
                     require(metric(r, key, integer=True) == 0, f"H6 PUT saw {key}")
                 config = {key: value for key, value in p.items()
@@ -674,6 +676,9 @@ def read_h6(root, expected, is_vm=False):
             saturation = metric(c64["result"], "ops_per_s", True)
             require(abs(rate - max(1, saturation / 2)) <= Fraction(1, 200),
                     "open-loop rate is not half of saturation")
+            half_ops_per_s = metric(half["result"], "ops_per_s", True)
+            require(abs(half_ops_per_s - rate) * 100 <= 2 * rate,
+                    "H6 open-loop achieved rate differs from requested rate by more than 2%")
             values = [metric(f, "fallocate_p99_us", True), metric(f, "overwrite_p99_us", True)]
             values += [metric(run["result"], "p99_us", True) for run in (c1, c64, half)]
             for series, value in zip(metrics.values(), values):
@@ -775,7 +780,8 @@ def validate_trace_summary(evidence, path):
     replayed = metric(fields, "replayed_s", integer=True)
     require(100 * (replayed + 1) >= 95 * TRACE_MIN_SECONDS,
             "trace replay span ended early")
-    speed = metric(fields, "speed", True) if "speed" in fields else Fraction(TRACE_DEFAULT_SPEED)
+    require("speed" in fields, "trace summary missing speed")
+    speed = metric(fields, "speed", True)
     behind = metric(fields, "behind_s")
     span = max(replayed, Fraction(TRACE_MIN_SECONDS))
     require(100 * speed * behind <= 5 * span,
