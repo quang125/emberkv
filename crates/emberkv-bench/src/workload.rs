@@ -112,6 +112,9 @@ impl Zipf {
         loop {
             let u = skew.h_last + rng.unit() * (skew.h_first - skew.h_last);
             let x = h_integral_inverse(u, self.theta);
+            if !x.is_finite() || x > self.n as f64 + 1.0 {
+                continue;
+            }
             // The cast saturates, so a rounding error cannot leave the range.
             let k = ((x + 0.5) as u64).clamp(1, self.n);
             let kf = k as f64;
@@ -433,6 +436,14 @@ mod tests {
 
     /// Review 2 finding 6: exact counts, no loose range. Of the 100 possible
     /// draws exactly `p` are durable, and they are the draws `0..p`.
+    #[test]
+    fn zipf_redraws_a_rounded_singular_endpoint() {
+        let zipf = Zipf::new(100, 20.0);
+        // The first SplitMix output is zero, exactly at the rounded H(n + 0.5).
+        let mut rng = Rng(0u64.wrapping_sub(0x9E37_79B9_7F4A_7C15));
+        assert_eq!(zipf.sample(&mut rng), 0);
+    }
+
     #[test]
     fn class_for_draw_gives_exactly_durable_pct_of_100_draws() {
         for p in 0..=100u8 {

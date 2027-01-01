@@ -381,18 +381,30 @@ trace_run() {
 
     local before="$DATA_DIR/stats-before" after="$DATA_DIR/stats-after"
     "$BENCH_BIN" stats --port "$port" >"$before"
-    local summary
+    local summary="" trace_rc=0 stats_rc=0
     summary="$("$BENCH_BIN" trace --file "$TRACE_FILE" --port "$port" --speed "$k" \
-        --max-seconds "$TRACE_SECONDS")"
-    "$BENCH_BIN" stats --port "$port" >"$after"
+        --max-seconds "$TRACE_SECONDS")" || trace_rc=$?
+    "$BENCH_BIN" stats --port "$port" >"$after" || stats_rc=$?
 
-    RUN_CLIENT_BYTES="$(delta client_bytes_cache "$before" "$after")"
-    RUN_SSD_BYTES="$(delta ssd_bytes_c "$before" "$after")"
-    RUN_EXPIRED="$(delta cseg_freed_expired "$before" "$after")"
-    RUN_EVICTED="$(delta cseg_freed_evicted "$before" "$after")"
-    RUN_CORRUPT="$(delta err_corrupt "$before" "$after")"
-    RUN_ERR_READ="$(delta err_read "$before" "$after")"
-    RUN_DROP="$(delta ram_drop_no_space "$before" "$after")"
+    RUN_TRACE_RC="$trace_rc"
+    RUN_STATS_RC="$stats_rc"
+    if ((stats_rc == 0)); then
+        RUN_CLIENT_BYTES="$(delta_or_absent client_bytes_cache "$before" "$after")" || RUN_CLIENT_BYTES="invalid"
+        RUN_SSD_BYTES="$(delta_or_absent ssd_bytes_c "$before" "$after")" || RUN_SSD_BYTES="invalid"
+        RUN_EXPIRED="$(delta_or_absent cseg_freed_expired "$before" "$after")" || RUN_EXPIRED="invalid"
+        RUN_EVICTED="$(delta_or_absent cseg_freed_evicted "$before" "$after")" || RUN_EVICTED="invalid"
+        RUN_CORRUPT="$(delta_or_absent err_corrupt "$before" "$after")" || RUN_CORRUPT="invalid"
+        RUN_ERR_READ="$(delta_or_absent err_read "$before" "$after")" || RUN_ERR_READ="invalid"
+        RUN_DROP="$(delta_or_absent ram_drop_no_space "$before" "$after")" || RUN_DROP="invalid"
+    else
+        RUN_CLIENT_BYTES="absent"
+        RUN_SSD_BYTES="absent"
+        RUN_EXPIRED="absent"
+        RUN_EVICTED="absent"
+        RUN_CORRUPT="absent"
+        RUN_ERR_READ="absent"
+        RUN_DROP="absent"
+    fi
     RUN_ERR_FULL="$(field err_full "$summary")"
     RUN_SKIPPED_PCT="$(field skipped_pct "$summary")"
     RUN_TOTAL="$(field total "$summary")"
@@ -410,33 +422,45 @@ trace_report() {
     local mode="$1" head="$2"
     local label="ttl_classes_$mode"
     local h2 h3
-    if ((RUN_CLIENT_BYTES == 0)); then
-        h2="INCONCLUSIVE reason=client_bytes_cache_delta_is_0"
-        RUN_INCONCLUSIVE=1
-    else
-        h2="$(LC_ALL=C awk -v s="$RUN_SSD_BYTES" -v c="$RUN_CLIENT_BYTES" 'BEGIN { printf "%.4f", s / c }')"
-    fi
-    if ((RUN_EXPIRED + RUN_EVICTED == 0)); then
-        h3="INCONCLUSIVE reason=cseg_freed_expired_plus_cseg_freed_evicted_is_0"
-        RUN_INCONCLUSIVE=1
-    else
-        h3="$(LC_ALL=C awk -v e="$RUN_EXPIRED" -v v="$RUN_EVICTED" 'BEGIN { printf "%.2f", 100 * e / (e + v) }')"
-    fi
     # What makes both numbers of this run worthless.
     local why=""
-    if [[ ! "$RUN_SPAN" =~ ^[0-9]+$ || ! "$RUN_BEHIND" =~ ^[0-9]+$ || ! "$RUN_ERR_FULL" =~ ^[0-9]+$ ]]; then
+    if ((RUN_TRACE_RC != 0)); then
+        why="trace_command_failed(exit=$RUN_TRACE_RC)"
+    elif ((RUN_STATS_RC != 0)); then
+        why="stats_failed_after_replay(exit=$RUN_STATS_RC)"
+    elif [[ ! "$RUN_CLIENT_BYTES" =~ ^[0-9]+$ || ! "$RUN_SSD_BYTES" =~ ^[0-9]+$ || \
+            ! "$RUN_EXPIRED" =~ ^[0-9]+$ || ! "$RUN_EVICTED" =~ ^[0-9]+$ || \
+            ! "$RUN_CORRUPT" =~ ^[0-9]+$ || ! "$RUN_ERR_READ" =~ ^[0-9]+$ || \
+            ! "$RUN_DROP" =~ ^[0-9]+$ ]]; then
+        why="missing_or_invalid_counter"
+    elif [[ ! "$RUN_SPAN" =~ ^[0-9]+$ || ! "$RUN_BEHIND" =~ ^[0-9]+(\.[0-9]+)?$ || \
+            ! "$RUN_ERR_FULL" =~ ^[0-9]+$ || ! "$RUN_SENT" =~ ^[0-9]+$ ]]; then
         why="trace_summary_lacks_replayed_s_behind_s_or_err_full"
     elif ((RUN_CORRUPT != 0 || RUN_ERR_READ != 0 || RUN_ERR_FULL != 0)); then
         why="errors_during_the_replay(err_corrupt=$RUN_CORRUPT,err_read=$RUN_ERR_READ,err_full=$RUN_ERR_FULL)"
-    elif ((RUN_SPAN * 100 < TRACE_SECONDS * 95)); then
+    elif ((RUN_SENT == 0 || (RUN_SPAN + 1) * 100 < TRACE_SECONDS * 95)); then
         why="trace_ended_early(replayed_s=$RUN_SPAN,asked=$TRACE_SECONDS)"
-    elif ((RUN_BEHIND * TRACE_SPEED * 100 > TRACE_SECONDS * 5)); then
+    elif LC_ALL=C awk -v b="$RUN_BEHIND" -v s="$TRACE_SPEED" -v t="$TRACE_SECONDS" \
+        'BEGIN { exit !(b * s * 100 > t * 5) }'; then
         why="replay_fell_behind_the_server_clock(behind_s=$RUN_BEHIND)"
     fi
     if [[ -n "$why" ]]; then
         h2="INCONCLUSIVE reason=$why"
         h3="INCONCLUSIVE reason=$why"
         RUN_INCONCLUSIVE=1
+    else
+        if ((RUN_CLIENT_BYTES == 0)); then
+            h2="INCONCLUSIVE reason=client_bytes_cache_delta_is_0"
+            RUN_INCONCLUSIVE=1
+        else
+            h2="$(LC_ALL=C awk -v s="$RUN_SSD_BYTES" -v c="$RUN_CLIENT_BYTES" 'BEGIN { printf "%.4f", s / c }')"
+        fi
+        if ((RUN_EXPIRED + RUN_EVICTED == 0)); then
+            h3="INCONCLUSIVE reason=cseg_freed_expired_plus_cseg_freed_evicted_is_0"
+            RUN_INCONCLUSIVE=1
+        else
+            h3="$(LC_ALL=C awk -v e="$RUN_EXPIRED" -v v="$RUN_EVICTED" 'BEGIN { printf "%.2f", 100 * e / (e + v) }')"
+        fi
     fi
     echo "run=$label"
     echo "replayed_s=$RUN_SPAN behind_s=$RUN_BEHIND"
@@ -686,15 +710,21 @@ bench_h8() {
             h8_inconclusive "round_${round}_load_failed_before_the_kill"
         fi
         for name in full_ssd err_corrupt err_read; do
-            d="$(delta "$name" "$before" "$pre")"
+            d="$(delta_or_absent "$name" "$before" "$pre")" || h8_inconclusive "round_${round}_invalid_counter_${name}"
+            if [[ "$d" == "absent" ]]; then
+                h8_inconclusive "round_${round}_missing_counter_${name}"
+            fi
             if ((d != 0)); then
                 h8_inconclusive "round_${round}_${name}=${d}_during_the_load"
             fi
         done
 
-        d0="$(delta ssd_bytes_d0 "$before" "$pre")"
-        ckpt="$(delta ssd_bytes_ckpt "$before" "$pre")"
-        ckpts="$(delta ckpt_count "$before" "$pre")"
+        d0="$(delta_or_absent ssd_bytes_d0 "$before" "$pre")" || h8_inconclusive "round_${round}_invalid_counter_ssd_bytes_d0"
+        ckpt="$(delta_or_absent ssd_bytes_ckpt "$before" "$pre")" || h8_inconclusive "round_${round}_invalid_counter_ssd_bytes_ckpt"
+        ckpts="$(delta_or_absent ckpt_count "$before" "$pre")" || h8_inconclusive "round_${round}_invalid_counter_ckpt_count"
+        if [[ "$d0" == "absent" || "$ckpt" == "absent" || "$ckpts" == "absent" ]]; then
+            h8_inconclusive "round_${round}_missing_counter(d0=${d0},ckpt=${ckpt},ckpts=${ckpts})"
+        fi
         if ((d0 == 0)); then
             h8_inconclusive "round_${round}_no_new_writes_before_the_kill"
         fi
@@ -879,7 +909,7 @@ h7_measure() {
     local before after
     before="$(h7_server_ticks)"
     local t0 t1 TIMEFORMAT='%R %U %S'
-    t0="$(date +%s.%N)"
+    t0="$(monotonic_ns)"
     if ! { time "${gen_prefix[@]}" "$BENCH_BIN" mix --port "$port" --keys "$H7_KEYS" \
         --key-size "$H7_KEY_SIZE" --value-size "$H7_VALUE_SIZE" --class cache \
         --get-pct 95 --zipf "$zipf" --threads "$H7_THREADS" --seconds "$H7_SECONDS" \
@@ -889,7 +919,7 @@ h7_measure() {
         echo "h7: the generator failed in $label $name" >&2
         exit 1
     fi
-    t1="$(date +%s.%N)"
+    t1="$(monotonic_ns)"
     after="$(h7_server_ticks)"
 
     H7_RES="$(cat "$res_file")"
@@ -904,18 +934,19 @@ h7_measure() {
     # CPU use in CPUs: 1.00 is one logical CPU busy for the whole run.
     local wall user sys gen_cores gen_util
     read -r wall user sys < <(tail -n 1 "$time_file")
-    gen_cores="$(LC_ALL=C awk -v u="$user" -v s="$sys" -v w="$wall" 'BEGIN { printf "%.2f", (u + s) / w }')"
+    gen_cores="$(LC_ALL=C awk -v u="$user" -v s="$sys" -v w="$wall" 'BEGIN { printf "%.2f", (w > 0 ? (u + s) / w : 0) }')"
     gen_util="$(LC_ALL=C awk -v c="$gen_cores" -v n="$gen_ncpus" 'BEGIN { printf "%.2f", c / n }')"
 
     local hz elapsed cpus
     hz="$(getconf CLK_TCK)"
-    elapsed="$(LC_ALL=C awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.3f", b - a }')"
+    elapsed="$(LC_ALL=C awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.3f", (b - a) / 1e9 }')"
     cpus="$(LC_ALL=C awk -v hz="$hz" -v w="$elapsed" '
-        NR == FNR { was[$1] = $2; next }
-        { printf "%s %.2f\n", $1, ($2 - was[$1]) / hz / w }
+        NR == FNR { if (NF >= 2) was[$1] = $2; next }
+        NF >= 2 && w > 0 { printf "%s %.2f\n", $1, ($2 - was[$1]) / hz / w }
     ' <(echo "$before") <(echo "$after"))"
     local shard cpu line="" min="" max=""
     while read -r shard cpu; do
+        [[ -n "$shard" && -n "$cpu" ]] || continue
         line+=" shard_${shard}=$cpu"
         if [[ -z "$min" ]] || LC_ALL=C awk -v a="$cpu" -v b="$min" 'BEGIN { exit !(a < b) }'; then
             min="$cpu"
@@ -1268,8 +1299,8 @@ delta_or_absent() {
 h4_settle() {
     local port="$1" out="$2" seen="" now same=0 tries=0
     local limit
-    limit="$(LC_ALL=C awk -v t="$H4_SETTLE_TIMEOUT_S" -v s="$H4_SETTLE_S" 'BEGIN { printf "%d", t / s }')"
-    while ((same < 3)); do
+    limit="$(LC_ALL=C awk -v t="$H4_SETTLE_TIMEOUT_S" -v s="$H4_SETTLE_S" 'BEGIN { printf "%d", int(t / s + 1e-9) }')"
+    while true; do
         "$BENCH_BIN" stats --port "$port" >"$out" 2>/dev/null || return 1
         now="$(grep -E '^(ssd_bytes_(d0|d1|d2|ckpt)|ckpt_count)=' "$out" || true)"
         if [[ "$now" == "$seen" ]]; then
@@ -1277,6 +1308,9 @@ h4_settle() {
         else
             same=0
             seen="$now"
+        fi
+        if ((same >= 3)); then
+            return 0
         fi
         tries=$((tries + 1))
         if ((tries > limit)); then
@@ -1362,6 +1396,17 @@ h4_run_workload() {
         remove_data_dir
         return 0
     fi
+    local fill_corrupt fill_err_read
+    fill_corrupt="$(counter err_corrupt "$stats_before")"
+    fill_err_read="$(counter err_read "$stats_before")"
+    if [[ ! "$fill_corrupt" =~ ^[0-9]+$ || ! "$fill_err_read" =~ ^[0-9]+$ ]]; then
+        echo "H4=INCONCLUSIVE reason=missing_counter err_corrupt=${fill_corrupt:-absent} err_read=${fill_err_read:-absent}"
+        exit 3
+    fi
+    if ((fill_corrupt != 0 || fill_err_read != 0)); then
+        echo "H4=INCONCLUSIVE reason=errors_during_the_fill err_corrupt=$fill_corrupt err_read=$fill_err_read"
+        exit 3
+    fi
 
     # Phase 2: overwrite H4_OVERWRITE_MULT * SSD capacity (stats baseline is right here).
     local mix_out="$DATA_DIR/mix.out"
@@ -1383,7 +1428,14 @@ h4_run_workload() {
     fi
 
     local d_full_ssd
-    d_full_ssd="$(delta full_ssd "$stats_before" "$stats_after")"
+    d_full_ssd="$(delta_or_absent full_ssd "$stats_before" "$stats_after")" || {
+        echo "H4=INCONCLUSIVE reason=invalid_counter full_ssd"
+        exit 3
+    }
+    if [[ "$d_full_ssd" == "absent" ]]; then
+        echo "H4=INCONCLUSIVE reason=missing_counter full_ssd"
+        exit 3
+    fi
     if ((mix_rc != 0)); then
         if grep -qi 'ErrFull' "$mix_err" || ((d_full_ssd > 0)); then
             echo "h4_run=$label status=INCOMPLETE reason=ERR_FULL phase=overwrite full_ssd_delta=$d_full_ssd"
@@ -1405,18 +1457,20 @@ h4_run_workload() {
     fi
 
     local d_client d_d0 d_d1 d_d2 d_ckpt d_corrupt d_err_read d_clean_segs
-    d_client="$(delta client_bytes_durable "$stats_before" "$stats_after")"
-    d_d0="$(delta ssd_bytes_d0 "$stats_before" "$stats_after")"
-    d_d1="$(delta_or_absent ssd_bytes_d1 "$stats_before" "$stats_after")"
-    d_d2="$(delta_or_absent ssd_bytes_d2 "$stats_before" "$stats_after")"
-    d_ckpt="$(delta ssd_bytes_ckpt "$stats_before" "$stats_after")"
-    d_corrupt="$(delta err_corrupt "$stats_before" "$stats_after")"
-    d_err_read="$(delta err_read "$stats_before" "$stats_after")"
-    d_clean_segs="$(delta_or_absent clean_segs "$stats_before" "$stats_after")"
+    d_client="$(delta_or_absent client_bytes_durable "$stats_before" "$stats_after")" || { echo "H4=INCONCLUSIVE reason=invalid_counter client_bytes_durable"; exit 3; }
+    d_d0="$(delta_or_absent ssd_bytes_d0 "$stats_before" "$stats_after")" || { echo "H4=INCONCLUSIVE reason=invalid_counter ssd_bytes_d0"; exit 3; }
+    d_d1="$(delta_or_absent ssd_bytes_d1 "$stats_before" "$stats_after")" || { echo "H4=INCONCLUSIVE reason=invalid_counter ssd_bytes_d1"; exit 3; }
+    d_d2="$(delta_or_absent ssd_bytes_d2 "$stats_before" "$stats_after")" || { echo "H4=INCONCLUSIVE reason=invalid_counter ssd_bytes_d2"; exit 3; }
+    d_ckpt="$(delta_or_absent ssd_bytes_ckpt "$stats_before" "$stats_after")" || { echo "H4=INCONCLUSIVE reason=invalid_counter ssd_bytes_ckpt"; exit 3; }
+    d_corrupt="$(delta_or_absent err_corrupt "$stats_before" "$stats_after")" || { echo "H4=INCONCLUSIVE reason=invalid_counter err_corrupt"; exit 3; }
+    d_err_read="$(delta_or_absent err_read "$stats_before" "$stats_after")" || { echo "H4=INCONCLUSIVE reason=invalid_counter err_read"; exit 3; }
+    d_clean_segs="$(delta_or_absent clean_segs "$stats_before" "$stats_after")" || { echo "H4=INCONCLUSIVE reason=invalid_counter clean_segs"; exit 3; }
 
     # A counter the server does not report is unknown, not 0.
-    if [[ "$d_d1" == "absent" || "$d_d2" == "absent" ]]; then
-        echo "H4=INCONCLUSIVE reason=missing_counter ssd_bytes_d1=$d_d1 ssd_bytes_d2=$d_d2"
+    if [[ "$d_client" == "absent" || "$d_d0" == "absent" || "$d_d1" == "absent" || \
+          "$d_d2" == "absent" || "$d_ckpt" == "absent" || "$d_corrupt" == "absent" || \
+          "$d_err_read" == "absent" ]]; then
+        echo "H4=INCONCLUSIVE reason=missing_counter client_bytes_durable=$d_client ssd_bytes_d0=$d_d0 ssd_bytes_d1=$d_d1 ssd_bytes_d2=$d_d2 ssd_bytes_ckpt=$d_ckpt err_corrupt=$d_corrupt err_read=$d_err_read"
         exit 3
     fi
     if ((d_corrupt != 0 || d_err_read != 0)); then

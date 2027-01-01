@@ -43,6 +43,14 @@ const HEADER_LEN: usize = 64;
 /// Header offset of the open-writer mark (4 bytes, 0 when the file is complete).
 const OPEN_AT: usize = 44;
 
+/// Header CRC32C covering `[0..40]` and `[44..HEADER_LEN]` (including `OPEN_AT`).
+fn header_crc(hdr: &[u8; HEADER_LEN]) -> u32 {
+    let mut crc = emberkv_hash::Crc32c::new();
+    crc.update(&hdr[0..40]);
+    crc.update(&hdr[44..HEADER_LEN]);
+    crc.finish()
+}
+
 /// Number of striped per-key locks serializing concurrent durable operations on
 /// the same key without distorting Zipf distributions.
 const LOCK_STRIPES: usize = 4096;
@@ -336,7 +344,7 @@ impl RecordTable {
             return Err(format!("invalid record magic in {}", path.display()));
         }
         let stored_hdr_crc = u32::from_le_bytes(hdr[40..44].try_into().expect("4-byte crc"));
-        let calc_hdr_crc = crc32c(&hdr[0..40]);
+        let calc_hdr_crc = header_crc(&hdr);
         if stored_hdr_crc != calc_hdr_crc {
             return Err(format!(
                 "record header CRC mismatch in {} (stored {stored_hdr_crc:#x}, got {calc_hdr_crc:#x})",
@@ -422,10 +430,10 @@ impl RecordTable {
             hdr[16..24].copy_from_slice(&self.keys.to_le_bytes());
             hdr[24..32].copy_from_slice(&self.seed.to_le_bytes());
             hdr[32..40].copy_from_slice(&self.total_confirmed().to_le_bytes());
-            let hdr_crc = crc32c(&hdr[0..40]);
-            hdr[40..44].copy_from_slice(&hdr_crc.to_le_bytes());
             let open = u32::from(self.open.load(Ordering::Acquire));
             hdr[OPEN_AT..OPEN_AT + 4].copy_from_slice(&open.to_le_bytes());
+            let hdr_crc = header_crc(&hdr);
+            hdr[40..44].copy_from_slice(&hdr_crc.to_le_bytes());
             file.write_all(&hdr)?;
 
             // Stream entries in 256 KiB chunks while computing incremental CRC32C.
@@ -521,6 +529,22 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn open_mark_is_covered_by_header_crc() {
+        let path = temp_path("open-crc");
+        let rec = RecordTable::new(4, 16, 64, 1).expect("new");
+        rec.mark_open(&path).expect("mark open");
+        let mut bytes = fs::read(&path).expect("read");
+        // Flip the open mark from 1 to 0 as if a bit-flip cleared it on disk.
+        bytes[OPEN_AT] ^= 0x01;
+        fs::write(&path, &bytes).expect("write");
+        let err = RecordTable::load_complete(&path)
+            .err()
+            .expect("corrupt open mark must fail");
+        assert!(err.contains("header CRC"), "{err}");
+        let _ = fs::remove_dir_all(path.parent().expect("parent"));
+    }
 
     #[test]
     fn a_record_whose_writer_did_not_finish_is_refused() {

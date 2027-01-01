@@ -261,7 +261,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError> {
                     ("skipped_pct", format!("{:.2}", s.skipped_pct())),
                     ("err_full", s.err_full.to_string()),
                     ("replayed_s", s.span_s.to_string()),
-                    ("behind_s", s.behind_s.to_string()),
+                    ("behind_s", format!("{:.3}", s.behind_s)),
                 ],
             )
         }
@@ -1571,6 +1571,45 @@ fn check_read_only_misses(
     Ok(())
 }
 
+/// Collapses decimal numbers to `#` so distinct error kinds are not crowded
+/// out by many identical connection-failure messages on different keys.
+fn error_signature(msg: &str) -> String {
+    let mut sig = String::with_capacity(msg.len());
+    let mut in_digits = false;
+    for ch in msg.chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                sig.push('#');
+                in_digits = true;
+            }
+        } else {
+            in_digits = false;
+            sig.push(ch);
+        }
+    }
+    sig
+}
+
+/// Formats worker errors keeping the first occurrence of every distinct error
+/// kind, so late corruption or status errors on high worker indices stay
+/// visible alongside earlier connection failures.
+fn format_worker_errors(errors: &[String], during: &str) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    let mut shown: Vec<&str> = Vec::new();
+    for err in errors {
+        let sig = error_signature(err);
+        if !seen.contains(&sig) {
+            seen.push(sig);
+            shown.push(err.as_str());
+        }
+    }
+    format!(
+        "{} error(s) during {during}, first: {}",
+        errors.len(),
+        shown.join("; ")
+    )
+}
+
 /// `(p50, p99, p99.9)` of the latency histogram, in microseconds; infinite for
 /// a percentile above the measured range.
 fn latency_percentiles_us(hist: &Histogram) -> (f64, f64, f64) {
@@ -1711,17 +1750,27 @@ fn execute_run_stoppable(
         Vec::new()
     };
     // Taken after the warm-up, so that the counters cover the measured window.
-    let stats_before = if want_stats {
-        match (&mut stats_client, &embedded_store) {
-            (Some(c), _) => collect_tcp_stats(c).map_err(BenchError::Failed)?,
-            (None, Some(store)) => store.stats_all().map_err(BenchError::Failed)?,
-            _ => Vec::new(),
+    // Never return before saving the record, and skip STATS if warm-up already failed.
+    let interrupted = || stop_flag.is_some_and(|f| f.load(Ordering::Acquire));
+    let mut stats_err: Option<String> = None;
+    let stats_before = if want_stats && warmup_errors.is_empty() && !interrupted() {
+        let res = match (&mut stats_client, &embedded_store) {
+            (Some(c), _) => collect_tcp_stats(c),
+            (None, Some(store)) => store.stats_all(),
+            _ => Ok(Vec::new()),
+        };
+        match res {
+            Ok(s) => s,
+            Err(e) => {
+                stats_err = Some(e);
+                Vec::new()
+            }
         }
     } else {
         Vec::new()
     };
 
-    let results = if warmup_errors.is_empty() {
+    let results = if warmup_errors.is_empty() && stats_err.is_none() && !interrupted() {
         phase.run(&mut sessions, spec.seed, remaining_ops.as_ref(), duration)
     } else {
         Vec::new()
@@ -1729,7 +1778,7 @@ fn execute_run_stoppable(
     drop(sessions);
 
     // Always persist confirmed writes and any in-flight flags before checking
-    // worker errors (e.g. a server killed with kill -9 mid-run).
+    // worker or STATS errors (e.g. a server killed with kill -9 mid-run).
     if let (Some(path), Some(rec)) = (&spec.record, &record) {
         rec.close();
         rec.save_atomic(path).map_err(BenchError::Failed)?;
@@ -1769,6 +1818,27 @@ fn execute_run_stoppable(
         elapsed = elapsed.max(r.elapsed);
     }
 
+    // Report worker or pre-run STATS errors before querying post-run STATS, so
+    // a post-crash STATS failure never masks a corruption or worker error.
+    if !errors.is_empty() {
+        if let Some(store) = embedded_store.as_mut() {
+            let _ = store.shutdown();
+        }
+        return failed(format_worker_errors(&errors, during));
+    }
+    if let Some(e) = stats_err {
+        if let Some(store) = embedded_store.as_mut() {
+            let _ = store.shutdown();
+        }
+        return failed(e);
+    }
+    if interrupted() {
+        if let Some(store) = embedded_store.as_mut() {
+            let _ = store.shutdown();
+        }
+        return failed("the run was interrupted by a signal; the record is saved, no result");
+    }
+
     let need_after_stats =
         want_stats || (embedded_prefilled && spec.get_pct == 100 && miss_cache > 0);
     let stats_after = if need_after_stats {
@@ -1785,14 +1855,6 @@ fn execute_run_stoppable(
         store.shutdown().map_err(BenchError::Failed)?;
     }
 
-    if !errors.is_empty() {
-        let shown: Vec<&str> = errors.iter().take(5).map(String::as_str).collect();
-        return failed(format!(
-            "{} error(s) during {during}, first: {}",
-            errors.len(),
-            shown.join("; ")
-        ));
-    }
     if embedded_prefilled && spec.get_pct == 100 {
         check_read_only_misses(
             hit_cache,
@@ -1801,9 +1863,6 @@ fn execute_run_stoppable(
             miss_durable,
             &stats_after,
         )?;
-    }
-    if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-        return failed("the run was interrupted by a signal; the record is saved, no result");
     }
     let (hits, misses) = (hit_cache + hit_durable, miss_cache + miss_durable);
     if spec.get_pct == 100 && hits == 0 && misses > 0 && !spec.allow_all_miss {
@@ -1976,7 +2035,18 @@ fn do_recorded_get(
                 opt.as_deref(),
             );
             match violation(outcome, confirmed) {
-                None => Ok(opt.is_some()),
+                None => {
+                    if attempted > confirmed {
+                        if let Some(bytes) = opt.as_deref() {
+                            let got_ver =
+                                u64::from_le_bytes(bytes[0..8].try_into().expect("8-byte version"));
+                            if got_ver == u64::from(attempted) {
+                                rec.resolve_in_flight(key_id, true);
+                            }
+                        }
+                    }
+                    Ok(opt.is_some())
+                }
                 Some(what) => Err(format!("durable GET of key {key_id} {what}")),
             }
         }
@@ -2557,6 +2627,8 @@ mod tests {
         /// was refused as incomplete then.
         watch_record: Mutex<Option<std::path::PathBuf>>,
         refused_at_first_put: Mutex<Option<bool>>,
+        close_first_workers: usize,
+        close_stats_after_put: bool,
     }
 
     fn start_fake(fake: &Arc<Fake>) -> u16 {
@@ -2564,7 +2636,7 @@ mod tests {
         let port = listener.local_addr().expect("addr").port();
         let fake = Arc::clone(fake);
         thread::spawn(move || {
-            for stream in listener.incoming() {
+            for (connection, stream) in listener.incoming().enumerate() {
                 let Ok(mut s) = stream else { return };
                 let _ = s.set_nodelay(true);
                 let fake = Arc::clone(&fake);
@@ -2635,6 +2707,9 @@ mod tests {
                                     }
                                 }
                                 Opcode::Put => {
+                                    if connection < fake.close_first_workers {
+                                        return;
+                                    }
                                     fake.puts.fetch_add(1, Ordering::SeqCst);
                                     thread::sleep(Duration::from_millis(
                                         fake.put_delay_ms.load(Ordering::SeqCst),
@@ -2668,6 +2743,9 @@ mod tests {
                                 Opcode::Stats => {
                                     let g = fake.gets.load(Ordering::SeqCst);
                                     let p = fake.puts.load(Ordering::SeqCst);
+                                    if fake.close_stats_after_put && p > 0 {
+                                        return;
+                                    }
                                     resp.payload =
                                         format!("get_cache={g}\nput_cache={p}\n").into_bytes();
                                 }
@@ -5400,6 +5478,162 @@ mod tests {
         assert!(err.contains("interrupted"), "{err}");
         let rec = RecordTable::load_complete(&path).expect("saved");
         assert!(rec.total_confirmed() > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_later_worker_error_is_visible_after_connection_failures() {
+        let fake = Arc::new(Fake {
+            close_first_workers: 5,
+            put_status: Mutex::new(Some(Status::ErrCorrupt)),
+            ..Fake::default()
+        });
+        let port = start_fake(&fake).to_string();
+        let err = run(
+            &args(&[
+                "mix",
+                "--port",
+                &port,
+                "--keys",
+                "100",
+                "--class",
+                "durable",
+                "--get-pct",
+                "0",
+                "--seconds",
+                "1",
+                "--conns",
+                "6",
+                "--zipf",
+                "0",
+            ]),
+            &mut Vec::new(),
+        )
+        .expect_err("failed load")
+        .to_string();
+        assert!(
+            err.contains("6 error(s)") && err.contains("ErrCorrupt"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn failed_stats_preserves_the_record_and_the_worker_error() {
+        let dir = temp("failed-stats");
+        for (warmup, response) in [
+            ("0.03", Some(Status::ErrCorrupt)),
+            ("0", Some(Status::ErrCorrupt)),
+            ("0.03", None),
+        ] {
+            let path = dir.join("durable.rec");
+            let out = dir.join("report");
+            let _ = std::fs::remove_file(&path);
+            let fake = Arc::new(Fake {
+                close_stats_after_put: true,
+                put_status: Mutex::new(response),
+                ..Fake::default()
+            });
+            let port = start_fake(&fake).to_string();
+            let err = run(
+                &args(&[
+                    "mix",
+                    "--port",
+                    &port,
+                    "--keys",
+                    "1",
+                    "--class",
+                    "durable",
+                    "--get-pct",
+                    "0",
+                    "--ops",
+                    "1",
+                    "--conns",
+                    "1",
+                    "--zipf",
+                    "0",
+                    "--warmup-seconds",
+                    warmup,
+                    "--record",
+                    path.to_str().expect("path"),
+                    "--out",
+                    out.to_str().expect("path"),
+                ]),
+                &mut Vec::new(),
+            )
+            .expect_err("failed load")
+            .to_string();
+            let expected = if response.is_some() {
+                "ErrCorrupt"
+            } else {
+                "STATS"
+            };
+            assert!(err.contains(expected), "{err}");
+            let rec = RecordTable::load_complete(&path).expect("record saved");
+            if response.is_none() {
+                assert!(rec.total_confirmed() > 0);
+            }
+            assert!(!out.exists(), "no report for a failed run");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_observed_in_flight_write_cannot_roll_back() {
+        let dir = temp("observed-write");
+        let path = dir.join("durable.rec");
+        let seed = record_with_a_write_in_flight(&path);
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        let key = key_for(0, 16);
+        let put_version = |ver| {
+            fake.store
+                .lock()
+                .expect("lock")
+                .insert(key.clone(), versioned_value(seed, 0, ver, 64));
+        };
+        let mix = args(&[
+            "mix",
+            "--port",
+            &port,
+            "--keys",
+            "1",
+            "--class",
+            "durable",
+            "--value-size",
+            "64",
+            "--get-pct",
+            "100",
+            "--ops",
+            "1",
+            "--conns",
+            "1",
+            "--zipf",
+            "0",
+            "--record",
+            path.to_str().expect("path"),
+        ]);
+        put_version(5);
+        run(&mix, &mut Vec::new()).expect("confirmed version is allowed");
+        assert_eq!(
+            RecordTable::load_complete(&path).expect("load").state(0),
+            (5, 6)
+        );
+        put_version(6);
+        run(&mix, &mut Vec::new()).expect("observed the attempted version");
+        put_version(5);
+        let err = run(
+            &args(&[
+                "verify",
+                "--port",
+                &port,
+                "--record",
+                path.to_str().expect("path"),
+            ]),
+            &mut Vec::new(),
+        )
+        .expect_err("rollback")
+        .to_string();
+        assert!(err.contains("old=1"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

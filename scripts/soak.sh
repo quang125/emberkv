@@ -20,7 +20,7 @@
 #       to clobber an active or already-completed run.
 #   scripts/soak.sh check <csv_or_dir> [options]
 #       Evaluate a soak CSV against every T-7.6 acceptance 4 threshold (and
-#       optionally a verify output file against acceptance 5), naming every
+#       optionally a verify.txt against acceptance 5), naming every
 #       threshold that fails. Exits 0 on PASS, 1 on FAIL, 2 on usage error.
 #       Options:
 #         --mixed-hours <H>       minimum mixed duration in hours (default 24)
@@ -29,7 +29,7 @@
 #         --durable-min-s <S>     override minimum durable elapsed seconds
 #         --rss-base-s <S>        hour-2 RSS baseline time in seconds (default 7200)
 #         --full-ssd-window-s <S> trailing steady-state window in seconds (default 43200)
-#         --verify <file>         also check verify output (lost=0 old=0 wrong=0 ...)
+#         --verify <file>         also check verify.txt, including verify_exit_code
 #         --max-gap-s <S>         largest time between two samples of a phase
 #                                 (default 3600)
 #         --min-verify-keys <N>   minimum checked keys in --verify (default 1000000)
@@ -123,13 +123,13 @@ sample_and_stop_server() {
     mixed_running)
         if is_soak_server "$MIXED_SERVER_PID"; then
             sample_server mixed "$MIXED_ELAPSED_S" "$MIXED_SERVER_PID" "$MIXED_PORT" \
-                "$SOAK_DIR/mixed-server.log" 0
+                "$SOAK_DIR/mixed-server.log"
         fi
         ;;
     durable_running)
         if is_soak_server "$DURABLE_SERVER_PID"; then
             sample_server durable "$DURABLE_ELAPSED_S" "$DURABLE_SERVER_PID" "$DURABLE_PORT" \
-                "$SOAK_DIR/durable-server.log" 0
+                "$SOAK_DIR/durable-server.log"
         fi
         ;;
     esac
@@ -175,7 +175,7 @@ counter() {
 rss_kb_of_pid() {
     local pid="$1"
     if [[ -n "$pid" && -r "/proc/$pid/status" ]]; then
-        awk '/^VmRSS:/ { print $2; found=1; exit } END { if (!found) print 0 }' "/proc/$pid/status"
+        awk '/^VmRSS:/ { print $2; found=1; exit } END { if (!found) print 0 }' "/proc/$pid/status" 2>/dev/null || echo "0"
     else
         echo "0"
     fi
@@ -285,7 +285,7 @@ kill9_pid() {
 start_server_for_dir() {
     local store_dir="$1" log_file="$2"
     local port
-    port="$(free_port)"
+    port="$(free_port)" || return 1
     local flags=()
     if [[ "$SOAK_ALLOW_BUFFERED" == "1" ]]; then
         flags+=(--allow-buffered)
@@ -294,7 +294,10 @@ start_server_for_dir() {
         "${flags[@]}" >>"$log_file" 2>&1 </dev/null &
     STARTED_PID=$!
     STARTED_PORT="$port"
-    wait_server_ready "$STARTED_PID" "$STARTED_PORT" "$log_file"
+    if ! wait_server_ready "$STARTED_PID" "$STARTED_PORT" "$log_file"; then
+        stop_pid_graceful "$STARTED_PID"
+        return 1
+    fi
 }
 
 ensure_server_running() {
@@ -322,7 +325,7 @@ ensure_server_running() {
     if [[ "$PHASE" == "${which}_running" ]]; then
         echo "#RESTART phase=$which" >>"$CSV_FILE"
     fi
-    start_server_for_dir "$store_dir" "$log_file"
+    start_server_for_dir "$store_dir" "$log_file" || fail_run "the $which server did not become ready"
     if [[ "$which" == "mixed" ]]; then
         MIXED_SERVER_PID="$STARTED_PID"
         MIXED_PORT="$STARTED_PORT"
@@ -334,9 +337,9 @@ ensure_server_running() {
 }
 
 # Appends one sample row to $CSV_FILE.
-# Args: $1=phase $2=elapsed_s $3=pid $4=port $5=log_file $6=client_err_corrupt
+# Args: $1=phase $2=elapsed_s $3=pid $4=port $5=log_file
 sample_server() {
-    local phase="$1" elapsed="$2" pid="$3" port="$4" log_file="$5" client_corrupt="${6:-0}"
+    local phase="$1" elapsed="$2" pid="$3" port="$4" log_file="$5"
     local ts alive=0 fatal=0 rss_kb=0
     local segs_free="absent" segs_pending="absent" full_ssd="absent"
     local cache_segs="absent" err_corrupt="absent" err_read="absent"
@@ -360,9 +363,6 @@ sample_server() {
             full_ssd="${full_ssd:-absent}"
             err_corrupt="$(counter err_corrupt "$tmp_stats")"
             err_corrupt="${err_corrupt:-absent}"
-            if [[ "$client_corrupt" =~ ^[0-9]+$ && "$err_corrupt" =~ ^[0-9]+$ ]]; then
-                err_corrupt=$((err_corrupt + client_corrupt))
-            fi
             err_read="$(counter err_read "$tmp_stats")"
             err_read="${err_read:-absent}"
             ssd_bytes_c="$(counter ssd_bytes_c "$tmp_stats")"
@@ -404,7 +404,7 @@ sample_server() {
 
 # One slice of load. $1 = phase, $2 = milliseconds the phase still needs; the
 # rest are arguments of "emberkv-bench mix". Sets SLICE_MS (the time the
-# generator measured, 0 if it gave no result), SLICE_CORRUPT, and SLICE_FAILURE
+# generator measured, 0 if it gave no result) and SLICE_FAILURE
 # (empty if the slice is good).
 run_slice() {
     local phase="$1" left_ms="$2"
@@ -418,14 +418,10 @@ run_slice() {
     run_bench mix "$@" --seconds "$slice" --out "$report" >/dev/null 2>"$err" || rc=$?
 
     SLICE_MS=0
-    SLICE_CORRUPT=0
     SLICE_FAILURE=""
     local elapsed corrupt missed
     if ((rc != 0)); then
-        SLICE_FAILURE="$phase slice failed (exit $rc): $(grep -v 'GET misses' "$err" | tail -n 1)"
-        if grep -qi 'ErrCorrupt' "$err"; then
-            SLICE_CORRUPT=1
-        fi
+        SLICE_FAILURE="$phase slice failed (exit $rc): $(awk '!/GET misses/ {last=$0} END {print last}' "$err" 2>/dev/null || true)"
     elif [[ ! -f "$report" ]]; then
         SLICE_FAILURE="$phase slice wrote no report"
     else
@@ -438,8 +434,9 @@ run_slice() {
             SLICE_FAILURE="$phase slice report lacks elapsed_s, err_corrupt or miss_durable"
         else
             SLICE_MS="$(LC_ALL=C awk -v s="$elapsed" 'BEGIN { printf "%d", s * 1000 }')"
-            SLICE_CORRUPT="$corrupt"
-            if ((SLICE_MS < slice * 900)); then
+            if [[ "$corrupt" != 0 ]]; then
+                SLICE_FAILURE="$phase slice reported err_corrupt=$corrupt"
+            elif ((SLICE_MS < slice * 900)); then
                 SLICE_FAILURE="$phase slice ran ${elapsed}s of ${slice}s"
             elif [[ "$phase" == "durable" ]] && ((missed != 0)); then
                 # No record here: every key was filled, so a miss is a lost key.
@@ -606,7 +603,8 @@ soak_run() {
     if [[ "$PHASE" == "mixed_init" ]]; then
         if [[ ! -f "$SOAK_DIR/mixed-store/shard-000.dat" ]]; then
             "$SERVER_BIN" format --dir "$SOAK_DIR/mixed-store" --shards 1 \
-                --shard-gb "$SOAK_SHARD_GB" --max-keys "$MIXED_MAX_KEYS" >/dev/null
+                --shard-gb "$SOAK_SHARD_GB" --max-keys "$MIXED_MAX_KEYS" >/dev/null ||
+                fail_run "mixed store format failed"
         fi
         ensure_server_running mixed
         PHASE="mixed_fill"
@@ -633,7 +631,7 @@ soak_run() {
             --conns "$SOAK_CONNS" --zipf 0 --allow-err-full \
             --seed "$SOAK_SEED" >/dev/null || fail_run "the cache warm-up failed"
 
-        sample_server mixed 0 "$MIXED_SERVER_PID" "$MIXED_PORT" "$SOAK_DIR/mixed-server.log" 0
+        sample_server mixed 0 "$MIXED_SERVER_PID" "$MIXED_PORT" "$SOAK_DIR/mixed-server.log"
         PHASE="mixed_running"
         save_state
     fi
@@ -653,15 +651,16 @@ soak_run() {
                 --record "$RECORD_FILE" --allow-err-full \
                 --seed $((SOAK_SEED + MIXED_ELAPSED_S))
 
-            MIXED_ELAPSED_MS=$((MIXED_ELAPSED_MS + SLICE_MS))
-            MIXED_ELAPSED_S=$((MIXED_ELAPSED_MS / 1000))
-            sample_server mixed "$MIXED_ELAPSED_S" "$MIXED_SERVER_PID" "$MIXED_PORT" \
-                "$SOAK_DIR/mixed-server.log" "$SLICE_CORRUPT"
-            save_state
-
             if [[ -n "$SLICE_FAILURE" ]]; then
                 fail_run "$SLICE_FAILURE"
             fi
+
+            MIXED_ELAPSED_MS=$((MIXED_ELAPSED_MS + SLICE_MS))
+            MIXED_ELAPSED_S=$((MIXED_ELAPSED_MS / 1000))
+            sample_server mixed "$MIXED_ELAPSED_S" "$MIXED_SERVER_PID" "$MIXED_PORT" \
+                "$SOAK_DIR/mixed-server.log"
+            save_state
+
             if ((LAST_SAMPLE_ALIVE == 0 || LAST_SAMPLE_FATAL != 0)); then
                 MIXED_FATAL_ABORT=1
                 fail_run "mixed server unhealthy (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL)"
@@ -691,7 +690,7 @@ soak_run() {
         echo "verify_exit_code=$verify_rc" >>"$VERIFY_FILE"
 
         if ((verify_rc != 0)); then
-            fail_run "verify after kill -9 failed (exit $verify_rc): $(tail -n 1 "$SOAK_DIR/verify.err")"
+            fail_run "verify after kill -9 failed (exit $verify_rc): $(tail -n 1 "$SOAK_DIR/verify.err" 2>/dev/null || true)"
         fi
 
         stop_pid_graceful "$MIXED_SERVER_PID"
@@ -705,17 +704,18 @@ soak_run() {
     if [[ "$PHASE" == "durable_init" ]]; then
         if [[ ! -f "$SOAK_DIR/durable-store/shard-000.dat" ]]; then
             "$SERVER_BIN" format --dir "$SOAK_DIR/durable-store" --shards 1 \
-                --shard-gb "$SOAK_SHARD_GB" --max-keys "$DURABLE_MAX_KEYS" >/dev/null
+                --shard-gb "$SOAK_SHARD_GB" --max-keys "$DURABLE_MAX_KEYS" >/dev/null ||
+                fail_run "durable store format failed"
         fi
         ensure_server_running durable
         run_bench fill --port "$DURABLE_PORT" --keys "$DURABLE_FILL_KEYS" \
             --key-size "$SOAK_KEY_SIZE" --value-size "$SOAK_VALUE_SIZE" \
             --class durable >"$SOAK_DIR/durable-fill.out" 2>"$SOAK_DIR/durable-fill.err" ||
-            fail_run "durable-only fill failed: $(tail -n 1 "$SOAK_DIR/durable-fill.err")"
+            fail_run "durable-only fill failed: $(tail -n 1 "$SOAK_DIR/durable-fill.err" 2>/dev/null || true)"
         if [[ "$(counter filled "$SOAK_DIR/durable-fill.out")" != "$DURABLE_FILL_KEYS" ]]; then
             fail_run "durable-only fill did not store $DURABLE_FILL_KEYS keys"
         fi
-        sample_server durable 0 "$DURABLE_SERVER_PID" "$DURABLE_PORT" "$SOAK_DIR/durable-server.log" 0
+        sample_server durable 0 "$DURABLE_SERVER_PID" "$DURABLE_PORT" "$SOAK_DIR/durable-server.log"
         PHASE="durable_running"
         save_state
     fi
@@ -733,15 +733,16 @@ soak_run() {
                 --allow-err-full \
                 --seed $((SOAK_SEED + 1000000 + DURABLE_ELAPSED_S))
 
-            DURABLE_ELAPSED_MS=$((DURABLE_ELAPSED_MS + SLICE_MS))
-            DURABLE_ELAPSED_S=$((DURABLE_ELAPSED_MS / 1000))
-            sample_server durable "$DURABLE_ELAPSED_S" "$DURABLE_SERVER_PID" "$DURABLE_PORT" \
-                "$SOAK_DIR/durable-server.log" "$SLICE_CORRUPT"
-            save_state
-
             if [[ -n "$SLICE_FAILURE" ]]; then
                 fail_run "$SLICE_FAILURE"
             fi
+
+            DURABLE_ELAPSED_MS=$((DURABLE_ELAPSED_MS + SLICE_MS))
+            DURABLE_ELAPSED_S=$((DURABLE_ELAPSED_MS / 1000))
+            sample_server durable "$DURABLE_ELAPSED_S" "$DURABLE_SERVER_PID" "$DURABLE_PORT" \
+                "$SOAK_DIR/durable-server.log"
+            save_state
+
             if ((LAST_SAMPLE_ALIVE == 0 || LAST_SAMPLE_FATAL != 0)); then
                 DURABLE_FATAL_ABORT=1
                 fail_run "durable server unhealthy (alive=$LAST_SAMPLE_ALIVE fatal=$LAST_SAMPLE_FATAL)"
@@ -841,281 +842,246 @@ soak_check() {
         exit 2
     fi
 
-    if [[ -z "$mixed_min_s" ]]; then
-        mixed_min_s="$(LC_ALL=C awk -v h="$mixed_hours" 'BEGIN { printf "%d", int(h * 3600 + 0.5) }')"
-    fi
-    if [[ -z "$durable_min_s" ]]; then
-        durable_min_s="$(LC_ALL=C awk -v h="$durable_hours" 'BEGIN { printf "%d", int(h * 3600 + 0.5) }')"
-    fi
-    if [[ -z "$rss_base_s" ]]; then
-        if ((custom_mixed_hours == 0)); then
-            rss_base_s=7200
-        else
-            rss_base_s=$((mixed_min_s / 12))
-        fi
-    fi
-    if [[ -z "$full_ssd_window_s" ]]; then
-        if ((custom_mixed_hours == 0)); then
-            full_ssd_window_s=43200
-        else
-            full_ssd_window_s=$((mixed_min_s / 2))
-        fi
-    fi
-
     local awk_rc=0
     LC_ALL=C awk -F, \
-        -v mixed_min_s="$mixed_min_s" \
-        -v durable_min_s="$durable_min_s" \
-        -v rss_base_s="$rss_base_s" \
-        -v window_s="$full_ssd_window_s" \
-        -v verify_file="$verify_file" \
-        -v max_gap_s="$max_gap_s" \
-        -v need_verify="$need_verify" \
-        -v run_phase="$run_phase" \
+        -v csv_header="$CSV_HEADER" \
+        -v mixed_hours="$mixed_hours" -v durable_hours="$durable_hours" \
+        -v mixed_min_s="$mixed_min_s" -v durable_min_s="$durable_min_s" \
+        -v rss_base_s="$rss_base_s" -v window_s="$full_ssd_window_s" \
+        -v custom_mixed_hours="$custom_mixed_hours" \
+        -v verify_file="$verify_file" -v need_verify="$need_verify" \
+        -v max_gap_s="$max_gap_s" -v run_phase="$run_phase" \
         -v min_verify_keys="$min_verify_keys" '
-    function is_uint(s) {
-        return (s ~ /^[0-9]+$/)
-    }
     function add_fail(name, detail) {
-        fails[++nfail] = name
-        fail_msg[nfail] = detail
+        if (!(name in fail_msg)) {
+            fails[++nfail] = name
+            fail_msg[name] = detail
+        }
+    }
+    # Compare canonical decimal integers without losing low bits of a u64.
+    function greater(a, b) {
+        if (length(a) != length(b)) return length(a) > length(b)
+        return ("x" a > "x" b)
+    }
+    function parse(name, value, where, kind, min, max, allow_absent) {
+        if (allow_absent && value == "absent") return value
+        if (kind == "phase" && (value == "mixed" || value == "durable")) return value
+        if (kind == "timestamp" && value ~ /^[0-9][0-9][0-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-6][0-9]Z$/)
+            return value
+        if (kind == "uint" && value ~ /^[0-9]+$/) {
+            sub(/^0+/, "", value)
+            if (value == "") value = "0"
+            if (!greater(min, value) && !greater(value, max)) return value
+        }
+        add_fail(name, where ": invalid or missing " name " (value=" value ")")
+        return ""
+    }
+    function option(name, value, min, max) {
+        return parse(name, value, "check option", "uint", min, max, 0)
+    }
+    function duration(name, seconds, hours) {
+        if (seconds != "") return option(name, seconds, "1", exact)
+        if (hours !~ /^[0-9]+([.][0-9]+)?$/)
+            return option(name, "", "1", exact)
+        return option(name, sprintf("%.0f", int(hours * 3600 + 0.5)), "1", exact)
+    }
+    BEGIN {
+        u64 = "18446744073709551615"
+        exact = "9007199254740991"
+        width = split(csv_header, required, ",")
+        nverify = split("checked ok lost old wrong corrupt errors verify_exit_code", verify_keys, " ")
+        for (i = 1; i <= nverify; i++) known[verify_keys[i]] = 1
+        mixed_min_s = duration("mixed_min_s", mixed_min_s, mixed_hours)
+        durable_min_s = duration("durable_min_s", durable_min_s, durable_hours)
+        if (rss_base_s == "") rss_base_s = custom_mixed_hours ? int(mixed_min_s / 12) : 7200
+        if (window_s == "") window_s = custom_mixed_hours ? int(mixed_min_s / 2) + (mixed_min_s == 1) : 43200
+        rss_base_s = option("rss_base_s", rss_base_s, "0", exact)
+        window_s = option("full_ssd_window_s", window_s, "1", exact)
+        max_gap_s = option("max_gap_s", max_gap_s, "1", exact)
+        min_verify_keys = option("min_verify_keys", min_verify_keys, "1", u64)
+        if (nfail) {
+            for (i = 1; i <= nfail; i++) print "soak check: " fail_msg[fails[i]] > "/dev/stderr"
+            usage_error = 1
+            exit 2
+        }
+        mixed_min_s += 0; durable_min_s += 0; rss_base_s += 0; window_s += 0; max_gap_s += 0
     }
     NR == 1 {
-        for (i = 1; i <= NF; i++) col[$i] = i
-        req[1]="phase"; req[2]="elapsed_s"; req[3]="alive"; req[4]="fatal"
-        req[5]="rss_kb"; req[6]="segs_free"; req[7]="segs_pending"
-        req[8]="full_ssd"; req[9]="cache_segs"; req[10]="err_corrupt"
-        for (k = 1; k <= 10; k++) {
-            if (!(req[k] in col)) {
-                add_fail("csv_format", "missing column " req[k])
-            }
+        columns = NF
+        for (i = 1; i <= NF; i++) {
+            if ($i == "" || $i in col) add_fail("csv_format", "empty or duplicate column " $i)
+            col[$i] = i
+        }
+        for (i = 1; i <= width; i++) {
+            if (!(required[i] in col)) add_fail("csv_format", "missing column " required[i])
         }
         next
     }
-    NF == 0 { next }
-    /^#FAILED/ {
-        failed_lines++
-        if (first_failed == "") first_failed = substr($0, 9)
+    /^#FAILED( |$)/ {
+        add_fail("run_failed", substr($0, 9))
         next
     }
-    /^#RESTART/ {
+    /^#RESTART phase=(mixed|durable)$/ {
+        restart_phase = substr($0, 16)
+        if (counts[restart_phase] == 0 || restart_phase != previous_phase || restarting[restart_phase]) {
+            add_fail("csv_format", "restart outside its phase on line " NR)
+        }
+        restarting[restart_phase] = 1
         restarts++
-        if ($0 ~ /phase=mixed/) m_restart[m_n + 1] = 1
-        else d_restart[d_n + 1] = 1
         next
     }
     {
-        rows++
-        p = $(col["phase"])
-        e = $(col["elapsed_s"])
-        al = $(col["alive"])
-        fa = $(col["fatal"])
-        rss = $(col["rss_kb"])
-        fs = $(col["full_ssd"])
-        cs = $(col["cache_segs"])
-        ec = $(col["err_corrupt"])
+        where = "CSV line " NR
+        if (NF != columns) add_fail("csv_format", where ": got " NF " fields, expected " columns)
+        p = ("phase" in col) ? $(col["phase"]) : ""
+        invalid = 0
+        for (i = 1; i <= width; i++) {
+            name = required[i]
+            kind = name == "phase" ? "phase" : (name == "timestamp_utc" ? "timestamp" : "uint")
+            min = name == "rss_kb" ? "1" : "0"
+            max = u64
+            if (name == "alive" || name == "fatal") max = "1"
+            if (name == "elapsed_s" || name == "rss_kb") max = exact
+            value = name in col ? $(col[name]) : ""
+            sample[name] = parse(name, value, where, kind, min, max, 0)
+            if (sample[name] == "") invalid = 1
+        }
+        if (sample["err_corrupt"] == "" || sample["err_corrupt"] != "0")
+            add_fail("no_err_corrupt", where ": err_corrupt=" sample["err_corrupt"])
+        if (sample["err_read"] == "" || sample["err_read"] != "0")
+            add_fail("no_err_read", where ": err_read=" sample["err_read"])
+        if (invalid) next
 
-        if (!is_uint(e)) {
-            bad_rows++
-            next
-        }
-        e += 0
+        e = sample["elapsed_s"] + 0
+        prev = counts[p] ? elapsed[p, counts[p]] : 0
+        if (e < prev || (p == "mixed" && previous_phase == "durable"))
+            add_fail("csv_order", where ": phase or elapsed time went backwards")
+        if (e - prev > max_gap_s)
+            add_fail("samples_gap", p ": gap_s=" (e - prev) " limit_s=" max_gap_s)
+        if (sample["alive"] != "1") add_fail("server_alive", where)
+        if (sample["fatal"] != "0") add_fail("no_fatal", where)
 
-        if (al != "1") {
-            dead_samples++
-            if (first_dead == "") first_dead = p "@" e "s"
-        }
-        if (fa != "0") {
-            fatal_samples++
-            if (first_fatal == "") first_fatal = p "@" e "s"
-        }
-        if (is_uint(ec)) {
-            ec += 0
-            if (ec > max_err_corrupt) max_err_corrupt = ec
-            if (ec > 0 && first_corrupt == "") first_corrupt = p "@" e "s(err_corrupt=" ec ")"
-        } else if (al == "1") {
-            corrupt_non_num++
-        }
-
+        n = ++counts[p]
+        elapsed[p, n] = e
+        full[p, n] = sample["full_ssd"]
+        restart[p, n] = restarting[p]
+        restarting[p] = 0
+        previous_phase = p
         if (p == "mixed") {
-            m_n++
-            m_e[m_n] = e
-            m_rss[m_n] = rss
-            m_fs[m_n] = fs
-            m_cs[m_n] = cs
-            if (m_n == 1 || e > m_max_e) m_max_e = e
-        } else if (p == "durable") {
-            d_n++
-            d_e[d_n] = e
-            d_fs[d_n] = fs
-            if (d_n == 1 || e > d_max_e) d_max_e = e
+            rss[n] = sample["rss_kb"] + 0
+            cache[n] = sample["cache_segs"]
         }
     }
+    function check_full(p, start,    i, value, prev, in_window, samples) {
+        if (p == "durable") prev = "0"
+        for (i = 1; i <= counts[p]; i++) {
+            value = full[p, i]
+            in_window = elapsed[p, i] >= start
+            if (in_window) samples++
+            if (restart[p, i]) prev = "0"
+            if (prev != "" && !restart[p, i] && greater(prev, value))
+                add_fail(p "_full_ssd_increased", "counter decreased without #RESTART at " elapsed[p, i] "s")
+            if (in_window && (samples > 1 || restart[p, i] || p == "durable") && greater(value, prev))
+                add_fail(p "_full_ssd_increased", prev " -> " value " at " elapsed[p, i] "s")
+            if (p == "mixed" && in_window) {
+                if (min_cache == "" || greater(min_cache, cache[i])) min_cache = cache[i]
+                if (cache[i] == "0") add_fail("cache_segs_empty", "elapsed_s=" elapsed[p, i])
+            }
+            prev = value
+        }
+        if (samples < 2) add_fail(p "_samples_insufficient", "samples_in_window=" (samples + 0) " required>=2")
+    }
+    function check_rss(first, last,    ratio) {
+        ratio = rss[last] / rss[first]
+        if (rss[last] - rss[first] > int(rss[first] / 20))
+            add_fail("rss_growth", "from " elapsed["mixed", first] "s to " elapsed["mixed", last] "s: ratio=" sprintf("%.4f", ratio))
+        if (ratio > worst_ratio) {
+            worst_ratio = ratio
+            rss_base = rss[first]
+            rss_end = rss[last]
+        }
+    }
+    function check_verify(    line, result, parts, key, pos, count, value, values, seen) {
+        while ((result = (getline line < verify_file)) > 0) {
+            count = split(line, parts, "=")
+            key = parts[1]
+            if (!(key in known)) {
+                add_fail("verify_format", "unexpected key " key)
+                continue
+            }
+            if (++seen[key] > 1) add_fail("verify_" key, "duplicate " key)
+            value = count == 2 ? parts[2] : ""
+            values[key] = parse("verify_" key, value, "verification", "uint", "0",
+                key == "verify_exit_code" ? "255" : u64, 0)
+        }
+        close(verify_file)
+        if (result < 0) add_fail("verify_missing", "could not read verification file")
+        for (pos = 1; pos <= nverify; pos++) {
+            key = verify_keys[pos]
+            if (!(key in seen)) {
+                if (key == "verify_exit_code" && !need_verify) continue
+                values[key] = parse("verify_" key, "", "verification", "uint", "0",
+                    key == "verify_exit_code" ? "255" : u64, 0)
+            }
+            if (key != "checked" && key != "ok" && values[key] != "" && values[key] != "0")
+                add_fail("verify_" key, key "=" values[key])
+        }
+        if (values["checked"] != "" && greater(min_verify_keys, values["checked"]))
+            add_fail("verify_sample_size", "checked=" values["checked"] " required>=" min_verify_keys)
+        if ("x" values["ok"] != "x" values["checked"])
+            add_fail("verify_ok", "ok=" values["ok"] " checked=" values["checked"])
+    }
     END {
-        if (rows == 0 || bad_rows > 0) {
-            add_fail("csv_format", "rows=" rows " bad_rows=" bad_rows)
-        }
-        if (failed_lines > 0) {
-            add_fail("run_failed", first_failed)
-        }
-        if (run_phase != "" && run_phase != "done") {
-            add_fail("run_incomplete", "phase=" run_phase)
-        }
-        if (need_verify == 1 && verify_file == "") {
-            add_fail("verify_missing", "no verify.txt in the run directory")
-        }
-        for (i = 2; i <= m_n; i++) {
-            if (m_e[i] - m_e[i - 1] > max_gap) max_gap = m_e[i] - m_e[i - 1]
-        }
-        for (i = 2; i <= d_n; i++) {
-            if (d_e[i] - d_e[i - 1] > max_gap) max_gap = d_e[i] - d_e[i - 1]
-        }
-        if ((m_n > 0 && m_e[1] > max_gap_s + 0) || max_gap > max_gap_s + 0) {
-            add_fail("samples_gap", "largest_gap_s=" max_gap + 0 " limit_s=" max_gap_s)
-        }
-        if (dead_samples > 0) {
-            add_fail("server_alive", "dead_samples=" dead_samples " first=" first_dead)
-        }
-        if (fatal_samples > 0) {
-            add_fail("no_fatal", "fatal_samples=" fatal_samples " first=" first_fatal)
-        }
-        if (max_err_corrupt > 0 || corrupt_non_num > 0) {
-            add_fail("no_err_corrupt", "max_err_corrupt=" max_err_corrupt " non_numeric=" corrupt_non_num " first=" first_corrupt)
-        }
+        if (usage_error) exit 2
+        if (!NR) add_fail("csv_format", "empty CSV")
+        if (need_verify && run_phase != "done") add_fail("run_incomplete", "phase=" run_phase)
+        if (need_verify && verify_file == "") add_fail("verify_missing", "no verify.txt in the run directory")
+        if (verify_file != "") check_verify()
 
-        rss_base = -1; rss_end = -1; rss_ratio = "na"
-        m_win_first_fs = -1; m_win_max_fs = -1; m_win_inc = 0
-        m_min_cs = -1; m_empty_cs_at = ""
-
-        if (m_n == 0) {
-            add_fail("mixed_phase_missing", "no mixed rows found")
-        } else {
-            if (m_max_e < mixed_min_s) {
-                add_fail("mixed_duration", "max_elapsed_s=" m_max_e " required>=" mixed_min_s)
-            }
-            for (i = 1; i <= m_n; i++) {
-                if (rss_base < 0 && m_e[i] >= rss_base_s && is_uint(m_rss[i]) && (m_rss[i] + 0) > 0) {
-                    rss_base = m_rss[i] + 0
-                    rss_base_e = m_e[i]
-                }
-                if (is_uint(m_rss[i]) && (m_rss[i] + 0) > 0) {
-                    rss_end = m_rss[i] + 0
-                    rss_end_e = m_e[i]
-                }
-            }
-            # The baseline is the sample near base_s, and the end a later one.
-            if (rss_base <= 0 || rss_end <= 0 || rss_end_e <= rss_base_e ||
-                rss_base_e > rss_base_s * 1.5 + 60) {
-                add_fail("rss_baseline_missing", "rss_base=" rss_base " rss_end=" rss_end " base_s=" rss_base_s " sample_s=" rss_base_e)
-            } else {
-                rss_ratio = sprintf("%.4f", rss_end / rss_base)
-                if (rss_end * 100 > rss_base * 105) {
-                    add_fail("rss_growth", "rss_base_kb=" rss_base " rss_end_kb=" rss_end " ratio=" rss_ratio " limit=1.0500")
-                }
-            }
-
-            win_start = m_max_e - window_s
-            prev_fs = -1
-            for (i = 1; i <= m_n; i++) {
-                if (m_e[i] < win_start) continue
-                win_n++
-                # A restarted server counts from 0 again.
-                if (i in m_restart) prev_fs = 0
-                if (is_uint(m_fs[i])) {
-                    v = m_fs[i] + 0
-                    if (m_win_first_fs < 0) m_win_first_fs = v
-                    if (v > m_win_max_fs) m_win_max_fs = v
-                    if (prev_fs >= 0 && (v > prev_fs || (v < prev_fs && v > 0))) m_win_inc++
-                    prev_fs = v
-                } else {
-                    m_win_inc++
-                }
-                if (is_uint(m_cs[i])) {
-                    cv = m_cs[i] + 0
-                    if (m_min_cs < 0 || cv < m_min_cs) m_min_cs = cv
-                    if (cv <= 0 && m_empty_cs_at == "") m_empty_cs_at = m_e[i] "s"
-                } else {
-                    if (m_empty_cs_at == "") m_empty_cs_at = m_e[i] "s(non-numeric)"
-                }
-            }
-            if (win_n < 2) {
-                add_fail("mixed_samples_insufficient", "samples_in_window=" win_n + 0 " required>=2")
-            }
-            if (m_win_first_fs < 0 || m_win_max_fs > m_win_first_fs || m_win_inc > 0) {
-                add_fail("mixed_full_ssd_increased", "window_start_s=" win_start " first=" m_win_first_fs " max=" m_win_max_fs " increases=" m_win_inc)
-            }
-            if (m_min_cs <= 0 || m_empty_cs_at != "") {
-                add_fail("cache_segs_empty", "window_start_s=" win_start " min_cache_segs=" m_min_cs " first_empty=" m_empty_cs_at)
+        mixed_n = counts["mixed"]
+        durable_n = counts["durable"]
+        mixed_end = elapsed["mixed", mixed_n] + 0
+        durable_end = elapsed["durable", durable_n] + 0
+        if (!mixed_n) add_fail("mixed_phase_missing", "no mixed rows found")
+        if (!durable_n) add_fail("durable_phase_missing", "no durable rows found")
+        if (mixed_end < mixed_min_s) add_fail("mixed_duration", "elapsed_s=" mixed_end " required>=" mixed_min_s)
+        if (durable_end < durable_min_s) add_fail("durable_duration", "elapsed_s=" durable_end " required>=" durable_min_s)
+        if (restarting["mixed"] || restarting["durable"]) add_fail("csv_format", "restart without a sample")
+        check_full("mixed", mixed_end - window_s)
+        check_full("durable", 0)
+        # Use the first sample at/after hour 2, then a fresh baseline at
+        # each restart. A restart cannot erase growth in the preceding stretch.
+        for (i = 1; i <= mixed_n; i++) {
+            if (elapsed["mixed", i] < rss_base_s) continue
+            if (!first) {
+                first = base = i
+            } else if (restart["mixed", i]) {
+                if (elapsed["mixed", i - 1] > elapsed["mixed", base]) check_rss(base, i - 1)
+                base = i
             }
         }
-
-        d_first_fs = -1; d_max_fs = -1; d_inc = 0
-        if (d_n == 0) {
-            add_fail("durable_phase_missing", "no durable rows found")
-        } else {
-            if (d_max_e < durable_min_s) {
-                add_fail("durable_duration", "max_elapsed_s=" d_max_e " required>=" durable_min_s)
-            }
-            prev_df = -1
-            for (i = 1; i <= d_n; i++) {
-                if (i in d_restart) prev_df = 0
-                if (is_uint(d_fs[i])) {
-                    v = d_fs[i] + 0
-                    if (d_first_fs < 0) d_first_fs = v
-                    if (v > d_max_fs) d_max_fs = v
-                    if (prev_df >= 0 && (v > prev_df || (v < prev_df && v > 0))) d_inc++
-                    prev_df = v
-                } else {
-                    d_inc++
-                }
-            }
-            if (d_n < 2) {
-                add_fail("durable_samples_insufficient", "durable_samples=" d_n " required>=2")
-            } else if (d_first_fs < 0 || d_max_fs > d_first_fs || d_inc > 0) {
-                add_fail("durable_full_ssd_increased", "first=" d_first_fs " max=" d_max_fs " increases=" d_inc)
-            }
+        if (base && elapsed["mixed", mixed_n] > elapsed["mixed", base]) {
+            check_rss(base, mixed_n)
+        } else if (base && restart["mixed", base]) {
+            add_fail("rss_baseline_missing", "no final RSS comparison after restart")
         }
-
-        if (verify_file != "") {
-            v_checked = -1; v_lost = -1; v_old = -1; v_wrong = -1; v_corrupt = -1; v_errors = -1
-            while ((getline line < verify_file) > 0) {
-                split(line, kv, "=")
-                if (kv[1] == "checked") v_checked = kv[2] + 0
-                else if (kv[1] == "lost") v_lost = kv[2] + 0
-                else if (kv[1] == "old") v_old = kv[2] + 0
-                else if (kv[1] == "wrong") v_wrong = kv[2] + 0
-                else if (kv[1] == "corrupt") v_corrupt = kv[2] + 0
-                else if (kv[1] == "errors") v_errors = kv[2] + 0
-                else if (kv[1] == "verify_exit_code" && kv[2] + 0 != 0) add_fail("verify_exit_code", "code=" kv[2])
-            }
-            close(verify_file)
-            if (v_checked < 0) {
-                add_fail("verify_missing", "could not read checked count from " verify_file)
-            } else {
-                if (v_checked < min_verify_keys) add_fail("verify_sample_size", "checked=" v_checked " required>=" min_verify_keys)
-                if (v_lost != 0) add_fail("verify_lost", "lost=" v_lost)
-                if (v_old != 0) add_fail("verify_old", "old=" v_old)
-                if (v_wrong != 0) add_fail("verify_wrong", "wrong=" v_wrong)
-                if (v_corrupt != 0) add_fail("verify_corrupt", "corrupt=" v_corrupt)
-                if (v_errors != 0) add_fail("verify_errors", "errors=" v_errors)
-            }
-        }
-
-        printf "mixed_samples=%d mixed_elapsed_s=%d rss_base_kb=%d rss_end_kb=%d rss_ratio=%s\n", m_n + 0, m_max_e + 0, rss_base, rss_end, rss_ratio
-        printf "mixed_full_ssd_window_delta=%d mixed_min_cache_segs=%d\n", (m_win_first_fs >= 0 && m_win_max_fs >= 0 ? m_win_max_fs - m_win_first_fs : -1), m_min_cs
-        printf "durable_samples=%d durable_elapsed_s=%d durable_full_ssd_delta=%d\n", d_n + 0, d_max_e + 0, (d_first_fs >= 0 && d_max_fs >= 0 ? d_max_fs - d_first_fs : -1)
-        printf "restarts=%d verify=%s\n", restarts + 0, (verify_file != "" ? "checked" : "NOT_CHECKED")
-        printf "dead_samples=%d fatal_samples=%d max_err_corrupt=%d\n", dead_samples + 0, fatal_samples + 0, max_err_corrupt + 0
+        if (!first || elapsed["mixed", first] > rss_base_s * 1.5 + 60 || !worst_ratio)
+            add_fail("rss_baseline_missing", "no usable RSS comparison from base_s=" rss_base_s)
 
         if (nfail > 0) {
             names = ""
             for (i = 1; i <= nfail; i++) {
-                printf "FAIL: %s %s\n", fails[i], fail_msg[i]
+                printf "FAIL: %s %s\n", fails[i], fail_msg[fails[i]]
                 names = (i == 1 ? fails[i] : names "," fails[i])
             }
             printf "SOAK CHECK FAIL (%d failed: %s)\n", nfail, names
             exit 1
         }
+        printf "mixed_samples=%d mixed_elapsed_s=%.0f rss_base_kb=%.0f rss_end_kb=%.0f rss_ratio=%.4f\n", mixed_n, mixed_end, rss_base, rss_end, worst_ratio
+        printf "mixed_full_ssd_window_delta=0 mixed_min_cache_segs=%s\n", min_cache
+        printf "durable_samples=%d durable_elapsed_s=%.0f durable_full_ssd_delta=0\n", durable_n, durable_end
+        printf "restarts=%d verify=%s\n", restarts + 0, (verify_file != "" ? "checked" : "NOT_CHECKED")
+        print "dead_samples=0 fatal_samples=0 max_err_corrupt=0 max_err_read=0"
         print "SOAK CHECK PASS"
     }' "$csv_path" || awk_rc=$?
     exit "$awk_rc"

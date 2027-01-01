@@ -22,6 +22,7 @@ use emberkv_buf::{AlignedBuf, ALIGN};
 use emberkv_uring::sys;
 
 use crate::hist::Histogram;
+use crate::report::format_us;
 use crate::BenchError;
 
 /// Default number of write + `fdatasync` iterations (T-9.4 acceptance item 1).
@@ -121,34 +122,34 @@ impl FsyncFloorResult {
                 if let Some(ow) = &self.overwrite {
                     lines.push(("overwrite_elapsed_s", format!("{:.6}", ow.elapsed_s)));
                     lines.push(("overwrite_ops_per_s", format!("{:.0}", ow.ops_per_s)));
-                    lines.push(("overwrite_p50_us", format!("{:.1}", ow.p50_us)));
-                    lines.push(("overwrite_p99_us", format!("{:.1}", ow.p99_us)));
-                    lines.push(("overwrite_p999_us", format!("{:.1}", ow.p999_us)));
+                    lines.push(("overwrite_p50_us", format_us(ow.p50_us)));
+                    lines.push(("overwrite_p99_us", format_us(ow.p99_us)));
+                    lines.push(("overwrite_p999_us", format_us(ow.p999_us)));
                 }
                 if let Some(fa) = &self.fallocate {
                     lines.push(("fallocate_elapsed_s", format!("{:.6}", fa.elapsed_s)));
                     lines.push(("fallocate_ops_per_s", format!("{:.0}", fa.ops_per_s)));
-                    lines.push(("fallocate_p50_us", format!("{:.1}", fa.p50_us)));
-                    lines.push(("fallocate_p99_us", format!("{:.1}", fa.p99_us)));
-                    lines.push(("fallocate_p999_us", format!("{:.1}", fa.p999_us)));
+                    lines.push(("fallocate_p50_us", format_us(fa.p50_us)));
+                    lines.push(("fallocate_p99_us", format_us(fa.p99_us)));
+                    lines.push(("fallocate_p999_us", format_us(fa.p999_us)));
                 }
             }
             FloorMode::Fallocate => {
                 if let Some(fa) = &self.fallocate {
                     lines.push(("elapsed_s", format!("{:.6}", fa.elapsed_s)));
                     lines.push(("ops_per_s", format!("{:.0}", fa.ops_per_s)));
-                    lines.push(("p50_us", format!("{:.1}", fa.p50_us)));
-                    lines.push(("p99_us", format!("{:.1}", fa.p99_us)));
-                    lines.push(("p999_us", format!("{:.1}", fa.p999_us)));
+                    lines.push(("p50_us", format_us(fa.p50_us)));
+                    lines.push(("p99_us", format_us(fa.p99_us)));
+                    lines.push(("p999_us", format_us(fa.p999_us)));
                 }
             }
             FloorMode::Overwrite => {
                 if let Some(ow) = &self.overwrite {
                     lines.push(("elapsed_s", format!("{:.6}", ow.elapsed_s)));
                     lines.push(("ops_per_s", format!("{:.0}", ow.ops_per_s)));
-                    lines.push(("p50_us", format!("{:.1}", ow.p50_us)));
-                    lines.push(("p99_us", format!("{:.1}", ow.p99_us)));
-                    lines.push(("p999_us", format!("{:.1}", ow.p999_us)));
+                    lines.push(("p50_us", format_us(ow.p50_us)));
+                    lines.push(("p99_us", format_us(ow.p99_us)));
+                    lines.push(("p999_us", format_us(ow.p999_us)));
                 }
             }
         }
@@ -296,21 +297,31 @@ fn run_pass(
         let nanos = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         hist.record(nanos);
     }
-    let elapsed_s = total_start.elapsed().as_secs_f64();
+    Ok(pass_result(
+        &hist,
+        iters,
+        total_start.elapsed().as_secs_f64(),
+    ))
+}
+
+fn pass_result(hist: &Histogram, iters: u64, elapsed_s: f64) -> PassResult {
     let ops_per_s = if elapsed_s > 0.0 {
         iters as f64 / elapsed_s
     } else {
         0.0
     };
-    let us = |p: f64| hist.percentile(p) as f64 / 1000.0;
-    Ok(PassResult {
+    let us = |p: f64| {
+        hist.known_percentile(p)
+            .map_or(f64::INFINITY, |n| n as f64 / 1000.0)
+    };
+    PassResult {
         iters,
         elapsed_s,
         ops_per_s,
         p50_us: us(50.0),
         p99_us: us(99.0),
         p999_us: us(99.9),
-    })
+    }
 }
 
 /// Executes `emberkv-bench fsync-floor`.
@@ -480,6 +491,37 @@ mod tests {
         let mut bad = base;
         bad.iters = u64::MAX;
         assert!(matches!(validate_cfg(&bad), Err(BenchError::Usage(_))));
+    }
+
+    #[test]
+    fn fsync_floor_reports_unmeasurable_percentiles() {
+        let mut hist = Histogram::new();
+        for _ in 0..95 {
+            hist.record(50_000);
+        }
+        for _ in 0..5 {
+            hist.record(101_000_000_000);
+        }
+        let result = FsyncFloorResult {
+            mode: FloorMode::Fallocate,
+            iters: 100,
+            block_size: ALIGN,
+            o_direct: true,
+            overwrite: None,
+            fallocate: Some(pass_result(&hist, 100, 505.0)),
+        };
+        let lines = result.lines();
+        assert!(
+            lines.contains(&("p99_us", "INCONCLUSIVE".into())),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&("p999_us", "INCONCLUSIVE".into())),
+            "{lines:?}"
+        );
+        assert!(lines
+            .iter()
+            .any(|(name, v)| *name == "p50_us" && v.parse::<f64>().is_ok()));
     }
 
     #[test]

@@ -120,6 +120,8 @@ fn a_good_soak_run_completes_and_passes_the_check() {
 #[test]
 fn a_failing_slice_fails_the_run_and_the_check() {
     for (tag, env) in [
+        ("empty-stderr", ("FAKE_QUIET_FAILURE", "empty")),
+        ("only-misses", ("FAKE_QUIET_FAILURE", "misses")),
         ("lost", ("FAKE_MIX_FAIL", "1")),
         ("short", ("FAKE_ELAPSED", "0.0")),
         ("missed", ("FAKE_MISSED", "3")),
@@ -189,21 +191,29 @@ fn a_stop_by_the_user_lets_the_generator_save_and_the_run_resumes() {
 const CSV_HEADER: &str = "timestamp_utc,phase,elapsed_s,alive,fatal,rss_kb,segs_free,segs_pending,full_ssd,cache_segs,err_corrupt,err_read,ssd_bytes_c,cseg_freed_expired,cseg_freed_evicted,ckpt_count";
 
 fn row(phase: &str, elapsed_s: u64, full_ssd: u64) -> String {
-    format!("t,{phase},{elapsed_s},1,0,1000,9,0,{full_ssd},5,0,0,0,0,0,0\n")
+    format!("2027-01-01T00:00:00Z,{phase},{elapsed_s},1,0,1000,9,0,{full_ssd},5,0,0,0,0,0,0\n")
 }
 
 fn check_rows(tag: &str, rows: &[String]) -> (Option<i32>, String) {
+    check_artifacts(tag, CSV_HEADER, rows, None)
+}
+
+fn check_artifacts(
+    tag: &str,
+    header: &str,
+    rows: &[String],
+    verify: Option<&str>,
+) -> (Option<i32>, String) {
     let s = Scratch::new(tag);
-    fs::write(
-        s.path("soak.csv"),
-        format!("{CSV_HEADER}\n{}", rows.concat()),
-    )
-    .expect("csv");
-    s.run(
-        "soak.sh",
-        &["check", s.path("soak.csv").to_str().expect("utf8")],
-        &[],
-    )
+    fs::write(s.path("soak.csv"), format!("{header}\n{}", rows.concat())).expect("csv");
+    let csv = s.path("soak.csv");
+    let verify_path = s.path("verify.txt");
+    let mut args = vec!["check", csv.to_str().expect("utf8")];
+    if let Some(content) = verify {
+        fs::write(&verify_path, content).expect("verify");
+        args.extend(["--verify", verify_path.to_str().expect("utf8")]);
+    }
+    s.run("soak.sh", &args, &[])
 }
 
 fn hours(phase: &str, full_ssd: impl Fn(u64) -> u64) -> Vec<String> {
@@ -346,6 +356,11 @@ fn h8_rounds_without_load_writes_or_replay_are_inconclusive() {
             ("FAKE_DROP", "recover_replayed"),
             "recover_replayed=absent",
         ),
+        (
+            "h8-no-err-read",
+            ("FAKE_DROP", "err_read"),
+            "missing_counter",
+        ),
         ("h8-ckpt", ("FAKE_CKPTS", "0"), "no_checkpoint_completed"),
         ("h8-error", ("FAKE_ERR_READ", "7"), "err_read=7"),
     ] {
@@ -440,4 +455,281 @@ fn the_stand_ins_are_executable() {
         let mode = fs::metadata(&path).expect("stat").permissions().mode();
         assert!(mode & 0o111 != 0, "{name}");
     }
+}
+
+fn complete_rows() -> Vec<String> {
+    let mut rows = hours("mixed", |_| 0);
+    rows.extend([0, 3600, 7200].map(|elapsed| row("durable", elapsed, 0)));
+    rows
+}
+
+fn change_field(row: &mut String, index: usize, value: &str) {
+    let mut fields: Vec<_> = row.trim_end().split(',').collect();
+    fields[index] = value;
+    *row = fields.join(",") + "\n";
+}
+
+#[test]
+fn soak_check_validates_every_column_on_every_row() {
+    let mut failures = Vec::new();
+    for (index, name) in CSV_HEADER.split(',').enumerate() {
+        for value in ["", "bad", "absent", "-1", "18446744073709551616"] {
+            let mut rows = complete_rows();
+            change_field(&mut rows[1], index, value);
+            let (code, out) = check_rows("strict-columns", &rows);
+            if code != Some(1) || !out.contains(name) {
+                failures.push(format!("{name}={value:?}: {out}"));
+            }
+        }
+    }
+    // Durable phase cannot omit cache_segs either, nor start with full_ssd > 0.
+    let mut rows = complete_rows();
+    change_field(&mut rows[25], 9, "absent");
+    let (code, out) = check_rows("durable-cache-absent", &rows);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("cache_segs"), "{out}");
+
+    let mut rows = complete_rows();
+    for sample in &mut rows[25..28] {
+        change_field(sample, 8, "5");
+    }
+    let (code, out) = check_rows("durable-nonzero-start", &rows);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("durable_full_ssd_increased"), "{out}");
+
+    // Consecutive #RESTART lines without an intervening sample fail.
+    let mut rows = complete_rows();
+    rows.insert(20, "#RESTART phase=mixed\n".into());
+    rows.insert(20, "#RESTART phase=mixed\n".into());
+    let (code, out) = check_rows("double-restart", &rows);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("csv_format"), "{out}");
+
+    // A restart whose trailing samples have no elapsed progression fails RSS check.
+    let mut rows = complete_rows();
+    rows.truncate(24);
+    rows.push("#RESTART phase=mixed\n".into());
+    rows.push(row("mixed", 24 * 3600, 0));
+    rows.push(row("mixed", 24 * 3600, 0));
+    rows.extend(complete_rows().into_iter().skip(25));
+    let (code, out) = check_rows("restart-no-progress", &rows);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("rss_baseline_missing"), "{out}");
+
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn soak_check_rejects_bad_samples_even_outside_the_full_ssd_window() {
+    for (row_idx, column, value, reason) in [
+        (1, 10, "1", "no_err_corrupt"),
+        (1, 11, "1", "no_err_read"),
+        (18, 9, "0", "cache_segs_empty"),
+        (1, 3, "2", "alive"),
+        (1, 4, "2", "fatal"),
+    ] {
+        let mut rows = complete_rows();
+        change_field(&mut rows[row_idx], column, value);
+        let (code, out) = check_rows("bad-samples", &rows);
+        assert_eq!(code, Some(1), "{reason}: {out}");
+        assert!(out.contains(reason), "{reason}: {out}");
+    }
+
+    let mut rows = complete_rows();
+    for sample in &mut rows[4..25] {
+        change_field(sample, 5, "0");
+    }
+    let (code, out) = check_rows("rss-missing-end", &rows);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("rss_kb"), "{out}");
+}
+
+#[test]
+fn soak_check_requires_ordered_phases_and_a_sample_near_each_start() {
+    let mut rows = complete_rows();
+    rows.splice(25..27, [row("durable", 7199, 0)]);
+    let (code, out) = check_rows("no-durable-start", &rows);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("samples_gap"), "{out}");
+
+    let mut rows = complete_rows();
+    rows.swap(23, 24);
+    let (code, out) = check_rows("time-backwards", &rows);
+    assert_eq!(code, Some(1), "{out}");
+
+    let mut rows = complete_rows();
+    rows.swap(24, 25);
+    let (code, out) = check_rows("phase-backwards", &rows);
+    assert_eq!(code, Some(1), "{out}");
+
+    let mut rows = complete_rows();
+    rows.push("#RESTART phase=durable\n".into());
+    let (code, out) = check_rows("unobserved-restart", &rows);
+    assert_eq!(code, Some(1), "{out}");
+}
+
+#[test]
+fn soak_check_uses_a_distinct_rss_baseline_for_each_server() {
+    for (leak, code) in [(true, Some(1)), (false, Some(0))] {
+        let mut rows = complete_rows();
+        change_field(&mut rows[19], 5, if leak { "50000" } else { "1000" });
+        for sample in &mut rows[20..25] {
+            change_field(sample, 5, "5000");
+        }
+        rows.insert(20, "#RESTART phase=mixed\n".into());
+        let (got, out) = check_rows("rss-restart", &rows);
+        assert_eq!(got, code, "{out}");
+        if leak {
+            assert!(out.contains("rss_growth"), "{out}");
+        }
+    }
+}
+
+#[test]
+fn soak_check_uses_each_counter_epoch_within_the_full_ssd_window() {
+    let mut rows = hours("mixed", |h| u64::from(h < 20) * 5);
+    rows.extend(complete_rows().into_iter().skip(25));
+    let (code, out) = check_rows("unmarked-reset", &rows);
+    assert_eq!(code, Some(1), "{out}");
+    rows.insert(20, "#RESTART phase=mixed\n".into());
+    let (code, out) = check_rows("marked-reset", &rows);
+    assert_eq!(code, Some(0), "{out}");
+
+    let mut rows = hours("mixed", |h| if h < 20 { u64::MAX - 1 } else { u64::MAX });
+    rows.extend(complete_rows().into_iter().skip(25));
+    let (code, out) = check_rows("large-full-counter", &rows);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("mixed_full_ssd_increased"), "{out}");
+}
+
+#[test]
+fn soak_check_validates_the_verification_file_and_requires_done_state() {
+    let valid = "checked=1000000\nok=1000000\nlost=0\nold=0\nwrong=0\ncorrupt=0\nerrors=0\nverify_exit_code=0\n";
+    let rows = complete_rows();
+    let (code, out) = check_artifacts("verify-valid", CSV_HEADER, &rows, Some(valid));
+    assert_eq!(code, Some(0), "{out}");
+    let mut accepted = Vec::new();
+    for line in valid.lines() {
+        let (name, _) = line.split_once('=').expect("key");
+        let mut replacements = vec![
+            format!("{name}=\n"),
+            format!("{name}=bad\n"),
+            format!("{name}=18446744073709551616\n"),
+            format!("{line}=0\n"),
+            format!("{line}\n{line}\n"),
+        ];
+        // Standalone `--verify` accepts direct `emberkv-bench verify` output
+        // (no verify_exit_code); a run directory requires verify_exit_code below.
+        if name != "verify_exit_code" {
+            replacements.insert(0, String::new());
+        }
+        for replacement in replacements {
+            let invalid = valid.replace(&format!("{line}\n"), &replacement);
+            let (code, out) = check_artifacts("verify-bad", CSV_HEADER, &rows, Some(&invalid));
+            if code != Some(1) || !out.contains(name) {
+                accepted.push(format!("{name}: {replacement:?}: {out}"));
+            }
+        }
+    }
+    let mismatch = valid.replace("ok=1000000", "ok=999999");
+    let (code, out) = check_artifacts("verify-mismatch", CSV_HEADER, &rows, Some(&mismatch));
+    if code != Some(1) || !out.contains("verify_ok") {
+        accepted.push(out);
+    }
+    assert!(accepted.is_empty(), "{}", accepted.join("\n"));
+
+    let s = Scratch::new("soak-state");
+    let dir = s.path("soak");
+    fs::create_dir(&dir).expect("mkdir");
+    fs::write(dir.join("verify.txt"), valid).expect("verify");
+    fs::write(
+        dir.join("soak.csv"),
+        format!("{CSV_HEADER}\n{}", rows.concat()),
+    )
+    .expect("csv");
+    let (code, out) = s.run("soak.sh", &["check", dir.to_str().expect("utf8")], &[]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("run_incomplete"), "{out}");
+
+    // In a run directory, state.env=done is accepted, but missing verify_exit_code is refused.
+    fs::write(dir.join("state.env"), "PHASE='done'\n").expect("state");
+    let no_code = valid.replace("verify_exit_code=0\n", "");
+    fs::write(dir.join("verify.txt"), no_code).expect("verify");
+    let (code, out) = s.run("soak.sh", &["check", dir.to_str().expect("utf8")], &[]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("verify_exit_code"), "{out}");
+}
+
+#[test]
+fn h4_accepts_three_quiet_intervals_at_the_deadline() {
+    let (code, out) = h4("h4-deadline", &[("H4_SETTLE_TIMEOUT_S", "0.03")]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("H4=1.1000"), "{out}");
+}
+
+#[test]
+fn h4_refuses_errors_from_fill_and_reports_missing_overwrite_counters() {
+    for (tag, setting, reason) in [
+        (
+            "h4-fill-read",
+            ("FAKE_FILL_ERR_READ", "1"),
+            "errors_during_the_fill",
+        ),
+        (
+            "h4-no-read",
+            ("FAKE_NO_READ_AFTER_LOAD", "1"),
+            "missing_counter",
+        ),
+    ] {
+        let (code, out) = h4(tag, &[setting]);
+        assert_eq!(code, Some(3), "{out}");
+        assert!(out.contains(reason), "{out}");
+        assert!(!out.contains("total_waf"), "{out}");
+    }
+}
+
+#[test]
+fn h2_accepts_short_trace_buckets_and_refuses_subsecond_lag_or_replay_errors() {
+    let s = Scratch::new("h2-buckets");
+    let trace = s.path("trace.csv");
+    fs::write(&trace, "x\n").expect("trace");
+    for (secs, span, lag, failed, code, reason) in [
+        ("10", "9", "0.00", "", 0, "H2=0.5000"),
+        ("1000", "999", "0.99", "", 3, "replay_fell_behind"),
+        ("1000", "999", "0.82", "", 0, "H2=0.5000"),
+        ("10", "9", "0.00", "1", 3, "trace_command_failed"),
+    ] {
+        let (got, out) = s.run(
+            "bench.sh",
+            &["h2"],
+            &[
+                ("TRACE_FILE", trace.to_str().expect("utf8")),
+                ("TRACE_SECONDS", secs),
+                ("FAKE_SPAN", span),
+                ("FAKE_BEHIND", lag),
+                ("FAKE_TRACE_ERROR", failed),
+            ],
+        );
+        assert_eq!(got, Some(code), "{out}");
+        assert!(out.contains(reason), "{out}");
+    }
+}
+
+#[test]
+fn h7_cpu_measurement_does_not_read_the_wall_clock() {
+    let s = Scratch::new("h7-clock");
+    std::os::unix::fs::symlink(crate_dir().join("tests/fakes/date"), s.path("date")).expect("link");
+    let path = format!("{}:{}", s.0.display(), std::env::var("PATH").expect("PATH"));
+    let (_, out) = s.run(
+        "bench.sh",
+        &["h7"],
+        &[
+            ("PATH", &path),
+            ("H7_DIR", s.0.to_str().expect("utf8")),
+            ("H7_WARMUP_SECONDS", "0"),
+            ("FAKE_MIX_DELAY", "0.03"),
+        ],
+    );
+    assert!(out.contains("_cpu gen="), "{out}");
+    assert!(!s.path("clock").exists(), "{out}");
 }

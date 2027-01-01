@@ -19,6 +19,9 @@ done
 
 case "$sub" in
 stats)
+    if [[ -n "${FAKE_NO_READ_AFTER_LOAD:-}" && -e "$FAKE_DIR/loaded" ]]; then
+        FAKE_DROP=err_read
+    fi
     n=$(($(cat "$FAKE_DIR/stats-calls" 2>/dev/null || echo 0) + 1))
     echo "$n" >"$FAKE_DIR/stats-calls"
     l=0
@@ -50,7 +53,7 @@ segs_free=10
 segs_pending=0
 full_ssd=0
 err_corrupt=0
-err_read=$((l * ${FAKE_ERR_READ:-0}))
+err_read=$((${FAKE_FILL_ERR_READ:-0} + l * ${FAKE_ERR_READ:-0}))
 recover_replayed=${FAKE_REPLAYED:-5}
 recover_ckpt_us=1
 recover_replay_us=1
@@ -81,6 +84,15 @@ fill)
     echo "filled=$keys"
     ;;
 mix)
+    if [[ -n "${FAKE_QUIET_FAILURE:-}" && -n "$seconds" && -n "$out" && "$class" == durable ]]; then
+        if [[ "$FAKE_QUIET_FAILURE" == misses ]]; then
+            echo "GET misses: 1" >&2
+        fi
+        exit 137
+    fi
+    if [[ -n "${FAKE_MIX_DELAY:-}" ]]; then
+        sleep "$FAKE_MIX_DELAY"
+    fi
     touch "$FAKE_DIR/loaded"
     if [[ "${FAKE_LOAD:-}" == stay ]]; then
         trap 'exit 0' TERM
@@ -121,8 +133,11 @@ verify)
     fi
     ;;
 trace)
+    if [[ -n "${FAKE_TRACE_ERROR:-}" ]]; then
+        exit 1
+    fi
     touch "$FAKE_DIR/loaded"
-    printf 'total=10\nsent=10\nskipped=0\nskipped_pct=0.00\nerr_full=0\nreplayed_s=%s\nbehind_s=0\n' \
-        "${FAKE_SPAN:-100}"
+    printf 'total=10\nsent=10\nskipped=0\nskipped_pct=0.00\nerr_full=0\nreplayed_s=%s\nbehind_s=%s\n' \
+        "${FAKE_SPAN:-100}" "${FAKE_BEHIND:-0}"
     ;;
 esac

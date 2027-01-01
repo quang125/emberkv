@@ -68,3 +68,39 @@ are gone from the sizing formulas in `docs/bench/`.
 
 Zipf results from before used unscrambled ranks and are not comparable with new
 ones. The measured numbers are left as they were written.
+
+## Second review
+
+Scope: `crates/emberkv-bench`, `scripts/bench.sh`, `scripts/soak.sh`, plus an
+audit of all `scripts/*.sh` for `set -euo pipefail` aborts before failure
+recording. The review's verdict was `BLOCK` (2 BLOCKER, 4 SHOULD FIX, 4 NOTE).
+Every finding held when checked against the code, and every one is fixed below.
+
+Every fix has a test in `crates/emberkv-bench/src/` or
+`crates/emberkv-bench/tests/scripts_review.rs` that was observed to fail with
+the fix removed and pass with it in place.
+
+### BLOCKER
+
+| ID | Finding | Resolution |
+|---|---|---|
+| B1 | `soak.sh` `run_slice` ran `grep -v 'GET misses' \| tail -n 1` in a command substitution under `set -euo pipefail`, aborting before `fail_run` when stderr was empty or had only `GET misses` lines. | Replaced with `awk` (which exits 0 on empty input), guarded `tail` in `fail_run` calls, `rss_kb_of_pid`, `format`, and `start_server_for_dir`, and moved `SLICE_FAILURE` handling ahead of sampling. Audited all `scripts/*.sh` for the same pattern and guarded `bench.sh` (`trace_run`, `h4_run_workload`, `bench_h8`) so command failures and missing counters print `INCONCLUSIVE` (exit 3) instead of aborting early with exit 1. |
+| B2 | `soak.sh check` ignored `err_read`, skipped data validation on `segs_free`/`segs_pending`, missed RSS leaks across `#RESTART` and trailing `rss_kb=0`, omitted the initial gap check on `durable`, and coerced non-numeric `verify.txt` values to `0`. | Rewrote `soak.sh check` around one strict parser validating every required CSV column on every row (no `absent` allowed, canonical decimal integers in range, exact `u64` comparisons), strict `verify.txt` parsing (`ok == checked`, no duplicates or unknown keys, `verify_exit_code=0` required for run directories and strictly validated whenever present), per-stretch RSS growth checks across `#RESTART` (failing if the final post-restart stretch has no elapsed progression), initial-gap and ordering checks in both phases, consecutive/trailing `#RESTART` rejection, and `full_ssd` epoch checks including sample 1 of `durable`. |
+
+### SHOULD FIX
+
+| ID | Finding | Resolution |
+|---|---|---|
+| S1 | `execute_run_stoppable` truncated worker errors to the first 5 workers, hiding `wrong value` or `ErrCorrupt` on workers 5..63 behind connection-closed errors from `bench.sh h8`. | Deduplicated worker errors by normalized error signature (collapsing numbers) and kept the first occurrence of every distinct error kind so late integrity or status errors remain visible. |
+| S2 | `execute_run_stoppable` queried `STATS` before saving the record on warm-up failure and before reporting worker errors, leaving records stale or masking worker errors with `STATS` errors. | Skipped `stats_before` when warm-up failed or was interrupted, captured `stats_before` errors without returning before `rec.close()`/`rec.save_atomic()`, and reported worker and pre-run `STATS` errors before querying `stats_after`. |
+| S3 | `do_recorded_get` accepted an observed in-flight version without resolving `in_flight`, allowing a later rollback to the previous version to pass `verify`. | When `do_recorded_get` observes the `attempted` version of an in-flight key, it calls `resolve_in_flight(key_id, true)` so any subsequent rollback is caught. |
+| S4 | `bench.sh h2`/`h3` refused valid runs with `TRACE_SECONDS <= 19` (`replayed_s` is at most `TRACE_SECONDS - 1`), and `trace.rs` truncated `behind_s` to whole seconds at end-of-replay only. | `trace.rs` now tracks the peak floating-point lag (`behind_s: f64`, printed to 3 decimal places) across every flushed batch; `bench.sh` accounts for 1-second timestamp buckets (`(RUN_SPAN + 1) * 100 < TRACE_SECONDS * 95` with `RUN_SENT > 0`) and checks `behind_s` in floating point via `awk`. |
+
+### NOTE
+
+| ID | Finding | Resolution |
+|---|---|---|
+| N1 | `RecordTable` stored the `OPEN_AT` mark outside `hdr_crc`. | `header_crc` now covers both `[0..40]` and `[44..64]` (including `OPEN_AT`), written before computing the CRC. |
+| N2 | `h7_measure` used wall-clock `date +%s.%N` for server CPU saturation. | Switched `h7_measure` to `monotonic_ns` (`/proc/uptime`) and guarded zero elapsed time and empty server tick lists in `awk`. |
+| N3 | `fsync_floor.rs` used `hist.percentile` instead of `known_percentile`. | Switched `fsync_floor.rs` to `hist.known_percentile` and `report::format_us`, printing `INCONCLUSIVE` when a percentile exceeds 100 s. |
+| N4 | `h4_settle` failed at the exact deadline (`tries > limit` checked after `same == 3`), `h4_run_workload` did not check `err_read`/`err_corrupt` from phase 1 (fill), and `Zipf::sample` could return the last rank on a rounded singular endpoint at extreme `theta >= 10`. | `h4_settle` returns success as soon as `same >= 3` before checking `tries > limit` (and avoids float truncation in `limit`), `h4_run_workload` checks phase-1 `err_corrupt`/`err_read`, and `Zipf::sample` redraws when `h_integral_inverse` is non-finite or exceeds `n + 1`. |
