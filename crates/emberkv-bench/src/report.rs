@@ -285,6 +285,11 @@ mod tests {
     fn report_renders_open_loop_pacing_and_late_starts() {
         for pacing in ["spin", "sleep"] {
             let report = RunReport {
+                client_connections: 0,
+                resp_durable: false,
+                emberkv_stats_absent: false,
+                info_before: None,
+                info_after: None,
                 params: vec![("mode".into(), "open".into())],
                 ops: 100,
                 requests: 100,
