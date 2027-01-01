@@ -1,6 +1,6 @@
 # scenario: ckpt
 # seeds: 100
-# expect: INV-19
+# expect: INV-19, INV-12
 diff --git a/crates/emberkv-core/src/ckpt.rs b/crates/emberkv-core/src/ckpt.rs
 index cb20525..583bcba 100644
 --- a/crates/emberkv-core/src/ckpt.rs
