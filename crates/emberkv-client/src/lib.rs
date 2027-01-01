@@ -8,7 +8,6 @@
 //! each round before it reads their answers, so the shards work concurrently.
 
 use std::collections::hash_map::RandomState;
-use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -16,19 +15,28 @@ use std::thread;
 
 use emberkv_hash::{key_hash, KeyHash, KEY_MAX, VAL_MAX};
 use emberkv_proto::{
-    encode_request, parse_response, Hello, Opcode, Parsed, RequestFrame, ResponseFrame,
-    FRAME_REQ_MAX, FRAME_REQ_MIN, PROTO_VER,
+    parse_response, Hello, Opcode, Parsed, ResponseFrame, FRAME_REQ_MAX, FRAME_REQ_MIN,
+    FRAME_RESP_MIN, PROTO_VER,
 };
 
 pub use emberkv_hash::Class;
 pub use emberkv_proto::Status;
 
-/// Bytes read from a socket at a time.
-const READ_CHUNK: usize = 64 * 1024;
+/// Fixed read buffer size per connection (matches `emberkv-bench` RESP).
+const READ_BUF_SIZE: usize = 64 * 1024;
+
+/// Largest valid wire response frame: 4-byte length prefix + `FRAME_RESP_MIN`
+/// (8) + 65 536-byte max response payload (`docs/protocol.md` section 1).
+const RESP_FRAME_WIRE_MAX: usize = 4 + FRAME_RESP_MIN as usize + 65_536;
 
 /// Maximum bytes to try in a nonblocking write on the calling thread before
-/// handing the rest to a scoped writer.
-const DIRECT_WRITE_MAX: usize = 32 * 1024;
+/// handing the rest to a scoped writer. Sized at 2 MiB (same in `emberkv-bench`
+/// RESP) so pipelined batches up to depth 1024 with values up to 1 KiB
+/// (~1.35 MiB worst-case with 255-byte keys and RESP `PX` TTL) stay on the
+/// same single nonblocking write path in both protocols, falling back to the
+/// scoped writer only if the kernel socket buffer fills or the batch exceeds
+/// this bound.
+const DIRECT_WRITE_MAX: usize = 2 * 1024 * 1024;
 
 /// CONN_PENDING_MAX in docs/formats.md section 1.
 const PIPELINE_BATCH_MAX: usize = 1024;
@@ -51,19 +59,74 @@ fn invalid_input(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
 
-/// One connection to one shard. After an I/O or framing error the byte
-/// stream can no longer be trusted (a request may be half sent, an answer
-/// half read), so the connection refuses every later use.
-struct Conn {
+/// Encodes a request frame directly from slices into `out` without allocating
+/// an owned `RequestFrame` or copying `key` and `value` beforehand.
+fn encode_request_parts(
+    opcode: Opcode,
+    class: Class,
+    req_id: u32,
+    ttl_s: u32,
+    key: &[u8],
+    value: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let body_len = (FRAME_REQ_MIN as usize)
+        .saturating_add(key.len())
+        .saturating_add(value.len());
+    let frame_len = u32::try_from(body_len).unwrap_or(u32::MAX);
+    let key_len = u16::try_from(key.len()).unwrap_or(u16::MAX);
+    let wire_class = match opcode {
+        Opcode::Hello | Opcode::Stats => Class::Cache.code(),
+        Opcode::Get | Opcode::Put | Opcode::Delete => class.code(),
+    };
+    out.reserve(4usize.saturating_add(body_len));
+    out.extend_from_slice(&frame_len.to_le_bytes());
+    out.push(opcode as u8);
+    out.push(wire_class);
+    out.extend_from_slice(&key_len.to_le_bytes());
+    out.extend_from_slice(&req_id.to_le_bytes());
+    out.extend_from_slice(&ttl_s.to_le_bytes());
+    out.extend_from_slice(key);
+    out.extend_from_slice(value);
+}
+
+/// Metadata for one queued request in a [`Pipeline`], stored in a reused
+/// per-connection vector so pipelining does no per-request heap allocation.
+struct PipeItem {
+    pos: usize,
+    frame_start: usize,
+    received: bool,
+}
+
+/// Socket, read buffer, and protocol state of one shard connection, kept
+/// separate from the write and pipeline scratch buffers so pipeline rounds
+/// can borrow them disjointly.
+struct ConnIo {
     stream: TcpStream,
-    /// Bytes received and not yet cut into responses.
+    /// Fixed-length read buffer (initialized once to `READ_BUF_SIZE` on first
+    /// read); unread bytes occupy `rbuf[rpos..rlen]`.
     rbuf: Vec<u8>,
+    rpos: usize,
+    rlen: usize,
     /// The next unused ID, or zero once this connection's ID space is exhausted.
     next_req_id: u32,
     /// True after at least one request/batch has completed on this connection,
     /// enabling the idle-socket unsolicited-bytes check before the next send.
     idle_after_request: bool,
     broken: bool,
+}
+
+/// One connection to one shard. After an I/O or framing error the byte
+/// stream can no longer be trusted (a request may be half sent, an answer
+/// half read), so the connection refuses every later use.
+struct Conn {
+    io: ConnIo,
+    /// Reused wire write buffer for both single requests and pipelined batches.
+    wbuf: Vec<u8>,
+    /// Reused per-batch item metadata for pipelined rounds on this shard.
+    pipe_items: Vec<PipeItem>,
+    /// First `req_id` assigned to the active pipeline round on this shard.
+    round_base_id: u32,
 }
 
 type WriterSpawner =
@@ -87,16 +150,23 @@ fn spawn_pipeline_writer<'scope, 'env>(
     })
 }
 
-impl Conn {
-    fn new(stream: TcpStream) -> io::Result<Conn> {
+impl ConnIo {
+    fn new(stream: TcpStream) -> io::Result<ConnIo> {
         stream.set_nodelay(true)?;
-        Ok(Conn {
+        Ok(ConnIo {
             stream,
             rbuf: Vec::new(),
+            rpos: 0,
+            rlen: 0,
             next_req_id: 1,
             idle_after_request: false,
             broken: false,
         })
+    }
+
+    #[cfg(test)]
+    fn buffered_len(&self) -> usize {
+        self.rlen - self.rpos
     }
 
     /// Whether the ID space still holds `count` requests sent in groups,
@@ -123,7 +193,7 @@ impl Conn {
     /// Rejects any unsolicited bytes already buffered in `rbuf` or waiting in
     /// the socket receive buffer before a new request is sent (INV-22).
     fn ensure_idle(&mut self) -> io::Result<()> {
-        if !self.rbuf.is_empty() {
+        if self.rpos < self.rlen {
             return Err(invalid_data(
                 "unsolicited bytes buffered on idle connection",
             ));
@@ -157,7 +227,7 @@ impl Conn {
     /// enables idle peeking, and skips IDs so a frame guessing the next
     /// sequential ID cannot race the idle peek and match a later exchange.
     fn finish_exchange(&mut self) -> io::Result<()> {
-        if !self.rbuf.is_empty() {
+        if self.rpos < self.rlen {
             return Err(invalid_data(
                 "unsolicited trailing bytes left after response",
             ));
@@ -181,7 +251,7 @@ impl Conn {
 
     /// Runs `f` on a usable connection. Any error shuts down the socket and
     /// makes the connection unusable.
-    fn guarded<T>(&mut self, f: impl FnOnce(&mut Conn) -> io::Result<T>) -> io::Result<T> {
+    fn guarded<T>(&mut self, f: impl FnOnce(&mut ConnIo) -> io::Result<T>) -> io::Result<T> {
         if self.broken {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -198,59 +268,48 @@ impl Conn {
     /// Reads until one whole response is available and returns it.
     fn read_response(&mut self) -> io::Result<ResponseFrame> {
         loop {
-            match parse_response(&self.rbuf) {
+            match parse_response(&self.rbuf[self.rpos..self.rlen]) {
                 Parsed::Frame { frame, consumed } => {
-                    self.rbuf.drain(..consumed);
+                    self.rpos += consumed;
+                    if self.rpos == self.rlen {
+                        self.rpos = 0;
+                        self.rlen = 0;
+                    }
                     return Ok(frame);
                 }
                 Parsed::Fatal => return Err(invalid_data("malformed response frame")),
                 Parsed::NeedMore => {}
             }
-            let start = self.rbuf.len();
-            self.rbuf.resize(start + READ_CHUNK, 0);
-            let read = loop {
-                match self.stream.read(&mut self.rbuf[start..]) {
+            if self.rbuf.is_empty() {
+                self.rbuf.resize(READ_BUF_SIZE, 0);
+            }
+            if self.rpos > 0 {
+                let unread = self.rlen - self.rpos;
+                self.rbuf.copy_within(self.rpos..self.rlen, 0);
+                self.rpos = 0;
+                self.rlen = unread;
+            }
+            if self.rlen == self.rbuf.len() {
+                if self.rbuf.len() >= RESP_FRAME_WIRE_MAX {
+                    return Err(invalid_data("malformed response frame"));
+                }
+                self.rbuf.resize(RESP_FRAME_WIRE_MAX, 0);
+            }
+            let end = (self.rlen + READ_BUF_SIZE).min(self.rbuf.len());
+            let n = loop {
+                match self.stream.read(&mut self.rbuf[self.rlen..end]) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     other => break other,
                 }
-            };
-            let n = match read {
-                Ok(n) => n,
-                Err(e) => {
-                    self.rbuf.truncate(start);
-                    return Err(e);
-                }
-            };
-            self.rbuf.truncate(start + n);
+            }?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "server closed the connection",
                 ));
             }
+            self.rlen += n;
         }
-    }
-
-    /// Sends one request and waits for its answer.
-    fn call(&mut self, req: &RequestFrame) -> io::Result<Reply> {
-        self.guarded(|c| {
-            c.ensure_idle()?;
-            let mut out = Vec::new();
-            encode_request(req, &mut out);
-            c.stream.write_all(&out)?;
-            let resp = c.read_response()?;
-            if resp.req_id != req.req_id {
-                return Err(invalid_data(format!(
-                    "response for request {} while waiting for {}",
-                    resp.req_id, req.req_id
-                )));
-            }
-            c.finish_exchange()?;
-            Ok(Reply {
-                status: resp.status,
-                payload: resp.payload,
-            })
-        })
     }
 
     /// Starts writing one group without waiting for space in the socket's
@@ -289,44 +348,115 @@ impl Conn {
     /// Matches every reply to its batch position and reports it as it arrives.
     fn read_group(
         &mut self,
-        waiting: &mut BTreeMap<u32, usize>,
-        replies: &mut [Option<Reply>],
+        base_id: u32,
+        group: &mut [PipeItem],
+        replies: &mut [Reply],
         on_reply: &mut impl FnMut(usize),
     ) -> io::Result<()> {
-        while !waiting.is_empty() {
+        let mut remaining = group.len();
+        while remaining > 0 {
             let resp = self.read_response()?;
-            let Some(pos) = waiting.remove(&resp.req_id) else {
+            let Some(offset) = resp
+                .req_id
+                .checked_sub(base_id)
+                .and_then(|d| usize::try_from(d).ok())
+                .filter(|&d| d < group.len())
+            else {
                 return Err(invalid_data(format!(
                     "unexpected response id {}",
                     resp.req_id
                 )));
             };
-            replies[pos] = Some(Reply {
+            let item = &mut group[offset];
+            if item.received {
+                return Err(invalid_data(format!(
+                    "unexpected response id {}",
+                    resp.req_id
+                )));
+            }
+            item.received = true;
+            let pos = item.pos;
+            replies[pos] = Reply {
                 status: resp.status,
                 payload: resp.payload,
-            });
+            };
+            remaining -= 1;
             on_reply(pos);
         }
         self.finish_exchange()
     }
 }
 
+impl Conn {
+    fn new(stream: TcpStream) -> io::Result<Conn> {
+        Ok(Conn {
+            io: ConnIo::new(stream)?,
+            wbuf: Vec::new(),
+            pipe_items: Vec::new(),
+            round_base_id: 0,
+        })
+    }
+
+    /// Encodes one request directly into the reused write buffer, sends it,
+    /// and waits for its answer.
+    fn call_parts(
+        &mut self,
+        opcode: Opcode,
+        class: Class,
+        req_id: u32,
+        ttl_s: u32,
+        key: &[u8],
+        value: &[u8],
+    ) -> io::Result<Reply> {
+        self.wbuf.clear();
+        encode_request_parts(opcode, class, req_id, ttl_s, key, value, &mut self.wbuf);
+        let out = &self.wbuf;
+        let res = self.io.guarded(|io| {
+            io.ensure_idle()?;
+            io.stream.write_all(out)?;
+            let resp = io.read_response()?;
+            if resp.req_id != req_id {
+                return Err(invalid_data(format!(
+                    "response for request {} while waiting for {}",
+                    resp.req_id, req_id
+                )));
+            }
+            io.finish_exchange()?;
+            Ok(Reply {
+                status: resp.status,
+                payload: resp.payload,
+            })
+        });
+        self.wbuf.clear();
+        res
+    }
+
+    #[cfg(test)]
+    fn start_group<'scope, 'env>(
+        &mut self,
+        scope: &'scope thread::Scope<'scope, 'env>,
+        out: &'env [u8],
+        spawn_writer: WriterSpawner,
+    ) -> io::Result<Option<thread::ScopedJoinHandle<'scope, io::Result<()>>>> {
+        self.io.start_group(scope, out, spawn_writer)
+    }
+}
+
 struct InFlightGroup<'a, 'scope> {
-    conn: &'a mut Conn,
-    waiting: &'a mut BTreeMap<u32, usize>,
+    io: &'a mut ConnIo,
+    base_id: u32,
+    group: &'a mut [PipeItem],
     writer: Option<thread::ScopedJoinHandle<'scope, io::Result<()>>>,
     complete: bool,
 }
 
 impl InFlightGroup<'_, '_> {
-    fn drain(
-        mut self,
-        replies: &mut [Option<Reply>],
-        on_reply: &mut impl FnMut(usize),
-    ) -> io::Result<()> {
+    fn drain(mut self, replies: &mut [Reply], on_reply: &mut impl FnMut(usize)) -> io::Result<()> {
+        let base_id = self.base_id;
+        let group = &mut *self.group;
         let read = self
-            .conn
-            .guarded(|conn| conn.read_group(self.waiting, replies, on_reply));
+            .io
+            .guarded(|io| io.read_group(base_id, group, replies, on_reply));
         let write = match self.writer.take() {
             Some(writer) => writer
                 .join()
@@ -344,7 +474,7 @@ impl Drop for InFlightGroup<'_, '_> {
     fn drop(&mut self) {
         // If a callback unwinds, close before the scope joins blocked writers.
         if !self.complete {
-            self.conn.break_connection();
+            self.io.break_connection();
         }
     }
 }
@@ -359,8 +489,8 @@ fn request_ids_exhausted() -> io::Error {
 /// Sends `HELLO` on `conn` and validates status, payload shape, reserved
 /// bytes, `PROTO_VER`, `KEY_MAX`, and `VAL_MAX`.
 fn handshake(conn: &mut Conn) -> io::Result<Hello> {
-    let id = conn.take_req_id()?;
-    let reply = conn.call(&request(Opcode::Hello, Class::Cache, id, 0, &[], &[]))?;
+    let id = conn.io.take_req_id()?;
+    let reply = conn.call_parts(Opcode::Hello, Class::Cache, id, 0, &[], &[])?;
     if reply.status != Status::Ok {
         return Err(io::Error::other(format!(
             "HELLO answered {:?}",
@@ -400,28 +530,12 @@ fn fits_frame(key: &[u8], value: &[u8]) -> bool {
     body <= FRAME_REQ_MAX as usize
 }
 
-fn request(
-    opcode: Opcode,
-    class: Class,
-    req_id: u32,
-    ttl_s: u32,
-    key: &[u8],
-    value: &[u8],
-) -> RequestFrame {
-    RequestFrame {
-        opcode,
-        class,
-        req_id,
-        ttl_s,
-        key: key.to_vec(),
-        value: value.to_vec(),
-    }
-}
-
 /// A synchronous connection set to a store.
 pub struct Client {
     hash_seed: u64,
     nshards: u16,
+    /// Shard handled by the most recent single keyed command (`get`, `put`, `delete`).
+    last_shard: u16,
     /// One connection per shard, indexed by shard id.
     conns: Vec<Conn>,
 }
@@ -481,6 +595,7 @@ impl Client {
         Ok(Client {
             hash_seed: hello.hash_seed,
             nshards: hello.nshards,
+            last_shard: 0,
             conns,
         })
     }
@@ -493,8 +608,18 @@ impl Client {
     /// The shard id (`0..nshards`) that owns `key` of `class`, computed with
     /// `KeyHash::shard` of `emberkv-hash`.
     pub fn shard_for(&self, class: Class, key: &[u8]) -> u16 {
+        if self.nshards == 1 {
+            return 0;
+        }
         let h = KeyHash(key_hash(self.hash_seed, class.code(), key));
         h.shard(self.nshards)
+    }
+
+    /// The shard that handled the most recent single keyed command (`get`,
+    /// `put`, `delete`), allowing callers to account per-shard stats without
+    /// hashing the key a second time.
+    pub fn last_shard(&self) -> u16 {
+        self.last_shard
     }
 
     /// The shard that owns `key` of `class`.
@@ -515,9 +640,10 @@ impl Client {
             return Err(invalid_input("request is larger than one frame"));
         }
         let shard = self.shard_of(class, key);
+        self.last_shard = shard as u16;
         let conn = &mut self.conns[shard];
-        let id = conn.take_req_id()?;
-        conn.call(&request(opcode, class, id, ttl_s, key, value))
+        let id = conn.io.take_req_id()?;
+        conn.call_parts(opcode, class, id, ttl_s, key, value)
     }
 
     /// `Ok(Ok(Some(value)))` for `OK`, `Ok(Ok(None))` for `NOT_FOUND`,
@@ -559,8 +685,8 @@ impl Client {
             )));
         }
         let conn = &mut self.conns[usize::from(shard)];
-        let id = conn.take_req_id()?;
-        let reply = conn.call(&request(Opcode::Stats, Class::Cache, id, 0, &[], &[]))?;
+        let id = conn.io.take_req_id()?;
+        let reply = conn.call_parts(Opcode::Stats, Class::Cache, id, 0, &[], &[])?;
         if reply.status != Status::Ok {
             return Err(io::Error::other(format!(
                 "STATS answered {:?}",
@@ -570,11 +696,17 @@ impl Client {
         String::from_utf8(reply.payload).map_err(|_| invalid_data("STATS payload is not UTF-8"))
     }
 
-    /// Starts a batch of requests that `finish` sends together.
+    /// Starts a batch of requests that `finish` sends together, reusing each
+    /// shard connection's write buffer.
     pub fn pipeline(&mut self) -> Pipeline<'_> {
+        for conn in &mut self.conns {
+            conn.wbuf.clear();
+            conn.pipe_items.clear();
+        }
         Pipeline {
             client: self,
-            queued: Vec::new(),
+            count: 0,
+            last_shard: 0,
             oversized: false,
         }
     }
@@ -588,32 +720,51 @@ fn ok_or_status(status: Status) -> Result<(), Status> {
     }
 }
 
-/// A request waiting in a [`Pipeline`].
-struct Queued {
-    shard: usize,
-    /// The request; `req_id` is taken when its group is sent. `None` if it
-    /// does not fit one frame.
-    frame: Option<RequestFrame>,
-}
-
 /// A batch of requests sent in groups of at most `CONN_PENDING_MAX` (1024)
 /// per connection, draining each group before sending the next
 /// (`docs/protocol.md` section 5 rule 4).
 pub struct Pipeline<'a> {
     client: &'a mut Client,
-    queued: Vec<Queued>,
+    count: usize,
+    last_shard: u16,
     /// A request did not fit one frame; `finish` then fails without sending.
     oversized: bool,
 }
 
+impl Drop for Pipeline<'_> {
+    fn drop(&mut self) {
+        for conn in &mut self.client.conns {
+            conn.wbuf.clear();
+            conn.pipe_items.clear();
+        }
+    }
+}
+
 impl Pipeline<'_> {
     fn add(&mut self, opcode: Opcode, class: Class, key: &[u8], value: &[u8], ttl_s: u32) -> usize {
-        let position = self.queued.len();
+        let pos = self.count;
+        self.count += 1;
         let shard = self.client.shard_of(class, key);
-        let frame = fits_frame(key, value).then(|| request(opcode, class, 0, ttl_s, key, value));
-        self.oversized |= frame.is_none();
-        self.queued.push(Queued { shard, frame });
-        position
+        self.last_shard = shard as u16;
+        if self.oversized || !fits_frame(key, value) {
+            self.oversized = true;
+            return pos;
+        }
+        let conn = &mut self.client.conns[shard];
+        let frame_start = conn.wbuf.len();
+        // Placeholder req_id (0) is patched in place once preflight checks pass.
+        encode_request_parts(opcode, class, 0, ttl_s, key, value, &mut conn.wbuf);
+        conn.pipe_items.push(PipeItem {
+            pos,
+            frame_start,
+            received: false,
+        });
+        pos
+    }
+
+    /// The shard that owns the request most recently added to this pipeline.
+    pub fn last_shard(&self) -> u16 {
+        self.last_shard
     }
 
     /// Queues a GET; returns its position in the batch.
@@ -649,68 +800,87 @@ impl Pipeline<'_> {
     }
 
     /// [`Pipeline::finish`] that calls `on_reply` with the position of each
-    /// request as soon as its reply has been read. Within each round, replies
-    /// are read in shard order. The callback also sees replies drained from
-    /// healthy connections in a round that fails.
+    /// request as soon as its reply has been read.
+    ///
+    /// Within each round, sockets are drained sequentially in shard order
+    /// (`0..nshards`) because `emberkv-client` uses blocking `std::net` sockets
+    /// with no `unsafe` or polling dependency. On a single-shard store there is
+    /// no cross-shard waiting. On a multi-shard store, if a lower-numbered
+    /// shard stalls, replies that are already ready on a higher-numbered shard
+    /// are read and passed to `on_reply` only after the lower-numbered shard
+    /// finishes draining, so timestamps recorded in `on_reply` include that
+    /// client-side shard-order waiting. The callback also sees replies drained
+    /// from healthy connections in a round that fails.
     pub fn finish_with(self, mut on_reply: impl FnMut(usize)) -> io::Result<Vec<Reply>> {
         if self.oversized {
             return Err(invalid_input("a request is larger than one frame"));
         }
-        let Pipeline {
-            client, mut queued, ..
-        } = self;
-        if queued.is_empty() {
+        let total = self.count;
+        if total == 0 {
             return Ok(Vec::new());
         }
-        let mut batches: Vec<Vec<usize>> = vec![Vec::new(); client.conns.len()];
-        for (pos, q) in queued.iter().enumerate() {
-            batches[q.shard].push(pos);
-        }
-        for (conn, batch) in client.conns.iter().zip(&batches) {
-            if !batch.is_empty() && !conn.has_ids_for(batch.len()) {
+        let conns = &mut self.client.conns;
+        for conn in conns.iter() {
+            if !conn.pipe_items.is_empty() && !conn.io.has_ids_for(conn.pipe_items.len()) {
                 return Err(request_ids_exhausted());
             }
         }
-        let rounds = batches
+        let rounds = conns
             .iter()
-            .map(|batch| batch.len().div_ceil(PIPELINE_BATCH_MAX))
+            .map(|conn| conn.pipe_items.len().div_ceil(PIPELINE_BATCH_MAX))
             .max()
             .unwrap_or(0);
-        let mut replies: Vec<Option<Reply>> = vec![None; queued.len()];
+        let mut replies = vec![
+            Reply {
+                status: Status::Ok,
+                payload: Vec::new(),
+            };
+            total
+        ];
         for round in 0..rounds {
             let start = round * PIPELINE_BATCH_MAX;
-            let end = start + PIPELINE_BATCH_MAX;
-            let mut groups = Vec::with_capacity(batches.len());
-            for (conn, batch) in client.conns.iter_mut().zip(&batches) {
-                let mut out = Vec::new();
-                let mut waiting = BTreeMap::new();
-                if start < batch.len() {
-                    conn.guarded(Conn::ensure_idle)?;
-                    for &pos in &batch[start..end.min(batch.len())] {
-                        let Some(frame) = queued[pos].frame.as_mut() else {
-                            return Err(invalid_input("a request is larger than one frame"));
-                        };
-                        frame.req_id = conn.take_req_id()?;
-                        encode_request(frame, &mut out);
-                        if waiting.insert(frame.req_id, pos).is_some() {
-                            return Err(invalid_input("batch reuses a request id"));
-                        }
+            let end_limit = start + PIPELINE_BATCH_MAX;
+            for conn in conns.iter_mut() {
+                if start < conn.pipe_items.len() {
+                    conn.io.guarded(ConnIo::ensure_idle)?;
+                }
+            }
+            for conn in conns.iter_mut() {
+                if start < conn.pipe_items.len() {
+                    let end = end_limit.min(conn.pipe_items.len());
+                    conn.round_base_id = conn.io.next_req_id;
+                    for item in &mut conn.pipe_items[start..end] {
+                        let id = conn.io.take_req_id()?;
+                        item.received = false;
+                        let off = item.frame_start + 8;
+                        conn.wbuf[off..off + 4].copy_from_slice(&id.to_le_bytes());
                     }
                 }
-                groups.push((out, waiting));
             }
 
             thread::scope(|scope| {
-                let mut in_flight = Vec::new();
+                let mut in_flight = Vec::with_capacity(conns.len());
                 let mut failed = None;
-                for (conn, (out, waiting)) in client.conns.iter_mut().zip(&mut groups) {
-                    if waiting.is_empty() {
+                for conn in conns.iter_mut() {
+                    if start >= conn.pipe_items.len() {
                         continue;
                     }
-                    match conn.start_group(scope, out, spawn_pipeline_writer) {
+                    let end = end_limit.min(conn.pipe_items.len());
+                    let byte_start = conn.pipe_items[start].frame_start;
+                    let byte_end = if end < conn.pipe_items.len() {
+                        conn.pipe_items[end].frame_start
+                    } else {
+                        conn.wbuf.len()
+                    };
+                    let out = &conn.wbuf[byte_start..byte_end];
+                    let group = &mut conn.pipe_items[start..end];
+                    let base_id = conn.round_base_id;
+                    let io = &mut conn.io;
+                    match io.start_group(scope, out, spawn_pipeline_writer) {
                         Ok(writer) => in_flight.push(InFlightGroup {
-                            conn,
-                            waiting,
+                            io,
+                            base_id,
+                            group,
                             writer,
                             complete: false,
                         }),
@@ -729,10 +899,7 @@ impl Pipeline<'_> {
                 failed.map_or(Ok(()), Err)
             })?;
         }
-        replies
-            .into_iter()
-            .map(|r| r.ok_or_else(|| invalid_data("a request got no answer")))
-            .collect()
+        Ok(replies)
     }
 }
 
@@ -743,7 +910,7 @@ mod test_ports;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use emberkv_proto::{encode_response, parse_request};
+    use emberkv_proto::{encode_response, parse_request, RequestFrame};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -1108,6 +1275,7 @@ mod tests {
         let client = Client {
             hash_seed: 0,
             nshards: 1,
+            last_shard: 0,
             conns: vec![Conn::new(stream).unwrap()],
         };
         (client, peer)
@@ -1131,9 +1299,9 @@ mod tests {
         let (mut client, mut first_peer) = review_pair();
         let (mut second, second_peer) = review_pair();
         let mut conn = second.conns.pop().unwrap();
-        conn.idle_after_request = true;
+        conn.io.idle_after_request = true;
         second_peer.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(conn.stream.peek(&mut [0]).unwrap(), 0);
+        assert_eq!(conn.io.stream.peek(&mut [0]).unwrap(), 0);
         client.conns.push(conn);
         client.nshards = 2;
 
@@ -1166,7 +1334,7 @@ mod tests {
     #[test]
     fn request_ids_do_not_wrap_on_the_same_connection() {
         let (mut client, mut peer) = review_pair();
-        client.conns[0].next_req_id = u32::MAX - 1;
+        client.conns[0].io.next_req_id = u32::MAX - 1;
         peer.write_all(&[review_reply(u32::MAX - 1), review_reply(u32::MAX)].concat())
             .unwrap();
         let mut batch = client.pipeline();
@@ -1197,6 +1365,7 @@ mod tests {
         const LIMIT: u32 = 1024;
         let (mut client, mut peer) = review_pair();
         client.conns[0]
+            .io
             .stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -1255,16 +1424,16 @@ mod tests {
             .collect();
         let timeout = Duration::from_secs(15);
         for conn in &client.conns {
-            conn.stream.set_read_timeout(Some(timeout)).unwrap();
+            conn.io.stream.set_read_timeout(Some(timeout)).unwrap();
         }
         // Each first group exceeds DIRECT_WRITE_MAX. Both peers withhold every
         // reply until both groups have arrived in full.
-        let value = [0u8; 128];
+        let value = [0u8; 2048];
         let (tx0, rx0) = mpsc::channel();
         let (tx1, rx1) = mpsc::channel();
         let workers = [(peer0, tx0, rx1), (peer1, tx1, rx0)].map(|(mut peer, sent, other)| {
             peer.set_read_timeout(Some(timeout)).unwrap();
-            let mut frame = [0; 17 + 128];
+            let mut frame = [0; 17 + 2048];
             thread::spawn(move || {
                 let mut replies = Vec::new();
                 for id in 1..=PIPELINE_BATCH_MAX as u32 {
@@ -1348,7 +1517,7 @@ mod tests {
         let mut batch = client.pipeline();
         batch.get(Class::Cache, b"first");
         let first = batch.finish();
-        let buffered = client.conns[0].rbuf.len();
+        let buffered = client.conns[0].io.buffered_len();
         let second = client.get(Class::Cache, b"second");
         drop(client);
         worker.join().unwrap();
@@ -1430,7 +1599,7 @@ mod tests {
     fn unsolicited_frame_after_batch_end_errors_and_poisons() {
         // Case 1: frame arrives while idle between two single calls.
         let (mut c, mut peer) = review_pair();
-        let req_id = c.conns[0].next_req_id;
+        let req_id = c.conns[0].io.next_req_id;
         peer.write_all(&review_reply(req_id)).unwrap();
         assert_eq!(
             c.get(Class::Cache, b"first").unwrap(),
@@ -1448,18 +1617,18 @@ mod tests {
 
         // Case 2: even if a frame races past the idle peek, next_req_id moved off the guess.
         let (mut c, mut peer) = review_pair();
-        let req_id = c.conns[0].next_req_id;
+        let req_id = c.conns[0].io.next_req_id;
         peer.write_all(&review_reply(req_id)).unwrap();
         assert_eq!(
             c.get(Class::Cache, b"first").unwrap(),
             Ok(Some(b"first".to_vec()))
         );
-        assert_ne!(c.conns[0].next_req_id, req_id);
-        assert_ne!(c.conns[0].next_req_id, req_id.wrapping_add(1));
+        assert_ne!(c.conns[0].io.next_req_id, req_id);
+        assert_ne!(c.conns[0].io.next_req_id, req_id.wrapping_add(1));
 
         // Case 3: trailing bytes already in rbuf at end of a single call poison the connection.
         let (mut c, mut peer) = review_pair();
-        let req_id = c.conns[0].next_req_id;
+        let req_id = c.conns[0].io.next_req_id;
         peer.write_all(&[review_reply(req_id), review_reply(req_id + 1)].concat())
             .unwrap();
         assert_eq!(
@@ -1473,10 +1642,10 @@ mod tests {
 
         // Case 4: unsolicited frame waiting before a pipeline batch fails upfront without writing.
         let (mut c, mut peer) = review_pair();
-        let req_id = c.conns[0].next_req_id;
+        let req_id = c.conns[0].io.next_req_id;
         peer.write_all(&review_reply(req_id)).unwrap();
         assert!(c.get(Class::Cache, b"first").is_ok());
-        peer.write_all(&review_reply(c.conns[0].next_req_id))
+        peer.write_all(&review_reply(c.conns[0].io.next_req_id))
             .unwrap();
         let mut p = c.pipeline();
         p.get(Class::Cache, b"second");
@@ -1524,5 +1693,112 @@ mod tests {
                 assert_eq!(c.shard_for(class, k), want);
             }
         }
+    }
+
+    #[test]
+    fn pipeline_reads_coalesced_and_split_response_frames() {
+        use std::time::Duration;
+
+        let (mut c, mut peer) = review_pair();
+        c.conns[0]
+            .io
+            .stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let worker = thread::spawn(move || {
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 256];
+            let mut reqs = Vec::new();
+            while reqs.len() < 3 {
+                let n = peer.read(&mut chunk).expect("read reqs");
+                assert!(n > 0);
+                req_buf.extend_from_slice(&chunk[..n]);
+                while let Parsed::Frame { frame, consumed } = parse_request(&req_buf) {
+                    req_buf.drain(..consumed);
+                    reqs.push(frame.expect("valid req"));
+                }
+            }
+            let mut f0 = Vec::new();
+            let mut f1 = Vec::new();
+            let mut f2 = Vec::new();
+            encode_response(
+                &ResponseFrame {
+                    status: Status::Ok,
+                    req_id: reqs[0].req_id,
+                    payload: b"alpha".to_vec(),
+                },
+                &mut f0,
+            );
+            encode_response(
+                &ResponseFrame {
+                    status: Status::Ok,
+                    req_id: reqs[1].req_id,
+                    payload: b"bravo-split".to_vec(),
+                },
+                &mut f1,
+            );
+            encode_response(
+                &ResponseFrame {
+                    status: Status::Ok,
+                    req_id: reqs[2].req_id,
+                    payload: b"charlie-tail".to_vec(),
+                },
+                &mut f2,
+            );
+
+            // Send frame 0 whole + half of frame 1, then rest of frame 1 + half
+            // of frame 2, then rest of frame 2.
+            let mid1 = f1.len() / 2;
+            let mid2 = f2.len() / 2;
+            let mut part1 = f0;
+            part1.extend_from_slice(&f1[..mid1]);
+            peer.write_all(&part1).expect("write part1");
+            thread::sleep(Duration::from_millis(10));
+
+            let mut part2 = f1[mid1..].to_vec();
+            part2.extend_from_slice(&f2[..mid2]);
+            peer.write_all(&part2).expect("write part2");
+            thread::sleep(Duration::from_millis(10));
+
+            peer.write_all(&f2[mid2..]).expect("write part3");
+
+            // Follow-up single GET confirms the reused read buffer stays clean.
+            let mut next = Vec::new();
+            let req = loop {
+                let n = peer.read(&mut chunk).expect("read followup");
+                assert!(n > 0);
+                next.extend_from_slice(&chunk[..n]);
+                if let Parsed::Frame { frame, .. } = parse_request(&next) {
+                    break frame.expect("valid followup");
+                }
+            };
+            let mut out = Vec::new();
+            encode_response(
+                &ResponseFrame {
+                    status: Status::Ok,
+                    req_id: req.req_id,
+                    payload: b"after".to_vec(),
+                },
+                &mut out,
+            );
+            peer.write_all(&out).expect("write followup");
+        });
+
+        let mut p = c.pipeline();
+        p.get(Class::Cache, b"k0");
+        p.get(Class::Cache, b"k1");
+        p.get(Class::Cache, b"k2");
+        let replies = p.finish().expect("split pipeline");
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0].payload, b"alpha");
+        assert_eq!(replies[1].payload, b"bravo-split");
+        assert_eq!(replies[2].payload, b"charlie-tail");
+        assert_eq!(c.conns[0].io.buffered_len(), 0);
+        assert_eq!(
+            c.get(Class::Cache, b"k3").expect("followup"),
+            Ok(Some(b"after".to_vec()))
+        );
+        worker.join().expect("worker");
     }
 }

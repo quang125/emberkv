@@ -503,6 +503,15 @@ MEASURE_CMD="set -o pipefail; rc=0; \
 
 ## Points where the workload is not equivalent
 
+- **TTL granularity:** emberkv expires on whole wall-clock seconds
+  (`expire_at = wall_s + ttl_s`), so an entry lives between `ttl - 1` and `ttl`
+  seconds, half a second less on average. `emberkv-bench --proto resp` sends
+  `PX <ms>` and keeps the full TTL. With TTLs of a few seconds emberkv misses
+  more often; use TTLs of at least 60 s (under 1% difference) for comparisons.
+- **Hit ratio:** every `mix` and `ycsb` run prints `hit_ratio=` (GET hits over
+  GETs, both protocols). A miss is cheaper than a hit, so compare throughput
+  only between runs with similar ratios and report both.
+
 1. **RAM-only vs RAM+SSD hybrid:** Valkey holds all data in RAM and evicts
    records when `maxmemory` is reached; emberkv spills read-again cache keys
    to SSD and persists durable keys on SSD. Valkey cannot run 10x-RAM durable

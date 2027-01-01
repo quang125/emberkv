@@ -32,6 +32,9 @@ pub fn collect_tcp_stats(client: &mut Client) -> Result<StatsSnapshot, String> {
 #[derive(Debug, Clone)]
 pub struct RunReport {
     pub params: Vec<(String, String)>,
+    /// Workload TCP sockets actually opened (`conns * nshards` for Ember TCP,
+    /// `conns` for RESP TCP, `0` for embedded).
+    pub client_connections: usize,
     pub ops: u64,
     pub requests: u64,
     pub elapsed_s: f64,
@@ -64,6 +67,10 @@ pub struct RunReport {
     pub shutdown_device_bytes_written: Option<u64>,
     pub stats_before: StatsSnapshot,
     pub stats_after: StatsSnapshot,
+    pub resp_durable: bool,
+    pub emberkv_stats_absent: bool,
+    pub info_before: Option<String>,
+    pub info_after: Option<String>,
 }
 
 /// A latency in microseconds; `INCONCLUSIVE` when it is not finite, which
@@ -93,6 +100,7 @@ impl RunReport {
         for (k, v) in &self.params {
             let _ = writeln!(s, "{k}={v}");
         }
+        let _ = writeln!(s, "client_connections={}", self.client_connections);
         let _ = writeln!(s, "[result]");
         let _ = writeln!(s, "ops={}", self.ops);
         let _ = writeln!(s, "requests={}", self.requests);
@@ -110,6 +118,14 @@ impl RunReport {
         if let Some(late) = self.late_starts {
             let _ = writeln!(s, "late_starts={late}");
         }
+        let _ = writeln!(
+            s,
+            "hit_ratio={}",
+            format_hit_rate(
+                self.hit_cache + self.hit_durable,
+                self.miss_cache + self.miss_durable
+            )
+        );
         let _ = writeln!(s, "hit_cache={}", self.hit_cache);
         let _ = writeln!(s, "miss_cache={}", self.miss_cache);
         let _ = writeln!(
@@ -124,6 +140,12 @@ impl RunReport {
             "hit_rate_durable={}",
             format_hit_rate(self.hit_durable, self.miss_durable)
         );
+        if self.resp_durable {
+            let _ = writeln!(s, "resp_class=durable durability=server_config");
+        }
+        if self.emberkv_stats_absent {
+            let _ = writeln!(s, "emberkv_stats=absent");
+        }
         if let Some(b) = self.measure_ssd_bytes_written {
             let _ = writeln!(s, "measure_ssd_bytes_written={b}");
         }
@@ -176,6 +198,20 @@ impl RunReport {
                 s.push('\n');
             }
         }
+        if let Some(text) = &self.info_before {
+            let _ = writeln!(s, "[info_before]");
+            s.push_str(text);
+            if !text.ends_with('\n') {
+                s.push('\n');
+            }
+        }
+        if let Some(text) = &self.info_after {
+            let _ = writeln!(s, "[info_after]");
+            s.push_str(text);
+            if !text.ends_with('\n') {
+                s.push('\n');
+            }
+        }
         s
     }
 
@@ -197,6 +233,7 @@ mod tests {
                 ("workload".into(), "A".into()),
                 ("keys".into(), "1000".into()),
             ],
+            client_connections: 4,
             ops: 500,
             requests: 500,
             elapsed_s: 0.5,
@@ -224,10 +261,16 @@ mod tests {
             shutdown_device_bytes_written: None,
             stats_before: vec![(0, "get_cache=1\nput_cache=2\n".into())],
             stats_after: vec![(0, "get_cache=251\nput_cache=252\n".into())],
+            resp_durable: false,
+            emberkv_stats_absent: false,
+            info_before: None,
+            info_after: None,
         };
         let text = report.render();
-        assert!(text.contains("[params]\ncommand=ycsb\nworkload=A\nkeys=1000\n"));
-        assert!(text.contains("[result]\nops=500\nrequests=500\nelapsed_s=0.500000\nops_per_s=1000\np50_us=12.3\np99_us=45.6\np999_us=78.9\nerr_full=7\nerr_corrupt=0\nlatency_over_100s=0\n"));
+        assert!(
+            text.contains("[params]\ncommand=ycsb\nworkload=A\nkeys=1000\nclient_connections=4\n")
+        );
+        assert!(text.contains("[result]\nops=500\nrequests=500\nelapsed_s=0.500000\nops_per_s=1000\np50_us=12.3\np99_us=45.6\np999_us=78.9\nerr_full=7\nerr_corrupt=0\nlatency_over_100s=0\nhit_ratio=0.7500\n"));
         assert!(text.contains(
             "hit_cache=150\nmiss_cache=50\nhit_rate_cache=0.7500\nhit_durable=0\nmiss_durable=0\nhit_rate_durable=na\n"
         ));
