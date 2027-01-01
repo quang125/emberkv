@@ -26,3 +26,16 @@ often each point was reached and crashed at.
 In `cleaner` and `all` the runner also asks for INV-24 after every step: the state it
 forbids lasts only while a lock is held, and the planted bug `T-7.5-g` was otherwise
 seen only later, as a lost write (INV-1).
+
+## Results after the fixes (commit be62b8f)
+
+- `scripts/check.sh`: `CHECK OK`.
+- `scripts/mutants.sh T-7.5`: `MUTANTS OK 7/7` (a, c, d, e by INV-12, b by INV-11, f by INV-18,
+  g by INV-24).
+- `cleaner`, 1000 seeds, 4 jobs, 7151 s: `PASS 1000`. Segments swept 134799, returned 127866,
+  durable puts `ERR_FULL` 0, `rec_live` forced 22148, crashes aimed 2778 (missed 2408).
+  Reached/crashed: read-in-flight 103678/193, read-done 24495/82, copying 38137/91,
+  copy-write 77131/170, copy-unsynced 59845/98, copy-sync 12587/35, sweep-end 109097/211,
+  swept-before-ckpt 13808/360, ckpt-with-pending 12637/95.
+- `all`, 1000 seeds: stopped early, no result; it did not pass.
+- `ckpt`, `durable-basic`, `cold-read`, `cache-ssd` (300 seeds each): not run.
