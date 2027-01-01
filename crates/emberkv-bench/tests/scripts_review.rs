@@ -36,10 +36,14 @@ impl Scratch {
 
     /// `bash scripts/<name> <args>` with the stand-ins and `env`.
     fn command(&self, name: &str, args: &[&str], env: &[(&str, &str)]) -> Command {
+        let mut c = self.fake_bash(env);
+        c.arg(script(name)).args(args);
+        c
+    }
+
+    fn fake_bash(&self, env: &[(&str, &str)]) -> Command {
         let mut c = Command::new("bash");
-        c.arg(script(name))
-            .args(args)
-            .env("BENCH_BIN_DIR", crate_dir().join("tests/fakes"))
+        c.env("BENCH_BIN_DIR", crate_dir().join("tests/fakes"))
             .env("FAKE_DIR", &self.0)
             .envs(env.iter().copied());
         c
@@ -419,28 +423,12 @@ fn extra_audit_server_shutdown_and_missing_fields_across_bench_scripts() {
 
     // h7: missing p99_us or err_read in stats must fail.
     let s = Scratch::new("h7-missing-p99");
-    let (code, out) = s.run(
-        "bench.sh",
-        &["h7"],
-        &[
-            ("H7_DIR", s.0.to_str().expect("utf8")),
-            ("H7_WARMUP_SECONDS", "0"),
-            ("FAKE_MIX_DROP", "p99_us"),
-        ],
-    );
+    let (code, out) = h7(&s, &[("FAKE_MIX_DROP", "p99_us")]);
     assert_ne!(code, Some(0), "h7 missing p99_us: {out}");
     assert!(!out.contains("H7_BATCHED_RATIO="), "{out}");
 
     let s = Scratch::new("h7-err-read");
-    let (code, out) = s.run(
-        "bench.sh",
-        &["h7"],
-        &[
-            ("H7_DIR", s.0.to_str().expect("utf8")),
-            ("H7_WARMUP_SECONDS", "0"),
-            ("FAKE_ERR_READ", "1"),
-        ],
-    );
+    let (code, out) = h7(&s, &[("FAKE_ERR_READ", "1")]);
     assert_eq!(code, Some(3), "h7 err_read: {out}");
     assert!(out.contains("H7=INCONCLUSIVE"), "{out}");
     assert!(!out.contains("H7_BATCHED_RATIO="), "{out}");
@@ -640,6 +628,34 @@ fn h8_rounds_without_load_writes_or_replay_are_inconclusive() {
 
 // ----- bench.sh h7, h2/h3, cold -----
 
+fn h7(s: &Scratch, env: &[(&str, &str)]) -> (Option<i32>, String) {
+    // The fake server and generator need a valid topology, irrespective of the
+    // host's CPU affinity. Keep the real workload and verification paths.
+    text(
+        s.fake_bash(env)
+            .env("H7_DIR", &s.0)
+            .env("H7_WARMUP_SECONDS", "0")
+            .args([
+                "-c",
+                r#"
+                    source "$1"
+                    detect_cpus() {
+                        PHYS_CPUS=(0 1 2 3)
+                        LOGICAL_CPUS=(0 1 2 3)
+                        CORE_CPUS=(0 1 2 3)
+                    }
+                    # In this topology only the background server uses taskset.
+                    taskset() { shift 2; exec "$@"; }
+                    bench_h7
+                "#,
+                "h7-fixture",
+            ])
+            .arg(script("bench.sh"))
+            .output()
+            .expect("run h7"),
+    )
+}
+
 #[test]
 fn h7_with_data_outside_ram_is_inconclusive() {
     for (tag, env) in [
@@ -647,15 +663,7 @@ fn h7_with_data_outside_ram_is_inconclusive() {
         ("h7-absent", ("FAKE_DROP", "hit_ssd_cache")),
     ] {
         let s = Scratch::new(tag);
-        let (code, out) = s.run(
-            "bench.sh",
-            &["h7"],
-            &[
-                env,
-                ("H7_DIR", s.0.to_str().expect("utf8")),
-                ("H7_WARMUP_SECONDS", "0"),
-            ],
-        );
+        let (code, out) = h7(&s, &[env]);
         assert_eq!(code, Some(3), "{tag}: {out}");
         assert!(
             out.contains("H7=INCONCLUSIVE reason=data_not_all_in_ram"),
@@ -1004,16 +1012,7 @@ fn h7_cpu_measurement_does_not_read_the_wall_clock() {
     let s = Scratch::new("h7-clock");
     std::os::unix::fs::symlink(crate_dir().join("tests/fakes/date"), s.path("date")).expect("link");
     let path = format!("{}:{}", s.0.display(), std::env::var("PATH").expect("PATH"));
-    let (_, out) = s.run(
-        "bench.sh",
-        &["h7"],
-        &[
-            ("PATH", &path),
-            ("H7_DIR", s.0.to_str().expect("utf8")),
-            ("H7_WARMUP_SECONDS", "0"),
-            ("FAKE_MIX_DELAY", "0.03"),
-        ],
-    );
+    let (_, out) = h7(&s, &[("PATH", &path), ("FAKE_MIX_DELAY", "0.03")]);
     assert!(out.contains("_cpu gen="), "{out}");
     assert!(!s.path("clock").exists(), "{out}");
 }
