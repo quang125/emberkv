@@ -1,0 +1,17 @@
+# scenario: cleaner
+# seeds: 2000
+# expect: INV-24, INV-8
+diff --git a/crates/emberkv-core/src/cleaner.rs b/crates/emberkv-core/src/cleaner.rs
+index 83c5897..33f966d 100644
+--- a/crates/emberkv-core/src/cleaner.rs
++++ b/crates/emberkv-core/src/cleaner.rs
+@@ -762,9 +762,6 @@ impl Shard {
+             return Handled::Done;
+         };
+         let lock = lock_key(h.bucket(self.cfg.nbuckets), h.tag(), rec.class);
+-        if self.locks.is_held(lock) {
+-            return Handled::Locked;
+-        }
+         if is_expired(rec.expire_at, now.wall_s) {
+             self.unlink(probe, slot_addr);
+             return Handled::Done;
