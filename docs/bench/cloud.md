@@ -8,9 +8,10 @@ Ubuntu 24.04 Linux VM (for example GCP `n2-standard-16`: 8 physical cores,
 
 Label every cloud VM result as a VM measurement. `scripts/bench-env.sh` records `"is_vm": true`,
 `scripts/bench-h6.sh` marks the summary `"validity": "vm"`, and
-`scripts/report.sh` accepts VM campaigns (`"is_vm": true` and H6 `"validity":
+`scripts/report.sh` accepts VM campaigns (`"is_vm": true`, optional null
+`cpu.frequency_governor` rendered as `not visible, VM`, and H6 `"validity":
 "vm"`), states at the top of the report that the campaign did not run on bare
-metal, labels every verdict and number `VM`, and keeps `< 16`-core H7 runs
+metal, labels every verdict and measured value `VM`, and keeps `< 16`-core H7 runs
 `INCONCLUSIVE` while printing their 4-shard numbers. Cloud local NVMe drives
 typically lack guaranteed power-loss protection; pass `--plp no` (or `--plp
 unknown` if unverified) and state the VM type and drive type in any report.

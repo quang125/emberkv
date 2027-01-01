@@ -140,14 +140,68 @@ except OSError:
 PY
 }
 
+# Send TERM or KILL to (pid, saved_start) strictly via pidfd after verifying starttime.
+signal_pid_verified() {
+    local pid="$1" saved_start="$2" sig_name="$3"
+    python3 - "$pid" "$saved_start" "$sig_name" "$PROC_ROOT" <<'PY'
+import os
+import signal
+import sys
+
+pid = int(sys.argv[1])
+saved_start = sys.argv[2]
+sig_name = sys.argv[3]
+proc_root = sys.argv[4]
+
+
+def matches():
+    try:
+        with open(f"{proc_root}/{pid}/stat", "rb") as f:
+            raw = f.read()
+    except OSError:
+        return False
+    _, sep, tail = raw.rpartition(b") ")
+    if not sep:
+        return False
+    fields = tail.split()
+    if len(fields) < 20:
+        return False
+    state = fields[0].decode("ascii", "replace")
+    starttime = fields[19].decode("ascii", "replace")
+    return state not in ("Z", "X", "x") and starttime == saved_start
+
+
+if not matches():
+    sys.exit(1)
+sig = signal.SIGTERM if sig_name == "TERM" else signal.SIGKILL
+try:
+    pidfd = os.pidfd_open(pid)
+except OSError:
+    sys.exit(1)
+try:
+    if not matches():
+        sys.exit(1)
+    try:
+        signal.pidfd_send_signal(pidfd, sig)
+    except OSError:
+        sys.exit(1)
+finally:
+    os.close(pidfd)
+sys.exit(0)
+PY
+}
+
 # Stop a process via its holder control socket (preferred: captures exact exit
-# status and signals the unreaped child through a pidfd) or, if no holder is
-# present, via a direct pidfd after verifying (pid, starttime).
+# status and signals the unreaped child through a pidfd) or, if no holder
+# socket is present, via a direct pidfd after verifying (pid, starttime).
+# Without a control socket, a clean exit must still be proved by the holder's
+# exit record; otherwise UNVERIFIED is reported so `stop` fails.
 # Prints one result line:
 #   OK
 #   EXITED <rc>
 #   ALREADY_DEAD <detail>
 #   KILLED
+#   UNVERIFIED
 #   NOT_RUNNING
 stop_server_verified() {
     local pid_file="$1" pid="$2" saved_start="$3" timeout_s="$4"
@@ -200,12 +254,24 @@ def read_exit_file():
             line = f.readline().strip()
     except OSError:
         return None
-    if line.startswith("rc="):
-        try:
-            return int(line[3:])
-        except ValueError:
+    if not line:
+        return None
+    fields = {}
+    for tok in line.split():
+        k, sep, v = tok.partition("=")
+        if not sep:
             return None
-    return None
+        fields[k] = v
+    if "rc" not in fields:
+        return None
+    if "pid" in fields and fields["pid"] != str(pid):
+        return None
+    if "start" in fields and fields["start"] != saved_start:
+        return None
+    try:
+        return int(fields["rc"])
+    except ValueError:
+        return None
 
 
 def wait_pidfd(pfd, limit_s):
@@ -271,8 +337,9 @@ if recorded_rc is not None:
     print(f"ALREADY_DEAD {format_rc(recorded_rc)}")
     sys.exit(0)
 
-# 3. Fallback (no holder, e.g. synthetic pid file): verify identity after
-#    opening a pidfd so signals can never hit a reused PID.
+# 3. Fallback (missing or unreachable control socket): verify identity after
+#    opening a pidfd so signals can never hit a reused PID, stop the process,
+#    and succeed only if the holder proves rc=0 in the exit record.
 before = read_stat(pid)
 if before is None or before[1] != saved_start or before[0] in ("Z", "X", "x"):
     print("NOT_RUNNING")
@@ -297,12 +364,22 @@ try:
         print("NOT_RUNNING")
         sys.exit(0)
     if wait_pidfd(pidfd, timeout_s):
-        print("OK")
+        deadline = time.monotonic() + 0.5
+        rc = read_exit_file()
+        while rc is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+            rc = read_exit_file()
+        if rc == 0:
+            print("OK")
+        elif rc is not None:
+            print(f"EXITED {format_rc(rc)}")
+        else:
+            print("UNVERIFIED")
         sys.exit(0)
     try:
         signal.pidfd_send_signal(pidfd, signal.SIGKILL)
     except ProcessLookupError:
-        print("OK")
+        print("UNVERIFIED")
         sys.exit(0)
     wait_pidfd(pidfd, 5.0)
     print("KILLED")
@@ -376,6 +453,14 @@ cmd_start() {
         fi
     fi
 
+    # Check control socket filename length (Linux AF_UNIX sun_path max is 108
+    # bytes including NUL) before creating sidecars or launching the server.
+    local ctl_name
+    ctl_name="$(basename -- "$pid_file").ctl"
+    if ((${#ctl_name} > 107)); then
+        die "control socket filename too long (${#ctl_name} bytes, max 107): $ctl_name"
+    fi
+
     if ! check_port_free "$host" "$port"; then
         die "port $host:$port is already in use; refusing to start server"
     fi
@@ -387,9 +472,52 @@ cmd_start() {
     local init_err="${pid_file}.init.err.$$"
     rm -f -- "$init_file" "$init_err"
 
-    # Spawn a lightweight holder that keeps the server as a direct child,
-    # holds its pidfd (preventing PID-reuse signal races), and captures its
-    # exact exit status for `bench-server.sh stop`.
+    local start_cleanup_armed=1
+    local holder_pid="" holder_start="" server_pid="" starttime=""
+
+    cleanup_start_on_exit() {
+        ((start_cleanup_armed)) || return 0
+        start_cleanup_armed=0
+        if [[ -n "$server_pid" && -n "$starttime" ]]; then
+            stop_server_verified "$pid_file" "$server_pid" "$starttime" 2 >/dev/null 2>&1 || true
+        fi
+        if [[ -n "$holder_pid" && -n "$holder_start" ]]; then
+            if [[ "$(proc_identity_state "$holder_pid" "$holder_start")" == "ALIVE" ]]; then
+                signal_pid_verified "$holder_pid" "$holder_start" TERM >/dev/null 2>&1 || true
+                local deadline_h
+                deadline_h=$(($(now_ms) + 5000))
+                while [[ "$(proc_identity_state "$holder_pid" "$holder_start")" == "ALIVE" ]]; do
+                    if (($(now_ms) >= deadline_h)); then
+                        signal_pid_verified "$holder_pid" "$holder_start" KILL >/dev/null 2>&1 || true
+                        break
+                    fi
+                    sleep 0.02
+                done
+            fi
+            wait "$holder_pid" 2>/dev/null || true
+        elif [[ -n "$holder_pid" ]]; then
+            wait "$holder_pid" 2>/dev/null || true
+        fi
+        rm -f -- "$init_file" "$init_err"
+        cleanup_pid_sidecars "$pid_file"
+    }
+
+    on_start_signal() {
+        local code="$1"
+        trap '' INT TERM HUP
+        cleanup_start_on_exit
+        exit "$code"
+    }
+
+    trap cleanup_start_on_exit EXIT
+    trap 'on_start_signal 130' INT
+    trap 'on_start_signal 143' TERM
+    trap 'on_start_signal 129' HUP
+
+    # Spawn a lightweight holder that prepares its control socket, signal pipe,
+    # and log file BEFORE launching the server as a direct child, holds its
+    # pidfd (preventing PID-reuse signal races), and captures its exact exit
+    # status for `bench-server.sh stop`.
     python3 - "$pid_file" "$log_file" "$PROC_ROOT" "$init_file" "$@" \
         </dev/null >/dev/null 2>"$init_err" <<'PY' &
 import os
@@ -408,6 +536,7 @@ cmd = sys.argv[5:]
 
 pid_dir = os.path.dirname(pid_file)
 ctl_name = os.path.basename(pid_file) + ".ctl"
+ctl_path = os.path.join(pid_dir, ctl_name)
 exit_file = pid_file + ".exit"
 
 
@@ -460,35 +589,19 @@ def unlink_quiet(path):
         pass
 
 
+def fail_init(msg):
+    try:
+        write_atomic(init_file, f"ERR {msg}\n")
+    except OSError:
+        pass
+    sys.exit(1)
+
+
 if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
-    write_atomic(init_file, "ERR pidfd support is required\n")
-    sys.exit(1)
+    fail_init("pidfd support is required")
 
-with open(log_file, "wb") as log_fd:
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=log_fd,
-        stderr=log_fd,
-        close_fds=True,
-    )
-
-pidfd = os.pidfd_open(proc.pid)
-stat_info = read_stat(proc.pid)
-if stat_info is None or stat_info[0] in ("Z", "X", "x") or proc.poll() is not None:
-    rc = proc.wait()
-    os.close(pidfd)
-    write_atomic(init_file, f"ERR server pid {proc.pid} exited immediately on startup (rc={rc})\n")
-    sys.exit(1)
-
-starttime = stat_info[1]
-os.chdir(pid_dir)
-unlink_quiet(ctl_name)
-unlink_quiet(exit_file)
-
-ctl_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-ctl_sock.bind(ctl_name)
-ctl_sock.listen(4)
+if len(os.fsencode(ctl_name)) > 107:
+    fail_init(f"control socket filename too long: {ctl_name}")
 
 sig_r, sig_w = os.pipe()
 os.set_blocking(sig_r, False)
@@ -497,7 +610,69 @@ for sig_num in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(sig_num, lambda _n, _f: None)
 signal.set_wakeup_fd(sig_w, warn_on_full_buffer=False)
 
-write_atomic(pid_file, f"{proc.pid} {starttime}\n")
+ctl_sock = None
+log_fd = None
+proc = None
+pidfd = None
+try:
+    orig_cwd = os.getcwd()
+    os.chdir(pid_dir)
+    unlink_quiet(ctl_name)
+    unlink_quiet(exit_file)
+    ctl_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ctl_sock.bind(ctl_name)
+    ctl_sock.listen(4)
+    os.chdir(orig_cwd)
+
+    log_fd = open(log_file, "wb")
+    if select.select([sig_r], [], [], 0)[0]:
+        raise RuntimeError("interrupted before server launch")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=log_fd,
+        stderr=log_fd,
+        close_fds=True,
+    )
+    log_fd.close()
+    log_fd = None
+
+    pidfd = os.pidfd_open(proc.pid)
+    stat_info = read_stat(proc.pid)
+    if stat_info is None or stat_info[0] in ("Z", "X", "x") or proc.poll() is not None:
+        rc = proc.wait()
+        raise RuntimeError(f"server pid {proc.pid} exited immediately on startup (rc={rc})")
+
+    starttime = stat_info[1]
+    write_atomic(pid_file, f"{proc.pid} {starttime}\n")
+except Exception as err:
+    if log_fd is not None:
+        log_fd.close()
+    if proc is not None and proc.poll() is None:
+        try:
+            if pidfd is not None:
+                signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+                if not wait_pidfd(pidfd, 2.0):
+                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                    wait_pidfd(pidfd, 5.0)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass
+    if pidfd is not None:
+        os.close(pidfd)
+    if ctl_sock is not None:
+        ctl_sock.close()
+    unlink_quiet(ctl_path)
+    unlink_quiet(pid_file)
+    os.close(sig_r)
+    os.close(sig_w)
+    fail_init(str(err))
 
 # Detach stderr before signaling readiness so cmd_start's init_err can be removed.
 devnull = os.open(os.devnull, os.O_WRONLY)
@@ -518,14 +693,19 @@ try:
                 signal.pidfd_send_signal(pidfd, signal.SIGTERM)
             except ProcessLookupError:
                 pass
-            if wait_pidfd(pidfd, 5.0):
-                rc = proc.wait()
-                write_atomic(exit_file, f"rc={rc}\n")
+            if not wait_pidfd(pidfd, 2.0):
+                try:
+                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                wait_pidfd(pidfd, 5.0)
+            rc = proc.wait() if proc.poll() is not None else -9
+            write_atomic(exit_file, f"pid={proc.pid} start={starttime} rc={rc}\n")
             break
 
         if pidfd in rlist:
             rc = proc.wait()
-            write_atomic(exit_file, f"rc={rc}\n")
+            write_atomic(exit_file, f"pid={proc.pid} start={starttime} rc={rc}\n")
             break
 
         if ctl_sock in rlist:
@@ -564,13 +744,17 @@ try:
             finally:
                 conn.close()
 finally:
-    unlink_quiet(ctl_name)
+    unlink_quiet(ctl_path)
     ctl_sock.close()
     os.close(pidfd)
     os.close(sig_r)
     os.close(sig_w)
 PY
-    local holder_pid=$!
+    holder_pid=$!
+    local holder_info=""
+    if holder_info="$(read_proc_stat "$holder_pid" 2>/dev/null)"; then
+        read -r _ holder_start <<<"$holder_info"
+    fi
 
     local init_deadline
     init_deadline=$(($(now_ms) + 10000))
@@ -595,8 +779,6 @@ PY
     rm -f -- "$init_file" "$init_err"
 
     if [[ "$init_line" != OK\ * ]]; then
-        wait "$holder_pid" 2>/dev/null || true
-        cleanup_pid_sidecars "$pid_file"
         if [[ "$init_line" == ERR\ * ]]; then
             die "${init_line#ERR } (see $log_file)"
         fi
@@ -606,7 +788,7 @@ PY
         die "server failed to start before its identity could be recorded (see $log_file)"
     fi
 
-    local _ok server_pid starttime
+    local _ok
     read -r _ok server_pid starttime <<<"$init_line"
 
     local deadline pstate ready=0
@@ -614,8 +796,6 @@ PY
     while true; do
         pstate="$(proc_identity_state "$server_pid" "$starttime")"
         if [[ "$pstate" != "ALIVE" ]]; then
-            wait "$holder_pid" 2>/dev/null || true
-            cleanup_pid_sidecars "$pid_file"
             die "server pid $server_pid exited before becoming ready (see $log_file)"
         fi
 
@@ -632,10 +812,10 @@ PY
         if ((ready)); then
             pstate="$(proc_identity_state "$server_pid" "$starttime")"
             if [[ "$pstate" != "ALIVE" ]]; then
-                wait "$holder_pid" 2>/dev/null || true
-                cleanup_pid_sidecars "$pid_file"
                 die "server pid $server_pid died right as readiness succeeded (see $log_file)"
             fi
+            start_cleanup_armed=0
+            trap - EXIT INT TERM HUP
             exit 0
         fi
 
@@ -645,9 +825,6 @@ PY
         sleep 0.05
     done
 
-    stop_server_verified "$pid_file" "$server_pid" "$starttime" 2 >/dev/null 2>&1 || true
-    wait "$holder_pid" 2>/dev/null || true
-    cleanup_pid_sidecars "$pid_file"
     die "server pid $server_pid did not become ready on $host:$port within ${ready_timeout}s (see $log_file)"
 }
 
@@ -692,6 +869,9 @@ cmd_stop() {
             ;;
         KILLED)
             die "server pid $pid did not exit after SIGTERM within ${timeout_s}s; sent SIGKILL"
+            ;;
+        UNVERIFIED)
+            die "server pid $pid stopped without control socket; clean exit status could not be proved"
             ;;
         *)
             die "unexpected stop outcome for server pid $pid: $outcome"

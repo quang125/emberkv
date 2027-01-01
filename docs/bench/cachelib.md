@@ -147,8 +147,9 @@ on-disk signature, including the `ext4` left by the previous campaign: see
 - **Load tool:** `cachebench` (built from `meta/CacheLib` at `v2026.12.14.00`).
 - **CLI flags to verify (`TO VERIFY`):** Check `cachebench --help` at
   `v2026.12.14.00` for exact flags (such as `--json_test_config`,
-  `--progress_stats_file`, `--progress`) and stdout format for throughput
-  (`ops_per_s`), hit ratio, and RAM usage.
+  `--progress_stats_file`, `--progress`) and stdout format for `ops`,
+  `elapsed_s`, throughput (`ops_per_s`), hit ratio, and RAM usage (into
+  `run-$BENCH_RUN_INDEX-measure.log`).
 
 ### CacheLib command (wrapped in `scripts/bench-run.sh`)
 

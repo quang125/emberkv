@@ -189,10 +189,16 @@ runbook:
    `--name` must not contain `/`.
 7. **Output contract and per-run filenames for `scripts/bench-run.sh`.**
    - `--warmup-cmd` and `--measure-cmd` must print `ops_per_s=<n>` (or a single
-     numeric line `<n>`) on stdout. `--measure-cmd` should also print
-     `p50_us=<n>`, `p99_us=<n>`, and `p999_us=<n>` (all preserved in
+     numeric line `<n>`) on stdout. `--measure-cmd` must also print
+     `ops=<n>` and `elapsed_s=<s.fff>` (unless an emberkv structured report or
+     `run-<i>-trace-summary.txt` provides completed-work evidence) and should
+     print `p50_us=<n>`, `p99_us=<n>`, and `p999_us=<n>` (all preserved in
      `run-<i>-measure.log`) and save raw tool output for traceability
-     (`docs/stages/stage-9.md` T-9.5 item 6).
+     (`docs/stages/stage-9.md` T-9.5 item 6). `scripts/report.sh` checks that
+     every compared system has completed-work evidence (`ops >= 1000`,
+     `elapsed_s >= 10`, consistent with `ops_per_s`; for `emberkv-trace`, a
+     required `run-<i>-trace-summary.txt` meeting the span and lag limits of
+     `scripts/bench.sh`).
    - `scripts/bench-run.sh` exports `BENCH_RUN_INDEX` (`1..N`) into the
      environment of `--load-cmd`, `--warmup-cmd`, and `--measure-cmd`, and its
      `archive_previous_results` archives `$OUT_DIR/run-[1-9]*-*` and
@@ -219,18 +225,20 @@ runbook:
      `setup && $SERVER &`, never use `wait` on a non-child PID, and never use
      `pkill` or `killall`):
      - **Start (`./scripts/bench-server.sh start`):** Checks that
-       `$HOST:$PORT` is free before starting (refuses if any process is
-       already bound/listening; runbooks also use dedicated non-default
-       ports `16379`/`17000`), starts the server directly so `$!` is the
-       server's own PID, records `<pid> <starttime>` (from `/proc/<pid>/stat`)
-       into `run-$BENCH_RUN_INDEX-<kind>.pid`, and waits for readiness with a
-       bounded timeout while verifying the server process itself stays alive.
+       `$HOST:$PORT` is free and that the control socket can be bound (within
+       Linux's 107-byte `AF_UNIX` filename limit) BEFORE launching the server
+       (refuses if any process is already bound/listening; runbooks also use
+       dedicated non-default ports `16379`/`17000`), starts the server directly
+       under a holder so the server's own PID and `/proc/<pid>/stat` start time
+       are recorded in `run-$BENCH_RUN_INDEX-<kind>.pid`, and waits for
+       readiness with a bounded timeout while stopping both server and holder
+       on any exit or signal before ready.
      - **Stop (`./scripts/bench-server.sh stop`):** Reads `<pid> <starttime>`,
        verifies both PID and `/proc/<pid>/stat` start time match, signals only
        through a pidfd (preventing PID-reuse races), sends `SIGTERM` with a
-       bounded wait, fails nonzero if the server died earlier or exits nonzero
-       during shutdown, and if still alive sends `SIGKILL` via pidfd and exits
-       nonzero.
+       bounded wait, fails nonzero if the server died earlier, exits nonzero
+       during shutdown, or is missing its control socket without a proved clean
+       exit, and if still alive sends `SIGKILL` via pidfd and exits nonzero.
    - Whatever is still running when a run ends, fails or is interrupted is
      stopped by `bench-run.sh` (process group and cgroup: `SIGTERM`, then
      `SIGKILL` after 10 s). This is a safety net, not a clean server shutdown.

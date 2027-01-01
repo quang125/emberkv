@@ -2880,7 +2880,8 @@ else
     fail "bench-server.sh missing pidfd_open/pidfd_send_signal"
 fi
 
-# 8d. Fallback pidfd stop (synthetic pid file with no holder socket) stops matching process.
+# 8d. Missing control file without a holder stops the verified process via pidfd
+#     but MUST fail nonzero because clean exit status cannot be proved.
 P8D="$(pick_free_port)"
 MARK8D="$BS/direct8d.pid"
 python3 "$BS/fake_server.py" "$P8D" normal "$MARK8D" </dev/null >/dev/null 2>&1 &
@@ -2892,14 +2893,85 @@ done
 direct_start="$(awk -F') ' '{ split($NF, a, " "); print a[20] }' "/proc/$direct_pid/stat")"
 PID8D="$BS/out/run-8d-fake.pid"
 printf '%s %s\n' "$direct_pid" "$direct_start" >"$PID8D"
-"$SERVER_SCRIPT" stop --pid-file "$PID8D" --timeout 5
+rc=0
+err="$("$SERVER_SCRIPT" stop --pid-file "$PID8D" --timeout 5 2>&1)" || rc=$?
 wait "$direct_pid" 2>/dev/null || true
+[[ "$rc" != 0 ]] && pass "bench-server stop fails when control socket is missing and clean exit is unproved" || fail "bench-server stop must fail without control socket and holder"
+assert_contains "bench-server missing ctl message" "could not be proved" "$err"
 if pid_running "$direct_pid"; then
     kill -KILL "$direct_pid" 2>/dev/null || true
     fail "fallback pidfd stop left process running"
 else
-    pass "fallback pidfd stop terminated verified process cleanly"
+    pass "fallback pidfd stop still terminated verified process"
 fi
+
+# 8f. Removing .ctl on an exit_1_on_term server MUST still make stop fail.
+P8F="$(pick_free_port)"
+PID8F="$BS/out/run-8f-fake.pid"
+MARK8F="$BS/failstop8f.pid"
+"$SERVER_SCRIPT" start --pid-file "$PID8F" --log "$BS/out/run-8f-fake.log" --port "$P8F" --ready-timeout 5 \
+    -- python3 "$BS/fake_server.py" "$P8F" exit_1_on_term "$MARK8F"
+pid8f="$(cat "$MARK8F")"
+rm -f "${PID8F}.ctl"
+rc=0
+err="$("$SERVER_SCRIPT" stop --pid-file "$PID8F" --timeout 5 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server stop fails on exit_1_on_term even when .ctl is removed" || fail "bench-server stop returned 0 on exit_1_on_term after removing .ctl"
+if pid_running "$pid8f"; then
+    kill -KILL "$pid8f" 2>/dev/null || true
+    fail "bench-server stop left exit_1_on_term server running after .ctl removal"
+else
+    pass "bench-server stop terminated exit_1_on_term server after .ctl removal"
+fi
+
+# 8g. 108-byte PID filename is rejected BEFORE launching the server stub.
+P8G="$(pick_free_port)"
+LONG_NAME="$(python3 -c 'print("a" * 104 + ".pid")')"
+PID8G="$BS/out/$LONG_NAME"
+MARK8G="$BS/should-not-launch-8g.pid"
+rc=0
+err="$("$SERVER_SCRIPT" start --pid-file "$PID8G" --log "$BS/out/run-8g-fake.log" --port "$P8G" --ready-timeout 2 \
+    -- python3 "$BS/fake_server.py" "$P8G" normal "$MARK8G" 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server start rejects 108-byte PID filename" || fail "bench-server start accepted 108-byte PID filename"
+assert_contains "bench-server long socket filename message" "too long" "$err"
+assert_eq "bench-server did not launch stub when PID filename is too long" "0" "$([[ -e "$MARK8G" ]] && echo 1 || echo 0)"
+
+# 8h. SIGTERM during readiness wait stops BOTH the stub and the holder and cleans sidecars.
+P8H="$(pick_free_port)"
+PID8H="$BS/out/run-8h-fake.pid"
+LOG8H="$BS/out/run-8h-fake.log"
+MARK8H="$BS/readyterm8h.pid"
+"$SERVER_SCRIPT" start --pid-file "$PID8H" --log "$LOG8H" --port "$P8H" --ready-timeout 15 \
+    -- python3 "$BS/fake_server.py" "$P8H" no_bind "$MARK8H" >/dev/null 2>&1 &
+start8h_pid=$!
+for _ in $(seq 1 100); do
+    [[ -s "$PID8H" && -s "$MARK8H" ]] && break
+    sleep 0.02
+done
+stub8h_pid="$(cat "$MARK8H" 2>/dev/null || true)"
+holder8h_pid="$(awk '/^PPid:/ { print $2 }' "/proc/$stub8h_pid/status" 2>/dev/null || true)"
+kill -TERM "$start8h_pid" 2>/dev/null || true
+rc=0
+wait "$start8h_pid" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server start exits nonzero on SIGTERM during readiness" || fail "bench-server start returned 0 on SIGTERM"
+for _ in $(seq 1 100); do
+    if [[ -n "$stub8h_pid" ]] && ! pid_running "$stub8h_pid" && { [[ -z "$holder8h_pid" ]] || ! pid_running "$holder8h_pid"; }; then
+        break
+    fi
+    sleep 0.02
+done
+if [[ -n "$stub8h_pid" ]] && pid_running "$stub8h_pid"; then
+    kill -KILL "$stub8h_pid" 2>/dev/null || true
+    fail "SIGTERM during readiness left stub server running"
+else
+    pass "SIGTERM during readiness stopped stub server"
+fi
+if [[ -n "$holder8h_pid" ]] && pid_running "$holder8h_pid"; then
+    kill -KILL "$holder8h_pid" 2>/dev/null || true
+    fail "SIGTERM during readiness left holder running"
+else
+    pass "SIGTERM during readiness stopped holder"
+fi
+assert_eq "SIGTERM during readiness cleaned pid and ctl files" "0" "$([[ -e "$PID8H" || -e "${PID8H}.ctl" ]] && echo 1 || echo 0)"
 
 # 8e. CacheLib runbook trace wrapper rejects short 1-second trace with MAX_SEC=86400 (Should Fix 1).
 python3 - "$ROOT/docs/bench/cachelib.md" "$BS" <<'PY'

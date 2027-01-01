@@ -26,11 +26,12 @@ from statistics import median
 MIN_RUNS = 3
 H8_ROUNDS = 10
 MAX_RECORD_BYTES = 255 + 8192
-H5_MIN_OPS = 1000
-H5_MIN_SECONDS = 10
+MIN_OPS = 1000
+MIN_SECONDS = 10
 WARMUP_STABLE_WINDOWS = 3
 WARMUP_STABLE_SPREAD_PCT = 5
 TRACE_MIN_SECONDS = 86400
+TRACE_DEFAULT_SPEED = 60
 YCSB_GET_PCT = {"A": 50, "B": 95, "C": 100}
 PARTS = ("Hypotheses", "Causes", "Where this store loses",
          "Machine configuration", "How to rerun")
@@ -235,6 +236,27 @@ class Evidence:
         return ", ".join(f"`{path}`" for path in sorted(self.files)) or "None"
 
 
+def detect_is_vm(raw):
+    def read_vm_flag(path):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+        except (OSError, ValueError, Invalid):
+            return None
+        if isinstance(data, dict) and isinstance(data.get("virtualization"), dict):
+            flag = data["virtualization"].get("is_vm")
+            if type(flag) is bool:
+                return flag
+        return None
+
+    flag = read_vm_flag(raw / "env.json")
+    if flag is not None:
+        return flag
+    for candidate in sorted(raw.glob("*/*env.json")):
+        if read_vm_flag(candidate) is True:
+            return True
+    return False
+
+
 def environment(evidence, path, expected=None, require_mount=False):
     data = evidence.json(path)
     require(type(data["schema_version"]) is int and data["schema_version"] == 1,
@@ -249,8 +271,12 @@ def environment(evidence, path, expected=None, require_mount=False):
             "machine is WSL or WSL status is unverified")
     for key in HARDWARE_FIELDS:
         value = lookup(data, key)
-        valid = type(value) is int and value > 0 if key in MACHINE_NUMBERS else (
-            isinstance(value, str) and bool(value.strip()))
+        if key == "cpu.frequency_governor" and is_vm:
+            valid = value is None or (isinstance(value, str) and bool(value.strip()))
+        elif key in MACHINE_NUMBERS:
+            valid = type(value) is int and value > 0
+        else:
+            valid = isinstance(value, str) and bool(value.strip())
         require(valid, f"missing or invalid machine metadata {key}")
     for key in MOUNT_FIELDS:
         value = lookup(data, key)
@@ -569,7 +595,7 @@ def read_h7_4shard(root, expected):
         return None
 
 
-def read_h6(root, expected):
+def read_h6(root, expected, is_vm=False):
     result = Result(Evidence(root))
     evidence = result.evidence
     plp = None
@@ -587,7 +613,6 @@ def read_h6(root, expected):
         result.runs = len(ids)
         require(type(info["schema_version"]) is int and info["schema_version"] == 1,
                 "unsupported H6 summary schema")
-        is_vm = expected is not None and lookup(expected, "virtualization.is_vm") is True
         if is_vm:
             require(info["validity"] == "vm"
                     and info["diagnostic_reasons"] in ([], ["virtual_machine"]),
@@ -750,7 +775,11 @@ def validate_trace_summary(evidence, path):
     replayed = metric(fields, "replayed_s", integer=True)
     require(100 * (replayed + 1) >= 95 * TRACE_MIN_SECONDS,
             "trace replay span ended early")
-    metric(fields, "behind_s")
+    speed = metric(fields, "speed", True) if "speed" in fields else Fraction(TRACE_DEFAULT_SPEED)
+    behind = metric(fields, "behind_s")
+    span = max(replayed, Fraction(TRACE_MIN_SECONDS))
+    require(100 * speed * behind <= 5 * span,
+            "trace replay fell behind the server clock")
 
 
 def bench_report_name(evidence, name):
@@ -759,6 +788,14 @@ def bench_report_name(evidence, name):
     require(not (runbook and evidence.paths(name, "emberkv-report-run-*.txt")),
             "benchmark reports under both file names")
     return ("run-", "-emberkv-report.txt") if runbook else ("emberkv-report-run-", ".txt")
+
+
+def validate_completed_work(ops_count, elapsed_s, ops_per_s, label):
+    require(ops_count >= MIN_OPS, f"{label} completed too few operations")
+    require(elapsed_s >= MIN_SECONDS, f"{label} measured duration too short")
+    computed = ratio(ops_count, elapsed_s)
+    require(abs(ops_per_s - computed) <= Fraction(1, 2) + computed * Fraction(1, 1000),
+            f"{label} ops_per_s disagrees with ops and elapsed_s")
 
 
 def validate_warmup_section(warmup):
@@ -770,8 +807,20 @@ def validate_warmup_section(warmup):
     window_rates = [metric(warmup, f"window_{i}_ops_per_s", True) for i in range(1, count + 1)]
     tail = window_rates[-WARMUP_STABLE_WINDOWS:]
     mean_rate = sum(tail) / WARMUP_STABLE_WINDOWS
-    require(100 * (max(tail) - min(tail)) <= WARMUP_STABLE_SPREAD_PCT * mean_rate,
+    # emberkv-bench prints window rates to 1 decimal place (half-ULP 0.05) and
+    # stable_spread_pct to 2 decimal places (half-ULP 0.005).
+    eps = Fraction(1, 20)
+    sp_eps = Fraction(1, 200)
+    lo_diff = max(Fraction(0), max(tail) - min(tail) - 2 * eps)
+    lo_spread = 100 * lo_diff / (mean_rate + eps)
+    require(lo_spread <= WARMUP_STABLE_SPREAD_PCT,
             "benchmark report warm-up tail windows are not stable")
+    require(spread_pct + sp_eps >= lo_spread,
+            "benchmark report warm-up stable_spread_pct disagrees with tail windows")
+    if mean_rate > eps:
+        hi_spread = 100 * (max(tail) - min(tail) + 2 * eps) / (mean_rate - eps)
+        require(spread_pct <= hi_spread + sp_eps,
+                "benchmark report warm-up stable_spread_pct disagrees with tail windows")
 
 
 def merge_bench_report(evidence, name, index, normalized, ops, required=False):
@@ -788,9 +837,13 @@ def merge_bench_report(evidence, name, index, normalized, ops, required=False):
     done_reqs = metric(fields, "requests", True, True)
     require(done_reqs >= done_ops, "benchmark report requests below ops")
     elapsed_s = metric(fields, "elapsed_s", True)
-    computed_ops_per_s = ratio(done_ops, elapsed_s)
-    require(abs(ops - computed_ops_per_s) <= Fraction(1, 2) + computed_ops_per_s * Fraction(1, 1000),
-            "benchmark report ops_per_s disagrees with ops and elapsed_s")
+    validate_completed_work(done_ops, elapsed_s, ops, "benchmark report")
+    if "ops" in normalized:
+        require(metric(normalized, "ops", True, True) == done_ops,
+                "measure log disagrees with benchmark report ops")
+    if "elapsed_s" in normalized:
+        require(metric(normalized, "elapsed_s", True) == elapsed_s,
+                "measure log disagrees with benchmark report elapsed_s")
     for key in ("err_full", "err_corrupt", "latency_over_100s"):
         require(metric(fields, key, integer=True) == 0, f"benchmark report saw {key}")
     for key in ("hit_durable", "miss_durable"):
@@ -844,11 +897,10 @@ def read_comparison(root, expected, name):
         if has_mem_peak:
             require(ids == run_ids(evidence, name, "run-", "-memory-peak.txt"),
                     "memory-peak files do not match runs")
-        has_trace_summary = name == "emberkv-trace" and bool(
-            evidence.paths(name, "run-*-trace-summary.txt"))
-        if has_trace_summary:
+        require_trace_summary = name == "emberkv-trace"
+        if require_trace_summary:
             require(ids == run_ids(evidence, name, "run-", "-trace-summary.txt"),
-                    "trace-summary files do not match runs")
+                    "missing or mismatched trace-summary files")
         check_no_extra_run_files(evidence, name, ids)
         warmups = []
         report_cfg = None
@@ -879,7 +931,8 @@ def read_comparison(root, expected, name):
             reported_inconclusive(lines, r"(?:^|=|\s)INCONCLUSIVE\b")
             normalized = unique((key, value.strip()) for key, _, value in
                                 (line.partition("=") for line in lines)
-                                if key in ("ops_per_s", "p99_us", "hit_rate_cache", "ram_peak_bytes"))
+                                if key in ("ops", "elapsed_s", "ops_per_s", "p99_us",
+                                           "hit_rate_cache", "ram_peak_bytes"))
             bare_ops = [line.strip() for line in lines
                         if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", line.strip())]
             log_ops = normalized.get("ops_per_s", bare_ops[-1] if bare_ops else "")
@@ -895,6 +948,18 @@ def read_comparison(root, expected, name):
                     comparison.report_params = params
                 require(comparable == report_cfg, "mixed benchmark report parameters across runs")
                 comparison.reports.append(report_sections)
+            if require_trace_summary:
+                validate_trace_summary(evidence, f"{base}-trace-summary.txt")
+                if "ops" in normalized or "elapsed_s" in normalized:
+                    validate_completed_work(
+                        metric(normalized, "ops", True, True),
+                        metric(normalized, "elapsed_s", True),
+                        ops, "measure log")
+            elif report_sections is None:
+                validate_completed_work(
+                    metric(normalized, "ops", True, True),
+                    metric(normalized, "elapsed_s", True),
+                    ops, "measure log")
             if has_mem_peak:
                 peak = memory_peak_bytes(evidence, f"{base}-memory-peak.txt")
                 if "ram_peak_bytes" in normalized and normalized["ram_peak_bytes"] != "na":
@@ -902,8 +967,6 @@ def read_comparison(root, expected, name):
                             "measure log disagrees with memory-peak file")
                 else:
                     normalized["ram_peak_bytes"] = str(peak.numerator)
-            if has_trace_summary:
-                validate_trace_summary(evidence, f"{base}-trace-summary.txt")
             comparison.metrics["ops_per_s"].append(ops)
             comparison.metrics["bytes_written"].append(device_bytes)
             for key in ("p99_us", "hit_rate_cache", "ram_peak_bytes"):
@@ -997,7 +1060,7 @@ def read_h5(root, comparisons, is_vm=False):
                 warmup_s = metric(p, "warmup_seconds", True)
                 req_seconds = metric(p, "seconds", True) if "seconds" in p else None
                 if req_seconds is not None:
-                    require(req_seconds >= H5_MIN_SECONDS, "H5 requested duration too short")
+                    require(req_seconds >= MIN_SECONDS, "H5 requested duration too short")
                 keys = metric(p, "keys", True, True)
                 key_size = metric(p, "key_size", True, True)
                 value_size = metric(p, "value_size", integer=True)
@@ -1011,10 +1074,10 @@ def read_h5(root, comparisons, is_vm=False):
                             "H5 config.json record_bytes disagrees with benchmark report")
                 for report in ember.reports:
                     r = report["result"]
-                    require(metric(r, "ops", True, True) >= H5_MIN_OPS,
+                    require(metric(r, "ops", True, True) >= MIN_OPS,
                             "H5 completed too few operations")
                     elapsed_s = metric(r, "elapsed_s", True)
-                    require(elapsed_s >= H5_MIN_SECONDS, "H5 measured duration too short")
+                    require(elapsed_s >= MIN_SECONDS, "H5 measured duration too short")
                     if req_seconds is not None:
                         require(elapsed_s >= Fraction(9, 10) * req_seconds,
                                 "H5 run ended early")
@@ -1079,12 +1142,18 @@ def machine_table(evidence, h6, plp):
         data = evidence.json("env.json")
         require(type(data["schema_version"]) is int and data["schema_version"] == 1,
                 "unsupported bench-env schema")
+        is_vm = (isinstance(data.get("virtualization"), dict)
+                 and data["virtualization"].get("is_vm") is True)
         rows = []
         for key in ("timestamp_utc", *MACHINE_FIELDS):
             value = lookup(data, key)
             require(value is None or type(value) in (bool, int, str), f"invalid {key}")
             reasons = data["reasons"]
-            rows.append((key, value if value is not None else reasons.get(key, "Unavailable"), evidence.sources()))
+            if value is None and key == "cpu.frequency_governor" and is_vm:
+                rendered = "not visible, VM"
+            else:
+                rendered = value if value is not None else reasons.get(key, "Unavailable")
+            rows.append((key, rendered, evidence.sources()))
         for name, version in sorted(data["systems"].items()):
             require(version is None or isinstance(version, str), "invalid system version")
             rows.append((f"systems.{name}", version or reasons.get(f"systems.{name}", "Unavailable"),
@@ -1103,7 +1172,7 @@ def build(raw, limits):
         expected = environment(machine, "env.json")
     except (Invalid, KeyError, TypeError) as error:
         env_issue = str(error)
-    is_vm = expected is not None and lookup(expected, "virtualization.is_vm") is True
+    is_vm = detect_is_vm(raw)
     names = list(COMPARISONS)
     for path in sorted(raw.glob("*/summary.json")):
         if path.parent.name not in names:
@@ -1124,7 +1193,7 @@ def build(raw, limits):
                 msg = f"RAM limits differ between {left} and {right}"
                 a.result.issue("comparison", msg)
                 b.result.issue("comparison", msg)
-    h6, latencies, plp = read_h6(raw, expected)
+    h6, latencies, plp = read_h6(raw, expected, is_vm=is_vm)
     results = {f"H{i}": read_legacy(raw, expected, f"H{i}") for i in (1, 2, 3, 4, 7, 8)}
     results.update(H5=h5, H6=h6)
     h7_4shard = read_h7_4shard(raw, expected) if not env_issue else None
@@ -1230,11 +1299,11 @@ def build(raw, limits):
     header = (
         "# Final measurement report (VM)\n\n"
         "NOTE: This campaign ran on a virtual machine and did not run on bare metal. "
-        "Every verdict and number below is labelled VM.\n\n"
+        "Every verdict and measured value below is labelled VM.\n\n"
         if is_vm else "# Final measurement report\n\n"
     )
     return header + "\n\n".join(
-        f"## {part}\n\n" + "\n\n".join(sections[part]) for part in PARTS) + "\n"
+        f"## {part}\n\n" + "\n\n".join(sections[part]) for part in PARTS) + "\n", env_issue
 
 
 def report_parts(text):
@@ -1303,10 +1372,11 @@ def main():
         if operation == "check":
             report = Path(args[0]).read_text(encoding="utf-8")
             require(not re.search(r"\bPENDING\b", report), "report contains PENDING")
-        generated = build(raw, thresholds(Path(design)))
+        generated, env_issue = build(raw, thresholds(Path(design)))
         if operation == "build":
             print(generated, end="")
         else:
+            require(env_issue is None, f"campaign environment rejected: {env_issue}")
             check(report, generated, raw)
             print("REPORT CHECK OK")
     except (Invalid, OSError, UnicodeError) as error:

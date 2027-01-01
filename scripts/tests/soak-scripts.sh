@@ -235,7 +235,8 @@ else
     fail "Blocker 2: resumed run failed soak.sh check: $chk_out"
 fi
 
-# Test 2: soak.sh check refuses a completed run whose state.env has MIXED_CRASHED='0'.
+# Test 2: soak.sh check refuses a completed run whose state.env has MIXED_CRASHED='0',
+# MIXED_CRASHED='killing', or is missing MIXED_CRASHED altogether.
 sed -i "s|^MIXED_CRASHED='1'$|MIXED_CRASHED='0'|" "$DIR2/state.env"
 rc=0
 err="$("$SOAK" check "$DIR2" --mixed-min-s 2 --durable-min-s 2 --rss-base-s 1 --full-ssd-window-s 1 --min-verify-keys 100 2>&1)" || rc=$?
@@ -244,6 +245,288 @@ if [[ "$rc" != 0 && "$err" == *"mixed_crash_missing"* ]]; then
 else
     fail "soak.sh check should have rejected MIXED_CRASHED=0 (rc=$rc err=$err)"
 fi
+
+sed -i "s|^MIXED_CRASHED='0'$|MIXED_CRASHED='killing'|" "$DIR2/state.env"
+rc=0
+err="$("$SOAK" check "$DIR2" --mixed-min-s 2 --durable-min-s 2 --rss-base-s 1 --full-ssd-window-s 1 --min-verify-keys 100 2>&1)" || rc=$?
+if [[ "$rc" != 0 && "$err" == *"mixed_crash_missing"* ]]; then
+    pass "soak.sh check rejects state.env with MIXED_CRASHED=killing"
+else
+    fail "soak.sh check should have rejected MIXED_CRASHED=killing (rc=$rc err=$err)"
+fi
+
+sed -i "/^MIXED_CRASHED=/d" "$DIR2/state.env"
+rc=0
+err="$("$SOAK" check "$DIR2" --mixed-min-s 2 --durable-min-s 2 --rss-base-s 1 --full-ssd-window-s 1 --min-verify-keys 100 2>&1)" || rc=$?
+if [[ "$rc" != 0 && "$err" == *"mixed_crash_missing"* ]]; then
+    pass "soak.sh check rejects completed fixture with MIXED_CRASHED deleted"
+else
+    fail "soak.sh check should have rejected missing MIXED_CRASHED (rc=$rc err=$err)"
+fi
+
+# Test 3: TERM immediately after required SIGKILL (as soon as MIXED_CRASHED='killing'
+# is written) does NOT fail the run; state saves PHASE='mixed_verify' and
+# MIXED_CRASHED='1', and resume completes without a second crash and passes check.
+T3="$TMP/t3"
+BIN3="$T3/bin"
+DIR3="$T3/run"
+EVT3="$T3/events.log"
+mkdir -p "$DIR3"
+: >"$EVT3"
+make_stubs "$BIN3" "$EVT3"
+
+BENCH_BIN_DIR="$BIN3" \
+    SOAK_SHARD_GB=0.0625 \
+    SOAK_RAM_GB=0.03125 \
+    SOAK_MIXED_SECONDS=2 \
+    SOAK_DURABLE_SECONDS=2 \
+    SOAK_SAMPLE_S=1 \
+    SOAK_VERIFY_KEYS=100 \
+    "$SOAK" run --dir "$DIR3" >/dev/null 2>&1 &
+soak3_pid=$!
+
+sent_term=0
+for _ in $(seq 1 400); do
+    if [[ -f "$DIR3/state.env" ]] && grep -q "^MIXED_CRASHED='killing'$" "$DIR3/state.env" 2>/dev/null; then
+        kill -TERM "$soak3_pid" 2>/dev/null || true
+        sent_term=1
+        break
+    fi
+    if ! kill -0 "$soak3_pid" 2>/dev/null; then
+        break
+    fi
+    sleep 0.01
+done
+rc3=0
+wait "$soak3_pid" || rc3=$?
+
+# Even if the killing window closed before the poller caught it, also test
+# deterministically by holding SIGKILL briefly in a slow-reap wrapper or
+# checking the live hit. Make it deterministic with a python watcher if needed.
+if ((sent_term == 0)); then
+    # Deterministic reproduction: wrap bench_verify to not run, start from
+    # mixed_verify with MIXED_CRASHED=0, watch for MIXED_CRASHED='killing' at 1ms.
+    T3B="$TMP/t3b"
+    BIN3B="$T3B/bin"
+    DIR3B="$T3B/run"
+    EVT3B="$T3B/events.log"
+    mkdir -p "$DIR3B"
+    : >"$EVT3B"
+    make_stubs "$BIN3B" "$EVT3B"
+    cp -R "$DIR1/mixed-store" "$DIR3B/mixed-store"
+    grep -v ',durable,' "$DIR1/soak.csv" >"$DIR3B/soak.csv"
+    sed \
+        -e "s|^PHASE='done'$|PHASE='mixed_verify'|" \
+        -e "s|^MIXED_CRASHED='1'$|MIXED_CRASHED='0'|" \
+        -e "s|^MIXED_SERVER_PID=.*$|MIXED_SERVER_PID=''|" \
+        -e "s|^MIXED_SERVER_START=.*$|MIXED_SERVER_START=''|" \
+        -e "s|^MIXED_PORT=.*$|MIXED_PORT=''|" \
+        -e "s|^DURABLE_ELAPSED_S=.*$|DURABLE_ELAPSED_S='0'|" \
+        -e "s|^DURABLE_ELAPSED_MS=.*$|DURABLE_ELAPSED_MS='0'|" \
+        "$DIR1/state.env" >"$DIR3B/state.env"
+
+    python3 - "$SOAK" "$BIN3B" "$DIR3B" <<'PY'
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+soak, bin_dir, run_dir = sys.argv[1:4]
+env = os.environ.copy()
+env["BENCH_BIN_DIR"] = bin_dir
+p = subprocess.Popen([soak, "run", "--dir", run_dir], env=env,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+state = Path(run_dir) / "state.env"
+sent = False
+deadline = time.monotonic() + 15.0
+while time.monotonic() < deadline and p.poll() is None:
+    try:
+        txt = state.read_text()
+    except OSError:
+        txt = ""
+    if "MIXED_CRASHED='killing'" in txt:
+        p.send_signal(signal.SIGTERM)
+        sent = True
+        break
+    time.sleep(0.001)
+rc = p.wait(timeout=15)
+assert sent, "failed to observe MIXED_CRASHED='killing' window"
+assert rc == 143, f"expected exit 143 on TERM during kill9, got {rc}"
+txt = state.read_text()
+assert "PHASE='mixed_verify'" in txt, f"unexpected PHASE after TERM: {txt}"
+assert "MIXED_CRASHED='1'" in txt, f"expected MIXED_CRASHED='1' after TERM: {txt}"
+PY
+    pass "TERM immediately during/after SIGKILL saves PHASE=mixed_verify and MIXED_CRASHED=1"
+
+    BENCH_BIN_DIR="$BIN3B" "$SOAK" run --dir "$DIR3B" >/dev/null 2>&1
+    python3 - "$EVT3B" <<'PY'
+import sys
+from pathlib import Path
+
+lines = Path(sys.argv[1]).read_text().splitlines()
+verify_idx = lines.index("bench_verify")
+mixed_starts = [l.split()[1] for l in lines[:verify_idx] if l.startswith("server_start ") and l.endswith("/mixed-store")]
+assert len(mixed_starts) == 2, f"expected exactly 1 pre-crash + 1 post-crash start (no second crash), got {lines[:verify_idx]}"
+PY
+    if chk_out="$("$SOAK" check "$DIR3B" --mixed-min-s 2 --durable-min-s 2 --rss-base-s 1 --full-ssd-window-s 1 --min-verify-keys 100 2>&1)"; then
+        pass "resume after TERM during SIGKILL completes without second crash and passes check"
+    else
+        fail "resume after TERM during SIGKILL failed check: $chk_out"
+    fi
+else
+    if [[ "$rc3" == 143 ]] && grep -q "^PHASE='mixed_verify'$" "$DIR3/state.env" && grep -q "^MIXED_CRASHED='1'$" "$DIR3/state.env"; then
+        pass "TERM immediately during/after SIGKILL saves PHASE=mixed_verify and MIXED_CRASHED=1"
+    else
+        fail "TERM during SIGKILL produced rc=$rc3 state=$(grep -E '^(PHASE|MIXED_CRASHED)=' "$DIR3/state.env" | tr '\n' ' ')"
+    fi
+    BENCH_BIN_DIR="$BIN3" "$SOAK" run --dir "$DIR3" >/dev/null 2>&1
+    if chk_out="$("$SOAK" check "$DIR3" --mixed-min-s 2 --durable-min-s 2 --rss-base-s 1 --full-ssd-window-s 1 --min-verify-keys 100 2>&1)"; then
+        pass "resume after TERM during SIGKILL completes without second crash and passes check"
+    else
+        fail "resume after TERM during SIGKILL failed check: $chk_out"
+    fi
+fi
+
+# Test 4: Hard-interrupted run with MIXED_CRASHED='killing' and dead server
+# refuses resume with a clear reason (never passes).
+T4="$TMP/t4"
+BIN4="$T4/bin"
+DIR4="$T4/run"
+EVT4="$T4/events.log"
+mkdir -p "$DIR4"
+: >"$EVT4"
+make_stubs "$BIN4" "$EVT4"
+cp -R "$DIR1/mixed-store" "$DIR4/mixed-store"
+grep -v ',durable,' "$DIR1/soak.csv" >"$DIR4/soak.csv"
+sed \
+    -e "s|^PHASE='done'$|PHASE='mixed_verify'|" \
+    -e "s|^MIXED_CRASHED='1'$|MIXED_CRASHED='killing'|" \
+    -e "s|^MIXED_SERVER_PID=.*$|MIXED_SERVER_PID='999999'|" \
+    -e "s|^MIXED_SERVER_START=.*$|MIXED_SERVER_START='12345'|" \
+    -e "s|^MIXED_PORT=.*$|MIXED_PORT=''|" \
+    "$DIR1/state.env" >"$DIR4/state.env"
+
+rc=0
+err="$(BENCH_BIN_DIR="$BIN4" "$SOAK" run --dir "$DIR4" 2>&1)" || rc=$?
+if [[ "$rc" != 0 && "$err" == *"before crash result was recorded"* ]]; then
+    pass "resume with MIXED_CRASHED=killing and dead server refuses with clear reason"
+else
+    fail "expected refusal for MIXED_CRASHED=killing with dead server (rc=$rc err=$err)"
+fi
+
+# Test 4b: Hard-interrupted run with MIXED_CRASHED='killing' and THIS soak's
+# live server still running resumes cleanly by completing SIGKILL and passing check.
+T4B="$TMP/t4b"
+BIN4B="$T4B/bin"
+DIR4B="$T4B/run"
+EVT4B="$T4B/events.log"
+mkdir -p "$DIR4B"
+: >"$EVT4B"
+make_stubs "$BIN4B" "$EVT4B"
+cp -R "$DIR1/mixed-store" "$DIR4B/mixed-store"
+grep -v ',durable,' "$DIR1/soak.csv" >"$DIR4B/soak.csv"
+"$BIN4B/emberkv-server" run --dir "$DIR4B/mixed-store" --port 29997 >/dev/null 2>&1 &
+live4b_pid=$!
+for _ in $(seq 1 40); do
+    [[ -r "/proc/$live4b_pid/stat" ]] && break
+    sleep 0.02
+done
+live4b_start="$(awk -F') ' '{ split($NF, a, " "); print a[20] }' "/proc/$live4b_pid/stat")"
+sed \
+    -e "s|^PHASE='done'$|PHASE='mixed_verify'|" \
+    -e "s|^MIXED_CRASHED='1'$|MIXED_CRASHED='killing'|" \
+    -e "s|^MIXED_SERVER_PID=.*$|MIXED_SERVER_PID='$live4b_pid'|" \
+    -e "s|^MIXED_SERVER_START=.*$|MIXED_SERVER_START='$live4b_start'|" \
+    -e "s|^MIXED_PORT=.*$|MIXED_PORT='29997'|" \
+    -e "s|^DURABLE_ELAPSED_S=.*$|DURABLE_ELAPSED_S='0'|" \
+    -e "s|^DURABLE_ELAPSED_MS=.*$|DURABLE_ELAPSED_MS='0'|" \
+    "$DIR1/state.env" >"$DIR4B/state.env"
+
+BENCH_BIN_DIR="$BIN4B" "$SOAK" run --dir "$DIR4B" >/dev/null 2>&1
+wait "$live4b_pid" 2>/dev/null || true
+if ! kill -0 "$live4b_pid" 2>/dev/null && ! grep -q "server_graceful $live4b_pid " "$EVT4B"; then
+    pass "resume with MIXED_CRASHED=killing and live verified server completes SIGKILL"
+else
+    fail "resume with MIXED_CRASHED=killing did not SIGKILL live server"
+fi
+if chk_out="$("$SOAK" check "$DIR4B" --mixed-min-s 2 --durable-min-s 2 --rss-base-s 1 --full-ssd-window-s 1 --min-verify-keys 100 2>&1)"; then
+    pass "resume from MIXED_CRASHED=killing with live server passes soak.sh check"
+else
+    fail "resume from MIXED_CRASHED=killing failed check: $chk_out"
+fi
+
+# Test 5: Stale PID pointing to ANOTHER soak's live mixed-store server must NOT
+# pass identity check and must NEVER receive SIGKILL or SIGTERM.
+T5="$TMP/t5"
+BIN5="$T5/bin"
+DIR5A="$T5/soak-a"
+DIR5B="$T5/soak-b"
+EVT5="$T5/events.log"
+mkdir -p "$DIR5A/mixed-store" "$DIR5B/mixed-store"
+: >"$EVT5"
+make_stubs "$BIN5" "$EVT5"
+
+# Start a live emberkv-server belonging to soak-b's mixed-store.
+"$BIN5/emberkv-server" run --dir "$DIR5B/mixed-store" --port 29999 >/dev/null 2>&1 &
+other_pid=$!
+for _ in $(seq 1 40); do
+    [[ -r "/proc/$other_pid/stat" ]] && break
+    sleep 0.02
+done
+other_start="$(awk -F') ' '{ split($NF, a, " "); print a[20] }' "/proc/$other_pid/stat")"
+
+cp -R "$DIR1/mixed-store"/* "$DIR5A/mixed-store/"
+grep -v ',durable,' "$DIR1/soak.csv" >"$DIR5A/soak.csv"
+sed \
+    -e "s|^PHASE='done'$|PHASE='mixed_verify'|" \
+    -e "s|^MIXED_CRASHED='1'$|MIXED_CRASHED='0'|" \
+    -e "s|^MIXED_SERVER_PID=.*$|MIXED_SERVER_PID='$other_pid'|" \
+    -e "s|^MIXED_SERVER_START=.*$|MIXED_SERVER_START='$other_start'|" \
+    -e "s|^MIXED_PORT=.*$|MIXED_PORT='29999'|" \
+    "$DIR1/state.env" >"$DIR5A/state.env"
+
+rc=0
+err="$(BENCH_BIN_DIR="$BIN5" "$SOAK" run --dir "$DIR5A" 2>&1)" || rc=$?
+if [[ "$rc" != 0 ]] && kill -0 "$other_pid" 2>/dev/null; then
+    pass "stale PID pointing to another soak's mixed-store is refused and never signalled by run"
+else
+    fail "soak run signalled or accepted another soak's server (rc=$rc alive=$(kill -0 "$other_pid" 2>/dev/null && echo 1 || echo 0) err=$err)"
+fi
+
+# Also test soak.sh stop with that stale PID pointing to soak-b's server (even
+# with matching start time) and with a wrong start time on soak-a's own store.
+sed -i \
+    -e "s|^MIXED_SERVER_PID=.*$|MIXED_SERVER_PID='$other_pid'|" \
+    -e "s|^MIXED_SERVER_START=.*$|MIXED_SERVER_START='$other_start'|" \
+    "$DIR5A/state.env"
+"$SOAK" stop --dir "$DIR5A" >/dev/null 2>&1 || true
+if kill -0 "$other_pid" 2>/dev/null; then
+    pass "soak stop never signals another soak's mixed-store server"
+else
+    fail "soak stop killed another soak's mixed-store server!"
+fi
+
+# Clean up soak-b's stub server.
+kill -TERM "$other_pid" 2>/dev/null || true
+wait "$other_pid" 2>/dev/null || true
+
+# Also verify wrong start time for THIS soak's own server is never signalled.
+"$BIN5/emberkv-server" run --dir "$DIR5A/mixed-store" --port 29998 >/dev/null 2>&1 &
+own_pid=$!
+for _ in $(seq 1 40); do
+    [[ -r "/proc/$own_pid/stat" ]] && break
+    sleep 0.02
+done
+sed -i \
+    -e "s|^MIXED_SERVER_PID=.*$|MIXED_SERVER_PID='$own_pid'|" \
+    -e "s|^MIXED_SERVER_START=.*$|MIXED_SERVER_START='9999999999999'|" \
+    "$DIR5A/state.env"
+"$SOAK" stop --dir "$DIR5A" >/dev/null 2>&1 || true
+if kill -0 "$own_pid" 2>/dev/null; then
+    pass "soak stop never signals server when start time disagrees"
+else
+    fail "soak stop signalled server with mismatched start time!"
+fi
+kill -TERM "$own_pid" 2>/dev/null || true
+wait "$own_pid" 2>/dev/null || true
 
 echo "=== soak-scripts results: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 ((FAIL_COUNT == 0))

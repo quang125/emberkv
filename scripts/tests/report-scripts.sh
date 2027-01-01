@@ -128,7 +128,8 @@ for workload, speed in zip("ABC", (200, 300, 450)):
                       f"window_1_ops_per_s={rate}.0\nwindow_2_ops_per_s={rate}.0\n"
                       f"window_3_ops_per_s={rate}.0\n")
             else:
-                write(f"{name}/run-{i}-measure.log", f"ops_per_s={rate}\np99_us=12\n")
+                write(f"{name}/run-{i}-measure.log",
+                      f"ops={rate * 60}\nelapsed_s=60.000000\nops_per_s={rate}\np99_us=12\n")
 PY
 
 build() {
@@ -363,8 +364,8 @@ for workload, speed in zip("ABC", (200, 300, 450)):
         for i in range(1, 4):
             write(f"{name}/run-{i}-env.json", env)
             write(f"{name}/run-{i}-metrics", f"3 {rate} 512\n")
-            write(f"{name}/run-{i}-measure.log", f"ops_per_s={rate}\np99_us=12\n")
             if system == "emberkv":
+                write(f"{name}/run-{i}-measure.log", f"ops_per_s={rate}\np99_us=12\n")
                 write(f"{name}/emberkv-report-run-{i}.txt",
                       f"[params]\ncommand=ycsb\nworkload={workload}\ntransport=embedded\n"
                       f"keys=102\nkey_size=16\nvalue_size=84\nget_pct={get_pcts[workload]}\n"
@@ -377,6 +378,9 @@ for workload, speed in zip("ABC", (200, 300, 450)):
                       f"[warmup]\nwindows=3\nelapsed_s=15.000000\nstable_spread_pct=0.00\n"
                       f"window_1_ops_per_s={rate}.0\nwindow_2_ops_per_s={rate}.0\n"
                       f"window_3_ops_per_s={rate}.0\n")
+            else:
+                write(f"{name}/run-{i}-measure.log",
+                      f"ops={rate * 60}\nelapsed_s=60.000000\nops_per_s={rate}\np99_us=12\n")
 PY
 cp -R "$RAW" "$TMP/clean_raw"
 
@@ -409,8 +413,8 @@ for w in workloads:
         (raw / name / "summary.json").write_text(json.dumps(s))
         for i, v in enumerate(vals, 1):
             (raw / name / f"run-{i}-metrics").write_text(f"3 {v} 512\n")
-            (raw / name / f"run-{i}-measure.log").write_text(f"ops_per_s={v}\np99_us=12\n")
             if system == "emberkv":
+                (raw / name / f"run-{i}-measure.log").write_text(f"ops_per_s={v}\np99_us=12\n")
                 (raw / name / f"emberkv-report-run-{i}.txt").write_text(
                     f"[params]\ncommand=ycsb\nworkload={w}\ntransport=embedded\n"
                     f"keys=102\nkey_size=16\nvalue_size=84\nget_pct={get_pcts[w]}\n"
@@ -423,6 +427,9 @@ for w in workloads:
                     f"[warmup]\nwindows=3\nelapsed_s=15.000000\nstable_spread_pct=0.00\n"
                     f"window_1_ops_per_s={v}.0\nwindow_2_ops_per_s={v}.0\n"
                     f"window_3_ops_per_s={v}.0\n")
+            else:
+                (raw / name / f"run-{i}-measure.log").write_text(
+                    f"ops={v * 60}\nelapsed_s=60.000000\nops_per_s={v}\np99_us=12\n")
 PY
 }
 
@@ -668,14 +675,17 @@ def make_cfg(name, ops_list, mount_opts, has_report):
     for i, ops in enumerate(ops_list, 1):
         (d / f"run-{i}-env.json").write_text(json.dumps(run_env))
         (d / f"run-{i}-metrics").write_text(f"3 {ops} 512\n")
-        (d / f"run-{i}-measure.log").write_text(f"ops_per_s={ops}\np99_us=10\nram_peak_bytes=512\n")
         if has_report:
+            (d / f"run-{i}-measure.log").write_text(f"ops_per_s={ops}\np99_us=10\nram_peak_bytes=512\n")
             (d / f"emberkv-report-run-{i}.txt").write_text(
                 f"[params]\ncommand=mix\ntransport=tcp\nkeys=100\nkey_size=16\nvalue_size=16\n"
                 f"[result]\nops={ops * 60}\nrequests={ops * 60}\nelapsed_s=60.000000\n"
                 f"ops_per_s={ops}\np99_us=10.0\nhit_rate_cache=1.0000\n"
                 "hit_durable=0\nmiss_durable=0\n"
                 "err_full=0\nerr_corrupt=0\nlatency_over_100s=0\n")
+        else:
+            (d / f"run-{i}-measure.log").write_text(
+                f"ops={ops * 60}\nelapsed_s=60.000000\nops_per_s={ops}\np99_us=10\nram_peak_bytes=512\n")
 make_cfg("emberkv-ram-uniform-get", [90, 95, 115], "rw", True)
 make_cfg("valkey-ram-uniform-get", [100, 90, 110], "rw", False)
 PY
@@ -845,7 +855,13 @@ def make_trace(name, ops, mem_bytes):
     for i in range(1, 4):
         (d / f"run-{i}-env.json").write_text(json.dumps(env))
         (d / f"run-{i}-metrics").write_text(f"3 {ops} 512\n")
-        (d / f"run-{i}-measure.log").write_text(f"ops_per_s={ops}\n")
+        if name == "emberkv-trace":
+            (d / f"run-{i}-measure.log").write_text(f"ops_per_s={ops}\n")
+            (d / f"run-{i}-trace-summary.txt").write_text(
+                "total=100\nsent=100\nskipped=0\nskipped_pct=0.00\nerr_full=0\nreplayed_s=86400\nbehind_s=0.125\n")
+        else:
+            (d / f"run-{i}-measure.log").write_text(
+                f"ops={ops * 60}\nelapsed_s=60.000000\nops_per_s={ops}\n")
 make_trace("emberkv-trace", 100, 2 * 1024**3)
 make_trace("cachelib-trace", 200, 8 * 1024**3)
 PY
@@ -948,5 +964,136 @@ contains "H7 <16 cores prints 4-shard zipf ops/s" "| 4-shard batched Zipf 0.99 (
 contains "H7 <16 cores prints 4-shard batched ratio" "| 4-shard batched Zipf/uniform ratio (%) | 3 | 90 (90 .. 90) (VM) | server |"
 contains "H7 <16 cores prints 4-shard depth-1 ratio" "| 4-shard depth-1 Zipf/uniform ratio (%) | 3 | 82 (82 .. 82) (VM) | server |"
 "$REPORT" check "$OUT" "$RAW"
+
+# --- Second review regressions & VM governor / env rejection rules ---
+
+# Finding 5: Valid 4.9984% warm-up spread printed to 1 decimal place (999.9, 1004.3, 1050.9) passes,
+# while genuinely unstable tail windows (1000.0, 1000.0, 1060.0) are rejected.
+reset_raw
+python3 - "$RAW" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1]) / "emberkv-h5-ycsb-a" / "emberkv-report-run-1.txt"
+txt = p.read_text()
+txt = txt.replace(
+    "stable_spread_pct=0.00\nwindow_1_ops_per_s=200.0\nwindow_2_ops_per_s=200.0\nwindow_3_ops_per_s=200.0",
+    "stable_spread_pct=5.00\nwindow_1_ops_per_s=999.9\nwindow_2_ops_per_s=1004.3\nwindow_3_ops_per_s=1050.9",
+)
+p.write_text(txt)
+PY
+build
+contains "Finding 5: valid 4.9984% rounded warm-up spread passes H5" "| H5 | >= 3 times | 3 | 3 .. 3 | 3 | 3 | MET |"
+python3 - "$RAW" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1]) / "emberkv-h5-ycsb-a" / "emberkv-report-run-1.txt"
+txt = p.read_text()
+txt = txt.replace(
+    "stable_spread_pct=5.00\nwindow_1_ops_per_s=999.9\nwindow_2_ops_per_s=1004.3\nwindow_3_ops_per_s=1050.9",
+    "stable_spread_pct=4.00\nwindow_1_ops_per_s=1000.0\nwindow_2_ops_per_s=1000.0\nwindow_3_ops_per_s=1060.0",
+)
+p.write_text(txt)
+PY
+build
+contains "Finding 5: truly unstable tail windows rejected even with forged spread" "warm-up tail windows are not stable"
+
+# Finding 6: RocksDB with ops=1 and elapsed_s=0.01 (or missing ops/elapsed_s) is rejected
+reset_raw
+printf 'ops=1\nelapsed_s=0.01\nops_per_s=100\np99_us=12\n' >"$RAW/rocksdb-h5-ycsb-a/run-1-measure.log"
+build
+contains "Finding 6: RocksDB ops=1 elapsed_s=0.01 rejected" "| H5 | >= 3 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+contains "Finding 6: RocksDB rejection explains too few ops" "completed too few operations"
+
+reset_raw
+printf 'ops_per_s=100\np99_us=12\n' >"$RAW/rocksdb-h5-ycsb-b/run-1-measure.log"
+build
+contains "Finding 6: RocksDB missing ops/elapsed_s rejected" "| H5 | >= 3 times | Unavailable | Unavailable | 3 | Unavailable | INCONCLUSIVE |"
+
+# Finding 7: Removing all emberkv-trace summaries is refused, and behind_s=72.001 is rejected (72.000 passes)
+reset_raw
+python3 - "$RAW" <<'PY'
+import json, sys
+from pathlib import Path
+raw = Path(sys.argv[1])
+env = json.loads((raw / "env.json").read_text())
+name = "emberkv-trace"
+d = raw / name
+d.mkdir(parents=True, exist_ok=True)
+def stats(v):
+    return {"runs": [v]*3, "median": v, "min": v, "max": v, "range": 0}
+(d / "summary.json").write_text(json.dumps({
+    "schema_version": 1, "name": name, "status": "ok", "error": None, "preparation": "both",
+    "drive": "nvme0n1", "cgroup_mode": "dir", "mem_limit_bytes": 2147483648, "runs_requested": 3,
+    "stable_window_count": 3, "warmup_windows": [3, 3, 3],
+    "ops_per_s": stats(100), "bytes_written": stats(512),
+}))
+for i in range(1, 4):
+    (d / f"run-{i}-env.json").write_text(json.dumps(env))
+    (d / f"run-{i}-metrics").write_text("3 100 512\n")
+    (d / f"run-{i}-measure.log").write_text("ops_per_s=100\n")
+    (d / f"run-{i}-trace-summary.txt").write_text(
+        "total=100\nsent=100\nskipped=0\nskipped_pct=0.00\nerr_full=0\nreplayed_s=86400\nbehind_s=72.000\n")
+PY
+build
+contains "Finding 7: trace summary at exact bench.sh lag limit 72.000 passes" "| emberkv-trace | 3 | 100 (100 .. 100) |"
+sed -i 's/behind_s=72.000/behind_s=72.001/' "$RAW/emberkv-trace/run-1-trace-summary.txt"
+build
+contains "Finding 7: trace summary with behind_s=72.001 rejected" "trace replay fell behind the server clock"
+rm -f "$RAW/emberkv-trace"/run-*-trace-summary.txt
+build
+contains "Finding 7: removing all trace summaries is refused" "missing or mismatched trace-summary files"
+
+# Finding 8 (NOTE) + VM frequency_governor null + VM label independent of env.json completeness + check fails on rejected env
+reset_raw
+python3 - "$RAW" <<'PY'
+import json, sys
+from pathlib import Path
+raw = Path(sys.argv[1])
+for path in raw.rglob("*env.json"):
+    d = json.loads(path.read_text())
+    d["virtualization"]["is_vm"] = True
+    d["cpu"]["frequency_governor"] = None
+    d["reasons"]["cpu.frequency_governor"] = "cpufreq scaling_governor missing or unreadable"
+    path.write_text(json.dumps(d))
+h6 = raw / "h6" / "h6-summary.json"
+s = json.loads(h6.read_text())
+s["validity"] = "vm"
+s["diagnostic_reasons"] = ["virtual_machine"]
+h6.write_text(json.dumps(s))
+PY
+build
+contains "Finding 8: VM banner clarifies measured values are labelled VM" "Every verdict and measured value below is labelled VM."
+contains "VM: null frequency_governor accepted" "| H1 | <= 13 bytes | 13 (VM) | 13 .. 13 (VM) | 3 | 13 (VM) | MET (VM) |"
+contains "VM: null frequency_governor rendered as not visible, VM" '| cpu.frequency_governor | not visible, VM | `env.json` |'
+"$REPORT" check "$OUT" "$RAW"
+echo "PASS: VM: report check passes with null frequency_governor"
+
+# Incomplete VM env.json (e.g. git.dirty=true): VM label still present, and check MUST exit non-zero
+python3 - "$RAW/env.json" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+d = json.loads(p.read_text())
+d["git"]["dirty"] = True
+p.write_text(json.dumps(d))
+PY
+build
+contains "VM: incomplete env.json still keeps VM banner" "# Final measurement report (VM)"
+contains "VM: incomplete env.json still labels verdicts VM" "| INCONCLUSIVE (VM) |"
+reject "VM: report check exits nonzero when environment was rejected" "$OUT" "campaign environment rejected"
+
+# Bare metal: null frequency_governor stays required AND check exits non-zero
+reset_raw
+python3 - "$RAW/env.json" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+d = json.loads(p.read_text())
+d["cpu"]["frequency_governor"] = None
+p.write_text(json.dumps(d))
+PY
+build
+contains "Bare metal: null frequency_governor still rejected" "missing or invalid machine metadata cpu.frequency_governor"
+reject "Bare metal: report check exits nonzero when frequency_governor is null" "$OUT" "campaign environment rejected"
 
 echo "REPORT SCRIPT TESTS OK"
