@@ -98,6 +98,9 @@
 #                          wrote nothing, or whose recovery replayed nothing. BENCH_BIN_DIR.
 set -euo pipefail
 
+LC_ALL=C
+export LC_ALL
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 

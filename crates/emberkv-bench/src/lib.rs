@@ -4,8 +4,10 @@
 //! workloads A, B, C, D, and F, and `trace` replays Twitter cache-trace CSV
 //! files. Supports closed-loop and open-loop pacing, mixed durable/cache
 //! classes with configurable TTL distributions, optional result files with full
-//! `STATS` snapshots, and an in-process embedded mode backed by `emberkv-core`
-//! and `emberkv-uring` without TCP.
+//! `STATS` snapshots, an in-process embedded mode backed by `emberkv-core` and
+//! `emberkv-uring` without TCP, and `--proto <ember|resp>` (default `ember`)
+//! for TCP `fill` and `mix` runs so one load generator can measure emberkv,
+//! Redis, and Valkey.
 
 #![forbid(unsafe_code)]
 
@@ -14,6 +16,7 @@ pub mod fsync_floor;
 pub mod hist;
 pub mod record;
 pub mod report;
+pub mod resp;
 pub mod trace;
 pub mod workload;
 
@@ -42,9 +45,11 @@ use crate::record::{
     classify_value, versioned_value, RecordTable, VerifyOutcome, MIN_RECORD_VALUE_SIZE,
 };
 use crate::report::{collect_tcp_stats, format_hit_rate, format_us, RunReport, StatsSnapshot};
+use crate::resp::{RespClient, RespReply};
 use crate::trace::{replay_trace, TraceCfg, DEFAULT_MAX_SECONDS, DEFAULT_SPEED};
 use crate::workload::{
     choose_class, digits, key_for, value_for, Mode, Rng, TtlDist, Workload, Zipf, SEED,
+    WARMUP_SEED_SALT,
 };
 
 /// Exit code of a bad command line.
@@ -54,9 +59,13 @@ pub const EXIT_FAILURE: i32 = 1;
 
 /// How to run the program, printed on a bad command line.
 pub const USAGE: &str = "usage:
-  emberkv-bench fill --port <base port> [--host <host>] --keys <n> --key-size <bytes> --value-size <bytes> [--class cache|durable] [--record <path>] [--record-seed <u64>]
+  emberkv-bench fill --port <base port> [--host <host>] [--proto ember|resp] --keys <n> --key-size <bytes> --value-size <bytes> [--class cache|durable] [--record <path>] [--record-seed <u64>]
   emberkv-bench stats --port <base port> [--host <host>] [--shard <id|all>]
   emberkv-bench mix  (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
+                     [--proto ember|resp]
+                       resp is TCP only (single port); accepts --class cache (or --durable-pct 0)
+                       and --class durable (plain SET; server durability config); --record and
+                       --per-shard are usage errors and emberkv STATS are reported as absent
                      --keys <n> --get-pct <0..100> (--seconds <s> | --ops <n>) (--conns <c> | --threads <t>) --zipf <theta>
                      [--warmup-seconds <s, default 0>] [--warmup-max-seconds <s, default 20 * warmup-seconds>]
                        warm-up runs in windows of --warmup-seconds until 3 in a row are stable
@@ -66,14 +75,21 @@ pub const USAGE: &str = "usage:
                      [--key-size <bytes, default 16>] [--value-size <bytes, default 16>]
                      [--class cache|durable | --durable-pct <0..100>]
                      [--cache-keys <n>] [--ttl <0|none|s|min..max|t:w,...>]
+                       ttl granularity: emberkv expires on whole wall-clock seconds, so an
+                       entry lives between ttl-1 and ttl seconds; --proto resp sends PX ms
+                       and keeps the full ttl. Do not compare hit_ratio across them with
+                       TTLs of a few seconds
                      [--mode closed|open] [--rate <ops/s>]
                      [--pin-cores <c1,c2,...|a-b>] [--per-shard]
                      [--record <path>] [--allow-err-full] [--allow-all-miss]
                      [--seed <u64>] [--out <path>]
+                       every run prints hit_ratio=<GET hits / GETs> (na without GETs); a miss
+                       is a cheap operation, so compare throughput only at similar ratios
                      [--pipeline <1..=1023, default 1>]
                        above 1 (TCP, closed loop only) each thread sends that many requests as one
-                       batch; the latency of a request is from the send of its batch until the
-                       client has read its own reply (replies are read shard by shard)
+                       batch; the latency of a request is from right before batch encoding until
+                       the client has read its own reply (on multi-shard emberkv, replies are
+                       drained shard by shard, so higher-numbered shards wait behind earlier ones)
   emberkv-bench ycsb --workload <a|b|c|d|f>
                      (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
                      --keys <n> --seconds <s> (--conns <c> | --threads <t>) [--zipf <theta, default 0.99>]
@@ -85,6 +101,7 @@ pub const USAGE: &str = "usage:
                      [--key-size <bytes, default 16>] [--value-size <bytes, default 16>]
                      [--class cache|durable | --durable-pct <0..100>]
                      [--ttl <0|none|s|min..max|t:w,...>]
+                       emberkv expires on whole seconds: an entry lives ttl-1 to ttl seconds
                      [--mode closed|open] [--rate <ops/s>]
                      [--pin-cores <c1,c2,...|a-b>] [--per-shard]
                      [--seed <u64>] [--out <path>]
@@ -145,10 +162,6 @@ const RUN_VALUE_FLAGS: &[&str] = &[
     "dir",
 ];
 
-/// Seed salt XORed with `spec.seed` during the optional in-process warm-up
-/// phase so warm-up draws from the same distribution without replaying the
-/// exact sequence of the measured window.
-const WARMUP_SEED_SALT: u64 = 0x5741_524D_5550_5345;
 /// Consecutive warm-up windows required to declare steady state (T-9.2 item 3).
 const WARMUP_STABLE_WINDOWS: usize = 3;
 /// Maximum allowed relative spread `((max - min) / mean) * 100` across the
@@ -158,6 +171,11 @@ const WARMUP_STABLE_SPREAD_PCT: f64 = 5.0;
 const WARMUP_DEFAULT_MAX_MULTIPLIER: f64 = 20.0;
 /// Linux `/sys/block/<dev>/stat` sector unit in bytes.
 const SECTOR_BYTES: u64 = 512;
+/// Open-loop spin lead time before a scheduled send deadline (F1).
+const OPEN_SPIN_LEAD: Duration = Duration::from_micros(300);
+/// Open-loop pacing error threshold: sends starting later than this after
+/// their schedule increment `late_starts` (F1).
+const LATE_START_THRESHOLD: Duration = Duration::from_micros(20);
 
 /// Boolean flags shared by `mix` and `ycsb`.
 const RUN_BOOL_FLAGS: &[&str] = &[
@@ -215,7 +233,15 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError> {
         "fill" => {
             let cfg = FillCfg::parse(rest)?;
             let done = fill(&cfg)?;
-            write_lines(out, &[("filled", done.to_string())])
+            write_lines(out, &[("filled", done.to_string())])?;
+            if cfg.proto == Proto::Resp && cfg.class == Class::Durable {
+                if let Err(e) = writeln!(out, "resp_class=durable durability=server_config") {
+                    return failed(format!("cannot write the result: {e}"));
+                }
+                out.flush()
+                    .or_else(|e| failed(format!("cannot write the result: {e}")))?;
+            }
+            Ok(())
         }
         "stats" => {
             let flags = Flags::parse(rest, &["host", "port", "shard"], &[])?;
@@ -281,6 +307,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError> {
                     ("skipped", s.skipped.to_string()),
                     ("skipped_pct", format!("{:.2}", s.skipped_pct())),
                     ("err_full", s.err_full.to_string()),
+                    ("speed", format!("{}", cfg.speed)),
                     ("replayed_s", s.span_s.to_string()),
                     ("behind_s", format!("{:.3}", s.behind_s)),
                 ],
@@ -340,6 +367,7 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
     if let Some(path) = &spec.out_path {
         let report = RunReport {
             params: spec.params(),
+            client_connections: r.client_connections,
             ops: r.ops,
             requests: r.requests,
             elapsed_s: r.elapsed_s,
@@ -354,7 +382,13 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
             err_full: r.err_full,
             err_corrupt: r.err_corrupt,
             latency_over_100s: r.over_max,
-            shard_ops: r.shard_ops.clone(),
+            pacing: r.pacing,
+            late_starts: r.late_starts,
+            shard_ops: if spec.proto == Proto::Resp {
+                Vec::new()
+            } else {
+                r.shard_ops.clone()
+            },
             warmup_windows: r.warmup_windows.clone(),
             warmup_elapsed_s: r.warmup_elapsed_s,
             warmup_stable_spread_pct: r.warmup_stable_spread_pct,
@@ -365,6 +399,10 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
             shutdown_device_bytes_written: r.shutdown_device_bytes_written,
             stats_before: r.stats_before.clone(),
             stats_after: r.stats_after.clone(),
+            resp_durable: spec.proto == Proto::Resp && spec.durable_pct == 100,
+            emberkv_stats_absent: spec.proto == Proto::Resp,
+            info_before: r.info_before.clone(),
+            info_after: r.info_after.clone(),
         };
         if let Err(e) = report.write_to(path) {
             return failed(e);
@@ -379,6 +417,14 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
     if r.over_max > 0 {
         summary.push(("latency_over_100s".to_string(), r.over_max.to_string()));
     }
+    if let Some(late) = r.late_starts {
+        summary.push(("late_starts".to_string(), late.to_string()));
+    }
+    // A miss costs less than a hit, so the ratio stands next to the throughput.
+    summary.push((
+        "hit_ratio".to_string(),
+        format_hit_rate(r.hit_cache + r.hit_durable, r.miss_cache + r.miss_durable),
+    ));
     if spec.per_shard {
         for (shard, rate) in r.shard_ops_per_s.iter().enumerate() {
             summary.push((format!("shard_{shard}_ops_per_s"), format!("{rate:.0}")));
@@ -390,6 +436,11 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
     }
     for (name, value) in &summary {
         if let Err(e) = writeln!(out, "{name}={value}") {
+            return failed(format!("cannot write the result: {e}"));
+        }
+    }
+    if spec.proto == Proto::Resp && spec.durable_pct == 100 {
+        if let Err(e) = writeln!(out, "resp_class=durable durability=server_config") {
             return failed(format!("cannot write the result: {e}"));
         }
     }
@@ -487,6 +538,37 @@ impl Flags {
     }
 }
 
+/// Wire protocol spoken over TCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proto {
+    Ember,
+    Resp,
+}
+
+impl Proto {
+    fn parse(text: &str) -> Result<Proto, BenchError> {
+        match text {
+            "ember" => Ok(Proto::Ember),
+            "resp" => Ok(Proto::Resp),
+            other => usage(format!("--proto: `{other}` is neither ember nor resp")),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Proto::Ember => "ember",
+            Proto::Resp => "resp",
+        }
+    }
+}
+
+fn proto_of(flags: &Flags) -> Result<Proto, BenchError> {
+    match flags.text("proto") {
+        None => Ok(Proto::Ember),
+        Some(t) => Proto::parse(t),
+    }
+}
+
 /// Where a TCP server is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
@@ -508,6 +590,16 @@ impl Target {
 
     fn connect(&self) -> Result<Client, BenchError> {
         match Client::connect(&self.host, self.port) {
+            Ok(c) => Ok(c),
+            Err(e) => failed(format!(
+                "cannot connect to {}:{}: {e}",
+                self.host, self.port
+            )),
+        }
+    }
+
+    fn connect_resp(&self) -> Result<RespClient, BenchError> {
+        match RespClient::connect(&self.host, self.port) {
             Ok(c) => Ok(c),
             Err(e) => failed(format!(
                 "cannot connect to {}:{}: {e}",
@@ -779,6 +871,7 @@ fn parse_fsync_floor_cfg(args: &[String]) -> Result<FsyncFloorCfg, BenchError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FillCfg {
     target: Target,
+    proto: Proto,
     keys: u64,
     key_size: usize,
     value_size: usize,
@@ -794,6 +887,7 @@ impl FillCfg {
             &[
                 "host",
                 "port",
+                "proto",
                 "keys",
                 "key-size",
                 "value-size",
@@ -803,10 +897,12 @@ impl FillCfg {
             ],
             &[],
         )?;
+        let proto = proto_of(&flags)?;
         let record = flags.text("record").map(PathBuf::from);
         let record_seed: u64 = flags.optional("record-seed")?.unwrap_or(SEED);
         let cfg = FillCfg {
             target: Target::from(&flags)?,
+            proto,
             keys: flags.require("keys")?,
             key_size: flags.require("key-size")?,
             value_size: flags.require("value-size")?,
@@ -815,6 +911,14 @@ impl FillCfg {
             record_seed,
         };
         check_sizes(cfg.keys, cfg.key_size, cfg.value_size)?;
+        if cfg.proto == Proto::Resp {
+            if cfg.record.is_some() {
+                return usage("--record cannot be used with --proto resp");
+            }
+            if flags.text("record-seed").is_some() {
+                return usage("--record-seed cannot be used with --proto resp");
+            }
+        }
         if cfg.record.is_some() {
             if cfg.class != Class::Durable {
                 return usage("--record in fill requires --class durable");
@@ -843,6 +947,44 @@ fn fill(cfg: &FillCfg) -> Result<u64, BenchError> {
 }
 
 fn fill_stoppable(cfg: &FillCfg, stop: Option<&AtomicBool>) -> Result<u64, BenchError> {
+    if cfg.proto == Proto::Resp {
+        let mut client = cfg.target.connect_resp()?;
+        let mut next = 0u64;
+        while next < cfg.keys {
+            if stop.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return failed("fill interrupted by signal");
+            }
+            let end = cfg.keys.min(next + FILL_BATCH as u64);
+            let mut pipe = client.pipeline();
+            for i in next..end {
+                pipe.set(
+                    &key_for(i, cfg.key_size),
+                    &value_for(i, cfg.value_size),
+                    None,
+                );
+            }
+            let replies = match pipe.finish() {
+                Ok(r) => r,
+                Err(e) => return failed(format!("batch at key {next}: {e}")),
+            };
+            for (i, r) in (next..end).zip(&replies) {
+                match r {
+                    RespReply::Simple(s) if s.as_ref() == "OK" => {}
+                    RespReply::Error(msg) => {
+                        return failed(format!("PUT of key {i} answered -{msg}"));
+                    }
+                    other => {
+                        return failed(format!(
+                            "PUT of key {i} answered unexpected reply {other:?}"
+                        ));
+                    }
+                }
+            }
+            next = end;
+        }
+        return Ok(next);
+    }
+
     let mut client = cfg.target.connect()?;
     if let Some(path) = &cfg.record {
         let rec = if path.exists() {
@@ -1216,6 +1358,7 @@ struct RunSpec {
     command: &'static str,
     workload: Option<Workload>,
     target: TargetCfg,
+    proto: Proto,
     keys: u64,
     cache_keys: u64,
     get_pct: u8,
@@ -1250,6 +1393,7 @@ impl RunSpec {
         let mut allowed = RUN_VALUE_FLAGS.to_vec();
         allowed.push("get-pct");
         allowed.push("pipeline");
+        allowed.push("proto");
         let flags = Flags::parse(args, &allowed, RUN_BOOL_FLAGS)?;
         let get_pct: u8 = flags.require("get-pct")?;
         if get_pct > 100 {
@@ -1351,7 +1495,24 @@ impl RunSpec {
         let per_shard = flags.flag("per-shard");
         let allow_err_full = flags.flag("allow-err-full");
         let allow_all_miss = flags.flag("allow-all-miss");
+        let proto = proto_of(flags)?;
         let record = flags.text("record").map(PathBuf::from);
+        if proto == Proto::Resp {
+            if flags.flag("embedded") {
+                return usage("--proto resp requires TCP mode (--port), not --embedded");
+            }
+            if record.is_some() {
+                return usage("--record cannot be used with --proto resp");
+            }
+            if per_shard {
+                return usage("--per-shard cannot be used with --proto resp");
+            }
+            if flags.text("durable-pct").is_some() && durable_pct > 0 {
+                return usage(
+                    "--durable-pct > 0 cannot be used with --proto resp; use --class cache or --class durable",
+                );
+            }
+        }
         if record.is_some() {
             if durable_pct == 0 {
                 return usage(
@@ -1398,6 +1559,7 @@ impl RunSpec {
             command,
             workload,
             target,
+            proto,
             keys,
             cache_keys,
             get_pct,
@@ -1433,6 +1595,9 @@ impl RunSpec {
         match &self.target {
             TargetCfg::Tcp(t) => {
                 p.push(("transport".into(), "tcp".into()));
+                if self.proto == Proto::Resp {
+                    p.push(("proto".into(), self.proto.name().into()));
+                }
                 p.push(("host".into(), t.host.clone()));
                 p.push(("port".into(), t.port.to_string()));
             }
@@ -1494,9 +1659,15 @@ impl RunSpec {
     }
 }
 
-/// Connection handle for either TCP or embedded mode.
+/// True when a RESP2 error payload is an `-OOM` reply (`-OOM` or `-OOM ...`).
+fn is_resp_oom(msg: &str) -> bool {
+    msg == "OOM" || msg.starts_with("OOM ")
+}
+
+/// Connection handle for ember TCP, RESP2 TCP, or embedded mode.
 enum Session {
     Tcp(Client),
+    Resp(RespClient),
     Embedded(EmbeddedSession),
 }
 
@@ -1504,13 +1675,26 @@ impl Session {
     fn nshards(&self) -> u16 {
         match self {
             Session::Tcp(c) => c.nshards(),
+            Session::Resp(_) => 1,
             Session::Embedded(s) => s.nshards(),
         }
     }
 
-    fn shard_for(&self, class: Class, key: &[u8]) -> u16 {
+    /// Number of TCP sockets opened by this worker session.
+    fn tcp_connections(&self) -> usize {
         match self {
-            Session::Tcp(c) => c.shard_for(class, key),
+            Session::Tcp(c) => usize::from(c.nshards()),
+            Session::Resp(_) => 1,
+            Session::Embedded(_) => 0,
+        }
+    }
+
+    /// Shard of the just-completed single keyed operation, avoiding a second
+    /// key hash on the TCP Ember path.
+    fn last_shard_for(&self, class: Class, key: &[u8]) -> u16 {
+        match self {
+            Session::Tcp(c) => c.last_shard(),
+            Session::Resp(_) => 0,
             Session::Embedded(s) => s.shard_for(class, key),
         }
     }
@@ -1518,6 +1702,11 @@ impl Session {
     fn get(&mut self, class: Class, key: &[u8]) -> Result<Result<Option<Vec<u8>>, Status>, String> {
         match self {
             Session::Tcp(c) => c.get(class, key).map_err(|e| e.to_string()),
+            Session::Resp(c) => match c.get(key) {
+                Ok(Ok(val)) => Ok(Ok(val)),
+                Ok(Err(msg)) => Err(format!("answered -{msg}")),
+                Err(e) => Err(e.to_string()),
+            },
             Session::Embedded(s) => s.get(class, key),
         }
     }
@@ -1528,12 +1717,33 @@ impl Session {
         key: &[u8],
         value: &[u8],
         ttl_s: u32,
+        allow_err_full: bool,
     ) -> Result<Result<(), Status>, String> {
         match self {
             Session::Tcp(c) => c.put(class, key, value, ttl_s).map_err(|e| e.to_string()),
+            Session::Resp(c) => {
+                let ttl_ms = if ttl_s == 0 {
+                    None
+                } else {
+                    Some(u64::from(ttl_s) * 1000)
+                };
+                match c.set(key, value, ttl_ms) {
+                    Ok(Ok(())) => Ok(Ok(())),
+                    Ok(Err(msg)) if allow_err_full && is_resp_oom(&msg) => Ok(Err(Status::ErrFull)),
+                    Ok(Err(msg)) => Err(format!("answered -{msg}")),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
             Session::Embedded(s) => s.put(class, key, value, ttl_s),
         }
     }
+}
+
+/// Separate connection used to capture server counters or `INFO` before and
+/// after a measured run when `--out` is given.
+enum StatsClient {
+    Ember(Client),
+    Resp(RespClient),
 }
 
 /// What one worker saw, including per-shard completed operations (T-8.5).
@@ -1555,6 +1765,7 @@ struct WorkerResult {
 /// Throughput, latency percentiles, per-shard throughput, hit/miss counts, and `STATS` snapshots of a run.
 #[derive(Debug, Clone)]
 struct MixResult {
+    client_connections: usize,
     ops: u64,
     requests: u64,
     elapsed_s: f64,
@@ -1570,6 +1781,8 @@ struct MixResult {
     err_corrupt: u64,
     /// Operations above the latency range of the histogram.
     over_max: u64,
+    pacing: Option<&'static str>,
+    late_starts: Option<u64>,
     shard_ops: Vec<u64>,
     shard_ops_per_s: Vec<f64>,
     warmup_windows: Vec<f64>,
@@ -1582,6 +1795,8 @@ struct MixResult {
     shutdown_device_bytes_written: Option<u64>,
     stats_before: StatsSnapshot,
     stats_after: StatsSnapshot,
+    info_before: Option<String>,
+    info_after: Option<String>,
 }
 
 fn prefill_classes(durable_pct: u8) -> Vec<Class> {
@@ -1653,13 +1868,34 @@ fn sum_stat_opt(stats: &StatsSnapshot, name: &str) -> Option<u64> {
 fn total_ssd_bytes_written(stats: &StatsSnapshot) -> Option<u64> {
     let mut found = false;
     let mut total = 0u64;
-    for name in ["ssd_bytes_d0", "ssd_bytes_c", "ssd_bytes_ckpt"] {
+    for name in [
+        "ssd_bytes_d0",
+        "ssd_bytes_d1",
+        "ssd_bytes_d2",
+        "ssd_bytes_c",
+        "ssd_bytes_ckpt",
+    ] {
         if let Some(v) = sum_stat_opt(stats, name) {
             found = true;
             total = total.saturating_add(v);
         }
     }
     found.then_some(total)
+}
+
+fn available_generator_cores(spec: &RunSpec) -> usize {
+    if !spec.pin_cores.is_empty() {
+        return spec
+            .pin_cores
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .len();
+    }
+    emberkv_uring::sys::allowed_cores()
+        .map(|c| c.len())
+        .or_else(|_| thread::available_parallelism().map(usize::from))
+        .unwrap_or(1)
 }
 
 fn ssd_bytes_delta(before: &StatsSnapshot, after: &StatsSnapshot) -> Option<u64> {
@@ -1858,20 +2094,32 @@ fn execute_run_stoppable(
     }
 
     let want_stats = spec.out_path.is_some();
-    let (mut sessions, mut embedded_store, mut stats_client) = match &spec.target {
-        TargetCfg::Tcp(target) => {
+    let (mut sessions, mut embedded_store, mut stats_client) = match (&spec.target, spec.proto) {
+        (TargetCfg::Tcp(target), Proto::Ember) => {
             let mut sessions = Vec::with_capacity(spec.conns);
             for _ in 0..spec.conns {
                 sessions.push(Session::Tcp(target.connect()?));
             }
             let stats_client = if want_stats {
-                Some(target.connect()?)
+                Some(StatsClient::Ember(target.connect()?))
             } else {
                 None
             };
             (sessions, None, stats_client)
         }
-        TargetCfg::Embedded(ecfg) => {
+        (TargetCfg::Tcp(target), Proto::Resp) => {
+            let mut sessions = Vec::with_capacity(spec.conns);
+            for _ in 0..spec.conns {
+                sessions.push(Session::Resp(target.connect_resp()?));
+            }
+            let stats_client = if want_stats {
+                Some(StatsClient::Resp(target.connect_resp()?))
+            } else {
+                None
+            };
+            (sessions, None, stats_client)
+        }
+        (TargetCfg::Embedded(ecfg), Proto::Ember) => {
             let mut store = EmbeddedStore::open(ecfg, spec.conns).map_err(BenchError::Failed)?;
             if ecfg.prefill {
                 prefill_store(&store, spec)?;
@@ -1881,6 +2129,9 @@ fn execute_run_stoppable(
                 .map(|i| Session::Embedded(store.take_session(i)))
                 .collect();
             (sessions, Some(store), None)
+        }
+        (TargetCfg::Embedded(_), Proto::Resp) => {
+            unreachable!("RunSpec rejects --proto resp with --embedded")
         }
     };
 
@@ -1914,6 +2165,7 @@ fn execute_run_stoppable(
         }
     };
     let nshards = usize::from(sessions[0].nshards());
+    let client_connections: usize = sessions.iter().map(Session::tcp_connections).sum();
     let zipf = Zipf::new(spec.keys, spec.zipf);
     let cache_zipf = if spec.cache_keys == spec.keys {
         None
@@ -1927,6 +2179,12 @@ fn execute_run_stoppable(
     if let (Some(path), Some(rec)) = (&spec.record, &record) {
         rec.mark_open(path).map_err(BenchError::Failed)?;
     }
+    let open_spin =
+        matches!(spec.mode, Mode::Open { .. }) && spec.conns <= available_generator_cores(spec);
+    let pacing =
+        matches!(spec.mode, Mode::Open { .. }).then_some(if open_spin { "spin" } else { "sleep" });
+    let late_starts_counter = AtomicU64::new(0);
+
     let phase = Phase {
         spec,
         zipf: &zipf,
@@ -1938,10 +2196,18 @@ fn execute_run_stoppable(
     };
     // Nothing below returns before the record is saved: failures are kept here.
     let interrupted = || stop_flag.is_some_and(|f| f.load(Ordering::Acquire));
-    let capture = |sc: &mut Option<Client>, es: &Option<EmbeddedStore>| match (sc, es) {
-        (Some(c), _) => collect_tcp_stats(c),
+    let capture = |sc: &mut Option<StatsClient>, es: &Option<EmbeddedStore>| match (sc, es) {
+        (Some(StatsClient::Ember(c)), _) => collect_tcp_stats(c),
         (None, Some(store)) => store.stats_all(),
         _ => Ok(Vec::new()),
+    };
+    let capture_info = |sc: &mut Option<StatsClient>| match sc {
+        Some(StatsClient::Resp(c)) => match c.info() {
+            Ok(Ok(text)) => Ok(Some(text.replace("\r\n", "\n"))),
+            Ok(Err(msg)) => Err(format!("INFO answered -{msg}")),
+            Err(e) => Err(format!("INFO: {e}")),
+        },
+        _ => Ok(None),
     };
     let sectors = |ds: &Option<PathBuf>| {
         ds.as_deref()
@@ -1984,8 +2250,15 @@ fn execute_run_stoppable(
             if stats_err.is_some() || interrupted() {
                 break;
             }
-            let w_seed = spec.seed ^ WARMUP_SEED_SALT ^ w_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let w_results = phase.run(&mut sessions, w_seed, None, Some(window_dur));
+            let w_seed = Rng::stream(spec.seed ^ WARMUP_SEED_SALT, w_idx).0;
+            let w_results = phase.run(
+                &mut sessions,
+                w_seed,
+                None,
+                Some(window_dur),
+                open_spin,
+                None,
+            );
 
             let mut w_ops = 0u64;
             let mut w_elapsed = Duration::ZERO;
@@ -2070,6 +2343,17 @@ fn execute_run_stoppable(
     } else {
         Vec::new()
     };
+    let info_before = if want_stats && warmed && stats_err.is_none() && !interrupted() {
+        match capture_info(&mut stats_client) {
+            Ok(i) => i,
+            Err(e) => {
+                stats_err = Some(e);
+                None
+            }
+        }
+    } else {
+        None
+    };
     let sectors_before_measure = if warmed && stats_err.is_none() && !interrupted() {
         sectors(&spec.drive_stat).unwrap_or_else(|e| {
             stats_err = Some(e);
@@ -2095,7 +2379,15 @@ fn execute_run_stoppable(
     };
 
     let results = if warmed && stats_err.is_none() && !interrupted() {
-        phase.run(&mut sessions, spec.seed, remaining_ops.as_ref(), duration)
+        let late_target = matches!(spec.mode, Mode::Open { .. }).then_some(&late_starts_counter);
+        phase.run(
+            &mut sessions,
+            spec.seed,
+            remaining_ops.as_ref(),
+            duration,
+            open_spin,
+            late_target,
+        )
     } else {
         Vec::new()
     };
@@ -2174,6 +2466,11 @@ fn execute_run_stoppable(
     } else {
         Vec::new()
     };
+    let info_after = if want_stats {
+        capture_info(&mut stats_client).map_err(BenchError::Failed)?
+    } else {
+        None
+    };
     let sectors_after_measure = match &spec.drive_stat {
         Some(ds) => Some(read_drive_sectors(ds)?),
         None => None,
@@ -2245,6 +2542,7 @@ fn execute_run_stoppable(
         })
         .collect();
     Ok(MixResult {
+        client_connections,
         ops,
         requests,
         elapsed_s,
@@ -2263,6 +2561,9 @@ fn execute_run_stoppable(
         err_full,
         err_corrupt,
         over_max: hist.over_max(),
+        pacing,
+        late_starts: matches!(spec.mode, Mode::Open { .. })
+            .then(|| late_starts_counter.load(Ordering::Relaxed)),
         shard_ops,
         shard_ops_per_s,
         warmup_windows,
@@ -2275,6 +2576,8 @@ fn execute_run_stoppable(
         shutdown_device_bytes_written,
         stats_before,
         stats_after,
+        info_before,
+        info_after,
     })
 }
 
@@ -2297,6 +2600,8 @@ impl Phase<'_> {
         seed: u64,
         remaining_ops: Option<&AtomicU64>,
         duration: Option<Duration>,
+        open_spin: bool,
+        late_starts: Option<&AtomicU64>,
     ) -> Vec<WorkerResult> {
         let start_line = Barrier::new(sessions.len());
         thread::scope(|scope| {
@@ -2320,6 +2625,8 @@ impl Phase<'_> {
                             duration,
                             record: self.record,
                             stop_flag: self.stop_flag,
+                            open_spin,
+                            late_starts,
                         })
                     })
                 })
@@ -2364,7 +2671,13 @@ fn do_put(
     ttl_s: u32,
     err_full: &mut u64,
 ) -> Result<bool, String> {
-    match session.put(class, key, &value_for(key_id, spec.value_size), ttl_s) {
+    match session.put(
+        class,
+        key,
+        &value_for(key_id, spec.value_size),
+        ttl_s,
+        spec.allow_err_full,
+    ) {
         Ok(Ok(())) => Ok(true),
         Ok(Err(Status::ErrFull)) if spec.allow_err_full => {
             *err_full += 1;
@@ -2458,7 +2771,7 @@ fn do_recorded_put(
     let (prev_confirmed, next_ver) = rec.begin_put(key_id)?;
     let val = versioned_value(rec.seed(), key_id, u64::from(next_ver), rec.value_size());
     // Durable records tracked for soak verification never expire (ttl_s = 0).
-    match session.put(Class::Durable, key, &val, 0) {
+    match session.put(Class::Durable, key, &val, 0, allow_err_full) {
         Ok(Ok(())) => {
             rec.commit_put(key_id, next_ver);
             Ok(true)
@@ -2528,12 +2841,23 @@ struct WorkerCtx<'a> {
     duration: Option<Duration>,
     record: Option<&'a RecordTable>,
     stop_flag: Option<&'a AtomicBool>,
+    open_spin: bool,
+    late_starts: Option<&'a AtomicU64>,
 }
 
 /// Sleeps until `deadline`, waking periodically when `stop_flag` is present so
 /// an interrupted open-loop worker exits promptly and lets the run save its
-/// record. Returns `false` if `stop_flag` was set before `deadline`.
-fn sleep_until_stoppable(deadline: Instant, stop_flag: Option<&AtomicBool>) -> bool {
+/// record. When `spin` is true, sleeps until `OPEN_SPIN_LEAD` before `deadline`
+/// and then spins with a clock check to avoid Linux timer-slack overshoot.
+/// Increments `late_starts` when the wait finishes more than
+/// `LATE_START_THRESHOLD` past `deadline`. Returns `false` if `stop_flag` was
+/// set before `deadline`.
+fn sleep_until_stoppable(
+    deadline: Instant,
+    stop_flag: Option<&AtomicBool>,
+    spin: bool,
+    late_starts: &mut u64,
+) -> bool {
     const POLL: Duration = Duration::from_millis(50);
     loop {
         if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
@@ -2541,21 +2865,50 @@ fn sleep_until_stoppable(deadline: Instant, stop_flag: Option<&AtomicBool>) -> b
         }
         let now = Instant::now();
         if now >= deadline {
+            if now.saturating_duration_since(deadline) > LATE_START_THRESHOLD {
+                *late_starts += 1;
+            }
             return true;
         }
         let remaining = deadline - now;
-        let wait = if stop_flag.is_some() {
-            remaining.min(POLL)
+        if spin {
+            if remaining <= OPEN_SPIN_LEAD {
+                break;
+            }
+            let sleep_for = remaining - OPEN_SPIN_LEAD;
+            let wait = if stop_flag.is_some() {
+                sleep_for.min(POLL)
+            } else {
+                sleep_for
+            };
+            thread::sleep(wait);
         } else {
-            remaining
-        };
-        thread::sleep(wait);
+            let wait = if stop_flag.is_some() {
+                remaining.min(POLL)
+            } else {
+                remaining
+            };
+            thread::sleep(wait);
+        }
+    }
+    loop {
+        if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if now.saturating_duration_since(deadline) > LATE_START_THRESHOLD {
+                *late_starts += 1;
+            }
+            return true;
+        }
+        std::hint::spin_loop();
     }
 }
 
 fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
     let spec = ctx.spec;
-    let mut rng = Rng(ctx.seed ^ ctx.n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut rng = Rng::stream(ctx.seed, ctx.n);
     let mut hist = Histogram::new();
     let mut errors = Vec::new();
     let mut ops = 0u64;
@@ -2593,6 +2946,9 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
             (Session::Tcp(client), Some(duration)) => {
                 return pipeline_worker(spec, client, rng, ctx.zipf, ctx.cache_zipf, duration);
             }
+            (Session::Resp(client), Some(duration)) => {
+                return resp_pipeline_worker(spec, client, rng, ctx.zipf, ctx.cache_zipf, duration);
+            }
             // `RunSpec` parsing refuses every other combination.
             _ => unreachable!("--pipeline needs a server and --seconds"),
         }
@@ -2617,6 +2973,7 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
     let begin = Instant::now();
     let mut last = begin;
     let mut step = 0u64;
+    let mut late_starts = 0u64;
 
     loop {
         if ctx.stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
@@ -2641,7 +2998,8 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
                     }
                 }
                 let scheduled = begin + offset;
-                if !sleep_until_stoppable(scheduled, ctx.stop_flag) {
+                if !sleep_until_stoppable(scheduled, ctx.stop_flag, ctx.open_spin, &mut late_starts)
+                {
                     break;
                 }
                 scheduled
@@ -2657,7 +3015,6 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
                 let rank = ctx.zipf.sample(&mut rng);
                 let key_id = total.saturating_sub(1).saturating_sub(rank);
                 let key = key_for(key_id, spec.key_size);
-                let shard = usize::from(ctx.session.shard_for(class, &key));
                 requests += 1;
                 let res = do_get(
                     ctx.session,
@@ -2671,6 +3028,7 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
                     record_get(class, hit);
                     true
                 });
+                let shard = usize::from(ctx.session.last_shard_for(class, &key));
                 (shard, res)
             } else {
                 let key_id = ctx.next_key.fetch_add(1, Ordering::Relaxed);
@@ -2684,7 +3042,6 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
                     )
                 } else {
                     let key = key_for(key_id, spec.key_size);
-                    let shard = usize::from(ctx.session.shard_for(class, &key));
                     let ttl_s = spec.ttl.sample(&mut rng);
                     requests += 1;
                     let res = do_put(ctx.session, spec, class, key_id, &key, ttl_s, &mut err_full);
@@ -2692,6 +3049,7 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
                     if res.is_ok() {
                         ctx.inserted.publish(key_id);
                     }
+                    let shard = usize::from(ctx.session.last_shard_for(class, &key));
                     (shard, res)
                 }
             }
@@ -2701,7 +3059,6 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
                 Class::Cache => ctx.cache_zipf.sample_key(&mut rng),
             };
             let key = key_for(key_id, spec.key_size);
-            let shard = usize::from(ctx.session.shard_for(class, &key));
             let res = if is_get {
                 requests += 1;
                 if use_record {
@@ -2788,6 +3145,7 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
                     do_put(ctx.session, spec, class, key_id, &key, ttl_s, &mut err_full)
                 }
             };
+            let shard = usize::from(ctx.session.last_shard_for(class, &key));
             (shard, res)
         };
 
@@ -2813,6 +3171,12 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
             if matches!(spec.mode, Mode::Closed) && now - begin >= dur {
                 break;
             }
+        }
+    }
+
+    if late_starts > 0 {
+        if let Some(total) = ctx.late_starts {
+            total.fetch_add(late_starts, Ordering::Relaxed);
         }
     }
 
@@ -2847,8 +3211,12 @@ struct Planned {
 /// random numbers are drawn in the same order as one request at a time, so a
 /// seed gives the same requests at every depth.
 ///
-/// The latency of a request runs from the send of its batch until the client
-/// has read its own reply.
+/// The latency of a request runs from right before the batch is encoded until
+/// the client has read its own reply (matching `resp_pipeline_worker`). On a
+/// multi-shard store, `Client::pipeline` drains sockets in shard order
+/// (`0..nshards`), so if a lower-numbered shard stalls, replies already ready
+/// on a higher-numbered shard receive timestamps after the earlier shard
+/// finishes draining; single-shard runs have no cross-shard waiting.
 fn pipeline_worker(
     spec: &RunSpec,
     client: &mut Client,
@@ -2873,6 +3241,7 @@ fn pipeline_worker(
         errors: Vec::new(),
     };
     let mut batch = Vec::with_capacity(depth);
+    let mut read_at = vec![None; depth];
     let begin = Instant::now();
     loop {
         batch.clear();
@@ -2884,40 +3253,40 @@ fn pipeline_worker(
                 Class::Cache => cache_zipf.sample_key(&mut rng),
             };
             let key = key_for(key_id, spec.key_size);
-            let shard = usize::from(client.shard_for(class, &key));
             let ttl_s = if is_get { 0 } else { spec.ttl.sample(&mut rng) };
             batch.push(Planned {
                 class,
                 is_get,
                 key_id,
                 key,
-                shard,
+                shard: 0,
                 ttl_s,
             });
         }
+        read_at.fill(None);
+        let sent = Instant::now();
         let mut pipe = client.pipeline();
-        for r in &batch {
+        for r in &mut batch {
             if r.is_get {
                 pipe.get(r.class, &r.key);
             } else {
                 let value = value_for(r.key_id, spec.value_size);
                 pipe.put(r.class, &r.key, &value, r.ttl_s);
             }
+            r.shard = usize::from(pipe.last_shard());
         }
-        let mut read_at = vec![None; depth];
-        let sent = Instant::now();
         let replies = pipe.finish_with(|i| read_at[i] = Some(Instant::now()));
-        let now = Instant::now();
-        done.elapsed = now - begin;
+        let reply_end = Instant::now();
         done.requests += depth as u64;
         let replies = match replies {
             Ok(replies) => replies,
             Err(e) => {
+                done.elapsed = reply_end - begin;
                 done.errors.push(format!("batch of {depth} requests: {e}"));
                 break;
             }
         };
-        for ((r, reply), at) in batch.iter().zip(replies).zip(read_at) {
+        for ((r, reply), &at) in batch.iter().zip(replies).zip(&read_at) {
             if !r.is_get && reply.status == Status::ErrFull && spec.allow_err_full {
                 done.err_full += 1;
                 continue;
@@ -2938,12 +3307,13 @@ fn pipeline_worker(
                     (Class::Durable, false) => done.miss_durable += 1,
                 }
             }
-            let lat = at.unwrap_or(now).saturating_duration_since(sent);
+            let lat = at.unwrap_or(reply_end).saturating_duration_since(sent);
             done.hist
                 .record(u64::try_from(lat.as_nanos()).unwrap_or(u64::MAX));
             done.ops += 1;
             done.shard_ops[r.shard] += 1;
         }
+        done.elapsed = Instant::now() - begin;
         if !done.errors.is_empty() || done.elapsed >= duration {
             break;
         }
@@ -2961,6 +3331,148 @@ fn check_reply(r: &Planned, reply: &Reply, value_size: usize) -> Result<(), Stri
         (true, Status::Ok | Status::NotFound) | (false, Status::Ok) => Ok(()),
         (true, status) => Err(format!("GET of key {key_id} answered {status:?}")),
         (false, status) => Err(format!("PUT of key {key_id} answered {status:?}")),
+    }
+}
+
+/// The closed loop of `mix --proto resp --pipeline <d>`, `d > 1`: sends
+/// batches of `d` RESP2 requests on one connection until `duration` elapses,
+/// drawing from the RNG in the same order as `pipeline_worker`.
+///
+/// The latency of a request runs from right before the batch is encoded until
+/// the client has read its own reply (matching `pipeline_worker`).
+fn resp_pipeline_worker(
+    spec: &RunSpec,
+    client: &mut RespClient,
+    mut rng: Rng,
+    zipf: &Zipf,
+    cache_zipf: &Zipf,
+    duration: Duration,
+) -> WorkerResult {
+    let depth = spec.pipeline;
+    let mut done = WorkerResult {
+        hist: Histogram::new(),
+        ops: 0,
+        requests: 0,
+        hit_cache: 0,
+        miss_cache: 0,
+        hit_durable: 0,
+        miss_durable: 0,
+        err_full: 0,
+        err_corrupt: 0,
+        shard_ops: vec![0],
+        elapsed: Duration::ZERO,
+        errors: Vec::new(),
+    };
+    let mut batch = Vec::with_capacity(depth);
+    let mut read_at = vec![None; depth];
+    let begin = Instant::now();
+    loop {
+        batch.clear();
+        for _ in 0..depth {
+            let class = choose_class(spec.durable_pct, &mut rng);
+            let is_get = rng.below(100) < u64::from(spec.get_pct);
+            let key_id = match class {
+                Class::Durable => zipf.sample_key(&mut rng),
+                Class::Cache => cache_zipf.sample_key(&mut rng),
+            };
+            let key = key_for(key_id, spec.key_size);
+            let ttl_s = if is_get { 0 } else { spec.ttl.sample(&mut rng) };
+            batch.push(Planned {
+                class,
+                is_get,
+                key_id,
+                key,
+                shard: 0,
+                ttl_s,
+            });
+        }
+        read_at.fill(None);
+        let sent = Instant::now();
+        let mut pipe = client.pipeline();
+        for r in &batch {
+            if r.is_get {
+                pipe.get(&r.key);
+            } else {
+                let value = value_for(r.key_id, spec.value_size);
+                let ttl_ms = if r.ttl_s == 0 {
+                    None
+                } else {
+                    Some(u64::from(r.ttl_s) * 1000)
+                };
+                pipe.set(&r.key, &value, ttl_ms);
+            }
+        }
+        let replies = pipe.finish_with(|i| read_at[i] = Some(Instant::now()));
+        let reply_end = Instant::now();
+        done.requests += depth as u64;
+        let replies = match replies {
+            Ok(replies) => replies,
+            Err(e) => {
+                done.elapsed = reply_end - begin;
+                done.errors.push(format!("batch of {depth} requests: {e}"));
+                break;
+            }
+        };
+        for ((r, reply), &at) in batch.iter().zip(replies).zip(&read_at) {
+            if !r.is_get
+                && spec.allow_err_full
+                && matches!(&reply, RespReply::Error(msg) if is_resp_oom(msg))
+            {
+                done.err_full += 1;
+                continue;
+            }
+            let hit = match check_resp_reply(r, &reply, spec.value_size) {
+                Ok(hit) => hit,
+                Err(msg) => {
+                    done.errors.push(msg);
+                    continue;
+                }
+            };
+            if r.is_get {
+                match (r.class, hit) {
+                    (Class::Cache, true) => done.hit_cache += 1,
+                    (Class::Cache, false) => done.miss_cache += 1,
+                    (Class::Durable, true) => done.hit_durable += 1,
+                    (Class::Durable, false) => done.miss_durable += 1,
+                }
+            }
+            let lat = at.unwrap_or(reply_end).saturating_duration_since(sent);
+            done.hist
+                .record(u64::try_from(lat.as_nanos()).unwrap_or(u64::MAX));
+            done.ops += 1;
+            done.shard_ops[0] += 1;
+        }
+        done.elapsed = Instant::now() - begin;
+        if !done.errors.is_empty() || done.elapsed >= duration {
+            break;
+        }
+    }
+    done
+}
+
+/// Validates one pipelined RESP2 reply; returns `Ok(true)` for a GET hit or
+/// SET OK, `Ok(false)` for a GET null-bulk miss, and `Err` for wrong values,
+/// RESP error replies, or unexpected reply types.
+fn check_resp_reply(r: &Planned, reply: &RespReply, value_size: usize) -> Result<bool, String> {
+    let key_id = r.key_id;
+    match (r.is_get, reply) {
+        (true, RespReply::Bulk(payload)) => {
+            if *payload != value_for(key_id, value_size) {
+                Err(format!("GET of key {key_id} returned a wrong value"))
+            } else {
+                Ok(true)
+            }
+        }
+        (true, RespReply::NullBulk) => Ok(false),
+        (true, RespReply::Error(msg)) => Err(format!("GET of key {key_id} answered -{msg}")),
+        (true, other) => Err(format!(
+            "GET of key {key_id} answered unexpected reply {other:?}"
+        )),
+        (false, RespReply::Simple(s)) if s.as_ref() == "OK" => Ok(true),
+        (false, RespReply::Error(msg)) => Err(format!("PUT of key {key_id} answered -{msg}")),
+        (false, other) => Err(format!(
+            "PUT of key {key_id} answered unexpected reply {other:?}"
+        )),
     }
 }
 
@@ -3202,7 +3714,14 @@ mod tests {
             .lines()
             .map(|l| {
                 let (n, v) = l.split_once('=').expect("name=value");
-                (n.to_string(), v.parse().expect("number"))
+                (
+                    n.to_string(),
+                    if v == "na" {
+                        f64::NAN
+                    } else {
+                        v.parse().expect("number")
+                    },
+                )
             })
             .collect()
     }
@@ -3331,7 +3850,10 @@ mod tests {
         let mut out = Vec::new();
         run(&mix_args(&port, "50", &[]), &mut out).expect("mix");
         let names: Vec<String> = lines(&out).into_iter().map(|l| l.0).collect();
-        assert_eq!(names, ["ops_per_s", "p50_us", "p99_us", "p999_us"]);
+        assert_eq!(
+            names,
+            ["ops_per_s", "p50_us", "p99_us", "p999_us", "hit_ratio"]
+        );
         let l = lines(&out);
         assert!(l[0].1 > 100.0, "ops_per_s {}", l[0].1);
         assert!(
@@ -3532,7 +4054,10 @@ mod tests {
             )
             .expect("ycsb");
             let names: Vec<String> = lines(&out).into_iter().map(|l| l.0).collect();
-            assert_eq!(names, ["ops_per_s", "p50_us", "p99_us", "p999_us"]);
+            assert_eq!(
+                names,
+                ["ops_per_s", "p50_us", "p99_us", "p999_us", "hit_ratio"]
+            );
             let g = fake.gets.load(Ordering::SeqCst);
             let p = fake.puts.load(Ordering::SeqCst);
             let share = g as f64 / (g + p) as f64;
@@ -4029,13 +4554,17 @@ mod tests {
         )
         .expect("embedded ycsb");
         let names: Vec<String> = lines(&stdout).into_iter().map(|l| l.0).collect();
-        assert_eq!(names, ["ops_per_s", "p50_us", "p99_us", "p999_us"]);
+        assert_eq!(
+            names,
+            ["ops_per_s", "p50_us", "p99_us", "p999_us", "hit_ratio"]
+        );
         assert!(lines(&stdout)[0].1 > 0.0);
 
         let text = std::fs::read_to_string(&out_path).expect("read report");
         let _ = std::fs::remove_file(&out_path);
         assert!(text.contains("transport=embedded"));
         assert!(text.contains("shards=2"));
+        assert!(text.contains("client_connections=0\n"));
         assert!(text.contains("[stats_before:shard=0]"));
         assert!(text.contains("[stats_before:shard=1]"));
         assert!(text.contains("[stats_after:shard=0]"));
@@ -4188,7 +4717,10 @@ mod tests {
         .expect("mix with out");
 
         let names: Vec<String> = lines(&stdout).into_iter().map(|l| l.0).collect();
-        assert_eq!(names, ["ops_per_s", "p50_us", "p99_us", "p999_us"]);
+        assert_eq!(
+            names,
+            ["ops_per_s", "p50_us", "p99_us", "p999_us", "hit_ratio"]
+        );
 
         let text = std::fs::read_to_string(&out_path).expect("read report");
         let _ = std::fs::remove_file(&out_path);
@@ -4544,6 +5076,7 @@ mod tests {
                 "skipped",
                 "skipped_pct",
                 "err_full",
+                "speed",
                 "replayed_s",
                 "behind_s"
             ]
@@ -4553,6 +5086,7 @@ mod tests {
         assert_eq!(parsed[2].1, 1.0);
         assert_eq!(parsed[3].1, 25.0);
         assert_eq!(parsed[4].1, 0.0);
+        assert_eq!(parsed[5].1, 10.0);
 
         for bad in [
             &["trace"][..],
@@ -4908,6 +5442,7 @@ mod tests {
                 "p50_us",
                 "p99_us",
                 "p999_us",
+                "hit_ratio",
                 "shard_0_ops_per_s",
                 "shard_1_ops_per_s",
                 "shard_2_ops_per_s",
@@ -4927,7 +5462,7 @@ mod tests {
             );
             let handled = s.gets.load(Ordering::SeqCst) + s.puts.load(Ordering::SeqCst);
             assert!(handled > 0, "shard {i} handled 0 ops");
-            assert!(parsed[4 + i].1 > 0.0, "shard {i} ops_per_s was 0");
+            assert!(parsed[5 + i].1 > 0.0, "shard {i} ops_per_s was 0");
         }
     }
 
@@ -4982,6 +5517,7 @@ mod tests {
         let text = std::fs::read_to_string(&out_path).expect("read report");
         let _ = std::fs::remove_file(&out_path);
         assert!(text.contains("threads=2\n"));
+        assert!(text.contains("client_connections=8\n"));
         assert!(text.contains("[per_shard]\n"));
         let total_ops: u64 = text
             .lines()
@@ -5059,7 +5595,7 @@ mod tests {
                 "7",
             ],
         );
-        assert_eq!(printed.len(), 8, "the same lines as one request at a time");
+        assert_eq!(printed.len(), 9, "the same lines as one request at a time");
         assert!(text.contains("pipeline=7\n"));
         let ops = report_value(&text, "ops");
         assert!(ops > 0);
@@ -7420,6 +7956,1002 @@ mod tests {
         );
         let rec = RecordTable::load_complete(&rec_path).expect("record cleanly saved");
         assert_eq!(rec.keys(), 20);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F2: `total_ssd_bytes_written` and `ssd_bytes_delta` include `ssd_bytes_d1`
+    /// and `ssd_bytes_d2` alongside `d0`, `c`, and `ckpt`.
+    #[test]
+    fn f2_total_ssd_bytes_written_includes_d1_and_d2() {
+        let before: StatsSnapshot = vec![
+            (
+                0,
+                "ssd_bytes_d0=10\nssd_bytes_d1=20\nssd_bytes_d2=30\nssd_bytes_c=5\nssd_bytes_ckpt=15\n"
+                    .into(),
+            ),
+            (
+                1,
+                "ssd_bytes_d0=100\nssd_bytes_d1=200\nssd_bytes_d2=300\nssd_bytes_c=0\nssd_bytes_ckpt=50\n"
+                    .into(),
+            ),
+        ];
+        let after: StatsSnapshot = vec![
+            (
+                0,
+                "ssd_bytes_d0=110\nssd_bytes_d1=80\nssd_bytes_d2=70\nssd_bytes_c=5\nssd_bytes_ckpt=35\n"
+                    .into(),
+            ),
+            (
+                1,
+                "ssd_bytes_d0=100\nssd_bytes_d1=240\nssd_bytes_d2=310\nssd_bytes_c=0\nssd_bytes_ckpt=50\n"
+                    .into(),
+            ),
+        ];
+        assert_eq!(total_ssd_bytes_written(&before), Some(730));
+        assert_eq!(total_ssd_bytes_written(&after), Some(1000));
+        assert_eq!(ssd_bytes_delta(&before, &after), Some(270));
+        let only_cleaner: StatsSnapshot = vec![(0, "ssd_bytes_d1=60\nssd_bytes_d2=40\n".into())];
+        assert_eq!(total_ssd_bytes_written(&only_cleaner), Some(100));
+        let empty: StatsSnapshot = vec![(0, "get_cache=1\n".into())];
+        assert_eq!(total_ssd_bytes_written(&empty), None);
+    }
+
+    /// F1: open-loop pacing selects spin when threads <= cores and sleep when
+    /// threads > cores, and counts late starts (> 20 us past schedule) separately
+    /// from scheduled latency.
+    #[test]
+    fn f1_open_loop_pacing_modes_and_late_starts() {
+        let mut late = 0u64;
+        let past = Instant::now();
+        thread::sleep(Duration::from_micros(100));
+        assert!(sleep_until_stoppable(past, None, true, &mut late));
+        assert_eq!(late, 1);
+        assert!(sleep_until_stoppable(past, None, false, &mut late));
+        assert_eq!(late, 2);
+
+        let stopped = AtomicBool::new(true);
+        let future = Instant::now() + Duration::from_secs(10);
+        assert!(!sleep_until_stoppable(
+            future,
+            Some(&stopped),
+            true,
+            &mut late
+        ));
+        assert_eq!(late, 2);
+
+        let soon = Instant::now() + Duration::from_millis(1);
+        assert!(sleep_until_stoppable(soon, None, true, &mut late));
+        assert!(Instant::now() >= soon);
+
+        let dir = temp("f1-open-pacing");
+        let spin_report = dir.join("spin.txt");
+        let sleep_report = dir.join("sleep.txt");
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+
+        // 1 thread <= available cores -> pacing=spin.
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--allow-all-miss",
+                "--port",
+                &port,
+                "--keys",
+                "16",
+                "--get-pct",
+                "100",
+                "--seconds",
+                "0.1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--mode",
+                "open",
+                "--rate",
+                "100",
+                "--allow-misses",
+                "--out",
+                spin_report.to_str().expect("spin report"),
+            ]),
+            &mut out,
+        )
+        .expect("spin open run");
+        let spin_text = fs::read_to_string(&spin_report).expect("read spin report");
+        assert!(spin_text.contains("\npacing=spin\n"), "{spin_text}");
+        assert!(spin_text.contains("\nlate_starts="), "{spin_text}");
+
+        // 2 threads on 1 pinned core -> pacing=sleep; stall triggers late_starts >= 1.
+        let core = emberkv_uring::sys::allowed_cores().expect("allowed cores")[0].to_string();
+        let fake_stalled = Arc::new(Fake::default());
+        fake_stalled.delay_first_ms.store(80, Ordering::SeqCst);
+        let port2 = start_fake(&fake_stalled).to_string();
+        let mut out2 = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--allow-all-miss",
+                "--port",
+                &port2,
+                "--keys",
+                "16",
+                "--get-pct",
+                "100",
+                "--seconds",
+                "0.15",
+                "--conns",
+                "2",
+                "--pin-cores",
+                &core,
+                "--zipf",
+                "0",
+                "--mode",
+                "open",
+                "--rate",
+                "100",
+                "--allow-misses",
+                "--out",
+                sleep_report.to_str().expect("sleep report"),
+            ]),
+            &mut out2,
+        )
+        .expect("sleep open run");
+        let sleep_text = fs::read_to_string(&sleep_report).expect("read sleep report");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(sleep_text.contains("\npacing=sleep\n"), "{sleep_text}");
+        assert!(
+            report_value(&sleep_text, "late_starts") >= 1,
+            "expected late_starts >= 1 on stalled sleep run:\n{sleep_text}"
+        );
+    }
+
+    // ----- RESP2 mode tests (T-9.8) -----
+
+    #[derive(Default)]
+    struct FakeResp {
+        store: Mutex<std::collections::HashMap<Vec<u8>, Vec<u8>>>,
+        gets: AtomicU64,
+        sets: AtomicU64,
+        infos: AtomicU64,
+        px_ms: Mutex<Vec<u64>>,
+        force_err: Mutex<Option<String>>,
+        set_err: Mutex<Option<String>>,
+    }
+
+    fn parse_resp_request(buf: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
+        if buf.first() != Some(&b'*') {
+            return None;
+        }
+        let crlf = buf.windows(2).position(|w| w == b"\r\n")?;
+        let argc: usize = std::str::from_utf8(&buf[1..crlf]).ok()?.parse().ok()?;
+        let mut pos = crlf + 2;
+        let mut cmd = Vec::with_capacity(argc);
+        for _ in 0..argc {
+            if buf.get(pos) != Some(&b'$') {
+                return None;
+            }
+            let rel = buf[pos + 1..].windows(2).position(|w| w == b"\r\n")?;
+            let len: usize = std::str::from_utf8(&buf[pos + 1..pos + 1 + rel])
+                .ok()?
+                .parse()
+                .ok()?;
+            pos += 1 + rel + 2;
+            if buf.len() < pos + len + 2 {
+                return None;
+            }
+            cmd.push(buf[pos..pos + len].to_vec());
+            pos += len + 2;
+        }
+        Some((cmd, pos))
+    }
+
+    fn start_fake_resp(fake: &Arc<FakeResp>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let fake = Arc::clone(fake);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { return };
+                let _ = s.set_nodelay(true);
+                let fake = Arc::clone(&fake);
+                thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 65536];
+                    loop {
+                        while let Some((cmd, consumed)) = parse_resp_request(&buf) {
+                            buf.drain(..consumed);
+                            let mut out = Vec::new();
+                            let forced = fake.force_err.lock().expect("lock").clone();
+                            match cmd.first().map(Vec::as_slice) {
+                                Some(b"GET") if cmd.len() == 2 => {
+                                    if let Some(err) = forced {
+                                        out.extend_from_slice(format!("-{err}\r\n").as_bytes());
+                                    } else {
+                                        fake.gets.fetch_add(1, Ordering::SeqCst);
+                                        match fake.store.lock().expect("lock").get(&cmd[1]) {
+                                            Some(v) => {
+                                                out.extend_from_slice(
+                                                    format!("${}\r\n", v.len()).as_bytes(),
+                                                );
+                                                out.extend_from_slice(v);
+                                                out.extend_from_slice(b"\r\n");
+                                            }
+                                            None => out.extend_from_slice(b"$-1\r\n"),
+                                        }
+                                    }
+                                }
+                                Some(b"SET")
+                                    if cmd.len() == 3
+                                        || (cmd.len() == 5
+                                            && cmd[3].eq_ignore_ascii_case(b"PX")) =>
+                                {
+                                    let set_err = forced
+                                        .or_else(|| fake.set_err.lock().expect("lock").clone());
+                                    if let Some(err) = set_err {
+                                        fake.sets.fetch_add(1, Ordering::SeqCst);
+                                        out.extend_from_slice(format!("-{err}\r\n").as_bytes());
+                                    } else {
+                                        fake.sets.fetch_add(1, Ordering::SeqCst);
+                                        if cmd.len() == 5 {
+                                            let ms: u64 = std::str::from_utf8(&cmd[4])
+                                                .expect("px utf8")
+                                                .parse()
+                                                .expect("px u64");
+                                            fake.px_ms.lock().expect("lock").push(ms);
+                                        }
+                                        fake.store
+                                            .lock()
+                                            .expect("lock")
+                                            .insert(cmd[1].clone(), cmd[2].clone());
+                                        out.extend_from_slice(b"+OK\r\n");
+                                    }
+                                }
+                                Some(b"INFO") if cmd.len() == 1 => {
+                                    fake.infos.fetch_add(1, Ordering::SeqCst);
+                                    let body = b"# Server\r\nredis_version:fake-resp\r\n";
+                                    out.extend_from_slice(
+                                        format!("${}\r\n", body.len()).as_bytes(),
+                                    );
+                                    out.extend_from_slice(body);
+                                    out.extend_from_slice(b"\r\n");
+                                }
+                                Some(b"DBSIZE") if cmd.len() == 1 => {
+                                    let n = fake.store.lock().expect("lock").len();
+                                    out.extend_from_slice(format!(":{n}\r\n").as_bytes());
+                                }
+                                _ => {
+                                    out.extend_from_slice(b"-ERR unknown command\r\n");
+                                }
+                            }
+                            if s.write_all(&out).is_err() {
+                                return;
+                            }
+                        }
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn resp_proto_usage_errors_and_class_rules() {
+        let bad_cmds: &[&[&str]] = &[
+            &[
+                "fill",
+                "--proto",
+                "bogus",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--key-size",
+                "16",
+                "--value-size",
+                "16",
+            ],
+            &[
+                "mix",
+                "--proto",
+                "bogus",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ],
+            &[
+                "mix",
+                "--proto",
+                "resp",
+                "--embedded",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ],
+            &[
+                "fill",
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--key-size",
+                "16",
+                "--value-size",
+                "64",
+                "--class",
+                "durable",
+                "--record",
+                "/tmp/rec",
+            ],
+            &[
+                "fill",
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--key-size",
+                "16",
+                "--value-size",
+                "16",
+                "--record-seed",
+                "42",
+            ],
+            &[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--class",
+                "durable",
+                "--value-size",
+                "64",
+                "--record",
+                "/tmp/rec",
+            ],
+            &[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--per-shard",
+            ],
+            &[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--durable-pct",
+                "50",
+            ],
+            &[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--durable-pct",
+                "100",
+            ],
+            &["stats", "--proto", "resp", "--port", "6379"],
+            &[
+                "trace",
+                "--proto",
+                "resp",
+                "--file",
+                "/tmp/t.csv",
+                "--port",
+                "6379",
+            ],
+            &[
+                "verify", "--proto", "resp", "--port", "6379", "--record", "/tmp/r",
+            ],
+            &[
+                "ycsb",
+                "--proto",
+                "resp",
+                "--workload",
+                "a",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--seconds",
+                "1",
+                "--conns",
+                "1",
+            ],
+        ];
+        for cmd in bad_cmds {
+            let err = run(&args(cmd), &mut Vec::new()).expect_err("must be usage error");
+            assert!(
+                matches!(err, BenchError::Usage(_)),
+                "expected Usage for {cmd:?}, got {err:?}"
+            );
+        }
+
+        // Valid RESP configurations.
+        let fill_default = FillCfg::parse(&args(&[
+            "--port",
+            "6379",
+            "--keys",
+            "10",
+            "--key-size",
+            "16",
+            "--value-size",
+            "16",
+        ]))
+        .expect("default fill");
+        assert_eq!(fill_default.proto, Proto::Ember);
+
+        let fill_resp_dur = FillCfg::parse(&args(&[
+            "--proto",
+            "resp",
+            "--port",
+            "6379",
+            "--keys",
+            "10",
+            "--key-size",
+            "16",
+            "--value-size",
+            "16",
+            "--class",
+            "durable",
+        ]))
+        .expect("resp fill durable");
+        assert_eq!(fill_resp_dur.proto, Proto::Resp);
+        assert_eq!(fill_resp_dur.class, Class::Durable);
+
+        for (extra, want_dpct) in [
+            (&[] as &[&str], 0u8),
+            (&["--class", "cache"][..], 0u8),
+            (&["--durable-pct", "0"][..], 0u8),
+            (&["--class", "durable"][..], 100u8),
+        ] {
+            let mut cmd = args(&[
+                "--proto",
+                "resp",
+                "--port",
+                "6379",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ]);
+            cmd.extend(args(extra));
+            let spec = RunSpec::parse_mix(&cmd).expect("valid resp mix");
+            assert_eq!(spec.proto, Proto::Resp);
+            assert_eq!(spec.durable_pct, want_dpct);
+        }
+    }
+
+    #[test]
+    fn resp_end_to_end_fill_mix_depth1_pipeline8_durable_null_and_errors() {
+        let dir = temp("resp-e2e");
+        let fake = Arc::new(FakeResp::default());
+        let port = start_fake_resp(&fake).to_string();
+
+        // 1. fill over RESP2.
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "fill",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "32",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+            ]),
+            &mut out,
+        )
+        .expect("resp fill");
+        assert_eq!(out, b"filled=32\n");
+        {
+            let map = fake.store.lock().expect("lock");
+            assert_eq!(map.len(), 32);
+            assert_eq!(map.get(&key_for(0, 16)), Some(&value_for(0, 24)));
+            assert_eq!(map.get(&key_for(31, 16)), Some(&value_for(31, 24)));
+        }
+        let mut direct = RespClient::connect("127.0.0.1", port.parse().expect("port"))
+            .expect("direct resp connect");
+        assert_eq!(direct.dbsize().expect("dbsize io"), Ok(32));
+
+        // 2. mix depth 1 with --ops, --ttl, and --out.
+        let out_file = dir.join("resp_depth1.txt");
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "32",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+                "--get-pct",
+                "50",
+                "--ops",
+                "64",
+                "--conns",
+                "2",
+                "--zipf",
+                "0",
+                "--ttl",
+                "5",
+                "--out",
+                out_file.to_str().expect("out_file"),
+            ]),
+            &mut out,
+        )
+        .expect("resp mix depth 1");
+        let depth1_stdout = String::from_utf8(out).expect("utf8");
+        assert!(depth1_stdout.contains("ops_per_s="), "{depth1_stdout}");
+        assert!(depth1_stdout.contains("p50_us="), "{depth1_stdout}");
+        assert!(depth1_stdout.contains("p99_us="), "{depth1_stdout}");
+        assert!(depth1_stdout.contains("p999_us="), "{depth1_stdout}");
+        assert!(
+            !depth1_stdout.contains("resp_class=durable"),
+            "{depth1_stdout}"
+        );
+        assert!(fake.gets.load(Ordering::SeqCst) > 0);
+        assert!(fake.sets.load(Ordering::SeqCst) > 32);
+        assert!(fake.infos.load(Ordering::SeqCst) >= 2);
+        assert!(fake
+            .px_ms
+            .lock()
+            .expect("lock")
+            .iter()
+            .all(|&ms| ms == 5000));
+        assert!(!fake.px_ms.lock().expect("lock").is_empty());
+
+        let report_text = fs::read_to_string(&out_file).expect("read report");
+        assert!(report_text.contains("proto=resp\n"), "{report_text}");
+        assert!(
+            report_text.contains("client_connections=2\n"),
+            "{report_text}"
+        );
+        assert!(
+            report_text.contains("emberkv_stats=absent\n"),
+            "{report_text}"
+        );
+        assert!(
+            report_text.contains("[info_before]\n# Server\nredis_version:fake-resp\n"),
+            "{report_text}"
+        );
+        assert!(
+            report_text.contains("[info_after]\n# Server\nredis_version:fake-resp\n"),
+            "{report_text}"
+        );
+        assert!(!report_text.contains("[stats_before:"), "{report_text}");
+        assert!(!report_text.contains("[per_shard]"), "{report_text}");
+
+        // 3. mix with --pipeline 8.
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "32",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "0.15",
+                "--conns",
+                "2",
+                "--zipf",
+                "0",
+                "--pipeline",
+                "8",
+            ]),
+            &mut out,
+        )
+        .expect("resp mix pipeline 8");
+        let parsed = lines(&out);
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].0, "ops_per_s");
+        assert_eq!(parsed[4], ("hit_ratio".to_string(), 1.0));
+        assert!(parsed[0].1 > 0.0);
+
+        // 4. mix with --class durable prints resp_class=durable durability=server_config.
+        let dur_file = dir.join("resp_durable.txt");
+        let mut out = Vec::new();
+        run(
+            &args(&[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "32",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+                "--get-pct",
+                "50",
+                "--ops",
+                "20",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--class",
+                "durable",
+                "--out",
+                dur_file.to_str().expect("dur_file"),
+            ]),
+            &mut out,
+        )
+        .expect("resp mix durable");
+        let dur_stdout = String::from_utf8(out).expect("utf8");
+        assert!(
+            dur_stdout.contains("resp_class=durable durability=server_config\n"),
+            "{dur_stdout}"
+        );
+        let dur_report = fs::read_to_string(&dur_file).expect("read dur report");
+        assert!(
+            dur_report.contains("resp_class=durable durability=server_config\n"),
+            "{dur_report}"
+        );
+
+        // 5. RESP null bulk counts as a miss.
+        fake.store.lock().expect("lock").clear();
+        let miss_err = run(
+            &args(&[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "10",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+                "--get-pct",
+                "100",
+                "--ops",
+                "10",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+            ]),
+            &mut Vec::new(),
+        )
+        .expect_err("all-miss read-only run must fail");
+        assert!(
+            matches!(miss_err, BenchError::Failed(ref m) if m.contains("every GET missed")),
+            "{miss_err:?}"
+        );
+        let miss_spec = RunSpec::parse_mix(&args(&[
+            "--proto",
+            "resp",
+            "--port",
+            &port,
+            "--keys",
+            "10",
+            "--key-size",
+            "16",
+            "--value-size",
+            "24",
+            "--get-pct",
+            "100",
+            "--ops",
+            "10",
+            "--conns",
+            "1",
+            "--zipf",
+            "0",
+            "--allow-all-miss",
+        ]))
+        .expect("miss spec");
+        let miss_res = execute_run(&miss_spec).expect("allow-all-miss run");
+        assert_eq!(miss_res.hit_cache, 0);
+        assert_eq!(miss_res.miss_cache, 10);
+
+        // 6. -ERR, -OOM, -LOADING count as errors at depth 1 and --pipeline 8.
+        for reply in ["ERR simulated", "OOM maxmemory", "LOADING busy"] {
+            *fake.force_err.lock().expect("lock") = Some(reply.to_string());
+            let err = run(
+                &args(&[
+                    "mix",
+                    "--proto",
+                    "resp",
+                    "--port",
+                    &port,
+                    "--keys",
+                    "10",
+                    "--key-size",
+                    "16",
+                    "--value-size",
+                    "24",
+                    "--get-pct",
+                    "50",
+                    "--ops",
+                    "4",
+                    "--conns",
+                    "1",
+                    "--zipf",
+                    "0",
+                ]),
+                &mut Vec::new(),
+            )
+            .expect_err("RESP error reply must fail mix");
+            assert!(
+                matches!(err, BenchError::Failed(ref m) if m.contains(&format!("-{reply}"))),
+                "expected -{reply} in {err:?}"
+            );
+        }
+        *fake.force_err.lock().expect("lock") = Some("OOM maxmemory".to_string());
+        let pipe_err = run(
+            &args(&[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "10",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "0.1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--pipeline",
+                "8",
+            ]),
+            &mut Vec::new(),
+        )
+        .expect_err("RESP error reply must fail pipelined mix");
+        assert!(
+            matches!(pipe_err, BenchError::Failed(ref m) if m.contains("-OOM maxmemory")),
+            "{pipe_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resp_allow_err_full_counts_oom_like_err_full() {
+        let dir = temp("resp-oom");
+        for pipeline in ["1", "8"] {
+            let fake = Arc::new(FakeResp::default());
+            let port = start_fake_resp(&fake).to_string();
+            run(
+                &args(&[
+                    "fill",
+                    "--proto",
+                    "resp",
+                    "--port",
+                    &port,
+                    "--keys",
+                    "32",
+                    "--key-size",
+                    "16",
+                    "--value-size",
+                    "24",
+                ]),
+                &mut Vec::new(),
+            )
+            .expect("resp fill");
+            fake.sets.store(0, Ordering::SeqCst);
+            *fake.set_err.lock().expect("lock") =
+                Some("OOM command not allowed when used memory > 'maxmemory'.".to_string());
+
+            let report_path = dir.join(format!("oom-p{pipeline}.txt"));
+            let mut out = Vec::new();
+            run(
+                &args(&[
+                    "mix",
+                    "--proto",
+                    "resp",
+                    "--port",
+                    &port,
+                    "--keys",
+                    "32",
+                    "--key-size",
+                    "16",
+                    "--value-size",
+                    "24",
+                    "--get-pct",
+                    "50",
+                    "--seconds",
+                    "0.2",
+                    "--conns",
+                    "1",
+                    "--zipf",
+                    "0",
+                    "--allow-err-full",
+                    "--pipeline",
+                    pipeline,
+                    "--out",
+                    report_path.to_str().expect("report path"),
+                ]),
+                &mut out,
+            )
+            .expect("resp mix with --allow-err-full");
+
+            let gets = fake.gets.load(Ordering::SeqCst);
+            let oom_sets = fake.sets.load(Ordering::SeqCst);
+            assert!(gets > 0 && oom_sets > 0, "pipeline={pipeline}");
+            let report = fs::read_to_string(&report_path).expect("read report");
+            assert_eq!(report_value(&report, "err_full"), oom_sets, "{report}");
+            assert_eq!(report_value(&report, "ops"), gets, "{report}");
+            assert_eq!(
+                report_value(&report, "requests"),
+                gets + oom_sets,
+                "{report}"
+            );
+            let printed = lines(&out);
+            assert!(
+                printed
+                    .iter()
+                    .any(|(k, v)| k == "err_full" && *v == oom_sets as f64),
+                "{printed:?}"
+            );
+        }
+
+        // All-SET OOM with --allow-err-full leaves 0 ops to measure and fails.
+        let fake = Arc::new(FakeResp::default());
+        let port = start_fake_resp(&fake).to_string();
+        *fake.set_err.lock().expect("lock") = Some("OOM".to_string());
+        let err = run(
+            &args(&[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "10",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+                "--get-pct",
+                "0",
+                "--ops",
+                "5",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--allow-err-full",
+            ]),
+            &mut Vec::new(),
+        )
+        .expect_err("all-OOM run has nothing to measure");
+        assert!(err.to_string().contains("err_full=5"), "{err}");
+
+        // Non-OOM RESP errors still fail even with --allow-err-full.
+        *fake.set_err.lock().expect("lock") = Some("ERR simulated".to_string());
+        let err = run(
+            &args(&[
+                "mix",
+                "--proto",
+                "resp",
+                "--port",
+                &port,
+                "--keys",
+                "10",
+                "--key-size",
+                "16",
+                "--value-size",
+                "24",
+                "--get-pct",
+                "0",
+                "--ops",
+                "5",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--allow-err-full",
+            ]),
+            &mut Vec::new(),
+        )
+        .expect_err("non-OOM error must still fail");
+        assert!(err.to_string().contains("-ERR simulated"), "{err}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

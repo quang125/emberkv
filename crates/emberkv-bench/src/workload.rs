@@ -8,12 +8,31 @@ use emberkv_hash::Class;
 /// Default seed of the per-thread generators; the same run draws the same keys.
 pub const SEED: u64 = 0x00E4_BE12_5EED;
 
+/// Seed salt XORed with `spec.seed` during the optional in-process warm-up
+/// phase so warm-up draws from the same distribution without replaying the
+/// exact sequence of the measured window.
+pub const WARMUP_SEED_SALT: u64 = 0x5741_524D_5550_5345;
+
+/// Splitmix64 state increment (odd, so invertible modulo 2^64).
+const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
+
 /// Splitmix64: a fixed, seedable generator.
 pub struct Rng(pub u64);
 
 impl Rng {
+    /// The generator of stream `n` of a run (one connection, one warm-up window).
+    ///
+    /// Splitmix64 walks one orbit in steps of its constant, so seeds that differ
+    /// by a multiple of that constant give the same sequence, shifted (BUG-6).
+    /// Both inputs go through the output mix here, which puts the streams at
+    /// unrelated places of the orbit.
+    pub fn stream(seed: u64, n: u64) -> Self {
+        let base = Rng(seed).next_u64();
+        Rng(Rng(base ^ n).next_u64())
+    }
+
     pub fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.0 = self.0.wrapping_add(SPLITMIX_GAMMA);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -601,6 +620,38 @@ mod tests {
             low < 40_000,
             "lowest tenth of the keys got {low} of 100000 draws"
         );
+    }
+
+    /// BUG-6 / F10: streams of one run (measured workers and warm-up windows)
+    /// must sit far apart on the splitmix64 orbit, not shifted by a short step.
+    #[test]
+    fn bug6_streams_of_one_seed_are_far_apart_on_the_orbit() {
+        // Modular inverse of SPLITMIX_GAMMA modulo 2^64.
+        const GAMMA_INV: u64 = 0xF1DE_83E1_9937_733D;
+        assert_eq!(SPLITMIX_GAMMA.wrapping_mul(GAMMA_INV), 1);
+        const MIN_ORBIT_GAP: u64 = 1u64 << 40;
+
+        for seed in [0, 1, 2, SEED] {
+            let mut positions = Vec::with_capacity(64 * 11);
+            for n in 0..64 {
+                positions.push(Rng::stream(seed, n).0.wrapping_mul(GAMMA_INV));
+            }
+            for w_idx in 0..10 {
+                let w_seed = Rng::stream(seed ^ WARMUP_SEED_SALT, w_idx).0;
+                for n in 0..64 {
+                    positions.push(Rng::stream(w_seed, n).0.wrapping_mul(GAMMA_INV));
+                }
+            }
+            positions.sort_unstable();
+            let mut min_gap = positions[0].wrapping_sub(*positions.last().unwrap());
+            for pair in positions.windows(2) {
+                min_gap = min_gap.min(pair[1].wrapping_sub(pair[0]));
+            }
+            assert!(
+                min_gap >= MIN_ORBIT_GAP,
+                "seed {seed:#x}: minimum orbit distance {min_gap} < {MIN_ORBIT_GAP}"
+            );
+        }
     }
 
     #[test]
