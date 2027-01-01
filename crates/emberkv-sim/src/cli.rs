@@ -1914,10 +1914,12 @@ mod tests {
             .expect("parses")
             .len();
         let text = String::from_utf8(out).expect("utf-8");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "{text}");
-        assert!(lines[0].starts_with("durable puts ok: "), "{text}");
-        assert_eq!(lines[1], format!("PASS {n}"));
+        // A regression seed of a scenario with a sweep adds the `sweep:` line
+        // first, so only the last two lines are fixed.
+        let lines: Vec<&str> = text.lines().rev().collect();
+        assert!(lines.len() >= 2, "{text}");
+        assert!(lines[1].starts_with("durable puts ok: "), "{text}");
+        assert_eq!(lines[0], format!("PASS {n}"));
     }
 
     /// Wraps a real `Shard` and optionally answers `ERR_FULL` to every durable PUT.

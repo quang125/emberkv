@@ -520,6 +520,10 @@ pub(crate) struct Sweep {
     /// Paused on `Handled::NoRoom` with no other cleanable segment available.
     /// While true, `cleaner_pending` is false so `tick` does not busy-spin `WakeAt`.
     pub(crate) stalled: bool,
+    /// The walk is over and every record left has its key lock held (section
+    /// 6.3). The holder waits for I/O, and the `tick` after its completion looks
+    /// again, so `cleaner_pending` is false and `tick` asks for no `WakeAt`.
+    pub(crate) locked_out: bool,
     pub(crate) phase: SweepPhase,
 }
 
@@ -682,7 +686,9 @@ impl Shard {
                     .cleaner
                     .sweep
                     .as_ref()
-                    .is_some_and(|s| matches!(s.phase, SweepPhase::Working { .. }) && !s.stalled))
+                    .is_some_and(|s| {
+                    matches!(s.phase, SweepPhase::Working { .. }) && !s.stalled && !s.locked_out
+                }))
     }
 
     /// For a simulator: whether a sweep is walking its segment, and whether the
@@ -750,6 +756,7 @@ impl Shard {
             seg_seq,
             reread,
             stalled: false,
+            locked_out: false,
             phase,
         });
     }
@@ -797,6 +804,7 @@ impl Shard {
                     seg_seq,
                     reread,
                     stalled: false,
+                    locked_out: false,
                     phase: SweepPhase::Working { buf, walk },
                 });
             }
@@ -838,6 +846,7 @@ impl Shard {
         let mut waits = false;
         let mut no_room = false;
         self.ckpt.cleaner_stuck = false;
+        sweep.locked_out = false;
 
         // The records met for the first time.
         while !waits && walk.next < SEG_SIZE {
@@ -899,6 +908,8 @@ impl Shard {
                 }
             }
             if waits || !walk.left.is_empty() {
+                // Without `waits`, each record of `left` was just found locked.
+                sweep.locked_out = !waits;
                 break;
             }
             // `rec_live` alone never frees a segment (INV-12). Above 0 after a
@@ -1943,6 +1954,27 @@ mod shard_tests {
             checkpoint(&mut rig);
             rig.crash_and_reopen();
             gets(&mut rig, &want);
+        }
+
+        // BUG-5: with every record left under a lock, only the completion that
+        // frees the lock can move the sweep: a `tick` asks for no `WakeAt`.
+        #[test]
+        fn bug5_a_sweep_that_waits_only_for_locks_asks_for_no_wake() {
+            let (mut rig, seg) = abc();
+            rig.go_cold(seg);
+            start(&mut rig, seg);
+            rig.send(dget(b"c"));
+            let read = clean_read(&rig, seg).expect("the read of the sweep");
+            assert!(rig.step_at(read));
+            assert_eq!(state(&rig, seg), SegState::Sealed);
+            let mut out = Vec::new();
+            crate::api::Machine::tick(&mut rig.shard, rig.now, &mut out);
+            let woke = out.iter().any(|a| matches!(a, Action::WakeAt { .. }));
+            rig.take_actions(out);
+            assert!(!woke && !rig.shard.cleaner_pending());
+            // The read of the GET frees the lock, and the sweep ends.
+            rig.settle();
+            assert_eq!(state(&rig, seg), SegState::PendingFree);
         }
 
         // Acceptance 6.

@@ -194,7 +194,9 @@ enum When {
 enum Scope {
     /// The candidate set of section 6.1.
     Candidates,
-    /// Only the latest write `W` (cache class after a clean shutdown, section 6.3).
+    /// The latest write `W` (cache class after a clean shutdown, section 6.3).
+    /// A PUT without a reply may have been refused (section 6.7), so the write
+    /// before it stays a candidate as well.
     Latest,
 }
 
@@ -244,6 +246,28 @@ fn candidates(list: &[Write], before: u64, scope: Scope) -> Cands {
     };
     // W, then, with the full scope, the unknown writes right before it when W
     // is unknown.
+    if scope == Scope::Latest {
+        let mut lo = last;
+        // Only a PUT can be refused; a cache DELETE without a reply took effect.
+        while list[lo].state == WriteState::Unknown && matches!(list[lo].effect, Effect::Put { .. })
+        {
+            match lo.checked_sub(1) {
+                Some(before) => lo = before,
+                None => {
+                    return Cands {
+                        lo,
+                        end,
+                        none: true,
+                    }
+                }
+            }
+        }
+        return Cands {
+            lo,
+            end,
+            none: false,
+        };
+    }
     let mut lo = last;
     if scope == Scope::Candidates && list[last].state == WriteState::Unknown {
         while lo > 0 && list[lo - 1].state == WriteState::Unknown {
@@ -1927,15 +1951,20 @@ mod tests {
         assert_eq!(inv(s.observe(Cache, K1, val(99))), "INV-4");
     }
 
-    // Review finding 5: after a clean shutdown a cache key reads its latest
-    // version or NOT_FOUND; anything older is INV-3 (section 6.3).
+    // BUG-4: a cache PUT whose connection closed may have been refused with
+    // ERR_FULL (section 6.7), which leaves the older version (D-22). Only such a
+    // PUT opens that way back: nothing older than the write before it, and
+    // nothing behind a cache DELETE, which is never refused.
     #[test]
-    fn review5_cache_after_clean_restart_latest_only() {
+    fn bug4_cache_put_without_a_reply_may_have_been_refused() {
         let setup = || {
             let mut s = Sim::new();
             s.put_ok(Cache, K1, 1);
-            let p2 = s.put(Cache, K1, 2);
-            s.m.on_no_reply(p2);
+            s.put_ok(Cache, K1, 2);
+            for seq in [3, 4] {
+                let p = s.put(Cache, K1, seq);
+                s.m.on_no_reply(p);
+            }
             s.m.on_clean_restart();
             s
         };
@@ -1943,6 +1972,37 @@ mod tests {
         assert_eq!(inv(s.observe(Cache, K1, val(1))), "INV-3");
         let mut s = setup();
         assert_eq!(s.observe(Cache, K1, val(2)), Ok(()));
+        // Seen once, the refused writes are gone.
+        assert_eq!(inv(s.get(Cache, K1, val(4))), "INV-6");
+
+        let mut s = Sim::new();
+        s.put_ok(Cache, K1, 1);
+        let d = s.del(Cache, K1);
+        s.m.on_no_reply(d);
+        let p = s.put(Cache, K1, 2);
+        s.m.on_no_reply(p);
+        s.m.on_clean_restart();
+        assert_eq!(inv(s.observe(Cache, K1, val(1))), "INV-3");
+        assert_eq!(s.observe(Cache, K1, Response::NotFound), Ok(()));
+    }
+
+    // Review finding 5: after a clean shutdown a cache key reads its latest
+    // version or NOT_FOUND; anything older is INV-3 (section 6.3).
+    #[test]
+    fn review5_cache_after_clean_restart_latest_only() {
+        let setup = || {
+            let mut s = Sim::new();
+            s.put_ok(Cache, K1, 1);
+            s.put_ok(Cache, K1, 2);
+            let p3 = s.put(Cache, K1, 3);
+            s.m.on_no_reply(p3);
+            s.m.on_clean_restart();
+            s
+        };
+        let mut s = setup();
+        assert_eq!(inv(s.observe(Cache, K1, val(1))), "INV-3");
+        let mut s = setup();
+        assert_eq!(s.observe(Cache, K1, val(3)), Ok(()));
         let mut s = setup();
         assert_eq!(s.observe(Cache, K1, Response::NotFound), Ok(()));
 
