@@ -50,6 +50,14 @@ pub struct RunReport {
     /// Operations slower than 100 s, the largest latency that is measured.
     pub latency_over_100s: u64,
     pub shard_ops: Vec<u64>,
+    pub warmup_windows: Vec<f64>,
+    pub warmup_elapsed_s: f64,
+    pub warmup_stable_spread_pct: Option<f64>,
+    pub warmup_ssd_bytes_written: Option<u64>,
+    pub measure_ssd_bytes_written: Option<u64>,
+    pub warmup_device_bytes_written: Option<u64>,
+    pub measure_device_bytes_written: Option<u64>,
+    pub shutdown_device_bytes_written: Option<u64>,
     pub stats_before: StatsSnapshot,
     pub stats_after: StatsSnapshot,
 }
@@ -106,6 +114,15 @@ impl RunReport {
             "hit_rate_durable={}",
             format_hit_rate(self.hit_durable, self.miss_durable)
         );
+        if let Some(b) = self.measure_ssd_bytes_written {
+            let _ = writeln!(s, "measure_ssd_bytes_written={b}");
+        }
+        if let Some(b) = self.measure_device_bytes_written {
+            let _ = writeln!(s, "measure_device_bytes_written={b}");
+        }
+        if let Some(b) = self.shutdown_device_bytes_written {
+            let _ = writeln!(s, "shutdown_device_bytes_written={b}");
+        }
         if !self.shard_ops.is_empty() {
             let _ = writeln!(s, "[per_shard]");
             for (shard, &count) in self.shard_ops.iter().enumerate() {
@@ -116,6 +133,23 @@ impl RunReport {
                 };
                 let _ = writeln!(s, "shard_{shard}_ops={count}");
                 let _ = writeln!(s, "shard_{shard}_ops_per_s={rate:.0}");
+            }
+        }
+        if !self.warmup_windows.is_empty() {
+            let _ = writeln!(s, "[warmup]");
+            let _ = writeln!(s, "windows={}", self.warmup_windows.len());
+            let _ = writeln!(s, "elapsed_s={:.6}", self.warmup_elapsed_s);
+            if let Some(sp) = self.warmup_stable_spread_pct {
+                let _ = writeln!(s, "stable_spread_pct={sp:.2}");
+            }
+            for (i, w) in self.warmup_windows.iter().enumerate() {
+                let _ = writeln!(s, "window_{}_ops_per_s={w:.1}", i + 1);
+            }
+            if let Some(b) = self.warmup_ssd_bytes_written {
+                let _ = writeln!(s, "warmup_ssd_bytes_written={b}");
+            }
+            if let Some(b) = self.warmup_device_bytes_written {
+                let _ = writeln!(s, "warmup_device_bytes_written={b}");
             }
         }
         for (shard, text) in &self.stats_before {
@@ -168,6 +202,14 @@ mod tests {
             err_corrupt: 0,
             latency_over_100s: 0,
             shard_ops: vec![300, 200],
+            warmup_windows: Vec::new(),
+            warmup_elapsed_s: 0.0,
+            warmup_stable_spread_pct: None,
+            warmup_ssd_bytes_written: None,
+            measure_ssd_bytes_written: None,
+            warmup_device_bytes_written: None,
+            measure_device_bytes_written: None,
+            shutdown_device_bytes_written: None,
             stats_before: vec![(0, "get_cache=1\nput_cache=2\n".into())],
             stats_after: vec![(0, "get_cache=251\nput_cache=252\n".into())],
         };

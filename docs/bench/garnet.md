@@ -142,15 +142,18 @@ on-disk signature, including the `ext4` left by the previous campaign: see
 
 ### Garnet command (durable YCSB template)
 
-The command below defaults to `--dry-run`; pass `--execute` to run. Start
-`GarnetServer` inside `--load-cmd` so it runs inside the same cgroup v2 as
-warm-up and measurement, and stop it cleanly by PID at the end of
-`--measure-cmd` (never `pkill` or `killall`, and never `wait` on a non-child
-PID). Per-run outputs use `$BENCH_RUN_INDEX` exported by `scripts/bench-run.sh`.
-Because stopping the server inside `--measure-cmd` can include shutdown flushes
-in `bench-run.sh`'s `bytes_written`, `MEASURE_CMD` snapshots
-`/sys/block/<nvme_dev>/stat` field 7 immediately before `kill -TERM` so
-shutdown-flush bytes can be separated and verified.
+The command below defaults to `--dry-run`; pass `--execute` to run. Run setup
+steps (`mkdir`) in the foreground before starting `GarnetServer`, and manage
+server startup, port-free checks, readiness, and shutdown via
+`./scripts/bench-server.sh` (which saves `<pid> <starttime>` to a per-run
+`run-$BENCH_RUN_INDEX-garnet.pid` file, verifies PID and `/proc/<pid>/stat`
+start time before signaling, fails nonzero if the server died earlier or needs
+`SIGKILL`, and refuses to start if `$PORT` is already in use; `PORT=16379`
+avoids default `6379` collisions). All per-run outputs use
+`run-$BENCH_RUN_INDEX-<kind>.<ext>` so `scripts/bench-run.sh` archives them on
+re-runs. `MEASURE_CMD` snapshots `/sys/block/$DEV_NAME/stat` before measure,
+before stop, and after stop so shutdown-flush bytes can be separated, and
+records cgroup `memory.peak` before exiting.
 
 ```bash
 GARNET_BIN="$BENCH_ROOT/garnet/bin/GarnetServer"
@@ -158,8 +161,7 @@ RESP_BENCH="<TO_VERIFY_RESP_BENCH_BIN>"
 DEV_NAME="<nvme_dev>"
 MOUNT=/mnt/bench-ssd
 OUT=./bench-results/garnet-durable-ycsb-a
-PID_FILE="$OUT/garnet-bench.pid"
-PORT=6379
+PORT=16379
 
 # TO VERIFY: exact GarnetServer CLI flags for memory, index, storage-tier,
 # logdir, bind, port, and FileStream AOF at v2.2.15.
@@ -168,43 +170,39 @@ SERVER_CMD="$GARNET_BIN --bind 127.0.0.1 --port $PORT \
   --memory <TO_VERIFY_MEM> --index <TO_VERIFY_INDEX> \
   --aof --aof-commit-wait --device-type FileStream"
 
-# Start GarnetServer inside the cgroup, fail if readiness times out or server
-# exits early, then load keys.
+# Run setup in foreground, verify $PORT is free and start GarnetServer directly
+# (saving server PID + starttime), wait for readiness, then load keys.
 LOAD_CMD="mkdir -p $MOUNT/garnet $OUT && \
-  $SERVER_CMD </dev/null >$OUT/garnet-server-run-\$BENCH_RUN_INDEX.log 2>&1 & \
-  pid=\$!; echo \$pid > $PID_FILE; \
-  ready=0; \
-  for _ in \$(seq 1 200); do \
-    kill -0 \"\$pid\" 2>/dev/null || break; \
-    (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && { ready=1; break; }; \
-    sleep 0.05; \
-  done; \
-  [ \"\$ready\" -eq 1 ] && \
+  ./scripts/bench-server.sh start \
+    --pid-file $OUT/run-\$BENCH_RUN_INDEX-garnet.pid \
+    --log $OUT/run-\$BENCH_RUN_INDEX-garnet-server.log \
+    --host 127.0.0.1 --port $PORT --ready-timeout 25 \
+    -- $SERVER_CMD && \
   $RESP_BENCH <TO_VERIFY_LOAD_FLAGS_PORT_${PORT}_KEYS_SIZES>"
 
 WARMUP_CMD="set -o pipefail; \
   $RESP_BENCH <TO_VERIFY_YCSB_A_ZIPF_099_WARMUP_FLAGS> | \
   awk '<TO_VERIFY_PARSE_OPS_PER_S>'"
 
-# Run measure window, snapshot sectors written before shutdown, then stop
-# GarnetServer cleanly by saved PID (with timeout fallback) so bench-run.sh
-# can unmount $MOUNT before the next run.
+# Snapshot sectors before measure, run measure window, snapshot sectors before
+# stop, stop GarnetServer cleanly via bench-server.sh, snapshot sectors after
+# stop, and capture cgroup memory.peak before exiting.
 MEASURE_CMD="set -o pipefail; rc=0; \
-  $RESP_BENCH <TO_VERIFY_YCSB_A_ZIPF_099_MEASURE_FLAGS> | \
-    tee $OUT/garnet-raw-run-\$BENCH_RUN_INDEX.out | \
-    awk '<TO_VERIFY_PARSE_OPS_AND_LAT>' || rc=\$?; \
-  sync -f $MOUNT 2>/dev/null || true; \
-  awk '{print \$7}' /sys/block/$DEV_NAME/stat \
-    > $OUT/garnet-sectors-before-stop-run-\$BENCH_RUN_INDEX.txt 2>/dev/null || true; \
-  if [ -f $PID_FILE ]; then \
-    pid=\$(cat $PID_FILE); \
-    kill -TERM \"\$pid\" 2>/dev/null || true; \
-    t=0; while kill -0 \"\$pid\" 2>/dev/null && [ \"\$t\" -lt 600 ]; do \
-      sleep 0.05; t=\$((t+1)); \
-    done; \
-    if kill -0 \"\$pid\" 2>/dev/null; then kill -KILL \"\$pid\" 2>/dev/null || true; fi; \
-    rm -f $PID_FILE; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-before-measure.txt || rc=1; \
+  if [ \"\$rc\" -eq 0 ]; then \
+    $RESP_BENCH <TO_VERIFY_YCSB_A_ZIPF_099_MEASURE_FLAGS> | \
+      tee $OUT/run-\$BENCH_RUN_INDEX-garnet-raw.out | \
+      awk '<TO_VERIFY_PARSE_OPS_AND_LAT>' || rc=\$?; \
   fi; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME --sync-mount $MOUNT \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-before-stop.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh stop \
+    --pid-file $OUT/run-\$BENCH_RUN_INDEX-garnet.pid --timeout 30 || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME --sync-mount $MOUNT \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-after-stop.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh mem-peak \
+    --out $OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
   exit \$rc"
 
 ./scripts/bench-run.sh \
@@ -238,7 +236,8 @@ to emberkv's fixed `--shard-gb`. On the paired emberkv command below, replace
 All `emberkv-server` and `emberkv-bench` flags below are checked against
 `crates/emberkv-server/src/lib.rs` and `crates/emberkv-bench/src/lib.rs`.
 Add `--force` to `emberkv-server format` if running non-wipe diagnostic
-re-runs.
+re-runs. On YCSB C (`--workload c`), omitting `--allow-misses` causes any
+miss to exit nonzero.
 
 ```bash
 EMBER_SRV=./target/release/emberkv-server
@@ -246,22 +245,17 @@ EMBER_BENCH=./target/release/emberkv-bench
 DEV_NAME="<nvme_dev>"
 MOUNT=/mnt/bench-ssd
 OUT=./bench-results/emberkv-tcp-durable-ycsb-a
-PID_FILE="$OUT/emberkv-bench.pid"
-PORT=7000
+PORT=17000
 
 LOAD_CMD="mkdir -p $OUT && \
   $EMBER_SRV format --dir $MOUNT/emberkv --shards 1 \
     --shard-gb <ssd_gb> --max-keys <keys> && \
-  $EMBER_SRV run --dir $MOUNT/emberkv --port $PORT --ram-gb <ram_gb> \
-    </dev/null >$OUT/emberkv-server-run-\$BENCH_RUN_INDEX.log 2>&1 & \
-  pid=\$!; echo \$pid > $PID_FILE; \
-  ready=0; \
-  for _ in \$(seq 1 500); do \
-    kill -0 \"\$pid\" 2>/dev/null || break; \
-    $EMBER_BENCH stats --port $PORT >/dev/null 2>&1 && { ready=1; break; }; \
-    sleep 0.05; \
-  done; \
-  [ \"\$ready\" -eq 1 ] && \
+  ./scripts/bench-server.sh start \
+    --pid-file $OUT/run-\$BENCH_RUN_INDEX-emberkv.pid \
+    --log $OUT/run-\$BENCH_RUN_INDEX-emberkv-server.log \
+    --host 127.0.0.1 --port $PORT --ready-timeout 25 \
+    --ready-cmd '$EMBER_BENCH stats --port $PORT' \
+    -- $EMBER_SRV run --dir $MOUNT/emberkv --port $PORT --ram-gb <ram_gb> && \
   $EMBER_BENCH fill --port $PORT --keys <keys> --key-size <key_bytes> \
     --value-size <val_bytes> --class durable"
 
@@ -270,22 +264,22 @@ WARMUP_CMD="$EMBER_BENCH ycsb --workload a --port $PORT --keys <keys> \
   --zipf 0.99 --seconds <warmup_sec> --conns <conns>"
 
 MEASURE_CMD="rc=0; \
-  $EMBER_BENCH ycsb --workload a --port $PORT --keys <keys> \
-    --key-size <key_bytes> --value-size <val_bytes> --class durable \
-    --zipf 0.99 --seconds <measure_sec> --conns <conns> \
-    --out $OUT/emberkv-report-run-\$BENCH_RUN_INDEX.txt || rc=\$?; \
-  sync -f $MOUNT 2>/dev/null || true; \
-  awk '{print \$7}' /sys/block/$DEV_NAME/stat \
-    > $OUT/emberkv-sectors-before-stop-run-\$BENCH_RUN_INDEX.txt 2>/dev/null || true; \
-  if [ -f $PID_FILE ]; then \
-    pid=\$(cat $PID_FILE); \
-    kill -TERM \"\$pid\" 2>/dev/null || true; \
-    t=0; while kill -0 \"\$pid\" 2>/dev/null && [ \"\$t\" -lt 600 ]; do \
-      sleep 0.05; t=\$((t+1)); \
-    done; \
-    if kill -0 \"\$pid\" 2>/dev/null; then kill -KILL \"\$pid\" 2>/dev/null || true; fi; \
-    rm -f $PID_FILE; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-before-measure.txt || rc=1; \
+  if [ \"\$rc\" -eq 0 ]; then \
+    $EMBER_BENCH ycsb --workload a --port $PORT --keys <keys> \
+      --key-size <key_bytes> --value-size <val_bytes> --class durable \
+      --zipf 0.99 --seconds <measure_sec> --conns <conns> \
+      --out $OUT/run-\$BENCH_RUN_INDEX-emberkv-report.txt || rc=\$?; \
   fi; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME --sync-mount $MOUNT \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-before-stop.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh stop \
+    --pid-file $OUT/run-\$BENCH_RUN_INDEX-emberkv.pid --timeout 30 || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh sectors --drive $DEV_NAME --sync-mount $MOUNT \
+    --out $OUT/run-\$BENCH_RUN_INDEX-sectors-after-stop.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  ./scripts/bench-server.sh mem-peak \
+    --out $OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
   exit \$rc"
 
 ./scripts/bench-run.sh \
@@ -317,9 +311,12 @@ MEASURE_CMD="rc=0; \
 2. **Shutdown flushes inside `--measure-cmd`:** Because `scripts/bench-run.sh`
    reads `/sys/block/<drive>/stat` around `--measure-cmd` and the server is
    stopped at the end of `--measure-cmd`, any shutdown checkpoint or AOF flush
-   is counted in `summary.json`'s `bytes_written`. Compare against
-   `*-sectors-before-stop-run-*.txt` and subtract shutdown flush bytes when
-   reporting steady-state write amplification (especially on read-only YCSB C).
+   is counted in `summary.json`'s `bytes_written`. Use the three saved sector
+   files (`run-<i>-sectors-before-measure.txt`,
+   `run-<i>-sectors-before-stop.txt`, `run-<i>-sectors-after-stop.txt`) to
+   compute `measure_bytes_written = (before_stop - before_measure) * 512` and
+   `shutdown_flush_bytes = (after_stop - before_stop) * 512` when reporting
+   steady-state write amplification (especially on read-only YCSB C).
 3. **Wire protocol and client routing:** Garnet uses RESP over TCP; emberkv
    uses its binary protocol (`docs/protocol.md`) with shard-routed connections.
    `emberkv-bench ycsb` uses pipeline depth 1 per connection; match the RESP

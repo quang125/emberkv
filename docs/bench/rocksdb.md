@@ -125,31 +125,52 @@ second read, whereas RocksDB caches whole SST blocks on the first read and
 reloads index/filter blocks).
 
 Therefore, both systems run an **in-process warm-up phase inside
-`--measure-cmd`** immediately before the measured window, excluded from
-reported throughput and latency:
+`--measure-cmd`** that requires **3 consecutive windows with relative spread
+`<= 5%`** (and fails nonzero if stability is not reached within the maximum
+warm-up time) before measuring:
 
-- **emberkv:** Pass `--warmup-seconds <inproc_warmup_sec>` to
-  `emberkv-bench ycsb --embedded --dir ...` in `MEASURE_CMD`. Warm-up runs on
-  the open `EmbeddedStore` before baseline `STATS` are captured; warm-up ops,
-  latencies, and counter increments are excluded from stdout, `[result]`, and
-  `[stats_after] - [stats_before]`.
-- **RocksDB (`TO VERIFY`):** In `db_bench`, pass a comma-separated two-phase
-  `--benchmarks=<TO_VERIFY_YCSB_BENCH>,<TO_VERIFY_YCSB_BENCH>` in a single
-  `db_bench` invocation so the first phase warms the in-process block cache and
-  index/filter blocks on the open DB, and parse ONLY the second phase's
-  `ops_per_s` and histogram (`TO VERIFY` in `tools/db_bench_tool.cc` at
-  `v11.14.0`: confirm whether `--duration` applies per benchmark in a comma
-  list, whether `db_bench` reuses the open DB and block cache across entries in
-  `--benchmarks`, and whether per-benchmark histograms are reset between
-  entries; if not, check `--stats_interval_seconds` / `--report_interval_seconds`
-  or an external RocksDB YCSB driver with an explicit in-process warm-up phase).
+- **emberkv:** Pass `--warmup-seconds <window_sec> --warmup-max-seconds
+  <warmup_max_sec> --drive-stat /sys/block/$DEV_NAME/stat` to
+  `emberkv-bench ycsb --embedded --dir ...` in `MEASURE_CMD`. `emberkv-bench`
+  runs consecutive warm-up windows of `<window_sec>` on the open
+  `EmbeddedStore` until 3 consecutive windows have positive throughput with
+  `((max - min) / mean) * 100 <= 5%`, exiting nonzero if stability is not
+  reached within `<warmup_max_sec>`. Warm-up ops, latencies, and counter
+  increments are excluded from stdout, `[result]`, and
+  `[stats_after] - [stats_before]`. The `--out` report prints every warm-up
+  window in `[warmup]` and separates warm-up writes
+  (`warmup_device_bytes_written`, `warmup_ssd_bytes_written`) from measured
+  writes (`measure_device_bytes_written`, `measure_ssd_bytes_written`).
+- **RocksDB (`TO VERIFY`):** Run `db_bench` with periodic interval reporting
+  (`--report_interval_seconds=<window_sec>` with
+  `--report_file=$OUT/run-\$BENCH_RUN_INDEX-rocksdb-intervals.csv`, or
+  `--stats_interval_seconds=<window_sec>`, `TO VERIFY` exact flag names and
+  CSV/stdout column format in `tools/db_bench_tool.cc` at `v11.14.0`) over a
+  single open-DB run containing a warm-up prefix followed by `<measure_sec>`
+  (or comma-chained phases if `db_bench` supports independent durations,
+  `TO VERIFY`). After `db_bench` completes, check the saved interval output in
+  `MEASURE_CMD` using the exact same rule as `scripts/bench-run.sh` and
+  `emberkv-bench`:
+  1. Read the per-window throughputs (one per `<window_sec>` window) from the
+     warm-up prefix (up to `<warmup_max_windows>`).
+  2. Check that 3 consecutive windows immediately preceding the measured phase
+     all have `ops_per_s > 0` and relative spread
+     `((max - min) / mean) * 100 <= 5%`.
+  3. If stability was NOT reached within `<warmup_max_windows>`, exit nonzero
+     so `bench-run.sh` rejects the run instead of recording `"status": "ok"`.
+  4. Report throughput and latency ONLY from the measured window after the 3
+     stable warm-up windows (`TO VERIFY` whether `db_bench` resets histograms
+     between comma-chained benchmarks or requires an external RocksDB YCSB
+     driver for exact post-warm-up p99 and `/sys/block/<dev>/stat` phase
+     separation).
 - **Role of `scripts/bench-run.sh`'s external `--warmup-cmd`:** Keep the
   external `--warmup-cmd` windows short and identical on both sides to verify
-  SSD/thermal stability across 3 consecutive windows before `--measure-cmd`.
-  Note that device `bytes_written` from `scripts/bench-run.sh` spans the whole
-  `--measure-cmd`, including writes during the in-process warm-up phase (use
-  the same `<inproc_warmup_sec>` on both systems and record this in the
-  report).
+  SSD/thermal repeatability before `--measure-cmd`. Device `bytes_written` in
+  `summary.json` spans the entire `--measure-cmd`; for emberkv, read
+  `measure_device_bytes_written` vs `warmup_device_bytes_written` from
+  `run-<i>-emberkv-report.txt`. For `db_bench`, note that `summary.json`'s
+  `bytes_written` includes warm-up writes unless an external RocksDB driver
+  snapshots `/sys/block/<dev>/stat` between warm-up and measure.
 
 ## Load tool and commands wrapped in `scripts/bench-run.sh`
 
@@ -179,6 +200,7 @@ Replace placeholders (`<...>`) with campaign values (for example 8G RAM limit,
 
 ```bash
 DB_BENCH="$BENCH_ROOT/rocksdb/db_bench"
+DEV_NAME="<nvme_dev>"
 MOUNT=/mnt/bench-ssd
 OUT=./bench-results/rocksdb-h5-ycsb-a
 
@@ -204,33 +226,55 @@ LOAD_CMD="mkdir -p $MOUNT/rocksdb $OUT && \
 # 50% GET / 50% PUT). Uses --use_fsync=0 (fdatasync) to match emberkv.
 # TO VERIFY: exact benchmark name, Zipf 0.99 flags (no --zipf flag exists in
 # db_bench_tool.cc; check --benchmarks=mixgraph or --read_random_exp_range),
-# comma-chained in-process warm-up semantics, and awk parser for the second
-# (measured) phase's ops_per_s and percentiles.
+# --report_interval_seconds / --report_file column layout, and awk parser.
 RUN_COMMON="$DB_BENCH $COMMON_FLAGS --use_existing_db=1 \
   --sync=1 --use_fsync=0 --threads=<conns> --histogram=1 \
   --readwritepercent=50 <TO_VERIFY_ZIPF_099_FLAGS>"
 
 WARMUP_CMD="set -o pipefail; \
   $RUN_COMMON --benchmarks=<TO_VERIFY_YCSB_BENCH> --duration=<ext_warmup_sec> | \
-  tee -a $OUT/rocksdb-warmup-run-\$BENCH_RUN_INDEX.out | \
+  tee -a $OUT/run-\$BENCH_RUN_INDEX-rocksdb-warmup.out | \
   awk '<TO_VERIFY_PARSE_OPS_PER_S>'"
 
-# In-process warm-up phase followed by measured phase on the same open DB and
-# block cache (TO VERIFY that db_bench runs both phases on one open DB and
-# resets per-benchmark stats/histogram; parse ONLY the second phase).
-MEASURE_CMD="set -o pipefail; \
+# In-process warm-up + measured window on one open DB with interval reporting
+# (TO VERIFY --report_interval_seconds / --report_file / --benchmarks behavior
+# at v11.14.0). After db_bench exits, verify from the interval CSV that 3
+# consecutive warm-up windows before the measured phase stayed within 5%
+# spread (failing nonzero if not), then record cgroup memory.peak.
+MEASURE_CMD="set -o pipefail; rc=0; \
   $RUN_COMMON --benchmarks=<TO_VERIFY_YCSB_BENCH>,<TO_VERIFY_YCSB_BENCH> \
-  --duration=<measure_sec> | \
-  tee $OUT/rocksdb-raw-run-\$BENCH_RUN_INDEX.out | \
-  awk '<TO_VERIFY_PARSE_SECOND_PHASE_OPS_AND_LAT>'"
+    --duration=<measure_sec> \
+    --report_interval_seconds=<window_sec> \
+    --report_file=$OUT/run-\$BENCH_RUN_INDEX-rocksdb-intervals.csv | \
+    tee $OUT/run-\$BENCH_RUN_INDEX-rocksdb-raw.out | \
+    awk '<TO_VERIFY_PARSE_SECOND_PHASE_OPS_AND_LAT>' || rc=\$?; \
+  if [ \"\$rc\" -eq 0 ]; then \
+    awk -F, -v max_w=<warmup_max_windows> '
+      # TO VERIFY: adjust NR>1 and column \$2 to match db_bench report_file CSV.
+      NR > 1 && \$2 ~ /^[0-9]+(\.[0-9]+)?$/ && \$2 + 0 > 0 {
+        n++; v[n] = \$2 + 0;
+        if (n >= 3 && n <= max_w) {
+          a = v[n-2]; b = v[n-1]; c = v[n];
+          lo = a; if (b < lo) lo = b; if (c < lo) lo = c;
+          hi = a; if (b > hi) hi = b; if (c > hi) hi = c;
+          mean = (a + b + c) / 3.0;
+          if ((hi - lo) * 100.0 <= 5.0 * mean) stable = 1;
+        }
+      }
+      END { exit(stable ? 0 : 1) }
+    ' $OUT/run-\$BENCH_RUN_INDEX-rocksdb-intervals.csv || rc=1; \
+  fi; \
+  ./scripts/bench-server.sh mem-peak \
+    --out $OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  exit \$rc"
 
 ./scripts/bench-run.sh \
   --name rocksdb-h5-ycsb-a \
-  --drive /dev/<nvme_dev> \
+  --drive "/dev/$DEV_NAME" \
   --mem-limit 8G \
   --runs 3 \
-  --wipe /dev/<nvme_dev> \
-  --i-know-this-erases /dev/<nvme_dev> \
+  --wipe "/dev/$DEV_NAME" \
+  --i-know-this-erases "/dev/$DEV_NAME" \
   --prepare-mode both \
   --fs ext4 \
   --mount-opts noatime \
@@ -256,40 +300,50 @@ persists all durable writes on clean shutdown. Pass `--force` to
 ```bash
 EMBER_SRV=./target/release/emberkv-server
 EMBER_BENCH=./target/release/emberkv-bench
+DEV_NAME="<nvme_dev>"
 MOUNT=/mnt/bench-ssd
 OUT=./bench-results/emberkv-h5-ycsb-a
 
 # Format a 1-shard store (emberkv-server format currently supports --shards 1;
 # multi-shard arrives in Stage 8) and prefill 0..keys durable records.
+# Pass --zipf 0 so the 1 s throwaway read does not allocate an 8*keys Zipf CDF.
 # Add --force to format if running non-wipe diagnostic re-runs.
 LOAD_CMD="mkdir -p $OUT && \
   $EMBER_SRV format --dir $MOUNT/emberkv --shards 1 \
     --shard-gb <ssd_gb> --max-keys <keys> && \
   $EMBER_BENCH ycsb --workload c --embedded --dir $MOUNT/emberkv \
     --ram-gb <ram_gb> --keys <keys> --key-size <key_bytes> \
-    --value-size <val_bytes> --class durable --seconds 1 --conns <conns>"
+    --value-size <val_bytes> --class durable --zipf 0 --seconds 1 --conns <conns>"
 
 WARMUP_CMD="$EMBER_BENCH ycsb --workload a --embedded --dir $MOUNT/emberkv \
   --no-prefill --ram-gb <ram_gb> --keys <keys> --key-size <key_bytes> \
   --value-size <val_bytes> --class durable --zipf 0.99 \
   --seconds <ext_warmup_sec> --conns <conns>"
 
-# --warmup-seconds runs an in-process warm-up on the open EmbeddedStore before
-# capturing [stats_before] and starting the measured window; warm-up ops and
-# latencies are excluded from stdout, [result], and the STATS delta.
-MEASURE_CMD="$EMBER_BENCH ycsb --workload a --embedded --dir $MOUNT/emberkv \
-  --no-prefill --ram-gb <ram_gb> --keys <keys> --key-size <key_bytes> \
-  --value-size <val_bytes> --class durable --zipf 0.99 \
-  --warmup-seconds <inproc_warmup_sec> --seconds <measure_sec> \
-  --conns <conns> --out $OUT/emberkv-report-run-\$BENCH_RUN_INDEX.txt"
+# --warmup-seconds runs consecutive in-process warm-up windows until 3
+# consecutive windows stay within 5% spread (or fails nonzero after
+# --warmup-max-seconds). --drive-stat separates warmup_device_bytes_written
+# from measure_device_bytes_written in the report. On YCSB C (--workload c),
+# omitting --allow-misses causes any miss to fail nonzero.
+MEASURE_CMD="rc=0; \
+  $EMBER_BENCH ycsb --workload a --embedded --dir $MOUNT/emberkv \
+    --no-prefill --ram-gb <ram_gb> --keys <keys> --key-size <key_bytes> \
+    --value-size <val_bytes> --class durable --zipf 0.99 \
+    --warmup-seconds <window_sec> --warmup-max-seconds <warmup_max_sec> \
+    --seconds <measure_sec> --conns <conns> \
+    --drive-stat /sys/block/$DEV_NAME/stat \
+    --out $OUT/run-\$BENCH_RUN_INDEX-emberkv-report.txt || rc=\$?; \
+  ./scripts/bench-server.sh mem-peak \
+    --out $OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt || { [ \"\$rc\" -eq 0 ] && rc=1; }; \
+  exit \$rc"
 
 ./scripts/bench-run.sh \
   --name emberkv-h5-ycsb-a \
-  --drive /dev/<nvme_dev> \
+  --drive "/dev/$DEV_NAME" \
   --mem-limit 8G \
   --runs 3 \
-  --wipe /dev/<nvme_dev> \
-  --i-know-this-erases /dev/<nvme_dev> \
+  --wipe "/dev/$DEV_NAME" \
+  --i-know-this-erases "/dev/$DEV_NAME" \
   --prepare-mode both \
   --fs ext4 \
   --mount-opts noatime \
@@ -314,16 +368,18 @@ of SSD capacity and record images + hash index fit inside
    `--read_random_exp_range` is exponential, not Zipf; `mixgraph` uses a
    two-term power-law model that must be checked and calibrated (`TO VERIFY`)
    or replaced with an external YCSB driver.
-2. **In-process warm-up and device `bytes_written`:** Both systems warm their
-   in-process RAM caches inside `--measure-cmd` before measuring
-   (`--warmup-seconds` in `emberkv-bench`; comma-chained `--benchmarks` or
-   equivalent `TO VERIFY` in `db_bench`). While throughput and latency exclude
-   the warm-up phase, `scripts/bench-run.sh` reads `/sys/block/<drive>/stat`
-   around the entire `--measure-cmd`, so device `bytes_written` includes writes
-   from the in-process warm-up phase on write workloads (YCSB A/B). Use the
-   same in-process warm-up duration on both systems (for example
-   `<inproc_warmup_sec> == <measure_sec>` when `db_bench` shares `--duration`
-   across phases, `TO VERIFY`) and state this explicitly in the report.
+2. **In-process warm-up and device `bytes_written`:** Both systems require 3
+   consecutive stable in-process warm-up windows (`<= 5%` spread) inside
+   `--measure-cmd` before measuring (`--warmup-seconds` / `--warmup-max-seconds`
+   / `--drive-stat` in `emberkv-bench`; interval output check `TO VERIFY` in
+   `db_bench`). While throughput and latency exclude the warm-up phase,
+   `scripts/bench-run.sh` reads `/sys/block/<drive>/stat` around the entire
+   `--measure-cmd`. For emberkv, `run-<i>-emberkv-report.txt` separates
+   `warmup_device_bytes_written` from `measure_device_bytes_written` (and
+   `warmup_ssd_bytes_written` from `measure_ssd_bytes_written`). For
+   `db_bench`, `summary.json`'s `bytes_written` includes warm-up writes unless
+   an external RocksDB driver snapshots `/sys/block/<drive>/stat` between
+   warm-up and measure; state this explicitly in the report.
 3. **Sequential bulk load (`fillseq`) vs LSM layout on YCSB C:** Loading
    RocksDB with `--benchmarks=fillseq` creates non-overlapping sorted SSTs with
    minimal L0 overlap. Because YCSB C is 100% reads, warm-up adds no compaction
