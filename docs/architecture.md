@@ -699,7 +699,7 @@ A checkpoint runs spread over many `tick`s. While it runs, the cleaner rests.
 5. Append the segment table chunks (each chunk at most `CKPT_SEGTAB_MAX` entries), the state entry, the end entry.
 6. Each CKPT segment is written by exactly one `Write` covering `[0, min(SEG_SIZE, round_up(fill + 16, BLOCK)))` from a zeroed image: when it is full, or after step 5 for the last segment. `Sync` is emitted only when every `WriteDone` of the CKPT segments has returned.
 7. When `SyncDone` returns: write a new superblock pointing at this checkpoint, with `clean = 0` (or 1 if shutting down cleanly). `Sync` is emitted only when the `WriteDone` of the superblock has returned.
-8. When `SyncDone` returns: the checkpoint takes effect. The CKPT segments of the previous checkpoint and every segment in the returned set go back to `Free`, with `Trim` (section 7.3).
+8. When `SyncDone` returns: write the same superblock again with `sb_seq` increased by 1, so that it goes to the other copy, and `Sync` it in the same way (D-38, for the human to confirm). When that `SyncDone` returns: both copies name the new checkpoint and it takes effect. The CKPT segments of the previous checkpoint and every segment in the returned set go back to `Free`, with `Trim` (section 7.3).
 
 In a periodic checkpoint, `has_cache = 0`. In a clean shutdown checkpoint, `has_cache = 1`.
 
@@ -716,13 +716,14 @@ pub fn import_page(&mut self, page: u32, primary: &[u64; 512], overflow: &[u64])
 - Step 5, state entry: `next_lsn` and `next_seg_seq` are taken when this entry is written; `epoch` is the epoch of the run; `wall_floor` is the current value.
 - Step 6: CKPT segments are linked through `next_seg`, with `chain_seq` 1, 2, 3… within one checkpoint. The next segment is reserved (`Reserved`) before the current segment is written, so that `next_seg` in its header is already correct when written. There is only one buffer that builds a CKPT segment (section 8.1): when it is full it is written, and page copying pauses until the `WriteDone` of that write returns. The `+ 16` part of the write range guarantees that the 16 bytes of 0 right after the last entry of the segment lie inside the written range (the read rule in `formats.md` section 9.1).
 - Step 7: the new superblock carries `sb_seq` increased by 1, `ckpt_first_seg`, `ckpt_lsn`, the current `epoch` and `wall_floor`.
+- Step 8 (D-38): the second write differs from the first in `sb_seq` only. Both numbers must fit before step 7 writes anything. Until the second `SyncDone`, `ckpt_lsn`, the replay segment the cleaner leaves alone and the segment lists are those of the previous checkpoint, and nothing is released. Each write leaves the other copy durable, valid and with the largest `sb_seq` (INV-19).
 - Cancel: if a CKPT segment cannot be given, the checkpoint is cancelled. `ckpt_aborted` increases, the CKPT segments already taken for it go back to `Free` (with `Trim`, per section 7.3), the store keeps running with the old checkpoint and the superblock is unchanged. The next attempt starts on a later `tick`, when a condition in section 12.1 still holds. After a cancel, a periodic checkpoint starts again only when more segments are free than the cancelled one left, or at least `N`; without this, a full store would cancel in every `tick`. For the checkpoint of a clean shutdown see section 13.3 (D-31).
 
 This checkpoint is "fuzzy": the pages are copied at different moments while write commands keep running. It is still correct for two reasons. One, every bucket chain is copied after step 2 and each chain is copied whole in one step, so every chain is consistent and already contains the effect of every LSN not greater than `ckpt_lsn`; each key belongs to exactly one chain. Two, recovery replays **every** record with an LSN greater than `ckpt_lsn` in order, and reapplying a sequence of writes in order always brings each key to its correct final state, whether or not the chain already contained part of those commands.
 
 ### 12.4 Why a durable segment must wait before it is returned
 
-The index in the latest durable checkpoint may still point into a durable segment in which every record has since died. If a crash happens, recovery loads that checkpoint and then replays D0, and during the replay it must read those same old records to compare keys. So a durable segment can be reused only after a durable checkpoint that began after the segment went to `PendingFree` (INV-12).
+The index in the latest durable checkpoint may still point into a durable segment in which every record has since died. If a crash happens, recovery loads that checkpoint and then replays D0, and during the replay it must read those same old records to compare keys. So a durable segment can be reused only after a durable checkpoint that began after the segment went to `PendingFree` (INV-12). Durable here means that both superblock copies name it (D-38): recovery falls back to the older copy when the newer one is damaged, so no copy may name an earlier checkpoint once a segment has been released.
 
 A cache segment does not need to wait: after a crash every cache class slot is dropped. The CKPT segment of the previous checkpoint does not need to wait any longer either: it goes to `Free` as soon as the new checkpoint takes effect (step 8).
 
@@ -739,7 +740,7 @@ Implemented in: stage 3 (no checkpoint), stage 4 (verification reads during repl
 
 - Every read at startup follows the rule of one reread in section 18.
 - `wall_floor` at open is the larger of the `wall_floor` of the chosen superblock and that of the state entry (section 4.1).
-- Epoch: the epoch of the new run equals `max(epoch in the chosen superblock, largest epoch met during replay) + 1`. It is written into the last superblock of the open process and fsynced before `Ready`. Every record of this run carries that epoch (section 10.1).
+- Epoch: the epoch of the new run equals `max(epoch in the chosen superblock, largest epoch met during replay) + 1`. It is written into the last superblock of the open process, in both copies (D-38), and fsynced before `Ready`. Every record of this run carries that epoch (section 10.1).
 
 ### 13.2 Crash recovery
 
@@ -756,7 +757,7 @@ Implemented in: stage 3 (no checkpoint), stage 4 (verification reads during repl
    - After a crash, the blocks from the D0 tail onward may be written again. INV-10 is checked within each run.
 6. Rebuild the segment table per section 13.5.
 7. `next_lsn` equals the LSN of the last accepted record plus 1, and `install_mark` equals that LSN (install mark: from stage 6). If no record was accepted: `next_lsn = ckpt_lsn + 1` and `install_mark = ckpt_lsn`. `next_seg_seq` is the larger of `next_seg_seq` in the state entry (or 1) and the largest `seg_seq` met in all segment headers read, plus 1.
-8. When every accepted record has been installed: write a superblock with `sb_seq` increased by 1, `clean = 0`, the new `epoch` (section 13.1) and the current `wall_floor`. `Sync` is emitted only when the `WriteDone` of the superblock has returned. Only after `SyncDone` does the shard go to `Ready`.
+8. When every accepted record has been installed: write a superblock with `sb_seq` increased by 1, `clean = 0`, the new `epoch` (section 13.1) and the current `wall_floor`. `Sync` is emitted only when the `WriteDone` of the superblock has returned. After that `SyncDone`, write the same superblock again with `sb_seq` increased by 1, over the other copy, and `Sync` it (D-38, for the human to confirm). Only after the second `SyncDone` does the shard go to `Ready` and `Trim`.
 
 Reapplying a record that is already in the index is harmless: if the slot already points at that address, nothing changes. Recovery writes nothing before step 8, so a crash during recovery followed by another recovery gives the same result.
 
@@ -792,7 +793,7 @@ A crash can leave this warm-start disk state after the clean superblock reaches 
 
 1. Use the index in the checkpoint as it is. Do not remove cache class slots. The segment table is rebuilt per section 13.5.
 2. Read the D0 segment that holds the replay point to build the image of the open segment. Replay nothing: after a clean shutdown, the replay point coincides with the D0 tail, and the tail is set as in the case "no record was accepted" in section 13.2 step 5, including setting to 0 the part of the image from the tail onward and checking the part of the image before the replay point. If a record is accepted under `formats.md` section 7.6, at the replay point or at offset 64 of `next_seg`, then this superblock is not the latest: the shard abandons the warm path and takes the crash recovery path (section 13.2).
-3. Write a superblock with `clean = 0` and the new `epoch` (section 13.1), then fsync it **before** moving to `Ready` (INV-20). This way a later crash is not mistaken for a clean shutdown.
+3. Write a superblock with `clean = 0` and the new `epoch` (section 13.1) to both copies, one after the other as in section 13.2 step 8, and fsync them **before** moving to `Ready` (INV-20). This way a later crash is not mistaken for a clean shutdown.
 
 ### 13.5 Rebuilding the segment table
 

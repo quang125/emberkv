@@ -572,6 +572,11 @@ pub trait Machine {
     fn check_key_locks(&self) -> Result<(), String> {
         Ok(())
     }
+    /// Whether both superblock copies carry the state of the opening once the
+    /// machine is `Ready` (D-38): a simulator then checks the two.
+    fn mirrors_superblock(&self) -> bool {
+        false
+    }
     /// Fault injection of a simulator: makes the `rec_live` estimate of one
     /// durable segment, chosen by `draw`, wrong. The store must stay correct.
     /// False when nothing was changed.

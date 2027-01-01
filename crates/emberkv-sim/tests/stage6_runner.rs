@@ -817,7 +817,8 @@ fn no_older_scenario_has_ckpt_modes() {
 /// segments; `stage4_runner.rs` says why and has the same values for the seeds in both tables.
 /// And after T-7.1, which adds two lines to STATS and changes nothing else, and after
 /// T-7.3, which adds five. T-7.4 enables space-triggered checkpoints in the
-/// 24-segment store of `durable-basic` seed 1.
+/// 24-segment store of `durable-basic` seed 1. T-7.7 (D-38) writes every superblock twice,
+/// which changes the run of every seed of a store with a file.
 const GOLDEN: [(&str, u64, u32); 21] = [
     ("toy", 0, 0xdbab_b10c),
     ("toy", 1, 0x928d_8397),
@@ -825,21 +826,21 @@ const GOLDEN: [(&str, u64, u32); 21] = [
     ("cache-ram", 0, 0x4172_1797),
     ("cache-ram", 1, 0x2a61_260c),
     ("cache-ram", 2, 0x2097_04ff),
-    ("durable-basic", 0, 0x871a_2d3d),
-    ("durable-basic", 1, 0xb3a9_709b),
-    ("durable-basic", 2, 0x0f25_d320),
-    ("cold-read", 0, 0x10b5_f4b1),
-    ("cold-read", 1, 0x2530_f4a9),
-    ("cold-read", 2, 0x0347_5cca),
-    ("burst", 0, 0xf425_2fc9),
-    ("burst", 1, 0x9863_6687),
-    ("burst", 2, 0x28c7_83d7),
-    ("burst-fast", 0, 0xbc45_d791),
-    ("burst-fast", 1, 0xd275_34cd),
-    ("burst-fast", 2, 0x91ff_f292),
-    ("cache-ssd", 0, 0x2429_efd4),
-    ("cache-ssd", 1, 0xa45a_8d01),
-    ("cache-ssd", 2, 0xb1b2_b231),
+    ("durable-basic", 0, 0x71a0_4f66),
+    ("durable-basic", 1, 0x5158_6b71),
+    ("durable-basic", 2, 0x4b24_c35c),
+    ("cold-read", 0, 0x7ff1_5b47),
+    ("cold-read", 1, 0x8367_0439),
+    ("cold-read", 2, 0xb077_73df),
+    ("burst", 0, 0x0e89_2f39),
+    ("burst", 1, 0x6cd4_b75a),
+    ("burst", 2, 0x7803_9d76),
+    ("burst-fast", 0, 0x61fe_feed),
+    ("burst-fast", 1, 0x3162_a82b),
+    ("burst-fast", 2, 0x80f9_ad42),
+    ("cache-ssd", 0, 0x0815_3b58),
+    ("cache-ssd", 1, 0xd11e_1bb2),
+    ("cache-ssd", 2, 0x860d_09f0),
 ];
 
 // The older scenarios retain exact digest and counter checks. Only the small
@@ -872,7 +873,7 @@ fn the_older_scenarios_match_their_recorded_digests_and_checkpoint_counts() {
                 read_faults_ready: st.read_faults_ready,
                 read_slows: st.read_slows,
                 checkpoints: match (name, seed) {
-                    ("durable-basic", 1) => 43,
+                    ("durable-basic", 1) => 42,
                     _ => 0,
                 },
                 ..RunStats::default()
@@ -910,7 +911,7 @@ fn the_real_shard_stops_and_reopens() {
     assert!(checkpoints >= 4, "{checkpoints}");
 }
 
-const CKPT_SEEDS: u64 = 24;
+const CKPT_SEEDS: u64 = 40;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct CkptLoad {

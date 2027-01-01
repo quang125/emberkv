@@ -769,9 +769,9 @@ enum Msg {
 }
 
 /// Header line a worker writes for one seed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// One value at a time, never a collection of them: the size does not matter.
+// One value per seed, read and dropped at once: its size does not matter.
 #[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerLine {
     Ok(u64, RunCounts),
     Fail(u64, usize),
@@ -1244,6 +1244,10 @@ impl<M: Machine> Machine for PanicGuard<M> {
 
     fn skew_rec_live(&mut self, draw: u64) -> bool {
         self.live().is_some_and(|m| m.skew_rec_live(draw))
+    }
+
+    fn mirrors_superblock(&self) -> bool {
+        self.inner.as_ref().is_some_and(M::mirrors_superblock)
     }
 
     fn phase(&self) -> Phase {

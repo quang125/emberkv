@@ -496,6 +496,10 @@ impl Machine for Shard {
         check::check_pending_slots(self)
     }
 
+    fn mirrors_superblock(&self) -> bool {
+        true
+    }
+
     fn skew_rec_live(&mut self, draw: u64) -> bool {
         check_cleaner::skew_rec_live(self, draw)
     }

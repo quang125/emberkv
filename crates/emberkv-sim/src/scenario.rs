@@ -315,6 +315,9 @@ pub struct Scenario {
     pub slow_lat_min_ns: u64,
     /// Longest latency of a slow `Read`.
     pub slow_lat_max_ns: u64,
+    /// Chance, at each reopen after a completed checkpoint, that one superblock
+    /// copy is damaged or unreadable for that boot (`docs/sim.md` section 4).
+    pub sb_fault: Chance,
     /// Events fed through `handle` before one `tick` (`docs/architecture.md`
     /// section 4.3). 1 calls `tick` after every event and draws nothing from
     /// `batch_rng`; values above 1 draw each batch limit uniformly from
@@ -580,6 +583,7 @@ fn toy() -> Scenario {
         hot: None,
         durable: None,
         trim_noop: Chance::NEVER,
+        sb_fault: Chance::NEVER,
         read_flip: Chance::NEVER,
         read_err: Chance::NEVER,
         read_slow: Chance::NEVER,
@@ -715,6 +719,7 @@ fn cache_ram() -> Scenario {
         }),
         durable: None,
         trim_noop: Chance::NEVER,
+        sb_fault: Chance::NEVER,
         read_flip: Chance::NEVER,
         read_err: Chance::NEVER,
         read_slow: Chance::NEVER,
@@ -1078,6 +1083,7 @@ fn ckpt() -> Scenario {
     let base = cache_ssd();
     Scenario {
         name: "ckpt",
+        sb_fault: Chance { num: 1, den: 4 },
         steps: 100_000,
         keys_min: 8192,
         keys_per_class: 8192,
@@ -1142,6 +1148,7 @@ const CLEANER_KEYS: u32 = 9000;
 fn cleaner() -> Scenario {
     Scenario {
         name: "cleaner",
+        sb_fault: Chance { num: 1, den: 4 },
         steps: 120_000,
         check_every: 2048,
         check_full_every: 32_768,

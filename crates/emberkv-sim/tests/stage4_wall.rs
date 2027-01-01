@@ -161,7 +161,7 @@ fn a_clock_that_goes_back_does_not_move_the_store_time() {
     // Open again with the clock back at 4 000.
     let mut h = open(disk, SECOND_OPEN);
     assert_eq!(
-        superblock(&h.disk, 4).wall_floor,
+        superblock(&h.disk, 6).wall_floor,
         FIRST_OPEN,
         "the superblock written at open keeps the floor"
     );
@@ -186,7 +186,7 @@ fn the_deadline_and_the_floor_survive_another_crash() {
 
     // The clock is still back at 4 000: the key is alive until 5 050.
     let mut again = open(disk, SECOND_OPEN);
-    assert_eq!(superblock(&again.disk, 5).wall_floor, FIRST_OPEN);
+    assert_eq!(superblock(&again.disk, 8).wall_floor, FIRST_OPEN);
     let value = Response::Value(b"v".to_vec());
     assert_eq!(get_at(&mut again, 4_900, b"k"), value);
     assert_eq!(get_at(&mut again, 5_051, b"k"), Response::NotFound);
@@ -198,7 +198,7 @@ fn the_deadline_and_the_floor_survive_another_crash() {
 fn the_floor_follows_a_clock_that_moves_forward() {
     let first = open(new_disk(), FIRST_OPEN);
     let mut h = open(lose(first), 6_000);
-    assert_eq!(superblock(&h.disk, 4).wall_floor, 6_000);
+    assert_eq!(superblock(&h.disk, 6).wall_floor, 6_000);
     // A PUT at 6 000 with a TTL of 50 is dead at 6 050, whatever the clock said
     // in the earlier run.
     assert_eq!(run(&mut h, put(b"k", b"v", TTL)), Response::Ok);
