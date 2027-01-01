@@ -332,15 +332,21 @@ fn check_bound(server: SocketAddr, client: &Client, requests: &AtomicUsize) -> (
     (machine, replies)
 }
 
-/// Checks the bound until both counts have stayed unchanged for `SETTLE`,
-/// then checks the driver is paused exactly at the limit, short of all
-/// `FLOOD` requests.
+/// Checks the bound until the driver has stayed paused exactly at the limit,
+/// short of all `FLOOD` requests, for `SETTLE`. Counts that stand still below
+/// the limit do not end the wait: on a loaded machine the driver thread may
+/// simply not have run. A driver that stays there fails after `STATE_TIMEOUT`.
 fn expect_paused_at_limit(server: SocketAddr, client: &Client, requests: &AtomicUsize) {
     let deadline = Instant::now() + STATE_TIMEOUT;
     let mut last = check_bound(server, client, requests);
     let mut since = Instant::now();
-    while since.elapsed() < SETTLE {
-        assert!(Instant::now() < deadline, "server never paused");
+    while since.elapsed() < SETTLE || last.0 as u64 != last.1 + CONN_PENDING_MAX as u64 {
+        assert!(
+            Instant::now() < deadline,
+            "server never paused at the limit: {} requests, {} replies written",
+            last.0,
+            last.1
+        );
         thread::sleep(POLL_STEP);
         let now = check_bound(server, client, requests);
         if now != last {

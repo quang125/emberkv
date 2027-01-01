@@ -101,6 +101,10 @@ The payload is 24 bytes long and matches the `Hello` struct of `emberkv-proto`:
 5. **Routing.** The client computes `h` per `formats.md` section 2 and sends to shard `(hs * nshards) >> 16`. Shard `i` listens on port `port_base + i`.
 6. **Bad frame.** If the `frame_len` of a request is outside the limits of section 1, the server closes the connection. For errors in the inner fields, the server returns `ERR_BAD_REQUEST` or `ERR_TOO_LARGE` per the table in section 3 and keeps the connection.
 
+The Rust client sends a pipeline in rounds with at most `CONN_PENDING_MAX` requests per shard per round. It checks every participating connection before sending, starts all of the round's writes before reading replies, and completes the round before sending another. A write can continue while the client reads replies when socket buffers fill.
+
+If a connection check fails, the client sends no requests in that round. If starting a group's write fails, the client skips the remaining groups of that round. It drains the other groups it already started and closes any connection that fails, including on an invalid response length. Earlier rounds received all their replies. Later rounds are never sent after a pipeline I/O error. In the failed round, any write sent without a valid reply may have taken effect, including a fully transmitted request in a partially transmitted group. Section 6 gives the outcome for each valid reply. The pipeline returns the I/O error without partial results.
+
 ## 6. What "acknowledged" means
 
 | Command | `OK` means |
