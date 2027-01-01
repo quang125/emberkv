@@ -37,16 +37,21 @@ pub(crate) struct CopyStreams {
     unsynced: BTreeSet<SegId>,
     /// What the `Sync` in flight confirms: segments, each with its `flushed`.
     syncing: Vec<(SegId, u32)>,
+    /// Segments taken since the start of the checkpoint in effect.
+    unrecorded: BTreeSet<SegId>,
 }
 
 impl CopyStreams {
-    /// True when D1 or D2 holds an open segment or written bytes not yet
-    /// confirmed by a checkpoint sync.
-    pub(crate) fn has_uncheckpointed(&self) -> bool {
-        self.open.iter().any(Option::is_some)
-            || !self.writing.is_empty()
-            || !self.unsynced.is_empty()
-            || !self.syncing.is_empty()
+    /// True when D1 or D2 took a segment that the checkpoint in effect does not
+    /// have. One that it has is lost to the free space whatever happens next.
+    pub(crate) fn has_unrecorded(&self) -> bool {
+        !self.unrecorded.is_empty()
+    }
+
+    /// A checkpoint took effect. The cleaner rested while it ran, so it has
+    /// every segment taken so far.
+    pub(crate) fn note_recorded(&mut self) {
+        self.unrecorded.clear();
     }
 }
 
@@ -94,6 +99,7 @@ impl Shard {
                 self.note_index_size();
                 let seg = self.segs.alloc_ssd(stream, now)?;
                 self.copies.open[idx] = Some(seg);
+                self.copies.unrecorded.insert(seg);
                 self.stats.segs_opened += 1;
                 let addr = self.segs.append(seg, spec);
                 debug_assert!(addr.is_some(), "a fresh segment holds any valid record");
@@ -483,8 +489,12 @@ mod tests {
         assert!(rig.step());
         assert_eq!(durable(&rig), [BLOCK, BLOCK]);
         assert!(matches!(in_flight(&rig)[..], [IoPurpose::CkptWrite { .. }]));
+        assert!(rig.shard.copies.has_unrecorded());
         finish_ckpt(&mut rig);
         assert_eq!(rig.shard.ckpt_lsn(), 2, "fixed when step 1 is over");
+        // Both are still open, and the checkpoint has them.
+        assert_eq!(rig.shard.copies.open, open);
+        assert!(!rig.shard.copies.has_unrecorded());
 
         // With nothing new in D1 and D2, the next one has no step 1.
         assert_eq!(rig.req(dput(b"c", b"three", 0)), Response::Ok);

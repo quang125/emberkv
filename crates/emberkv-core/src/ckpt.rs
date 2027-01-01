@@ -153,14 +153,14 @@ impl Shard {
         (self.ckpt_periodic_due(now) || self.ckpt_space_short()) && self.ckpt_may_retry()
     }
 
-    /// True when taking a checkpoint now would seal an open or unsynced D1/D2
-    /// copy segment while `ssd_free <= RESERVE_CKPT` and no `PendingFree`
+    /// True when taking a checkpoint now would record a D1/D2 copy segment that
+    /// the one in effect does not have, while `ssd_free <= RESERVE_CKPT` and no `PendingFree`
     /// segment would be returned: on reopen, the store would be left with no
     /// free segment above `RESERVE_CKPT` for the cleaner.
     pub(crate) fn ckpt_would_wedge_cleaner(&self) -> bool {
         self.segs.ssd_free() <= self.segs.reserve_ckpt()
             && self.segs.pending_free_count() == 0
-            && self.copies.has_uncheckpointed()
+            && self.copies.has_unrecorded()
     }
 
     /// The first two conditions. Both need bytes in D0, so a shard with cache
@@ -583,6 +583,7 @@ impl Shard {
         self.cleaner.read_failed.clear();
         // A segment that stalled for lack of destination space gets another try.
         self.cleaner.no_room.clear();
+        self.copies.note_recorded();
         // What was submitted since the start is not in the checkpoint for sure.
         self.ckpt.d0_bytes = self.ckpt.d0_bytes.saturating_sub(run.d0_bytes_at_start);
         self.ckpt.last_ns = now.mono_ns;
