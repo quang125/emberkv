@@ -64,6 +64,7 @@ for offset in (0, size - count):
 readonly MAX_SIGNED=9223372036854775807
 
 readonly SAFE_BIN=/usr/bin SAFE_SBIN=/usr/sbin
+readonly ENV_SCRIPT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/bench-env.sh"
 readonly LIVE_PROC_ROOT=/proc LIVE_SYS_ROOT=/sys
 readonly PROC_ROOT="$LIVE_PROC_ROOT" SYS_ROOT="$LIVE_SYS_ROOT"
 
@@ -383,6 +384,7 @@ LOAD_CMD=""
 WARMUP_CMD=""
 MEASURE_CMD=""
 OUT_DIR=""
+SYSTEM_VERSIONS=()
 
 # --- Mutable execution state tracked for cleanup trap ---
 PREPARED_MOUNT_ID=""
@@ -426,6 +428,7 @@ Protocol options:
   --warmup-max-windows <n>        Fail if warm-up does not stabilize in <n> windows (default: 20)
   --out-dir <dir>                 Output directory for logs and summary.json (default: ./bench-results/<name>);
                                   results of an earlier run there are moved to <dir>/previous.*
+  --system-version <name=cmd>     Probe the measured system version for each run (repeatable)
 
 Execution & safety options:
   --dry-run                       Print planned commands only (DEFAULT)
@@ -1736,6 +1739,7 @@ print_dry_run_plan() {
                 echo "$(format_cmd mount -i -c -t "$FS_TYPE" -o "$MOUNT_OPTS" -- "$WIPE_DEV" "$MOUNT_POINT")"
             fi
         fi
+        echo "# capture run-$i-env.json from the prepared mount or observed device"
         echo "# one cgroup for the entire run"
         print_cgroup_cmd '<load, warm-up and measure below>'
         printf '\n'
@@ -1751,6 +1755,11 @@ print_dry_run_plan() {
         echo "umount -- $(printf '%q' "$MOUNT_POINT")"
     fi
     echo "# compute median, min, max, range across $RUNS runs and write $OUT_DIR/summary.json"
+    case "$RUN_NAME" in
+    emberkv-h5-ycsb-[abc] | rocksdb-h5-ycsb-[abc])
+        echo "# verify per-run H5 workload evidence and write $OUT_DIR/config.json"
+        ;;
+    esac
 }
 
 parse_args() {
@@ -1789,6 +1798,10 @@ parse_args() {
         --out-dir)
             (($# >= 2)) || die_usage "--out-dir requires a value"
             OUT_DIR="$2"; shift 2 ;;
+        --system-version)
+            (($# >= 2)) || die_usage "--system-version requires name=command"
+            [[ "$2" =~ ^[a-zA-Z0-9_.-]+=. ]] || die_usage "--system-version requires name=command"
+            SYSTEM_VERSIONS+=("$2"); shift 2 ;;
         --dry-run)
             DRY_RUN=1; shift ;;
         --execute)
@@ -1941,6 +1954,7 @@ write_summary_json() {
         printf '  "warmup_windows": [%s]\n' "$run_warm_list"
         printf '}\n'
     } >"$out"
+    chmod "$(printf '%o' $((0666 & ~8#$(umask))))" -- "$out"
     mv -fT -- "$out" "$OUT_DIR/summary.json"
 }
 
@@ -1950,13 +1964,104 @@ archive_previous_results() {
     shopt -s nullglob
     found=("$OUT_DIR"/run-[1-9]*-*)
     shopt -u nullglob
-    for path in "${found[@]}" "$OUT_DIR/summary.json"; do
+    for path in "${found[@]}" "$OUT_DIR/summary.json" "$OUT_DIR/config.json"; do
         [[ ! -e "$path" && ! -L "$path" ]] || old+=("$path")
     done
     ((${#old[@]})) || return 0
     dir="$(mktemp -d -- "$OUT_DIR/previous.XXXXXX")" || die "cannot create a directory for earlier results"
     mv -- "${old[@]}" "$dir/" || die "cannot move earlier results to $dir"
     echo "==> moved results of an earlier run to $dir"
+}
+
+capture_run_env() {
+    local i="$1" target=(--device "/dev/$DRIVE_NAME") git_env=()
+    if [[ -n "${MOUNT_PATH:-}" ]]; then
+        target=(--path "$MOUNT_PATH")
+    fi
+    # Use the live collector and keep test hooks and shell startup files out of it.
+    # Git under sudo uses SUDO_UID to recognize the invoking user's checkout.
+    if [[ "${SUDO_UID:-}" =~ ^[0-9]+$ ]]; then git_env=("SUDO_UID=$SUDO_UID"); fi
+    clean_exec "$SAFE_BIN/env" PATH=/usr/bin:/bin "${git_env[@]}" "$ENV_SCRIPT" "${target[@]}" \
+        --out "$OUT_DIR/run-$i-env.json" -- "${SYSTEM_VERSIONS[@]}" ||
+        die "run $i: cannot capture benchmark environment"
+}
+
+write_h5_config() {
+    case "$RUN_NAME" in
+    emberkv-h5-ycsb-[abc] | rocksdb-h5-ycsb-[abc]) ;;
+    *) return 0 ;;
+    esac
+
+    # For emberkv, the native report supplies the effective parameters. An
+    # external driver must emit the verified settings from its measured run.
+    "$SAFE_BIN/python3" -I - "$OUT_DIR" "$RUN_NAME" "$RUNS" "${MOUNT_PATH:-}" <<'PY'
+import configparser
+import json
+import os
+import re
+import sys
+import tempfile
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+out, name, runs, mount = sys.argv[1:]
+out = Path(out)
+
+
+def integer(value, minimum, maximum):
+    if not (type(value) is int or isinstance(value, str) and re.fullmatch(r"[0-9]+", value)):
+        raise ValueError("expected an integer from the workload evidence")
+    value = int(value)
+    if not minimum <= value <= maximum:
+        raise ValueError("workload size is out of bounds")
+    return value
+
+
+def read_config(index):
+    if name.startswith("emberkv-"):
+        paths = [out / f"run-{index}-emberkv-report.txt", out / f"emberkv-report-run-{index}.txt"]
+        path, = [path for path in paths if path.is_file()]
+        report = configparser.ConfigParser(interpolation=None)
+        with path.open(encoding="utf-8") as source:
+            report.read_file(source)
+        params = report["params"]
+        if (params["command"] != "ycsb" or params["durable_pct"] != "100"
+                or not params.get("dir") or params["transport"] != "embedded"):
+            raise ValueError("expected an embedded, file-backed durable YCSB run")
+        if mount and not Path(params["dir"]).resolve().is_relative_to(Path(mount)):
+            raise ValueError("emberkv store is outside the prepared mount")
+        # File-backed emberkv durable PUTs acknowledge after the commit sync.
+        durability = "fsync-before-ack"
+    else:
+        params = json.loads((out / f"run-{index}-h5-config.json").read_text(encoding="utf-8"))
+        durability = params["durability"]
+        env = json.loads((out / f"run-{index}-env.json").read_text(encoding="utf-8"))
+        if not env["systems"].get("rocksdb"):
+            raise ValueError("RocksDB version was not measured (use --system-version)")
+
+    workload = params["workload"]
+    if (workload != name[-1].upper() or params["transport"] != "embedded"
+            or durability != "fsync-before-ack" or Decimal(str(params["zipf"])) != Decimal("0.99")):
+        raise ValueError("measured workload, transport, Zipf or durability does not match H5")
+    record = integer(params["key_size"], 1, 255) + integer(params["value_size"], 0, 8192)
+    keys = integer(params["keys"], 1, 2**64 - 1)
+    return dict(workload=workload, transport=params["transport"], durability=durability,
+                zipf=str(params["zipf"]), record_bytes=record, data_bytes=keys * record)
+
+
+try:
+    first = read_config(1)
+    if any(read_config(i) != first for i in range(2, int(runs) + 1)):
+        raise ValueError("H5 workload evidence differs between runs")
+    with tempfile.NamedTemporaryFile(mode="w", dir=out, prefix=".config.", delete=False) as file:
+        print(json.dumps(first, indent=2), file=file)
+        mask = os.umask(0)
+        os.umask(mask)
+        os.fchmod(file.fileno(), 0o666 & ~mask)
+    Path(file.name).replace(out / "config.json")
+except (OSError, ValueError, TypeError, KeyError, InvalidOperation, configparser.Error) as error:
+    sys.exit(f"bench-run: invalid H5 workload evidence: {error}")
+PY
 }
 
 execute_runs() {
@@ -2000,6 +2105,7 @@ WORKER
         echo "=== run $i/$RUNS: $RUN_NAME ==="
         if ((i > 1)); then unmount_prepared || die "failed to unmount before run $i"; fi
         run_prepare
+        capture_run_env "$i"
         prepare_cgroup_dir_for_run
 
         local error_file="$OUT_DIR/run-${i}-counter-error"
@@ -2044,6 +2150,12 @@ WORKER
         write_summary_json "error" "final cleanup failed" "" "" "" "" "" "" "" "" \
             "$join_ops" "$join_bw" "$join_warm"
         die "final cleanup failed"
+    fi
+
+    if ! write_h5_config; then
+        write_summary_json "error" "invalid H5 workload evidence" "" "" "" "" "" "" "" "" \
+            "$join_ops" "$join_bw" "$join_warm"
+        die "cannot publish H5 configuration"
     fi
 
     local ops_med ops_min ops_max ops_range bw_med bw_min bw_max bw_range

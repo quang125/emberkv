@@ -187,8 +187,8 @@ on-disk signature, including the `ext4` left by the previous campaign: see
   `--readwritepercent`, `--bloom_bits`, `--write_buffer_size`,
   `--max_write_buffer_number`, `--max_background_jobs`,
   `--read_random_exp_range`, and `mixgraph` flags, plus the exact stdout line
-  format to parse `ops_per_s` and p50/p99/p99.9 from the second (measured)
-  benchmark phase.
+  format to parse `ops`, `elapsed_s`, `ops_per_s`, and p50/p99/p99.9 from the
+  second (measured) benchmark phase into `run-$BENCH_RUN_INDEX-measure.log`.
 
 ### RocksDB command (H5 template)
 

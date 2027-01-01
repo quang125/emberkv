@@ -432,6 +432,15 @@ runnable.write_text(script)
 runnable.chmod(0o700)
 PYTEST
 
+    cat >"$d/bench-env.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$3" == --out ]]
+printf '{"target":{"argument":"%s","path":"%s"},"systems":{"rocksdb":"11.14.0"}}\n' "$1" "$2" >"$4"
+STUB
+    chmod +x "$d/bench-env.sh"
+    ln -sf /usr/bin/env "$d/bin/env"
+
     printf '%s' "$d"
 }
 
@@ -906,6 +915,16 @@ assert d["warmup_windows"] == [6, 3, 3], d["warmup_windows"]
 print("E2E_SUMMARY_OK")
 PY
 pass "e2e summary.json verified (median, range, bytes_written, warmup_windows)"
+assert_eq "summary uses normal output file permissions under sudo" \
+    "$(printf '%o' $((0666 & ~8#$(umask))))" "$(stat -c %a "$EX/out/summary.json")"
+for i in 1 2 3; do
+    if [[ -f "$EX/out/run-$i-env.json" ]]; then
+        assert_contains "e2e run $i snapshots the prepared mount" "\"argument\":\"--path\",\"path\":\"$EX/mnt\"" \
+            "$(cat "$EX/out/run-$i-env.json")"
+    else
+        fail "e2e run $i snapshots the prepared mount"
+    fi
+done
 
 # End-to-end counter goes backwards -> fails loudly and records error in summary.json
 EB="$(make_stub_env exec_backwards)"
@@ -1466,6 +1485,161 @@ err="$(
     fail "cgroup_busy should fail"
 
 echo "=== bench-h6.sh tests (T-9.4) ==="
+echo "=== benchmark store paths and H7 topology ==="
+bench_dir_test="$TMP/bench-dir"
+mkdir -p "$bench_dir_test/bin"
+cat >"$bench_dir_test/bin/emberkv-server" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" == format && "$2" == --dir ]] || exit 99
+if [[ -n "${H8_OWNER:-}" ]]; then
+    [[ "$(<"$3/.cloud-h8-owner")" == "$H8_OWNER" ]] || exit 98
+fi
+printf '%s\n' "$3" >&2
+exit "${FORMAT_RC:-71}"
+STUB
+chmod +x "$bench_dir_test/bin/emberkv-server"
+touch "$bench_dir_test/trace.csv"
+for sub in cold h2 h3; do
+    rc=0
+    test_out="$(BENCH_BIN_DIR="$bench_dir_test/bin" COLD_DIR="$bench_dir_test/cold work" \
+        TRACE_DIR="$bench_dir_test/trace work" TRACE_FILE="$bench_dir_test/trace.csv" \
+        "$ROOT/scripts/bench.sh" "$sub" 2>&1)" || rc=$?
+    assert_eq "$sub reaches stub format and propagates its failure" 71 "$rc"
+    if [[ "$sub" == cold ]]; then
+        assert_contains "$sub puts store under COLD_DIR" "$bench_dir_test/cold work/bench-cold." "$test_out"
+    else
+        assert_contains "$sub puts store under TRACE_DIR" "$bench_dir_test/trace work/bench-trace." "$test_out"
+    fi
+done
+
+# Stop after CPU assignment, before launching the server.
+awk '/^case "\$\{1:-\}" in/ {exit}
+     /^    "\$\{server_prefix\[@\]\}" "\$SERVER_BIN" run/ {print "    exit 0"}
+     {print}' "$ROOT/scripts/bench.sh" >"$bench_dir_test/functions"
+test_h7_pin() {
+    FORMAT_RC=0 BENCH_BIN_DIR="$bench_dir_test/bin" H7_DIR="$bench_dir_test" H7_SHARDS="${2-4}" \
+        bash -c '
+    source "$1"
+    detect_cpus() {
+        mapfile -t PHYS_CPUS < <(seq 0 "$last_cpu")
+        LOGICAL_CPUS=("${PHYS_CPUS[@]}")
+        CORE_CPUS=("${PHYS_CPUS[@]}")
+        if [[ "$topology" == smt ]]; then
+            local cpu
+            for cpu in "${PHYS_CPUS[@]}"; do
+                LOGICAL_CPUS+=("$((cpu + 8))")
+                CORE_CPUS[$cpu]="$cpu,$((cpu + 8))"
+            done
+        fi
+    }
+    last_cpu="$2"
+    topology="$3"
+    free_port_range() { echo 10001; }
+    bench_h7
+' _ "$bench_dir_test/functions" "$1" "${3:-}"
+}
+h7_pin="$(test_h7_pin 7)"
+assert_contains "H7-only mode starts four shards" "h7_config=h7_4shards shards=4 port=10001 cores_separated=yes" "$h7_pin"
+assert_contains "H7 assigns disjoint physical cores" "server_cores=0,1,2,3 gen_cores=4,5,6,7" "$h7_pin"
+h7_pin="$(test_h7_pin 7 "" smt)"
+assert_contains "H7 default on eight physical cores leaves CPUs for the generator" \
+    "h7_config=h7_4shards shards=4 port=10001 cores_separated=yes" "$h7_pin"
+assert_contains "H7 keeps the server's SMT siblings away from the generator" \
+    "server_cores=0,1,2,3 gen_cores=4,12,5,13,6,14,7,15" "$h7_pin"
+h7_pin="$(test_h7_pin 15)"
+assert_contains "H7 keeps the eight-shard split at 16 cores" \
+    "server_cores=0,1,2,3,4,5,6,7 gen_cores=8,9,10,11,12,13,14,15" "$h7_pin"
+h7_summary="$(BENCH_BIN_DIR="$bench_dir_test/bin" H7_SHARDS=4 bash -c '
+    source "$1"
+    detect_cpus() { PHYS_CPUS=(0 1 2 3 4 5 6 7); LOGICAL_CPUS=("${PHYS_CPUS[@]}"); }
+    h7_run_config() {
+        echo "measured_shards=$1"
+        H7_LAST_UNIFORM=100 H7_LAST_ZIPF=90 H7_LAST_RATIO=0.9000 H7_LAST_LIMIT=server
+        H7_LAST_D1_RATIO=0.8000 H7_LAST_D1_LIMIT=server
+    }
+    bench_h7
+' _ "$bench_dir_test/functions")"
+assert_contains "four-shard H7 supplies report numbers" "H7_4SHARDS_DEPTH1_RATIO=0.8000" "$h7_summary"
+assert_contains "four-shard H7 remains inconclusive" "H7_NOTE=INCONCLUSIVE" "$h7_summary"
+assert_not_contains "four-shard H7 leaves out 8 and 1" "H7_8SHARDS" "$h7_summary"
+
+h8_parent="$bench_dir_test/h8-work"
+mkdir -p "$h8_parent/"{bench-h8.owned1,bench-h8.other1,bench-h8.manual}
+printf '%s\n' "$bench_dir_test/campaign" >"$h8_parent/bench-h8.owned1/.cloud-h8-owner"
+printf '%s\n' "$bench_dir_test/other" >"$h8_parent/bench-h8.other1/.cloud-h8-owner"
+rc=0
+H8_OWNER="$bench_dir_test/campaign" H8_DIR="$h8_parent" H8_GB=0.075 H8_ROUNDS=1 H8_KILL_MAX_S=5 \
+    BENCH_BIN_DIR="$bench_dir_test/bin" "$ROOT/scripts/bench.sh" h8 >"$bench_dir_test/h8.log" 2>&1 || rc=$?
+assert_eq "H8 marks the new store before calling format" 71 "$rc"
+if [[ ! -e "$h8_parent/bench-h8.owned1" && -d "$h8_parent/bench-h8.other1" &&
+      -d "$h8_parent/bench-h8.manual" ]]; then
+    pass "H8 removes only its campaign's previously marked store"
+else
+    fail "H8 removes only its campaign's previously marked store"
+fi
+
+trace_smoke_report="$(bash -c '
+    source "$1"
+    RUN_BEFORE_RC=0 RUN_TRACE_RC=0 RUN_STATS_RC=0 RUN_SERVER_STOP_RC=0
+    RUN_CLIENT_BYTES=100 RUN_SSD_BYTES=0 RUN_EXPIRED=0 RUN_EVICTED=0
+    RUN_CORRUPT=0 RUN_ERR_READ=0 RUN_ERR_FULL=0 RUN_DROP=0
+    RUN_SPAN=7 RUN_BEHIND=0 RUN_SENT=1 RUN_TOTAL=1 RUN_SKIPPED_PCT=0
+    TRACE_SECONDS=8 TRACE_SPEED=1
+    for smoke in 0 1; do
+        RUN_INCONCLUSIVE=0
+        TRACE_SMOKE="$smoke" trace_report on h2
+        echo "smoke=$smoke incomplete=$RUN_INCONCLUSIVE"
+    done
+    RUN_INCONCLUSIVE=0 RUN_CORRUPT=1
+    TRACE_SMOKE=1 trace_report on h2
+    echo "smoke=1 corrupt_incomplete=$RUN_INCONCLUSIVE"
+' _ "$bench_dir_test/functions")"
+assert_contains "regular trace still requires reclaimed segments" "smoke=0 incomplete=1" "$trace_smoke_report"
+assert_contains "smoke trace runs with an undefined H3 ratio" "smoke=1 incomplete=0" "$trace_smoke_report"
+assert_contains "smoke trace still rejects corruption" "smoke=1 corrupt_incomplete=1" "$trace_smoke_report"
+
+h5_cfg="$TMP/h5-config"
+mkdir -p "$h5_cfg"
+for i in 1 2 3; do
+    cat >"$h5_cfg/run-$i-emberkv-report.txt" <<EOF
+[params]
+command=ycsb
+workload=B
+transport=embedded
+durable_pct=100
+zipf=0.99
+dir=$h5_cfg/store
+keys=12345
+key_size=23
+value_size=823
+EOF
+done
+h5_config() {
+    (OUT_DIR="$h5_cfg"; RUN_NAME="$1"; RUNS=3; write_h5_config)
+}
+h5_config emberkv-h5-ycsb-b
+assert_contains "H5 config derives dataset from measured parameters" '"data_bytes": 10443870' "$(cat "$h5_cfg/config.json")"
+assert_eq "H5 config uses normal output file permissions" \
+    "$(printf '%o' $((0666 & ~8#$(umask))))" "$(stat -c %a "$h5_cfg/config.json")"
+sed -i 's/^keys=12345$/keys=12344/' "$h5_cfg/run-2-emberkv-report.txt"
+if h5_config emberkv-h5-ycsb-b >/dev/null 2>&1; then
+    fail "H5 config rejects mixed dataset sizes"
+else
+    pass "H5 config rejects mixed dataset sizes"
+fi
+for i in 1 2 3; do
+    printf '{"keys":12345,"key_size":23,"value_size":823,"workload":"B","zipf":0.99,"transport":"embedded","durability":"fsync-before-ack"}\n' >"$h5_cfg/run-$i-h5-config.json"
+    printf '{"systems":{"rocksdb":"11.14.0"}}\n' >"$h5_cfg/run-$i-env.json"
+done
+h5_config rocksdb-h5-ycsb-b
+assert_contains "RocksDB H5 config uses external driver evidence" '"record_bytes": 846' "$(cat "$h5_cfg/config.json")"
+rm -- "$h5_cfg/run-3-h5-config.json"
+if h5_config rocksdb-h5-ycsb-b >/dev/null 2>&1; then
+    fail "H5 config refuses absent external evidence"
+else
+    pass "H5 config refuses absent external evidence"
+fi
+
 # Unit tests for H6 math helpers in a clean subshell.
 assert_eq "h6 compute_half_rate normal" "4200.50" "$(bash -c 'source "$1"; compute_half_rate 8401' _ "$H6_SCRIPT")"
 assert_eq "h6 compute_half_rate floor" "1.00" "$(bash -c 'source "$1"; compute_half_rate 0.5' _ "$H6_SCRIPT")"
@@ -1598,6 +1772,11 @@ EOF
 H6_WSL_OUT="$("$H6_SCRIPT" --summarize "$H6S" --plp unknown)"
 assert_contains "h6 summarize flags WSL as diagnostic_only" "validity=diagnostic_only" "$H6_WSL_OUT"
 assert_contains "h6 summarize records wsl_guest reason" "wsl_guest" "$H6_WSL_OUT"
+printf '{"virtualization":{"is_vm":true,"is_wsl":false}}\n' >"$H6S/env.json"
+H6_VM_OUT="$("$H6_SCRIPT" --summarize "$H6S" --plp yes)"
+assert_contains "h6 clean VM reports validity=vm" "validity=vm" "$H6_VM_OUT"
+H6_VM_SMOKE_OUT="$("$H6_SCRIPT" --summarize "$H6S" --plp yes --smoke)"
+assert_contains "h6 VM with another diagnostic remains diagnostic_only" "validity=diagnostic_only" "$H6_VM_SMOKE_OUT"
 
 # Stubbed end-to-end --execute with embedded transport verifies half-rate handoff.
 H6E="$TMP/h6_stub_exec"
@@ -2555,6 +2734,10 @@ if mode == "exit_fast":
 
 if mode == "ignore_term":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+elif mode == "exit_1_on_term":
+    def _fail_stop(_sig, _frame):
+        sys.exit(1)
+    signal.signal(signal.SIGTERM, _fail_stop)
 else:
     def _stop(_sig, _frame):
         sys.exit(0)
@@ -2715,6 +2898,170 @@ if pid_running "$pid8"; then
 else
     pass "bench-server SIGKILL terminated stubborn server"
 fi
+
+# 8b. Server TERM handler exits 1 during shutdown: stop MUST fail (Blocker 3).
+P8B="$(pick_free_port)"
+PID8B="$BS/out/run-8b-fake.pid"
+MARK8B="$BS/failstop8b.pid"
+"$SERVER_SCRIPT" start --pid-file "$PID8B" --log "$BS/out/run-8b-fake.log" --port "$P8B" --ready-timeout 5 \
+    -- python3 "$BS/fake_server.py" "$P8B" exit_1_on_term "$MARK8B"
+pid8b="$(cat "$MARK8B")"
+rc=0
+err="$("$SERVER_SCRIPT" stop --pid-file "$PID8B" --timeout 5 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server stop fails when server exits 1 during shutdown" || fail "bench-server stop fails when server exits 1 during shutdown"
+assert_contains "bench-server shutdown failure message" "failed during shutdown" "$err"
+assert_contains "bench-server shutdown failure reports exit 1" "exit 1" "$err"
+assert_eq "bench-server stop removes pid file after shutdown failure" "0" "$([[ -e "$PID8B" ]] && echo 1 || echo 0)"
+if pid_running "$pid8b"; then
+    kill -KILL "$pid8b" 2>/dev/null || true
+    fail "bench-server stop left exit_1_on_term server running"
+else
+    pass "bench-server stop waited for exit_1_on_term server to exit"
+fi
+
+# 8c. bench-server.sh signals strictly through pidfds, never numeric kill (Blocker 4).
+if grep -Eq 'kill -(TERM|KILL)\b' "$SERVER_SCRIPT"; then
+    fail "bench-server.sh must not signal by numeric PID"
+else
+    pass "bench-server.sh has no numeric kill -TERM / kill -KILL"
+fi
+if grep -q 'pidfd_open' "$SERVER_SCRIPT" && grep -q 'pidfd_send_signal' "$SERVER_SCRIPT"; then
+    pass "bench-server.sh uses pidfd_open and pidfd_send_signal"
+else
+    fail "bench-server.sh missing pidfd_open/pidfd_send_signal"
+fi
+
+# 8d. Missing control file without a holder stops the verified process via pidfd
+#     but MUST fail nonzero because clean exit status cannot be proved.
+P8D="$(pick_free_port)"
+MARK8D="$BS/direct8d.pid"
+python3 "$BS/fake_server.py" "$P8D" normal "$MARK8D" </dev/null >/dev/null 2>&1 &
+direct_pid=$!
+for _ in $(seq 1 40); do
+    [[ -s "$MARK8D" ]] && break
+    sleep 0.05
+done
+direct_start="$(awk -F') ' '{ split($NF, a, " "); print a[20] }' "/proc/$direct_pid/stat")"
+PID8D="$BS/out/run-8d-fake.pid"
+printf '%s %s\n' "$direct_pid" "$direct_start" >"$PID8D"
+rc=0
+err="$("$SERVER_SCRIPT" stop --pid-file "$PID8D" --timeout 5 2>&1)" || rc=$?
+wait "$direct_pid" 2>/dev/null || true
+[[ "$rc" != 0 ]] && pass "bench-server stop fails when control socket is missing and clean exit is unproved" || fail "bench-server stop must fail without control socket and holder"
+assert_contains "bench-server missing ctl message" "could not be proved" "$err"
+if pid_running "$direct_pid"; then
+    kill -KILL "$direct_pid" 2>/dev/null || true
+    fail "fallback pidfd stop left process running"
+else
+    pass "fallback pidfd stop still terminated verified process"
+fi
+
+# 8f. Removing .ctl on an exit_1_on_term server MUST still make stop fail.
+P8F="$(pick_free_port)"
+PID8F="$BS/out/run-8f-fake.pid"
+MARK8F="$BS/failstop8f.pid"
+"$SERVER_SCRIPT" start --pid-file "$PID8F" --log "$BS/out/run-8f-fake.log" --port "$P8F" --ready-timeout 5 \
+    -- python3 "$BS/fake_server.py" "$P8F" exit_1_on_term "$MARK8F"
+pid8f="$(cat "$MARK8F")"
+rm -f "${PID8F}.ctl"
+rc=0
+err="$("$SERVER_SCRIPT" stop --pid-file "$PID8F" --timeout 5 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server stop fails on exit_1_on_term even when .ctl is removed" || fail "bench-server stop returned 0 on exit_1_on_term after removing .ctl"
+if pid_running "$pid8f"; then
+    kill -KILL "$pid8f" 2>/dev/null || true
+    fail "bench-server stop left exit_1_on_term server running after .ctl removal"
+else
+    pass "bench-server stop terminated exit_1_on_term server after .ctl removal"
+fi
+
+# 8g. 108-byte PID filename is rejected BEFORE launching the server stub.
+P8G="$(pick_free_port)"
+LONG_NAME="$(python3 -c 'print("a" * 104 + ".pid")')"
+PID8G="$BS/out/$LONG_NAME"
+MARK8G="$BS/should-not-launch-8g.pid"
+rc=0
+err="$("$SERVER_SCRIPT" start --pid-file "$PID8G" --log "$BS/out/run-8g-fake.log" --port "$P8G" --ready-timeout 2 \
+    -- python3 "$BS/fake_server.py" "$P8G" normal "$MARK8G" 2>&1)" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server start rejects 108-byte PID filename" || fail "bench-server start accepted 108-byte PID filename"
+assert_contains "bench-server long socket filename message" "too long" "$err"
+assert_eq "bench-server did not launch stub when PID filename is too long" "0" "$([[ -e "$MARK8G" ]] && echo 1 || echo 0)"
+
+# 8h. SIGTERM during readiness wait stops BOTH the stub and the holder and cleans sidecars.
+P8H="$(pick_free_port)"
+PID8H="$BS/out/run-8h-fake.pid"
+LOG8H="$BS/out/run-8h-fake.log"
+MARK8H="$BS/readyterm8h.pid"
+"$SERVER_SCRIPT" start --pid-file "$PID8H" --log "$LOG8H" --port "$P8H" --ready-timeout 15 \
+    -- python3 "$BS/fake_server.py" "$P8H" no_bind "$MARK8H" >/dev/null 2>&1 &
+start8h_pid=$!
+for _ in $(seq 1 100); do
+    [[ -s "$PID8H" && -s "$MARK8H" ]] && break
+    sleep 0.02
+done
+stub8h_pid="$(cat "$MARK8H" 2>/dev/null || true)"
+holder8h_pid="$(awk '/^PPid:/ { print $2 }' "/proc/$stub8h_pid/status" 2>/dev/null || true)"
+kill -TERM "$start8h_pid" 2>/dev/null || true
+rc=0
+wait "$start8h_pid" || rc=$?
+[[ "$rc" != 0 ]] && pass "bench-server start exits nonzero on SIGTERM during readiness" || fail "bench-server start returned 0 on SIGTERM"
+for _ in $(seq 1 100); do
+    if [[ -n "$stub8h_pid" ]] && ! pid_running "$stub8h_pid" && { [[ -z "$holder8h_pid" ]] || ! pid_running "$holder8h_pid"; }; then
+        break
+    fi
+    sleep 0.02
+done
+if [[ -n "$stub8h_pid" ]] && pid_running "$stub8h_pid"; then
+    kill -KILL "$stub8h_pid" 2>/dev/null || true
+    fail "SIGTERM during readiness left stub server running"
+else
+    pass "SIGTERM during readiness stopped stub server"
+fi
+if [[ -n "$holder8h_pid" ]] && pid_running "$holder8h_pid"; then
+    kill -KILL "$holder8h_pid" 2>/dev/null || true
+    fail "SIGTERM during readiness left holder running"
+else
+    pass "SIGTERM during readiness stopped holder"
+fi
+assert_eq "SIGTERM during readiness cleaned pid and ctl files" "0" "$([[ -e "$PID8H" || -e "${PID8H}.ctl" ]] && echo 1 || echo 0)"
+
+# 8e. CacheLib runbook trace wrapper rejects short 1-second trace with MAX_SEC=86400 (Should Fix 1).
+python3 - "$ROOT/docs/bench/cachelib.md" "$BS" <<'PY'
+import re, subprocess, sys
+from pathlib import Path
+
+doc = Path(sys.argv[1]).read_text()
+work = Path(sys.argv[2])
+m = re.search(r"replayed_s=.*?printf \\\"ops_per_s=%.0f\\\\n\\\", s/dt\}'", doc, re.S)
+assert m, "cachelib.md missing replayed_s/behind_s trace check"
+
+def run_check(summary_text, max_sec=86400, speed=60):
+    sf = work / "trace-summary.txt"
+    sf.write_text(summary_text)
+    script = f"""
+set -euo pipefail
+sent=$(awk -F= '$1=="sent"{{print $2}}' "{sf}")
+err_full=$(awk -F= '$1=="err_full"{{print $2}}' "{sf}")
+replayed_s=$(awk -F= '$1=="replayed_s"{{print $2}}' "{sf}")
+behind_s=$(awk -F= '$1=="behind_s"{{print $2}}' "{sf}")
+if [ "${{sent:-0}}" -le 0 ] || [ "${{err_full:-0}}" -gt 0 ] || \\
+  ! awk -v span="${{replayed_s:-}}" -v beh="${{behind_s:-}}" -v max_s="{max_sec}" -v spd="{speed}" \\
+    'BEGIN {{
+      if (span !~ /^[0-9]+$/ || beh !~ /^[0-9]+(\\.[0-9]+)?$/) exit 1;
+      if (max_s > 0 && (span + 1) * 100 < max_s * 95) exit 1;
+      if (max_s > 0 && beh * spd * 100 > max_s * 5) exit 1;
+      exit 0;
+    }}'; then
+  exit 1
+fi
+exit 0
+"""
+    return subprocess.run(["/bin/bash", "-c", script]).returncode
+
+assert run_check("sent=10\nerr_full=0\nreplayed_s=1\nbehind_s=0.000\n") != 0, "1s trace must fail"
+assert run_check("sent=10\nerr_full=0\nreplayed_s=86400\nbehind_s=72.001\n") != 0, "late trace must fail"
+assert run_check("sent=10\nerr_full=0\nreplayed_s=86400\nbehind_s=0.125\n") == 0, "valid trace must pass"
+PY
+pass "cachelib.md trace wrapper rejects short 1s trace and excessive lag under MAX_SEC=86400"
 
 # 9. sectors subcommand records field 7 endpoints for shutdown-flush separation (Finding 6).
 printf '0 0 0 0 0 0 1000 0 0 0 0\n' >"$BS/sys/block/nvme0n1/stat"

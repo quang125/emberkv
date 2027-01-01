@@ -2530,6 +2530,29 @@ struct WorkerCtx<'a> {
     stop_flag: Option<&'a AtomicBool>,
 }
 
+/// Sleeps until `deadline`, waking periodically when `stop_flag` is present so
+/// an interrupted open-loop worker exits promptly and lets the run save its
+/// record. Returns `false` if `stop_flag` was set before `deadline`.
+fn sleep_until_stoppable(deadline: Instant, stop_flag: Option<&AtomicBool>) -> bool {
+    const POLL: Duration = Duration::from_millis(50);
+    loop {
+        if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let remaining = deadline - now;
+        let wait = if stop_flag.is_some() {
+            remaining.min(POLL)
+        } else {
+            remaining
+        };
+        thread::sleep(wait);
+    }
+}
+
 fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
     let spec = ctx.spec;
     let mut rng = Rng(ctx.seed ^ ctx.n.wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -2618,9 +2641,8 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
                     }
                 }
                 let scheduled = begin + offset;
-                let now = Instant::now();
-                if now < scheduled {
-                    thread::sleep(scheduled - now);
+                if !sleep_until_stoppable(scheduled, ctx.stop_flag) {
+                    break;
                 }
                 scheduled
             }
@@ -7346,6 +7368,58 @@ mod tests {
         let err = res.expect_err("interrupted warm-up must fail");
         assert!(err.to_string().contains("interrupted"), "{err}");
         assert!(rec_path.exists(), "the record is saved");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interruption_during_paced_recording_saves_record_promptly() {
+        let dir = temp("interrupt-paced");
+        let rec_path = dir.join("durable.rec");
+        let stop = Arc::new(AtomicBool::new(false));
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        let spec = RunSpec::parse_mix(&args(&[
+            "--port",
+            &port,
+            "--keys",
+            "20",
+            "--get-pct",
+            "0",
+            "--zipf",
+            "0",
+            "--threads",
+            "2",
+            "--rate",
+            "0.01",
+            "--seconds",
+            "120",
+            "--warmup-seconds",
+            "120",
+            "--class",
+            "durable",
+            "--value-size",
+            "64",
+            "--record",
+            rec_path.to_str().expect("rec"),
+        ]))
+        .expect("spec");
+        let signal = Arc::clone(&stop);
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            signal.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let res = execute_run_stoppable(&spec, &|_| Ok(()), Some(&stop));
+        let took = started.elapsed();
+        sender.join().expect("sender");
+        let err = res.expect_err("interrupted paced run must fail");
+        assert!(err.to_string().contains("interrupted"), "{err}");
+        assert!(
+            took < Duration::from_secs(5),
+            "paced worker should exit promptly on stop, took {took:?}"
+        );
+        let rec = RecordTable::load_complete(&rec_path).expect("record cleanly saved");
+        assert_eq!(rec.keys(), 20);
         let _ = fs::remove_dir_all(&dir);
     }
 }
