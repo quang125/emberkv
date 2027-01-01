@@ -8,6 +8,7 @@
 //! incrementally within a bounded read buffer that rejects oversized bulk
 //! strings and malformed lines without panicking.
 
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::thread;
@@ -19,21 +20,26 @@ use emberkv_hash::VAL_MAX;
 pub const LINE_MAX: usize = 4096;
 
 /// Maximum bulk payload accepted for `INFO` replies, which on Redis and Valkey
-/// can exceed `VAL_MAX` (8 KiB). Still strictly bounded.
-pub const INFO_BULK_MAX: usize = 256 * 1024;
+/// can exceed `VAL_MAX` (8 KiB). Still strictly bounded at 4 MiB.
+pub const INFO_BULK_MAX: usize = 4 * 1024 * 1024;
 
-/// Bytes read from the socket per syscall.
-const READ_CHUNK: usize = 64 * 1024;
+/// Fixed read buffer size per connection (matches `emberkv-client`).
+const READ_BUF_SIZE: usize = 64 * 1024;
 
 /// Maximum bytes tried in one nonblocking write before handing the remainder to
-/// a scoped writer thread (matches `emberkv-client` to avoid pipeline deadlocks).
-const DIRECT_WRITE_MAX: usize = 32 * 1024;
+/// a scoped writer thread. Sized at 2 MiB (same in `emberkv-client`) so
+/// pipelined batches up to depth 1024 with values up to 1 KiB (~1.35 MiB
+/// worst-case with 255-byte keys and `PX` TTL) stay on the same single
+/// nonblocking write path in both protocols, falling back to the scoped writer
+/// only if the kernel socket buffer fills or the batch exceeds this bound.
+const DIRECT_WRITE_MAX: usize = 2 * 1024 * 1024;
 
 /// One parsed RESP2 reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RespReply {
-    /// Simple string (`+<text>\r\n`).
-    Simple(String),
+    /// Simple string (`+<text>\r\n`). Uses `Cow::Borrowed("OK")` for `+OK`
+    /// so `SET` replies do not allocate.
+    Simple(Cow<'static, str>),
     /// Error reply (`-<text>\r\n`).
     Error(String),
     /// Signed 64-bit integer (`:<n>\r\n`).
@@ -118,7 +124,11 @@ fn parse_resp_i64(line: &[u8]) -> Option<i64> {
     if line.is_empty() {
         return None;
     }
-    let digits = if line[0] == b'-' { &line[1..] } else { line };
+    let digits = if matches!(line[0], b'+' | b'-') {
+        &line[1..]
+    } else {
+        line
+    };
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
         return None;
     }
@@ -172,13 +182,27 @@ pub fn parse_reply_with_limit(buf: &[u8], max_bulk: usize) -> ParseStatus {
     let line_end = 1 + rel_crlf + 2;
 
     match prefix {
-        b'+' => match std::str::from_utf8(line) {
-            Ok(s) => ParseStatus::Complete {
-                reply: RespReply::Simple(s.to_owned()),
-                consumed: line_end,
-            },
-            Err(_) => ParseStatus::Invalid("simple string is not valid UTF-8".into()),
-        },
+        b'+' => {
+            if line == b"OK" {
+                ParseStatus::Complete {
+                    reply: RespReply::Simple(Cow::Borrowed("OK")),
+                    consumed: line_end,
+                }
+            } else if line.is_empty() {
+                ParseStatus::Complete {
+                    reply: RespReply::Simple(Cow::Borrowed("")),
+                    consumed: line_end,
+                }
+            } else {
+                match std::str::from_utf8(line) {
+                    Ok(s) => ParseStatus::Complete {
+                        reply: RespReply::Simple(Cow::Owned(s.to_owned())),
+                        consumed: line_end,
+                    },
+                    Err(_) => ParseStatus::Invalid("simple string is not valid UTF-8".into()),
+                }
+            }
+        }
         b'-' => match std::str::from_utf8(line) {
             Ok(s) => ParseStatus::Complete {
                 reply: RespReply::Error(s.to_owned()),
@@ -194,22 +218,20 @@ pub fn parse_reply_with_limit(buf: &[u8], max_bulk: usize) -> ParseStatus {
             None => ParseStatus::Invalid("malformed RESP2 integer".into()),
         },
         b'$' => {
-            let Some(len) = parse_resp_i64(line) else {
-                return ParseStatus::Invalid("malformed RESP2 bulk length".into());
-            };
-            if len == -1 {
+            if line == b"-1" {
                 return ParseStatus::Complete {
                     reply: RespReply::NullBulk,
                     consumed: line_end,
                 };
             }
-            if len < -1 {
-                return ParseStatus::Invalid(format!("negative RESP2 bulk length {len}"));
+            if line.is_empty() || !line.iter().all(u8::is_ascii_digit) {
+                return ParseStatus::Invalid("malformed RESP2 bulk length".into());
             }
-            let Ok(n) = usize::try_from(len) else {
-                return ParseStatus::Invalid(format!(
-                    "RESP2 bulk length {len} exceeds maximum {max_bulk}"
-                ));
+            let Some(n) = std::str::from_utf8(line)
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+            else {
+                return ParseStatus::Invalid("RESP2 bulk length overflow".into());
             };
             if n > max_bulk {
                 return ParseStatus::Invalid(format!(
@@ -244,17 +266,18 @@ fn read_reply_from(
     mut stream: &TcpStream,
     rbuf: &mut Vec<u8>,
     rpos: &mut usize,
+    rlen: &mut usize,
     max_bulk: usize,
 ) -> io::Result<RespReply> {
     // Largest valid reply: 1 (prefix) + LINE_MAX + 2 (CRLF) + max_bulk + 2 (CRLF).
     let max_frame = 1 + LINE_MAX + 2 + max_bulk + 2;
     loop {
-        match parse_reply_with_limit(&rbuf[*rpos..], max_bulk) {
+        match parse_reply_with_limit(&rbuf[*rpos..*rlen], max_bulk) {
             ParseStatus::Complete { reply, consumed } => {
                 *rpos += consumed;
-                if *rpos == rbuf.len() {
-                    rbuf.clear();
+                if *rpos == *rlen {
                     *rpos = 0;
+                    *rlen = 0;
                 }
                 return Ok(reply);
             }
@@ -263,41 +286,39 @@ fn read_reply_from(
             }
             ParseStatus::NeedMore => {}
         }
-        if *rpos > 0 {
-            let remaining = rbuf.len() - *rpos;
-            rbuf.copy_within(*rpos.., 0);
-            rbuf.truncate(remaining);
-            *rpos = 0;
+        if rbuf.is_empty() {
+            rbuf.resize(READ_BUF_SIZE, 0);
         }
-        if rbuf.len() >= max_frame {
+        if *rpos > 0 {
+            let unread = *rlen - *rpos;
+            rbuf.copy_within(*rpos..*rlen, 0);
+            *rpos = 0;
+            *rlen = unread;
+        }
+        if *rlen >= max_frame {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "RESP2 reply exceeds bounded read buffer",
             ));
         }
-        let room = (max_frame - rbuf.len()).min(READ_CHUNK);
-        let start = rbuf.len();
-        rbuf.resize(start + room, 0);
-        let read = loop {
-            match stream.read(&mut rbuf[start..]) {
+        if *rlen == rbuf.len() {
+            let new_len = rbuf.len().saturating_mul(2).min(max_frame);
+            rbuf.resize(new_len, 0);
+        }
+        let end = (*rlen + READ_BUF_SIZE).min(rbuf.len());
+        let n = loop {
+            match stream.read(&mut rbuf[*rlen..end]) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 other => break other,
             }
-        };
-        let n = match read {
-            Ok(n) => n,
-            Err(e) => {
-                rbuf.truncate(start);
-                return Err(e);
-            }
-        };
-        rbuf.truncate(start + n);
+        }?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "server closed the connection",
             ));
         }
+        *rlen += n;
     }
 }
 
@@ -321,9 +342,17 @@ impl Drop for ShutdownGuard<'_> {
 /// be trusted and the connection is poisoned for all subsequent calls.
 pub struct RespClient {
     stream: TcpStream,
+    /// Fixed-length read buffer (initialized once to `READ_BUF_SIZE` on first
+    /// read, grown up to `max_frame` only for large `INFO` replies); unread
+    /// bytes occupy `rbuf[rpos..rlen]`.
     rbuf: Vec<u8>,
     rpos: usize,
+    rlen: usize,
     wbuf: Vec<u8>,
+    /// True after at least one request/batch has completed on this connection,
+    /// enabling the idle-socket unsolicited-bytes check before the next send
+    /// (matches `emberkv-client`).
+    idle_after_request: bool,
     broken: bool,
 }
 
@@ -341,7 +370,9 @@ impl RespClient {
             stream,
             rbuf: Vec::new(),
             rpos: 0,
+            rlen: 0,
             wbuf: Vec::new(),
+            idle_after_request: false,
             broken: false,
         })
     }
@@ -353,6 +384,55 @@ impl RespClient {
         }
     }
 
+    /// Rejects any unsolicited bytes already buffered in `rbuf` or waiting in
+    /// the socket receive buffer before a new request or batch is sent,
+    /// matching `emberkv-client`'s idle-socket check.
+    fn ensure_idle(&mut self) -> io::Result<()> {
+        if self.rpos < self.rlen {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsolicited bytes buffered on idle connection",
+            ));
+        }
+        if !self.idle_after_request {
+            return Ok(());
+        }
+        self.stream.set_nonblocking(true)?;
+        let mut byte = [0u8; 1];
+        let peek = loop {
+            match self.stream.peek(&mut byte) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => break other,
+            }
+        };
+        let restore = self.stream.set_nonblocking(false);
+        match peek {
+            Ok(0) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "server closed the connection",
+            )),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsolicited bytes received while connection was idle",
+            )),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => restore,
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Rejects any buffered surplus bytes left after the last expected reply
+    /// of an exchange and enables idle peeking for subsequent sends.
+    fn finish_exchange(&mut self) -> io::Result<()> {
+        if self.rpos < self.rlen {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsolicited trailing bytes left after response",
+            ));
+        }
+        self.idle_after_request = true;
+        Ok(())
+    }
+
     fn send_wbuf_and_read(&mut self, max_bulk: usize) -> io::Result<RespReply> {
         if self.broken {
             self.wbuf.clear();
@@ -362,8 +442,17 @@ impl RespClient {
             ));
         }
         let res = (|| {
+            self.ensure_idle()?;
             self.stream.write_all(&self.wbuf)?;
-            read_reply_from(&self.stream, &mut self.rbuf, &mut self.rpos, max_bulk)
+            let reply = read_reply_from(
+                &self.stream,
+                &mut self.rbuf,
+                &mut self.rpos,
+                &mut self.rlen,
+                max_bulk,
+            )?;
+            self.finish_exchange()?;
+            Ok(reply)
         })();
         self.wbuf.clear();
         if res.is_err() {
@@ -405,7 +494,7 @@ impl RespClient {
         self.wbuf.clear();
         encode_set(key, value, ttl_ms, &mut self.wbuf);
         match self.send_wbuf_and_read(VAL_MAX)? {
-            RespReply::Simple(s) if s == "OK" => Ok(Ok(())),
+            RespReply::Simple(s) if s.as_ref() == "OK" => Ok(Ok(())),
             RespReply::Error(e) => Ok(Err(e)),
             other => {
                 self.break_connection();
@@ -485,6 +574,11 @@ impl RespClient {
                 "connection failed earlier and must not be reused",
             ));
         }
+        if let Err(e) = self.ensure_idle() {
+            self.wbuf.clear();
+            self.break_connection();
+            return Err(e);
+        }
 
         let mut out = std::mem::take(&mut self.wbuf);
         let result = thread::scope(|scope| {
@@ -532,7 +626,13 @@ impl RespClient {
                 };
                 let mut res = Ok(());
                 for i in 0..count {
-                    match read_reply_from(&self.stream, &mut self.rbuf, &mut self.rpos, VAL_MAX) {
+                    match read_reply_from(
+                        &self.stream,
+                        &mut self.rbuf,
+                        &mut self.rpos,
+                        &mut self.rlen,
+                        VAL_MAX,
+                    ) {
                         Ok(reply) => {
                             replies.push(reply);
                             on_reply(i);
@@ -544,7 +644,15 @@ impl RespClient {
                     }
                 }
                 if res.is_ok() {
-                    guard.armed = false;
+                    if self.rpos < self.rlen {
+                        res = Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unsolicited trailing bytes left after response",
+                        ));
+                    } else {
+                        self.idle_after_request = true;
+                        guard.armed = false;
+                    }
                 }
                 res
             };
@@ -670,7 +778,7 @@ mod tests {
 
         let cases = [
             (b"+OK\r\n".to_vec(), RespReply::Simple("OK".into())),
-            (b"+\r\n".to_vec(), RespReply::Simple(String::new())),
+            (b"+\r\n".to_vec(), RespReply::Simple(Cow::Borrowed(""))),
             (
                 b"-ERR syntax error\r\n".to_vec(),
                 RespReply::Error("ERR syntax error".into()),
@@ -818,13 +926,15 @@ mod tests {
             b":1\r2\r\n",
             b":\r\n",
             b":abc\r\n",
-            b":+5\r\n",
+            b":+\r\n",
             b": 1\r\n",
             b":1 \r\n",
             b":-\r\n",
             b":99999999999999999999999\r\n",
             b"$\r\n",
             b"$abc\r\n",
+            b"$-0\r\n",
+            b"$-0\r\n\r\n",
             b"$-2\r\n",
             b"$+3\r\n",
             b"$ 3\r\n",
@@ -904,8 +1014,8 @@ mod tests {
     fn pipeline_sends_small_and_large_batches_and_reports_reply_order() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        let big_count = 16usize;
-        let big_val = vec![b'z'; 4096];
+        let big_count = 300usize;
+        let big_val = vec![b'z'; 8192];
         let expected_big_bytes = {
             let mut tmp = Vec::new();
             for _ in 0..big_count {
@@ -971,6 +1081,192 @@ mod tests {
         assert_eq!(replies.len(), big_count);
         assert!(replies.iter().all(|r| *r == RespReply::Simple("OK".into())));
 
+        server.join().expect("server");
+    }
+
+    fn resp_pair() -> (RespClient, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let stream = TcpStream::connect(l.local_addr().expect("addr")).expect("connect");
+        let (peer, _) = l.accept().expect("accept");
+        let client = RespClient::from_stream(stream).expect("from_stream");
+        (client, peer)
+    }
+
+    #[test]
+    fn surplus_bytes_after_set_and_pipeline_error_and_poison() {
+        // Case 1: "+OK\r\n+OK\r\n" coalesced after one SET errors and poisons.
+        let (mut client, mut peer) = resp_pair();
+        peer.write_all(b"+OK\r\n+OK\r\n").expect("write surplus");
+        let err = client
+            .set(b"k", b"v", None)
+            .expect_err("surplus bytes after SET must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let poisoned = client
+            .set(b"k2", b"v2", None)
+            .expect_err("connection must stay poisoned");
+        assert_eq!(poisoned.kind(), io::ErrorKind::BrokenPipe);
+
+        // Case 2: surplus reply left after a pipeline errors and poisons.
+        let (mut client, mut peer) = resp_pair();
+        peer.write_all(b"+OK\r\n+OK\r\n+OK\r\n")
+            .expect("write pipeline surplus");
+        let mut pipe = client.pipeline();
+        pipe.set(b"k1", b"v1", None);
+        pipe.set(b"k2", b"v2", None);
+        let err = pipe
+            .finish()
+            .expect_err("surplus bytes after pipeline must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            client
+                .get(b"k1")
+                .expect_err("connection must stay poisoned")
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        // Case 3: unsolicited bytes arriving on an idle socket between two SETs
+        // are caught by ensure_idle before sending the second SET.
+        let (mut client, mut peer) = resp_pair();
+        peer.write_all(b"+OK\r\n").expect("write first ok");
+        assert_eq!(client.set(b"k1", b"v1", None).expect("io"), Ok(()));
+        peer.write_all(b"+OK\r\n").expect("write unsolicited");
+        let err = client
+            .set(b"k2", b"v2", None)
+            .expect_err("unsolicited idle bytes must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            client
+                .set(b"k3", b"v3", None)
+                .expect_err("connection must stay poisoned")
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn parse_ok_uses_borrowed_str_without_allocating() {
+        assert!(matches!(
+            parse_reply(b"+OK\r\n"),
+            ParseStatus::Complete {
+                reply: RespReply::Simple(Cow::Borrowed("OK")),
+                consumed: 5,
+            }
+        ));
+    }
+
+    #[test]
+    fn pipeline_reads_coalesced_and_split_replies_across_reads() {
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let mut expected_req = Vec::new();
+        encode_set(b"k1", b"hello", None, &mut expected_req);
+        encode_get(b"k1", &mut expected_req);
+        encode_set(b"k2", b"world!", None, &mut expected_req);
+        encode_get(b"k2", &mut expected_req);
+        let mut followup_req = Vec::new();
+        encode_get(b"k3", &mut followup_req);
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let mut got = vec![0u8; expected_req.len()];
+            s.read_exact(&mut got).expect("read pipeline");
+            assert_eq!(got, expected_req);
+
+            // Coalesce reply 0 with half of reply 1, then split replies 1..3
+            // across separate writes to exercise rpos/rlen compaction.
+            s.write_all(b"+OK\r\n$5\r\nhe").expect("write chunk 1");
+            thread::sleep(Duration::from_millis(10));
+            s.write_all(b"llo\r\n+O").expect("write chunk 2");
+            thread::sleep(Duration::from_millis(10));
+            s.write_all(b"K\r\n$6\r\nwo").expect("write chunk 3");
+            thread::sleep(Duration::from_millis(10));
+            s.write_all(b"rld!\r\n").expect("write chunk 4");
+
+            let mut next = vec![0u8; followup_req.len()];
+            s.read_exact(&mut next).expect("read followup");
+            assert_eq!(next, followup_req);
+            s.write_all(b"$4\r\ndone\r\n").expect("write followup");
+        });
+
+        let mut client = RespClient::connect("127.0.0.1", port).expect("connect");
+        let mut pipe = client.pipeline();
+        pipe.set(b"k1", b"hello", None);
+        pipe.get(b"k1");
+        pipe.set(b"k2", b"world!", None);
+        pipe.get(b"k2");
+        let replies = pipe.finish().expect("split replies");
+        assert_eq!(
+            replies,
+            vec![
+                RespReply::Simple(Cow::Borrowed("OK")),
+                RespReply::Bulk(b"hello".to_vec()),
+                RespReply::Simple(Cow::Borrowed("OK")),
+                RespReply::Bulk(b"world!".to_vec()),
+            ]
+        );
+        assert_eq!(client.rpos, 0);
+        assert_eq!(client.rlen, 0);
+        assert_eq!(
+            client.get(b"k3").expect("followup"),
+            Ok(Some(b"done".to_vec()))
+        );
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn accepts_plus_signed_integers_rejects_negative_zero_bulk_and_allows_4mib_info() {
+        assert_eq!(
+            parse_reply(b":+5\r\n"),
+            ParseStatus::Complete {
+                reply: RespReply::Integer(5),
+                consumed: 5,
+            }
+        );
+        assert_eq!(
+            parse_reply(b":+0\r\n"),
+            ParseStatus::Complete {
+                reply: RespReply::Integer(0),
+                consumed: 5,
+            }
+        );
+        assert!(matches!(parse_reply(b":+\r\n"), ParseStatus::Invalid(_)));
+        assert!(matches!(parse_reply(b"$-0\r\n"), ParseStatus::Invalid(_)));
+        assert!(matches!(
+            parse_reply(b"$-0\r\n\r\n"),
+            ParseStatus::Invalid(_)
+        ));
+
+        assert_eq!(INFO_BULK_MAX, 4 * 1024 * 1024);
+        let over_info = format!("${}\r\n", INFO_BULK_MAX + 1);
+        assert!(matches!(
+            parse_reply_with_limit(over_info.as_bytes(), INFO_BULK_MAX),
+            ParseStatus::Invalid(_)
+        ));
+
+        // End-to-end INFO larger than the old 256 KiB cap (and larger than the
+        // 64 KiB initial read buffer) succeeds within the 4 MiB limit.
+        let info_len = 256 * 1024 + 1;
+        let payload = "i".repeat(info_len);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let body = payload.clone();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 64];
+            let _ = s.read(&mut req).expect("read info");
+            let header = format!("${}\r\n", body.len());
+            s.write_all(header.as_bytes()).expect("write header");
+            s.write_all(body.as_bytes()).expect("write body");
+            s.write_all(b"\r\n").expect("write crlf");
+        });
+
+        let mut client = RespClient::connect("127.0.0.1", port).expect("connect");
+        let got = client.info().expect("info io").expect("info ok");
+        assert_eq!(got.len(), info_len);
+        assert_eq!(got, payload);
         server.join().expect("server");
     }
 }

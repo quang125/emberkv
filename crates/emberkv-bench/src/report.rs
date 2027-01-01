@@ -32,6 +32,9 @@ pub fn collect_tcp_stats(client: &mut Client) -> Result<StatsSnapshot, String> {
 #[derive(Debug, Clone)]
 pub struct RunReport {
     pub params: Vec<(String, String)>,
+    /// Workload TCP sockets actually opened (`conns * nshards` for Ember TCP,
+    /// `conns` for RESP TCP, `0` for embedded).
+    pub client_connections: usize,
     pub ops: u64,
     pub requests: u64,
     pub elapsed_s: f64,
@@ -93,6 +96,7 @@ impl RunReport {
         for (k, v) in &self.params {
             let _ = writeln!(s, "{k}={v}");
         }
+        let _ = writeln!(s, "client_connections={}", self.client_connections);
         let _ = writeln!(s, "[result]");
         let _ = writeln!(s, "ops={}", self.ops);
         let _ = writeln!(s, "requests={}", self.requests);
@@ -211,6 +215,7 @@ mod tests {
                 ("workload".into(), "A".into()),
                 ("keys".into(), "1000".into()),
             ],
+            client_connections: 4,
             ops: 500,
             requests: 500,
             elapsed_s: 0.5,
@@ -242,7 +247,9 @@ mod tests {
             info_after: None,
         };
         let text = report.render();
-        assert!(text.contains("[params]\ncommand=ycsb\nworkload=A\nkeys=1000\n"));
+        assert!(
+            text.contains("[params]\ncommand=ycsb\nworkload=A\nkeys=1000\nclient_connections=4\n")
+        );
         assert!(text.contains("[result]\nops=500\nrequests=500\nelapsed_s=0.500000\nops_per_s=1000\np50_us=12.3\np99_us=45.6\np999_us=78.9\nerr_full=7\nerr_corrupt=0\nlatency_over_100s=0\n"));
         assert!(text.contains(
             "hit_cache=150\nmiss_cache=50\nhit_rate_cache=0.7500\nhit_durable=0\nmiss_durable=0\nhit_rate_durable=na\n"
