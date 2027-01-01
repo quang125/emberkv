@@ -116,3 +116,18 @@ Notes for the full runs:
   1.7 h. `bench-h5.sh` (about 4 h more) does not fit in the same session.
 - Not rehearsed: `bench-run.sh` (wipes a drive), a real cache trace for H2 and H3, and
   anything that needs 16 physical cores.
+
+## Campaign update (2027-01-02)
+
+- The H4 pilots found [BUG-7](../bugs/BUG-7.md). Durable writes could hit
+  `ERR_FULL` while reclaimable segments waited for a checkpoint. The D-42
+  fix was merged, and all four H4 pilots on `b9b100b` completed with zero
+  `ERR_FULL`. [Pilot results](h4-few-connections.md).
+- Before any long run, the recorded `durable-basic` seed 1 digest caught a
+  checkpoint regression from 44 to 80. Commit `6743a96` restricted the dead
+  replay-segment trigger to blocked writes and restored the baseline count.
+  [BUG-7 review](review-BUG-7.md#correction).
+- The 75-minute mixed and 30-minute durable soak pilot on `69737e8` recorded
+  `PASS`. After `kill -9` and restart, all 1,000,000 sampled keys verified.
+  `rss_ratio` was 1.0007, with zero `ERR_FULL`, read errors or checksum errors.
+- Simulation scenario `all` passed 200,000 seeds.
