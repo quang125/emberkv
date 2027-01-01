@@ -106,6 +106,7 @@ STATS
 elapsed_s=\${seconds}.000000
 err_corrupt=0
 miss_durable=0
+err_full=0
 REPORT
         fi
         ;;
@@ -586,6 +587,7 @@ STATS
 elapsed_s=\${seconds}.000000
 err_corrupt=0
 miss_durable=0
+err_full=0
 REPORT
         fi
         ;;
@@ -764,11 +766,31 @@ if BENCH_BIN_DIR="$T_TRANSIENT/bin" SOAK_SHARD_GB=0.0625 SOAK_RAM_GB=0.03125 \
     SOAK_MIXED_SECONDS=6 SOAK_DURABLE_SECONDS=2 SOAK_SAMPLE_S=1 SOAK_VERIFY_KEYS=100 \
     timeout 60 "$SOAK" run --dir "$T_TRANSIENT/run" >/dev/null 2>&1 &&
     "$SOAK" check "$T_TRANSIENT/run" --mixed-min-s 6 --durable-min-s 2 --rss-base-s 1 \
-        --full-ssd-window-s 3 --min-verify-keys 100 >/dev/null 2>&1; then
+        --full-ssd-window-s 3 --min-verify-keys 100 >"$T_TRANSIENT/check" 2>&1 &&
+    grep -q '^WARNING: ERR_FULL client err_full=2 in mixed at 1s' "$T_TRANSIENT/check"; then
     pass "early stop: single transient ERR_FULL before steady-state window does not abort and passes check"
 else
     fail "early stop: single transient ERR_FULL before steady-state window failed: $(tail -n 3 "$T_TRANSIENT/run/soak.csv" 2>/dev/null)"
 fi
+
+# Client-only refusals after the boundary and in durable must fail check,
+# including when early stopping was disabled.
+for phase_time in "mixed 4" "durable 1"; do
+    read -r phase elapsed <<<"$phase_time"
+    csv="$T_TRANSIENT/$phase.csv"
+    awk -v marker="#ERR_FULL phase=$phase elapsed_s=$elapsed count=1" '
+        NR == 2 { print marker }
+        { print }
+    ' "$T_TRANSIENT/run/soak.csv" >"$csv"
+    rc=0
+    output="$("$SOAK" check "$csv" --mixed-min-s 6 --durable-min-s 2 --rss-base-s 1 \
+        --full-ssd-window-s 3 2>&1)" || rc=$?
+    if [[ "$rc" == 1 && "$output" == *"${phase}_client_err_full"* ]]; then
+        pass "check rejects client-only ERR_FULL in $phase at ${elapsed}s"
+    else
+        fail "check missed client-only ERR_FULL in $phase: $output"
+    fi
+done
 
 # Resuming a live server with prior full_ssd > 0 (no #RESTART) must not
 # false-trigger early stop when full_ssd stays unchanged.
@@ -827,14 +849,23 @@ else
     fail "slow graceful shutdown failed unexpectedly: $(tail -n 2 "$T_STOP/run/soak.csv" 2>/dev/null)"
 fi
 
-# Memory growth: a server that keeps allocating while the load runs.
+# Deterministic RSS samples through the normal /proc reader.
 T_RSS="$TMP/early-rss"
 mkdir -p "$T_RSS/run"
 : >"$T_RSS/events.log"
 make_stubs "$T_RSS/bin" "$T_RSS/events.log"
-sed -i 's/^    sleep 60 &$/    x=""; while :; do printf -v y "%200000s" ""; x+="$y"; sleep 0.2; done/' "$T_RSS/bin/emberkv-server"
+export RSS_AWK="$(command -v awk)" RSS_SAMPLES="$T_RSS/rss-samples"
+cat >"$T_RSS/bin/awk" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" != '/^VmRSS:'* ]]; then exec "$RSS_AWK" "$@"; fi
+n=0
+if [[ -f "$RSS_SAMPLES" ]]; then read -r n <"$RSS_SAMPLES"; fi
+printf '%s\n' "$((n + 1))" >"$RSS_SAMPLES"
+if ((n == 0)); then echo 10000; else echo 12000; fi
+EOF
+chmod +x "$T_RSS/bin/awk"
 rc=0
-BENCH_BIN_DIR="$T_RSS/bin" SOAK_SHARD_GB=0.0625 SOAK_RAM_GB=0.03125 SOAK_MIXED_SECONDS=8 \
+PATH="$T_RSS/bin:$PATH" BENCH_BIN_DIR="$T_RSS/bin" SOAK_SHARD_GB=0.0625 SOAK_RAM_GB=0.03125 SOAK_MIXED_SECONDS=8 \
     SOAK_DURABLE_SECONDS=2 SOAK_SAMPLE_S=1 SOAK_VERIFY_KEYS=100 SOAK_RSS_BASE_S=0 SOAK_RSS_STOP_SAMPLES=2 \
     timeout 60 "$SOAK" run --dir "$T_RSS/run" >/dev/null 2>&1 || rc=$?
 if ((rc == 1)) && grep -q "^#FAILED .*early stop: server memory grows" "$T_RSS/run/soak.csv"; then

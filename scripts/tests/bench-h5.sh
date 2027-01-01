@@ -85,17 +85,19 @@ if "--ops" in flags:
     sys.exit()
 assert (db / "loaded").exists()
 profile = flags["--workload"]
-if binary == "rocks-driver" and profile == "A" and flags["--run-index"] == "2":
+if not os.getenv("H5_RETRY") and binary == "rocks-driver" and profile == "A" and flags["--run-index"] == "2":
     sys.exit(17)
 record = {field: int(flags["--" + field.replace("_", "-")]) for field in ("keys", "key_size", "value_size")}
 params = dict(workload=profile, transport="embedded", zipf=flags["--zipf"], **record)
-result = dict(ops=1200, elapsed_s=12, ops_per_s=100, p99_us=40, hit_durable=1000,
-              miss_durable=0, err_full=0, err_corrupt=0, measure_device_bytes_written=1024)
+for name in ("seconds", "conns", "seed", "warmup_seconds", "warmup_max_seconds"):
+    params[name] = flags["--" + name.replace("_", "-")]
+result = dict(ops=3000, elapsed_s=30, ops_per_s=100, p99_us=40, hit_durable=1000,
+              miss_durable=0, err_full=0, err_corrupt=0, latency_over_100s=0, measure_device_bytes_written=1024)
 if binary == "ember-bench":
     assert "--no-prefill" in flags and flags["--class"] == "durable"
     report = Path(flags["--out"])
-    if profile == "B" and "run-3-" in report.name:
-        result["miss_durable"] = 1
+    if not os.getenv("H5_RETRY") and profile == "B" and "run-3-" in report.name:
+        result.update(ops=1200, elapsed_s=12)
     params.update(command="ycsb", durable_pct=100, dir=str(db))
     with report.open("w") as out:
         for section, fields in (("params", params), ("result", result), ("warmup", dict(windows=3))):
@@ -103,7 +105,7 @@ if binary == "ember-bench":
             for key, value in fields.items():
                 print(f"{key}={value}", file=out)
 else:
-    params.update(durability="fsync-before-ack")
+    params.update(durability="fsync-before-ack", sync=True)
     out = Path(flags["--out-dir"]) / ("run-" + flags["--run-index"] + "-h5-config.json")
     out.write_text(json.dumps(params))
     result["warmup_windows"] = 3
@@ -114,6 +116,8 @@ chmod +x "$bin/findmnt" "$bin/systemd-run" "$bin/bench-fake"
 for binary in ember-format ember-bench rocks-driver; do
     ln -s -- "$bin/bench-fake" "$bin/$binary"
 done
+
+bash "$repo/scripts/bench-build.sh" fingerprint "$bin/ember-format" "$bin/ember-bench" >"$bin/emberkv-build.txt"
 
 "$runner" --out "$tmp/plan output" --work-dir "$tmp/plan work" >"$tmp/plan"
 [[ ! -e "$tmp/plan output" && ! -e "$tmp/plan work" && ! -e $H5_TEST_LOG ]]
@@ -187,6 +191,14 @@ for path in out.glob("*/summary.json"):
 assert [p.name for p in (root / "work space").iterdir()] == [".h5.preexisting"]
 assert (root / "work space/.h5.preexisting/data").read_text() == "preserve\n"
 PY
+# Interrupted or failed work can be retried without redoing the other 16 cells.
+[[ -s "$tmp/results/emberkv-h5-ycsb-b/run-3-validate.log" ]]
+H5_RETRY=1 "$runner" run --out "$tmp/results" --work-dir "$work" --mem-limit 1G --headroom-mib 128 \
+    --ember-format "$bin/ember-format" --ember-bench "$bin/ember-bench" \
+    --rocksdb-driver "$bin/rocks-driver" >"$tmp/retry" 2>&1
+[[ $(grep -c '^already complete$' "$tmp/retry") == 16 ]]
+[[ $(grep -c '^scope ' "$H5_TEST_LOG") == 20 ]]
+[[ $(grep -l '"status": "ok"' "$tmp/results"/*/summary.json | wc -l) == 6 ]]
 # Block-size sensitivity flag accepts 8192 and 16384 and rejects other sizes.
 for bs in 8192 16384; do
     plan_bs="$("$runner" plan --out "$tmp/plan-bs" --work-dir "$tmp/work-bs" --block-size "$bs")"

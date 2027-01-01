@@ -28,17 +28,21 @@ unknown` if unverified) and state the VM type and drive type in any report.
 
 2. **Build release binaries once:**
    ```bash
-   CARGO_BUILD_JOBS=4 cargo build --release -p emberkv-server -p emberkv-bench
+   CARGO_BUILD_JOBS=4 scripts/bench-build.sh build
    ```
+
+   The build writes `target/release/emberkv-build.txt` with the checkout
+   commit and both binary hashes. Keep it with the release binaries when
+   passing `--bin-dir`.
 
 3. **Prepare local NVMe storage:**
    - Recommended: attach **two** 375 GB local NVMe drives. Format and mount one
      at `/data` (ext4, `noatime`) for non-wipe runs (`--data-dir /data/work`,
      `--out /data/out`) and leave the second whole and unmounted (e.g.
      `/dev/nvme0n2`) for `scripts/bench-run.sh --execute --wipe`.
-   - With a **single** local NVMe, run the non-wipe campaign on the mounted
-     drive and omit `--drive`. The check passes for the mounted drive and
-     the plan skips the three manual wipe steps. Save the results to another
+   - When every local NVMe is mounted, run the non-wipe campaign on a
+     dedicated data drive and omit `--drive`. The plan skips the three manual
+     wipe steps. Save the results to another
      volume before unmounting it for Stage 9. Stage 9 output must be on a
      different volume from the wipe drive.
    - `run` requires both paths on mounted ext4 or XFS filesystems backed by

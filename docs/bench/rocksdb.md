@@ -124,9 +124,10 @@ runner passes the same explicit values to both binaries.
 
 ## Run on a mounted SSD
 
-With the emberkv release binaries and the pinned RocksDB driver built, pass
-an existing writable directory on the mounted SSD and an empty or new
-results directory. The SSD needs room for the larger of the two fresh
+Build emberkv with `scripts/bench-build.sh build` and build the pinned
+RocksDB driver. Pass an existing writable directory on the mounted SSD and
+a results directory. Repeating the same command resumes an interrupted run
+and retries failed attempts while retaining completed repetitions. The SSD needs room for the larger of the two fresh
 stores. With the default sizing, emberkv reserves 114 GiB.
 
 ```bash
@@ -138,8 +139,8 @@ The runner uses a fresh scratch directory per attempt and removes that
 directory afterward. It runs three pairs per workload, with the leading
 system alternating in execution order. Format, load, warm-up, measurement,
 and peak-memory collection share one user systemd scope per attempt with
-the same `MemoryMax` and `MemorySwapMax=0` for both systems. The
-`emberkv-server` binary is used for its offline format command. The
+the same CPU mask, `MemoryMax` and `MemorySwapMax=0` for both systems.
+The `emberkv-server` binary is used for its offline format command. The
 workloads run embedded.
 
 Each process opens its DB once for warm-up and measurement. Three
