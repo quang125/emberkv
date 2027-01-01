@@ -347,6 +347,13 @@ using Clock = std::chrono::steady_clock;
 using Seconds = std::chrono::duration<double>;
 namespace fs = std::filesystem;
 
+int default_background_jobs() {
+    const unsigned cores = std::thread::hardware_concurrency();
+    return static_cast<int>(std::max<unsigned>(2, cores));
+}
+
+int default_subcompactions(int jobs) { return std::max(1, std::min(4, jobs / 2)); }
+
 struct Config {
     Workload workload;
     fs::path dir;
@@ -355,6 +362,8 @@ struct Config {
     int max_write_buffer_number;
     std::size_t cache_size;
     int max_background_jobs;
+    std::uint32_t max_subcompactions;
+    std::size_t block_size;
     double bloom_bits;
     bool pipelined;
     char profile = 'C';
@@ -374,12 +383,19 @@ struct Config {
           max_write_buffer_number(flags.integer("--max-write-buffer-number", 4, 2,
                                                 std::numeric_limits<int>::max())),
           cache_size(cache_bytes(flags)),
-          max_background_jobs(flags.integer("--max-background-jobs", 2, 2,
+          max_background_jobs(flags.integer("--max-background-jobs", default_background_jobs(), 2,
                                              std::numeric_limits<int>::max())),
+          max_subcompactions(flags.integer("--max-subcompactions",
+                                           default_subcompactions(max_background_jobs), 1,
+                                           static_cast<U64>(max_background_jobs))),
+          block_size(flags.integer("--block-size", 4096, 4096, 16384)),
           bloom_bits(flags.real("--bloom-bits", 10, 0, 100)),
           pipelined(flags.integer("--enable-pipelined-write", 1, 0, 1) != 0) {
         if (dir.empty()) {
             throw std::runtime_error("--dir is required");
+        }
+        if (block_size != 4096 && block_size != 8192 && block_size != 16384) {
+            throw std::runtime_error("--block-size must be 4096, 8192 or 16384");
         }
         if (workload.keys > std::numeric_limits<U64>::max() / record_bytes()) {
             throw std::runtime_error("dataset byte count overflows u64");
@@ -449,6 +465,7 @@ public:
         rocksdb_options_set_write_buffer_size(options_.get(), cfg.write_buffer_size);
         rocksdb_options_set_max_write_buffer_number(options_.get(), cfg.max_write_buffer_number);
         rocksdb_options_set_max_background_jobs(options_.get(), cfg.max_background_jobs);
+        rocksdb_options_set_max_subcompactions(options_.get(), cfg.max_subcompactions);
         rocksdb_options_enable_statistics(options_.get());
         rocksdb_options_set_statistics_level(options_.get(), rocksdb_statistics_level_except_histogram_or_timers);
 
@@ -456,6 +473,7 @@ public:
             rocksdb_cache_create_lru(cfg.cache_size), rocksdb_cache_destroy);
         const Owned<rocksdb_block_based_table_options_t, rocksdb_block_based_options_destroy> table(
             rocksdb_block_based_options_create(), rocksdb_block_based_options_destroy);
+        rocksdb_block_based_options_set_block_size(table.get(), cfg.block_size);
         rocksdb_block_based_options_set_block_cache(table.get(), cache.get());
         rocksdb_block_based_options_set_cache_index_and_filter_blocks(table.get(), true);
         if (cfg.bloom_bits > 0) {
@@ -539,18 +557,26 @@ public:
         check_background_errors();
     }
 
-    std::array<U64, 3> bytes_written() const {
+    struct Tickers {
+        U64 wal;
+        U64 flush;
+        U64 compact;
+        U64 stall_micros;
+    };
+
+    Tickers tickers() const {
         const std::unique_ptr<char, Free> text(rocksdb_options_statistics_get_string(options_.get()));
         if (!text) {
-            throw std::runtime_error("RocksDB write statistics unavailable");
+            throw std::runtime_error("RocksDB statistics unavailable");
         }
         std::istringstream stats(text.get());
-        const std::array<std::string_view, 3> names{
+        const std::array<std::string_view, 4> names{
             "rocksdb.wal.bytes COUNT : ",
             "rocksdb.flush.write.bytes COUNT : ",
             "rocksdb.compact.write.bytes COUNT : ",
+            "rocksdb.stall.micros COUNT : ",
         };
-        std::array<std::optional<U64>, 3> found;
+        std::array<std::optional<U64>, 4> found;
         for (std::string line; std::getline(stats, line);) {
             for (std::size_t i = 0; i < names.size(); ++i) {
                 if (line.compare(0, names[i].size(), names[i]) == 0) {
@@ -564,10 +590,25 @@ public:
                 }
             }
         }
-        if (!found[0] || !found[1] || !found[2]) {
-            throw std::runtime_error("missing RocksDB write ticker");
+        if (!found[0] || !found[1] || !found[2] || !found[3]) {
+            throw std::runtime_error("missing RocksDB write or stall ticker");
         }
-        return {*found[0], *found[1], *found[2]};
+        return {*found[0], *found[1], *found[2], *found[3]};
+    }
+
+    std::string write_stall_stats() const {
+        std::ostringstream out;
+        for (const char* prop : {"rocksdb.cf-write-stall-stats", "rocksdb.db-write-stall-stats"}) {
+            const std::unique_ptr<char, Free> text(rocksdb_property_value(db_.get(), prop));
+            out << '[' << prop << "]\n";
+            if (text && *text) {
+                out << text.get();
+                if (text.get()[std::char_traits<char>::length(text.get()) - 1] != '\n') {
+                    out << '\n';
+                }
+            }
+        }
+        return out.str();
     }
 
 private:
@@ -786,8 +827,54 @@ void write_config(const Config& cfg) {
         << "  \"write_buffer_size\": " << cfg.write_buffer_size << ",\n"
         << "  \"max_write_buffer_number\": " << cfg.max_write_buffer_number << ",\n"
         << "  \"max_background_jobs\": " << cfg.max_background_jobs << ",\n"
+        << "  \"max_subcompactions\": " << cfg.max_subcompactions << ",\n"
+        << "  \"block_size\": " << cfg.block_size << ",\n"
         << "  \"bloom_bits\": " << cfg.bloom_bits << ",\n"
-        << "  \"enable_pipelined_write\": " << std::boolalpha << cfg.pipelined << "\n}\n";
+        << "  \"enable_pipelined_write\": " << std::boolalpha << cfg.pipelined << ",\n"
+        << "  \"shutdown_compaction_policy\": \"wait_and_count\"\n}\n";
+    out.close();
+    if (!out) {
+        throw std::runtime_error("cannot write " + path.string());
+    }
+}
+
+std::optional<U64> parse_stall_events(const std::string& text) {
+    std::istringstream in(text);
+    bool seen = false;
+    U64 total = 0;
+    for (std::string line; std::getline(in, line);) {
+        const auto pos = line.find("Stalls(count):");
+        if (pos != std::string::npos) {
+            std::istringstream rest(line.substr(pos + 14));
+            std::string token;
+            while (rest >> token) {
+                U64 count = 0;
+                const auto parsed = std::from_chars(token.data(), token.data() + token.size(), count);
+                if (parsed.ec == std::errc{} && parsed.ptr == token.data() + token.size()) {
+                    total += count;
+                    seen = true;
+                }
+            }
+            continue;
+        }
+        for (const std::string_view key : {"total-stop:", "total-slowdown:"}) {
+            if (line.compare(0, key.size(), key) == 0) {
+                std::istringstream rest(line.substr(key.size()));
+                U64 count = 0;
+                if (rest >> count) {
+                    total += count;
+                    seen = true;
+                }
+            }
+        }
+    }
+    return seen ? std::optional<U64>(total) : std::nullopt;
+}
+
+void write_stall_file(const Config& cfg, const std::string& before, const std::string& after) {
+    const auto path = cfg.out_dir / ("run-" + std::to_string(cfg.run_index) + "-rocksdb-stalls.txt");
+    std::ofstream out(path);
+    out << "# before measured window\n" << before << "# after measured window\n" << after;
     out.close();
     if (!out) {
         throw std::runtime_error("cannot write " + path.string());
@@ -821,22 +908,33 @@ void run(Store& store, const Config& cfg) {
     }
     const auto warm_elapsed = Seconds(Clock::now() - warm_start).count();
 
-    const auto bytes_before = store.bytes_written();
+    const auto tickers_before = store.tickers();
+    const auto stalls_before = store.write_stall_stats();
     const auto sectors_before = sectors_written(cfg.drive_stat);
     const auto result = run_window(store, cfg, zipf, cfg.workload.seed, cfg.seconds);
-    const auto bytes_after = store.bytes_written();
+    const auto tickers_after = store.tickers();
+    const auto stalls_after = store.write_stall_stats();
     const auto sectors_after = sectors_written(cfg.drive_stat);
     store.close(false);
+    const auto tickers_closed = store.tickers();
     const auto sectors_closed = sectors_written(cfg.drive_stat);
 
     // Calculate all deltas before emitting a successful report.
-    const auto wal = delta(bytes_before[0], bytes_after[0]);
-    const auto flush = delta(bytes_before[1], bytes_after[1]);
-    const auto compact = delta(bytes_before[2], bytes_after[2]);
+    const auto wal = delta(tickers_before.wal, tickers_after.wal);
+    const auto flush = delta(tickers_before.flush, tickers_after.flush);
+    const auto compact = delta(tickers_before.compact, tickers_after.compact);
+    const auto stall_micros = delta(tickers_before.stall_micros, tickers_after.stall_micros);
+    const auto shutdown_flush = delta(tickers_after.flush, tickers_closed.flush);
+    const auto shutdown_compact = delta(tickers_after.compact, tickers_closed.compact);
+    const auto events_before = parse_stall_events(stalls_before);
+    const auto events_after = parse_stall_events(stalls_after);
+    const std::optional<U64> stall_events =
+        (events_before && events_after) ? std::optional<U64>(delta(*events_before, *events_after)) : std::nullopt;
     const auto warmup_bytes = delta(sectors_start, sectors_before, 512);
     const auto measured_bytes = delta(sectors_before, sectors_after, 512);
     const auto shutdown_bytes = delta(sectors_after, sectors_closed, 512);
     write_config(cfg);
+    write_stall_file(cfg, stalls_before, stalls_after);
 
     std::cout << std::fixed << std::setprecision(0) << "ops_per_s=" << result.rate() << '\n'
               << "p50_us=" << result.hist.percentile(50) << '\n'
@@ -855,7 +953,12 @@ void run(Store& store, const Config& cfg) {
               << std::setprecision(2) << "warmup_stable_spread_pct=" << spread << '\n'
               << "wal_bytes_written=" << wal << '\n'
               << "flush_bytes_written=" << flush << '\n'
-              << "compaction_bytes_written=" << compact << '\n';
+              << "compaction_bytes_written=" << compact << '\n'
+              << "shutdown_flush_bytes_written=" << shutdown_flush << '\n'
+              << "shutdown_compaction_bytes_written=" << shutdown_compact << '\n'
+              << "rocksdb_stall_micros=" << stall_micros << '\n'
+              << "write_stall_events=" << (stall_events ? std::to_string(*stall_events) : "na") << '\n'
+              << "write_stall_stats_file=run-" << cfg.run_index << "-rocksdb-stalls.txt\n";
     if (!cfg.drive_stat.empty()) {
         std::cout << "warmup_device_bytes_written=" << warmup_bytes << '\n'
                   << "measure_device_bytes_written=" << measured_bytes << '\n'
@@ -873,8 +976,8 @@ constexpr auto usage =
     "                      --key-id N --key-size N --value-size N]\n"
     "Record flags: --key-size N --value-size N\n"
     "Storage flags: --ram-budget BYTES --cache-size BYTES --write-buffer-size BYTES\n"
-    "               --max-write-buffer-number N --max-background-jobs N --bloom-bits X\n"
-    "               --enable-pipelined-write 0|1\n"
+    "               --max-write-buffer-number N --max-background-jobs N --max-subcompactions N\n"
+    "               --block-size 4096|8192|16384 --bloom-bits X --enable-pipelined-write 0|1\n"
     "Run flags: --seed N --zipf X --seconds S --warmup-seconds S --warmup-max-seconds S\n"
     "           --conns N --drive-stat PATH --out-dir DIR --run-index N\n";
 

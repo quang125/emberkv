@@ -2,7 +2,8 @@
 # Exercise the mounted-filesystem campaign with no device writes, cgroups, or servers.
 set -euo pipefail
 
-runner="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)/bench-h5.sh"
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+runner="$repo/scripts/bench-h5.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 bin="$tmp/bin"
@@ -156,6 +157,15 @@ for flags in measure:
     assert flags["--zipf"] == "0.99" and flags["--conns"] == "64"
     assert flags["--seed"] == str(0x00E4BE125EED)
     assert flags["--drive-stat"] == str(root / "sys/block/fakessd/stat")
+rocks_calls = [flags for binary, cmd, flags in calls if binary == "rocks-driver" and cmd in {"load", "run"}]
+assert len(rocks_calls) == 18
+import os
+expected_jobs = max(2, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 2))
+expected_sub = max(1, min(4, expected_jobs // 2))
+for flags in rocks_calls:
+    assert flags["--max-background-jobs"] == str(expected_jobs)
+    assert flags["--max-subcompactions"] == str(expected_sub)
+    assert flags["--block-size"] == "4096"
 for path in out.glob("*/summary.json"):
     summary = json.loads(path.read_text())
     assert summary["preparation"] == "none"
@@ -174,4 +184,75 @@ for path in out.glob("*/summary.json"):
 assert [p.name for p in (root / "work space").iterdir()] == [".h5.preexisting"]
 assert (root / "work space/.h5.preexisting/data").read_text() == "preserve\n"
 PY
+# Block-size sensitivity flag accepts 8192 and 16384 and rejects other sizes.
+for bs in 8192 16384; do
+    plan_bs="$("$runner" plan --out "$tmp/plan-bs" --work-dir "$tmp/work-bs" --block-size "$bs")"
+    [[ $plan_bs == *"--block-size $bs"* ]]
+done
+if "$runner" plan --out "$tmp/plan-bs" --work-dir "$tmp/work-bs" --block-size 2048 >/dev/null 2>&1; then
+    echo "expected invalid --block-size 2048 to fail" >&2
+    exit 1
+fi
+
+# Run the C++ selftest against the vectors in crates/emberkv-bench/tests/h5_vectors.rs.
+if command -v g++ >/dev/null 2>&1; then
+    g++ -std=c++17 -O2 -Wall -Wextra -Werror -DH5_SELFTEST_ONLY -ffp-contract=off \
+        -o "$tmp/h5_selftest" "$repo/bench/rocksdb/h5_driver.cc"
+    python3 -I - "$tmp/h5_selftest" "$repo/crates/emberkv-bench/tests/h5_vectors.rs" <<'PY'
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+binary = sys.argv[1]
+source = Path(sys.argv[2]).read_text(encoding="utf-8")
+table = source.split("const VECTORS:", 1)[1]
+blocks = re.findall(r"Vector\s*\{(.*?)\n    \},", table, re.S)
+assert len(blocks) >= 3, f"expected at least 3 vectors, found {len(blocks)}"
+
+
+def resolve_int(expr):
+    expr = expr.strip()
+    if expr == "SEED":
+        return str(0x00E4BE125EED)
+    if expr == "u64::MAX":
+        return str((1 << 64) - 1)
+    return expr.replace("_", "")
+
+
+for index, block in enumerate(blocks, 1):
+    def field(name):
+        match = re.search(rf"\b{name}:\s*([^,\n]+),", block)
+        assert match, f"vector {index}: missing {name}"
+        return match[1].strip()
+
+    expected_match = re.search(r'\bexpected:\s*"(.*?)",\s*$', block, re.S)
+    assert expected_match, f"vector {index}: missing expected output"
+    expected = expected_match[1]
+
+    cmd = [
+        binary, "selftest",
+        "--seed", resolve_int(field("seed")),
+        "--stream", resolve_int(field("stream")),
+        "--draws", "8",
+        "--keys", resolve_int(field("keys")),
+        "--zipf", field("zipf"),
+        "--key-id", resolve_int(field("key_id")),
+        "--key-size", resolve_int(field("key_size")),
+        "--value-size", resolve_int(field("value_size")),
+    ]
+    window = field("window")
+    if window != "None":
+        win_match = re.fullmatch(r"Some\(([^)]+)\)", window)
+        assert win_match, f"vector {index}: unexpected window {window}"
+        cmd.extend(["--window", resolve_int(win_match[1])])
+
+    actual = subprocess.check_output(cmd, text=True)
+    assert actual == expected, f"vector {index} mismatch:\n--- actual ---\n{actual}--- expected ---\n{expected}"
+print(f"C++ selftest matched {len(blocks)} vectors from h5_vectors.rs")
+PY
+else
+    echo "SKIP: g++ not found; skipping C++ h5_driver selftest against h5_vectors.rs"
+fi
+
 echo "bench-h5 tests passed"

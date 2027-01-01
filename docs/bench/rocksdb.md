@@ -97,7 +97,9 @@ and [`table.h`](https://github.com/facebook/rocksdb/blob/v11.14.0/include/rocksd
 | `--bloom-bits` | 10 | No filter policy | Avoid SST data-block reads when a lookup misses a level. Use 0 to disable. |
 | `--write-buffer-size` | 64 MiB | 64 MiB | Reserve the standard per-memtable size. |
 | `--max-write-buffer-number` | 4 | 2 | Give RocksDB more buffering before stalls during flush or compaction. |
-| `--max-background-jobs` | 2 | 2 | Allow simultaneous flush and compaction without reserving cores from foreground workers. Adjust for the measurement host. |
+| `--max-background-jobs` | Available cores (min 2) | 2 | Match the cores given to the server (RocksDB tuning guide) so flushes and compactions keep up with 64 writers without stalling. |
+| `--max-subcompactions` | `max(1, min(4, jobs / 2))` | 1 | Parallelize large L0-to-L1 and lower-level compactions in proportion to `--max-background-jobs`. |
+| `--block-size` | 4096 (4 KiB) | 4096 (4 KiB) | Match 4 KiB NVMe/filesystem page alignment and keep direct-read amplification low for 1 KiB point lookups without compression. Pass `8192` or `16384` for 8 KiB and 16 KiB sensitivity runs. |
 | `--ram-budget` | 8 GiB minus 512 MiB | Unset | Budget the block cache and memtables. The runner derives this from its cap and headroom. |
 | `--cache-size` | RAM budget minus memtables | 32 MiB internal cache | Give RocksDB the full remaining budget for cached blocks. The cgroup supplies the hard limit, including temporary cache pins. |
 
@@ -149,25 +151,84 @@ exclude warm-up and shutdown. Both measurements use live device counters
 with no file-system-wide sync at the boundaries. The counters cover all
 I/O to the device, so use an otherwise idle SSD.
 
-WAL, flush, and compaction bytes are deltas of `WAL_FILE_BYTES`,
-`FLUSH_WRITE_BYTES`, and `COMPACT_WRITE_BYTES` in RocksDB's
+WAL, flush, compaction, and stall metrics are deltas of `WAL_FILE_BYTES`,
+`FLUSH_WRITE_BYTES`, `COMPACT_WRITE_BYTES`, and `STALL_MICROS`
+(`rocksdb.stall.micros`) in RocksDB's
 [ticker definitions](https://github.com/facebook/rocksdb/blob/v11.14.0/include/rocksdb/statistics.h)
 and [ticker names](https://github.com/facebook/rocksdb/blob/v11.14.0/monitoring/statistics.cc).
 These describe RocksDB work credited during the window, including work
-originating earlier. They supplement the physical device counter.
+originating earlier. Write-stall event snapshots from
+`rocksdb.cf-write-stall-stats` and `rocksdb.db-write-stall-stats` before and
+after the measured window are written to `run-<i>-rocksdb-stalls.txt`, with
+the event delta printed as `write_stall_events`. They supplement the physical
+device counter. At shutdown, `h5_driver` waits for remaining scheduled
+compactions (`wait_for_compact` with `flush=false`, `close_db=true`) and
+reports `shutdown_flush_bytes_written`, `shutdown_compaction_bytes_written`,
+and `shutdown_device_bytes_written` separately from the measured window,
+matching emberkv's measured/shutdown split.
 
 Raw directories use the `<system>-h5-ycsb-<profile>` names expected by
 `scripts/report.sh`. Each has per-run logs, metrics, environment, memory
 peak, status, and workload evidence. The RocksDB driver's
 `run-<i>-h5-config.json` is also accepted by `scripts/bench-run.sh` for
-building the series `config.json` in a prepared campaign. Pass
-`--out-dir "$OUT" --run-index "$BENCH_RUN_INDEX"` to the driver and register
-its `--version` command with `bench-run.sh --system-version`. Failed attempts
+building the series `config.json` in a prepared campaign. Failed attempts
 are retained in `run-order.tsv`, per-run status files, and series summaries.
 Any failed attempt causes a nonzero campaign exit and withholds that
-series' median and range. The mounted runner records `preparation: none`.
-The formal report requires drive preparation and treats these results as
-diagnostic evidence.
+series' median and range. The mounted runner records `preparation: none`
+without falsifying it; `scripts/report.sh` accepts an H5 campaign when both
+systems in every pair share the same preparation and prints the limitation
+`drive not wiped; same mounted file system for both` next to the verdict.
+
+## Run with drive wipe (`bench-run.sh`)
+
+To wipe a dedicated NVMe drive before every run (recording
+`preparation: both`), use `scripts/bench-run.sh` with the same shared sizing
+as `scripts/bench-h5.sh` (for 8 GiB cap, 512 MiB headroom, 16-byte keys,
+1024-byte values: `KEYS=82595524`, `SHARD_GB=114`, `EMBER_RAM_GB=6.4998`,
+`ROCKS_BUDGET=8053063680`, `ROCKS_CACHE=7784628224`). Because both embedded
+drivers open the database once and run the 3-window stability warm-up
+in-process immediately before measurement, `--warmup-cmd` emits a constant
+placeholder line so `bench-run.sh`'s external loop advances without closing
+the warm database; real warm-up evidence is recorded by `--measure-cmd`.
+
+For emberkv (`emberkv-h5-ycsb-{a,b,c}`, uppercase `W` for `A`/`B`/`C`):
+
+```bash
+export KEYS=82595524 SHARD_GB=114 EMBER_RAM_GB=6.4998
+for w in a b c; do
+  W=${w^^}
+  OUT="$RESULTS_DIR/emberkv-h5-ycsb-$w"
+  sig=(); [[ $w == a ]] || sig=(--erase-signature ext4)
+  sudo scripts/bench-run.sh --execute \
+    --name "emberkv-h5-ycsb-$w" --drive "$DRIVE" --mem-limit 8G --runs 3 \
+    --wipe "$DRIVE" --i-know-this-erases "$DRIVE" "${sig[@]}" \
+    --prepare-mode both --fs ext4 --mount-opts noatime --mount-point "$MNT" \
+    --out-dir "$OUT" \
+    --load-cmd "target/release/emberkv-server format --dir '$MNT/emberkv-db' --shards 1 --shard-gb $SHARD_GB --max-keys $KEYS && target/release/emberkv-bench ycsb --embedded --dir '$MNT/emberkv-db' --ram-gb $EMBER_RAM_GB --keys $KEYS --key-size 16 --value-size 1024 --class durable --workload C --zipf 0 --conns 1 --ops 1 --seed 982441418477" \
+    --warmup-cmd "echo ops_per_s=1" \
+    --measure-cmd "target/release/emberkv-bench ycsb --embedded --dir '$MNT/emberkv-db' --ram-gb $EMBER_RAM_GB --no-prefill --class durable --workload $W --keys $KEYS --key-size 16 --value-size 1024 --zipf 0.99 --seed 982441418477 --conns 64 --seconds 30 --warmup-seconds 5 --warmup-max-seconds 100 --out \"$OUT/run-\$BENCH_RUN_INDEX-emberkv-report.txt\" && scripts/bench-server.sh mem-peak --out \"$OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt\""
+done
+```
+
+For RocksDB (`rocksdb-h5-ycsb-{a,b,c}`):
+
+```bash
+export KEYS=82595524 ROCKS_BUDGET=8053063680 ROCKS_CACHE=7784628224
+export ROCKS_DRIVER="$BENCH_ROOT/h5/h5_driver"
+for w in a b c; do
+  W=${w^^}
+  OUT="$RESULTS_DIR/rocksdb-h5-ycsb-$w"
+  sudo scripts/bench-run.sh --execute \
+    --name "rocksdb-h5-ycsb-$w" --drive "$DRIVE" --mem-limit 8G --runs 3 \
+    --wipe "$DRIVE" --i-know-this-erases "$DRIVE" --erase-signature ext4 \
+    --prepare-mode both --fs ext4 --mount-opts noatime --mount-point "$MNT" \
+    --out-dir "$OUT" \
+    --system-version "rocksdb=$ROCKS_DRIVER --version" \
+    --load-cmd "$ROCKS_DRIVER load --dir '$MNT/rocksdb-db' --keys $KEYS --key-size 16 --value-size 1024 --ram-budget $ROCKS_BUDGET --cache-size $ROCKS_CACHE --write-buffer-size 67108864 --max-write-buffer-number 4 --block-size 4096 --bloom-bits 10 --enable-pipelined-write 1" \
+    --warmup-cmd "echo ops_per_s=1" \
+    --measure-cmd "$ROCKS_DRIVER run --dir '$MNT/rocksdb-db' --workload $W --keys $KEYS --key-size 16 --value-size 1024 --zipf 0.99 --seed 982441418477 --conns 64 --seconds 30 --warmup-seconds 5 --warmup-max-seconds 100 --ram-budget $ROCKS_BUDGET --cache-size $ROCKS_CACHE --write-buffer-size 67108864 --max-write-buffer-number 4 --block-size 4096 --bloom-bits 10 --enable-pipelined-write 1 --out-dir '$OUT' --run-index \"\$BENCH_RUN_INDEX\" && scripts/bench-server.sh mem-peak --out \"$OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt\""
+done
+```
 
 For an isolated driver check, `h5_driver selftest` prints fixed generator
 outputs without opening RocksDB. The vectors in

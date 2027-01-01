@@ -23,7 +23,9 @@ warmup_max_seconds=
 seed=982441418477
 write_buffer_size=67108864
 max_write_buffer_number=4
-max_background_jobs=2
+max_background_jobs=
+max_subcompactions=
+block_size=4096
 cache_size=
 bloom_bits=10
 pipelined=1
@@ -39,7 +41,8 @@ Usage: scripts/bench-h5.sh [plan|run] --out DIR --work-dir DIR [options]
   --warmup-seconds 5 --warmup-max-seconds <20 times window>
   --ember-format PATH --ember-bench PATH --rocksdb-driver PATH
   --write-buffer-size 67108864 --max-write-buffer-number 4
-  --max-background-jobs 2 --bloom-bits 10 --enable-pipelined-write 1
+  --max-background-jobs <available cores> --max-subcompactions <min(4, jobs/2)>
+  --block-size 4096|8192|16384 --bloom-bits 10 --enable-pipelined-write 1
   --cache-size <RAM budget minus memtables>
 HELP
 }
@@ -74,6 +77,8 @@ while (($#)); do
         --write-buffer-size) write_buffer_size=$2 ;;
         --max-write-buffer-number) max_write_buffer_number=$2 ;;
         --max-background-jobs) max_background_jobs=$2 ;;
+        --max-subcompactions) max_subcompactions=$2 ;;
+        --block-size) block_size=$2 ;;
         --cache-size) cache_size=$2 ;;
         --bloom-bits) bloom_bits=$2 ;;
         --enable-pipelined-write) pipelined=$2 ;;
@@ -85,14 +90,17 @@ done
 # Compute dataset size exactly, even when the shared limit is not a whole GiB.
 sizing=$(python3 -I - "$mem_limit" "$headroom_mib" "$key_size" "$value_size" "$conns" "$seed" \
     "$seconds" "$warmup_seconds" "$warmup_max_seconds" "$write_buffer_size" \
-    "$max_write_buffer_number" "$max_background_jobs" "$cache_size" "$bloom_bits" "$pipelined" <<'PY'
+    "$max_write_buffer_number" "$max_background_jobs" "$max_subcompactions" "$block_size" \
+    "$cache_size" "$bloom_bits" "$pipelined" <<'PY'
 import math
+import os
 import re
 import sys
 
 mib = 1 << 20
 gib = 1 << 30
-mem, head, key, value, conns, seed, seconds, warm, warm_max, wb, wb_num, jobs, cache, bloom, pipe = sys.argv[1:]
+(mem, head, key, value, conns, seed, seconds, warm, warm_max, wb, wb_num,
+ jobs, subcomp, block_size, cache, bloom, pipe) = sys.argv[1:]
 
 
 def integer(text, low, high):
@@ -132,7 +140,12 @@ try:
     if available <= 0:
         raise ValueError("RAM budget leaves no RocksDB block cache")
     cache = integer(cache, 1, available) if cache else available
-    integer(jobs, 2, 2**31 - 1)
+    avail_cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 2)
+    jobs = integer(jobs, 2, 2**31 - 1) if jobs else max(2, avail_cores)
+    subcomp = integer(subcomp, 1, jobs) if subcomp else max(1, min(4, jobs // 2))
+    block_size = integer(block_size, 4096, 16384)
+    if block_size not in (4096, 8192, 16384):
+        raise ValueError("--block-size must be 4096, 8192 or 16384")
     integer(conns, 1, 4096)
     integer(seed, 0, 2**64 - 1)
     integer(pipe, 0, 1)
@@ -140,18 +153,19 @@ try:
     real(bloom, 0, 100)
     warm = real(warm, 1e-6, 86400)
     warm_max = real(warm_max, 3 * warm, 1e6) if warm_max else min(20 * warm, 1e6)
-    print(mem_bytes, keys, ember_images / gib, shard_gb, budget, cache, warm_max)
+    print(mem_bytes, keys, ember_images / gib, shard_gb, budget, cache, warm_max, jobs, subcomp, block_size)
 except ValueError as error:
     sys.exit(f"bench-h5: {error}")
 PY
 ) || exit 2
-read -r mem_bytes keys ember_ram_gb shard_gb rocks_budget cache_size warmup_max_seconds <<<"$sizing"
+read -r mem_bytes keys ember_ram_gb shard_gb rocks_budget cache_size warmup_max_seconds max_background_jobs max_subcompactions block_size <<<"$sizing"
 
 cap=(systemd-run --user --scope --quiet -p "MemoryMax=$mem_bytes" -p MemorySwapMax=0 --)
 record_args=(--keys "$keys" --key-size "$key_size" --value-size "$value_size")
 rocks_args=(--ram-budget "$rocks_budget" --cache-size "$cache_size"
     --write-buffer-size "$write_buffer_size" --max-write-buffer-number "$max_write_buffer_number"
-    --max-background-jobs "$max_background_jobs" --bloom-bits "$bloom_bits"
+    --max-background-jobs "$max_background_jobs" --max-subcompactions "$max_subcompactions"
+    --block-size "$block_size" --bloom-bits "$bloom_bits"
     --enable-pipelined-write "$pipelined")
 drive_stat='<SSD stat>'
 scratch=
