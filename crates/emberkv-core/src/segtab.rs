@@ -14,8 +14,8 @@ use crate::consts::{
     SEG_HDR, SEG_ID_BITS, SEG_SIZE,
 };
 use crate::record::{
-    decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordError,
-    RecordRef, RecordSpec, SegHeader,
+    decode, decode_seg_header, encode, encode_seg_header, encoded_len, record_len, RecordCrc,
+    RecordError, RecordRef, RecordSpec, SegHeader,
 };
 use crate::types::{Addr, Lsn, SegId, Stream, Time};
 
@@ -156,6 +156,9 @@ pub struct SegMeta {
     pub rec_total: u32,
     /// Estimate of the records still pointed to by a slot.
     pub rec_live: u32,
+    /// Bytes of the records slots point at. Kept for the RAM segments of a
+    /// RAM-only shard (D-43), 0 elsewhere.
+    pub live_bytes: u32,
     /// Latest expiry of the records; 0 if some record never expires (and while
     /// the segment holds no record).
     pub max_expire: u32,
@@ -186,6 +189,7 @@ impl SegMeta {
             durable: 0,
             rec_total: 0,
             rec_live: 0,
+            live_bytes: 0,
             max_expire: 0,
             seg_seq: 0,
             chain_seq: 0,
@@ -229,6 +233,8 @@ pub struct SegTab {
     /// RAM segments counted against `ram_segs` (INV-15): the entries of `ram`
     /// and the images of SSD segments, CKPT ones excepted.
     ram_used: u32,
+    /// Sum of `live_bytes` over the RAM segments.
+    ram_live_bytes: u64,
     /// Image buffers of freed segments, kept for reuse. Never more than
     /// `ram_free`, so the buffers held within the budget never exceed `ram_segs`.
     spare: Vec<AlignedBuf>,
@@ -271,6 +277,7 @@ impl SegTab {
             ram: (0..ram_segs).map(|_| None).collect(),
             ram_free_idx: (0..ram_segs).collect(),
             ram_used: 0,
+            ram_live_bytes: 0,
             spare: Vec::new(),
             durable_rec_total: 0,
             durable_rec_live: 0,
@@ -605,6 +612,48 @@ impl SegTab {
         self.change(seg, |m| m.rec_live = m.rec_live.saturating_sub(1));
     }
 
+    /// A slot now points at the record at `addr` of a RAM segment: its bytes
+    /// count as live.
+    pub(crate) fn raise_live_bytes(&mut self, addr: Addr) {
+        if !addr.seg().is_ram_only() {
+            return;
+        }
+        let len = self.header_len(addr);
+        if let Some(meta) = self.meta_mut(addr.seg()) {
+            let add = len.min(u32::MAX - meta.live_bytes);
+            meta.live_bytes += add;
+            self.ram_live_bytes += u64::from(add);
+        }
+    }
+
+    /// No slot points at the record at `addr` of a RAM segment any more.
+    pub(crate) fn lower_live_bytes(&mut self, addr: Addr) {
+        if !addr.seg().is_ram_only() {
+            return;
+        }
+        let len = self.header_len(addr);
+        if let Some(meta) = self.meta_mut(addr.seg()) {
+            // A length damaged in RAM must not take the sums below zero.
+            let sub = len.min(meta.live_bytes);
+            meta.live_bytes -= sub;
+            self.ram_live_bytes -= u64::from(sub);
+        }
+    }
+
+    /// Bytes of the records slots point at in the RAM segments (D-43).
+    pub fn ram_live_bytes(&self) -> u64 {
+        self.ram_live_bytes
+    }
+
+    /// `total_len` in the header of the record at `addr`, without the checks of
+    /// `read`: 0 when there is no image.
+    fn header_len(&self, addr: Addr) -> u32 {
+        self.meta(addr.seg())
+            .and_then(|m| m.image.as_ref())
+            .and_then(|image| record_len(image.bytes().get(addr.offset() as usize..)?))
+            .unwrap_or(0)
+    }
+
     /// Sets `rec_live` of `seg` to what a recount of the slots found.
     pub(crate) fn set_live(&mut self, seg: SegId, rec_live: u32) {
         self.change(seg, |m| m.rec_live = rec_live);
@@ -918,6 +967,7 @@ impl SegTab {
             durable: 0,
             rec_total: 0,
             rec_live: 0,
+            live_bytes: 0,
             max_expire: 0,
             seg_seq,
             chain_seq: chain.chain_seq,
@@ -938,6 +988,15 @@ impl SegTab {
         let Some(meta) = self.ram[idx].take() else {
             return;
         };
+        debug_assert!(
+            self.ram_live_bytes >= u64::from(meta.live_bytes),
+            "ram_live_bytes {} below segment live_bytes {}",
+            self.ram_live_bytes,
+            meta.live_bytes
+        );
+        self.ram_live_bytes = self
+            .ram_live_bytes
+            .saturating_sub(u64::from(meta.live_bytes));
         // idx < ram.len() == ram_segs, which is a u32.
         self.ram_free_idx.insert(idx as u32);
         self.ram_used -= 1;
@@ -1359,6 +1418,16 @@ impl Fifo {
     /// The queued ids, oldest first.
     pub fn ids(&self) -> Vec<SegId> {
         self.q.iter().copied().collect()
+    }
+
+    /// Iterates over the queued ids, oldest first, without allocating.
+    pub fn iter(&self) -> impl Iterator<Item = SegId> + '_ {
+        self.q.iter().copied()
+    }
+
+    /// Removes `seg` from the queue, keeping the order of the rest.
+    pub fn remove(&mut self, seg: SegId) {
+        self.q.retain(|&s| s != seg);
     }
 }
 
@@ -2852,5 +2921,39 @@ mod tests {
         assert_eq!(t.ram_used(), 0);
         assert!(t.drop_image(ckpt));
         assert_eq!(t.ram_used(), 0, "a CKPT image is outside the budget");
+    }
+
+    // D-43: live_bytes ignores SSD segments and clamps a corrupt header length.
+    #[test]
+    fn live_bytes_ignores_ssd_and_clamps_corrupt_header() {
+        let mut t = SegTab::new(4, 40, 9);
+        let ssd = t.alloc_ssd(Stream::C(0), at(1)).expect("ssd");
+        let ssd_addr = t.append(ssd, &spec_of_len(&[1u8; 100])).expect("append");
+        t.raise_live_bytes(ssd_addr);
+        assert_eq!(t.ram_live_bytes(), 0);
+        assert_eq!(t.meta(ssd).expect("in use").live_bytes, 0);
+        t.lower_live_bytes(ssd_addr);
+        assert_eq!(t.ram_live_bytes(), 0);
+
+        let r = t.alloc_ram(Stream::RamNew, at(1)).expect("ram");
+        let addr = t.append(r, &spec_of_len(&[2u8; 100])).expect("append");
+        let want = encoded_len(1, 100, false);
+        t.raise_live_bytes(addr);
+        assert_eq!(t.meta(r).expect("in use").live_bytes, want);
+        assert_eq!(t.ram_live_bytes(), u64::from(want));
+
+        if let Some(SegImage::Mutable(buf)) = t.meta_mut(r).and_then(|m| m.image.as_mut()) {
+            let off = addr.offset() as usize + HEAD_TOTAL_LEN;
+            buf.as_mut_slice()[off..off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        t.lower_live_bytes(addr);
+        assert_eq!(t.meta(r).expect("in use").live_bytes, 0);
+        assert_eq!(t.ram_live_bytes(), 0);
+
+        t.raise_live_bytes(addr);
+        assert_eq!(t.meta(r).expect("in use").live_bytes, u32::MAX);
+        assert_eq!(t.ram_live_bytes(), u64::from(u32::MAX));
+        t.free_ram(r);
+        assert_eq!(t.ram_live_bytes(), 0);
     }
 }

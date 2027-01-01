@@ -422,7 +422,9 @@ fn cache_ram_exercises_the_shard() {
         cold > 1_000 && expired > 100 && to_hot > 100,
         "{cold} {expired} {to_hot}"
     );
-    assert!(seeds_with_drops >= 8, "{seeds_with_drops} seeds of 24");
+    // Since D-43 the seeds whose live data fits in RAM lose no live record at
+    // all, so fewer seeds drop than did before (5 of 24, formerly over 8).
+    assert!(seeds_with_drops >= 4, "{seeds_with_drops} seeds of 24");
 }
 
 // `run_seed` of a scenario of the real shard runs the real shard: its digest

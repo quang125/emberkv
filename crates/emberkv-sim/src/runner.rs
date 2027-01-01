@@ -1186,6 +1186,7 @@ impl<M: Machine> Runner<M> {
             checker: Checker::new(
                 Model::new(ModelConfig {
                     read_faults: sc.injects_read_faults(),
+                    cache_lossless: sc.cache_is_lossless(),
                 }),
                 sc.check_every,
             )

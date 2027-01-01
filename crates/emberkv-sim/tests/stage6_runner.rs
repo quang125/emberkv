@@ -819,14 +819,15 @@ fn no_older_scenario_has_ckpt_modes() {
 /// T-7.3, which adds five. T-7.4 enables space-triggered checkpoints in the
 /// 24-segment store of `durable-basic` seed 1. T-7.7 (D-38) writes every superblock twice,
 /// which changes the run of every seed of a store with a file. BUG-5 changes seed 1 of
-/// `durable-basic`, the store that sweeps (see `stage4_runner.rs`).
+/// `durable-basic`, the store that sweeps (see `stage4_runner.rs`). D-43 changes seeds 0
+/// and 2 of `cache-ram`, a RAM-only store.
 const GOLDEN: [(&str, u64, u32); 21] = [
     ("toy", 0, 0xdbab_b10c),
     ("toy", 1, 0x928d_8397),
     ("toy", 2, 0xad3f_9053),
-    ("cache-ram", 0, 0x4172_1797),
+    ("cache-ram", 0, 0x6592_4f65),
     ("cache-ram", 1, 0x2a61_260c),
-    ("cache-ram", 2, 0x2097_04ff),
+    ("cache-ram", 2, 0x2e64_1e1c),
     ("durable-basic", 0, 0x71a0_4f66),
     ("durable-basic", 1, 0x654a_7a12),
     ("durable-basic", 2, 0x4b24_c35c),

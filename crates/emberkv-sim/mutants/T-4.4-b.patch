@@ -2,19 +2,19 @@
 # seeds: 1000
 # expect: INV-2, INV-3, INV-5
 diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
-index 22fe226..02a3074 100644
+index 0489fc1..e8789ee 100644
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -21,7 +21,7 @@ use crate::index::{IndexFull, Probe};
+@@ -22,7 +22,7 @@ use crate::index::{IndexFull, Probe};
  use crate::io::IoPurpose;
- use crate::ram::{OwnedRec, HOT_ENTRY_FREQ, HOT_ENTRY_NEW_FREQ};
+ use crate::ram::{OwnedRec, Urgent, HOT_ENTRY_FREQ, HOT_ENTRY_NEW_FREQ};
  use crate::record::{encoded_len, RecordRef, RecordSpec};
 -use crate::segtab::{cold_range, decode_cold, SegState, SegTab};
 +use crate::segtab::{cold_range, decode_cold, decode_cold_with, SegState, SegTab};
  use crate::shard::Shard;
  use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Slot, Stream, Time};
  
-@@ -696,9 +696,9 @@ impl Shard {
+@@ -724,7 +724,7 @@ impl Shard {
          if buf.len() != cold_range(addr, span).1 as usize {
              return ColdRead::Invalid;
          }
@@ -23,13 +23,11 @@ index 22fe226..02a3074 100644
              Err(_) => ColdRead::Invalid,
              // No slot points at a delete record, and SSD segments hold no hot copies.
              Ok(rec) if rec.tombstone || rec.home.is_some() => ColdRead::Invalid,
-             Ok(rec) if rec.class == class && rec.key == key => ColdRead::Match(rec),
-             Ok(_) => ColdRead::Other,
 diff --git a/crates/emberkv-core/src/record.rs b/crates/emberkv-core/src/record.rs
-index b288a57..f9cc77d 100644
+index 508683c..38fe23f 100644
 --- a/crates/emberkv-core/src/record.rs
 +++ b/crates/emberkv-core/src/record.rs
-@@ -253,6 +253,16 @@ pub fn decode<'a>(
+@@ -259,6 +259,16 @@ pub fn decode<'a>(
      buf: &'a [u8],
      max_len: u32,
      crc: &RecordCrc,
@@ -46,7 +44,7 @@ index b288a57..f9cc77d 100644
  ) -> Result<RecordRef<'a>, RecordError> {
      let Some(hdr) = buf.first_chunk::<REC_MIN_USIZE>() else {
          return Err(RecordError::TooShort);
-@@ -281,7 +291,7 @@ pub fn decode<'a>(
+@@ -287,7 +297,7 @@ pub fn decode<'a>(
      {
          return Err(RecordError::BadLimits);
      }
@@ -56,19 +54,19 @@ index b288a57..f9cc77d 100644
      }
      let home = if hot {
 diff --git a/crates/emberkv-core/src/segtab.rs b/crates/emberkv-core/src/segtab.rs
-index ee79669..73245ac 100644
+index 0b2974d..3a1adeb 100644
 --- a/crates/emberkv-core/src/segtab.rs
 +++ b/crates/emberkv-core/src/segtab.rs
-@@ -13,7 +13,7 @@ use crate::consts::{
+@@ -14,7 +14,7 @@ use crate::consts::{
      SEG_HDR, SEG_ID_BITS, SEG_SIZE,
  };
  use crate::record::{
--    decode, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordError,
-+    decode, decode_with, decode_seg_header, encode, encode_seg_header, encoded_len, RecordCrc, RecordError,
-     RecordRef, RecordSpec, SegHeader,
+-    decode, decode_seg_header, encode, encode_seg_header, encoded_len, record_len, RecordCrc,
++    decode, decode_with, decode_seg_header, encode, encode_seg_header, encoded_len, record_len, RecordCrc,
+     RecordError, RecordRef, RecordSpec, SegHeader,
  };
  use crate::types::{Addr, Lsn, SegId, Stream, Time};
-@@ -58,12 +58,22 @@ pub(crate) fn decode_cold<'a>(
+@@ -89,12 +89,22 @@ pub(crate) fn decode_cold<'a>(
      buf: &'a [u8],
      addr: Addr,
      crc: &RecordCrc,
