@@ -538,7 +538,7 @@ fn hunt_net_seeded_adversarial_clients_with_healthy_canary_ram_only() {
                     c.send_raw(&stream[pos..pos + step]).expect("split write");
                     pos += step;
                 }
-                // Answers may come out of request order (protocol.md section 4).
+                // Answers may come out of request order (protocol.md section 5).
                 let mut got: Vec<_> = expect
                     .iter()
                     .map(|_| {
