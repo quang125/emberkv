@@ -43,6 +43,10 @@ use emberkv_server::StoreArgs;
 mod test_lock;
 use test_lock::assert_lock_released;
 
+#[path = "support/ports.rs"]
+mod test_ports;
+use test_ports::bind_consecutive;
+
 const SERVER: &str = env!("CARGO_BIN_EXE_emberkv-server");
 const TARGET_TMP: &str = env!("CARGO_TARGET_TMPDIR");
 
@@ -98,35 +102,23 @@ fn free_port_range(n: u16) -> u16 {
 }
 
 fn free_port_range_locked(used: &mut Vec<std::ops::Range<u16>>, n: u16) -> u16 {
-    assert!(n >= 1);
+    reserve_port_range_locked(used, n).1
+}
+
+fn reserve_port_range_locked(
+    used: &mut Vec<std::ops::Range<u16>>,
+    n: u16,
+) -> (Vec<TcpListener>, u16) {
     for _ in 0..500 {
-        let Ok(first) = TcpListener::bind("127.0.0.1:0") else {
-            continue;
-        };
-        let base = first.local_addr().expect("addr").port();
+        let (listeners, base) = bind_consecutive(n);
         let Some(end) = base.checked_add(n) else {
             continue;
         };
         if used.iter().any(|r| base < r.end && r.start < end) {
             continue;
         }
-        let mut listeners = Vec::with_capacity(usize::from(n));
-        listeners.push(first);
-        let mut ok = true;
-        for port in (base + 1)..end {
-            match TcpListener::bind(("127.0.0.1", port)) {
-                Ok(l) => listeners.push(l),
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            drop(listeners);
-            used.push(base..end);
-            return base;
-        }
+        used.push(base..end);
+        return (listeners, base);
     }
     panic!("cannot find {n} consecutive free ports");
 }
@@ -2333,8 +2325,9 @@ fn run_rejects_port_overflow_and_busy_shard_port_before_starting_shards() {
     assert_eq!(out.code, Some(1), "{}", out.stderr);
     assert!(out.stderr.contains("--port"), "{}", out.stderr);
 
-    let base = free_port_range(4);
-    let busy = TcpListener::bind(("127.0.0.1", base + 2)).expect("hold shard 2 port");
+    let (mut listeners, base) = reserve_port_range_locked(&mut spawn_lock(), 4);
+    let busy = listeners.swap_remove(2);
+    drop(listeners);
     let out = run_to_end(&[
         "run",
         "--dir",
@@ -2911,11 +2904,12 @@ fn sigterm_during_port_wait_exits_zero_without_booting_or_mutating_superblocks()
     let sb0_before = read_superblock_bytes(dir.path(), 0);
     let sb1_before = read_superblock_bytes(dir.path(), 1);
 
-    let base = free_port_range(2);
+    let (listeners, base) = reserve_port_range_locked(&mut spawn_lock(), 2);
     // Hold shard 1's port; leave shard 0's port free so observing `base` become
     // busy proves the server installed its signal handler, opened all shards,
     // bound `base`, and is now retrying `base + 1`.
-    let busy_port1 = TcpListener::bind(("127.0.0.1", base + 1)).expect("hold port+1");
+    let [free_port0, busy_port1] = listeners.try_into().expect("two listeners");
+    drop(free_port0);
 
     let ram = store_args(dir.path(), 2 * RAM_SEGS_MIN_SSD)
         .ram_gb

@@ -17,6 +17,10 @@ use emberkv_proto::{
     RequestFrame, ResponseFrame, PROTO_VER,
 };
 
+#[path = "../../emberkv-server/tests/support/ports.rs"]
+mod test_ports;
+use test_ports::bind_consecutive;
+
 /// Deterministic SplitMix64 generator for reproducible random keys.
 struct Rng(u64);
 
@@ -28,31 +32,6 @@ impl Rng {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     }
-}
-
-fn bind_consecutive(count: u16) -> (Vec<TcpListener>, u16) {
-    for _ in 0..200 {
-        let first = TcpListener::bind("127.0.0.1:0").expect("bind base");
-        let base = first.local_addr().expect("addr").port();
-        if base.checked_add(count - 1).is_none() {
-            continue;
-        }
-        let mut listeners = vec![first];
-        let mut ok = true;
-        for i in 1..count {
-            match TcpListener::bind(("127.0.0.1", base + i)) {
-                Ok(l) => listeners.push(l),
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            return (listeners, base);
-        }
-    }
-    panic!("could not bind {count} consecutive loopback ports");
 }
 
 #[derive(Clone)]

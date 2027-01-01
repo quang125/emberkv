@@ -757,8 +757,13 @@ fn bind_until(
 mod test_lock;
 
 #[cfg(test)]
+#[path = "../tests/support/ports.rs"]
+mod test_ports;
+
+#[cfg(test)]
 mod tests {
     use super::test_lock::assert_lock_released;
+    use super::test_ports::bind_consecutive;
     use super::*;
     use emberkv_core::consts::SB_SIZE;
     use emberkv_core::superblock::decode_superblock;
@@ -1562,6 +1567,7 @@ mod tests {
             .args([
                 "--exact",
                 "store::tests::fatal_in_one_shard_ends_process_without_graceful_shutdown",
+                "--nocapture",
             ])
             .env(ENV_DIR, &tmp.0)
             .stdin(Stdio::null())
@@ -1645,36 +1651,6 @@ mod tests {
         assert!(status.success(), "kill -TERM {pid} failed");
     }
 
-    /// Finds `n` consecutive free ports on `127.0.0.1`.
-    fn free_port_range(n: u16) -> u16 {
-        for _ in 0..500 {
-            let Ok(first) = TcpListener::bind("127.0.0.1:0") else {
-                continue;
-            };
-            let base = first.local_addr().expect("addr").port();
-            let Some(end) = base.checked_add(n) else {
-                continue;
-            };
-            let mut listeners = Vec::with_capacity(usize::from(n));
-            listeners.push(first);
-            let mut ok = true;
-            for port in (base + 1)..end {
-                match TcpListener::bind(("127.0.0.1", port)) {
-                    Ok(l) => listeners.push(l),
-                    Err(_) => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if ok {
-                drop(listeners);
-                return base;
-            }
-        }
-        panic!("cannot find {n} consecutive free ports");
-    }
-
     /// Writes `marker` atomically via rename so a polling parent never sees a
     /// half-written file.
     fn write_marker(dir: &Path, name: &str) {
@@ -1692,17 +1668,31 @@ mod tests {
         mut cond: impl FnMut() -> bool,
     ) {
         let deadline = Instant::now() + Duration::from_secs(20);
-        while !cond() {
+        let (failure, status) = loop {
             if let Some(status) = child.try_wait().expect("try_wait") {
-                let mut err = String::new();
-                if let Some(mut s) = child.stderr.take() {
-                    let _ = s.read_to_string(&mut err);
-                }
-                panic!("subprocess exited early with {status} while waiting for {what}: {err}");
+                break ("subprocess exited early while waiting for", status);
             }
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            if cond() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                break (
+                    "timed out waiting for",
+                    child.wait().expect("wait after timeout"),
+                );
+            }
             thread::sleep(Duration::from_millis(5));
+        };
+        let mut stderr = Vec::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            pipe.read_to_end(&mut stderr)
+                .expect("read subprocess stderr");
         }
+        panic!(
+            "{failure} {what} ({status}): {}",
+            String::from_utf8_lossy(&stderr)
+        );
     }
 
     /// Reads the active superblock of `shard_id` in `dir`.
@@ -1730,23 +1720,21 @@ mod tests {
         port_base: u16,
         nshards: u16,
     ) -> emberkv_client::Client {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Ok(mut client) = emberkv_client::Client::connect("127.0.0.1", port_base) {
-                if (0..nshards).all(|id| client.stats(id).is_ok()) {
-                    return client;
+        let mut ready = None;
+        wait_while_alive(
+            child,
+            "all shards to accept connections and answer STATS",
+            || {
+                if let Ok(mut client) = emberkv_client::Client::connect("127.0.0.1", port_base) {
+                    if (0..nshards).all(|id| client.stats(id).is_ok()) {
+                        ready = Some(client);
+                        return true;
+                    }
                 }
-            }
-            if let Some(status) = child.try_wait().expect("try_wait") {
-                let mut err = String::new();
-                if let Some(mut s) = child.stderr.take() {
-                    let _ = s.read_to_string(&mut err);
-                }
-                panic!("subprocess exited early with {status} while connecting: {err}");
-            }
-            assert!(Instant::now() < deadline, "shards never became ready");
-            thread::sleep(Duration::from_millis(10));
-        }
+                false
+            },
+        );
+        ready.expect("ready client")
     }
 
     // T-8.4 acceptance 1: one SIGTERM delivers Event::Shutdown to every shard,
@@ -1845,6 +1833,7 @@ mod tests {
             .args([
                 "--exact",
                 "store::tests::sigterm_delivers_shutdown_to_every_shard_and_exits_zero_after_last_stopped",
+                "--nocapture",
             ])
             .env(ENV_DIR, &tmp.0)
             .stdin(Stdio::null())
@@ -1918,14 +1907,10 @@ mod tests {
 
         if let Ok(mode) = std::env::var(ENV_MODE) {
             let dir = PathBuf::from(std::env::var(ENV_DIR).expect("dir env"));
-            let port: u16 = std::env::var(ENV_PORT)
-                .expect("port env")
-                .parse()
-                .expect("port");
             let store_dir = dir.join("store");
-            let args = StoreArgs {
+            let mut args = StoreArgs {
                 dir: store_dir,
-                port,
+                port: 0,
                 ram_gb: f64::from(4 * RAM_SEGS_MIN_SSD) / 1024.0,
                 pin: false,
                 allow_buffered: true,
@@ -1936,22 +1921,30 @@ mod tests {
             };
 
             if mode == "reopen" {
+                args.port = std::env::var(ENV_PORT)
+                    .expect("port env")
+                    .parse()
+                    .expect("port");
                 std::process::exit(run_store(&args));
             }
 
             assert_eq!(mode, "split");
             let stop = sys::stop_flag().expect("stop_flag");
             let shards = open_store(&args).expect("open_store");
-            let mut jobs = Vec::with_capacity(shards.len());
-            for (i, shard) in shards.into_iter().enumerate() {
-                let listener = TcpListener::bind(("127.0.0.1", port + i as u16)).expect("bind");
-                jobs.push(ShardJob {
+            let (listeners, base) = bind_consecutive(shards.len().try_into().expect("shard count"));
+            let jobs = shards
+                .into_iter()
+                .zip(listeners)
+                .map(|(shard, listener)| ShardJob {
                     shard,
                     listener,
                     core: None,
                     wall_scale: 1,
-                });
-            }
+                })
+                .collect();
+            let port_tmp = dir.join("port.tmp");
+            fs::write(&port_tmp, base.to_string()).expect("write port");
+            fs::rename(&port_tmp, dir.join("port.txt")).expect("publish port");
 
             struct HalfStuckShutdown {
                 shard: Shard,
@@ -2042,22 +2035,27 @@ mod tests {
         };
         format_store_with(&fmt_args, &source, NOW).expect("format 4 shards");
 
-        let port_base = free_port_range(4);
         let exe = std::env::current_exe().expect("current_exe");
         let mut child = Command::new(&exe)
             .args([
                 "--exact",
                 "store::tests::second_sigterm_exits_nonzero_and_reopen_splits_warm_and_recovery",
+                "--nocapture",
             ])
             .env(ENV_MODE, "split")
             .env(ENV_DIR, &tmp.0)
-            .env(ENV_PORT, port_base.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn split subprocess");
 
+        let port_path = tmp.0.join("port.txt");
+        wait_while_alive(&mut child, "split child's port", || port_path.exists());
+        let port_base = fs::read_to_string(port_path)
+            .expect("read port")
+            .parse()
+            .expect("port");
         let mut client = connect_all_ready(&mut child, port_base, 4);
 
         // Write durable keys across all 4 shards.
@@ -2190,28 +2188,31 @@ mod tests {
         // Second SIGTERM: must exit immediately with a non-zero exit code.
         send_sigterm(child.id());
         let deadline = Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("try_wait") {
-                break status;
+        while child.try_wait().expect("try_wait").is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let output = child.wait_with_output().expect("wait after timeout");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                panic!("second SIGTERM did not terminate the process: {stderr}");
             }
-            assert!(
-                Instant::now() < deadline,
-                "second SIGTERM did not terminate the process"
-            );
             thread::sleep(Duration::from_millis(5));
-        };
-        assert!(
-            status.code().is_some_and(|c| c != 0),
-            "expected non-zero exit code after second SIGTERM, got {status:?}"
+        }
+        let output = child.wait_with_output().expect("wait after second SIGTERM");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(143),
+            "expected exit code 143 after second SIGTERM: {stderr}"
         );
 
         // Reopen with unmodified run_store and check warm vs recovery paths
         // using STATS and observable data (not timing).
-        let reopen_port = free_port_range(4);
+        let (_, reopen_port) = bind_consecutive(4);
         let mut reopened = Command::new(&exe)
             .args([
                 "--exact",
                 "store::tests::second_sigterm_exits_nonzero_and_reopen_splits_warm_and_recovery",
+                "--nocapture",
             ])
             .env(ENV_MODE, "reopen")
             .env(ENV_DIR, &tmp.0)
@@ -2501,7 +2502,7 @@ mod tests {
         // 2) serve_shards checks the stop flag right before spawning any shard.
         let args = StoreArgs {
             dir: store_dir.clone(),
-            port: free_port_range(2),
+            port: bind_consecutive(2).1,
             ram_gb: f64::from(2 * RAM_SEGS_MIN_SSD) / 1024.0,
             pin: false,
             allow_buffered: true,
