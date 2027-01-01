@@ -722,6 +722,8 @@ login_path=/srv/a/output
 remote=it@relay
 {"username": "a", "owner": "it"}
 sudo_invoker=fixture_sudo_login
+cmd=scripts/bench.sh h1 emberkv-bench
+login=bench@relay uid=1000(bench) user=bench
 command --password 'secret flag value'
 -----BEGIN PRIVATE KEY-----
 secret-key-body
@@ -795,6 +797,12 @@ assert_contains "pack: preserves ordinary uses of short logins" "ran on a virtua
 assert_contains "pack: redacts short login in a path" "login_path=/srv/<REDACTED_USER>/output" "$pii_clean"
 assert_contains "pack: redacts short login in user@host" "remote=<REDACTED_USER>@relay" "$pii_clean"
 assert_contains "pack: redacts short logins in JSON name fields" '{"username": "<REDACTED_USER>", "owner": "<REDACTED_USER>"}' "$pii_clean"
+bench_arch="$TMP/run_env/packed-bench.tar.gz"
+USER=bench LOGNAME=bench "$CLOUD_SCRIPT" pack --out "$TMP/run_env/out" \
+    --archive "$bench_arch" --format gz >/dev/null
+bench_clean="$(tar -xzOf "$bench_arch" --wildcards '*steps/h1.log')"
+assert_contains "pack: a login that is a project word leaves script names alone" "cmd=scripts/bench.sh h1 emberkv-bench" "$bench_clean"
+assert_contains "pack: redacts a project-word login where it names a person" "login=<REDACTED_USER>@relay uid=1000(<REDACTED_USER>) user=<REDACTED_USER>" "$bench_clean"
 assert_not_contains "pack: redacts invoking user recorded by sudo" "fixture_sudo_login" "$pii_clean"
 
 # Verify tar headers do not leak local username (numeric 0/0 ownership).

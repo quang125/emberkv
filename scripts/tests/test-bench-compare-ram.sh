@@ -234,5 +234,21 @@ FAKE_FILLED=99 "$SCRIPT" run --out "$TMP/short" "${COMMON[@]}" "${SMALL[@]}" \
     --runs 1 --systems valkey >"$TMP/short.log" 2>&1 || true
 check "an incomplete load fails the run" grep -q 'FAILED: incomplete load' "$TMP/short.log"
 
+# Rehearsal: a machine with 2 cores runs, every output is marked, and neither
+# "table" nor a later real run takes it as a result.
+SMALL_HOST=(env FAKE_CORES=2 LSCPU="$BIN/lscpu" CPUS_ALLOWED=0-3 "$SCRIPT")
+"${SMALL_HOST[@]}" plan --keys 100 --memory-mb 16 --rehearsal >"$TMP/reh.plan" 2>&1
+check "rehearsal plans on a small machine" grep -qx '# rehearsal=1: not a result' "$TMP/reh.plan"
+"$SCRIPT" run --out "$TMP/reh" "${COMMON[@]}" "${SMALL[@]}" --runs 1 --systems redis --rehearsal \
+    >"$TMP/reh.log" 2>&1
+check "rehearsal marks the parameters" grep -qx 'rehearsal=1' "$TMP/reh/params.txt"
+check "rehearsal marks every report" \
+    test -z "$(find "$TMP/reh/runs" -name report.txt -exec grep -L '^rehearsal=1$' {} +)"
+rc=0
+"$SCRIPT" table --out "$TMP/reh" >"$TMP/reh.md" 2>&1 || rc=$?
+check "table refuses a rehearsal" test "$rc" -ne 0
+"$SCRIPT" table --out "$TMP/reh" --rehearsal >"$TMP/reh.md"
+check "table --rehearsal marks the rows" grep -q '| rehearsal=1 ok (1 runs) |' "$TMP/reh.md"
+
 echo "passed=$PASS_COUNT failed=$FAIL_COUNT"
 ((FAIL_COUNT == 0))

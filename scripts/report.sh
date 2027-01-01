@@ -446,6 +446,7 @@ class Result:
     evidence: Evidence
     values: list = field(default_factory=list)
     issues: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
     decision: object = None
     comparison: object = None
     runs: int = 0
@@ -475,8 +476,9 @@ class Result:
             bounds = tag_vm(bounds, True)
             point = tag_vm(point, True)
             verdict = f"{verdict} (VM)"
+        detail = ". ".join(self.issues) if self.issues else ("; ".join(self.notes) or "Complete")
         return (key, threshold_text, mid, bounds, self.runs, point, verdict,
-                ". ".join(self.issues) or "Complete", self.evidence.sources())
+                detail, self.evidence.sources())
 
 
 def read_legacy(root, expected, hypothesis):
@@ -707,6 +709,7 @@ class Comparison:
     report_params: dict = None
     reports: list = field(default_factory=list)
     mount: tuple = None
+    preparation: str = None
 
     def row(self, name, is_vm=False):
         result = self.result
@@ -875,8 +878,10 @@ def read_comparison(root, expected, name):
                 and summary["name"] == name,
                 "unsupported summary schema or name differs from directory")
         require(summary["status"] == "ok", f"producer status {summary['status']}: {summary['error']}")
-        require(summary["preparation"] in ("blkdiscard", "mkfs", "both"),
-                "producer omitted drive preparation")
+        prep = summary["preparation"]
+        allowed_preps = ("blkdiscard", "mkfs", "both", "none") if name in H5_NAMES else ("blkdiscard", "mkfs", "both")
+        require(prep in allowed_preps, "producer omitted drive preparation")
+        comparison.preparation = prep
         require(summary["cgroup_mode"] in ("dir", "systemd"), "unknown cgroup mode")
         comparison.memory = metric(summary, "mem_limit_bytes", True, True)
         expected_runs = metric(summary, "runs_requested", True, True)
@@ -1011,6 +1016,7 @@ def read_h5(root, comparisons, is_vm=False):
     run_counts = set()
     campaign_sizes = set()
     campaign_mounts = set()
+    campaign_preps = set()
     for workload in "ABC":
         ember, rocks = (comparisons[f"{system}-h5-ycsb-{workload.lower()}"]
                         for system in ("emberkv", "rocksdb"))
@@ -1023,6 +1029,9 @@ def read_h5(root, comparisons, is_vm=False):
             try:
                 require(ember.result.runs == rocks.result.runs, "unpaired run counts")
                 require(ember.memory == rocks.memory, "RAM limits differ")
+                require(ember.preparation == rocks.preparation,
+                        "drive preparation differs within H5 workload")
+                campaign_preps.add(ember.preparation)
                 require(ember.mount is not None and ember.mount == rocks.mount,
                         "filesystem or mount options differ within H5 workload")
                 campaign_mounts.add(ember.mount)
@@ -1113,17 +1122,23 @@ def read_h5(root, comparisons, is_vm=False):
         else:
             ratio_cell = tag_vm(render_number(w_ratio), is_vm)
             range_cell = tag_vm(f"{render_number(w_min)} .. {render_number(w_max)}", is_vm)
+        note = ("drive not wiped; same mounted file system for both"
+                if not reasons and ember.preparation == "none" else "Complete")
         rows.append((workload, count, ratio_cell, range_cell,
-                     ". ".join(reasons) or "Complete", sources.sources()))
+                     ". ".join(reasons) or note, sources.sources()))
     result.runs = min(row[1] for row in rows)
     if not result.issues:
         if len(campaign_sizes) != 1:
             result.issues.append("RAM limit or dataset size differs across workloads")
         elif len(campaign_mounts) != 1:
             result.issues.append("filesystem or mount options differ across workloads")
+        elif len(campaign_preps) != 1:
+            result.issues.append("drive preparation differs across workloads")
         elif len(run_counts) != 1:
             result.issues.append("run counts differ across workloads")
         else:
+            if campaign_preps == {"none"}:
+                result.notes.append("drive not wiped; same mounted file system for both")
             result.comparison = prod(item[0] for item in ratios)
             result.decision = cube_root(result.comparison)
             lo = cube_root(prod(item[1] for item in ratios))
@@ -1219,8 +1234,8 @@ def build(raw, limits):
             losses.append(description)
         elif verdict.startswith("INCONCLUSIVE"):
             reasons.append(f"{key} is {verdict} ({ascii_cell(detail)}).")
-    for workload, _, value, _, status, _ in workload_rows:
-        if status == "Complete" and workload_ratios[workload] < 1:
+    for workload, _, value, _, _status, _ in workload_rows:
+        if workload in workload_ratios and workload_ratios[workload] < 1:
             losses.append(f"RocksDB was faster on workload {workload}{vm_suffix}. "
                           f"The emberkv-to-RocksDB ratio of medians was {value}.")
     for left, right in COMPARISON_PAIRS:
@@ -1374,6 +1389,10 @@ def check(report, generated, raw):
 def main():
     design, operation, *args = sys.argv[1:]
     raw = Path(args[-1]).resolve()
+    rehearsed = next((p for p in raw.rglob("params.txt")
+                      if "rehearsal=1" in p.read_text(errors="replace").splitlines()), None)
+    if rehearsed is not None:
+        sys.exit(f"report: {rehearsed} is marked rehearsal=1: not a result")
     try:
         if operation == "check":
             report = Path(args[0]).read_text(encoding="utf-8")

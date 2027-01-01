@@ -705,7 +705,7 @@ build_plan() {
     STEP_MODE[s9-emberkv-h5]="wait"
     STEP_EST_H[s9-emberkv-h5]="3.00"
     STEP_REASON[s9-emberkv-h5]="Stage 9 emberkv H5 (YCSB A/B/C, 10x RAM durable) requires clean-drive wipes via scripts/bench-run.sh; marked waiting so cloud-run never wipes a drive."
-    STEP_CMD[s9-emberkv-h5]="HUMAN_ACTION (requires root + drive wipe; see docs/bench/rocksdb.md): for w in a b c; do signature=(); [[ \"\$w\" == a ]] || signature=(--erase-signature ext4); sudo $q_scripts/bench-run.sh --execute --name emberkv-h5-ycsb-\$w --drive $q_drive --mem-limit $MEM_LIMIT --runs $PROTOCOL_RUNS --wipe $q_drive --i-know-this-erases $q_drive \"\${signature[@]}\" --prepare-mode both --fs ext4 --mount-opts noatime --mount-point $q_mnt --out-dir $q_out/stage9/raw/emberkv-h5-ycsb-\$w --load-cmd '<see docs/bench/rocksdb.md>' --warmup-cmd '<see docs/bench/rocksdb.md>' --measure-cmd '<see docs/bench/rocksdb.md>' || break; done"
+    STEP_CMD[s9-emberkv-h5]="HUMAN_ACTION (requires root + drive wipe; see docs/bench/rocksdb.md 'Run with drive wipe (bench-run.sh)'): for w in a b c; do signature=(); [[ \"\$w\" == a ]] || signature=(--erase-signature ext4); sudo $q_scripts/bench-run.sh --execute --name emberkv-h5-ycsb-\$w --drive $q_drive --mem-limit $MEM_LIMIT --runs $PROTOCOL_RUNS --wipe $q_drive --i-know-this-erases $q_drive \"\${signature[@]}\" --prepare-mode both --fs ext4 --mount-opts noatime --mount-point $q_mnt --out-dir $q_out/stage9/raw/emberkv-h5-ycsb-\$w --load-cmd '<see docs/bench/rocksdb.md: Run with drive wipe>' --warmup-cmd 'echo ops_per_s=1' --measure-cmd '<see docs/bench/rocksdb.md: Run with drive wipe>' || break; done"
     STEP_NOTE[s9-emberkv-h5]="needs human drive wipe"
 
     # 10. s9-emberkv-suite (needs human drive wipe via bench-run.sh)
@@ -1851,6 +1851,14 @@ COMMON_SAFE_WORDS = {
     "put", "raw", "run", "set", "ssd", "tmp", "var", "root", "user",
 }
 
+# A login that is also a word of this project (the cloud image's "bench") is only
+# redacted where it names a person: a bare replacement turns "bench.sh" and
+# "emberkv-bench" in the evidence into something else. Home paths are covered by
+# RE_HOME_PATH.
+PROJECT_WORDS = {
+    "bench", "soak", "cloud", "test", "report", "client", "server", "data", "work", "emberkv",
+}
+
 RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 RE_GCP_HOST = re.compile(
     r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:c\.[a-z][a-z0-9-]{4,29}\.internal|compute\.internal|google\.internal|googleusercontent\.com)\b"
@@ -1937,7 +1945,12 @@ def sanitize_text(text):
         if not u or u.lower() in COMMON_SAFE_WORDS:
             continue
         name = re.escape(u)
-        if len(u) >= 3:
+        if u.lower() in PROJECT_WORDS:
+            text = re.sub(r"(?<![\w.+@-])" + name + r"(?=@[A-Za-z0-9<])", "<REDACTED_USER>", text)
+            text = re.sub("(" + RE_NAME_FIELD + ")" + name + r"""(?=$|[\s'",;}])""",
+                          r"\1<REDACTED_USER>", text, flags=re.M)
+            text = re.sub(r"(\b[ug]id=\d+\()" + name + r"(?=\))", r"\1<REDACTED_USER>", text)
+        elif len(u) >= 3:
             text = re.sub(r"(?<![A-Za-z0-9_-])" + name + r"(?![A-Za-z0-9_-])", "<REDACTED_USER>", text)
         else:
             text = re.sub(r"((?<!/)/)" + name + r"""(?=$|[/\s'"\x60,;:)])""",

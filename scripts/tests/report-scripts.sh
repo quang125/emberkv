@@ -1102,17 +1102,48 @@ build
 contains "Bare metal: null frequency_governor still rejected" "missing or invalid machine metadata cpu.frequency_governor"
 reject "Bare metal: report check exits nonzero when frequency_governor is null" "$OUT" "campaign environment rejected"
 
+# H5 with preparation: "none" on both systems of every pair is accepted with a limitation note;
+# mismatched preparation is rejected, and non-H5 comparisons still require drive preparation.
+reset_raw
+for path in "$RAW"/*-h5-ycsb-*/summary.json; do
+    sed -i 's/"preparation": "both"/"preparation": "none"/' "$path"
+done
+build
+contains "H5 preparation=none accepted with limitation next to verdict" \
+    "| H5 | >= 3 times | 3 | 3 .. 3 | 3 | 3 | MET | drive not wiped; same mounted file system for both |"
+contains "H5 workload row records mounted-fs limitation" \
+    "| A | 3 | 2 | 2 .. 2 | drive not wiped; same mounted file system for both |"
+"$REPORT" check "$OUT" "$RAW"
+echo "PASS: H5 preparation=none passes report check"
+
+set_h5_runs A 90,95,115 100,90,110
+build
+contains "H5 preparation=none still reports RocksDB win in losses" "RocksDB was faster on workload A."
+
+reset_raw
+sed -i 's/"preparation": "both"/"preparation": "none"/' "$RAW/emberkv-h5-ycsb-a/summary.json"
+build
+contains "H5 mismatched preparation within workload rejected" "drive preparation differs within H5 workload"
+
+reset_raw
+sed -i 's/"preparation": "both"/"preparation": "none"/' \
+    "$RAW/emberkv-h5-ycsb-a/summary.json" "$RAW/rocksdb-h5-ycsb-a/summary.json"
+build
+contains "H5 mismatched preparation across workloads rejected" "drive preparation differs across workloads"
+
 # --- T-9.10 regressions (F3, F5) ---
 
 # F3: trace summary without speed= is refused (no default to 60); speed=120 with
 # behind_s=60.0 exceeds 5% lag and is rejected, whereas speed=60 passes.
+reset_raw
 reset_raw
 python3 - "$RAW" <<'PY'
 import json, sys
 from pathlib import Path
 raw = Path(sys.argv[1])
 env = json.loads((raw / "env.json").read_text())
-d = raw / "emberkv-trace"
+name = "emberkv-trace"
+d = raw / name
 d.mkdir(parents=True, exist_ok=True)
 def stats(v):
     return {"runs": [v]*3, "median": v, "min": v, "max": v, "range": 0}
@@ -1164,5 +1195,42 @@ reset_raw
 sed -i 's/^ops=1000$/ops=1020/; s/^ops_per_s=50$/ops_per_s=51/' "$RAW/h6/put-half-run-1.txt"
 build
 contains "F5: H6 open-loop achieved rate at exact 2% boundary passes" "| H6 | <= 2 times | 2 | 2 .. 2 | 3 | 2 | MET |"
+
+reset_raw
+reset_raw
+python3 - "$RAW" <<'PY'
+import json, sys
+from pathlib import Path
+raw = Path(sys.argv[1])
+env = json.loads((raw / "env.json").read_text())
+name = "emberkv-trace"
+d = raw / name
+d.mkdir(parents=True, exist_ok=True)
+def stats(v):
+    return {"runs": [v]*3, "median": v, "min": v, "max": v, "range": 0}
+(d / "summary.json").write_text(json.dumps({
+    "schema_version": 1, "name": name, "status": "ok", "error": None, "preparation": "none",
+    "drive": "nvme0n1", "cgroup_mode": "dir", "mem_limit_bytes": 2147483648, "runs_requested": 3,
+    "stable_window_count": 3, "warmup_windows": [3, 3, 3],
+    "ops_per_s": stats(100), "bytes_written": stats(512),
+}))
+for i in range(1, 4):
+    (d / f"run-{i}-env.json").write_text(json.dumps(env))
+    (d / f"run-{i}-metrics").write_text("3 100 512\n")
+    (d / f"run-{i}-measure.log").write_text("ops_per_s=100\n")
+    (d / f"run-{i}-trace-summary.txt").write_text(
+        "total=100\nsent=100\nskipped=0\nskipped_pct=0.00\nerr_full=0\nreplayed_s=86400\nbehind_s=0\n")
+PY
+build
+contains "Non-H5 preparation=none still rejected" "producer omitted drive preparation"
+
+# A rehearsal campaign is never a result.
+reset_raw
+printf 'KEYS=1\nrehearsal=1\n' >"$RAW/params.txt"
+if "$REPORT" build "$RAW" >"$OUT" 2>&1; then
+    echo "FAIL: report accepted a rehearsal" >&2
+    exit 1
+fi
+contains "report refuses a rehearsal=1 campaign" "not a result"
 
 echo "REPORT SCRIPT TESTS OK"

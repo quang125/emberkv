@@ -76,3 +76,40 @@ Second start 14:16 on `1de7400`, running.
 
 The download server of the Twitter traces (`ftp.pdl.cmu.edu`) did not answer from the VM
 (14:00 to 14:10) nor from another network. To be tried again.
+
+## Rehearsal (2027-01-02, T-9.11)
+
+Every heavy script was run once at its smallest size on bench-1, to find script faults
+before the expensive runs. **None of these numbers is a result.** Server binary: the branch
+`task/BUG-7-backpressure` (`270faaa`) for `bench.sh h4` and the smoke run; `main` code for
+the others. Another job ran on the machine at the same time.
+
+| Script | Command (smallest form) | Result | Duration | Fault found | Fix commit | Estimated at full size |
+|---|---|---|---|---|---|---|
+| `cloud-run.sh plan` | `plan --cores 4 --ram-gb 31` (laptop, prints only) | OK | 1 s | none | - | - |
+| `cloud-run.sh run` | `run --smoke --bin-dir <BUG-7 server>`: env, h1, cold, h7, h6, h4, h8, h2-h3 (made-up trace), h4-repeat, soak, report | OK, 11 steps done; soak check PASS | 4 min 11 s | none (with `main`'s server, h4 and soak fail on `ERR_FULL`, BUG-7) | - | h1 9 min, cold 6 min, h7 15 min, h6 30 min, h8 1.5 h |
+| `bench.sh h4` | `H4_SHARD_GB=2 H4_RAM_GB=0.5 H4_OVERWRITE_MULT=1` | OK, `COMPLETE`, `full_ssd=0` | 7 min 11 s | none with the BUG-7 server | - | about 1 h a run, 3 h for three (scaled by bytes written; `plan` says 24 h for three) |
+| `bench-h5.sh run` | `--mem-limit 1G --seconds 10` | table built, workload A `INCONCLUSIVE`: 2 of 3 RocksDB runs `warm-up did not stabilize within 100 s`; 16 of 18 runs OK | 36 min 30 s | no script fault; the 100 s warm-up limit is too short here (see below) | - | about 4 h with `--mem-limit 8G` (80 GB of data per load) |
+| `bench-compare-ram.sh` | `run --rehearsal`, 1 value size, 100% GET, pipeline 16, 1 run, then `table --rehearsal` | OK, 12 of 12 | 41 s | no way to try it below 8 physical cores | `2f63e12` | 79 min (252 runs) on the 16-core machine |
+| `report.sh` | `build` and `check` on the smoke raw files (marks removed in a scratch copy) and on the `bench-h5.sh` output | OK, every producer's files are read; all rows `INCONCLUSIVE` for size | 1 s | refused nothing it should accept; a rehearsal directory is now refused | `2f63e12` | - |
+| `soak.sh` | inside the smoke run (60 s mixed, `kill -9`, verify, 20 s durable) | `SOAK CHECK PASS` | 88 s | a run was only judged at its end | `81ff2fb` | 26.5 h |
+| `soak.sh` early stop | smoke sizes with `main`'s server | stopped after 20 s: `early stop: ERR_FULL in the mixed phase: err_full=352` | 31 s | - | `81ff2fb` | - |
+| `cloud-run.sh pack` | `pack` of the smoke directory | OK, 78 files, no host, project, user name, e-mail or non-loopback address | 1 s | the login `bench` was also replaced inside `bench.sh` and `emberkv-bench` | `f84fdc4` | - |
+
+Notes for the full runs:
+
+- `soak.sh` now stops at once on `ERR_FULL`, a server `err_corrupt` or `err_read`, server
+  memory more than 5% over its baseline for 15 samples in a row, less than 1 GiB free disk
+  or a load slice that hangs, beside lost or wrong keys and a dead server. The reason is in
+  the `#FAILED` line of `soak.csv`. `SOAK_ABORT_FULL_SSD=0` leaves `ERR_FULL` to the final
+  check, which only rejects it in the last 12 h of the mixed phase.
+- `bench-h5.sh`: RocksDB's throughput still swung after the load when the 100 s limit ran
+  out. Give `--warmup-max-seconds 1200` (the same limit applies to both systems). This value
+  was not tried here, and the limit in `docs/bench/rocksdb.md` is 100 s.
+- Do not change the checkout while a campaign runs. This rehearsal updated it in the middle
+  of `bench-h5.sh`, and `report.sh` then rejected the rows as `stale or mixed commits`
+  (correctly).
+- The second machine has a 4 h limit: the Redis and Valkey comparison, H1 and H7 take about
+  1.7 h. `bench-h5.sh` (about 4 h more) does not fit in the same session.
+- Not rehearsed: `bench-run.sh` (wipes a drive), a real cache trace for H2 and H3, and
+  anything that needs 16 physical cores.
