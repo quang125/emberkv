@@ -216,6 +216,14 @@ enum BucketId {
     Overflow(u32),
 }
 
+/// Location of a slot inside a bucket chain, valid until any structural change
+/// to that chain (`insert`, `remove`, `remove_where`, `import_page`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlotLoc {
+    id: BucketId,
+    i: usize,
+}
+
 /// Where `find` met a slot: its bucket, its place in the bucket, and the
 /// bucket before it in the chain (`None` for the primary bucket).
 #[derive(Debug, Clone, Copy)]
@@ -309,6 +317,67 @@ impl Index {
         out
     }
 
+    /// Walk every slot matching `p` in traversal order without constructing
+    /// [`Candidates`], stopping immediately when `f` returns `Break`.
+    #[inline]
+    pub(crate) fn for_each_candidate<T>(
+        &self,
+        p: Probe,
+        mut f: impl FnMut(SlotLoc, Slot) -> core::ops::ControlFlow<T>,
+    ) -> core::ops::ControlFlow<T> {
+        let mut cur = Some(BucketId::Primary(bucket_of(p.hm, self.nbuckets)));
+        while let Some(id) = cur {
+            let bk = self.get(id);
+            for (i, &s) in bk.slots.iter().enumerate() {
+                if slot_matches(s, p) {
+                    f(SlotLoc { id, i }, s)?;
+                }
+            }
+            cur = next_id(bk);
+        }
+        core::ops::ControlFlow::Continue(())
+    }
+
+    /// Find the slot of `p` pointing at `addr` in one chain walk without
+    /// constructing [`Candidates`].
+    #[inline]
+    pub(crate) fn find_slot(&self, p: Probe, addr: Addr) -> Option<Slot> {
+        let mut cur = Some(BucketId::Primary(bucket_of(p.hm, self.nbuckets)));
+        while let Some(id) = cur {
+            let bk = self.get(id);
+            for &s in &bk.slots {
+                if slot_matches(s, p) && s.addr() == addr {
+                    return Some(s);
+                }
+            }
+            cur = next_id(bk);
+        }
+        None
+    }
+
+    /// Stage-1 prefetch hint: prefetch the primary bucket for `hm`.
+    #[inline]
+    pub(crate) fn prefetch_primary(&self, hm: u32) {
+        let b = bucket_of(hm, self.nbuckets) as usize;
+        emberkv_buf::prefetch_read(&self.primary[b]);
+    }
+
+    /// Stage-2 prefetch hint: inspect the primary bucket for `p`, prefetch its
+    /// first overflow bucket if any, and call `on_slot` for each matching slot
+    /// in the primary bucket so the caller can prefetch candidate records.
+    #[inline]
+    pub(crate) fn prefetch_candidates(&self, p: Probe, mut on_slot: impl FnMut(Slot)) {
+        let bk = &self.primary[bucket_of(p.hm, self.nbuckets) as usize];
+        if let Some(BucketId::Overflow(o)) = next_id(bk) {
+            emberkv_buf::prefetch_read(self.ovf(o));
+        }
+        for &s in &bk.slots {
+            if slot_matches(s, p) {
+                on_slot(s);
+            }
+        }
+    }
+
     /// Put a slot in the first empty place of the chain, taking an overflow
     /// bucket from the free list, or from a new page, when the chain is full.
     /// `addr` must not be `Addr::NONE`; `span` and `freq` are in `0..=3`.
@@ -319,18 +388,30 @@ impl Index {
     /// Then this returns `Err(IndexFull)` and the index is unchanged, so the
     /// caller can refuse the request instead of the shard panicking.
     pub fn insert(&mut self, p: Probe, addr: Addr, span: u8, freq: u8) -> Result<(), IndexFull> {
+        self.insert_returning_loc(p, addr, span, freq).map(|_| ())
+    }
+
+    /// Like [`Index::insert`], returning the slot's location for an immediate
+    /// follow-up update within the same operation.
+    pub(crate) fn insert_returning_loc(
+        &mut self,
+        p: Probe,
+        addr: Addr,
+        span: u8,
+        freq: u8,
+    ) -> Result<SlotLoc, IndexFull> {
         debug_assert!(!addr.is_none(), "index insert of Addr::NONE");
         let slot = Slot::new(addr, p.tag, p.class, freq, span);
         let mut id = BucketId::Primary(bucket_of(p.hm, self.nbuckets));
         loop {
             let bk = self.get_mut(id);
-            if let Some(cell) = bk.slots.iter_mut().find(|s| s.is_empty()) {
+            if let Some((i, cell)) = bk.slots.iter_mut().enumerate().find(|(_, s)| s.is_empty()) {
                 *cell = slot;
                 self.used += 1;
                 if matches!(id, BucketId::Overflow(_)) {
                     self.ovf_used += 1;
                 }
-                return Ok(());
+                return Ok(SlotLoc { id, i });
             }
             match next_id(bk) {
                 Some(next) => id = next,
@@ -343,7 +424,10 @@ impl Index {
         self.get_mut(id).next = link(o);
         self.used += 1;
         self.ovf_used += 1;
-        Ok(())
+        Ok(SlotLoc {
+            id: BucketId::Overflow(o),
+            i: 0,
+        })
     }
 
     /// Point the slot at `old` to `new` with a new span; tag, group and read
@@ -409,12 +493,44 @@ impl Index {
         true
     }
 
+    /// Repoint a slot at a known location and reset its frequency without
+    /// walking the chain again.
+    #[inline]
+    pub(crate) fn replace_at_with_freq(
+        &mut self,
+        p: Probe,
+        loc: SlotLoc,
+        old: Addr,
+        new: Addr,
+        span: u8,
+        freq: u8,
+    ) -> bool {
+        debug_assert!(!new.is_none(), "index replace with Addr::NONE");
+        let cell = &mut self.get_mut(loc.id).slots[loc.i];
+        if !slot_matches(*cell, p) || cell.addr() != old {
+            return false;
+        }
+        *cell = cell.with_addr(new, span).with_freq(freq);
+        self.note_departed(p.hm, p.tag, p.class, old);
+        true
+    }
+
     /// Add 1 to the read counter of the slot at `addr`, saturating at
     /// `FREQ_MAX`. No effect when there is no such slot.
     pub fn bump_freq(&mut self, p: Probe, addr: Addr) {
         if let Some(Found { id, i, .. }) = self.find(p, addr) {
-            let cell = &mut self.get_mut(id).slots[i];
-            *cell = cell.with_freq(cell.freq().saturating_add(1).min(FREQ_MAX));
+            self.bump_freq_at(SlotLoc { id, i });
+        }
+    }
+
+    /// Add 1 to the read counter of the slot at a known location, saturating
+    /// at `FREQ_MAX` without dirtying the bucket when already saturated.
+    #[inline]
+    pub(crate) fn bump_freq_at(&mut self, loc: SlotLoc) {
+        let cell = &mut self.get_mut(loc.id).slots[loc.i];
+        let freq = cell.freq();
+        if freq < FREQ_MAX {
+            *cell = cell.with_freq(freq + 1);
         }
     }
 
@@ -2273,6 +2389,54 @@ mod tests {
         .map(|&(b, n)| (b, word_slot(good(n))))
         .collect();
         assert_eq!(got, expected);
+        check_structure(&ix);
+    }
+
+    #[test]
+    fn single_pass_loc_helpers_work_across_primary_and_overflow() {
+        use std::ops::ControlFlow;
+
+        let nb = 8;
+        let mut ix = Index::new(nb);
+        let p = probe(nb, 3, 0x1234, C);
+        let mut locs = Vec::new();
+        for i in 0..10u32 {
+            let loc = ix
+                .insert_returning_loc(p, addr(i), 0, 0)
+                .expect("insert_returning_loc");
+            locs.push((loc, addr(i)));
+        }
+        // Walk with for_each_candidate and verify order + locations match.
+        let mut seen = Vec::new();
+        let _ = ix.for_each_candidate(p, |loc, slot| {
+            seen.push((loc, slot.addr()));
+            ControlFlow::<()>::Continue(())
+        });
+        assert_eq!(seen, locs);
+
+        // find_slot finds both primary and overflow slots, and None for absent.
+        assert_eq!(ix.find_slot(p, addr(0)).map(|s| s.addr()), Some(addr(0)));
+        assert_eq!(ix.find_slot(p, addr(9)).map(|s| s.addr()), Some(addr(9)));
+        assert_eq!(ix.find_slot(p, addr(99)), None);
+
+        // bump_freq_at increments and saturates at FREQ_MAX on primary & overflow.
+        for &(loc, a) in &[locs[0], locs[9]] {
+            for expected in 1..=FREQ_MAX {
+                ix.bump_freq_at(loc);
+                assert_eq!(ix.find_slot(p, a).expect("slot").freq(), expected);
+            }
+            ix.bump_freq_at(loc);
+            assert_eq!(ix.find_slot(p, a).expect("slot").freq(), FREQ_MAX);
+        }
+
+        // replace_at_with_freq updates matching slot and rejects wrong old addr.
+        let (ovf_loc, ovf_old) = locs[9];
+        assert!(!ix.replace_at_with_freq(p, ovf_loc, addr(0), addr(77), 1, 2));
+        assert!(ix.replace_at_with_freq(p, ovf_loc, ovf_old, addr(77), 1, 2));
+        let updated = ix.find_slot(p, addr(77)).expect("updated");
+        assert_eq!(updated.span(), 1);
+        assert_eq!(updated.freq(), 2);
+        assert_eq!(ix.find_slot(p, ovf_old), None);
         check_structure(&ix);
     }
 }

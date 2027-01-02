@@ -75,11 +75,14 @@ emberkv-bench  → emberkv-client, emberkv-proto, emberkv-hash
 - For CRC32C, `emberkv-buf` checks CPU support before calling the SSE4.2 or
   AArch64 CRC instructions (D-44). `emberkv-hash` owns the table fallback and
   the public CRC API. The default build retains the baseline CPU requirements.
+- `emberkv-buf` also exposes safe cache-prefetch hint helpers (`prefetch_read`,
+  `prefetch_bytes`) backed by x86-64 `_mm_prefetch` with a no-op fallback on
+  other targets. They are pure performance hints with no observable effect.
 - The module `emberkv_uring::sys` consists of safe functions that wrap `libc`: the signal-driven stop flag and the clock (stage 2), file space allocation (stage 4), core pinning (stage 8), and process CPU time via `getrusage` (stage 9).
 
 Shared constants and types live in the bottom crate, because a crate higher up must not pull the core in backwards:
 
-- `emberkv-buf`: `pub const ALIGN: usize = 4096;`, `AlignedBuf`, and `crc32c_hardware_update` (D-44). In the core: `pub const BLOCK: u32 = emberkv_buf::ALIGN as u32;`.
+- `emberkv-buf`: `pub const ALIGN: usize = 4096;`, `AlignedBuf`, `crc32c_hardware_update` (D-44), and `prefetch_read`/`prefetch_bytes`. In the core: `pub const BLOCK: u32 = emberkv_buf::ALIGN as u32;`.
 - `emberkv-hash` contains: `xxh64`, `key_hash`, `crc32c`, `Crc32c`, `Class`, `KeyHash` (with `shard`, `bucket`, `tag`, `hm`, `hs`), and `KEY_MIN`, `KEY_MAX`, `VAL_MAX`. `emberkv-core` re-exports (`pub use`) these in `types` and `consts`. `emberkv-proto` and `emberkv-client` take them from `emberkv-hash`.
 - The protocol constants (`PROTO_VER`, `FRAME_REQ_MIN`, `FRAME_REQ_MAX`, `FRAME_RESP_MIN`) are declared in `emberkv-proto`; the values are in `protocol.md` section 1.
 
@@ -195,6 +198,15 @@ pub trait DiskView {
 
 pub trait Machine {
     fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>);
+    /// Runs a batch of events in order; default delegates to `handle`. `Shard`
+    /// overrides this to issue two-stage read prefetches (buckets, then
+    /// candidate RAM records) while preserving exact sequential ordering,
+    /// actions, and state.
+    fn handle_batch(&mut self, now: Time, events: &mut Vec<Event>, out: &mut Vec<Action>) {
+        for ev in events.drain(..) {
+            self.handle(now, ev, out);
+        }
+    }
     fn tick(&mut self, now: Time, out: &mut Vec<Action>);
     fn check_invariants(&self, disk: &dyn DiskView) -> Result<(), String>;
     /// Light version of check_invariants: does not read values, does not compute record CRCs (sim.md section 6.4).
@@ -469,6 +481,16 @@ Eviction follows section 8.6 for fitting cache data in both store modes:
 
 Walk the records under `formats.md` section 7.4. For each record, look up the index. A record is live when a slot points at exactly its address.
 
+On RAM-only segments (`RAM_NEW` and `RAM_HOT`, written directly by this shard),
+the walk decodes framing, header, and key first, checks index liveness, and
+skips dead records without computing CRC32C. For a live record, it verifies the
+record CRC once before copying, spilling, or unlinking it; an invalid CRC or
+short walk (including `rec_live > left.len()` at the end of the segment, which
+catches a corrupted key on a live record) triggers the segment sweep of section
+7.4. Live RAM records copied unchanged into `RAM_HOT` copy the validated raw
+record bytes directly without re-encoding or recomputing CRC32C. D0 images and
+all SSD segment walks still verify every record under `formats.md` section 6.
+
 **`RAM_NEW` segment** (cache records, not yet on the SSD):
 
 | Condition, checked from top to bottom | Handling |
@@ -594,7 +616,7 @@ A rejected PUT leaves no trace (D-22), so everything that can reject it runs bef
 1. Read only: find the old slot of the key itself among the candidates; on a file-backed store, if the key has no slot yet and inserting it would place a slot in an overflow bucket that raises `N` (section 7.2, computed conservatively with all `ssd_segs` in use) so that free segments would not exceed `RESERVE_CKPT` or counted free segments would not exceed `RESERVE_CACHE`, return `ERR_FULL`; see whether the open `RAM_NEW` segment has room or a free RAM segment is available outside the compaction reserve (`ram_available > 0`, section 8.6). If not, plan urgent RAM eviction read-only (section 8.6); if no plan suffices, return `ERR_FULL`.
 2. If the key has no slot yet, insert a slot with a placeholder address (an address at which no record starts). `IndexFull`: return `ERR_FULL`.
 3. Run urgent eviction if step 1 needs it. Append the record to the open `RAM_NEW` segment. If it is full, close it, put it in the new region's queue, and open a new segment.
-4. Walk the candidates by the table in 6.2. The old slot of the key itself (if found in RAM) is replaced by the new address. Reuse the address verified in step 1 when no eviction ran, or find the matching slot again after eviction. Every cold cache slot with the same tag is removed. The placeholder slot receives the new address. If urgent eviction has just removed the old slot of the key itself, insert the new slot; that removal has left room in the chain. Set the slot's `freq` according to section 8.2 (0, or 1 on a filter hit).
+4. Walk the candidates by the table in 6.2. The old slot of the key itself (if found in RAM) is replaced by the new address. When no eviction ran, no cold cache slots exist, and no duplicate slot exists, update the slot location captured in step 1 directly in a single chain pass; otherwise find the matching slot again after eviction and remove every cold cache slot with the same tag. For a RAM-only candidate being overwritten or deleted (section 9.4), key and class are compared without computing CRC32C over the discarded value; SSD-backed images still run full record validation. The placeholder slot receives the new address. If urgent eviction has just removed the old slot of the key itself, insert the new slot; that removal has left room in the chain. Set the slot's `freq` according to section 8.2 (0, or 1 on a filter hit).
 5. Return `OK`.
 
 No I/O.
@@ -968,7 +990,7 @@ Implemented in: stage 2 (network), stage 4 (file).
 
 - One thread and one ring per shard. Ring open flags: `SINGLE_ISSUER` and `DEFER_TASKRUN`; if the kernel does not accept them, reopen without these two flags and log a warning.
 - `Driver::new` and `Driver::run` must be called on the same thread (a constraint of the `SINGLE_ISSUER` flag).
-- Network: each shard listens on `127.0.0.1`, port `port_base + shard_id`, with a socket that has `SO_REUSEADDR` (`std::net::TcpListener::bind` sets this flag already). Without that flag, after the server is killed while connections exist, the port is refused for a whole minute. Accept connections, read into the connection's buffer, cut frames with `emberkv-proto`, create `Event::Request`.
+- Network: each shard listens on `127.0.0.1`, port `port_base + shard_id`, with a socket that has `SO_REUSEADDR` (`std::net::TcpListener::bind` sets this flag already). Without that flag, after the server is killed while connections exist, the port is refused for a whole minute. Accept connections, read into the connection's buffer, cut frames with `emberkv-proto`, create `Event::Request`. The driver feeds ready events into `Machine::handle_batch` in bounded chunks (32 events) and drains actions per chunk so pipelined value allocations stay small, and keeps per-connection send buffers warm up to 256 KiB (`SEND_BUF_KEEP`, shrinking larger bursts back to 256 KiB rather than freeing to zero) to avoid mmap/munmap page-zeroing churn under pipelined GET traffic.
 - `HELLO` is answered by this layer from the `Hello` that `emberkv-server` passes in; the core does not take part.
 - Each connection has at most `CONN_PENDING_MAX` unanswered requests. An "unanswered" request of a connection is a request that has been put into the machine and whose last response byte has not been written to the socket. A frame that the driver answers itself (`HELLO`, a frame rejected at the framing layer) also counts as unanswered until the last byte of the response is written (D-23). When the limit is exceeded, stop reading that connection until it drains.
 - Clock: this layer puts the raw clock into `Time` (`CLOCK_MONOTONIC` for `mono_ns`, `CLOCK_REALTIME` for `wall_s`). Clamping by `wall_floor` is done by the core (section 4.1).

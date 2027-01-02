@@ -278,6 +278,8 @@ if system == "emberkv":
     shard_ops = [int(per_shard[f"shard_{s}_ops"]) for s in range(shards)]
     assert all(count >= 0 for count in shard_ops) and sum(shard_ops) == int(result["ops"]), \
         "sum of per-shard ops disagrees with total ops"
+    shard_rates = [Decimal(per_shard[f"shard_{s}_ops_per_s"]) for s in range(shards)]
+    assert all(r.is_finite() and r >= 0 for r in shard_rates), "invalid per-shard ops_per_s"
     config["shards"] = shards
 else:
     with Path(f"{base}-h5-config.json").open() as source:
@@ -314,6 +316,11 @@ assert ops >= 1000 and rate > 0 and elapsed.is_finite() and elapsed >= max(10, r
 assert elapsed <= requested * Decimal("1.1"), "measurement exceeded its requested window"
 computed = ops / elapsed
 assert abs(rate - computed) <= Decimal("0.5") + computed / 1000
+if system == "emberkv":
+    for s_ops, s_rate in zip(shard_ops, shard_rates):
+        s_computed = Decimal(s_ops) / elapsed
+        assert abs(s_rate - s_computed) <= Decimal("0.5") + s_computed / 1000, \
+            "per-shard ops_per_s disagrees with shard ops and elapsed_s"
 assert p99.is_finite() and p99 > 0
 assert math.isfinite(warm_elapsed) and warm_elapsed + 1e-6 >= float(warm), "fixed warm-up ended early"
 cpu_user, cpu_sys, cpu_total = map(Decimal, (result["cpu_user_s"], result["cpu_sys_s"], result["cpu_s"]))
@@ -552,6 +559,7 @@ publish_attempt() {
 summary() {
     python3 -I - "$out" "$mem_bytes" "$drive" "$nofile" "$rocksdb_malloc" "$shards" <<'PY'
 import configparser
+from decimal import Decimal
 import json
 from pathlib import Path
 from statistics import median
@@ -573,7 +581,7 @@ def read_cpu_metrics(directory, index):
             key, sep, value = line.partition("=")
             if sep and key and " " not in key:
                 fields[key] = value
-    return float(fields["cpu_s"]), int(fields["ops_per_cpu_s"])
+    return Decimal(fields["cpu_s"]), int(fields["ops_per_cpu_s"])
 
 for directory in sorted(Path(root).glob("*-h5-ycsb-[abc]")):
     histories = []
@@ -601,6 +609,17 @@ for directory in sorted(Path(root).glob("*-h5-ycsb-[abc]")):
                     min=min(values) if ok else None, max=max(values) if ok else None,
                     range=max(values) - min(values) if ok else None)
 
+    def decimal_stats(values):
+        if not ok:
+            return dict(runs=[None if v is None else float(v) for v in values],
+                        median=None, min=None, max=None, range=None)
+        ordered = sorted(values)
+        mid = ordered[len(ordered) // 2] if len(ordered) % 2 == 1 else (
+            ordered[len(ordered) // 2 - 1] + ordered[len(ordered) // 2]) / Decimal(2)
+        return dict(runs=[float(v) for v in values], median=float(mid),
+                    min=float(ordered[0]), max=float(ordered[-1]),
+                    range=float(ordered[-1] - ordered[0]))
+
     error = None if ok else "; ".join(f"run {i}: {status}" for i, status in enumerate(statuses, 1)
                                      if status != "OK")
     content = dict(schema_version=1, name=directory.name, status="ok" if ok else "failed",
@@ -610,7 +629,7 @@ for directory in sorted(Path(root).glob("*-h5-ycsb-[abc]")):
                    preparation="none", cgroup_mode="systemd", mem_limit_bytes=int(cap),
                    nofile=nofile, warmup_mode="fixed", warmup_windows=windows,
                    ops_per_s=stats(rates), bytes_written=stats(writes),
-                   cpu_s=stats(cpu_secs), ops_per_cpu_s=stats(ops_per_cpu))
+                   cpu_s=decimal_stats(cpu_secs), ops_per_cpu_s=stats(ops_per_cpu))
     if directory.name.startswith("emberkv-"):
         content["shards"] = shards
     if directory.name.startswith("rocksdb-"):

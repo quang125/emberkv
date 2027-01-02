@@ -721,7 +721,8 @@ class Comparison:
 
     def row(self, name, is_vm=False):
         result = self.result
-        missing = [key for key, values in self.metrics.items() if not values]
+        core_keys = ("ops_per_s", "p99_us", "bytes_written", "hit_rate_cache", "ram_peak_bytes")
+        missing = [key for key in core_keys if not self.metrics[key]]
         detail = ". ".join(result.issues + result.notes) or (
             "Missing " + ", ".join(missing) if missing else "Complete")
         if result.issues:
@@ -730,7 +731,6 @@ class Comparison:
             shards_cell = str(self.shards) if self.shards is not None else "Unavailable"
         else:
             shards_cell = "na"
-        core_keys = ("ops_per_s", "p99_us", "bytes_written", "hit_rate_cache", "ram_peak_bytes")
         return (name, result.runs,
                 *(tag_vm(interval(self.metrics[key]), is_vm) if not result.issues else "Unavailable"
                   for key in core_keys),
@@ -921,7 +921,14 @@ def merge_bench_report(evidence, name, index, normalized, ops, required=False):
         nshards = int(metric(sections["params"], "shards", True, True))
         per_shard = sections["per_shard"]
         require(len(per_shard) == 2 * nshards, "benchmark report per_shard count disagrees with shards")
-        shard_total = sum(int(metric(per_shard, f"shard_{s}_ops", integer=True)) for s in range(nshards))
+        shard_total = 0
+        for s in range(nshards):
+            s_ops = metric(per_shard, f"shard_{s}_ops", integer=True)
+            s_rate = metric(per_shard, f"shard_{s}_ops_per_s")
+            s_computed = ratio(s_ops, elapsed_s)
+            require(abs(s_rate - s_computed) <= Fraction(1, 2) + s_computed * Fraction(1, 1000),
+                    "benchmark report per_shard ops_per_s disagrees with shard ops and elapsed_s")
+            shard_total += int(s_ops)
         require(shard_total == done_ops, "benchmark report per_shard ops sum disagrees with total ops")
     return sections
 
@@ -1198,7 +1205,7 @@ def read_comparison(root, expected, name):
                 require(comparison.fixed_timing == timing, "H5 timing differs across runs")
             if require_trace_summary:
                 validate_trace_summary(evidence, f"{base}-trace-summary.txt")
-                if "ops" in normalized or "elapsed_s" in normalized:
+                if report_sections is None and ("ops" in normalized or "elapsed_s" in normalized):
                     done_ops = metric(normalized, "ops", True, True)
                     validate_completed_work(
                         done_ops,
@@ -1207,6 +1214,8 @@ def read_comparison(root, expected, name):
                     cpu_total, _ = validate_cpu_metrics(normalized, done_ops, "measure log")
                     if cpu_total is not None:
                         cpu_secs.append(cpu_total)
+                elif "cpu_s" in normalized:
+                    cpu_secs.append(metric(normalized, "cpu_s"))
             elif report_sections is None:
                 done_ops = metric(normalized, "ops", True, True)
                 validate_completed_work(
@@ -1243,10 +1252,11 @@ def read_comparison(root, expected, name):
         require([number(value) for value in summary["warmup_windows"]] == warmups, "warm-up counts disagree")
         for key in ("ops_per_s", "bytes_written"):
             compare_summary(summary, key, comparison.metrics[key], exact=key == "bytes_written")
+        require(("cpu_s" in summary) == ("ops_per_cpu_s" in summary),
+                "summary has partial CPU time fields")
         if "cpu_s" in summary:
             require(len(cpu_secs) == result.runs, "summary cpu_s disagrees with run logs")
             compare_summary(summary, "cpu_s", cpu_secs)
-        if "ops_per_cpu_s" in summary:
             require(len(comparison.metrics["ops_per_cpu_s"]) == result.runs,
                     "summary ops_per_cpu_s disagrees with run logs")
             compare_summary(summary, "ops_per_cpu_s", comparison.metrics["ops_per_cpu_s"])
@@ -1257,24 +1267,39 @@ def read_comparison(root, expected, name):
         if name in H5_NAMES and (root / name / "config.json").exists():
             # The runner's summary does not record the workload or durability.
             comparison.config = evidence.json(f"{name}/config.json")
-        shard_sources = []
-        if comparison.report_params is not None and "shards" in comparison.report_params:
-            shard_sources.append(int(metric(comparison.report_params, "shards", True, True)))
-        if comparison.config is not None and "shards" in comparison.config:
-            shard_sources.append(int(metric(comparison.config, "shards", True, True)))
-        if "shards" in summary:
-            shard_sources.append(int(metric(summary, "shards", True, True)))
-        if name.startswith("emberkv-h5-ycsb-"):
-            for index in ids:
-                cfg_path = f"{name}/run-{index}-h5-config.json"
-                if (root / cfg_path).is_file():
-                    run_cfg = evidence.json(cfg_path)
-                    if "shards" in run_cfg:
-                        shard_sources.append(int(metric(run_cfg, "shards", True, True)))
-        if shard_sources:
-            require(all(1 <= count <= 1000 for count in shard_sources), "invalid shard count")
-            require(len(set(shard_sources)) == 1, "shard count disagrees across evidence files")
-            comparison.shards = shard_sources[0]
+        if name.startswith("emberkv-"):
+            shard_sources = []
+            if comparison.report_params is not None and "shards" in comparison.report_params:
+                shard_sources.append(int(metric(comparison.report_params, "shards", True, True)))
+            if comparison.config is not None and "shards" in comparison.config:
+                shard_sources.append(int(metric(comparison.config, "shards", True, True)))
+            if "shards" in summary:
+                shard_sources.append(int(metric(summary, "shards", True, True)))
+            if name.startswith("emberkv-h5-ycsb-"):
+                run_cfg_shards = []
+                run_cfg_files = 0
+                for index in ids:
+                    cfg_path = f"{name}/run-{index}-h5-config.json"
+                    if (root / cfg_path).is_file():
+                        run_cfg_files += 1
+                        run_cfg = evidence.json(cfg_path)
+                        if "shards" in run_cfg:
+                            run_cfg_shards.append(int(metric(run_cfg, "shards", True, True)))
+                require(not run_cfg_shards or len(run_cfg_shards) == run_cfg_files,
+                        "shard count missing from some H5 run configs")
+                if fixed_mounted and "shards" in summary:
+                    require(comparison.config is not None and "shards" in comparison.config,
+                            "H5 config.json missing shards")
+                    require(len(run_cfg_shards) == result.runs,
+                            "H5 run configs missing shards")
+                shard_sources.extend(run_cfg_shards)
+            if shard_sources:
+                require(all(1 <= count <= 1000 for count in shard_sources), "invalid shard count")
+                require(len(set(shard_sources)) == 1, "shard count disagrees across evidence files")
+                comparison.shards = shard_sources[0]
+        else:
+            require("shards" not in summary and (comparison.config is None or "shards" not in comparison.config),
+                    "unexpected shards field on non-emberkv configuration")
     except (Invalid, KeyError, TypeError, ArithmeticError) as error:
         result.issue(name, error)
     return comparison

@@ -4,7 +4,7 @@
 diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -988,6 +988,7 @@
+@@ -1181,6 +1181,7 @@
          // Step 2: the slot of the key's old record takes the new address; every
          // cold cache slot with the tag goes (D-13).
          let mut replaced = false;
@@ -12,18 +12,18 @@ diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
          for slot in self.index.candidates(probe).iter() {
              let old = slot.addr();
              if old == held {
-@@ -996,11 +997,12 @@
+@@ -1189,11 +1190,12 @@
              if Some(old) != confirmed {
-                 match self.candidate(slot, Class::Cache, key) {
-                     Candidate::Same(_) => {}
--                    Candidate::Cold => {
-+                    Candidate::Cold if first_cold => {
+                 match self.cache_overwrite_match(slot, key) {
+                     CacheMatch::Same(_) => {}
+-                    CacheMatch::Cold => {
++                    CacheMatch::Cold if first_cold => {
 +                        first_cold = false;
                          self.unlink_record(probe, old, None);
                          continue;
                      }
--                    Candidate::Other | Candidate::Damaged => continue,
-+                    Candidate::Cold | Candidate::Other | Candidate::Damaged => continue,
+-                    CacheMatch::Other => continue,
++                    CacheMatch::Cold | CacheMatch::Other => continue,
                  }
              }
              // Cache records never have a home. A second matching slot is

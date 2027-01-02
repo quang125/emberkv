@@ -146,6 +146,45 @@ What is new in this stage in the repo layout (`architecture.md` section 3): `emb
 - **Invariants:** none.
 - **Review:** required.
 
+### T-9.18 Cache-path throughput, batch prefetch, buffer reuse, and T-9.17 review fixes
+
+- **Scope exception:** The human requested these general hot-path optimizations
+  and T-9.17 runner review fixes on the `T-9.18` branch.
+- **Read first:** `architecture.md` sections 3, 4, 6, 8, 9 and 16,
+  `formats.md` sections 2, 6 and 7, `invariants.md`, `sim.md`.
+- **Files touched:** `crates/emberkv-buf/src/{lib,prefetch}.rs`,
+  `crates/emberkv-hash/src/lib.rs`,
+  `crates/emberkv-core/src/{api,cstream,index,ops,ram,record,segtab,shard}.rs`,
+  `crates/emberkv-uring/src/{conn,driver}.rs`,
+  `crates/emberkv-bench/src/{embedded,lib}.rs`,
+  `crates/emberkv-sim/mutants/*.patch`,
+  `scripts/{bench-h5,report}.sh`, `scripts/tests/report-scripts.sh`,
+  and affected documentation.
+- **Acceptance:**
+  1. RAM eviction/compaction walks check index liveness before verifying CRC on
+     RAM-only segments, skip dead records without CRC, verify live records once
+     before trusting/copying/spilling/unlinking, copy unchanged RAM records raw
+     into `RAM_HOT`, and retain full segment sweep on corrupt live records or
+     missing live slots. SSD walks keep full CRC validation (`formats.md`
+     section 6).
+  2. `Shard::handle_batch` performs two-stage prefetching (index buckets, then
+     candidate RAM records) across chunks of ready events via safe hint helpers
+     in `emberkv-buf`, producing byte-identical actions, ordering, and state to
+     sequential `Shard::handle`.
+  3. Single-pass index lookups (`for_each_candidate`, `find_slot`,
+     `bump_freq_at`, `replace_at_with_freq`, `insert_returning_loc`) eliminate
+     repeated bucket walks and `Candidates` allocations on GET/PUT/DELETE, and
+     `Fifo::update_rank` sifts up without child reads when live bytes decrease.
+  4. Send/receive buffer reuse (`SEND_BUF_KEEP = 256 KiB` with `shrink_to`) and
+     chunked `Driver::run_turn` dispatch eliminate page-zeroing minor-fault
+     churn under pipelined GET workloads.
+  5. Open reviewer findings on T-9.17 (`scripts/bench-h5.sh`,
+     `scripts/report.sh`, implicit multi-shard RAM scaling in `emberkv-bench`)
+     are fixed with regression tests.
+- **Invariants:** INV-2, INV-3, INV-5, INV-6, INV-7, INV-8, INV-9, INV-13,
+  INV-14, INV-15, INV-16, INV-22, INV-23, INV-24.
+- **Review:** required.
+
 ## Stage gates
 
 - `scripts/check.sh` prints `CHECK OK`.

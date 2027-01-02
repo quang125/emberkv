@@ -37,6 +37,10 @@ const MAX_WAIT: Duration = Duration::from_millis(100);
 pub struct EmbeddedCfg {
     /// Total RAM for record images across all shards, in GiB.
     pub ram_gb: f64,
+    /// True when `--ram-gb` was explicitly supplied by the caller. When false
+    /// in `--dir` mode without `--shards`, RAM scales with the store's actual
+    /// shard count so multi-shard stores open with the default per-shard budget.
+    pub ram_gb_explicit: bool,
     /// Number of shards (RAM-only mode; file-backed mode reads this from the superblocks).
     pub shards: u16,
     /// Optional expected shard count for file-backed mode (`--shards` with `--dir`).
@@ -100,6 +104,7 @@ impl ShardSender {
 /// shared state around the `Shard`.
 pub struct EmbeddedStore {
     nshards: u16,
+    ram_gb: f64,
     hash_seed: u64,
     senders: Vec<ShardSender>,
     worker_receivers: Vec<Option<Vec<mpsc::Receiver<Response>>>>,
@@ -164,7 +169,13 @@ impl EmbeddedStore {
             return Err("--ram-gb must be a positive number".into());
         }
         if let Some(dir) = &cfg.dir {
-            return Self::open_dir(dir, cfg.ram_gb, cfg.expected_shards, workers);
+            return Self::open_dir(
+                dir,
+                cfg.ram_gb,
+                cfg.ram_gb_explicit,
+                cfg.expected_shards,
+                workers,
+            );
         }
         if cfg.shards == 0 {
             return Err("--shards must be at least 1".into());
@@ -222,6 +233,7 @@ impl EmbeddedStore {
 
         Ok(EmbeddedStore {
             nshards: cfg.shards,
+            ram_gb: cfg.ram_gb,
             hash_seed: cfg.hash_seed,
             senders,
             worker_receivers,
@@ -233,10 +245,21 @@ impl EmbeddedStore {
     fn open_dir(
         dir: &Path,
         ram_gb: f64,
+        ram_gb_explicit: bool,
         expected_shards: Option<u16>,
         workers: usize,
     ) -> Result<EmbeddedStore, String> {
-        let shards = store::open_store(dir, ram_gb, false, false)?;
+        let effective_ram_gb = if !ram_gb_explicit && expected_shards.is_none() {
+            let paths = store::list_shard_files(dir)?;
+            if paths.is_empty() {
+                ram_gb
+            } else {
+                ram_gb * paths.len() as f64
+            }
+        } else {
+            ram_gb
+        };
+        let shards = store::open_store(dir, effective_ram_gb, false, false)?;
         let nshards = u16::try_from(shards.len())
             .map_err(|_| format!("too many shard files: {}", shards.len()))?;
         if let Some(want) = expected_shards {
@@ -298,6 +321,7 @@ impl EmbeddedStore {
 
         Ok(EmbeddedStore {
             nshards,
+            ram_gb: effective_ram_gb,
             hash_seed,
             senders,
             worker_receivers,
@@ -308,6 +332,10 @@ impl EmbeddedStore {
 
     pub fn nshards(&self) -> u16 {
         self.nshards
+    }
+
+    pub fn ram_gb(&self) -> f64 {
+        self.ram_gb
     }
 
     pub fn hash_seed(&self) -> u64 {
@@ -791,6 +819,7 @@ mod tests {
     fn cfg(shards: u16) -> EmbeddedCfg {
         EmbeddedCfg {
             ram_gb: 0.016 * f64::from(shards),
+            ram_gb_explicit: true,
             shards,
             expected_shards: None,
             max_keys: 1000,
@@ -803,6 +832,7 @@ mod tests {
     fn dir_cfg(dir: PathBuf) -> EmbeddedCfg {
         EmbeddedCfg {
             ram_gb: 0.0625,
+            ram_gb_explicit: true,
             shards: 1,
             expected_shards: None,
             max_keys: 1,
@@ -815,6 +845,7 @@ mod tests {
     fn dir_cfg_shards(dir: PathBuf, shards: u16, expected_shards: Option<u16>) -> EmbeddedCfg {
         EmbeddedCfg {
             ram_gb: 0.0625 * f64::from(shards),
+            ram_gb_explicit: true,
             shards,
             expected_shards,
             max_keys: 1,
@@ -1597,5 +1628,40 @@ mod tests {
             "prefill commits: {}",
             get("commits=")
         );
+    }
+
+    #[test]
+    fn run_multi_shard_dir_without_ram_gb_scales_default_ram() {
+        let tmp = TempDir::new("t918-implicit-ram");
+        for s in 0..4u16 {
+            format_shard_file(&tmp.0, s, 4, 64, 512);
+        }
+        let out = tmp.0.join("report.txt");
+        crate::run(
+            &[
+                "ycsb",
+                "--workload",
+                "c",
+                "--embedded",
+                "--dir",
+                tmp.0.to_str().unwrap(),
+                "--keys",
+                "20",
+                "--seconds",
+                "0.1",
+                "--conns",
+                "1",
+                "--class",
+                "durable",
+                "--out",
+                out.to_str().unwrap(),
+            ]
+            .map(String::from),
+            &mut Vec::new(),
+        )
+        .expect("run multi-shard dir without --ram-gb or --shards");
+        let text = fs::read_to_string(&out).expect("report");
+        assert!(text.contains("shards=4\n"), "{text}");
+        assert!(text.contains("ram_gb=0.25\n"), "{text}");
     }
 }

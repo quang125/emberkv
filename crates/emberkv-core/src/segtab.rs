@@ -728,7 +728,15 @@ impl SegTab {
             return;
         }
         let len = self.header_len(addr);
-        if let Some(meta) = self.meta_mut(addr.seg()) {
+        self.raise_live_bytes_len(addr.seg(), len);
+    }
+
+    /// Like [`SegTab::raise_live_bytes`], when the caller already knows `len`.
+    pub(crate) fn raise_live_bytes_len(&mut self, seg: SegId, len: u32) {
+        if !seg.is_ram_only() {
+            return;
+        }
+        if let Some(meta) = self.meta_mut(seg) {
             let add = len.min(u32::MAX - meta.live_bytes);
             meta.live_bytes += add;
             self.ram_live_bytes += u64::from(add);
@@ -741,12 +749,22 @@ impl SegTab {
             return;
         }
         let len = self.header_len(addr);
-        if let Some(meta) = self.meta_mut(addr.seg()) {
-            // A length damaged in RAM must not take the sums below zero.
-            let sub = len.min(meta.live_bytes);
-            meta.live_bytes -= sub;
-            self.ram_live_bytes -= u64::from(sub);
+        self.lower_live_bytes_len(addr.seg(), len);
+    }
+
+    /// Like [`SegTab::lower_live_bytes`], when the caller already knows `len`.
+    /// Returns `(stream, live_bytes)` of the segment when it exists.
+    pub(crate) fn lower_live_bytes_len(&mut self, seg: SegId, len: u32) -> Option<(Stream, u32)> {
+        if !seg.is_ram_only() {
+            return None;
         }
+        let meta = self.meta_mut(seg)?;
+        // A length damaged in RAM must not take the sums below zero.
+        let sub = len.min(meta.live_bytes);
+        meta.live_bytes -= sub;
+        let out = (meta.stream, meta.live_bytes);
+        self.ram_live_bytes -= u64::from(sub);
+        Some(out)
     }
 
     /// Bytes of the records slots point at in RAM_NEW and RAM_HOT segments
@@ -1283,6 +1301,112 @@ impl SegTab {
         })
     }
 
+    /// Decode the framing and header of the record at `addr` from its RAM image
+    /// without computing its CRC32C. Only for RAM-only segment images written
+    /// by this shard.
+    pub(crate) fn read_unchecked_crc(
+        &self,
+        addr: Addr,
+    ) -> Option<Result<RecordRef<'_>, RecordError>> {
+        debug_assert!(
+            addr.seg().is_ram_only(),
+            "unchecked CRC read is only for RAM-only segments"
+        );
+        let bytes = self.meta(addr.seg())?.image.as_ref()?.bytes();
+        let offset = addr.offset();
+        let max_len = SEG_SIZE.saturating_sub(offset);
+        Some(match bytes.get(offset as usize..) {
+            Some(rec) => crate::record::decode_unchecked_crc(rec, max_len),
+            None => Err(RecordError::TooShort),
+        })
+    }
+
+    /// Verify the CRC32C of the `total_len`-byte record at `addr` in its RAM
+    /// image.
+    pub(crate) fn verify_crc(&self, addr: Addr, total_len: u32) -> bool {
+        let Some(bytes) = self
+            .meta(addr.seg())
+            .and_then(|m| m.image.as_ref())
+            .map(SegImage::bytes)
+        else {
+            return false;
+        };
+        let Some(rec) = bytes.get(addr.offset() as usize..) else {
+            return false;
+        };
+        crate::record::verify_record_crc(rec, total_len, &self.crc)
+    }
+
+    /// Non-binding prefetch hint for the record at `addr` if its segment image
+    /// is in RAM. Prefetches header and key; for GET (`read_value`), also
+    /// prefetches the first few cache lines of the value.
+    #[inline]
+    pub(crate) fn prefetch_record(&self, addr: Addr, read_value: bool) {
+        let Some(bytes) = self
+            .meta(addr.seg())
+            .and_then(|m| m.image.as_ref())
+            .map(SegImage::bytes)
+        else {
+            return;
+        };
+        let off = addr.offset() as usize;
+        emberkv_buf::prefetch_bytes(bytes, off);
+        if read_value {
+            emberkv_buf::prefetch_bytes(bytes, off + 64);
+            emberkv_buf::prefetch_bytes(bytes, off + 128);
+            emberkv_buf::prefetch_bytes(bytes, off + 192);
+        }
+    }
+
+    /// Copy an already-validated raw record of `total_len` bytes directly from
+    /// RAM segment `src` into open RAM segment `dst` without re-encoding or
+    /// recomputing CRC32C. `src.seg()` and `dst` must be distinct RAM segments
+    /// and the caller must have verified the source record's CRC and confirmed
+    /// every encoded field (including `home`, `epoch`, `expire_at`, `flags`) is
+    /// unchanged.
+    pub(crate) fn append_raw_from_ram(
+        &mut self,
+        dst: SegId,
+        src: Addr,
+        total_len: u32,
+        expire_at: u32,
+    ) -> Option<Addr> {
+        let src_idx = self.ram_idx(src.seg())?;
+        let dst_idx = self.ram_idx(dst)?;
+        if src_idx == dst_idx {
+            return None;
+        }
+        let src_start = src.offset() as usize;
+        let src_end = src_start.checked_add(total_len as usize)?;
+        let (src_entry, dst_entry) = if src_idx < dst_idx {
+            let (left, right) = self.ram.split_at_mut(dst_idx);
+            (left[src_idx].as_ref()?, right[0].as_mut()?)
+        } else {
+            let (left, right) = self.ram.split_at_mut(src_idx);
+            (right[0].as_ref()?, left[dst_idx].as_mut()?)
+        };
+        if dst_entry.state != SegState::Open {
+            return None;
+        }
+        let src_bytes = src_entry.image.as_ref()?.bytes().get(src_start..src_end)?;
+        let Some(SegImage::Mutable(dst_buf)) = dst_entry.image.as_mut() else {
+            return None;
+        };
+        let dst_start = dst_entry.fill;
+        let dst_end = dst_start
+            .checked_add(total_len)
+            .filter(|&end| end <= SEG_SIZE)?;
+        let addr = Addr::new(dst, dst_start)?;
+        dst_buf
+            .as_mut_slice()
+            .get_mut(dst_start as usize..dst_end as usize)?
+            .copy_from_slice(src_bytes);
+        dst_entry.max_expire = merge_expire(dst_entry.max_expire, dst_entry.rec_total, expire_at);
+        dst_entry.fill = dst_end;
+        dst_entry.rec_total += 1;
+        Some(addr)
+    }
+
     /// Move an `Open` segment to `Sealed`. Other segments are left alone.
     pub fn seal(&mut self, seg: SegId) {
         self.change(seg, |m| {
@@ -1583,37 +1707,61 @@ impl RamQueue {
         (seg.0 - RAM_SEG_BASE) as usize
     }
 
-    fn swap(&mut self, a: usize, b: usize) {
-        self.heap.swap(a, b);
-        self.links[Self::index(self.heap[a].2)].heap_index = a;
-        self.links[Self::index(self.heap[b].2)].heap_index = b;
+    fn sift_up(&mut self, mut i: usize) {
+        let item = self.heap[i];
+        let mut moved = false;
+        while i > 0 {
+            let parent = (i - 1) / 2;
+            let parent_item = self.heap[parent];
+            if parent_item <= item {
+                break;
+            }
+            self.heap[i] = parent_item;
+            self.links[Self::index(parent_item.2)].heap_index = i;
+            i = parent;
+            moved = true;
+        }
+        if moved {
+            self.heap[i] = item;
+            self.links[Self::index(item.2)].heap_index = i;
+        }
     }
 
-    fn sift(&mut self, mut i: usize) {
-        if i > 0 && self.heap[i] < self.heap[(i - 1) / 2] {
-            while i > 0 {
-                let parent = (i - 1) / 2;
-                if self.heap[parent] <= self.heap[i] {
-                    break;
-                }
-                self.swap(i, parent);
-                i = parent;
-            }
-            return;
-        }
-        while 2 * i + 1 < self.heap.len() {
+    fn sift_down(&mut self, mut i: usize) {
+        let item = self.heap[i];
+        let len = self.heap.len();
+        let mut moved = false;
+        loop {
             let left = 2 * i + 1;
+            if left >= len {
+                break;
+            }
             let right = left + 1;
-            let child = if right < self.heap.len() && self.heap[right] < self.heap[left] {
+            let child = if right < len && self.heap[right] < self.heap[left] {
                 right
             } else {
                 left
             };
-            if self.heap[i] <= self.heap[child] {
+            let child_item = self.heap[child];
+            if item <= child_item {
                 break;
             }
-            self.swap(i, child);
+            self.heap[i] = child_item;
+            self.links[Self::index(child_item.2)].heap_index = i;
             i = child;
+            moved = true;
+        }
+        if moved {
+            self.heap[i] = item;
+            self.links[Self::index(item.2)].heap_index = i;
+        }
+    }
+
+    fn sift(&mut self, i: usize) {
+        if i > 0 && self.heap[i] < self.heap[(i - 1) / 2] {
+            self.sift_up(i);
+        } else {
+            self.sift_down(i);
         }
     }
 
@@ -1705,8 +1853,16 @@ impl Fifo {
         if let Some(ram) = &mut self.ram {
             let i = ram.links[RamQueue::index(seg)].heap_index;
             if i != NO_HEAP_INDEX {
+                let old = ram.heap[i].0;
+                if live_bytes == old {
+                    return;
+                }
                 ram.heap[i].0 = live_bytes;
-                ram.sift(i);
+                if live_bytes < old {
+                    ram.sift_up(i);
+                } else {
+                    ram.sift_down(i);
+                }
             }
         }
     }

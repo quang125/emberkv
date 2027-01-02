@@ -35,6 +35,7 @@ The table records no hashes. Look up the commit of a task with `git log --onelin
 |---|---|---|
 | T-9.16 | REVIEW | In-memory request paths and fit-mode cache reclamation under D-44, on the requested stage/9 task branch |
 | T-9.17 | REVIEW | Multi-shard H5 runner (`--shards N`), file-backed multi-shard embedded benchmark, and measured CPU-time (`ops_per_cpu_s`) reporting |
+| T-9.18 | REVIEW | Liveness-first RAM walks, batch prefetch hints, single-pass index ops, send-buffer reuse, and T-9.17 runner review fixes |
 
 ## Open bugs
 

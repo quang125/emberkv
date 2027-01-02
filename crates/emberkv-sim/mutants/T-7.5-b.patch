@@ -2,10 +2,9 @@
 # seeds: 2000
 # expect: INV-11, INV-12, INV-1, INV-6
 diff --git a/crates/emberkv-core/src/cleaner.rs b/crates/emberkv-core/src/cleaner.rs
-index 83c5897..8177e68 100644
 --- a/crates/emberkv-core/src/cleaner.rs
 +++ b/crates/emberkv-core/src/cleaner.rs
-@@ -132,7 +132,6 @@ pub fn is_candidate(meta: &SegMeta, ckpt_lsn: Lsn) -> bool {
+@@ -142,7 +142,6 @@ pub fn is_candidate(meta: &SegMeta, ckpt_lsn: Lsn) -> bool {
      matches!(meta.stream, Stream::D0 | Stream::D1 | Stream::D2)
          && meta.state == SegState::Sealed
          && !meta.bad
@@ -13,3 +12,21 @@ index 83c5897..8177e68 100644
  }
  
  /// Compute the cleaner score for `(rec_live, rec_total, age)`.
+@@ -462,7 +461,7 @@ impl Shard {
+         if !should_start_segs(&self.segs, &input) {
+             return (None, false);
+         }
+-        let ids = || self.segs.cleaner_ids(0..=self.ckpt_lsn);
++        let ids = || self.segs.cleaner_ids(0..=Lsn::MAX);
+         if ids().next().is_none() {
+             return (None, true);
+         }
+@@ -475,7 +474,7 @@ impl Shard {
+         let reserve = self.segs.reserve_ckpt();
+         let picked = if input.free_segs <= reserve {
+             let space = [u64::from(d1), u64::from(d2)];
+-            let fitting = self.segs.cleaner_ids_fitting(space, self.ckpt_lsn);
++            let fitting = self.segs.cleaner_ids_fitting(space, Lsn::MAX);
+             select_started_segment(&self.segs, &input, fitting, ids, allow)
+         } else {
+             select_started_segment(&self.segs, &input, ids(), ids, allow)

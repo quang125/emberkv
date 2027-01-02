@@ -30,10 +30,11 @@ use emberkv_proto::{
 /// once it is empty.
 pub(crate) const READ_BUF_INIT: usize = 64 * 1024;
 
-/// Largest send buffer capacity kept once a send buffer drains; matches
-/// `READ_BUF_INIT` so a slow-reader burst does not leave megabytes retained on
-/// an idle connection.
-pub(crate) const SEND_BUF_KEEP: usize = READ_BUF_INIT;
+/// Largest send buffer capacity kept once a send buffer drains. Sized to keep
+/// pipelined bursts of 1 KiB values reused in place without `mmap`/`munmap`
+/// page-zeroing churn while still bounding idle memory after slow-reader
+/// bursts of larger values.
+pub(crate) const SEND_BUF_KEEP: usize = 256 * 1024;
 
 /// Largest read buffer: one whole request of the largest allowed `frame_len`
 /// plus its `u32` length prefix (`docs/protocol.md` section 1). A partial frame
@@ -244,17 +245,22 @@ impl Conn {
         }
     }
 
-    /// Gives back the memory of a grown read buffer once it holds no bytes.
+    /// Gives back the memory of a grown read buffer once it holds no bytes,
+    /// reusing the allocation in place rather than allocating a fresh zeroed
+    /// buffer.
     fn shrink_if_large(&mut self) {
         if self.rend == 0 && self.rbuf.len() > READ_BUF_INIT {
-            self.rbuf = vec![0; READ_BUF_INIT];
+            self.rbuf.truncate(READ_BUF_INIT);
+            self.rbuf.shrink_to_fit();
         }
     }
 
-    /// Gives back the memory of a grown send buffer once it holds no bytes.
+    /// Gives back excess capacity of a grown send buffer once it holds no
+    /// bytes, retaining up to `SEND_BUF_KEEP` bytes for reuse so subsequent
+    /// sends do not re-map and zero fresh pages.
     fn shrink_send_buf(buf: &mut Vec<u8>) {
         if buf.is_empty() && buf.capacity() > SEND_BUF_KEEP {
-            *buf = Vec::new();
+            buf.shrink_to(SEND_BUF_KEEP);
         }
     }
 
@@ -715,7 +721,7 @@ mod tests {
     #[test]
     fn send_buffers_shrink_after_burst() {
         let (mut c, _peer) = conn();
-        // First burst goes into `wbuf` (well above SEND_BUF_KEEP = 64 KiB).
+        // First burst goes into `wbuf` (well above SEND_BUF_KEEP = 256 KiB).
         for id in 0..32u32 {
             c.queue_response(&reply(id, 8_192), Answer::Driver);
         }
@@ -744,5 +750,27 @@ mod tests {
         assert!(!c.has_unsent());
         assert!(c.wbuf.capacity() <= SEND_BUF_KEEP);
         assert!(c.out.capacity() <= SEND_BUF_KEEP);
+        // Shrinking keeps a warm reusable allocation instead of dropping to 0.
+        assert!(c.wbuf.capacity() > 0);
+        assert!(c.out.capacity() > 0);
+    }
+
+    #[test]
+    fn send_buffers_reuse_capacity_up_to_keep_limit_without_reallocating() {
+        let (mut c, _peer) = conn();
+        // Queue a 128 KiB pipelined batch (well below SEND_BUF_KEEP = 256 KiB).
+        for id in 0..128u32 {
+            c.queue_response(&reply(id, 1024), Answer::Driver);
+        }
+        let (_, first_len) = c.send_window().expect("first window");
+        assert!(first_len > 64 * 1024 && first_len <= SEND_BUF_KEEP);
+        let cap_before = c.wbuf.capacity();
+        let ptr_before = c.wbuf.as_ptr();
+        c.send_in_flight = true;
+        c.send_in_flight = false;
+        assert!(c.on_send(first_len));
+        // Capacity is retained after drain (no munmap/mmap churn).
+        assert_eq!(c.wbuf.capacity(), cap_before);
+        assert_eq!(c.wbuf.as_ptr(), ptr_before);
     }
 }

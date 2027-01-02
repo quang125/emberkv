@@ -197,9 +197,8 @@ impl Shard {
         };
         let total_len = encoded_len(key.len(), value.len(), false);
         self.index
-            .replace(probe, addr, new, span_of(new.offset(), total_len));
-        self.index.set_freq(probe, new, 0);
-        self.debit_ram_record(addr, Class::Cache);
+            .replace_with_freq(probe, addr, new, span_of(new.offset(), total_len), 0);
+        self.debit_ram_record_len(addr, total_len, Class::Cache);
         self.lower_live(addr.seg());
         self.raise_live(new.seg());
         self.stats.ram_to_ssd += 1;
@@ -579,8 +578,7 @@ impl Shard {
         };
         let h = key_hash_of(self.cfg.hash_seed, rec.class, rec.key);
         let probe = probe_of(h, rec.class);
-        let slots = self.index.candidates(probe);
-        let Some(slot) = slots.iter().find(|s| s.addr() == addr) else {
+        let Some(slot) = self.index.find_slot(probe, addr) else {
             return true;
         };
         let lock = lock_key(h.bucket(self.cfg.nbuckets), h.tag(), rec.class);
@@ -639,8 +637,7 @@ impl Shard {
         };
         let old = slot.addr();
         self.index
-            .replace(probe, old, new, span_of(new.offset(), total_len));
-        self.index.set_freq(probe, new, freq);
+            .replace_with_freq(probe, old, new, span_of(new.offset(), total_len), freq);
         self.lower_live(old.seg());
         self.raise_live(new.seg());
         *handling.reinserted = reinserted;

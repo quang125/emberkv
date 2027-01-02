@@ -554,6 +554,15 @@ pub struct CleanView {
 pub trait Machine {
     /// Processes one event, appending the resulting actions to `out`.
     fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>);
+    /// Processes a batch of events in order, appending the resulting actions
+    /// to `out`. Must produce the exact same actions, ordering and state as
+    /// calling [`Machine::handle`] on each event in turn; implementations may
+    /// issue non-binding prefetch hints before executing the batch.
+    fn handle_batch(&mut self, now: Time, events: &mut Vec<Event>, out: &mut Vec<Action>) {
+        for ev in events.drain(..) {
+            self.handle(now, ev, out);
+        }
+    }
     /// Advances background work, appending the resulting actions to `out`.
     fn tick(&mut self, now: Time, out: &mut Vec<Action>);
     /// Checks the structural invariants; an error starts with the invariant id,

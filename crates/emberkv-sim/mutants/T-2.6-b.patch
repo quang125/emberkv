@@ -4,10 +4,10 @@
 diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -640,7 +640,15 @@
-         let mut bad_seen = false;
-         let mut first_cold = None;
-         for slot in self.index.candidates(probe).iter() {
+@@ -754,7 +754,15 @@
+             },
+         }
+         let hit = self.index.for_each_candidate(probe, |loc, slot| {
 -            match self.candidate(slot, class, &key) {
 +            // Planted bug: a tag match substitutes for a full key match.
 +            let candidate = match self.candidate(slot, class, &key) {

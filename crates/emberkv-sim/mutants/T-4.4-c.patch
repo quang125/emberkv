@@ -4,18 +4,23 @@
 diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
 --- a/crates/emberkv-core/src/ram.rs
 +++ b/crates/emberkv-core/src/ram.rs
-@@ -1215,12 +1215,8 @@
+@@ -1493,16 +1493,9 @@
              {
-                 return true;
+                 return;
              }
 -            if let Some(home) = home {
 -                // A hot copy is durable: never in a RAM-only shard.
 -                let original_len = total_len - std::mem::size_of::<u64>() as u32;
--                self.index
--                    .replace(probe, addr, home, span_of(home.offset(), original_len));
--                self.index.set_freq(probe, home, 0);
+-                self.index.replace_with_freq(
+-                    probe,
+-                    addr,
+-                    home,
+-                    span_of(home.offset(), original_len),
+-                    0,
+-                );
 +            if home.is_some() {
 +                // Planted bug: release the hot copy without repointing its slot.
-                 self.debit_ram_record(addr, Class::Durable);
++                let _ = probe;
+                 self.debit_ram_record_len(addr, total_len, Class::Durable);
                  self.lower_live(addr.seg());
-                 return true;
+                 return;

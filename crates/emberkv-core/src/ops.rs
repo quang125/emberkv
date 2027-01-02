@@ -11,6 +11,7 @@
 //! that covers the record and after every `Read` that looks for the key's old
 //! record. Requests on the same lock wait behind it.
 
+use core::ops::ControlFlow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use emberkv_buf::AlignedBuf;
@@ -18,7 +19,7 @@ use emberkv_buf::AlignedBuf;
 use crate::api::{Action, IoError, Op, Phase, Response};
 use crate::commit::D0Record;
 use crate::consts::{GHOST_SLOTS, KEY_MAX, KEY_MIN, REC_ALIGN, SEG_SIZE, VAL_MAX};
-use crate::index::{IndexFull, Probe};
+use crate::index::{IndexFull, Probe, SlotLoc};
 use crate::io::IoPurpose;
 use crate::ram::{Area, OwnedRec, HOT_ENTRY_FREQ, HOT_ENTRY_NEW_FREQ};
 use crate::record::{encoded_len, RecordRef, RecordSpec};
@@ -266,12 +267,19 @@ const GHOST_TAG_SHIFT: u32 = u16::BITS;
 #[derive(Clone, PartialEq, Eq)]
 pub struct Ghost {
     slots: Vec<u32>,
+    /// False until at least one key has been inserted; lets `contains` return
+    /// `false` in O(1) without reading the 4 MiB table while empty.
+    non_empty: bool,
 }
 
 impl std::fmt::Debug for Ghost {
     /// The slots in use, not the whole array.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let used = self.slots.iter().filter(|&&v| v != GHOST_EMPTY).count();
+        let used = if self.non_empty {
+            self.slots.iter().filter(|&&v| v != GHOST_EMPTY).count()
+        } else {
+            0
+        };
         f.debug_struct("Ghost").field("used", &used).finish()
     }
 }
@@ -287,6 +295,7 @@ impl Ghost {
     pub fn new() -> Ghost {
         Ghost {
             slots: vec![GHOST_EMPTY; GHOST_SLOTS as usize],
+            non_empty: false,
         }
     }
 
@@ -295,12 +304,28 @@ impl Ghost {
         let pos = Ghost::pos(h);
         if let Some(slot) = self.slots.get_mut(pos) {
             *slot = Ghost::value(h);
+            self.non_empty = true;
         }
     }
 
     /// True when the slot of `h` holds the value of `h`.
+    #[inline]
     pub fn contains(&self, h: KeyHash) -> bool {
+        if !self.non_empty {
+            return false;
+        }
         self.slots.get(Ghost::pos(h)) == Some(&Ghost::value(h))
+    }
+
+    /// Non-binding prefetch hint for the slot of `h` when the filter is non-empty.
+    #[inline]
+    pub(crate) fn prefetch(&self, h: KeyHash) {
+        if !self.non_empty {
+            return;
+        }
+        if let Some(slot) = self.slots.get(Ghost::pos(h)) {
+            emberkv_buf::prefetch_read(slot);
+        }
     }
 
     fn pos(h: KeyHash) -> usize {
@@ -389,6 +414,16 @@ enum Candidate<'a> {
     Damaged,
 }
 
+/// Result of matching a cache slot's key for PUT overwrite or DELETE.
+enum CacheMatch {
+    /// Same cache key in RAM, carrying its encoded `total_len`.
+    Same(u32),
+    /// Cold cache slot on SSD (dropped on overwrite/delete per D-13).
+    Cold,
+    /// Another key or unreadable record.
+    Other,
+}
+
 /// What a `Read` of a cold candidate brought.
 enum ColdRead<'a> {
     /// `ReadDone` carried an error.
@@ -402,14 +437,53 @@ enum ColdRead<'a> {
 }
 
 impl Shard {
+    /// Stage-1 batch prefetch helper: hashes a ready keyed request and
+    /// prefetches its primary index bucket (and ghost slot for cache PUT).
+    /// Returns the computed `(KeyHash, Class)` when the request passes static
+    /// checks, so Stage 2 and execution reuse it without re-hashing.
+    pub(crate) fn prefetch_op_stage1(&self, op: &Op) -> Option<(KeyHash, Class, bool)> {
+        let (class, key, value, is_get, is_cache_put) = match op {
+            Op::Stats => return None,
+            Op::Get { class, key } => (*class, key.as_slice(), &[][..], true, false),
+            Op::Delete { class, key } => (*class, key.as_slice(), &[][..], false, false),
+            Op::Put {
+                class, key, value, ..
+            } => (
+                *class,
+                key.as_slice(),
+                value.as_slice(),
+                false,
+                *class == Class::Cache,
+            ),
+        };
+        let checked = self.check_request(class, key, value).ok()?;
+        self.index.prefetch_primary(checked.h.hm());
+        if is_cache_put {
+            self.ghost.prefetch(checked.h);
+        }
+        Some((checked.h, class, is_get))
+    }
+
+    /// Stage-2 batch prefetch helper: inspects the primary bucket for `(h, class)`
+    /// and prefetches its first overflow bucket and candidate RAM records.
+    pub(crate) fn prefetch_op_stage2(&self, h: KeyHash, class: Class, is_get: bool) {
+        let probe = probe_of(h, class);
+        self.index.prefetch_candidates(probe, |slot| {
+            self.segs.prefetch_record(slot.addr(), is_get);
+        });
+    }
+
     /// Runs one request that reached a `Ready` shard: answers it, or queues it
     /// behind the lock of its key, or (a durable write) starts it and leaves it
-    /// waiting for its commit. `now` carries store time in `wall_s`.
-    pub(crate) fn submit_request(
+    /// waiting for its commit. `now` carries store time in `wall_s`. Reuses
+    /// `prehashed` when already computed by `handle_batch` for the exact same
+    /// `(class, key)`.
+    pub(crate) fn submit_request_with_hash(
         &mut self,
         conn: u64,
         req_id: u32,
         op: Op,
+        prehashed: Option<(KeyHash, Class)>,
         now: Time,
         out: &mut Vec<Action>,
     ) {
@@ -424,20 +498,26 @@ impl Shard {
             let resp = Response::Stats(self.stats.render());
             return reply(req.conn, req_id, resp, out);
         }
-        let checked = match self.check_op(&req.op) {
-            Ok(checked) => checked,
-            Err(resp) => return reply(req.conn, req_id, resp, out),
+        let checked = match prehashed {
+            Some((h, class)) => Checked { h, class },
+            None => match self.check_op(&req.op) {
+                Ok(checked) => checked,
+                Err(resp) => return reply(req.conn, req_id, resp, out),
+            },
         };
+        if self.wait.is_empty() && self.locks.queues.is_empty() {
+            return self.start(checked, req, now, out);
+        }
         let lock = self.lock_of(checked);
         let is_write = is_durable_write(&req.op);
-        if self.wait.has(lock) {
+        if !self.wait.is_empty() && self.wait.has(lock) {
             if is_write && self.wait.is_full() {
                 self.stats.full_ssd += 1;
                 return reply(req.conn, req_id, Response::ErrFull, out);
             }
             let id = self.ops.insert(Pending::Queued(req));
             self.wait.queue(lock, id, is_write);
-        } else if self.locks.is_held(lock) {
+        } else if !self.locks.queues.is_empty() && self.locks.is_held(lock) {
             let id = self.ops.insert(Pending::Queued(req));
             self.locks.enqueue(lock, id);
         } else {
@@ -572,7 +652,7 @@ impl Shard {
     /// Compares the key on the record of `slot` with `key` (bytes and group).
     fn candidate(&self, slot: Slot, class: Class, key: &[u8]) -> Candidate<'_> {
         match self.segs.read(slot.addr()) {
-            None if !self.cfg.ram_only => Candidate::Cold,
+            None if !self.cfg.ram_only && !slot.addr().seg().is_ram_only() => Candidate::Cold,
             // No index slot points at a delete record (`finish_durable`,
             // `install_replayed`, `put_cache`), and no SSD segment holds a hot
             // copy (`D0Log::append`, `admit_cache`, `reinsert`).
@@ -618,6 +698,30 @@ impl Shard {
                 .is_some_and(|m| addr.offset() >= m.fill)
     }
 
+    /// Key/class match for cache overwrite or delete on RAM-only segments
+    /// without computing CRC32C over the discarded value (`docs/architecture.md`
+    /// section 9.2). SSD-backed images still run full `candidate`.
+    fn cache_overwrite_match(&self, slot: Slot, key: &[u8]) -> CacheMatch {
+        if slot.addr().seg().is_ram_only() {
+            return match self.segs.read_unchecked_crc(slot.addr()) {
+                Some(Ok(rec))
+                    if !rec.tombstone
+                        && rec.home.is_none()
+                        && rec.class == Class::Cache
+                        && rec.key == key =>
+                {
+                    CacheMatch::Same(rec.total_len)
+                }
+                _ => CacheMatch::Other,
+            };
+        }
+        match self.candidate(slot, Class::Cache, key) {
+            Candidate::Same(rec) => CacheMatch::Same(rec.total_len),
+            Candidate::Cold => CacheMatch::Cold,
+            Candidate::Other | Candidate::Damaged => CacheMatch::Other,
+        }
+    }
+
     /// GET (`docs/architecture.md` section 9.1, steps 1 to 4). Answers at once,
     /// or leaves a `GetCold` that holds the key lock while its `Read` is out.
     fn get(&mut self, h: KeyHash, req: Request, now: Time, out: &mut Vec<Action>) {
@@ -637,18 +741,61 @@ impl Shard {
             self.stats.get_cache += 1;
         }
         let probe = probe_of(h, class);
-        let mut bad_seen = false;
+        let mut damaged_count = 0u64;
         let mut first_cold = None;
-        for slot in self.index.candidates(probe).iter() {
+        enum Hit {
+            Expired {
+                addr: Addr,
+                total_len: u32,
+                home: Option<Addr>,
+            },
+            Value {
+                loc: SlotLoc,
+                value: Vec<u8>,
+            },
+        }
+        let hit = self.index.for_each_candidate(probe, |loc, slot| {
             match self.candidate(slot, class, &key) {
                 Candidate::Same(rec) => {
                     let addr = slot.addr();
                     if is_expired(rec.expire_at, now.wall_s) {
-                        self.unlink_record(probe, addr, rec.home);
-                        return self.answer_miss(conn, req_id, class, out);
+                        return ControlFlow::Break(Hit::Expired {
+                            addr,
+                            total_len: rec.total_len,
+                            home: rec.home,
+                        });
                     }
-                    let value = rec.value.to_vec();
-                    self.index.bump_freq(probe, addr);
+                    return ControlFlow::Break(Hit::Value {
+                        loc,
+                        value: rec.value.to_vec(),
+                    });
+                }
+                Candidate::Damaged => {
+                    damaged_count += 1;
+                }
+                Candidate::Cold => {
+                    first_cold.get_or_insert(slot);
+                }
+                Candidate::Other => {}
+            }
+            ControlFlow::Continue(())
+        });
+        let bad_seen = damaged_count > 0;
+        if bad_seen {
+            self.stats.err_corrupt += damaged_count;
+        }
+        if let ControlFlow::Break(hit) = hit {
+            match hit {
+                Hit::Expired {
+                    addr,
+                    total_len,
+                    home,
+                } => {
+                    self.unlink_record_len(probe, addr, total_len, home);
+                    return self.answer_miss(conn, req_id, class, out);
+                }
+                Hit::Value { loc, value } => {
+                    self.index.bump_freq_at(loc);
                     if durable {
                         self.stats.hit_ram_durable += 1;
                     } else {
@@ -656,14 +803,6 @@ impl Shard {
                     }
                     return reply(conn, req_id, Response::Value(value), out);
                 }
-                Candidate::Damaged => {
-                    self.stats.err_corrupt += 1;
-                    bad_seen = true;
-                }
-                Candidate::Cold => {
-                    first_cold.get_or_insert(slot);
-                }
-                Candidate::Other => {}
             }
         }
         let Some(first) = first_cold else {
@@ -768,12 +907,7 @@ impl Shard {
         let durable = probe.class == Class::Durable;
         self.expect_slot(probe, cur, "a GET read came back");
         // The lock keeps the slot of `cur` in place (INV-24).
-        let Some(slot) = self
-            .index
-            .candidates(probe)
-            .iter()
-            .find(|s| s.addr() == cur)
-        else {
+        let Some(slot) = self.index.find_slot(probe, cur) else {
             return self.next_cold(op, false, now, out);
         };
         let read = self.judge_read(&result, cur, slot.span(), probe.class, key);
@@ -914,10 +1048,26 @@ impl Shard {
         let len = encoded_len(key.len(), value.len(), false);
         let probe = probe_of(h, Class::Cache);
         // A refused PUT leaves no trace (D-22), so everything that can refuse
-        // it runs before anything changes. First, read only: whether a slot
-        // of the tag holds the key (an overwrite repoints that slot and needs
-        // no new one), and whether the record has room.
-        let confirmed = self.find_in_ram(probe, key);
+        // it runs before anything changes. Single read-only chain walk: find
+        // the old slot of the key in RAM and note whether any cold cache slots
+        // or duplicate matches require a follow-up pass.
+        let mut confirmed: Option<(SlotLoc, Addr, u32)> = None;
+        let mut has_cold = false;
+        let mut dup_match = false;
+        let _ = self.index.for_each_candidate(probe, |loc, slot| {
+            match self.cache_overwrite_match(slot, key) {
+                CacheMatch::Same(old_len) => {
+                    if confirmed.is_none() {
+                        confirmed = Some((loc, slot.addr(), old_len));
+                    } else {
+                        dup_match = true;
+                    }
+                }
+                CacheMatch::Cold => has_cold = true,
+                CacheMatch::Other => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
         let overwrite = confirmed.is_some();
         // On a file-backed store, a new RAM-only cache slot in an overflow
         // bucket counts toward checkpoint size N (formats.md section 9.2) and
@@ -947,6 +1097,54 @@ impl Shard {
                 }
             }
         };
+        // Fast path: no eviction ran, no cold cache slots to purge (D-13), and
+        // no duplicate slot to clean up. Update the known slot location directly
+        // without walking the bucket chain again.
+        if ram_eviction.is_none() && !has_cold && !dup_match {
+            let held = placeholder();
+            let held_loc = if overwrite {
+                None
+            } else {
+                match self.index.insert_returning_loc(probe, held, 0, 0) {
+                    Ok(loc) => Some(loc),
+                    Err(IndexFull) => return Response::ErrFull,
+                }
+            };
+            let Some(addr) = self.append_new(&spec, now, false) else {
+                if !overwrite {
+                    self.index.remove(probe, held);
+                }
+                if self.urgent_evict_failed.is_none() {
+                    self.urgent_evict_failed = Some(format!(
+                        "INV-23: at {} ns, planned=false, yet cache PUT was refused with ERR_FULL for lack of RAM (free={}, reserve={})",
+                        now.mono_ns,
+                        self.segs.ram_free(),
+                        self.keeps_live()
+                    ));
+                }
+                return Response::ErrFull;
+            };
+            let span = span_of(addr.offset(), len);
+            let freq = u8::from(self.ghost.contains(h));
+            if let Some((loc, old, old_len)) = confirmed {
+                if self
+                    .index
+                    .replace_at_with_freq(probe, loc, old, addr, span, freq)
+                {
+                    self.debit_record_len(old, old_len, None, Class::Cache);
+                } else {
+                    self.note_missing(probe, old, "a cache slot to replace");
+                }
+            } else if let Some(loc) = held_loc {
+                self.index
+                    .replace_at_with_freq(probe, loc, held, addr, span, freq);
+            }
+            self.raise_live(addr.seg());
+            self.credit_ram_record_len(addr, len, Class::Cache);
+            self.stats.put_cache += 1;
+            self.stats.client_bytes_cache += (key.len() + value.len()) as u64;
+            return Response::Ok;
+        }
         // Then the new slot, before the record exists, so at a placeholder
         // address. On `IndexFull` the index is unchanged (D-22) and nothing
         // else has changed yet: the emergency eviction has not run. From here
@@ -955,7 +1153,9 @@ impl Shard {
         if !overwrite && self.index.insert(probe, held, 0, 0).is_err() {
             return Response::ErrFull;
         }
-        let confirmed = confirmed.filter(|_| ram_eviction.is_none());
+        let confirmed = confirmed
+            .filter(|_| ram_eviction.is_none())
+            .map(|(_, old, _)| old);
         let plan_used = ram_eviction.is_some();
         let use_reserve = ram_eviction.as_ref().is_some_and(|p| p.use_reserve);
         if let Some(plan) = ram_eviction {
@@ -990,13 +1190,13 @@ impl Shard {
                 continue;
             }
             if Some(old) != confirmed {
-                match self.candidate(slot, Class::Cache, key) {
-                    Candidate::Same(_) => {}
-                    Candidate::Cold => {
+                match self.cache_overwrite_match(slot, key) {
+                    CacheMatch::Same(_) => {}
+                    CacheMatch::Cold => {
                         self.unlink_record(probe, old, None);
                         continue;
                     }
-                    Candidate::Other | Candidate::Damaged => continue,
+                    CacheMatch::Other => continue,
                 }
             }
             // Cache records never have a home. A second matching slot is
@@ -1028,7 +1228,7 @@ impl Shard {
             }
         }
         self.raise_live(addr.seg());
-        self.credit_ram_record(addr, Class::Cache);
+        self.credit_ram_record_len(addr, len, Class::Cache);
 
         self.stats.put_cache += 1;
         // Lengths are at most KEY_MAX + VAL_MAX, far below u64::MAX.
@@ -1039,11 +1239,38 @@ impl Shard {
     /// DELETE in the cache group (`docs/architecture.md` section 9.4).
     fn delete_cache(&mut self, h: KeyHash, key: &[u8]) -> Response {
         let probe = probe_of(h, Class::Cache);
-        for slot in self.index.candidates(probe).iter() {
+        let mut inline = [None; 8];
+        let mut inline_len = 0usize;
+        let mut extra = Vec::new();
+        let _ = self.index.for_each_candidate(probe, |_, slot| {
             let old = slot.addr();
-            match self.candidate(slot, Class::Cache, key) {
-                Candidate::Same(_) | Candidate::Cold => self.unlink(probe, old),
-                Candidate::Other | Candidate::Damaged => {}
+            match self.cache_overwrite_match(slot, key) {
+                CacheMatch::Same(len) => {
+                    let item = (old, Some(len));
+                    if inline_len < inline.len() {
+                        inline[inline_len] = Some(item);
+                        inline_len += 1;
+                    } else {
+                        extra.push(item);
+                    }
+                }
+                CacheMatch::Cold => {
+                    let item = (old, None);
+                    if inline_len < inline.len() {
+                        inline[inline_len] = Some(item);
+                        inline_len += 1;
+                    } else {
+                        extra.push(item);
+                    }
+                }
+                CacheMatch::Other => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        for &(old, len) in inline[..inline_len].iter().flatten().chain(&extra) {
+            match len {
+                Some(len) => self.unlink_record_len(probe, old, len, None),
+                None => self.unlink_record(probe, old, None),
             }
         }
         self.stats.delete_cache += 1;
@@ -1199,15 +1426,19 @@ impl Shard {
     /// Compares `key` with the candidates of `probe` that are in RAM.
     fn old_record(&self, probe: Probe, key: &[u8]) -> OldRecord {
         let (mut cold, mut damaged) = (Vec::new(), Vec::new());
-        for slot in self.index.candidates(probe).iter() {
+        let found = self.index.for_each_candidate(probe, |_, slot| {
             match self.candidate(slot, probe.class, key) {
-                Candidate::Same(_) => return OldRecord::InRam(slot.addr()),
+                Candidate::Same(_) => return ControlFlow::Break(slot.addr()),
                 Candidate::Cold => cold.push((slot.addr(), slot.span())),
                 Candidate::Damaged => damaged.push(slot.addr()),
                 Candidate::Other => {}
             }
+            ControlFlow::Continue(())
+        });
+        match found {
+            ControlFlow::Break(addr) => OldRecord::InRam(addr),
+            ControlFlow::Continue(()) => OldRecord::Unknown { cold, damaged },
         }
-        OldRecord::Unknown { cold, damaged }
     }
 
     /// Number of `Read`s `begin_verify` would ask for. Changes nothing.
@@ -1475,11 +1706,16 @@ impl Shard {
 
     /// Address of the record of `key` in RAM that a slot of `probe` points at.
     pub(crate) fn find_in_ram(&self, probe: Probe, key: &[u8]) -> Option<Addr> {
-        self.index
-            .candidates(probe)
-            .iter()
-            .find(|&s| matches!(self.candidate(s, probe.class, key), Candidate::Same(_)))
-            .map(Slot::addr)
+        match self.index.for_each_candidate(probe, |_, slot| {
+            if matches!(self.candidate(slot, probe.class, key), Candidate::Same(_)) {
+                ControlFlow::Break(slot.addr())
+            } else {
+                ControlFlow::Continue(())
+            }
+        }) {
+            ControlFlow::Break(addr) => Some(addr),
+            ControlFlow::Continue(()) => None,
+        }
     }
 
     /// Ends the durable writes covered by `durable_lsn`, in LSN order: install,
@@ -1545,9 +1781,7 @@ impl Shard {
     ) -> Result<(), IndexFull> {
         match (old, new) {
             (Some(old), Some((addr, span))) => {
-                self.replace_record(probe, old, addr, span);
-                // `replace` keeps the old read counter.
-                self.index.set_freq(probe, addr, 0);
+                self.replace_record_with_freq(probe, old, addr, span, 0);
             }
             (None, Some((addr, span))) => self.index.insert(probe, addr, span, 0)?,
             (Some(old), None) => self.unlink(probe, old),
@@ -1582,12 +1816,7 @@ impl Shard {
     /// INV-24: `addr` is about to be used or saved by the holder of the lock of
     /// `probe`, so the index must still have it.
     fn expect_slot(&self, probe: Probe, addr: Addr, what: &str) {
-        if !self
-            .index
-            .candidates(probe)
-            .iter()
-            .any(|s| s.addr() == addr)
-        {
+        if self.index.find_slot(probe, addr).is_none() {
             self.note_missing(probe, addr, what);
         }
     }
@@ -1598,6 +1827,20 @@ impl Shard {
         self.unlink_record(probe, addr, home);
     }
 
+    pub(crate) fn unlink_record_len(
+        &mut self,
+        probe: Probe,
+        addr: Addr,
+        len: u32,
+        home: Option<Addr>,
+    ) {
+        if self.index.remove(probe, addr) {
+            self.debit_record_len(addr, len, home, probe.class);
+        } else {
+            self.note_missing(probe, addr, "a slot to remove");
+        }
+    }
+
     fn unlink_record(&mut self, probe: Probe, addr: Addr, home: Option<Addr>) {
         if self.index.remove(probe, addr) {
             self.debit_record(addr, home, probe.class);
@@ -1606,10 +1849,10 @@ impl Shard {
         }
     }
 
-    /// Replaces a slot with a different logical record (PUT).
-    fn replace_record(&mut self, probe: Probe, old: Addr, new: Addr, span: u8) {
+    /// Replaces a slot with a different logical record and sets its frequency.
+    fn replace_record_with_freq(&mut self, probe: Probe, old: Addr, new: Addr, span: u8, freq: u8) {
         let home = self.home_of(old);
-        if self.index.replace(probe, old, new, span) {
+        if self.index.replace_with_freq(probe, old, new, span, freq) {
             self.debit_record(old, home, probe.class);
         } else {
             self.note_missing(probe, old, "a slot to replace");
@@ -1642,6 +1885,14 @@ impl Shard {
 
     fn debit_record(&mut self, addr: Addr, home: Option<Addr>, class: Class) {
         self.debit_ram_record(addr, class);
+        self.lower_live(addr.seg());
+        if let Some(home) = home {
+            self.lower_live(home.seg());
+        }
+    }
+
+    fn debit_record_len(&mut self, addr: Addr, len: u32, home: Option<Addr>, class: Class) {
+        self.debit_ram_record_len(addr, len, class);
         self.lower_live(addr.seg());
         if let Some(home) = home {
             self.lower_live(home.seg());

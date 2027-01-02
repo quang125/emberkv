@@ -4,7 +4,25 @@
 diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -1008,12 +1008,7 @@
+@@ -1126,14 +1126,9 @@
+             let span = span_of(addr.offset(), len);
+             let freq = u8::from(self.ghost.contains(h));
+             if let Some((loc, old, old_len)) = confirmed {
+-                if self
+-                    .index
+-                    .replace_at_with_freq(probe, loc, old, addr, span, freq)
+-                {
+-                    self.debit_record_len(old, old_len, None, Class::Cache);
+-                } else {
+-                    self.note_missing(probe, old, "a cache slot to replace");
+-                }
++                // Planted bug: keep the old version's slot and add a second one.
++                let _ = (loc, old, old_len);
++                let _ = self.index.insert(probe, addr, span, freq);
+             } else if let Some(loc) = held_loc {
+                 self.index
+                     .replace_at_with_freq(probe, loc, held, addr, span, freq);
+@@ -1203,12 +1198,7 @@
              if replaced {
                  self.unlink_record(probe, old, None);
              } else {

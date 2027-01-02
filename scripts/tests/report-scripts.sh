@@ -1516,4 +1516,65 @@ build
 contains "T-9.17: missing shards shown as unknown in H5 row" "| H5 | >= 3 times | 3 | 3 .. 3 | 3 | 3 | MET | emberkv shards=unknown |"
 contains "T-9.17: missing shards shown as Unavailable in workload row" "| A | 3 | 2 | 2 .. 2 | Unavailable | Complete |"
 
+# T-9.18 review fixes on T-9.17 runner/report:
+# 1. Partial CPU summary (cpu_s without ops_per_cpu_s) is rejected.
+reset_raw
+python3 -I - "$RAW/rocksdb-h5-ycsb-a/summary.json" <<'PY_PARTIAL'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+d = json.loads(p.read_text())
+d["cpu_s"] = {"runs": [10.0, 10.0, 10.0], "median": 10.0, "min": 10.0, "max": 10.0, "range": 0.0}
+p.write_text(json.dumps(d))
+PY_PARTIAL
+build
+contains "T-9.18/T-9.17: partial cpu_s without ops_per_cpu_s rejected" \
+    "summary has partial CPU time fields"
+
+# 2. Unexpected shards on a non-emberkv (RocksDB) configuration is rejected.
+reset_raw
+python3 -I - "$RAW/rocksdb-h5-ycsb-a/summary.json" <<'PY_RSHARD'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+d = json.loads(p.read_text())
+d["shards"] = 4
+p.write_text(json.dumps(d))
+PY_RSHARD
+build
+contains "T-9.18/T-9.17: unexpected shards on non-emberkv rejected" \
+    "unexpected shards field on non-emberkv configuration"
+
+# 3. Invalid shard_0_ops_per_s in [per_shard] is rejected.
+reset_raw
+python3 -I - "$RAW/emberkv-h5-ycsb-a" <<'PY_BADSHARD'
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+ecfg = json.loads((d / "config.json").read_text())
+ecfg["shards"] = 2
+(d / "config.json").write_text(json.dumps(ecfg))
+esum = json.loads((d / "summary.json").read_text())
+esum["shards"] = 2
+(d / "summary.json").write_text(json.dumps(esum))
+for i in range(1, 4):
+    p = d / f"emberkv-report-run-{i}.txt"
+    txt = p.read_text().replace("shards=1\n", "shards=2\n")
+    bad = "bogus" if i == 1 else "100"
+    per_shard = f"[per_shard]\nshard_0_ops=6000\nshard_0_ops_per_s={bad}\nshard_1_ops=6000\nshard_1_ops_per_s=100\n"
+    p.write_text(txt.replace("[warmup]\n", per_shard + "[warmup]\n"))
+PY_BADSHARD
+build
+contains "T-9.18/T-9.17: invalid shard_0_ops_per_s rejected" \
+    "shard_0_ops_per_s"
+
+# 4. Legacy comparison row without ops_per_cpu_s does not report Missing ops_per_cpu_s.
+reset_raw
+build
+if grep -Fq "Missing ops_per_cpu_s" "$OUT"; then
+    echo "FAIL: legacy comparison row should not say Missing ops_per_cpu_s" >&2
+    exit 1
+fi
+echo "PASS: T-9.18/T-9.17: legacy comparison row omits Missing ops_per_cpu_s"
+
 echo "REPORT SCRIPT TESTS OK"

@@ -1,10 +1,11 @@
-//! 4096-byte aligned buffers, the ALIGN constant, and runtime-dispatched
-//! hardware CRC32C.
+//! 4096-byte aligned buffers, the ALIGN constant, runtime-dispatched
+//! hardware CRC32C, and non-binding CPU read-prefetch hints.
 //!
 //! [`AlignedBuf`] is a fixed-size, zero-initialised heap buffer whose start
 //! address and length are multiples of [`ALIGN`], as `O_DIRECT` requires.
 //! Every `unsafe` operation of [`AlignedBuf`] is confined to this file;
-//! `crc_hw` confines the runtime-dispatched CRC32C intrinsic call.
+//! `crc_hw` confines the runtime-dispatched CRC32C intrinsic call and
+//! `prefetch` confines the non-binding prefetch hint.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -13,8 +14,10 @@ use std::fmt;
 use std::ptr::NonNull;
 
 mod crc_hw;
+mod prefetch;
 
 pub use crc_hw::crc32c_hardware_update;
+pub use prefetch::{prefetch_bytes, prefetch_read};
 
 /// Alignment of I/O buffers in bytes. Declared only here; the core defines
 /// `BLOCK` from it (docs/formats.md section 1).
@@ -314,5 +317,19 @@ mod tests {
         let mid = crc32c_hardware_update(0xCAFE_BABE, &whole[..773]).expect("hardware supported");
         let got = crc32c_hardware_update(mid, &whole[773..]).expect("hardware supported");
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn prefetch_hints_are_safe_noops_on_valid_and_out_of_bounds_inputs() {
+        let data = [42u8; 256];
+        prefetch_read(&data);
+        prefetch_read(&data[0]);
+        prefetch_bytes(&data, 0);
+        prefetch_bytes(&data, 64);
+        prefetch_bytes(&data, 255);
+        prefetch_bytes(&data, 256);
+        prefetch_bytes(&data, usize::MAX);
+        prefetch_bytes(&[], 0);
+        assert_eq!(data[0], 42);
     }
 }

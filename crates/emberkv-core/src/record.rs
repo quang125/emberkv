@@ -336,6 +336,92 @@ fn combination_ok(class: Class, lsn: Lsn, tombstone: bool, hot_copy: bool, val_l
     (!hot_copy || durable) && (durable || lsn == 0) && (!tombstone || val_len == 0)
 }
 
+/// Decode and check the framing and field limits of the record at the start of
+/// `buf` without computing its CRC32C.
+///
+/// Used only on RAM-only segment images written by this shard to check index
+/// liveness or discard overwritten cache records before verifying the CRC on
+/// records that are live, copied, spilled, or returned to a client. Never used
+/// to trust bytes read from SSD (`docs/formats.md` section 6).
+pub fn decode_unchecked_crc<'a>(buf: &'a [u8], max_len: u32) -> Result<RecordRef<'a>, RecordError> {
+    let Some(hdr) = buf.first_chunk::<REC_MIN_USIZE>() else {
+        return Err(RecordError::TooShort);
+    };
+    let total_len = u32_at(hdr, REC_TOTAL_LEN);
+    if !total_len.is_multiple_of(REC_ALIGN) || total_len < REC_MIN || total_len > max_len {
+        return Err(RecordError::BadLength);
+    }
+    let rec = usize::try_from(total_len)
+        .ok()
+        .and_then(|total| buf.get(..total))
+        .ok_or(RecordError::TooShort)?;
+    if hdr[REC_VER] != RECORD_VERSION {
+        return Err(RecordError::BadVersion);
+    }
+    let flags = hdr[REC_FLAGS];
+    if flags & !FLAGS_KNOWN != 0 {
+        return Err(RecordError::BadReserved);
+    }
+    let hot = flags & FLAG_HOT_COPY != 0;
+    let key_len = usize::from(u16_at(hdr, REC_KEY_LEN));
+    let val_len = usize::try_from(u32_at(hdr, REC_VAL_LEN)).map_err(|_| RecordError::BadLimits)?;
+    if !(KEY_MIN..=KEY_MAX).contains(&key_len)
+        || val_len > VAL_MAX
+        || encoded_len(key_len, val_len, hot) != total_len
+    {
+        return Err(RecordError::BadLimits);
+    }
+    let home = if hot {
+        match Addr::from_raw(u64_at(hdr, REC_HOME)) {
+            Some(home) if !home.is_none() => Some(home),
+            _ => return Err(RecordError::BadLimits),
+        }
+    } else {
+        None
+    };
+    let lsn = u64_at(hdr, REC_LSN);
+    let class = if flags & FLAG_DURABLE != 0 {
+        Class::Durable
+    } else {
+        Class::Cache
+    };
+    let tombstone = flags & FLAG_TOMBSTONE != 0;
+    if !combination_ok(class, lsn, tombstone, hot, val_len) {
+        return Err(RecordError::BadLimits);
+    }
+    let key_at = REC_HDR as usize + if hot { HOME_LEN as usize } else { 0 };
+    let val_at = key_at.checked_add(key_len).ok_or(RecordError::BadLength)?;
+    let val_end = val_at.checked_add(val_len).ok_or(RecordError::BadLength)?;
+    let key = rec.get(key_at..val_at).ok_or(RecordError::BadLength)?;
+    let value = rec.get(val_at..val_end).ok_or(RecordError::BadLength)?;
+    Ok(RecordRef {
+        lsn,
+        epoch: u32_at(hdr, REC_EPOCH),
+        expire_at: u32_at(hdr, REC_EXPIRE_AT),
+        class,
+        tombstone,
+        home,
+        key,
+        value,
+        total_len,
+    })
+}
+
+/// Verify the CRC32C of a record of `total_len` bytes at the start of `buf`
+/// whose header was already parsed by [`decode_unchecked_crc`].
+pub fn verify_record_crc(buf: &[u8], total_len: u32, crc: &RecordCrc) -> bool {
+    let Some(hdr) = buf.first_chunk::<REC_MIN_USIZE>() else {
+        return false;
+    };
+    let Some(rec) = usize::try_from(total_len)
+        .ok()
+        .and_then(|total| buf.get(..total))
+    else {
+        return false;
+    };
+    u32_at(hdr, REC_CRC) == crc.of(&rec[REC_CRC_FROM..])
+}
+
 /// Replace `home` of the hot copy at the start of `buf` and recompute its CRC.
 ///
 /// The record must be a valid hot copy, checked first so that recomputing the
@@ -526,6 +612,12 @@ pub fn walk_segment<'a>(
         }
         offset = next;
     }
+}
+
+/// Offset of the next record from `offset` within `seg[..end]`, skipping zero
+/// `total_len` padding blocks per `docs/formats.md` section 7.4 steps 1 and 2.
+pub(crate) fn next_record_offset(seg: &[u8], end: u32, offset: u32) -> Option<u32> {
+    next_record(seg, end, offset).map(|(at, _)| at)
 }
 
 /// Steps 1 and 2 of `docs/formats.md` section 7.4 from `offset`: skip zero

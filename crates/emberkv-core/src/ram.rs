@@ -31,7 +31,10 @@ use crate::consts::{
 };
 use crate::index::Probe;
 use crate::ops::{is_expired, key_hash_of, lock_key, probe_of};
-use crate::record::{decode, encoded_len, walk_segment, RecordRef, RecordSpec, WalkStop};
+use crate::record::{
+    decode, decode_unchecked_crc, encoded_len, next_record_offset, verify_record_crc, RecordRef,
+    RecordSpec,
+};
 use crate::segtab::{Fifo, RamRank, SegImage, SegState};
 use crate::shard::Shard;
 use crate::types::{span_of, Addr, Class, KeyHash, Lsn, SegId, Stream, Time};
@@ -271,15 +274,30 @@ impl OwnedRec {
     }
 }
 
-/// Next step of a segment walk.
-enum Step {
-    /// A valid record at `addr`; the walk goes on at `next`.
-    Record { addr: Addr, next: u32 },
+/// Next step of a segment walk, with liveness checked through the index before
+/// verifying the CRC of RAM-only segments.
+enum WalkStep {
+    /// A dead record (tombstone or no index slot points at it); its CRC was
+    /// not computed on RAM-only segments.
+    Dead { next: u32 },
+    /// A live record whose key lock is held.
+    Held { addr: Addr, next: u32 },
+    /// A live, CRC-verified record whose key lock is free.
+    Live {
+        addr: Addr,
+        next: u32,
+        h: KeyHash,
+        probe: Probe,
+        freq: u8,
+        expire_at: u32,
+        home: Option<Addr>,
+        total_len: u32,
+    },
     /// Padding or a torn record in D0. This jump also spends tick budget.
     Skip { next: u32 },
     /// No more records.
     End,
-    /// A record that does not decode, or no image to walk.
+    /// A record with invalid framing, a live record with a bad CRC, or no image.
     Invalid,
 }
 
@@ -576,7 +594,52 @@ impl Shard {
         let mut dropped_cache = 0u64;
         let from_hot = meta.stream == Stream::RamHot;
         let from_d0 = meta.stream == Stream::D0;
-        let mut record = |addr| {
+        let mut handle_live = |probe: Probe, total_len: u32, freq: u8, expire_at: u32| {
+            let keep_cache = compact && probe.class == Class::Cache;
+            let expired = !from_d0 && is_expired(expire_at, now.wall_s);
+            let mut moved = false;
+            if !expired {
+                if keep_cache {
+                    moved = room.copy(total_len, true);
+                } else if wants_hot_copy(from_hot, freq) {
+                    let len = total_len + if from_d0 { 8 } else { 0 };
+                    moved = room.copy(len, false);
+                }
+            }
+            if moved {
+                let len = total_len + if from_d0 { 8 } else { 0 };
+                copied += u64::from(len);
+                if !from_d0 && probe.class == Class::Cache {
+                    copied_cache += 1;
+                }
+            } else if !from_d0 && probe.class == Class::Cache {
+                dropped_cache += 1;
+            }
+        };
+        let walk = |mut offset, mut visited, handle_live: &mut dyn FnMut(Probe, u32, u8, u32)| loop {
+            match self.next_walk_step(seg, offset) {
+                WalkStep::Dead { next } | WalkStep::Held { next, .. } => {
+                    offset = next;
+                    visited += 1;
+                }
+                WalkStep::Live {
+                    next,
+                    probe,
+                    freq,
+                    expire_at,
+                    total_len,
+                    ..
+                } => {
+                    handle_live(probe, total_len, freq, expire_at);
+                    offset = next;
+                    visited += 1;
+                }
+                WalkStep::Skip { next } => offset = next,
+                WalkStep::End => break from_d0 || visited == meta.rec_total,
+                WalkStep::Invalid => break false,
+            }
+        };
+        let record_at = |addr, handle_live: &mut dyn FnMut(Probe, u32, u8, u32)| {
             if let Inspect::Live {
                 probe,
                 total_len,
@@ -585,49 +648,17 @@ impl Shard {
                 ..
             } = self.inspect(addr)
             {
-                let keep_cache = compact && probe.class == Class::Cache;
-                let expired = !from_d0 && is_expired(expire_at, now.wall_s);
-                let mut moved = false;
-                if !expired {
-                    if keep_cache {
-                        moved = room.copy(total_len, true);
-                    } else if wants_hot_copy(from_hot, freq) {
-                        let len = total_len + if from_d0 { 8 } else { 0 };
-                        moved = room.copy(len, false);
-                    }
-                }
-                if moved {
-                    let len = total_len + if from_d0 { 8 } else { 0 };
-                    copied += u64::from(len);
-                    if !from_d0 && probe.class == Class::Cache {
-                        copied_cache += 1;
-                    }
-                } else if !from_d0 && probe.class == Class::Cache {
-                    dropped_cache += 1;
-                }
-            }
-        };
-        let mut walk = |mut offset, mut visited| loop {
-            match self.next_record(seg, offset) {
-                Step::Record { addr, next } => {
-                    record(addr);
-                    offset = next;
-                    visited += 1;
-                }
-                Step::Skip { next } => offset = next,
-                Step::End => break from_d0 || visited == meta.rec_total,
-                Step::Invalid => break false,
+                handle_live(probe, total_len, freq, expire_at);
             }
         };
         let mut swept = false;
         match place {
             Urgent::Cursor => {
                 let cur = self.evict.cursor.as_ref().expect("planned cursor");
-                if walk(cur.next, cur.visited) {
-                    cur.left
-                        .iter()
-                        .filter_map(|&o| Addr::new(seg, o))
-                        .for_each(&mut record);
+                if walk(cur.next, cur.visited, &mut handle_live) {
+                    for addr in cur.left.iter().filter_map(|&o| Addr::new(seg, o)) {
+                        record_at(addr, &mut handle_live);
+                    }
                 } else {
                     swept = !from_d0;
                 }
@@ -638,17 +669,15 @@ impl Shard {
                 if parked.swept {
                     swept = !from_d0;
                 } else {
-                    parked
-                        .left
-                        .iter()
-                        .filter_map(|&o| Addr::new(seg, o))
-                        .for_each(&mut record);
+                    for addr in parked.left.iter().filter_map(|&o| Addr::new(seg, o)) {
+                        record_at(addr, &mut handle_live);
+                    }
                 }
                 room.parked -= 1;
                 room.compact_walks -= usize::from(parked.compact);
             }
             Urgent::Queued(..) | Urgent::OpenHot(_) => {
-                if !walk(SEG_HDR, 0) {
+                if !walk(SEG_HDR, 0, &mut handle_live) {
                     swept = !from_d0;
                 }
             }
@@ -887,6 +916,13 @@ impl Shard {
         }
     }
 
+    pub(crate) fn credit_ram_record_len(&mut self, addr: Addr, len: u32, class: Class) {
+        if addr.seg().is_ram_only() {
+            self.segs.raise_live_bytes_len(addr.seg(), len);
+            self.cache_ram_slots += u64::from(class == Class::Cache);
+        }
+    }
+
     pub(crate) fn debit_ram_record(&mut self, addr: Addr, class: Class) {
         if !addr.seg().is_ram_only() {
             return;
@@ -905,6 +941,25 @@ impl Shard {
             Area::New
         };
         let live_bytes = meta.live_bytes;
+        self.area_mut(area).update_rank(seg, live_bytes);
+    }
+
+    pub(crate) fn debit_ram_record_len(&mut self, addr: Addr, len: u32, class: Class) {
+        if !addr.seg().is_ram_only() {
+            return;
+        }
+        if class == Class::Cache {
+            self.cache_ram_slots = self.cache_ram_slots.saturating_sub(1);
+        }
+        let seg = addr.seg();
+        let Some((stream, live_bytes)) = self.segs.lower_live_bytes_len(seg, len) else {
+            return;
+        };
+        let area = if stream == Stream::RamHot {
+            Area::Hot
+        } else {
+            Area::New
+        };
         self.area_mut(area).update_rank(seg, live_bytes);
     }
 
@@ -985,23 +1040,52 @@ impl Shard {
             let Some(cur) = self.evict.cursor.as_ref() else {
                 return 0;
             };
-            match self.next_record(cur.seg, cur.next) {
-                Step::Record { addr, next } => {
+            let (seg, next_off, compact) = (cur.seg, cur.next, cur.compact);
+            match self.next_walk_step(seg, next_off) {
+                WalkStep::Dead { next } => {
                     if !spend(&mut budget) {
                         return 0;
                     }
-                    let compact = cur.compact;
-                    let done = self.evict_record(addr, compact, now, out);
                     self.evict.walked += 1;
                     if let Some(cur) = self.evict.cursor.as_mut() {
                         cur.next = next;
                         cur.visited = cur.visited.saturating_add(1);
-                        if !done {
-                            cur.left.insert(addr.offset());
-                        }
                     }
                 }
-                Step::Skip { next } => {
+                WalkStep::Held { addr, next } => {
+                    if !spend(&mut budget) {
+                        return 0;
+                    }
+                    self.evict.walked += 1;
+                    if let Some(cur) = self.evict.cursor.as_mut() {
+                        cur.next = next;
+                        cur.visited = cur.visited.saturating_add(1);
+                        cur.left.insert(addr.offset());
+                    }
+                }
+                WalkStep::Live {
+                    addr,
+                    next,
+                    h,
+                    probe,
+                    freq,
+                    expire_at,
+                    home,
+                    total_len,
+                } => {
+                    if !spend(&mut budget) {
+                        return 0;
+                    }
+                    self.evict_live_record(
+                        addr, h, probe, freq, expire_at, home, total_len, compact, now, out,
+                    );
+                    self.evict.walked += 1;
+                    if let Some(cur) = self.evict.cursor.as_mut() {
+                        cur.next = next;
+                        cur.visited = cur.visited.saturating_add(1);
+                    }
+                }
+                WalkStep::Skip { next } => {
                     if !spend(&mut budget) {
                         return 0;
                     }
@@ -1009,64 +1093,117 @@ impl Shard {
                         cur.next = next;
                     }
                 }
-                Step::End => return self.finish_cursor(false),
-                Step::Invalid => return self.finish_cursor(true),
+                WalkStep::End => return self.finish_cursor(false),
+                WalkStep::Invalid => return self.finish_cursor(true),
             }
         }
     }
 
-    /// Next step of a strict RAM walk or a tolerant D0 walk, bounded by fill.
-    fn next_record(&self, seg: SegId, from: u32) -> Step {
+    /// Next step of a RAM walk (liveness checked through the index before
+    /// verifying CRC) or a tolerant D0 walk, bounded by fill.
+    fn next_walk_step(&self, seg: SegId, from: u32) -> WalkStep {
         let Some(meta) = self.segs.meta(seg) else {
-            return Step::Invalid;
+            return WalkStep::Invalid;
         };
         let Some(image) = &meta.image else {
-            return Step::Invalid;
+            return WalkStep::Invalid;
         };
         let crc = self.segs.record_crc();
+        let bytes = image_bytes(image);
         if meta.stream == Stream::D0 {
             if from >= meta.fill {
-                return Step::End;
+                return WalkStep::End;
             }
-            let rec = image
-                .bytes()
+            let rec = bytes
                 .get(from as usize..meta.fill as usize)
-                .and_then(|bytes| decode(bytes, meta.fill - from, crc).ok());
-            if let Some((rec, addr)) = rec.zip(Addr::new(seg, from)) {
-                return Step::Record {
-                    addr,
-                    next: from.saturating_add(rec.total_len),
+                .and_then(|rest| decode(rest, meta.fill - from, crc).ok());
+            let Some(rec) = rec else {
+                return WalkStep::Skip {
+                    next: from.saturating_add(BLOCK - from % BLOCK),
                 };
+            };
+            let Some(addr) = Addr::new(seg, from) else {
+                return WalkStep::Invalid;
+            };
+            let next = from.saturating_add(rec.total_len);
+            if rec.tombstone {
+                return WalkStep::Dead { next };
             }
-            return Step::Skip {
-                next: from.saturating_add(BLOCK - from % BLOCK),
+            let h = key_hash_of(self.cfg.hash_seed, rec.class, rec.key);
+            let probe = probe_of(h, rec.class);
+            let Some(slot) = self.index.find_slot(probe, addr) else {
+                return WalkStep::Dead { next };
+            };
+            if self.is_key_locked(h, rec.class) {
+                return WalkStep::Held { addr, next };
+            }
+            return WalkStep::Live {
+                addr,
+                next,
+                h,
+                probe,
+                freq: slot.freq(),
+                expire_at: rec.expire_at,
+                home: rec.home,
+                total_len: rec.total_len,
             };
         }
 
-        let mut found = None;
-        match walk_segment(image_bytes(image), from, crc, |offset, _| {
-            found = Some(offset);
-            false
-        }) {
-            WalkStop::Stopped { offset: next } => match found.and_then(|o| Addr::new(seg, o)) {
-                Some(addr) => Step::Record { addr, next },
-                None => Step::Invalid,
-            },
-            WalkStop::End => Step::End,
-            WalkStop::Invalid { .. } => Step::Invalid,
+        let end = u32::try_from(bytes.len()).unwrap_or(u32::MAX).min(SEG_SIZE);
+        let Some(at) = next_record_offset(bytes, end, from) else {
+            return WalkStep::End;
+        };
+        let rest = &bytes[at as usize..end as usize];
+        let Ok(rec) = decode_unchecked_crc(rest, end - at) else {
+            return WalkStep::Invalid;
+        };
+        let Some(addr) = Addr::new(seg, at) else {
+            return WalkStep::Invalid;
+        };
+        let next = at.saturating_add(rec.total_len);
+        if rec.tombstone {
+            return WalkStep::Dead { next };
+        }
+        let h = key_hash_of(self.cfg.hash_seed, rec.class, rec.key);
+        let probe = probe_of(h, rec.class);
+        let Some(slot) = self.index.find_slot(probe, addr) else {
+            return WalkStep::Dead { next };
+        };
+        // Live record: verify CRC once before trusting, copying, spilling, or
+        // unlinking it.
+        if !verify_record_crc(rest, rec.total_len, crc) {
+            return WalkStep::Invalid;
+        }
+        if self.is_key_locked(h, rec.class) {
+            return WalkStep::Held { addr, next };
+        }
+        WalkStep::Live {
+            addr,
+            next,
+            h,
+            probe,
+            freq: slot.freq(),
+            expire_at: rec.expire_at,
+            home: rec.home,
+            total_len: rec.total_len,
         }
     }
 
     /// Ends the walk of the cursor segment. A walk that stopped on an invalid
-    /// record, or visited fewer records than `rec_total`, did not see every
-    /// record: every slot still pointing into the segment is removed
-    /// (section 7.4), except slots whose lock is held, which are left.
+    /// record, visited fewer records than `rec_total`, or left unwalked live
+    /// slots in a RAM segment did not see every record: every slot still
+    /// pointing into the segment is removed (section 7.4), except slots whose
+    /// lock is held, which are left.
     fn finish_cursor(&mut self, invalid: bool) -> u32 {
         let Some(mut cur) = self.evict.cursor.take() else {
             return 0;
         };
-        let rec_total = self.segs.meta(cur.seg).map_or(0, |m| m.rec_total);
-        let swept = !self.is_d0(cur.seg) && (invalid || cur.visited != rec_total);
+        let (rec_total, rec_live) = self
+            .segs
+            .meta(cur.seg)
+            .map_or((0, 0), |m| (m.rec_total, m.rec_live));
+        let swept = !self.is_d0(cur.seg)
+            && (invalid || cur.visited != rec_total || rec_live > cur.left.len() as u32);
         if swept {
             cur.left = self.sweep_segment(cur.seg);
         }
@@ -1182,10 +1319,19 @@ impl Shard {
         }
     }
 
-    /// What eviction finds at `addr`. Read-only.
+    /// What eviction finds at `addr`. Read-only. Checks index liveness before
+    /// verifying CRC on RAM-only segments.
     fn inspect(&self, addr: Addr) -> Inspect {
-        let Some(Ok(rec)) = self.segs.read(addr) else {
-            return Inspect::Unreadable;
+        let rec = if addr.seg().is_ram_only() {
+            match self.segs.read_unchecked_crc(addr) {
+                Some(Ok(rec)) => rec,
+                _ => return Inspect::Unreadable,
+            }
+        } else {
+            match self.segs.read(addr) {
+                Some(Ok(rec)) => rec,
+                _ => return Inspect::Unreadable,
+            }
         };
         if rec.tombstone {
             return Inspect::Dead;
@@ -1193,18 +1339,13 @@ impl Shard {
         let h = key_hash_of(self.cfg.hash_seed, rec.class, rec.key);
         let probe = probe_of(h, rec.class);
         // Live: some slot points at exactly this address.
-        let Some(slot) = self
-            .index
-            .candidates(probe)
-            .iter()
-            .find(|s| s.addr() == addr)
-        else {
+        let Some(slot) = self.index.find_slot(probe, addr) else {
             return Inspect::Dead;
         };
-        if self
-            .locks
-            .is_held(lock_key(h.bucket(self.cfg.nbuckets), h.tag(), rec.class))
-        {
+        if addr.seg().is_ram_only() && !self.segs.verify_crc(addr, rec.total_len) {
+            return Inspect::Unreadable;
+        }
+        if self.is_key_locked(h, rec.class) {
             return Inspect::Held;
         }
         Inspect::Live {
@@ -1215,6 +1356,14 @@ impl Shard {
             home: rec.home,
             total_len: rec.total_len,
         }
+    }
+
+    #[inline]
+    fn is_key_locked(&self, h: KeyHash, class: Class) -> bool {
+        !self.locks.queues.is_empty()
+            && self
+                .locks
+                .is_held(lock_key(h.bucket(self.cfg.nbuckets), h.tag(), class))
     }
 
     /// True when eviction would have to leave the record at `addr` (a live
@@ -1244,18 +1393,18 @@ impl Shard {
         let rec_total = self.segs.meta(seg).map_or(0, |m| m.rec_total);
         let (mut offset, mut seen) = (from, visited);
         loop {
-            match self.next_record(seg, offset) {
-                Step::Record { addr, next } => {
-                    if self.record_blocked(addr) {
-                        return true;
-                    }
+            match self.next_walk_step(seg, offset) {
+                WalkStep::Held { .. } => return true,
+                WalkStep::Dead { next } | WalkStep::Live { next, .. } => {
                     offset = next;
                     seen = seen.saturating_add(1);
                 }
-                Step::Skip { next } => offset = next,
-                Step::End if self.is_d0(seg) || seen == rec_total => return false,
+                WalkStep::Skip { next } => offset = next,
+                WalkStep::End if self.is_d0(seg) || seen == rec_total => return false,
                 // The walk would sweep the segment (`finish_cursor`).
-                Step::End | Step::Invalid => return self.held_slot_where(|a| a.seg() == seg),
+                WalkStep::End | WalkStep::Invalid => {
+                    return self.held_slot_where(|a| a.seg() == seg)
+                }
             }
         }
     }
@@ -1298,19 +1447,39 @@ impl Shard {
             Inspect::Unreadable if !from_d0 => return self.clear_addr(addr),
             Inspect::Unreadable | Inspect::Dead => return true,
         };
+        self.evict_live_record(
+            addr, h, probe, freq, expire_at, home, total_len, compact, now, out,
+        );
+        true
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn evict_live_record(
+        &mut self,
+        addr: Addr,
+        h: KeyHash,
+        probe: Probe,
+        freq: u8,
+        expire_at: u32,
+        home: Option<Addr>,
+        total_len: u32,
+        compact: bool,
+        now: Time,
+        out: &mut Vec<Action>,
+    ) {
+        let from_d0 = self.is_d0(addr.seg());
         if from_d0 {
             if freq >= HOT_ENTRY_FREQ
                 && self.copy_from_image(probe, addr, HOT_ENTRY_NEW_FREQ, now, false)
             {
                 self.stats.ram_to_hot += 1;
             }
-            return true;
+            return;
         }
         if is_expired(expire_at, now.wall_s) {
-            self.unlink(probe, addr);
+            self.unlink_record_len(probe, addr, total_len, home);
             self.stats.ram_drop_expired += 1;
-            return true;
+            return;
         }
 
         let from_hot = self
@@ -1321,52 +1490,74 @@ impl Shard {
         // (for example after re-entering `live_data_fits` with `ram_free == 0`),
         // fall back to sections 8.3 and 8.4 (spill to SSD or drop).
         let cache_compact = compact && probe.class == Class::Cache;
-        if cache_compact && self.copy_from_image(probe, addr, freq, now, true) {
+        if cache_compact
+            && self.copy_ram_raw_to_hot(probe, addr, total_len, expire_at, freq, now, true)
+        {
             self.evict.compact_hot = true;
             self.stats.ram_to_hot += u64::from(!from_hot);
-            return true;
+            return;
         }
         if from_hot {
             if !cache_compact
                 && wants_hot_copy(true, freq)
-                && self.copy_from_image(probe, addr, freq - HOT_KEEP_FREQ, now, false)
+                && self.copy_ram_raw_to_hot(
+                    probe,
+                    addr,
+                    total_len,
+                    expire_at,
+                    freq - HOT_KEEP_FREQ,
+                    now,
+                    false,
+                )
             {
-                return true;
+                return;
             }
             if let Some(home) = home {
                 // A hot copy is durable: never in a RAM-only shard.
                 let original_len = total_len - std::mem::size_of::<u64>() as u32;
-                self.index
-                    .replace(probe, addr, home, span_of(home.offset(), original_len));
-                self.index.set_freq(probe, home, 0);
-                self.debit_ram_record(addr, Class::Durable);
+                self.index.replace_with_freq(
+                    probe,
+                    addr,
+                    home,
+                    span_of(home.offset(), original_len),
+                    0,
+                );
+                self.debit_ram_record_len(addr, total_len, Class::Durable);
                 self.lower_live(addr.seg());
-                return true;
+                return;
             }
             if !self.cfg.ram_only && self.admit_from_image(h, probe, addr, now, out) {
-                return true;
+                return;
             }
         } else {
             if !cache_compact
                 && wants_hot_copy(false, freq)
-                && self.copy_from_image(probe, addr, HOT_ENTRY_NEW_FREQ, now, false)
+                && self.copy_ram_raw_to_hot(
+                    probe,
+                    addr,
+                    total_len,
+                    expire_at,
+                    HOT_ENTRY_NEW_FREQ,
+                    now,
+                    false,
+                )
             {
                 self.stats.ram_to_hot += 1;
-                return true;
+                return;
             }
             if freq >= 1 && !self.cfg.ram_only && self.admit_from_image(h, probe, addr, now, out) {
-                return true;
+                return;
             }
         }
 
-        self.unlink(probe, addr);
+        self.unlink_record_len(probe, addr, total_len, home);
         self.ghost.insert(h);
         self.stats.ram_drop_cold += 1;
-        true
     }
 
     /// `false`, and nothing changed, when the image cannot be read; the caller
     /// then drops the record, so that no slot outlives its segment.
+    /// The caller has already verified the source record's CRC.
     fn admit_from_image(
         &mut self,
         h: KeyHash,
@@ -1375,13 +1566,67 @@ impl Shard {
         now: Time,
         out: &mut Vec<Action>,
     ) -> bool {
-        let Some(Ok(rec)) = self.segs.read(addr) else {
+        let Some(Ok(rec)) = self.segs.read_unchecked_crc(addr) else {
             return false;
         };
         let owned = OwnedRec::copy(&rec, None, std::mem::take(&mut self.copy_buf));
         self.admit_cache(h, probe, addr, &owned, now, out);
         self.copy_buf = owned.data;
         true
+    }
+
+    /// Copy an already-CRC-verified RAM record directly into `RAM_HOT` without
+    /// staging through `copy_buf` or recomputing its CRC32C.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_ram_raw_to_hot(
+        &mut self,
+        probe: Probe,
+        addr: Addr,
+        total_len: u32,
+        expire_at: u32,
+        freq: u8,
+        now: Time,
+        compact: bool,
+    ) -> bool {
+        let Some(new) = self.append_hot_raw(addr, total_len, expire_at, now, compact) else {
+            return false;
+        };
+        self.index
+            .replace_with_freq(probe, addr, new, span_of(new.offset(), total_len), freq);
+        self.debit_ram_record_len(addr, total_len, probe.class);
+        self.credit_ram_record_len(new, total_len, probe.class);
+        self.lower_live(addr.seg());
+        self.raise_live(new.seg());
+        true
+    }
+
+    fn append_hot_raw(
+        &mut self,
+        src: Addr,
+        total_len: u32,
+        expire_at: u32,
+        now: Time,
+        compact: bool,
+    ) -> Option<Addr> {
+        if let Some(seg) = self.open_hot {
+            if let Some(addr) = self
+                .segs
+                .append_raw_from_ram(seg, src, total_len, expire_at)
+            {
+                return Some(addr);
+            }
+        }
+        if !compact && (self.evict.urgent_evicting || self.ram_available() == 0) {
+            return None;
+        }
+        let seg = self.segs.alloc_ram(Stream::RamHot, now)?;
+        self.evict.compact_hot = false;
+        if let Some(old) = self.open_hot.replace(seg) {
+            self.segs.seal(old);
+            self.queue_ram(Area::Hot, old);
+        }
+        self.segs
+            .append_raw_from_ram(seg, src, total_len, expire_at)
     }
 
     fn copy_from_image(
@@ -3625,5 +3870,126 @@ mod tests {
         );
         rig.unchecked = false;
         rig.check();
+    }
+
+    #[test]
+    fn ram_walk_skips_corrupt_dead_record_crc_but_sweeps_corrupt_live_record() {
+        use crate::api::DiskView;
+        struct NoDisk;
+        impl DiskView for NoDisk {
+            fn read_at(&self, _: u64, len: usize) -> Vec<u8> {
+                vec![0; len]
+            }
+            fn is_stable(&self, _: u64, _: usize) -> bool {
+                true
+            }
+        }
+        let addr_of = |rig: &Rig, key: &[u8]| -> Addr {
+            let h = key_hash_of(rig.shard.cfg.hash_seed, Class::Cache, key);
+            rig.shard
+                .index
+                .candidates(probe_of(h, Class::Cache))
+                .iter()
+                .next()
+                .expect("slot")
+                .addr()
+        };
+
+        // 1. A corrupted value/CRC on a dead RAM record is skipped without
+        // sweeping the segment or losing live siblings.
+        let mut rig = Rig::new(cfg(RAM_SEGS_MIN));
+        assert_eq!(rig.put(b"dead-key", b"dead-val-1234567", 0), Response::Ok);
+        let dead_addr = addr_of(&rig, b"dead-key");
+        assert_eq!(rig.put(b"live-key", b"live-val-1234567", 0), Response::Ok);
+        // Make live-key hot so eviction copies it rather than dropping it.
+        assert_eq!(
+            rig.get(b"live-key"),
+            Response::Value(b"live-val-1234567".to_vec())
+        );
+        assert_eq!(
+            rig.get(b"live-key"),
+            Response::Value(b"live-val-1234567".to_vec())
+        );
+        // Overwrite dead-key so its first record becomes dead in the segment,
+        // and read the new version twice so eviction promotes it to RAM_HOT too.
+        assert_eq!(rig.put(b"dead-key", b"new-dead-val", 0), Response::Ok);
+        assert_eq!(
+            rig.get(b"dead-key"),
+            Response::Value(b"new-dead-val".to_vec())
+        );
+        assert_eq!(
+            rig.get(b"dead-key"),
+            Response::Value(b"new-dead-val".to_vec())
+        );
+        let seg = dead_addr.seg();
+        // Flip a byte in the dead record's value payload (breaking its CRC32C).
+        let dead_off = dead_addr.offset() as usize;
+        if let Some(SegImage::Mutable(buf)) = &mut rig.shard.segs.meta_mut(seg).expect("meta").image
+        {
+            buf.as_mut_slice()[dead_off + 36] ^= 0xFF;
+        }
+        // Seal and walk the segment directly.
+        rig.shard.open_new = None;
+        rig.shard.segs.seal(seg);
+        rig.shard.evict.cursor = Some(Cursor::new(seg));
+        let mut out = Vec::new();
+        let freed = rig.shard.walk_cursor(None, rig.now, &mut out);
+        assert_eq!(freed, 1, "segment freed normally without sweeping");
+        assert_eq!(
+            rig.get(b"live-key"),
+            Response::Value(b"live-val-1234567".to_vec()),
+            "live sibling survives eviction"
+        );
+        assert_eq!(
+            rig.get(b"dead-key"),
+            Response::Value(b"new-dead-val".to_vec())
+        );
+        assert_eq!(rig.shard.check_invariants(&NoDisk), Ok(()));
+
+        // 2. A corrupted CRC on a live RAM record is still caught and swept.
+        let mut rig2 = Rig::new(cfg(RAM_SEGS_MIN));
+        assert_eq!(rig2.put(b"victim", b"payload-bytes-01", 0), Response::Ok);
+        let live_addr = addr_of(&rig2, b"victim");
+        let seg2 = live_addr.seg();
+        let live_off = live_addr.offset() as usize;
+        if let Some(SegImage::Mutable(buf)) =
+            &mut rig2.shard.segs.meta_mut(seg2).expect("meta").image
+        {
+            // Flip a byte inside the value so key matches index, then CRC fails.
+            buf.as_mut_slice()[live_off + 38] ^= 0xFF;
+        }
+        rig2.shard.open_new = None;
+        rig2.shard.segs.seal(seg2);
+        rig2.shard.evict.cursor = Some(Cursor::new(seg2));
+        let mut out2 = Vec::new();
+        let freed2 = rig2.shard.walk_cursor(None, rig2.now, &mut out2);
+        assert_eq!(freed2, 1, "corrupt live segment is swept and freed");
+        assert_eq!(rig2.get(b"victim"), Response::NotFound);
+        assert_eq!(rig2.shard.check_invariants(&NoDisk), Ok(()));
+
+        // 3. A corrupted key byte on a live RAM record makes index lookup miss
+        // during the walk, and finish_cursor catches rec_live != left.len() and sweeps.
+        let mut rig3 = Rig::new(cfg(RAM_SEGS_MIN));
+        assert_eq!(
+            rig3.put(b"key-corrupt", b"payload-bytes-02", 0),
+            Response::Ok
+        );
+        let live_addr3 = addr_of(&rig3, b"key-corrupt");
+        let seg3 = live_addr3.seg();
+        let live_off3 = live_addr3.offset() as usize;
+        if let Some(SegImage::Mutable(buf)) =
+            &mut rig3.shard.segs.meta_mut(seg3).expect("meta").image
+        {
+            // Record header is 32 bytes; key starts at offset + 32.
+            buf.as_mut_slice()[live_off3 + 32] ^= 0xFF;
+        }
+        rig3.shard.open_new = None;
+        rig3.shard.segs.seal(seg3);
+        rig3.shard.evict.cursor = Some(Cursor::new(seg3));
+        let mut out3 = Vec::new();
+        let freed3 = rig3.shard.walk_cursor(None, rig3.now, &mut out3);
+        assert_eq!(freed3, 1, "key-corrupt live segment is swept and freed");
+        assert_eq!(rig3.get(b"key-corrupt"), Response::NotFound);
+        assert_eq!(rig3.shard.check_invariants(&NoDisk), Ok(()));
     }
 }

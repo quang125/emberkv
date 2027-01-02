@@ -33,7 +33,10 @@ use crate::segtab::{Fifo, SegTab};
 use crate::space::SpaceWait;
 use crate::stats::Stats;
 use crate::superblock::Superblock;
-use crate::types::{Addr, Lsn, SegId, Time};
+use crate::types::{Addr, Class, KeyHash, Lsn, SegId, Time};
+
+/// Number of events prefetched together in [`Shard::handle_batch`].
+const PREFETCH_CHUNK: usize = 32;
 
 /// Most RAM segments a shard can address: RAM segment ids, from
 /// `RAM_SEG_BASE` up, must fit in the `SEG_ID_BITS` bits of an address.
@@ -273,11 +276,65 @@ impl Shard {
 
     /// Processes one event.
     pub fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>) {
-        self.handle_event(now, ev, out);
+        self.handle_event(now, ev, None, true, out);
         self.audit_departed();
     }
 
-    fn handle_event(&mut self, now: Time, ev: Event, out: &mut Vec<Action>) {
+    /// Processes a batch of events in order, issuing non-binding two-stage CPU
+    /// prefetch hints (index buckets, then candidate records) across chunks of
+    /// ready requests before executing them. Produces identical actions,
+    /// ordering, and state to calling [`Shard::handle`] on each event in turn.
+    pub fn handle_batch(&mut self, now: Time, events: &mut Vec<Event>, out: &mut Vec<Action>) {
+        if events.len() <= 1 || self.phase != Phase::Ready {
+            for ev in events.drain(..) {
+                self.handle(now, ev, out);
+            }
+            return;
+        }
+        let mut drain = events.drain(..);
+        let mut hashes: [Option<(KeyHash, Class, bool)>; PREFETCH_CHUNK] = [None; PREFETCH_CHUNK];
+        while !drain.as_slice().is_empty() {
+            let chunk_len = drain.as_slice().len().min(PREFETCH_CHUNK);
+            if self.phase == Phase::Ready && chunk_len > 1 {
+                // Stage 1: hash keys once and prefetch primary index buckets
+                // (and ghost slots for cache PUTs).
+                for (i, ev) in drain.as_slice()[..chunk_len].iter().enumerate() {
+                    hashes[i] = match ev {
+                        Event::Request { op, .. } => self.prefetch_op_stage1(op),
+                        _ => None,
+                    };
+                }
+                // Stage 2: inspect primary buckets and prefetch overflow
+                // buckets and candidate RAM records.
+                for item in hashes[..chunk_len].iter().flatten() {
+                    self.prefetch_op_stage2(item.0, item.1, item.2);
+                }
+            } else {
+                hashes[..chunk_len].fill(None);
+            }
+            for pre in hashes[..chunk_len].iter().copied() {
+                let Some(ev) = drain.next() else {
+                    break;
+                };
+                let prehashed = (self.phase == Phase::Ready)
+                    .then(|| pre.map(|(h, class, _)| (h, class)))
+                    .flatten();
+                self.handle_event(now, ev, prehashed, false, out);
+                self.audit_departed();
+            }
+        }
+        drop(drain);
+        self.refresh_gauges();
+    }
+
+    fn handle_event(
+        &mut self,
+        now: Time,
+        ev: Event,
+        prehashed: Option<(KeyHash, Class)>,
+        refresh_gauges: bool,
+        out: &mut Vec<Action>,
+    ) {
         if self.phase == Phase::Stopped {
             return;
         }
@@ -296,7 +353,7 @@ impl Shard {
                         if self.wait.is_full() {
                             self.wake_waiting(now, out);
                         }
-                        self.submit_request(conn, req_id, op, now, out);
+                        self.submit_request_with_hash(conn, req_id, op, prehashed, now, out);
                     }
                 }
             }
@@ -310,9 +367,15 @@ impl Shard {
             Event::WriteDone { io, result } => self.io_done(Done::Write, io, result, now, out),
             Event::SyncDone { io, result } => self.io_done(Done::Sync, io, result, now, out),
         }
-        self.wake_waiting_now(now, out);
-        self.drain_step(now, out);
-        self.refresh_gauges();
+        if !self.wait.is_empty() {
+            self.wake_waiting_now(now, out);
+        }
+        if self.phase == Phase::Draining {
+            self.drain_step(now, out);
+        }
+        if refresh_gauges {
+            self.refresh_gauges();
+        }
     }
 
     /// A `Read` completed. An id this shard is not waiting for is ignored.
@@ -436,13 +499,18 @@ impl Shard {
     /// INV-24 for the slots that left their address in this call: none was one
     /// that the holder of its key lock has saved.
     fn audit_departed(&mut self) {
-        if let Some(detail) = self.departed_violation() {
-            let _ = self.lock_violation.set(detail);
+        if !self.locks.queues.is_empty() {
+            if let Some(detail) = self.departed_violation() {
+                let _ = self.lock_violation.set(detail);
+            }
         }
         self.index.clear_departed();
     }
 
     pub(crate) fn departed_violation(&self) -> Option<String> {
+        if self.locks.queues.is_empty() {
+            return None;
+        }
         self.index.departed().iter().find_map(|&(lock, addr)| {
             if !self.locks.is_held(lock) {
                 return None;
@@ -454,12 +522,7 @@ impl Shard {
                 IoPurpose::VerifyRead { op, addr, .. } if op == id => Some(addr),
                 _ => None,
             }));
-            let gone = saved.contains(&addr)
-                && !self
-                    .index
-                    .candidates(probe)
-                    .iter()
-                    .any(|s| s.addr() == addr);
+            let gone = saved.contains(&addr) && self.index.find_slot(probe, addr).is_none();
             gone.then(|| format!("INV-24: missing slot at {addr:?} for key lock {lock:#x}"))
         })
     }
@@ -538,6 +601,10 @@ impl Shard {
 impl Machine for Shard {
     fn handle(&mut self, now: Time, ev: Event, out: &mut Vec<Action>) {
         Shard::handle(self, now, ev, out);
+    }
+
+    fn handle_batch(&mut self, now: Time, events: &mut Vec<Event>, out: &mut Vec<Action>) {
+        Shard::handle_batch(self, now, events, out);
     }
 
     fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
@@ -1532,6 +1599,81 @@ mod tests {
         rig.now = at(1005);
         assert_eq!(rig.get(b"k"), Response::NotFound);
         assert_eq!(rig.shard.index.used_slots(), 0);
+    }
+
+    #[test]
+    fn handle_batch_is_identical_to_sequential_handle() {
+        use emberkv_hash::Crc32c;
+
+        let digest_actions = |actions: &[Action]| -> u32 {
+            let mut h = Crc32c::new();
+            for a in actions {
+                a.digest(&mut h);
+            }
+            h.finish()
+        };
+
+        let mut seq = Rig::new(cfg(RAM_SEGS_MIN));
+        let mut bat = Rig::new(cfg(RAM_SEGS_MIN));
+        let now = at(2000);
+
+        let make_events = |round: u32| -> Vec<Event> {
+            let mut evs = Vec::new();
+            for i in 0u32..80 {
+                let k = format!("k-{:04}", (i + round * 17) % 45).into_bytes();
+                let op = match i % 5 {
+                    0 | 1 => Op::Put {
+                        class: Class::Cache,
+                        key: k,
+                        value: vec![(i.wrapping_add(round)) as u8; 1024],
+                        ttl_s: if i % 10 == 0 { 50 } else { 0 },
+                    },
+                    2 | 3 => Op::Get {
+                        class: Class::Cache,
+                        key: k,
+                    },
+                    _ if i == 79 => Op::Stats,
+                    _ => Op::Delete {
+                        class: Class::Cache,
+                        key: k,
+                    },
+                };
+                evs.push(Event::Request {
+                    conn: CONN,
+                    req_id: round * 1000 + i,
+                    op,
+                });
+            }
+            evs
+        };
+
+        for round in 0..8u32 {
+            let evs_seq = make_events(round);
+            let mut evs_bat = make_events(round);
+            let t = Time {
+                mono_ns: now.mono_ns + u64::from(round) * 1_000_000,
+                wall_s: now.wall_s + round * 10,
+            };
+            let mut out_seq = Vec::new();
+            for ev in evs_seq {
+                Machine::handle(&mut seq.shard, t, ev, &mut out_seq);
+            }
+            let mut out_bat = Vec::new();
+            Machine::handle_batch(&mut bat.shard, t, &mut evs_bat, &mut out_bat);
+            assert!(evs_bat.is_empty());
+            assert_eq!(
+                digest_actions(&out_bat),
+                digest_actions(&out_seq),
+                "round {round} action digest differs"
+            );
+            assert_eq!(
+                fingerprint(&bat.shard),
+                fingerprint(&seq.shard),
+                "round {round} shard state differs"
+            );
+        }
+        assert_eq!(seq.shard.check_invariants(&NoDisk), Ok(()));
+        assert_eq!(bat.shard.check_invariants(&NoDisk), Ok(()));
     }
 
     // The tests of store time that read no private state, and the ones of PUT, GET,

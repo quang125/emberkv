@@ -73,6 +73,11 @@ const STOP_FLUSH_WAIT: Duration = Duration::from_millis(500);
 /// completion to reap either, so that the loop does not spin meanwhile.
 const REFUSED_PAUSE: Duration = Duration::from_millis(1);
 
+/// Maximum number of events processed before draining emitted actions into
+/// connection send buffers, keeping peak simultaneously live `Response::Value`
+/// allocations small and preventing heap-trim page-zeroing churn on bursts.
+const EVENT_CHUNK: usize = 32;
+
 /// How a `Trim` is done: the range reads as 0 and the file keeps its space.
 /// `PUNCH_HOLE` would give the space back, and a later write could then find
 /// the file system full.
@@ -449,6 +454,8 @@ pub struct Driver<M: Machine> {
     stopped: bool,
     /// Events of the current batch, in completion order.
     events: Vec<Event>,
+    /// Reusable chunk buffer for feeding events to `Machine::handle_batch`.
+    event_chunk: Vec<Event>,
     /// Actions of the current batch, in emitted order.
     actions: Vec<Action>,
     /// Reaped completions: `(user_data, result)`.
@@ -655,6 +662,7 @@ impl<M: Machine> Driver<M> {
             shutdown_sent: false,
             stopped: false,
             events: Vec::new(),
+            event_chunk: Vec::with_capacity(EVENT_CHUNK),
             actions,
             completions: Vec::new(),
             to_flush: Vec::new(),
@@ -809,17 +817,47 @@ impl<M: Machine> Driver<M> {
         self.resume_accept()?;
         let real = sys::now();
         // Every deadline up to now is served by this turn's tick.
-        self.wakes = self.wakes.split_off(&real.mono_ns.saturating_add(1));
+        while self.wakes.first().is_some_and(|&at| at <= real.mono_ns) {
+            self.wakes.pop_first();
+        }
         let now = match self.wall_scale {
             Some((scale, mono, wall)) => scale_wall(real, mono, wall, scale),
             None => real,
         };
         before_handle(self, now);
         let mut events = std::mem::take(&mut self.events);
-        for ev in events.drain(..) {
-            self.machine.handle(now, ev, &mut self.actions);
+        if events.len() <= EVENT_CHUNK {
+            self.machine
+                .handle_batch(now, &mut events, &mut self.actions);
+            self.events = events;
+        } else {
+            let mut chunk = std::mem::take(&mut self.event_chunk);
+            let mut drain = events.drain(..);
+            let mut err = None;
+            while !drain.as_slice().is_empty() {
+                chunk.clear();
+                for _ in 0..EVENT_CHUNK {
+                    let Some(ev) = drain.next() else {
+                        break;
+                    };
+                    chunk.push(ev);
+                }
+                self.machine
+                    .handle_batch(now, &mut chunk, &mut self.actions);
+                if let Err(e) = self.perform_actions(on_reply) {
+                    err = Some(e);
+                    break;
+                }
+            }
+            drop(drain);
+            chunk.clear();
+            self.event_chunk = chunk;
+            events.clear();
+            self.events = events;
+            if let Some(e) = err {
+                return Err(e);
+            }
         }
-        self.events = events;
         self.machine.tick(now, &mut self.actions);
         self.perform_actions(on_reply)?;
         self.submit_files()?;

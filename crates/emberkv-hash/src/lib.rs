@@ -166,15 +166,62 @@ impl Xxh64 {
     }
 }
 
+/// Finalize XXH64 over a tail slice (< STRIPE bytes) once `hash` has been
+/// seeded with either the converged accumulators or `seed + PRIME64_5` plus
+/// `total_len`.
+#[inline]
+fn xxh64_tail_and_avalanche(mut hash: u64, tail: &[u8]) -> u64 {
+    let (lanes, rest) = tail.as_chunks::<LANE>();
+    for lane in lanes {
+        hash ^= xxh_round(0, u64::from_le_bytes(*lane));
+        hash = hash
+            .rotate_left(TAIL_LANE_ROT)
+            .wrapping_mul(PRIME64_1)
+            .wrapping_add(PRIME64_4);
+    }
+    let (halves, bytes) = rest.as_chunks::<HALF_LANE>();
+    for half in halves {
+        hash ^= u64::from(u32::from_le_bytes(*half)).wrapping_mul(PRIME64_1);
+        hash = hash
+            .rotate_left(TAIL_HALF_ROT)
+            .wrapping_mul(PRIME64_2)
+            .wrapping_add(PRIME64_3);
+    }
+    for &byte in bytes {
+        hash ^= u64::from(byte).wrapping_mul(PRIME64_5);
+        hash = hash.rotate_left(TAIL_BYTE_ROT).wrapping_mul(PRIME64_1);
+    }
+
+    let [s1, s2, s3] = AVALANCHE_SHIFT;
+    hash ^= hash >> s1;
+    hash = hash.wrapping_mul(PRIME64_2);
+    hash ^= hash >> s2;
+    hash = hash.wrapping_mul(PRIME64_3);
+    hash ^ (hash >> s3)
+}
+
 /// XXH64 of `data` with the given seed.
 pub fn xxh64(seed: u64, data: &[u8]) -> u64 {
+    if data.len() < STRIPE {
+        let hash = seed.wrapping_add(PRIME64_5).wrapping_add(data.len() as u64);
+        return xxh64_tail_and_avalanche(hash, data);
+    }
     let mut state = Xxh64::new(seed);
     state.update(data);
     state.finish()
 }
 
 /// XXH64 of `[class_byte] ++ key` with the given seed, computed without allocating.
+#[inline]
 pub fn key_hash(seed: u64, class_byte: u8, key: &[u8]) -> u64 {
+    let total = key.len() + 1;
+    if total < STRIPE {
+        let mut buf = [0u8; STRIPE];
+        buf[0] = class_byte;
+        buf[1..total].copy_from_slice(key);
+        let hash = seed.wrapping_add(PRIME64_5).wrapping_add(total as u64);
+        return xxh64_tail_and_avalanche(hash, &buf[..total]);
+    }
     let mut state = Xxh64::new(seed);
     state.update(std::slice::from_ref(&class_byte));
     state.update(key);

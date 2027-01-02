@@ -371,7 +371,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError> {
 fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Result<(), BenchError> {
     if let Some(path) = &spec.out_path {
         let report = RunReport {
-            params: spec.params(r.nshards),
+            params: spec.params(r.nshards, r.ram_gb),
             client_connections: r.client_connections,
             ops: r.ops,
             requests: r.requests,
@@ -665,9 +665,9 @@ impl TargetCfg {
         } else {
             None
         };
-        let ram_gb: f64 = flags
-            .optional("ram-gb")?
-            .unwrap_or(DEFAULT_RAM_GB_PER_SHARD * f64::from(shards));
+        let ram_gb_opt: Option<f64> = flags.optional("ram-gb")?;
+        let ram_gb_explicit = ram_gb_opt.is_some();
+        let ram_gb: f64 = ram_gb_opt.unwrap_or(DEFAULT_RAM_GB_PER_SHARD * f64::from(shards));
         if !(ram_gb.is_finite() && ram_gb > 0.0) {
             return usage("--ram-gb must be a positive number");
         }
@@ -688,6 +688,7 @@ impl TargetCfg {
         }
         Ok(TargetCfg::Embedded(EmbeddedCfg {
             ram_gb,
+            ram_gb_explicit,
             shards,
             expected_shards,
             max_keys,
@@ -1637,7 +1638,7 @@ impl RunSpec {
         })
     }
 
-    fn params(&self, actual_nshards: u16) -> Vec<(String, String)> {
+    fn params(&self, actual_nshards: u16, actual_ram_gb: Option<f64>) -> Vec<(String, String)> {
         let mut p = vec![("command".into(), self.command.into())];
         if let Some(w) = self.workload {
             p.push(("workload".into(), w.name().into()));
@@ -1657,7 +1658,10 @@ impl RunSpec {
                     p.push(("dir".into(), dir.display().to_string()));
                 }
                 p.push(("shards".into(), actual_nshards.to_string()));
-                p.push(("ram_gb".into(), format!("{}", e.ram_gb)));
+                p.push((
+                    "ram_gb".into(),
+                    format!("{}", actual_ram_gb.unwrap_or(e.ram_gb)),
+                ));
                 if e.dir.is_none() {
                     p.push(("max_keys".into(), e.max_keys.to_string()));
                     p.push(("hash_seed".into(), e.hash_seed.to_string()));
@@ -1828,6 +1832,7 @@ struct WorkerResult {
 #[derive(Debug, Clone)]
 struct MixResult {
     nshards: u16,
+    ram_gb: Option<f64>,
     client_connections: usize,
     ops: u64,
     requests: u64,
@@ -2589,6 +2594,7 @@ fn execute_run_stoppable(
         None
     };
 
+    let actual_ram_gb = embedded_store.as_ref().map(EmbeddedStore::ram_gb);
     let had_embedded = embedded_store.is_some();
     if let Some(store) = embedded_store.as_mut() {
         store.shutdown().map_err(BenchError::Failed)?;
@@ -2647,6 +2653,7 @@ fn execute_run_stoppable(
         .collect();
     Ok(MixResult {
         nshards: nshards as u16,
+        ram_gb: actual_ram_gb,
         client_connections,
         ops,
         requests,
