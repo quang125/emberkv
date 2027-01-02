@@ -140,9 +140,15 @@ sizing, emberkv reserves 114 GiB.
 
 ```bash
 scripts/bench-h5.sh plan --out ./bench-results/h5 --work-dir /mnt/bench-ssd \
-    --rocksdb-malloc "$JEMALLOC_SO"
+    --mem-limit 8G --rocksdb-malloc "$JEMALLOC_SO" --cache-size 7784628224
+```
+
+Run the measurement campaign with an 8 GiB cap per engine, jemalloc for
+RocksDB, and its full 7,784,628,224-byte block cache.
+
+```bash
 scripts/bench-h5.sh run --out ./bench-results/h5 --work-dir /mnt/bench-ssd \
-    --rocksdb-malloc "$JEMALLOC_SO"
+    --mem-limit 8G --rocksdb-malloc "$JEMALLOC_SO" --cache-size 7784628224
 ```
 
 The runner uses a fresh scratch directory per attempt and removes that
@@ -209,11 +215,12 @@ unavailable. The attempt fails in either case.
 
 A failed latest attempt causes a nonzero campaign exit and withholds its
 series median and range. After a successful retry, the summary shows the
-latest complete measurements. The report makes H5 `INCONCLUSIVE` when an
-earlier attempt failed and includes the count and statuses in the evidence
-table. The mounted runner records `preparation: none`. The report accepts
-paired measurements made on the same mounted file system and labels them
-accordingly.
+latest complete measurements. The report makes H5 `INCONCLUSIVE` if any
+pair was retried or if the attempt archives, published files, or
+`run-order.tsv` disagree. It includes attempt counts and earlier failures
+in the evidence table. The mounted runner records `preparation: none`.
+The report accepts paired measurements made on the same mounted file
+system and labels them accordingly.
 
 The RocksDB driver's `run-<i>-h5-config.json` is also accepted by
 `scripts/bench-run.sh` for building the series configuration in a prepared

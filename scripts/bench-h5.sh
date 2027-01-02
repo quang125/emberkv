@@ -334,11 +334,16 @@ worker='
     control=$1 steps=$2
     shift 2
     while IFS=: read -r hierarchy controllers path; do
-        if [[ $hierarchy == 0 && -z $controllers && $path == /* ]]; then
-            printf "%s\n" "$path" >"$control/cgroup"
+        if [[ $hierarchy == 0 && -z $controllers && $path == /* && $path != / ]]; then
+            printf "%s\n" "$path" >"$control/cgroup.tmp" &&
+                mv -- "$control/cgroup.tmp" "$control/cgroup" || exit 1
             break
         fi
     done <"${BENCH_PROC_ROOT:-/proc}/self/cgroup"
+    if [[ ! -s $control/cgroup ]]; then
+        echo "H5 worker: no non-root cgroup v2 scope" >&2
+        exit 1
+    fi
     read -r start && [[ $start == start ]] || exit 1
     rc=0
     bash -c "$steps" h5 "$@" || rc=$?
@@ -359,6 +364,7 @@ import time
 control, base, root = map(Path, sys.argv[1:4])
 root = root.resolve()
 process = subprocess.Popen(sys.argv[4:], stdin=subprocess.PIPE, text=True)
+startup_deadline = time.monotonic() + 30
 cgroup = None
 started = False
 observed_kill = None
@@ -382,14 +388,15 @@ def write_events(events):
 
 try:
     while process.poll() is None:
+        if not started and time.monotonic() >= startup_deadline:
+            raise ValueError("timed out waiting for the H5 scope to start")
         if cgroup is None:
             path = control / "cgroup"
             if path.is_file():
                 relative = path.read_text().removeprefix("/").strip()
-                if relative:
-                    cgroup = (root / relative).resolve()
-                    if not cgroup.is_relative_to(root):
-                        raise ValueError("scope is outside the cgroup hierarchy")
+                cgroup = (root / relative).resolve()
+                if cgroup == root or not cgroup.is_relative_to(root):
+                    raise ValueError("expected a non-root scope in the cgroup hierarchy")
         if cgroup is not None:
             try:
                 finished = (control / "finished").exists()
@@ -413,6 +420,8 @@ try:
         time.sleep(0.1)
 except (OSError, ValueError) as error:
     print(f"H5 memory collector: {error}", file=sys.stderr)
+    if not started:
+        process.kill()
 finally:
     try:
         process.stdin.close()

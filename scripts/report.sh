@@ -713,6 +713,8 @@ class Comparison:
     mount: tuple = None
     preparation: str = None
     fixed_timing: tuple = None
+    fixed_mounted: bool = False
+    attempt_statuses: dict = field(default_factory=dict)
     attempt_counts: list = field(default_factory=list)
     prior_failures: list = field(default_factory=list)
 
@@ -874,15 +876,29 @@ def merge_bench_report(evidence, name, index, normalized, ops, required=False):
     return sections
 
 
+def read_h5_memory_events(evidence, path, status):
+    lines = [line.split() for line in evidence.lines(path)]
+    require(all(len(fields) == 2 for fields in lines), "invalid H5 memory.events")
+    events = unique(lines)
+    kills = metric(events, "oom_kill", integer=True)
+    group_kills = metric({"oom_group_kill": 0, **events}, "oom_group_kill", integer=True)
+    require(status != "OK" or kills + group_kills == 0,
+            f"H5 successful attempt lacks clean cgroup memory evidence ({path})")
+
+
 def read_h5_attempts(comparison, name, summary):
     evidence = comparison.result.evidence
-    archives = evidence.paths(name, "run-*-attempt-*")
-    if "attempt_counts" not in summary and not archives:
-        require(summary.get("warmup_mode") != "fixed", "fixed mounted H5 needs attempt history")
-        return
-    ids = list(range(1, int(metric(summary, "runs_requested", True, True)) + 1))
+    archives = set(evidence.paths(name, "run-*-attempt-*"))
+    require(archives or not comparison.fixed_mounted, "fixed mounted H5 needs attempt history")
+    requested = int(metric(summary, "runs_requested", True, True))
+    if archives:
+        require(len(archives) >= requested, "missing H5 attempt")
+        ids = range(1, requested + 1)
+    else:
+        ids = run_ids(evidence, name, "run-", "-metrics")
+        require(len(ids) == requested, "run count disagrees with summary")
     by_run = {index: {} for index in ids}
-    for path in archives:
+    for path in sorted(archives):
         match = re.fullmatch(r"run-([1-9][0-9]*)-attempt-([1-9][0-9]*)", Path(path).name)
         require(match, "invalid H5 attempt filename")
         index, attempt = map(int, match.groups())
@@ -891,30 +907,86 @@ def read_h5_attempts(comparison, name, summary):
         require(status == "OK" or re.fullmatch(r"FAILED \([^\n]+\)(?: \(cleanup failed\))?", status),
                 "invalid H5 attempt status")
         by_run[index][attempt] = status
+    for suffix in ("status", "memory-events"):
+        for path in evidence.paths(name, f"run-*-{suffix}.txt"):
+            match = re.fullmatch(rf"run-([1-9][0-9]*)-{suffix}\.txt", Path(path).name)
+            require(match and int(match[1]) in ids, f"extra or invalid H5 evidence {path}")
     current = []
     for index, attempts in by_run.items():
+        if not archives:
+            attempts[1] = "OK"
         count = len(attempts)
         require(count > 0 and sorted(attempts) == list(range(1, count + 1)), "missing H5 attempt")
-        latest = evidence.read(f"{name}/run-{index}-status.txt").strip()
-        require(latest == attempts[count], "latest H5 attempt disagrees with archive")
-        current.append(latest)
-        comparison.attempt_counts.append(count)
+        current.append(attempts[count])
+        comparison.attempt_statuses.update({(index, n): status for n, status in attempts.items()})
+        if archives:
+            comparison.attempt_counts.append(count)
         comparison.prior_failures.extend(
             dict(run=index, attempt=n, status=attempts[n])
             for n in range(1, count) if attempts[n] != "OK")
-    failure_count = len(comparison.prior_failures)
-    comparison.result.notes.append(
-        f"{sum(comparison.attempt_counts)} attempts ({', '.join(map(str, comparison.attempt_counts))} per run)"
-        f", {failure_count} earlier failure{'s' if failure_count != 1 else ''}")
-    for failure in comparison.prior_failures:
+    if archives:
+        failure_count = len(comparison.prior_failures)
         comparison.result.notes.append(
-            f"run {failure['run']} attempt {failure['attempt']}: {failure['status']}")
-    require(summary["attempt_counts"] == comparison.attempt_counts
-            and summary["attempts"] == sum(comparison.attempt_counts)
-            and summary["prior_failures"] == comparison.prior_failures
-            and summary["run_statuses"] == current
-            and (summary["status"] == "ok") == all(status == "OK" for status in current),
-            "H5 attempt history disagrees with summary")
+            f"{sum(comparison.attempt_counts)} attempts ({', '.join(map(str, comparison.attempt_counts))} per run)"
+            f", {failure_count} earlier failure{'s' if failure_count != 1 else ''}")
+        for failure in comparison.prior_failures:
+            comparison.result.notes.append(
+                f"run {failure['run']} attempt {failure['attempt']}: {failure['status']}")
+    counts = comparison.attempt_counts or [1] * len(ids)
+    expected = dict(attempt_counts=counts, attempts=sum(counts),
+                    prior_failures=comparison.prior_failures, run_statuses=current)
+    for key, value in expected.items():
+        if comparison.fixed_mounted or key in summary:
+            require(summary[key] == value, "H5 attempt history disagrees with summary")
+    if archives:
+        require((summary["status"] == "ok") == all(status == "OK" for status in current),
+                "H5 attempt history disagrees with summary")
+    for index, attempts in by_run.items():
+        base = f"run-{index}"
+        if archives:
+            for n, status in sorted(attempts.items()):
+                archive = f"{name}/{base}-attempt-{n}"
+                filename = f"{base}-memory-events.txt"
+                if (comparison.fixed_mounted and status == "OK") or evidence.paths(archive, filename):
+                    read_h5_memory_events(evidence, f"{archive}/{filename}", status)
+            archive = f"{name}/{base}-attempt-{len(attempts)}"
+            root_files = {Path(path).name for path in evidence.paths(name, f"{base}-*")
+                          if path not in archives}
+            attempt_files = {Path(path).name for path in evidence.paths(archive, f"{base}-*")}
+            require(root_files == attempt_files, "latest H5 attempt files disagree with archive")
+            for filename in sorted(root_files):
+                require(evidence.read(f"{name}/{filename}") == evidence.read(f"{archive}/{filename}"),
+                        f"latest H5 attempt disagrees with archive ({filename})")
+        elif evidence.paths(name, f"{base}-status.txt"):
+            path = f"{name}/{base}-status.txt"
+            status = evidence.read(path).strip()
+            require(status == "OK", f"H5 {base}-status.txt records {status}")
+        if not archives and evidence.paths(name, f"{base}-memory-events.txt"):
+            read_h5_memory_events(evidence, f"{name}/{base}-memory-events.txt", "OK")
+
+
+def read_h5_run_order(evidence, comparisons):
+    path = "run-order.tsv"
+    fixed_mounted = any(comparisons[name].fixed_mounted for name in H5_NAMES)
+    if not fixed_mounted and not evidence.paths(".", path):
+        return
+    header, *lines = evidence.lines(path) or [""]
+    legacy = header == "workload\trun\tsystem\tstatus" and not fixed_mounted
+    require(legacy or header == "workload\trun\tattempt\tsystem\tstatus", "invalid run-order.tsv header")
+    expected = {}
+    for name in H5_NAMES:
+        for (index, attempt), status in comparisons[name].attempt_statuses.items():
+            expected[name[-1].upper(), str(index), str(attempt), name.split("-", 1)[0]] = status
+    rows = []
+    for line in lines:
+        fields = line.split("\t")
+        require(len(fields) == (4 if legacy else 5), "invalid run-order.tsv row")
+        if legacy:
+            fields.insert(2, "1")
+        *key, status = fields
+        require(status == "OK", f"run-order.tsv records {status}")
+        rows.append((tuple(key), status))
+    require(unique(rows) == expected, "run-order.tsv disagrees with H5 attempt history")
 
 
 FIXED_H5_TIMING = ("conns", "seconds", "seed", "fixed_warmup_seconds", "sample_seconds")
@@ -960,8 +1032,9 @@ def read_comparison(root, expected, name):
                 and summary["name"] == name,
                 "unsupported summary schema or name differs from directory")
         if name in H5_NAMES:
+            comparison.fixed_mounted = summary.get("warmup_mode") == "fixed"
             read_h5_attempts(comparison, name, summary)
-        fixed_mounted = name in H5_NAMES and summary.get("warmup_mode") == "fixed"
+        fixed_mounted = comparison.fixed_mounted
         require(summary["status"] == "ok", f"producer status {summary['status']}: {summary['error']}")
         prep = summary["preparation"]
         allowed_preps = ("blkdiscard", "mkfs", "both", "none") if name in H5_NAMES else ("blkdiscard", "mkfs", "both")
@@ -978,6 +1051,8 @@ def read_comparison(root, expected, name):
         require(ids == run_ids(evidence, name, "run-", "-env.json"), "environment snapshots do not match runs")
         require(not evidence.paths(name, "run-*-counter-error"), "run recorded a drive counter error")
         prefix, suffix = bench_report_name(evidence, name)
+        if comparison.attempt_counts and name.startswith("emberkv-h5-ycsb-"):
+            require(prefix == "run-", "H5 benchmark report is missing from archived attempt files")
         require_report = (name in EMBERKV_REPORT_REQUIRED
                           or bool(evidence.paths(name, f"{prefix}*{suffix}")))
         if require_report:
@@ -990,6 +1065,7 @@ def read_comparison(root, expected, name):
             require(ids == run_ids(evidence, name, sa_pre, sa_suf),
                     "stats-after snapshots do not match runs")
         has_mem_peak = bool(evidence.paths(name, "run-*-memory-peak.txt"))
+        require(has_mem_peak or not fixed_mounted, "H5 successful attempt lacks cgroup memory peak")
         if has_mem_peak:
             require(ids == run_ids(evidence, name, "run-", "-memory-peak.txt"),
                     "memory-peak files do not match runs")
@@ -1069,13 +1145,6 @@ def read_comparison(root, expected, name):
                 if index == ids[0]:
                     comparison.fixed_timing = timing
                 require(comparison.fixed_timing == timing, "H5 timing differs across runs")
-                if fixed_mounted:
-                    event_lines = [line.split() for line in evidence.lines(f"{base}-memory-events.txt")]
-                    require(all(len(fields) == 2 for fields in event_lines), "invalid H5 memory.events")
-                    events = unique(event_lines)
-                    require(has_mem_peak and metric(events, "oom_kill", integer=True) == 0
-                            and metric({"oom_group_kill": 0, **events}, "oom_group_kill", integer=True) == 0,
-                            "H5 successful attempt lacks clean cgroup memory evidence")
             if require_trace_summary:
                 validate_trace_summary(evidence, f"{base}-trace-summary.txt")
                 if "ops" in normalized or "elapsed_s" in normalized:
@@ -1127,6 +1196,11 @@ def read_comparison(root, expected, name):
 
 def read_h5(root, comparisons, is_vm=False):
     result = Result(Evidence(root))
+    order_issue = None
+    try:
+        read_h5_run_order(result.evidence, comparisons)
+    except Invalid as error:
+        order_issue = str(error)
     rows = []
     workload_ratios = {}
     ratios = []
@@ -1138,15 +1212,20 @@ def read_h5(root, comparisons, is_vm=False):
     for workload in "ABC":
         ember, rocks = (comparisons[f"{system}-h5-ycsb-{workload.lower()}"]
                         for system in ("emberkv", "rocksdb"))
-        sources = Evidence(root, ember.result.evidence.files | rocks.result.evidence.files)
+        sources = Evidence(root, ember.result.evidence.files | rocks.result.evidence.files
+                           | (result.evidence.files & {"run-order.tsv"}))
         result.evidence.files.update(sources.files)
         count = min(ember.result.runs, rocks.result.runs)
         w_ratio = w_min = w_max = None
         reasons = ember.result.issues + rocks.result.issues
+        if order_issue:
+            reasons.append(order_issue)
         attempt_notes = [f"{system} {note}" for system, run in (("emberkv", ember), ("RocksDB", rocks))
                          for note in run.result.notes]
         if ember.prior_failures or rocks.prior_failures:
             reasons.append("Earlier paired attempts failed")
+        if any(count != 1 for count in ember.attempt_counts + rocks.attempt_counts):
+            reasons.append("Repeated H5 attempts")
         if ember.attempt_counts != rocks.attempt_counts:
             reasons.append("Unpaired H5 attempt counts")
         if not reasons:

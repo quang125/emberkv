@@ -811,20 +811,24 @@ U64 delta(U64 before, U64 after, U64 scale = 1) {
     return (after - before) * scale;
 }
 
+std::string json_number(double value) {
+    std::array<char, 32> buffer{};
+    const auto converted = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
+    if (converted.ec != std::errc{}) {
+        throw std::runtime_error("cannot render configuration number");
+    }
+    return std::string(buffer.data(), converted.ptr);
+}
+
 void write_config(const Config& cfg) {
     const auto& work = cfg.workload;
     const auto path = cfg.out_dir / ("run-" + std::to_string(cfg.run_index) + "-h5-config.json");
-    std::array<char, 32> theta{};
-    const auto converted = std::to_chars(theta.data(), theta.data() + theta.size(), work.theta);
-    if (converted.ec != std::errc{}) {
-        throw std::runtime_error("cannot render --zipf");
-    }
     std::ofstream out(path);
     out << "{\n"
         << "  \"workload\": \"" << cfg.profile << "\",\n"
         << "  \"transport\": \"embedded\",\n"
         << "  \"durability\": \"fsync-before-ack\",\n"
-        << "  \"zipf\": " << std::string_view(theta.data(), converted.ptr - theta.data()) << ",\n"
+        << "  \"zipf\": " << json_number(work.theta) << ",\n"
         << "  \"mode\": \"closed\",\n"
         << "  \"durable_pct\": 100,\n"
         << "  \"ttl\": 0,\n"
@@ -836,8 +840,8 @@ void write_config(const Config& cfg) {
         << "  \"data_bytes\": " << work.keys * cfg.record_bytes() << ",\n"
         << "  \"seed\": " << work.seed << ",\n"
         << "  \"conns\": " << cfg.conns << ",\n"
-        << "  \"seconds\": " << cfg.seconds << ",\n"
-        << "  \"fixed_warmup_seconds\": " << cfg.fixed_warmup_seconds << ",\n"
+        << "  \"seconds\": " << json_number(cfg.seconds) << ",\n"
+        << "  \"fixed_warmup_seconds\": " << json_number(cfg.fixed_warmup_seconds) << ",\n"
         << "  \"sample_seconds\": " << sample_seconds << ",\n"
         << "  \"sync\": true,\n"
         << "  \"use_fsync\": false,\n"

@@ -288,6 +288,25 @@ PYTHON
 grep -q '4 attempts (1, 2, 1 per run), 1 earlier failure' "$tmp/report.md"
 grep -q 'run 2 attempt 1: FAILED (OOM kill)' "$tmp/report.md"
 grep -q 'Earlier paired attempts failed' "$tmp/report.md"
+
+# A worker in the root cgroup must exit before waiting for the collector.
+printf '0::/\n' >"$proc/self-cgroup"
+rc=0
+H5_TEST_LOG="$tmp/root-cgroup-commands" timeout 60 "$runner" run \
+    --out "$tmp/root-cgroup-results" --work-dir "$work" --mem-limit 1G --headroom-mib 128 \
+    --ember-format "$bin/ember-format" --ember-bench "$bin/ember-bench" \
+    --rocksdb-driver "$bin/rocks-driver" --rocksdb-malloc "$H5_TEST_ALLOCATOR" \
+    >"$tmp/root-cgroup.log" 2>&1 || rc=$?
+if [[ $rc != 1 ]]; then
+    cat "$tmp/root-cgroup.log" >&2
+    echo "expected a failed root-cgroup campaign (1), got $rc" >&2
+    exit 1
+fi
+grep -q 'no non-root cgroup v2 scope' \
+    "$tmp/root-cgroup-results/emberkv-h5-ycsb-a/run-1-scope.log"
+[[ $(grep -c '^\[' "$tmp/root-cgroup-commands" || true) == 0 ]]
+printf '0::/test\n' >"$proc/self-cgroup"
+
 # Block-size sensitivity flag accepts 8192 and 16384 and rejects other sizes.
 for bs in 8192 16384; do
     plan_bs="$("$runner" plan --out "$tmp/plan-bs" --work-dir "$tmp/work-bs" --block-size "$bs")"

@@ -31,7 +31,7 @@
 //!   key lock.
 //!
 //! Every error string starts with the id of the invariant, as `INV-7: ...`.
-//! Whatever structural invariant a later stage adds goes into both checks.
+//! The cleaner index is checked only at `Depth::Full`.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
