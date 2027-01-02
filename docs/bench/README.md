@@ -139,6 +139,9 @@ runbook:
        from `measure_device_bytes_written` / `measure_ssd_bytes_written`.
      - For RocksDB `db_bench`, verify 3 consecutive stable windows from its
        periodic interval output (`TO VERIFY`; see [rocksdb.md](rocksdb.md)).
+     - Both H5 drivers use a fixed in-process warm-up of 300 seconds and a
+       120-second measurement by default. They report the throughput range
+       in each phase from 5-second samples. See the [H5 runbook](rocksdb.md).
      - External `--warmup-cmd` windows then check SSD/thermal repeatability
        only.
 
@@ -330,7 +333,7 @@ Checked against `crates/emberkv-server/src/lib.rs`,
 
 | System | Mode | Durability class compared | Hypothesis / Stage 9 part | emberkv workload compared on | Primary metrics |
 |---|---|---|---|---|---|
-| RocksDB (`v11.14.0`) | Embedded | Durable (`--sync=1 --use_fsync=0`, `fdatasync` + pipelined group commit, matching emberkv's `fdatasync`; `--use_fsync=1` sensitivity check `TO VERIFY`) | **H5** (10x RAM durable; geo-mean throughput >= 3x over A, B, C) and **T-9.5 Mixed part** (durable half paired with Valkey) | `emberkv-bench ycsb --embedded --dir <dir> --workload a\|b\|c --class durable --zipf 0.99 --warmup-seconds <w> --warmup-max-seconds <m> --drive-stat /sys/block/<dev>/stat`; two-class `mix` / `ycsb` with `--durable-pct` | `ops_per_s`, `p99_us`, device `bytes_written` |
+| RocksDB (`v11.14.0`) | Embedded | Durable (`--sync=1 --use_fsync=0`, `fdatasync` + pipelined group commit, matching emberkv's `fdatasync`; `--use_fsync=1` sensitivity check `TO VERIFY`) | **H5** (10x RAM durable; geo-mean throughput >= 3x over A, B, C) and **T-9.5 Mixed part** (durable half paired with Valkey) | `emberkv-bench ycsb --embedded --dir <dir> --workload a\|b\|c --class durable --zipf 0.99 --fixed-warmup-seconds 300 --seconds 120 --drive-stat /sys/block/<dev>/stat`; two-class `mix` / `ycsb` with `--durable-pct` | `ops_per_s`, `p99_us`, device `bytes_written` |
 | Garnet (`v2.2.15`, chosen over FASTER `v2.6.5`) | Server (loopback TCP) | Durable (`--aof --aof-commit-wait --device-type FileStream`, per `microsoft/garnet#2281`); Cache (AOF off) | Hybrid-log reference point (no formal hypothesis threshold; architectural peer from `docs/design.md` sec. 8) | `emberkv-server run --dir <dir>` + `emberkv-bench ycsb --port <port> --workload a\|b\|c --class durable\|cache --zipf 0.99` | `ops_per_s`, `p99_us`, device `bytes_written` |
 | CacheLib with Navy (`v2026.12.14.00`) | Embedded | **Cache only** (cannot meet per-write fsync durability rule) | **T-9.5 Cache part** (stage 5 cache-trace replay; relates to H2/H3 context) and cache-class synthetic reference | `emberkv-server run --dir <dir>` + `emberkv-bench trace --file <csv> --port <port>` (TCP; see [cachelib.md](cachelib.md)); `emberkv-bench mix\|ycsb --embedded --dir <dir> --class cache --warmup-seconds <w> --warmup-max-seconds <m>` | Hit ratio, device `bytes_written`, RAM used |
 | Valkey (`9.2.2`, chosen over Redis) | Server (loopback TCP) | **Cache / pure-RAM only** for SSD-scale comparisons (RAM-only engine; optional AOF note in [valkey.md](valkey.md)) | **T-9.5 Pure-RAM reference** and **T-9.5 Mixed part** (cache half paired with RocksDB under one total RAM cap) | `emberkv-server run --ram-only` (or `--dir`) + `emberkv-bench ycsb\|mix --port <port> --class cache`; two-class `--durable-pct` against Valkey + RocksDB pair | `ops_per_s`, `p99_us`, RAM used |

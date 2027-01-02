@@ -10,6 +10,13 @@ use emberkv_client::Client;
 
 /// `STATS` text collected from every shard, ordered by shard id.
 pub type StatsSnapshot = Vec<(u16, String)>;
+pub(crate) const SAMPLE_SECONDS: u64 = 5;
+
+fn render_rate_bounds(out: &mut String, rates: &[f64]) {
+    let min = rates.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = rates.iter().copied().fold(0.0, f64::max);
+    let _ = writeln!(out, "min_ops_per_s={min:.1}\nmax_ops_per_s={max:.1}");
+}
 
 /// Reads `STATS` from every shard accessible through `client` (`0..nshards`).
 /// `Client::stats` returns `InvalidInput` once `shard >= nshards`.
@@ -58,6 +65,7 @@ pub struct RunReport {
     pub late_starts: Option<u64>,
     pub shard_ops: Vec<u64>,
     pub warmup_windows: Vec<f64>,
+    pub measure_windows: Vec<f64>,
     pub warmup_elapsed_s: f64,
     pub warmup_stable_spread_pct: Option<f64>,
     pub warmup_ssd_bytes_written: Option<u64>,
@@ -174,6 +182,9 @@ impl RunReport {
             if let Some(sp) = self.warmup_stable_spread_pct {
                 let _ = writeln!(s, "stable_spread_pct={sp:.2}");
             }
+            if !self.measure_windows.is_empty() {
+                render_rate_bounds(&mut s, &self.warmup_windows);
+            }
             for (i, w) in self.warmup_windows.iter().enumerate() {
                 let _ = writeln!(s, "window_{}_ops_per_s={w:.1}", i + 1);
             }
@@ -182,6 +193,14 @@ impl RunReport {
             }
             if let Some(b) = self.warmup_device_bytes_written {
                 let _ = writeln!(s, "warmup_device_bytes_written={b}");
+            }
+        }
+        if !self.measure_windows.is_empty() {
+            let _ = writeln!(s, "[measurement_windows]");
+            let _ = writeln!(s, "windows={}", self.measure_windows.len());
+            render_rate_bounds(&mut s, &self.measure_windows);
+            for (i, rate) in self.measure_windows.iter().enumerate() {
+                let _ = writeln!(s, "window_{}_ops_per_s={rate:.1}", i + 1);
             }
         }
         for (shard, text) in &self.stats_before {
@@ -252,6 +271,7 @@ mod tests {
             late_starts: None,
             shard_ops: vec![300, 200],
             warmup_windows: Vec::new(),
+            measure_windows: Vec::new(),
             warmup_elapsed_s: 0.0,
             warmup_stable_spread_pct: None,
             warmup_ssd_bytes_written: None,
@@ -309,6 +329,7 @@ mod tests {
                 late_starts: Some(3),
                 shard_ops: Vec::new(),
                 warmup_windows: Vec::new(),
+                measure_windows: Vec::new(),
                 warmup_elapsed_s: 0.0,
                 warmup_stable_spread_pct: None,
                 warmup_ssd_bytes_written: None,

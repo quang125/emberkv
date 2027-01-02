@@ -26,7 +26,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Barrier, Mutex};
+use std::sync::{Barrier, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -67,8 +67,9 @@ pub const USAGE: &str = "usage:
                        and --class durable (plain SET; server durability config); --record and
                        --per-shard are usage errors and emberkv STATS are reported as absent
                      --keys <n> --get-pct <0..100> (--seconds <s> | --ops <n>) (--conns <c> | --threads <t>) --zipf <theta>
-                     [--warmup-seconds <s, default 0>] [--warmup-max-seconds <s, default 20 * warmup-seconds>]
-                       warm-up runs in windows of --warmup-seconds until 3 in a row are stable
+                     [--warmup-seconds <s, default 0>] [--warmup-min-seconds <s, default 0>]
+                     [--warmup-max-seconds <s, default 20 * warmup-seconds>]
+                       warm-up runs for at least the minimum in whole windows and needs 3 stable windows in a row
                      [--drive-stat <path>]
                      [--allow-misses]   read-only runs: permit GETs that miss, but not a run in which every
                                           GET misses (that is --allow-all-miss)
@@ -93,8 +94,10 @@ pub const USAGE: &str = "usage:
   emberkv-bench ycsb --workload <a|b|c|d|f>
                      (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
                      --keys <n> --seconds <s> (--conns <c> | --threads <t>) [--zipf <theta, default 0.99>]
-                     [--warmup-seconds <s, default 0>] [--warmup-max-seconds <s, default 20 * warmup-seconds>]
-                       warm-up runs in windows of --warmup-seconds until 3 in a row are stable
+                     [--warmup-seconds <s, default 0>] [--warmup-min-seconds <s, default 0>]
+                     [--warmup-max-seconds <s, default 20 * warmup-seconds>]
+                       warm-up runs for at least the minimum in whole windows and needs 3 stable windows in a row
+                     [--fixed-warmup-seconds <s>]  fixed warm-up and 5-second throughput samples for H5
                      [--drive-stat <path>]
                      [--allow-misses]   read-only runs: permit GETs that miss, but not a run in which every
                                           GET misses (that is --allow-all-miss)
@@ -137,6 +140,7 @@ const RUN_VALUE_FLAGS: &[&str] = &[
     "keys",
     "cache-keys",
     "warmup-seconds",
+    "warmup-min-seconds",
     "warmup-max-seconds",
     "drive-stat",
     "seconds",
@@ -390,6 +394,7 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
                 r.shard_ops.clone()
             },
             warmup_windows: r.warmup_windows.clone(),
+            measure_windows: r.measure_windows.clone(),
             warmup_elapsed_s: r.warmup_elapsed_s,
             warmup_stable_spread_pct: r.warmup_stable_spread_pct,
             warmup_ssd_bytes_written: r.warmup_ssd_bytes_written,
@@ -1365,6 +1370,8 @@ struct RunSpec {
     durable_pct: u8,
     ttl: TtlDist,
     warmup_seconds: f64,
+    warmup_min_seconds: f64,
+    fixed_warmup: Option<Duration>,
     seconds: Option<f64>,
     ops: Option<u64>,
     warmup_max_seconds: f64,
@@ -1406,6 +1413,7 @@ impl RunSpec {
     fn parse_ycsb(args: &[String]) -> Result<RunSpec, BenchError> {
         let mut allowed = RUN_VALUE_FLAGS.to_vec();
         allowed.push("workload");
+        allowed.push("fixed-warmup-seconds");
         let flags = Flags::parse(args, &allowed, RUN_BOOL_FLAGS)?;
         let wl_text = flags
             .text("workload")
@@ -1452,6 +1460,30 @@ impl RunSpec {
                     0.0
                 }
             }
+        };
+        let warmup_min_seconds = flags.optional::<f64>("warmup-min-seconds")?.unwrap_or(0.0);
+        if !(0.0..=warmup_max_seconds).contains(&warmup_min_seconds)
+            || (warmup_min_seconds > 0.0
+                && (warmup_min_seconds / warmup_seconds - 1e-9).ceil()
+                    > (warmup_max_seconds / warmup_seconds + 1e-9).floor())
+        {
+            return usage("--warmup-min-seconds must fit in whole warm-up windows before --warmup-max-seconds");
+        }
+        let fixed_warmup = if let Some(s) = flags.optional::<f64>("fixed-warmup-seconds")? {
+            if !(1e-6..=86400.0).contains(&s) {
+                return usage("--fixed-warmup-seconds must be in 0.000001..=86400");
+            }
+            if ["warmup-seconds", "warmup-min-seconds", "warmup-max-seconds"]
+                .iter()
+                .any(|name| flags.text(name).is_some())
+            {
+                return usage(
+                    "--fixed-warmup-seconds cannot be combined with stability warm-up flags",
+                );
+            }
+            Some(Duration::from_secs_f64(s))
+        } else {
+            None
         };
         let drive_stat = match flags.text("drive-stat") {
             Some("") => return usage("--drive-stat must not be empty"),
@@ -1536,6 +1568,13 @@ impl RunSpec {
             return usage("--record with --embedded needs --no-prefill");
         }
         let pipeline: usize = flags.optional("pipeline")?.unwrap_or(1);
+        if fixed_warmup.is_some()
+            && (!seconds.is_some_and(|s| (1e-6..=86400.0).contains(&s))
+                || !matches!(mode, Mode::Closed)
+                || pipeline != 1)
+        {
+            return usage("--fixed-warmup-seconds requires --seconds in 0.000001..=86400, closed loop and pipeline depth 1");
+        }
         if !(1..=PIPELINE_MAX).contains(&pipeline) {
             return usage(format!("--pipeline must be 1..={PIPELINE_MAX}"));
         }
@@ -1566,6 +1605,8 @@ impl RunSpec {
             durable_pct,
             ttl,
             warmup_seconds,
+            warmup_min_seconds,
+            fixed_warmup,
             warmup_max_seconds,
             drive_stat,
             allow_misses,
@@ -1623,7 +1664,18 @@ impl RunSpec {
         p.push(("durable_pct".into(), self.durable_pct.to_string()));
         p.push(("ttl".into(), self.ttl.to_string()));
         p.push(("warmup_seconds".into(), format!("{}", self.warmup_seconds)));
+        if let Some(warmup) = self.fixed_warmup {
+            p.push((
+                "fixed_warmup_seconds".into(),
+                warmup.as_secs_f64().to_string(),
+            ));
+            p.push(("sample_seconds".into(), report::SAMPLE_SECONDS.to_string()));
+        }
         if self.warmup_seconds > 0.0 {
+            p.push((
+                "warmup_min_seconds".into(),
+                self.warmup_min_seconds.to_string(),
+            ));
             p.push((
                 "warmup_max_seconds".into(),
                 format!("{}", self.warmup_max_seconds),
@@ -1758,6 +1810,7 @@ struct WorkerResult {
     err_full: u64,
     err_corrupt: u64,
     shard_ops: Vec<u64>,
+    window_ops: Vec<u64>,
     elapsed: Duration,
     errors: Vec<String>,
 }
@@ -1786,6 +1839,7 @@ struct MixResult {
     shard_ops: Vec<u64>,
     shard_ops_per_s: Vec<f64>,
     warmup_windows: Vec<f64>,
+    measure_windows: Vec<f64>,
     warmup_elapsed_s: f64,
     warmup_stable_spread_pct: Option<f64>,
     warmup_ssd_bytes_written: Option<u64>,
@@ -2225,9 +2279,9 @@ fn execute_run_stoppable(
     let mut sectors_before_warmup = None;
 
     // The warm-up runs the same load on the same keys with other random numbers,
-    // in windows of --warmup-seconds, until the last windows are stable. Nothing
+    // for a fixed duration or until the last windows are stable. Nothing
     // of it is measured. Its writes are recorded like any other.
-    if spec.warmup_seconds > 0.0 && !interrupted() {
+    if (spec.fixed_warmup.is_some() || spec.warmup_seconds > 0.0) && !interrupted() {
         if want_stats {
             match capture(&mut stats_client, &embedded_store) {
                 Ok(s) => stats_before_warmup = s,
@@ -2240,11 +2294,17 @@ fn execute_run_stoppable(
         }
 
         let warmup_start = Instant::now();
-        let window_dur = Duration::from_secs_f64(spec.warmup_seconds);
+        let window_dur = spec
+            .fixed_warmup
+            .unwrap_or_else(|| Duration::from_secs_f64(spec.warmup_seconds));
         let max_dur = Duration::from_secs_f64(spec.warmup_max_seconds);
-        let max_windows = ((spec.warmup_max_seconds / spec.warmup_seconds) + 1e-9)
-            .floor()
-            .max(1.0) as usize;
+        let (min_windows, max_windows) = if spec.fixed_warmup.is_some() {
+            (0, 0)
+        } else {
+            let min = (spec.warmup_min_seconds / spec.warmup_seconds - 1e-9).ceil() as usize;
+            let max = ((spec.warmup_max_seconds / spec.warmup_seconds) + 1e-9).floor() as usize;
+            (min, max)
+        };
 
         for w_idx in 0u64.. {
             if stats_err.is_some() || interrupted() {
@@ -2266,6 +2326,9 @@ fn execute_run_stoppable(
             let mut w_miss_cache = 0u64;
             let mut w_hit_durable = 0u64;
             let mut w_miss_durable = 0u64;
+            if spec.fixed_warmup.is_some() {
+                warmup_windows = sampled_rates(&w_results, window_dur);
+            }
             for r in w_results {
                 w_ops += r.ops;
                 w_elapsed = w_elapsed.max(r.elapsed);
@@ -2288,6 +2351,9 @@ fn execute_run_stoppable(
                 }
             }
 
+            if spec.fixed_warmup.is_some() {
+                break;
+            }
             let w_elapsed_s = match spec.mode {
                 Mode::Open { .. } => w_elapsed.as_secs_f64().max(spec.warmup_seconds),
                 Mode::Closed => w_elapsed.as_secs_f64(),
@@ -2299,7 +2365,7 @@ fn execute_run_stoppable(
             };
             warmup_windows.push(w_ops_per_s);
 
-            if warmup_windows.len() >= WARMUP_STABLE_WINDOWS {
+            if warmup_windows.len() >= WARMUP_STABLE_WINDOWS.max(min_windows) {
                 let tail = &warmup_windows[warmup_windows.len() - WARMUP_STABLE_WINDOWS..];
                 if is_stable_window(tail) {
                     warmup_stable_spread_pct = window_spread_pct(tail);
@@ -2312,7 +2378,8 @@ fn execute_run_stoppable(
         }
         warmup_elapsed_s = warmup_start.elapsed().as_secs_f64();
 
-        if warmup_stable_spread_pct.is_none()
+        if spec.fixed_warmup.is_none()
+            && warmup_stable_spread_pct.is_none()
             && warmup_errors.is_empty()
             && warmup_failure.is_none()
             && stats_err.is_none()
@@ -2372,11 +2439,12 @@ fn execute_run_stoppable(
         },
         _ => None,
     };
-    let warmup_ssd_bytes_written = if spec.warmup_seconds > 0.0 && want_stats {
-        ssd_bytes_delta(&stats_before_warmup, &stats_before)
-    } else {
-        None
-    };
+    let warmup_ssd_bytes_written =
+        if (spec.fixed_warmup.is_some() || spec.warmup_seconds > 0.0) && want_stats {
+            ssd_bytes_delta(&stats_before_warmup, &stats_before)
+        } else {
+            None
+        };
 
     let results = if warmed && stats_err.is_none() && !interrupted() {
         let late_target = matches!(spec.mode, Mode::Open { .. }).then_some(&late_starts_counter);
@@ -2567,6 +2635,12 @@ fn execute_run_stoppable(
         shard_ops,
         shard_ops_per_s,
         warmup_windows,
+        measure_windows: spec.fixed_warmup.map_or_else(Vec::new, |_| {
+            sampled_rates(
+                &results,
+                duration.expect("fixed warm-up requires a duration"),
+            )
+        }),
         warmup_elapsed_s,
         warmup_stable_spread_pct,
         warmup_ssd_bytes_written,
@@ -2579,6 +2653,27 @@ fn execute_run_stoppable(
         info_before,
         info_after,
     })
+}
+
+fn sample_count(duration: Duration) -> usize {
+    duration
+        .as_nanos()
+        .div_ceil(Duration::from_secs(report::SAMPLE_SECONDS).as_nanos()) as usize
+}
+
+fn sampled_rates(workers: &[WorkerResult], duration: Duration) -> Vec<f64> {
+    let mut counts = vec![0; sample_count(duration)];
+    for worker in workers {
+        for (total, count) in counts.iter_mut().zip(&worker.window_ops) {
+            *total += count;
+        }
+    }
+    let width = Duration::from_secs(report::SAMPLE_SECONDS);
+    counts
+        .into_iter()
+        .enumerate()
+        .map(|(i, count)| count as f64 / (duration - width * i as u32).min(width).as_secs_f64())
+        .collect()
 }
 
 /// What the workers of one phase of a run (warm-up or measured) share.
@@ -2604,12 +2699,14 @@ impl Phase<'_> {
         late_starts: Option<&AtomicU64>,
     ) -> Vec<WorkerResult> {
         let start_line = Barrier::new(sessions.len());
+        let start_time = OnceLock::new();
         thread::scope(|scope| {
             let handles: Vec<_> = sessions
                 .iter_mut()
                 .enumerate()
                 .map(|(n, session)| {
                     let start_line = &start_line;
+                    let start_time = &start_time;
                     scope.spawn(move || {
                         worker(WorkerCtx {
                             spec: self.spec,
@@ -2622,6 +2719,7 @@ impl Phase<'_> {
                             inserted: self.inserted,
                             remaining_ops,
                             start_line,
+                            start_time,
                             duration,
                             record: self.record,
                             stop_flag: self.stop_flag,
@@ -2648,7 +2746,7 @@ fn do_get(
     err_corrupt: &mut u64,
 ) -> Result<bool, String> {
     match session.get(class, key) {
-        Ok(Ok(Some(v))) if v != value_for(key_id, value_size) => {
+        Ok(Ok(Some(v))) if !workload::matches_value(&v, key_id, value_size) => {
             Err(format!("GET of key {key_id} returned a wrong value"))
         }
         Ok(Ok(Some(_))) => Ok(true),
@@ -2838,6 +2936,7 @@ struct WorkerCtx<'a> {
     inserted: &'a Inserted,
     remaining_ops: Option<&'a AtomicU64>,
     start_line: &'a Barrier,
+    start_time: &'a OnceLock<Instant>,
     duration: Option<Duration>,
     record: Option<&'a RecordTable>,
     stop_flag: Option<&'a AtomicBool>,
@@ -2966,12 +3065,23 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
             err_full,
             err_corrupt,
             shard_ops,
+            window_ops: Vec::new(),
             elapsed: Duration::ZERO,
             errors,
         };
     }
-    let begin = Instant::now();
-    let mut last = begin;
+    let sampled_duration = spec.fixed_warmup.and(ctx.duration);
+    let begin = if sampled_duration.is_some() {
+        *ctx.start_time.get_or_init(Instant::now)
+    } else {
+        Instant::now()
+    };
+    let mut window_ops = vec![0; sampled_duration.map_or(0, sample_count)];
+    let mut last = if sampled_duration.is_some() {
+        Instant::now()
+    } else {
+        begin
+    };
     let mut step = 0u64;
     let mut late_starts = 0u64;
 
@@ -3158,6 +3268,10 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
                 hist.record(u64::try_from(lat.as_nanos()).unwrap_or(u64::MAX));
                 ops += 1;
                 shard_ops[shard] += 1;
+                if sampled_duration.is_some_and(|d| now - begin < d) {
+                    let i = (now - begin).as_secs() / report::SAMPLE_SECONDS;
+                    window_ops[i as usize] += 1;
+                }
             }
             Err(msg) => {
                 errors.push(msg);
@@ -3191,6 +3305,7 @@ fn worker(ctx: WorkerCtx<'_>) -> WorkerResult {
         err_full,
         err_corrupt,
         shard_ops,
+        window_ops,
         elapsed: last - begin,
         errors,
     }
@@ -3237,6 +3352,7 @@ fn pipeline_worker(
         err_full: 0,
         err_corrupt: 0,
         shard_ops: vec![0; usize::from(client.nshards())],
+        window_ops: Vec::new(),
         elapsed: Duration::ZERO,
         errors: Vec::new(),
     };
@@ -3360,6 +3476,7 @@ fn resp_pipeline_worker(
         err_full: 0,
         err_corrupt: 0,
         shard_ops: vec![0],
+        window_ops: Vec::new(),
         elapsed: Duration::ZERO,
         errors: Vec::new(),
     };
@@ -7462,6 +7579,40 @@ mod tests {
     }
 
     #[test]
+    fn ycsb_fixed_warmup_records_both_phases_without_a_stability_check() {
+        let dir = temp("fixed-warmup");
+        let report = dir.join("report.txt");
+        let mut cmd = args(&[
+            "ycsb",
+            "--embedded",
+            "--workload",
+            "A",
+            "--keys",
+            "10",
+            "--conns",
+            "2",
+            "--fixed-warmup-seconds",
+            "0.03",
+            "--seconds",
+            "0.04",
+            "--out",
+            report.to_str().unwrap(),
+        ]);
+        run(&cmd, &mut Vec::new()).expect("fixed warm-up");
+        let text = fs::read_to_string(report).expect("read report");
+        assert!(text.contains("fixed_warmup_seconds=0.03\nsample_seconds=5\n"));
+        assert!(text.contains("[warmup]\nwindows=1\n"));
+        assert!(text.contains("[measurement_windows]\nwindows=1\nmin_ops_per_s="));
+        assert!(!text.contains("stable_spread_pct"));
+        cmd.extend(args(&["--warmup-seconds", "0.03"]));
+        assert!(matches!(
+            RunSpec::parse_ycsb(&cmd[1..]),
+            Err(BenchError::Usage(_))
+        ));
+        fs::remove_dir_all(dir).expect("remove report directory");
+    }
+
+    #[test]
     fn warmup_report_prints_windows_and_separates_device_and_ssd_bytes() {
         TEST_SPREAD_PCT.with(|pct| pct.set(f64::INFINITY));
         // Part 1: TCP with --drive-stat separates warm-up device bytes from measured bytes.
@@ -7861,6 +8012,41 @@ mod tests {
                 assert_eq!(r.ops, ops, "warm-up requests are not counted");
             }
         }
+    }
+
+    #[test]
+    fn warmup_waits_for_the_minimum_even_when_already_stable() {
+        TEST_SPREAD_PCT.with(|pct| pct.set(f64::INFINITY));
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        let mut cmd = args(&[
+            "--port",
+            &port,
+            "--keys",
+            "20",
+            "--get-pct",
+            "0",
+            "--zipf",
+            "0",
+            "--ops",
+            "20",
+            "--conns",
+            "1",
+            "--warmup-seconds",
+            "0.05",
+            "--warmup-min-seconds",
+            "0.21",
+        ]);
+        let spec = RunSpec::parse_mix(&cmd).expect("spec");
+        let r = execute_run(&spec).expect("run");
+        assert_eq!(r.warmup_windows.len(), 5);
+        assert!(r.warmup_elapsed_s >= 0.21);
+
+        cmd.extend(args(&["--warmup-max-seconds", "0.24"]));
+        assert!(matches!(
+            RunSpec::parse_mix(&cmd),
+            Err(BenchError::Usage(_))
+        ));
     }
 
     #[test]

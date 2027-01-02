@@ -9,7 +9,7 @@
 
 use crate::api::{Action, Phase};
 use crate::ckpt_format::SegEntry;
-use crate::cleaner::{is_candidate, score_segment};
+use crate::cleaner::is_candidate;
 use crate::consts::{CKPT_FREE_DIV, CKPT_URGENT_DIV, CKPT_YIELD_DIV, SEG_SIZE};
 use crate::segtab::{ssd_offset, SegState, SegTab};
 use crate::shard::Shard;
@@ -62,15 +62,13 @@ impl Shard {
     }
 
     /// Rows d and d2 look for a segment blocked by its LSN.
-    fn waits_for_a_checkpoint(&self) -> bool {
-        self.segs.ssd_ids_in_use().into_iter().any(|seg| {
-            self.segs.meta(seg).is_some_and(|m| {
-                m.last_lsn > self.ckpt_lsn
-                    && is_candidate(m, self.install.mark())
-                    && self.cleaner_allows(seg)
-                    && score_segment(m.fill, m.rec_live, m.rec_total, 0).is_some()
-            })
-        })
+    pub(crate) fn waits_for_a_checkpoint(&self) -> bool {
+        let installed = self.install.mark();
+        installed > self.ckpt_lsn
+            && self
+                .segs
+                .cleaner_ids(self.ckpt_lsn + 1..=installed)
+                .any(|seg| self.cleaner_allows(seg))
     }
 
     /// Row e can move the replay point for a blocked writer if the old segment

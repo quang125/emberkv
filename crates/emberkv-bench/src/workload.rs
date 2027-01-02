@@ -217,9 +217,16 @@ pub fn key_for(i: u64, size: usize) -> Vec<u8> {
 
 /// The value of key number `i`: `size` bytes that depend on `i`.
 pub fn value_for(i: u64, size: usize) -> Vec<u8> {
-    (0..size as u64)
-        .map(|j| (i.wrapping_mul(31).wrapping_add(j) % 251) as u8)
-        .collect()
+    value_bytes(i, size).collect()
+}
+
+pub(crate) fn matches_value(value: &[u8], i: u64, size: usize) -> bool {
+    value.len() == size && value.iter().copied().eq(value_bytes(i, size))
+}
+
+fn value_bytes(i: u64, size: usize) -> impl Iterator<Item = u8> {
+    let base = i.wrapping_mul(31);
+    (0..size as u64).map(move |j| (base.wrapping_add(j) % 251) as u8)
 }
 
 /// YCSB workload definitions supported by emberkv (`docs/stages/stage-9.md`
@@ -762,5 +769,17 @@ mod tests {
         assert_eq!(value_for(3, 40).len(), 40);
         assert_ne!(value_for(3, 16), value_for(4, 16));
         assert_eq!(value_for(3, 16), value_for(3, 16));
+    }
+
+    #[test]
+    fn in_place_value_validation_checks_length_and_wrapping_bytes() {
+        for key in [0, u64::MAX / 31, u64::MAX] {
+            let mut bytes = value_for(key, 1024);
+            assert!(matches_value(&bytes, key, 1024));
+            assert!(!matches_value(&bytes, key, 1023));
+            bytes[1023] ^= 1;
+            assert!(!matches_value(&bytes, key, 1024));
+        }
+        assert!(matches_value(&[], 0, 0));
     }
 }

@@ -1131,6 +1131,144 @@ sed -i 's/"preparation": "both"/"preparation": "none"/' \
 build
 contains "H5 mismatched preparation across workloads rejected" "drive preparation differs across workloads"
 
+reset_raw
+h5_series="$RAW/rocksdb-h5-ycsb-a"
+printf 'oom_kill 1\n' >"$h5_series/run-2-memory-events.txt"
+build
+contains "H5 rejects cgroup kills without a fixed warm-up marker" "H5 successful attempt lacks clean cgroup memory evidence"
+rm -- "$h5_series/run-2-memory-events.txt"
+printf 'FAILED (OOM kill)\n' >"$h5_series/run-2-status.txt"
+build
+contains "H5 rejects failed status files without a fixed warm-up marker" "H5 run-2-status.txt records FAILED (OOM kill)"
+rm -- "$h5_series/run-2-status.txt"
+for extra in '{"run_statuses":["OK","FAILED (OOM kill)","OK"]}' \
+             '{"prior_failures":[{"run":2,"attempt":1,"status":"FAILED (OOM kill)"}]}' \
+             '{"attempts":4}' '{"attempt_counts":[1,2,1]}'; do
+    cp -- "$h5_series/summary.json" "$TMP/h5-summary.json"
+    python3 -I - "$h5_series/summary.json" "$extra" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+path.write_text(json.dumps(dict(json.loads(path.read_text()), **json.loads(sys.argv[2]))))
+PY
+    build
+    contains "H5 rejects inconsistent legacy summary field $extra" "H5 attempt history disagrees with summary"
+    mv -- "$TMP/h5-summary.json" "$h5_series/summary.json"
+done
+printf 'workload\trun\tsystem\tstatus\nA\t2\trocksdb\tFAILED (OOM kill)\n' >"$RAW/run-order.tsv"
+build
+contains "H5 rejects a failure in a legacy run-order log" "run-order.tsv records FAILED (OOM kill)"
+
+reset_raw
+python3 -I - "$RAW" <<'PY'
+import json
+from pathlib import Path
+from shutil import copyfile
+import sys
+
+root = Path(sys.argv[1])
+timing = dict(conns=64, seed=7, seconds=60, fixed_warmup_seconds=5, sample_seconds=5)
+order = ["workload\trun\tattempt\tsystem\tstatus\n"]
+
+def samples(count):
+    return dict(windows=count, min_ops_per_s=0 if count > 1 else 250, max_ops_per_s=250,
+                **{f"window_{n}_ops_per_s": 250 if n % 2 else 0 for n in range(1, count + 1)})
+
+for series in root.glob("*-h5-ycsb-*"):
+    ember = series.name.startswith("emberkv-")
+    config_path = series / "config.json"
+    config = json.loads(config_path.read_text())
+    config.update(timing, cpu_list="0-3", pipeline=1)
+    config_path.write_text(json.dumps(config))
+    summary_path = series / "summary.json"
+    summary = json.loads(summary_path.read_text())
+    del summary["stable_window_count"]
+    summary.update(warmup_mode="fixed", preparation="none", cgroup_mode="systemd",
+                   warmup_windows=[1] * 3, run_statuses=["OK"] * 3, attempts=3,
+                   attempt_counts=[1] * 3, prior_failures=[])
+    summary_path.write_text(json.dumps(summary))
+    for index in range(1, 4):
+        base = series / f"run-{index}"
+        attempt = Path(f"{base}-attempt-1")
+        attempt.mkdir()
+        order.append(f"{series.name[-1].upper()}\t{index}\t1\t{series.name.split('-')[0]}\tOK\n")
+        Path(f"{base}-status.txt").write_text("OK\n")
+        metrics = Path(f"{base}-metrics")
+        _, rate, written = metrics.read_text().split()
+        metrics.write_text(f"1 {rate} {written}\n")
+        Path(f"{base}-memory-events.txt").write_text("oom_kill 0\n")
+        Path(f"{base}-memory-peak.txt").write_text("memory_peak_bytes=1024\n")
+        warm = dict(samples(1), elapsed_s=5)
+        measure = samples(12)
+        if ember:
+            report = series / f"emberkv-report-run-{index}.txt"
+            text = report.read_text().split("[warmup]")[0]
+            text = text.replace("warmup_seconds=5\n", "warmup_seconds=0\n" + "".join(
+                f"{key}={value}\n" for key, value in timing.items() if key != "seconds"))
+            for label, values in (("warmup", warm), ("measurement_windows", measure)):
+                text += f"[{label}]\n" + "".join(f"{key}={value}\n" for key, value in values.items())
+            report.unlink()
+            Path(f"{base}-emberkv-report.txt").write_text(text)
+        else:
+            Path(f"{base}-h5-config.json").write_text(json.dumps(dict(config, sync=True)))
+            with Path(f"{base}-measure.log").open("a") as log:
+                print("miss_durable=0\nerr_full=0\nerr_corrupt=0\nlatency_over_100s=0\nhit_durable=1000", file=log)
+                for label, values in (("warmup", warm), ("measure", measure)):
+                    for key, value in values.items():
+                        print(f"{label}_{key}={value}", file=log)
+        for path in series.glob(f"{base.name}-*"):
+            if path.is_file():
+                copyfile(path, attempt / path.name)
+(root / "run-order.tsv").write_text("".join(order))
+PY
+build
+contains "H5 accepts fixed warm-up and oscillating measurement" "| H5 | >= 3 times | 3 | 3 .. 3 | 3 | 3 | MET |"
+contains "H5 reports attempts for a clean campaign" "3 attempts (1, 1, 1 per run), 0 earlier failures"
+h5_series="$RAW/rocksdb-h5-ycsb-b"
+sed -i 's/^measure_max_ops_per_s=250$/measure_max_ops_per_s=200/' \
+    "$h5_series/run-2-measure.log" "$h5_series/run-2-attempt-1/run-2-measure.log"
+build
+contains "H5 rejects inconsistent sample bounds" "H5 throughput sample bounds disagree"
+sed -i 's/^measure_max_ops_per_s=200$/measure_max_ops_per_s=250/' \
+    "$h5_series/run-2-measure.log" "$h5_series/run-2-attempt-1/run-2-measure.log"
+printf 'oom_kill 1\n' >"$h5_series/run-2-attempt-1/run-2-memory-events.txt"
+build
+contains "H5 rejects cgroup kills hidden in the archive" "H5 successful attempt lacks clean cgroup memory evidence"
+printf 'oom_kill 0\n' >"$h5_series/run-2-attempt-1/run-2-memory-events.txt"
+printf '\n' >>"$h5_series/run-2-measure.log"
+build
+contains "H5 rejects a substituted root log" "latest H5 attempt disagrees with archive"
+cp -- "$h5_series/run-2-attempt-1/run-2-measure.log" "$h5_series/run-2-measure.log"
+
+cp -- "$RAW/run-order.tsv" "$TMP/h5-run-order.tsv"
+sed -i $'s/^B\t2\t1\trocksdb\tOK$/B\t2\t1\trocksdb\tFAILED (OOM kill)/' "$RAW/run-order.tsv"
+build
+contains "H5 rejects a failure in run-order.tsv" "run-order.tsv records FAILED (OOM kill)"
+contains "H5 withholds the workload ratio on a run-order failure" "| B | 3 | Unavailable | Unavailable |"
+sed '$d' "$TMP/h5-run-order.tsv" >"$RAW/run-order.tsv"
+build
+contains "H5 rejects missing run-order entries" "run-order.tsv disagrees with H5 attempt history"
+cp -- "$TMP/h5-run-order.tsv" "$RAW/run-order.tsv"
+tail -n 1 "$TMP/h5-run-order.tsv" >>"$RAW/run-order.tsv"
+build
+contains "H5 rejects duplicate run-order entries" "duplicate field"
+rm -- "$RAW/run-order.tsv"
+build
+contains "H5 requires run-order.tsv for fixed mounted campaigns" "missing run-order.tsv"
+cp -- "$TMP/h5-run-order.tsv" "$RAW/run-order.tsv"
+
+for system in emberkv rocksdb; do
+    h5_series="$RAW/$system-h5-ycsb-b"
+    cp -r -- "$h5_series/run-2-attempt-1" "$h5_series/run-2-attempt-2"
+    sed -i 's/"attempt_counts": \[1, 1, 1\]/"attempt_counts": [1, 2, 1]/; s/"attempts": 3/"attempts": 4/' \
+        "$h5_series/summary.json"
+    printf 'B\t2\t2\t%s\tOK\n' "$system" >>"$RAW/run-order.tsv"
+done
+build
+contains "H5 rejects a discarded successful pair" "Repeated H5 attempts"
+
 # --- T-9.10 regressions (F3, F5) ---
 
 # F3: trace summary without speed= is refused (no default to 60); speed=120 with

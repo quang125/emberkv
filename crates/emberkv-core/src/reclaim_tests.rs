@@ -478,11 +478,15 @@ fn row_d_a_segment_that_only_waits_for_its_lsn() {
         assert_eq!(rig.req(dput(b"a", b"one", 0)), Response::Ok);
         let seg = sealed_d1(&mut rig);
         let lsn = rig.shard.ckpt_lsn + beyond;
-        let meta = rig.shard.segs.meta_mut(seg).expect("in use");
-        meta.last_lsn = lsn;
-        meta.bad = bad;
-        meta.fill = SEG_SIZE;
-        (meta.rec_total, meta.rec_live) = (live, live);
+        rig.shard
+            .segs
+            .change(seg, |meta| {
+                meta.last_lsn = lsn;
+                meta.bad = bad;
+                meta.fill = SEG_SIZE;
+                (meta.rec_total, meta.rec_live) = (live, live);
+            })
+            .expect("in use");
         rig.unchecked = true;
         rig.leave_free(l.tight);
         rig.shard.ckpt.cleaner_stuck = true;
@@ -1303,10 +1307,14 @@ fn row_d_starts_at_low_water_when_every_segment_waits_for_its_lsn() {
         assert_eq!(rig.req(dput(b"a", b"one", 0)), Response::Ok);
         let seg = sealed_d1(&mut rig);
         let lsn = rig.shard.ckpt_lsn + 1;
-        let meta = rig.shard.segs.meta_mut(seg).expect("in use");
-        meta.last_lsn = lsn;
-        meta.fill = SEG_SIZE;
-        (meta.rec_total, meta.rec_live) = (0, 0);
+        rig.shard
+            .segs
+            .change(seg, |meta| {
+                meta.last_lsn = lsn;
+                meta.fill = SEG_SIZE;
+                (meta.rec_total, meta.rec_live) = (0, 0);
+            })
+            .expect("in use");
         rig.unchecked = true;
         for _ in 0..pending {
             pending_d1(&mut rig);

@@ -967,7 +967,11 @@ impl Shard {
             return (false, false);
         };
         let (seg, swept, compact) = (parked.seg, parked.swept, parked.compact);
-        let offsets: Vec<u32> = parked.left.iter().copied().collect();
+        // One extra offset lets `spend` detect exhaustion exactly as before.
+        let limit = budget
+            .as_deref()
+            .map_or(usize::MAX, |&left| (left as usize).saturating_add(1));
+        let offsets: Vec<u32> = parked.left.iter().take(limit).copied().collect();
         let mut out_of_budget = false;
         let mut handled = Vec::new();
         for offset in offsets {

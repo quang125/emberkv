@@ -172,6 +172,10 @@ impl D0Log {
         Some(seg)
     }
 
+    pub(crate) fn commit_ready(&self) -> bool {
+        self.batch.is_none() && !self.unsubmitted.is_empty()
+    }
+
     /// Start a commit when none is in flight and some record is not submitted
     /// yet. Emits one `Write` per segment with such records and returns `true`;
     /// otherwise emits nothing and returns `false`.
@@ -179,7 +183,7 @@ impl D0Log {
     /// The next record appended starts in a new block, so a submitted block is
     /// never written again (INV-10).
     pub fn pump(&mut self, segtab: &mut SegTab, io: &mut IoTable, out: &mut Vec<Action>) -> bool {
-        if self.batch.is_some() || self.unsubmitted.is_empty() {
+        if !self.commit_ready() {
             return false;
         }
         let mut writes = Vec::with_capacity(self.unsubmitted.len());
