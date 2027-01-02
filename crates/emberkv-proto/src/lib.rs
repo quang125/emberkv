@@ -417,10 +417,11 @@ pub fn encode_response(r: &ResponseFrame, out: &mut Vec<u8>) {
             .saturating_add(FRAME_RESP_MIN_LEN)
             .saturating_add(r.payload.len()),
     );
-    out.extend_from_slice(&frame_len.to_le_bytes());
-    out.push(r.status as u8);
-    out.extend_from_slice(&[0; RESP_RESERVED_LEN]);
-    out.extend_from_slice(&r.req_id.to_le_bytes());
+    let mut header = [0; FRAME_PREFIX_LEN + FRAME_RESP_MIN_LEN];
+    header[..FRAME_PREFIX_LEN].copy_from_slice(&frame_len.to_le_bytes());
+    header[FRAME_PREFIX_LEN] = r.status as u8;
+    header[FRAME_PREFIX_LEN + 1 + RESP_RESERVED_LEN..].copy_from_slice(&r.req_id.to_le_bytes());
+    out.extend_from_slice(&header);
     out.extend_from_slice(&r.payload);
 }
 

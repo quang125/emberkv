@@ -4,11 +4,15 @@
 diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -1007,8 +1007,7 @@
+@@ -1008,12 +1008,7 @@
              if replaced {
                  self.unlink_record(probe, old, None);
              } else {
--                self.replace_slot_record(probe, old, addr, span, None);
+-                if self.index.replace_with_freq(probe, old, addr, span, freq) {
+-                    self.debit_record(old, None, Class::Cache);
+-                } else {
+-                    self.note_missing(probe, old, "a cache slot to replace");
+-                }
 -                replaced = true;
 +                // Planted bug: keep the old version's slot.
              }

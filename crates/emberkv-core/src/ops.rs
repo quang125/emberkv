@@ -705,7 +705,11 @@ impl Shard {
 
     /// True when the record of `slot` is on the SSD and not in RAM.
     fn is_cold(&self, slot: Slot) -> bool {
-        !self.cfg.ram_only && self.segs.read(slot.addr()).is_none()
+        !self.cfg.ram_only
+            && self
+                .segs
+                .meta(slot.addr().seg())
+                .is_none_or(|m| m.image.is_none())
     }
 
     /// Issues the `Read` of the record `slot` points at, for the GET `op`.
@@ -1007,7 +1011,11 @@ impl Shard {
             if replaced {
                 self.unlink_record(probe, old, None);
             } else {
-                self.replace_slot_record(probe, old, addr, span, None);
+                if self.index.replace_with_freq(probe, old, addr, span, freq) {
+                    self.debit_record(old, None, Class::Cache);
+                } else {
+                    self.note_missing(probe, old, "a cache slot to replace");
+                }
                 replaced = true;
             }
         }
@@ -1015,7 +1023,7 @@ impl Shard {
             // The new slot gets the record's address. The eviction only drops
             // or moves records, so it made no record of the key, and no slot
             // was repointed above.
-            self.index.replace(probe, held, addr, span);
+            self.index.replace_with_freq(probe, held, addr, span, freq);
         } else if !replaced {
             // The emergency eviction dropped the key's old record, and its
             // slot with it. That left room in the chain: `remove` empties the
@@ -1026,7 +1034,6 @@ impl Shard {
                 return Response::ErrFull;
             }
         }
-        self.index.set_freq(probe, addr, freq);
         self.raise_live(addr.seg());
         self.credit_ram_record(addr, Class::Cache);
 
@@ -1603,17 +1610,6 @@ impl Shard {
     /// Replaces a slot with a different logical record (PUT).
     fn replace_record(&mut self, probe: Probe, old: Addr, new: Addr, span: u8) {
         let home = self.home_of(old);
-        self.replace_slot_record(probe, old, new, span, home);
-    }
-
-    fn replace_slot_record(
-        &mut self,
-        probe: Probe,
-        old: Addr,
-        new: Addr,
-        span: u8,
-        home: Option<Addr>,
-    ) {
         if self.index.replace(probe, old, new, span) {
             self.debit_record(old, home, probe.class);
         } else {

@@ -349,11 +349,37 @@ impl Index {
     /// Point the slot at `old` to `new` with a new span; tag, group and read
     /// counter stay. False when the chain has no such slot.
     pub fn replace(&mut self, p: Probe, old: Addr, new: Addr, span: u8) -> bool {
+        self.replace_inner(p, old, new, span, None)
+    }
+
+    /// Repoint a slot and reset its frequency in the same lookup.
+    pub(crate) fn replace_with_freq(
+        &mut self,
+        p: Probe,
+        old: Addr,
+        new: Addr,
+        span: u8,
+        freq: u8,
+    ) -> bool {
+        self.replace_inner(p, old, new, span, Some(freq))
+    }
+
+    fn replace_inner(
+        &mut self,
+        p: Probe,
+        old: Addr,
+        new: Addr,
+        span: u8,
+        freq: Option<u8>,
+    ) -> bool {
         debug_assert!(!new.is_none(), "index replace with Addr::NONE");
         match self.find(p, old) {
             Some(Found { id, i, .. }) => {
                 let cell = &mut self.get_mut(id).slots[i];
                 *cell = cell.with_addr(new, span);
+                if let Some(freq) = freq {
+                    *cell = cell.with_freq(freq);
+                }
                 self.note_departed(p.hm, p.tag, p.class, old);
                 true
             }
