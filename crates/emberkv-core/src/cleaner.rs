@@ -276,23 +276,30 @@ pub fn pick_best(
     ckpt_lsn: Lsn,
     current_seg_seq: u64,
 ) -> Option<(SegId, CleanScore)> {
-    pick_best_where(segs, ckpt_lsn, current_seg_seq, |_| true)
+    pick_best_where(
+        segs,
+        segs.ssd_ids_in_use(),
+        ckpt_lsn,
+        current_seg_seq,
+        |_, _| true,
+    )
 }
 
 /// `pick_best` among the segments that `allow` accepts: what rules a segment
 /// out beyond its own entry in the table.
 fn pick_best_where(
     segs: &SegTab,
+    ids: impl IntoIterator<Item = SegId>,
     ckpt_lsn: Lsn,
     current_seg_seq: u64,
-    allow: impl Fn(SegId) -> bool,
+    allow: impl Fn(SegId, &SegMeta) -> bool,
 ) -> Option<(SegId, CleanScore)> {
     let mut best: Option<(SegId, CleanScore)> = None;
-    for seg in segs.ssd_ids_in_use() {
+    for seg in ids {
         let Some(meta) = segs.meta(seg) else {
             continue;
         };
-        if !is_candidate(meta, ckpt_lsn) || !allow(seg) {
+        if !is_candidate(meta, ckpt_lsn) || !allow(seg, meta) {
             continue;
         }
         let age = current_seg_seq.saturating_sub(meta.seg_seq);
@@ -315,10 +322,13 @@ fn pick_best_where(
 }
 
 /// Full cleaner segment selection (`docs/architecture.md` sections 14.1 and
-/// 14.2): checks `should_start`, picks the best candidate with `pick_best`, and
-/// checks `fits_destination` for that winning candidate.
+/// 14.2): checks the trigger and picks the highest-scoring candidate that fits.
 pub fn select_segment(segs: &SegTab, input: &SelectInput) -> Option<SegId> {
-    select_segment_where(segs, input, |_| true)
+    if !should_start_segs(segs, input) {
+        return None;
+    }
+    let ids = || segs.ssd_ids_in_use().into_iter();
+    select_started_segment(segs, input, ids(), ids, |_| true)
 }
 
 /// What section 14.1 looks at.
@@ -355,55 +365,62 @@ fn should_start_segs(segs: &SegTab, input: &SelectInput) -> bool {
     durable_garbage_exceeds(cap_bytes, live_bytes, DURABLE_GARBAGE_PCT)
 }
 
-fn select_segment_where(
+fn select_started_segment<I: Iterator<Item = SegId>>(
     segs: &SegTab,
     input: &SelectInput,
+    candidates: impl Iterator<Item = SegId>,
+    feeder_ids: impl Fn() -> I,
     allow: impl Fn(SegId) -> bool,
 ) -> Option<SegId> {
-    if !should_start_segs(segs, input) {
-        return None;
-    }
     // Count eligible candidates whose destination is D2 so a lone all-live
     // partially filled D2 segment is not copied back into D2 for no gain when
     // D2 has no open segment to merge with.
-    let d2_feeders = segs
-        .ssd_ids_in_use()
-        .into_iter()
-        .filter(|&seg| {
-            segs.meta(seg).is_some_and(|m| {
-                is_candidate(m, input.ckpt_lsn)
-                    && allow(seg)
-                    && dest_stream(m.stream) == Some(Stream::D2)
-                    && score_segment(m.fill, m.rec_live, m.rec_total, 0).is_some()
+    let d2_can_merge = std::cell::OnceCell::new();
+    let d2_has_feeders = || {
+        feeder_ids()
+            .filter(|&seg| {
+                segs.meta(seg).is_some_and(|m| {
+                    is_candidate(m, input.ckpt_lsn)
+                        && allow(seg)
+                        && dest_stream(m.stream) == Some(Stream::D2)
+                        && score_segment(m.fill, m.rec_live, m.rec_total, 0).is_some()
+                })
             })
-        })
-        .count();
+            .nth(1)
+            .is_some()
+    };
     let reserve_ckpt = segs.reserve_ckpt();
-    let (seg, _) = pick_best_where(segs, input.ckpt_lsn, input.current_seg_seq, |seg| {
-        if !allow(seg) {
-            return false;
-        }
-        let Some(meta) = segs.meta(seg) else {
-            return false;
-        };
-        let Some(dest) = dest_stream(meta.stream) else {
-            return false;
-        };
-        if meta.stream == Stream::D2
-            && meta.rec_total > 0
-            && meta.rec_live >= meta.rec_total
-            && input.dest_open_unused.d2 == 0
-            && d2_feeders < 2
-        {
-            return false;
-        }
-        let dest_space = dest_space_bytes(
-            input.dest_open_unused.for_dest(dest),
-            input.free_segs,
-            reserve_ckpt,
-        );
-        fits_destination(meta.fill, meta.rec_live, meta.rec_total, dest_space)
-    })?;
+    let (seg, _) = pick_best_where(
+        segs,
+        candidates,
+        input.ckpt_lsn,
+        input.current_seg_seq,
+        |seg, meta| {
+            if !allow(seg) {
+                return false;
+            }
+            let Some(dest) = dest_stream(meta.stream) else {
+                return false;
+            };
+            let dest_space = dest_space_bytes(
+                input.dest_open_unused.for_dest(dest),
+                input.free_segs,
+                reserve_ckpt,
+            );
+            if !fits_destination(meta.fill, meta.rec_live, meta.rec_total, dest_space) {
+                return false;
+            }
+            if meta.stream == Stream::D2
+                && meta.rec_total > 0
+                && meta.rec_live >= meta.rec_total
+                && input.dest_open_unused.d2 == 0
+                && !d2_can_merge.get_or_init(d2_has_feeders)
+            {
+                return false;
+            }
+            true
+        },
+    )?;
     Some(seg)
 }
 
@@ -435,30 +452,39 @@ impl Shard {
         if self.phase != Phase::Ready || self.ckpt.run.is_some() {
             return (None, false);
         }
-        let unused = |open: Option<SegId>| {
-            let fill = open.and_then(|seg| Some(self.segs.meta(seg)?.fill));
-            fill.map_or(0, |fill| SEG_SIZE.saturating_sub(fill))
-        };
-        let [d1, d2] = self.copies.open.map(unused);
-        let has_closed_cache = self.segs.ssd_ids_in_use().into_iter().any(|seg| {
-            self.segs
-                .meta(seg)
-                .is_some_and(|m| matches!(m.stream, Stream::C(_)) && m.state == SegState::Sealed)
-        });
-        let input = SelectInput {
+        let mut input = SelectInput {
             ckpt_lsn: self.ckpt_lsn,
             // The number of the segment opened last.
             current_seg_seq: self.segs.next_seg_seq().saturating_sub(1),
             ckpt_running: self.ckpt.run.is_some(),
             free_segs: self.segs.ssd_free(),
             pending_free_segs: self.segs.pending_free_count(),
-            has_closed_cache,
-            dest_open_unused: DestOpenUnused { d1, d2 },
+            has_closed_cache: self.segs.has_sealed_cache(),
+            dest_open_unused: DestOpenUnused::default(),
         };
-        let picked = select_segment_where(&self.segs, &input, |seg| self.cleaner_allows(seg));
-        // With no reason to start there was no attempt that failed.
-        let failed = picked.is_none() && should_start_segs(&self.segs, &input);
-        (picked, failed)
+        if !should_start_segs(&self.segs, &input) {
+            return (None, false);
+        }
+        let ids = || self.segs.cleaner_ids(0..=self.ckpt_lsn);
+        if ids().next().is_none() {
+            return (None, true);
+        }
+        let unused = |open: Option<SegId>| {
+            open.and_then(|seg| self.segs.meta(seg))
+                .map_or(0, |meta| SEG_SIZE.saturating_sub(meta.fill))
+        };
+        let [d1, d2] = self.copies.open.map(unused);
+        input.dest_open_unused = DestOpenUnused { d1, d2 };
+        let allow = |seg| self.cleaner_allows(seg);
+        let reserve = self.segs.reserve_ckpt();
+        let picked = if input.free_segs <= reserve {
+            let space = [u64::from(d1), u64::from(d2)];
+            let fitting = self.segs.cleaner_ids_fitting(space, self.ckpt_lsn);
+            select_started_segment(&self.segs, &input, fitting, ids, allow)
+        } else {
+            select_started_segment(&self.segs, &input, ids(), ids, allow)
+        };
+        (picked, picked.is_none())
     }
 
     /// Whether the next tick can start a sweep or retry a paused copy.
@@ -1161,6 +1187,189 @@ mod tests {
 
     fn new_tab(ssd_segs: u32) -> SegTab {
         SegTab::new(ssd_segs, ssd_segs, 1)
+    }
+
+    #[test]
+    fn indexed_choice_matches_full_choice() {
+        use crate::ckpt_format::SegEntry;
+        use crate::shard::testkit::D0Rig;
+
+        let mut state = 0xa61b_2965_773c_0f4du64;
+        let mut draw = |n| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 32) as u32) % n
+        };
+        let mut saw = [false; 3];
+        for trial in 0..512 {
+            let mut rig = D0Rig::new();
+            let shard = &mut rig.shard;
+            shard.ckpt_lsn = u64::from(draw(4));
+            let mut pending = 0;
+            for id in 1..=16 {
+                let stream = [
+                    Stream::D0,
+                    Stream::D1,
+                    Stream::D2,
+                    Stream::C(0),
+                    Stream::Ckpt,
+                ][draw(5) as usize];
+                let seg = SegId(id);
+                let lsn = u64::from(draw(4));
+                let tail = SEG_SIZE - crate::segtab::FULL_TAIL_SLACK;
+                let fill = [SEG_HDR, tail - 1, tail, tail + 1, SEG_SIZE][draw(5) as usize];
+                let rec_total = draw(5);
+                let entry = SegEntry {
+                    seg,
+                    state: SegState::Sealed,
+                    stream,
+                    fill,
+                    rec_total,
+                    rec_live: 0,
+                    max_expire: 0,
+                    seg_seq: u64::from(draw(10)),
+                };
+                match draw(10) {
+                    0 => continue,
+                    1 => assert!(shard.segs.restore_reserved(seg, stream)),
+                    _ => {
+                        assert!(shard.segs.restore_entry(&entry, lsn));
+                        shard.segs.change(seg, |m| m.rec_live = draw(rec_total + 2));
+                        if draw(5) == 0 {
+                            shard.segs.set_bad(seg, true);
+                        }
+                        if draw(9) == 0 && shard.segs.mark_pending_free(seg) {
+                            pending += 1;
+                            if draw(2) == 0 {
+                                assert!(shard.segs.free_pending(seg));
+                                pending -= 1;
+                            }
+                        }
+                        if draw(9) == 0 && matches!(stream, Stream::C(_)) {
+                            assert!(shard.segs.free_ssd(seg));
+                        }
+                    }
+                }
+                if draw(5) == 0 {
+                    shard.cleaner.read_failed.insert(seg);
+                }
+            }
+            for (i, stream) in [Stream::D1, Stream::D2].into_iter().enumerate() {
+                if draw(2) == 0 {
+                    let seg = SegId(17 + i as u32);
+                    assert!(shard.segs.restore_reserved(seg, stream));
+                    shard.segs.change(seg, |m| {
+                        m.state = SegState::Open;
+                        m.fill = [SEG_HDR, SEG_SIZE / 2, SEG_SIZE - 1, SEG_SIZE][draw(4) as usize];
+                    });
+                    shard.copies.open[i] = Some(seg);
+                }
+            }
+            shard.ckpt_replay = Some(SegId(1 + draw(16)));
+            shard.segs.set_next_seg_seq(10);
+            shard.note_index_size();
+            let low = shard.segs.low_water();
+            let free = match trial % 9 {
+                0 => low - pending - 1,
+                1 => low - pending,
+                2 => low - pending + 1,
+                3 => low + LOW_WATER_SLACK,
+                4 => low + LOW_WATER_SLACK + 1,
+                5 => shard.segs.reserve_ckpt() - 1,
+                6 => shard.segs.reserve_ckpt(),
+                7 => shard.segs.reserve_ckpt() + 1,
+                _ => low + 1,
+            };
+            rig.leave_free(free);
+            let shard = &rig.shard;
+            let ids = || shard.segs.ssd_ids_in_use().into_iter();
+            let has_closed_cache = ids().any(|seg| {
+                shard.segs.meta(seg).is_some_and(|m| {
+                    m.state == SegState::Sealed && matches!(m.stream, Stream::C(_))
+                })
+            });
+            assert_eq!(shard.segs.has_sealed_cache(), has_closed_cache);
+            let [d1, d2] = shard.copies.open.map(|open| {
+                open.map_or(0, |seg| {
+                    SEG_SIZE - shard.segs.meta(seg).expect("open copy").fill
+                })
+            });
+            let input = SelectInput {
+                ckpt_lsn: shard.ckpt_lsn,
+                current_seg_seq: 9,
+                ckpt_running: false,
+                free_segs: shard.segs.ssd_free(),
+                pending_free_segs: pending,
+                has_closed_cache,
+                dest_open_unused: DestOpenUnused { d1, d2 },
+            };
+            assert_eq!(input.free_segs, free);
+            assert_eq!(shard.segs.pending_free_count(), pending);
+            let trigger = should_start_segs(&shard.segs, &input);
+            let full = if trigger {
+                select_started_segment(&shard.segs, &input, ids(), ids, |seg| {
+                    shard.cleaner_allows(seg)
+                })
+            } else {
+                None
+            };
+            let failed = trigger && full.is_none();
+            saw[if full.is_some() {
+                0
+            } else if failed {
+                1
+            } else {
+                2
+            }] = true;
+            assert_eq!(
+                shard.cleaner_choice(),
+                (full, failed),
+                "trial {trial}: {input:?}"
+            );
+        }
+        assert_eq!(saw, [true; 3]);
+    }
+
+    #[test]
+    fn idle_ticks_do_not_visit_segments() {
+        use crate::api::Response;
+        use crate::shard::testkit::{dput, D0Rig};
+
+        let mut rig = D0Rig::new();
+        assert_eq!(rig.req(dput(b"one", b"value", 0)), Response::Ok);
+        let now = rig.now;
+        let tab = &mut rig.shard.segs;
+        // Use a score-zero durable segment and a sealed cache segment to test
+        // both the garbage guard and an attempted sweep with no victim.
+        add_sealed(tab, Stream::D1, 10, 10, 1, 0, SEG_SIZE);
+        add_sealed(tab, Stream::C(0), 10, 10, 2, 0, SEG_SIZE);
+        for (offset, stuck) in [
+            (LOW_WATER_SLACK + 1, false),
+            (LOW_WATER_SLACK, false),
+            (0, true),
+        ] {
+            let low = rig.shard.segs.low_water();
+            rig.leave_free(low + offset);
+            rig.shard.segs.take_segment_visits();
+            for _ in 0..3 {
+                let mut out = Vec::new();
+                rig.shard.tick(now, &mut out);
+                assert!(out.is_empty(), "offset {offset}: {out:?}");
+                assert_eq!(rig.shard.ckpt.cleaner_stuck, stuck);
+                assert_eq!(rig.shard.segs.take_segment_visits(), 0, "offset {offset}");
+            }
+        }
+        add_sealed(&mut rig.shard.segs, Stream::D1, 10, 10, 3, 0, BLOCK);
+        rig.leave_free(rig.shard.segs.reserve_ckpt());
+        rig.shard.segs.take_segment_visits();
+        for _ in 0..3 {
+            let mut out = Vec::new();
+            rig.shard.tick(now, &mut out);
+            assert!(out.is_empty(), "no destination space: {out:?}");
+            assert!(rig.shard.ckpt.cleaner_stuck);
+            assert_eq!(rig.shard.segs.take_segment_visits(), 0);
+        }
     }
 
     fn add_sealed(

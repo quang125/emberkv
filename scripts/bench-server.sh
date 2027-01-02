@@ -9,7 +9,7 @@
 #            -- <server-cmd> [args...]
 #   stop     --pid-file <path> [--timeout <sec, default 30>]
 #   sectors  --drive <name-or-/dev/name> --out <path> [--sync-mount <dir>]
-#   mem-peak --out <path>
+#   mem-peak --out <path> [--events-out <path>]
 #
 # Exit codes: 0 on success, 1 on runtime failure, 2 on usage error.
 set -euo pipefail
@@ -919,12 +919,15 @@ cmd_sectors() {
 }
 
 cmd_mem_peak() {
-    local out_file=""
+    local out_file="" events_out=""
     while (($# > 0)); do
         case "$1" in
             --out)
                 (($# >= 2)) || die_usage "--out needs a value"
                 out_file="$2"; shift 2 ;;
+            --events-out)
+                (($# >= 2)) || die_usage "--events-out needs a value"
+                events_out="$2"; shift 2 ;;
             *)
                 die_usage "unknown mem-peak option: $1" ;;
         esac
@@ -946,6 +949,11 @@ cmd_mem_peak() {
         die "invalid cgroup path: $rel"
 
     local cg_dir="$SYS_ROOT/fs/cgroup$rel"
+    local events_status=0
+    if [[ -n "$events_out" ]]; then
+        mkdir -p -- "$(dirname -- "$events_out")"
+        cat -- "$cg_dir/memory.events" >"$events_out" || events_status=$?
+    fi
     local peak_file="$cg_dir/memory.peak"
     [[ -r "$peak_file" ]] || die "cannot read cgroup memory.peak: $peak_file"
     local peak
@@ -962,6 +970,7 @@ cmd_mem_peak() {
             fi
         fi
     } >"$out_file"
+    return "$events_status"
 }
 
 main() {

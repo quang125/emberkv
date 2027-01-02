@@ -19,7 +19,9 @@ value_size=1024
 conns=64
 seconds=30
 warmup_seconds=5
+warmup_min_seconds=60
 warmup_max_seconds=
+rocksdb_malloc=
 seed=982441418477
 write_buffer_size=67108864
 max_write_buffer_number=4
@@ -38,8 +40,9 @@ Usage: scripts/bench-h5.sh [plan|run] --out DIR --work-dir DIR [options]
   --headroom-mib 512             Reserve per engine outside configured RAM
   --key-size 16 --value-size 1024
   --conns 64 --seconds 30 --seed 982441418477
-  --warmup-seconds 5 --warmup-max-seconds 1200
+  --warmup-seconds 5 --warmup-min-seconds 60 --warmup-max-seconds 1200
   --ember-format PATH --ember-bench PATH --rocksdb-driver PATH
+  --rocksdb-malloc PATH          Shared allocator library preloaded for RocksDB
   --write-buffer-size 67108864 --max-write-buffer-number 4
   --max-background-jobs <available cores> --max-subcompactions <min(4, jobs/2)>
   --block-size 4096|8192|16384 --bloom-bits 10 --enable-pipelined-write 1
@@ -70,10 +73,12 @@ while (($#)); do
         --seconds) seconds=$2 ;;
         --seed) seed=$2 ;;
         --warmup-seconds) warmup_seconds=$2 ;;
+        --warmup-min-seconds) warmup_min_seconds=$2 ;;
         --warmup-max-seconds) warmup_max_seconds=$2 ;;
         --ember-format) ember_format=$2 ;;
         --ember-bench) ember_bench=$2 ;;
         --rocksdb-driver) rocks=$2 ;;
+        --rocksdb-malloc) rocksdb_malloc=$2 ;;
         --write-buffer-size) write_buffer_size=$2 ;;
         --max-write-buffer-number) max_write_buffer_number=$2 ;;
         --max-background-jobs) max_background_jobs=$2 ;;
@@ -89,7 +94,7 @@ done
 
 # Compute dataset size exactly, even when the shared limit is not a whole GiB.
 sizing=$(python3 -I - "$mem_limit" "$headroom_mib" "$key_size" "$value_size" "$conns" "$seed" \
-    "$seconds" "$warmup_seconds" "$warmup_max_seconds" "$write_buffer_size" \
+    "$seconds" "$warmup_seconds" "$warmup_min_seconds" "$warmup_max_seconds" "$write_buffer_size" \
     "$max_write_buffer_number" "$max_background_jobs" "$max_subcompactions" "$block_size" \
     "$cache_size" "$bloom_bits" "$pipelined" <<'PY'
 import math
@@ -99,7 +104,7 @@ import sys
 
 mib = 1 << 20
 gib = 1 << 30
-(mem, head, key, value, conns, seed, seconds, warm, warm_max, wb, wb_num,
+(mem, head, key, value, conns, seed, seconds, warm, warm_min, warm_max, wb, wb_num,
  jobs, subcomp, block_size, cache, bloom, pipe) = sys.argv[1:]
 
 
@@ -153,6 +158,9 @@ try:
     real(bloom, 0, 100)
     warm = real(warm, 1e-6, 86400)
     warm_max = real(warm_max, 3 * warm, 1e6) if warm_max else min(max(1200.0, 3 * warm), 1e6)
+    warm_min = real(warm_min, 0, warm_max)
+    if math.ceil(warm_min / warm - 1e-9) > math.floor(warm_max / warm + 1e-9):
+        raise ValueError("--warmup-min-seconds must fit in whole warm-up windows before --warmup-max-seconds")
     warm_max_out = int(warm_max) if warm_max == int(warm_max) else warm_max
     print(mem_bytes, keys, ember_images / gib, shard_gb, budget, cache, warm_max_out, jobs, subcomp, block_size)
 except ValueError as error:
@@ -163,8 +171,17 @@ read -r mem_bytes keys ember_ram_gb shard_gb rocks_budget cache_size warmup_max_
 
 cpu_list="$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status)"
 [[ -n $cpu_list ]] || die "cannot determine CPU affinity"
-cap=(systemd-run --user --scope --quiet -p "MemoryMax=$mem_bytes" -p MemorySwapMax=0 --
+cap=(systemd-run --user --scope --quiet -p "MemoryMax=$mem_bytes" -p MemorySwapMax=0 -p OOMPolicy=continue --
     taskset -c "$cpu_list")
+rocks_preload=()
+if [[ -n $rocksdb_malloc ]]; then
+    if [[ $mode == run ]]; then
+        rocksdb_malloc=$(realpath -e -- "$rocksdb_malloc") || die "cannot resolve --rocksdb-malloc"
+        [[ -f $rocksdb_malloc && -r $rocksdb_malloc ]] || die "cannot read --rocksdb-malloc"
+    fi
+    [[ $rocksdb_malloc != *[[:space:]:]* ]] || die "--rocksdb-malloc cannot contain spaces or colons"
+    rocks_preload=(env "LD_PRELOAD=$rocksdb_malloc")
+fi
 record_args=(--keys "$keys" --key-size "$key_size" --value-size "$value_size")
 rocks_args=(--ram-budget "$rocks_budget" --cache-size "$cache_size"
     --write-buffer-size "$write_buffer_size" --max-write-buffer-number "$max_write_buffer_number"
@@ -187,7 +204,8 @@ commands() {
     local system=$1 profile=$2 index=$3 db=$4 dir=$5
     local common=(--workload "$profile" "${record_args[@]}" --zipf 0.99 --seed "$seed"
         --conns "$conns" --seconds "$seconds" --warmup-seconds "$warmup_seconds"
-        --warmup-max-seconds "$warmup_max_seconds" --drive-stat "$drive_stat")
+        --warmup-min-seconds "$warmup_min_seconds" --warmup-max-seconds "$warmup_max_seconds"
+        --drive-stat "$drive_stat")
     format=()
     if [[ $system == emberkv ]]; then
         format=("$ember_format" format --dir "$db" --shards 1 --shard-gb "$shard_gb" --max-keys "$keys")
@@ -196,8 +214,8 @@ commands() {
         measure=("$ember_bench" ycsb --embedded --dir "$db" --ram-gb "$ember_ram_gb"
             --no-prefill --class durable --out "$dir/run-$index-emberkv-report.txt" "${common[@]}")
     else
-        load=("$rocks" load --dir "$db" "${record_args[@]}" "${rocks_args[@]}")
-        measure=("$rocks" run --dir "$db" "${common[@]}" "${rocks_args[@]}"
+        load=("${rocks_preload[@]}" "$rocks" load --dir "$db" "${record_args[@]}" "${rocks_args[@]}")
+        measure=("${rocks_preload[@]}" "$rocks" run --dir "$db" "${common[@]}" "${rocks_args[@]}"
             --out-dir "$dir" --run-index "$index")
     fi
 }
@@ -213,7 +231,8 @@ import math
 from pathlib import Path
 import sys
 
-directory, system, profile, index, keys, key_size, value_size, seconds, conns, seed, warm, warm_max, cpus = sys.argv[1:]
+(directory, system, profile, index, keys, key_size, value_size, seconds, conns, seed,
+ warm, warm_min, warm_max, cpus, nofile, rocks_malloc) = sys.argv[1:]
 directory = Path(directory)
 base = directory / f"run-{index}"
 log = Path(f"{base}-measure.log")
@@ -221,8 +240,9 @@ keys, key_size, value_size = map(int, (keys, key_size, value_size))
 config = dict(workload=profile, transport="embedded", durability="fsync-before-ack",
               zipf="0.99", record_bytes=key_size + value_size, data_bytes=keys * (key_size + value_size),
               seconds=format(Decimal(seconds), "f"), conns=conns, seed=seed,
-              warmup_seconds=format(Decimal(warm), "f"), warmup_max_seconds=format(Decimal(warm_max), "f"),
-              cpu_list=cpus, pipeline=1)
+              warmup_seconds=format(Decimal(warm), "f"), warmup_min_seconds=format(Decimal(warm_min), "f"),
+              warmup_max_seconds=format(Decimal(warm_max), "f"),
+              cpu_list=cpus, nofile=nofile, pipeline=1)
 
 if system == "emberkv":
     report = configparser.ConfigParser(interpolation=None)
@@ -232,6 +252,7 @@ if system == "emberkv":
     assert params["command"] == "ycsb" and params["durable_pct"] == "100" and params["dir"]
     result = report["result"]
     windows = int(report["warmup"]["windows"])
+    warm_elapsed = float(report["warmup"]["elapsed_s"])
 else:
     with Path(f"{base}-h5-config.json").open() as source:
         params = json.load(source)
@@ -243,13 +264,15 @@ else:
             assert key not in result, f"duplicate driver metric {key}"
             result[key] = value
     windows = int(result["warmup_windows"])
+    warm_elapsed = float(result["warmup_elapsed_s"])
+    config["rocksdb_malloc"] = rocks_malloc or None
 
 assert params["workload"] == profile and params["transport"] == "embedded"
 assert Decimal(str(params["zipf"])) == Decimal("0.99")
 assert (int(params["keys"]), int(params["key_size"]), int(params["value_size"])) == (keys, key_size, value_size)
 for name in ("conns", "seed"):
     assert Decimal(str(params[name])) == Decimal(config[name]), f"unexpected {name}"
-for name in ("seconds", "warmup_seconds", "warmup_max_seconds"):
+for name in ("seconds", "warmup_seconds", "warmup_min_seconds", "warmup_max_seconds"):
     # The RocksDB driver's JSON prints floating-point settings to six significant digits.
     assert math.isclose(float(params[name]), float(config[name]), rel_tol=5e-6), f"unexpected {name}"
 assert int(params.get("pipeline", 1)) == 1
@@ -264,13 +287,17 @@ assert ops >= 1000 and rate > 0 and elapsed.is_finite() and elapsed >= max(10, r
 assert elapsed <= requested * Decimal("1.1"), "measurement exceeded its requested window"
 computed = ops / elapsed
 assert abs(rate - computed) <= Decimal("0.5") + computed / 1000
-assert p99.is_finite() and p99 > 0 and windows >= 3
+assert p99.is_finite() and p99 > 0 and windows >= max(3, math.ceil(float(warm_min) / float(warm) - 1e-9))
+assert math.isfinite(warm_elapsed) and warm_elapsed + 1e-6 >= float(warm_min), "warm-up ended before its minimum"
 written = int(result["measure_device_bytes_written"])
 assert written >= 0 and written % 512 == 0
 
 if system == "emberkv":
     Path(f"{base}-h5-config.json").write_text(json.dumps(
         {**config, "keys": keys, "key_size": key_size, "value_size": value_size}, indent=2) + "\n")
+else:
+    params.update(nofile=nofile, rocksdb_malloc=config["rocksdb_malloc"])
+    Path(f"{base}-h5-config.json").write_text(json.dumps(params, indent=2) + "\n")
 (directory / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 Path(f"{base}-metrics").write_text(f"{windows} {rate} {written}\n")
 PY
@@ -286,24 +313,50 @@ cleanup() {
     fi
 }
 
+archive_scope() {
+    local base=$1 previous=1 archive
+    [[ -s "$base-scope.log" || -s "$base-memory-peak.txt" || -s "$base-memory-events.txt" ]] || return 0
+    while [[ -d "$base-attempt-$previous" ]]; do
+        previous=$((previous + 1))
+    done
+    archive="$base-attempt-$previous"
+    mkdir -- "$archive"
+    cp -- "$base-status.txt" "$base-scope.log" "$base-memory-peak.txt" "$base-memory-events.txt" "$archive/"
+}
+
 # The load and the measured process share a scope so buffered pages left by
 # format/load still count toward the same MemoryMax after the database reopens.
 worker='
     base=$1 peak_tool=$2 formats=$3 loads=$4
     shift 4
+    finish() {
+        local rc=$?
+        local evidence_rc=0
+        "$peak_tool" mem-peak --out "$base-memory-peak.txt" \
+            --events-out "$base-memory-events.txt" || evidence_rc=$?
+        exit "$((rc != 0 ? rc : evidence_rc))"
+    }
+    trap finish EXIT
+    trap "exit 130" INT
+    trap "exit 143" TERM
+    trap "exit 129" HUP
     if ((formats)); then
         "${@:1:formats}" >"$base-format.log" 2>&1 || exit "$?"
         shift "$formats"
     fi
     "${@:1:loads}" >"$base-load.log" 2>&1 || exit "$?"
     shift "$loads"
-    "$@" >"$base-measure.log" 2>&1 || exit "$?"
-    "$peak_tool" mem-peak --out "$base-memory-peak.txt"
+    "$@" >"$base-measure.log" 2>&1
 '
 
 attempt() {
     local system=$1 profile=$2 index=$3 dir=$4
     local base="$dir/run-$index"
+    local scope_rc=0
+    oom_killed=false
+    : >"$base-scope.log" || return
+    : >"$base-memory-peak.txt" || return
+    : >"$base-memory-events.txt" || return
     scratch=$(mktemp -d -- "$work_dir/.h5.XXXXXXXX") || return
     scratch_identity=$(stat -c '%d:%i' -- "$scratch") || return
     commands "$system" "$profile" "$index" "$scratch/db" "$dir"
@@ -311,20 +364,28 @@ attempt() {
         "rocksdb=$rocks_version_cmd" || return
     "${cap[@]}" bash -c "$worker" h5 "$base" "$scripts/bench-server.sh" \
         "${#format[@]}" "${#load[@]}" "${format[@]}" "${load[@]}" "${measure[@]}" \
-        >"$base-scope.log" 2>&1 || return
+        >"$base-scope.log" 2>&1 || scope_rc=$?
+    if awk '$1 ~ /^(oom_kill|oom_group_kill)$/ && $2 > 0 { killed = 1 } END { exit !killed }' \
+        "$base-memory-events.txt"; then
+        oom_killed=true
+        return 1
+    fi
+    ((scope_rc == 0)) || return "$scope_rc"
+    [[ -s "$base-memory-peak.txt" && -s "$base-memory-events.txt" ]] || return 1
     validate_run "$dir" "$system" "$profile" "$index" "$keys" "$key_size" "$value_size" \
-        "$seconds" "$conns" "$seed" "$warmup_seconds" "$warmup_max_seconds" "$cpu_list" \
+        "$seconds" "$conns" "$seed" "$warmup_seconds" "$warmup_min_seconds" "$warmup_max_seconds" \
+        "$cpu_list" "$nofile" "$rocksdb_malloc" \
         >"$base-validate.log" 2>&1
 }
 
 summary() {
-    python3 -I - "$out" "$mem_bytes" "$drive" <<'PY'
+    python3 -I - "$out" "$mem_bytes" "$drive" "$nofile" "$rocksdb_malloc" <<'PY'
 import json
 from pathlib import Path
 from statistics import median
 import sys
 
-root, cap, drive = sys.argv[1:]
+root, cap, drive, nofile, rocks_malloc = sys.argv[1:]
 failed = False
 for directory in sorted(Path(root).glob("*-h5-ycsb-[abc]")):
     statuses = [(directory / f"run-{i}-status.txt").read_text().strip() for i in range(1, 4)]
@@ -345,8 +406,11 @@ for directory in sorted(Path(root).glob("*-h5-ycsb-[abc]")):
     content = dict(schema_version=1, name=directory.name, status="ok" if ok else "failed",
                    error=error, runs_requested=3, run_statuses=statuses, drive=drive,
                    preparation="none", cgroup_mode="systemd", mem_limit_bytes=int(cap),
+                   nofile=nofile,
                    stable_window_count=3, stable_spread_pct=5, warmup_windows=windows,
                    ops_per_s=stats(rates), bytes_written=stats(writes))
+    if directory.name.startswith("rocksdb-"):
+        content["rocksdb_malloc"] = rocks_malloc or None
     tmp = directory / ".summary.json.tmp"
     tmp.write_text(json.dumps(content, indent=2) + "\n")
     tmp.replace(directory / "summary.json")
@@ -356,6 +420,9 @@ PY
 
 if [[ $mode == run ]]; then
     [[ -n $out && -n $work_dir ]] || die "run requires --out and --work-dir"
+    nofile=$(ulimit -Hn) || die "cannot read the hard nofile limit"
+    [[ $nofile == unlimited ]] || ((nofile >= 65536)) || die "hard nofile limit $nofile is below 65536"
+    ulimit -Sn "$nofile" || die "cannot raise the soft nofile limit to $nofile"
     [[ -d $work_dir ]] || die "--work-dir must already exist"
     work_dir=$(realpath -e -- "$work_dir")
     out=$(realpath -m -- "$out")
@@ -378,13 +445,18 @@ if [[ $mode == run ]]; then
     [[ $free =~ ^[0-9]+$ ]] && ((free >= (shard_gb + 1) * 1073741824)) ||
         die "work filesystem needs at least $((shard_gb + 1)) GiB free"
     rocks_hash="$(sha256sum <"$rocks")"
-    printf -v rocks_version_cmd '%q --version' "$rocks"
+    malloc_hash=
+    if [[ -n $rocksdb_malloc ]]; then
+        malloc_hash="$(sha256sum <"$rocksdb_malloc")"
+    fi
+    printf -v rocks_version_cmd '%q ' "${rocks_preload[@]}" "$rocks" --version
 
     mkdir -p -- "$out"
     exec {lock}>"$out/.h5.lock"
     flock -n "$lock" || die "another H5 campaign is using $out"
     identity="$(command_line "${invocation[@]}" "$work_dir" "$drive_stat" "$cpu_list" "$rocks_hash" \
-        "$ember_build" "$mem_bytes" "$keys" "$max_background_jobs" "$max_subcompactions" "$(hostname)")"
+        "$ember_build" "$mem_bytes" "$keys" "$max_background_jobs" "$max_subcompactions" "$(hostname)" \
+        "$nofile" "$warmup_min_seconds" "$rocksdb_malloc" "$malloc_hash")"
     if [[ -f "$out/.h5-identity" ]]; then
         [[ "$(<"$out/.h5-identity")" == "$identity" ]] || die "H5 campaign inputs changed; use a new --out"
     else
@@ -437,16 +509,21 @@ for index in 1 2 3; do
             fi
             if [[ "$(<"$dir/run-$index-status.txt")" == OK && -s "$dir/run-$index-metrics" &&
                 -s "$dir/run-$index-measure.log" && -s "$dir/run-$index-env.json" &&
-                -s "$dir/run-$index-h5-config.json" && -s "$dir/run-$index-memory-peak.txt" ]]; then
+                -s "$dir/run-$index-h5-config.json" && -s "$dir/run-$index-memory-peak.txt" &&
+                -s "$dir/run-$index-memory-events.txt" ]]; then
                 echo "already complete"
                 continue
             fi
             status=OK
+            archive_scope "$dir/run-$index"
             printf 'FAILED (incomplete)\n' >"$dir/run-$index-status.txt"
             if attempt "$system" "$profile" "$index" "$dir"; then
                 cleanup || status='FAILED (cleanup)'
             else
                 status="FAILED (exit $?)"
+                if [[ $oom_killed == true ]]; then
+                    status='FAILED (OOM kill)'
+                fi
                 cleanup || status="$status (cleanup failed)"
             fi
             scratch=

@@ -116,7 +116,7 @@ record. The shared key count is
 
 The campaign defaults are a shared 8 GiB cap, 16-byte keys, 1024-byte values,
 64 connections, the emberkv default seed `982441418477`, a 5-second warm-up
-window, a 1200-second warm-up limit (raised from 100 s for both stores alike
+window, a 60-second minimum warm-up, a 1200-second warm-up limit (raised from 100 s for both stores alike
 because RocksDB workload A still had background compaction swings beyond 100 s
 after load during the T-9.11 rehearsal), and a 30-second measurement. Standalone
 driver runs default to 16-byte values, as in `emberkv-bench`. The paired
@@ -140,11 +140,20 @@ directory afterward. It runs three pairs per workload, with the leading
 system alternating in execution order. Format, load, warm-up, measurement,
 and peak-memory collection share one user systemd scope per attempt with
 the same CPU mask, `MemoryMax` and `MemorySwapMax=0` for both systems.
+The runner raises the inherited soft file descriptor limit to its hard limit
+before starting either engine and requires at least 65536 descriptors. The
+result records the effective limit as `nofile`.
 The `emberkv-server` binary is used for its offline format command. The
 workloads run embedded.
 
-Each process opens its DB once for warm-up and measurement. Three
-consecutive positive-throughput windows must have
+Pass `--rocksdb-malloc PATH` to preload a shared allocator library in the
+RocksDB driver for load and measurement. Use a path without whitespace or
+colons. The RocksDB results record the resolved path as `rocksdb_malloc` and
+resumption checks the library contents against the original campaign.
+
+Each process opens its DB once for warm-up and measurement. Both complete
+enough whole windows to cover `--warmup-min-seconds` and require the final
+three positive-throughput windows to have
 `100 * (max - min) / mean <= 5` before the limit. The measured window starts
 fresh per-thread RNG streams and histograms. The driver uses the same
 logarithmic nanosecond bins as emberkv and emits `INCONCLUSIVE` when a percentile
@@ -172,7 +181,14 @@ matching emberkv's measured/shutdown split.
 
 Raw directories use the `<system>-h5-ycsb-<profile>` names expected by
 `scripts/report.sh`. Each has per-run logs, metrics, environment, memory
-peak, status, and workload evidence. The RocksDB driver's
+peak, memory events, status, and workload evidence. The runner captures
+`memory.peak` and `memory.events` inside each scope after format, load, or
+measurement exits, including on failure. The scope uses `OOMPolicy=continue`
+so the collector can run after the kernel kills a benchmark process.
+A positive `oom_kill` or `oom_group_kill` counter gives the attempt status
+`FAILED (OOM kill)`. When a repetition is retried, `run-<i>-attempt-<n>/`
+keeps the previous scope log, memory files, and status.
+The RocksDB driver's
 `run-<i>-h5-config.json` is also accepted by `scripts/bench-run.sh` for
 building the series `config.json` in a prepared campaign. Failed attempts
 are retained in `run-order.tsv`, per-run status files, and series summaries.
@@ -209,7 +225,7 @@ for w in a b c; do
     --out-dir "$OUT" \
     --load-cmd "target/release/emberkv-server format --dir '$MNT/emberkv-db' --shards 1 --shard-gb $SHARD_GB --max-keys $KEYS && target/release/emberkv-bench ycsb --embedded --dir '$MNT/emberkv-db' --ram-gb $EMBER_RAM_GB --keys $KEYS --key-size 16 --value-size 1024 --class durable --workload C --zipf 0 --conns 1 --ops 1 --seed 982441418477" \
     --warmup-cmd "echo ops_per_s=1" \
-    --measure-cmd "target/release/emberkv-bench ycsb --embedded --dir '$MNT/emberkv-db' --ram-gb $EMBER_RAM_GB --no-prefill --class durable --workload $W --keys $KEYS --key-size 16 --value-size 1024 --zipf 0.99 --seed 982441418477 --conns 64 --seconds 30 --warmup-seconds 5 --warmup-max-seconds 1200 --out \"$OUT/run-\$BENCH_RUN_INDEX-emberkv-report.txt\" && scripts/bench-server.sh mem-peak --out \"$OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt\""
+    --measure-cmd "target/release/emberkv-bench ycsb --embedded --dir '$MNT/emberkv-db' --ram-gb $EMBER_RAM_GB --no-prefill --class durable --workload $W --keys $KEYS --key-size 16 --value-size 1024 --zipf 0.99 --seed 982441418477 --conns 64 --seconds 30 --warmup-seconds 5 --warmup-min-seconds 60 --warmup-max-seconds 1200 --out \"$OUT/run-\$BENCH_RUN_INDEX-emberkv-report.txt\" && scripts/bench-server.sh mem-peak --out \"$OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt\""
 done
 ```
 
@@ -229,7 +245,7 @@ for w in a b c; do
     --system-version "rocksdb=$ROCKS_DRIVER --version" \
     --load-cmd "$ROCKS_DRIVER load --dir '$MNT/rocksdb-db' --keys $KEYS --key-size 16 --value-size 1024 --ram-budget $ROCKS_BUDGET --cache-size $ROCKS_CACHE --write-buffer-size 67108864 --max-write-buffer-number 4 --block-size 4096 --bloom-bits 10 --enable-pipelined-write 1" \
     --warmup-cmd "echo ops_per_s=1" \
-    --measure-cmd "$ROCKS_DRIVER run --dir '$MNT/rocksdb-db' --workload $W --keys $KEYS --key-size 16 --value-size 1024 --zipf 0.99 --seed 982441418477 --conns 64 --seconds 30 --warmup-seconds 5 --warmup-max-seconds 1200 --ram-budget $ROCKS_BUDGET --cache-size $ROCKS_CACHE --write-buffer-size 67108864 --max-write-buffer-number 4 --block-size 4096 --bloom-bits 10 --enable-pipelined-write 1 --out-dir '$OUT' --run-index \"\$BENCH_RUN_INDEX\" && scripts/bench-server.sh mem-peak --out \"$OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt\""
+    --measure-cmd "$ROCKS_DRIVER run --dir '$MNT/rocksdb-db' --workload $W --keys $KEYS --key-size 16 --value-size 1024 --zipf 0.99 --seed 982441418477 --conns 64 --seconds 30 --warmup-seconds 5 --warmup-min-seconds 60 --warmup-max-seconds 1200 --ram-budget $ROCKS_BUDGET --cache-size $ROCKS_CACHE --write-buffer-size 67108864 --max-write-buffer-number 4 --block-size 4096 --bloom-bits 10 --enable-pipelined-write 1 --out-dir '$OUT' --run-index \"\$BENCH_RUN_INDEX\" && scripts/bench-server.sh mem-peak --out \"$OUT/run-\$BENCH_RUN_INDEX-memory-peak.txt\""
 done
 ```
 
@@ -253,8 +269,8 @@ The C++ self-test can also be compiled with `-DH5_SELFTEST_ONLY` and
 - RocksDB commits through a buffered WAL. emberkv writes D0 through
   io_uring using direct I/O. Both wait for fdatasync before acknowledging
   durable writes. Kernel page cache and file-system accounting can differ.
-- The RocksDB driver verifies pinned bytes in place and the emberkv client
-  verifies a returned value. Validation, scheduling, and call overhead
+- Both drivers compare returned bytes in place. RocksDB returns a pinned
+  value and emberkv returns an owned value. Scheduling and call overhead
   differ. Different warm-up rates can leave different operation counts and
   background work at the measured phase boundary.
 - This driver covers durable A/B/C without expiry. A mixed-class

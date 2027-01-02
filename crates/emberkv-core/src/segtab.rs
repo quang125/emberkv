@@ -8,6 +8,7 @@ use std::rc::Rc;
 use emberkv_buf::AlignedBuf;
 
 use crate::ckpt_format::SegEntry;
+use crate::cleaner::{dest_stream, is_candidate, score_segment};
 use crate::consts::{
     BLOCK, LOW_WATER_MIN_SEGS, LOW_WATER_PCT, MAX_SSD_SEGS, NONE_U32, RAM_SEG_BASE,
     RESERVE_CACHE_SEGS, RESERVE_CLEAN_SEGS, RESERVE_DELETE_SEGS, RESERVE_PUT_SEGS, SEG_BASE,
@@ -246,6 +247,14 @@ pub struct SegTab {
     durable_cap_bytes: u64,
     /// Running sum of estimated live bytes over D0/D1/D2 segments with `Sealed && !bad`.
     durable_live_bytes: u64,
+    /// Every sealed cache segment, including one being written or reclaimed.
+    sealed_cache: u32,
+    /// Sealed, non-quarantined durable segments with a score, keyed by last LSN.
+    cleaner_candidates: BTreeSet<(Lsn, SegId)>,
+    /// The same segments by required destination space, partitioned by D1/D2.
+    cleaner_space: [BTreeSet<(u64, Lsn, SegId)>; 2],
+    #[cfg(test)]
+    segment_visits: std::cell::Cell<u64>,
 }
 
 impl SegTab {
@@ -283,6 +292,11 @@ impl SegTab {
             durable_rec_live: 0,
             durable_cap_bytes: 0,
             durable_live_bytes: 0,
+            sealed_cache: 0,
+            cleaner_candidates: BTreeSet::new(),
+            cleaner_space: Default::default(),
+            #[cfg(test)]
+            segment_visits: std::cell::Cell::new(0),
         }
     }
 
@@ -549,6 +563,8 @@ impl SegTab {
 
     /// The same sums, recomputed by scanning the SSD segment table.
     pub fn scan_durable_totals(&self) -> (u64, u64) {
+        #[cfg(test)]
+        self.count_visits(self.ssd.len() as u64);
         self.ssd
             .iter()
             .flatten()
@@ -568,25 +584,85 @@ impl SegTab {
     /// The same byte sums, recomputed by scanning the SSD segment table.
     #[cfg(test)]
     pub(crate) fn scan_durable_byte_totals(&self) -> (u64, u64) {
+        self.count_visits(self.ssd.len() as u64);
         self.ssd.iter().flatten().fold((0, 0), |(cap, live), meta| {
             let (c, l) = counted_bytes(meta);
             (cap + c, live + l)
         })
     }
 
-    /// Changes the entry of `seg` with `f` and keeps the durable-class totals in
-    /// step with it. Every change of `state`, `rec_total`, `rec_live` or `bad` of a
-    /// segment in use goes through here. `None` for a free or unknown segment.
-    fn change<R>(&mut self, seg: SegId, f: impl FnOnce(&mut SegMeta) -> R) -> Option<R> {
+    pub(crate) fn has_sealed_cache(&self) -> bool {
+        self.sealed_cache != 0
+    }
+
+    pub(crate) fn cleaner_ids(
+        &self,
+        lsns: std::ops::RangeInclusive<Lsn>,
+    ) -> impl Iterator<Item = SegId> + '_ {
+        self.cleaner_candidates
+            .range((*lsns.start(), SegId(0))..=(*lsns.end(), SegId(u32::MAX)))
+            .map(|&(_, seg)| seg)
+    }
+
+    pub(crate) fn cleaner_ids_fitting(
+        &self,
+        space: [u64; 2],
+        ckpt_lsn: Lsn,
+    ) -> impl Iterator<Item = SegId> + '_ {
+        self.cleaner_space
+            .iter()
+            .zip(space)
+            .flat_map(move |(ids, bytes)| {
+                ids.range(..=(bytes, ckpt_lsn, SegId(u32::MAX)))
+                    .filter(move |&&(_, lsn, _)| lsn <= ckpt_lsn)
+                    .map(|&(_, _, seg)| seg)
+            })
+    }
+
+    /// Changes `seg` and updates the cleaner summaries. Changes to seal state,
+    /// quarantine, fill, last LSN or record counts of a sealed segment use this.
+    /// `None` for a free or unknown segment.
+    pub(crate) fn change<R>(&mut self, seg: SegId, f: impl FnOnce(&mut SegMeta) -> R) -> Option<R> {
         let meta = self.meta_mut(seg)?;
         let before = counted(meta);
         let before_bytes = counted_bytes(meta);
+        let before_cache = sealed_cache(meta);
+        let before_candidate = cleaner_entry(meta);
         let out = f(meta);
         let after = counted(meta);
         let after_bytes = counted_bytes(meta);
+        let after_cache = sealed_cache(meta);
+        let after_candidate = cleaner_entry(meta);
         self.recount(before, after);
         self.recount_bytes(before_bytes, after_bytes);
+        self.sealed_cache = self.sealed_cache - u32::from(before_cache) + u32::from(after_cache);
+        self.reindex_cleaner(seg, before_candidate, after_candidate);
         Some(out)
+    }
+
+    fn reindex_cleaner(
+        &mut self,
+        seg: SegId,
+        before: Option<CleanerEntry>,
+        after: Option<CleanerEntry>,
+    ) {
+        if before == after {
+            return;
+        }
+        if before.map(|entry| entry.lsn) != after.map(|entry| entry.lsn) {
+            if let Some(entry) = before {
+                self.cleaner_candidates.remove(&(entry.lsn, seg));
+            }
+            if let Some(entry) = after {
+                self.cleaner_candidates.insert((entry.lsn, seg));
+            }
+        }
+        if let Some(entry) = before {
+            self.cleaner_space[entry.dest].remove(&(entry.bytes, entry.lsn, seg));
+        }
+        if let Some(entry) = after {
+            self.cleaner_space[entry.dest].insert((entry.bytes, entry.lsn, seg));
+        }
     }
 
     /// Replaces what one segment counts for in the durable-class totals.
@@ -719,6 +795,8 @@ impl SegTab {
 
     /// Ids of the SSD segments not in state `Free`, in increasing order.
     pub fn ssd_ids_in_use(&self) -> Vec<SegId> {
+        #[cfg(test)]
+        self.count_visits(self.ssd.len() as u64);
         self.ssd
             .iter()
             .zip(0..)
@@ -1082,10 +1160,7 @@ impl SegTab {
                 .meta(seg)
                 .is_some_and(|m| m.state == SegState::Sealed && m.image.is_none());
         if reclaimable {
-            let before = self.meta(seg).map_or((0, 0), counted);
-            let before_bytes = self.meta(seg).map_or((0, 0), counted_bytes);
-            self.recount(before, (0, 0));
-            self.recount_bytes(before_bytes, (0, 0));
+            let _ = self.change(seg, |m| m.state = SegState::Free);
             self.ssd[seg.0 as usize] = None;
             self.ssd_free.insert(seg);
         }
@@ -1099,6 +1174,8 @@ impl SegTab {
 
     /// Entry of a segment in use; `None` for a free or unknown segment.
     pub fn meta(&self, seg: SegId) -> Option<&SegMeta> {
+        #[cfg(test)]
+        self.count_visits(1);
         let entry = match self.ram_idx(seg) {
             Some(idx) => self.ram.get(idx),
             None => self.ssd.get(usize::try_from(seg.0).ok()?),
@@ -1108,11 +1185,23 @@ impl SegTab {
 
     /// Mutable entry of a segment in use; `None` for a free or unknown segment.
     pub fn meta_mut(&mut self, seg: SegId) -> Option<&mut SegMeta> {
+        #[cfg(test)]
+        self.count_visits(1);
         let entry = match self.ram_idx(seg) {
             Some(idx) => self.ram.get_mut(idx),
             None => self.ssd.get_mut(usize::try_from(seg.0).ok()?),
         };
         entry?.as_mut()
+    }
+
+    #[cfg(test)]
+    fn count_visits(&self, count: u64) {
+        self.segment_visits.set(self.segment_visits.get() + count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_segment_visits(&self) -> u64 {
+        self.segment_visits.replace(0)
     }
 
     /// Append the record `spec` at `fill` of the `Open` segment `seg` and
@@ -1183,6 +1272,8 @@ impl SegTab {
     /// Ids of the RAM segments that have an entry in the table, counted
     /// entry by entry and not from `ram_used`. Used by the INV-15 check.
     pub fn ram_ids_in_use(&self) -> Vec<SegId> {
+        #[cfg(test)]
+        self.count_visits(self.ram.len() as u64);
         self.ram
             .iter()
             .enumerate()
@@ -1286,6 +1377,34 @@ impl Chain {
 /// True for the durable-class streams D0, D1, D2.
 fn is_durable_stream(stream: Stream) -> bool {
     matches!(stream, Stream::D0 | Stream::D1 | Stream::D2)
+}
+
+fn sealed_cache(meta: &SegMeta) -> bool {
+    meta.state == SegState::Sealed && matches!(meta.stream, Stream::C(_))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CleanerEntry {
+    lsn: Lsn,
+    dest: usize,
+    bytes: u64,
+}
+
+fn cleaner_entry(meta: &SegMeta) -> Option<CleanerEntry> {
+    if !is_candidate(meta, Lsn::MAX) {
+        return None;
+    }
+    score_segment(meta.fill, meta.rec_live, meta.rec_total, 0)?;
+    let bytes = if meta.rec_total == 0 {
+        0
+    } else {
+        (u64::from(meta.fill) * u64::from(meta.rec_live)).div_ceil(u64::from(meta.rec_total))
+    };
+    Some(CleanerEntry {
+        lsn: meta.last_lsn,
+        dest: usize::from(dest_stream(meta.stream) == Some(Stream::D2)),
+        bytes,
+    })
 }
 
 /// What `meta` adds to the durable-class garbage totals, `(rec_total, rec_live)`

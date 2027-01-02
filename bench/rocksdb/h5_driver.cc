@@ -369,6 +369,7 @@ struct Config {
     char profile = 'C';
     double seconds = 30;
     double warmup_seconds = 5;
+    double warmup_min_seconds = 0;
     double warmup_max_seconds = 100;
     unsigned conns = 64;
     fs::path drive_stat;
@@ -411,6 +412,11 @@ struct Config {
             warmup_seconds = flags.real("--warmup-seconds", warmup_seconds, 1e-6, 86400);
             warmup_max_seconds = flags.real("--warmup-max-seconds", std::min(20 * warmup_seconds, 1e6),
                                             3 * warmup_seconds, 1e6);
+            warmup_min_seconds = flags.real("--warmup-min-seconds", 0, 0, warmup_max_seconds);
+            if (std::ceil(warmup_min_seconds / warmup_seconds - 1e-9) >
+                std::floor(warmup_max_seconds / warmup_seconds + 1e-9)) {
+                throw std::runtime_error("--warmup-min-seconds must fit in whole warm-up windows before --warmup-max-seconds");
+            }
             conns = flags.integer("--conns", conns, 1, 4096);
             drive_stat = flags.take("--drive-stat");
             out_dir = flags.take("--out-dir", ".");
@@ -815,6 +821,7 @@ void write_config(const Config& cfg) {
         << "  \"conns\": " << cfg.conns << ",\n"
         << "  \"seconds\": " << cfg.seconds << ",\n"
         << "  \"warmup_seconds\": " << cfg.warmup_seconds << ",\n"
+        << "  \"warmup_min_seconds\": " << cfg.warmup_min_seconds << ",\n"
         << "  \"warmup_max_seconds\": " << cfg.warmup_max_seconds << ",\n"
         << "  \"sync\": true,\n"
         << "  \"use_fsync\": false,\n"
@@ -888,12 +895,13 @@ void run(Store& store, const Config& cfg) {
     std::vector<double> windows;
     double spread = 0;
     const auto max_windows = std::floor(cfg.warmup_max_seconds / cfg.warmup_seconds + 1e-9);
+    const auto min_windows = std::max(3.0, std::ceil(cfg.warmup_min_seconds / cfg.warmup_seconds - 1e-9));
     for (U64 i = 0;; ++i) {
         const U64 seed = Rng::stream(cfg.workload.seed ^ warmup_seed_salt, i).state;
         const double rate = run_window(store, cfg, zipf, seed, cfg.warmup_seconds).rate();
         windows.push_back(rate);
         std::cerr << "warmup_window_" << windows.size() << "_ops_per_s=" << rate << '\n';
-        if (windows.size() >= 3) {
+        if (windows.size() >= min_windows) {
             const auto first = windows.end() - 3;
             const auto bounds = std::minmax_element(first, windows.end());
             const double mean = (first[0] + first[1] + first[2]) / 3;
@@ -978,7 +986,7 @@ constexpr auto usage =
     "Storage flags: --ram-budget BYTES --cache-size BYTES --write-buffer-size BYTES\n"
     "               --max-write-buffer-number N --max-background-jobs N --max-subcompactions N\n"
     "               --block-size 4096|8192|16384 --bloom-bits X --enable-pipelined-write 0|1\n"
-    "Run flags: --seed N --zipf X --seconds S --warmup-seconds S --warmup-max-seconds S\n"
+    "Run flags: --seed N --zipf X --seconds S --warmup-seconds S --warmup-min-seconds S --warmup-max-seconds S\n"
     "           --conns N --drive-stat PATH --out-dir DIR --run-index N\n";
 
 }  // namespace

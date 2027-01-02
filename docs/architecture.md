@@ -869,6 +869,16 @@ The cleaner starts sweeping a segment when no checkpoint is running, and one of 
 - The garbage of the durable class is `(T - L) / T`, where `T` and `L` are the sum of `rec_total` and the sum of `rec_live` over every D0, D1, D2 segment in state `Sealed` with `bad = false`. Condition 2 also triggers when the byte-space garbage `(C - B) / C` over those same segments exceeds `DURABLE_GARBAGE_PCT` percent, where `C` sums `SEG_SIZE` and `B` sums `eff_fill * min(rec_live, rec_total) / rec_total` (counting unused tails past `SEG_SIZE - 4 * BLOCK` as garbage, with `eff_fill = SEG_SIZE` for segments within `4 * BLOCK` of `SEG_SIZE`). `SegTab` keeps both pairs of sums ready and updates them when a segment changes state or `rec_live` changes; it does not scan the segment table on every `tick`.
 - The two conditions are examined only when choosing a segment. A segment that has started is swept to the end. If a checkpoint starts midway, the cleaner rests at the position it is walking and continues when the checkpoint finishes or is cancelled.
 
+`SegTab` maintains the count of sealed cache segments, including those being
+written or reclaimed. It also indexes score-bearing durable segments by their
+last LSN and, for each destination, by the whole bytes required to hold their
+estimated live data, rounded up. The cleaner uses these indexes to skip
+segments outside the checkpoint LSN and, when no destination segment can be
+allocated, those that cannot fit. Checkpoint rows d and d2 use the same LSN
+index to find candidates between the checkpoint LSN and the install mark.
+The table updates these values as segment metadata changes and rebuilds them
+through the same updates during recovery.
+
 The cleaner does not start sweeping a segment when the space remaining at the target (the open segment of the target stream plus the number of segments D1, D2 can still be given under section 7.2) is smaller than its estimated live amount. When the highest-scoring candidate does not fit its target, the cleaner considers the remaining eligible candidates that do fit.
 
 - The estimated live amount of a segment is `fill × rec_live / rec_total` bytes.

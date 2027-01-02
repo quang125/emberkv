@@ -67,8 +67,9 @@ pub const USAGE: &str = "usage:
                        and --class durable (plain SET; server durability config); --record and
                        --per-shard are usage errors and emberkv STATS are reported as absent
                      --keys <n> --get-pct <0..100> (--seconds <s> | --ops <n>) (--conns <c> | --threads <t>) --zipf <theta>
-                     [--warmup-seconds <s, default 0>] [--warmup-max-seconds <s, default 20 * warmup-seconds>]
-                       warm-up runs in windows of --warmup-seconds until 3 in a row are stable
+                     [--warmup-seconds <s, default 0>] [--warmup-min-seconds <s, default 0>]
+                     [--warmup-max-seconds <s, default 20 * warmup-seconds>]
+                       warm-up runs for at least the minimum in whole windows and needs 3 stable windows in a row
                      [--drive-stat <path>]
                      [--allow-misses]   read-only runs: permit GETs that miss, but not a run in which every
                                           GET misses (that is --allow-all-miss)
@@ -93,8 +94,9 @@ pub const USAGE: &str = "usage:
   emberkv-bench ycsb --workload <a|b|c|d|f>
                      (--port <base port> [--host <host>] | --embedded [--ram-gb <gib>] [--shards <n>] [--max-keys <n>] [--hash-seed <s>] [--ram-only | --dir <path>] [--no-prefill])
                      --keys <n> --seconds <s> (--conns <c> | --threads <t>) [--zipf <theta, default 0.99>]
-                     [--warmup-seconds <s, default 0>] [--warmup-max-seconds <s, default 20 * warmup-seconds>]
-                       warm-up runs in windows of --warmup-seconds until 3 in a row are stable
+                     [--warmup-seconds <s, default 0>] [--warmup-min-seconds <s, default 0>]
+                     [--warmup-max-seconds <s, default 20 * warmup-seconds>]
+                       warm-up runs for at least the minimum in whole windows and needs 3 stable windows in a row
                      [--drive-stat <path>]
                      [--allow-misses]   read-only runs: permit GETs that miss, but not a run in which every
                                           GET misses (that is --allow-all-miss)
@@ -137,6 +139,7 @@ const RUN_VALUE_FLAGS: &[&str] = &[
     "keys",
     "cache-keys",
     "warmup-seconds",
+    "warmup-min-seconds",
     "warmup-max-seconds",
     "drive-stat",
     "seconds",
@@ -1365,6 +1368,7 @@ struct RunSpec {
     durable_pct: u8,
     ttl: TtlDist,
     warmup_seconds: f64,
+    warmup_min_seconds: f64,
     seconds: Option<f64>,
     ops: Option<u64>,
     warmup_max_seconds: f64,
@@ -1453,6 +1457,14 @@ impl RunSpec {
                 }
             }
         };
+        let warmup_min_seconds = flags.optional::<f64>("warmup-min-seconds")?.unwrap_or(0.0);
+        if !(0.0..=warmup_max_seconds).contains(&warmup_min_seconds)
+            || (warmup_min_seconds > 0.0
+                && (warmup_min_seconds / warmup_seconds - 1e-9).ceil()
+                    > (warmup_max_seconds / warmup_seconds + 1e-9).floor())
+        {
+            return usage("--warmup-min-seconds must fit in whole warm-up windows before --warmup-max-seconds");
+        }
         let drive_stat = match flags.text("drive-stat") {
             Some("") => return usage("--drive-stat must not be empty"),
             Some(p) => Some(PathBuf::from(p)),
@@ -1566,6 +1578,7 @@ impl RunSpec {
             durable_pct,
             ttl,
             warmup_seconds,
+            warmup_min_seconds,
             warmup_max_seconds,
             drive_stat,
             allow_misses,
@@ -1624,6 +1637,10 @@ impl RunSpec {
         p.push(("ttl".into(), self.ttl.to_string()));
         p.push(("warmup_seconds".into(), format!("{}", self.warmup_seconds)));
         if self.warmup_seconds > 0.0 {
+            p.push((
+                "warmup_min_seconds".into(),
+                self.warmup_min_seconds.to_string(),
+            ));
             p.push((
                 "warmup_max_seconds".into(),
                 format!("{}", self.warmup_max_seconds),
@@ -2245,6 +2262,7 @@ fn execute_run_stoppable(
         let max_windows = ((spec.warmup_max_seconds / spec.warmup_seconds) + 1e-9)
             .floor()
             .max(1.0) as usize;
+        let min_windows = (spec.warmup_min_seconds / spec.warmup_seconds - 1e-9).ceil() as usize;
 
         for w_idx in 0u64.. {
             if stats_err.is_some() || interrupted() {
@@ -2299,7 +2317,7 @@ fn execute_run_stoppable(
             };
             warmup_windows.push(w_ops_per_s);
 
-            if warmup_windows.len() >= WARMUP_STABLE_WINDOWS {
+            if warmup_windows.len() >= WARMUP_STABLE_WINDOWS.max(min_windows) {
                 let tail = &warmup_windows[warmup_windows.len() - WARMUP_STABLE_WINDOWS..];
                 if is_stable_window(tail) {
                     warmup_stable_spread_pct = window_spread_pct(tail);
@@ -2648,7 +2666,7 @@ fn do_get(
     err_corrupt: &mut u64,
 ) -> Result<bool, String> {
     match session.get(class, key) {
-        Ok(Ok(Some(v))) if v != value_for(key_id, value_size) => {
+        Ok(Ok(Some(v))) if !workload::matches_value(&v, key_id, value_size) => {
             Err(format!("GET of key {key_id} returned a wrong value"))
         }
         Ok(Ok(Some(_))) => Ok(true),
@@ -7861,6 +7879,41 @@ mod tests {
                 assert_eq!(r.ops, ops, "warm-up requests are not counted");
             }
         }
+    }
+
+    #[test]
+    fn warmup_waits_for_the_minimum_even_when_already_stable() {
+        TEST_SPREAD_PCT.with(|pct| pct.set(f64::INFINITY));
+        let fake = Arc::new(Fake::default());
+        let port = start_fake(&fake).to_string();
+        let mut cmd = args(&[
+            "--port",
+            &port,
+            "--keys",
+            "20",
+            "--get-pct",
+            "0",
+            "--zipf",
+            "0",
+            "--ops",
+            "20",
+            "--conns",
+            "1",
+            "--warmup-seconds",
+            "0.05",
+            "--warmup-min-seconds",
+            "0.21",
+        ]);
+        let spec = RunSpec::parse_mix(&cmd).expect("spec");
+        let r = execute_run(&spec).expect("run");
+        assert_eq!(r.warmup_windows.len(), 5);
+        assert!(r.warmup_elapsed_s >= 0.21);
+
+        cmd.extend(args(&["--warmup-max-seconds", "0.24"]));
+        assert!(matches!(
+            RunSpec::parse_mix(&cmd),
+            Err(BenchError::Usage(_))
+        ));
     }
 
     #[test]

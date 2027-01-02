@@ -57,6 +57,9 @@ impl Shard {
     /// Starts a D0 commit when none is in flight and some record is not
     /// submitted yet, and counts it.
     pub(crate) fn pump_commit(&mut self, out: &mut Vec<Action>) {
+        if !self.d0.as_ref().is_some_and(|d0| d0.commit_ready()) {
+            return;
+        }
         // Before the pump, because it rounds `fill` up to a block.
         let used = self.d0_unsubmitted_bytes();
         let Some(d0) = self.d0.as_mut() else {
