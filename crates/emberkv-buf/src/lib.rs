@@ -10,6 +10,10 @@ use std::alloc::{self, Layout};
 use std::fmt;
 use std::ptr::NonNull;
 
+mod crc_hw;
+
+pub use crc_hw::crc32c_hardware_update;
+
 /// Alignment of I/O buffers in bytes. Declared only here; the core defines
 /// `BLOCK` from it (docs/formats.md section 1).
 pub const ALIGN: usize = 4096;

@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+emberkv-buf = { path = "../emberkv-buf" }
 
 [dev-dependencies]
 xxhash-rust = { version = "0.8", features = ["xxh64"] }

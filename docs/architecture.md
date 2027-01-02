@@ -40,7 +40,7 @@ rust-toolchain.toml
 scripts/                   check.sh, lint-core.sh, sim.sh, bench.sh, mutants.sh (stage 9 adds bench-env.sh)
 docs/                      documentation set; adds reports/, bugs/, and bench/ (stage 9)
 crates/
-  emberkv-buf/              4096-byte aligned buffer; constant ALIGN
+  emberkv-buf/              4096-byte aligned buffer; constant ALIGN; CPU CRC32C wrapper
   emberkv-hash/             hand-written XXH64 and CRC32C; Class, KeyHash, key and value limits
   emberkv-core/             shard state machine; no I/O; unsafe forbidden
   emberkv-proto/            protocol encoding and decoding; pure
@@ -57,7 +57,7 @@ Allowed dependencies between crates. An arrow means "uses".
 
 ```
 emberkv-buf    → (nothing)
-emberkv-hash   → (nothing)
+emberkv-hash   -> emberkv-buf
 emberkv-core   → emberkv-buf, emberkv-hash
 emberkv-proto  → emberkv-hash
 emberkv-sim    → emberkv-core, emberkv-proto, emberkv-buf, emberkv-hash
@@ -72,6 +72,9 @@ emberkv-bench  → emberkv-client, emberkv-proto, emberkv-hash
 - `[dev-dependencies]`: `emberkv-uring`, `emberkv-server` and `emberkv-bench` may use `emberkv-client` to write integration tests.
 - Tests that need a fake disk or need to run the core through many events go in `crates/emberkv-sim/tests/` (the core does not depend on `emberkv-sim`). Unit tests of pure functions stay in `emberkv-core`.
 - `unsafe` appears only in `emberkv-buf` and `emberkv-uring`. Every `libc` call (signals, core pinning, `fallocate`, clock) is in the module `emberkv_uring::sys` and is wrapped as a safe function. `emberkv-server` has `#![forbid(unsafe_code)]`.
+- For CRC32C, `emberkv-buf` checks CPU support before calling the SSE4.2 or
+  AArch64 CRC instructions (D-44). `emberkv-hash` owns the table fallback and
+  the public CRC API. The default build retains the baseline CPU requirements.
 - The module `emberkv_uring::sys` consists of safe functions that wrap `libc`: the signal-driven stop flag and the clock (stage 2), file space allocation (stage 4), core pinning (stage 8).
 
 Shared constants and types live in the bottom crate, because a crate higher up must not pull the core in backwards:

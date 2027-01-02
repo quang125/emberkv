@@ -407,3 +407,18 @@ Consequence: results with a Zipf load that were measured before this change cann
 - **Data larger than RAM:** the live bytes in RAM are then above the limit and sections 8.3 and 8.4 apply as before. A workload whose overwrites or DELETEs keep the live bytes in RAM below the limit now holds more records where it held garbage.
 - **Cost:** A live-byte count and preallocated FIFO and heap entries per RAM segment, with nothing per key. Each change of a slot of a RAM-only shard reads the length field of the record header. Updating the rank of a queued segment takes logarithmic time. Under overwrites, copying: at most about `p / (1 - p)` bytes per byte freed for `p` = 0.85. Data above the limit but below the budget is still subject to eviction. Records with a TTL that has run out count as live until their segment is walked.
 - **Affects:** `architecture.md` section 8; `formats.md` section 1; `sim.md` section 8.
+
+## D-44: Accelerate CRC32C
+
+- **Status:** DECIDED for T-9.16
+- **Date:** 2027-01-02
+- **Context:** The 1 KiB cache workload spends time checksumming values.
+- **CRC32C:** Keep the slicing-by-16 fallback. The Rust compiler requires an
+  unsafe call to the intrinsics even with the CPU feature enabled at build time.
+  Keep that call in the existing `emberkv-buf` boundary, behind runtime feature
+  detection. This adds a workspace dependency from `emberkv-hash` to
+  `emberkv-buf` and imposes no new minimum CPU. All paths use the same
+  Castagnoli register, byte order and initial/final XOR.
+- **Cost:** One cached CPU-feature check per CRC update and two register
+  combinations per interleaved block.
+- **Affects:** `architecture.md` section 3 and INV-13, INV-14.

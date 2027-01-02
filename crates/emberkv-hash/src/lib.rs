@@ -7,6 +7,8 @@
 //! Hash arithmetic below wraps on purpose (`wrapping_*`): XXH64 and CRC32C are
 //! defined modulo 2^64 and 2^32.
 
+#![forbid(unsafe_code)]
+
 /// Smallest allowed key length in bytes.
 pub const KEY_MIN: usize = 1;
 /// Largest allowed key length in bytes.
@@ -245,43 +247,47 @@ impl Crc32c {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        let t = &CRC32C_TABLES;
-        let mut state = self.state;
-        let (rounds, rest) = data.as_chunks::<CRC32C_SLICES>();
-        for c in rounds {
-            let head = u32::from_le_bytes(*c.first_chunk::<4>().unwrap());
-            let [s0, s1, s2, s3] = (state ^ head).to_le_bytes();
-            // Fold the twelve bytes independent of the previous register
-            // first, shortening the dependency between rounds.
-            state = t[11][usize::from(c[4])]
-                ^ t[10][usize::from(c[5])]
-                ^ t[9][usize::from(c[6])]
-                ^ t[8][usize::from(c[7])]
-                ^ t[7][usize::from(c[8])]
-                ^ t[6][usize::from(c[9])]
-                ^ t[5][usize::from(c[10])]
-                ^ t[4][usize::from(c[11])]
-                ^ t[3][usize::from(c[12])]
-                ^ t[2][usize::from(c[13])]
-                ^ t[1][usize::from(c[14])]
-                ^ t[0][usize::from(c[15])]
-                ^ t[15][usize::from(s0)]
-                ^ t[14][usize::from(s1)]
-                ^ t[13][usize::from(s2)]
-                ^ t[12][usize::from(s3)];
-        }
-        for &byte in rest {
-            // `as u8` keeps the low byte of the register on purpose.
-            let index = usize::from(state as u8 ^ byte);
-            state = t[0][index] ^ (state >> u8::BITS);
-        }
-        self.state = state;
+        self.state = emberkv_buf::crc32c_hardware_update(self.state, data)
+            .unwrap_or_else(|| crc32c_software(self.state, data));
     }
 
     /// CRC of everything fed so far. Does not reset the state.
     pub fn finish(&self) -> u32 {
         self.state ^ CRC32C_INIT
     }
+}
+
+fn crc32c_software(mut state: u32, data: &[u8]) -> u32 {
+    let t = &CRC32C_TABLES;
+    let (rounds, rest) = data.as_chunks::<CRC32C_SLICES>();
+    for c in rounds {
+        let head = u32::from_le_bytes(*c.first_chunk::<4>().unwrap());
+        let [s0, s1, s2, s3] = (state ^ head).to_le_bytes();
+        // Fold the twelve bytes independent of the previous register
+        // first, shortening the dependency between rounds.
+        state = t[11][usize::from(c[4])]
+            ^ t[10][usize::from(c[5])]
+            ^ t[9][usize::from(c[6])]
+            ^ t[8][usize::from(c[7])]
+            ^ t[7][usize::from(c[8])]
+            ^ t[6][usize::from(c[9])]
+            ^ t[5][usize::from(c[10])]
+            ^ t[4][usize::from(c[11])]
+            ^ t[3][usize::from(c[12])]
+            ^ t[2][usize::from(c[13])]
+            ^ t[1][usize::from(c[14])]
+            ^ t[0][usize::from(c[15])]
+            ^ t[15][usize::from(s0)]
+            ^ t[14][usize::from(s1)]
+            ^ t[13][usize::from(s2)]
+            ^ t[12][usize::from(s3)];
+    }
+    for &byte in rest {
+        // `as u8` keeps the low byte of the register on purpose.
+        let index = usize::from(state as u8 ^ byte);
+        state = t[0][index] ^ (state >> u8::BITS);
+    }
+    state
 }
 
 impl Default for Crc32c {
@@ -383,7 +389,7 @@ mod tests {
     /// Random inputs fed in random chunks by the incremental tests.
     const CHUNK_TRIALS: usize = 1000;
     /// Length of the input split at every position.
-    const SPLIT_INPUT_LEN: usize = 300;
+    const SPLIT_INPUT_LEN: usize = 2 * 768 + 17;
 
     /// SplitMix64: a tiny deterministic generator for test inputs.
     struct Gen(u64);
@@ -517,7 +523,7 @@ mod tests {
     #[test]
     fn crc32c_incremental_every_split_and_bytewise() {
         let data = Gen(GEN_SEED ^ 4).bytes(SPLIT_INPUT_LEN);
-        let whole = crc32c(&data);
+        let whole = ::crc32c::crc32c(&data);
         for cut in 0..=data.len() {
             let (a, b) = data.split_at(cut);
             let mut crc = Crc32c::default();
@@ -531,6 +537,36 @@ mod tests {
         }
         assert_eq!(crc.finish(), whole);
         assert_eq!(Crc32c::new().finish(), crc32c(b""));
+    }
+
+    #[test]
+    fn crc32c_unaligned_block_boundaries_and_splits() {
+        let data = Gen(GEN_SEED ^ 8).bytes(4096 + 24);
+        for offset in 0..16 {
+            for boundary in [8usize, 16, 256, 768, 1536, 2304, 4096] {
+                for len in boundary.saturating_sub(8usize)..=boundary + 8 {
+                    let input = &data[offset..offset + len];
+                    let expected = ::crc32c::crc32c(input);
+                    assert_eq!(crc32c(input), expected, "offset={offset} len={len}");
+                    assert_eq!(
+                        crc32c_software(CRC32C_INIT, input) ^ CRC32C_INIT,
+                        expected,
+                        "software offset={offset} len={len}"
+                    );
+                    for cut in [0, 1, 7, 8, len / 2, len.saturating_sub(8), len] {
+                        let mut crc = Crc32c::new();
+                        let (head, tail) = input.split_at(cut.min(len));
+                        crc.update(head);
+                        crc.update(tail);
+                        assert_eq!(
+                            crc.finish(),
+                            expected,
+                            "offset={offset} len={len} cut={cut}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // Criterion 4: finish does not consume the state.

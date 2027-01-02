@@ -113,6 +113,27 @@ What is new in this stage in the repo layout (`architecture.md` section 3): `emb
 - **Review:** required.
 - **Depends on:** T-9.1, T-9.3, T-9.4.
 
+### T-9.16 In-memory request paths and fitting cache data
+
+- **Scope exception:** The human requested these optimizations on the stage/9
+  task branch after measuring T-9.15. This task has separate logical commits.
+- **Read first:** `architecture.md` sections 2, 3, 6, 8, 9, 15 and 17,
+  `formats.md` sections 2 and 6, `protocol.md`, `sim.md`, `invariants.md`
+  and D-43/D-44 in `decisions.md`.
+- **Files touched:** `crates/emberkv-buf/src/{lib,crc_hw}.rs`,
+  `crates/emberkv-hash/{Cargo.toml,src/lib.rs}`, cache request and RAM
+  bookkeeping modules in `emberkv-core`, framing and connection code in
+  `emberkv-proto` and `emberkv-uring`, the SSD cache shutdown fixtures in
+  `crates/emberkv-server/{src,tests}/store.rs`, and the affected documentation.
+- **Acceptance:** CRC32C matches the reference for incremental and unaligned
+  inputs. RAM GET uses one validated decode. Cache PUT reuses a verified address
+  if there was no eviction. Fitting cache data survives repeated uniform and
+  Zipf overwrites both with and without a file. Durable eviction follows its
+  existing policy. Run the quick check and short simulation locally.
+- **Invariants:** INV-2, INV-3, INV-5, INV-7, INV-8, INV-9, INV-13, INV-14,
+  INV-15, INV-16, INV-18, INV-22, INV-23, INV-24.
+- **Review:** required.
+
 ## Stage gates
 
 - `scripts/check.sh` prints `CHECK OK`.
