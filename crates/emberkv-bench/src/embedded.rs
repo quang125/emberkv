@@ -37,11 +37,13 @@ const MAX_WAIT: Duration = Duration::from_millis(100);
 pub struct EmbeddedCfg {
     /// Total RAM for record images across all shards, in GiB.
     pub ram_gb: f64,
-    /// Number of shards (RAM-only mode; file-backed mode reads this from the superblock).
+    /// Number of shards (RAM-only mode; file-backed mode reads this from the superblocks).
     pub shards: u16,
+    /// Optional expected shard count for file-backed mode (`--shards` with `--dir`).
+    pub expected_shards: Option<u16>,
     /// Index sizing across the store (per shard is `ceil(max_keys / shards)`).
     pub max_keys: u64,
-    /// Hash seed shared by all shards (RAM-only mode; file-backed mode reads this from the superblock).
+    /// Hash seed shared by all shards (RAM-only mode; file-backed mode reads this from the superblocks).
     pub hash_seed: u64,
     /// Fill `0..keys` before collecting baseline STATS and measuring.
     pub prefill: bool,
@@ -112,6 +114,7 @@ pub struct EmbeddedSession {
     worker: usize,
     nshards: u16,
     hash_seed: u64,
+    last_shard: u16,
     senders: Vec<ShardSender>,
     reply_rxs: Vec<mpsc::Receiver<Response>>,
 }
@@ -140,11 +143,20 @@ fn make_worker_channels(workers: usize, nshards: usize) -> WorkerChannels {
     (shard_txs, worker_receivers)
 }
 
+fn stop_started(senders: &[ShardSender], threads: Vec<JoinHandle<Result<(), String>>>) {
+    for sender in senders {
+        let _ = sender.send(ShardMsg::Shutdown);
+    }
+    for handle in threads {
+        let _ = handle.join();
+    }
+}
+
 impl EmbeddedStore {
     /// Starts real `Shard` threads in-process.
     ///
     /// When `cfg.dir` is `Some`, opens, locks and checks the directory through
-    /// `emberkv_uring::store::open_store` and runs the real `Shard` on its own
+    /// `emberkv_uring::store::open_store` and runs each real `Shard` on its own
     /// thread through `emberkv_uring::Driver::with_file_embedded` and
     /// `Driver::run_embedded`.
     pub fn open(cfg: &EmbeddedCfg, workers: usize) -> Result<EmbeddedStore, String> {
@@ -152,7 +164,7 @@ impl EmbeddedStore {
             return Err("--ram-gb must be a positive number".into());
         }
         if let Some(dir) = &cfg.dir {
-            return Self::open_dir(dir, cfg.ram_gb, workers);
+            return Self::open_dir(dir, cfg.ram_gb, cfg.expected_shards, workers);
         }
         if cfg.shards == 0 {
             return Err("--shards must be at least 1".into());
@@ -195,10 +207,12 @@ impl EmbeddedStore {
                 Ok(Err(reason)) => {
                     drop(tx);
                     let _ = handle.join();
+                    stop_started(&senders, threads);
                     return Err(format!("shard {shard_id} failed to open: {reason}"));
                 }
                 Err(_) => {
                     let _ = handle.join();
+                    stop_started(&senders, threads);
                     return Err(format!("shard {shard_id} exited while opening"));
                 }
             }
@@ -216,57 +230,78 @@ impl EmbeddedStore {
         })
     }
 
-    fn open_dir(dir: &Path, ram_gb: f64, workers: usize) -> Result<EmbeddedStore, String> {
+    fn open_dir(
+        dir: &Path,
+        ram_gb: f64,
+        expected_shards: Option<u16>,
+        workers: usize,
+    ) -> Result<EmbeddedStore, String> {
         let shards = store::open_store(dir, ram_gb, false, false)?;
-        let [opened]: [_; 1] = shards.try_into().map_err(|shards: Vec<_>| {
-            format!(
-                "the store has {} shards: more than one shard is not supported yet",
-                shards.len()
-            )
-        })?;
-        let shard_cfg = opened.cfg;
-        let shard_id = shard_cfg.shard_id;
-        let nshards = shard_cfg.nshards;
-        let hash_seed = shard_cfg.hash_seed;
-        let file = opened.file;
-
-        let (mut shard_txs, worker_receivers) = make_worker_channels(workers, 1);
-        let worker_txs = shard_txs.pop().expect("one shard tx vec");
-        let (tx, rx) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let (waker, wake_rx) =
-            wake_pair().map_err(|e| format!("cannot create embedded wake pair: {e}"))?;
-
-        let handle = thread::spawn(move || {
-            shard_loop_file(file, shard_cfg, rx, wake_rx, worker_txs, ready_tx)
-        });
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(reason)) => {
-                let sender = ShardSender {
-                    tx,
-                    waker: Some(waker),
-                };
-                let _ = sender.send(ShardMsg::Shutdown);
-                drop(sender);
-                let _ = handle.join();
-                return Err(format!("shard {shard_id} failed to open: {reason}"));
+        let nshards = u16::try_from(shards.len())
+            .map_err(|_| format!("too many shard files: {}", shards.len()))?;
+        if let Some(want) = expected_shards {
+            if nshards != want {
+                return Err(format!(
+                    "the store has {nshards} shard(s), expected {want} from --shards"
+                ));
             }
-            Err(_) => {
-                let _ = handle.join();
-                return Err(format!("shard {shard_id} exited while opening"));
+        }
+        let hash_seed = shards[0].cfg.hash_seed;
+
+        let (mut shard_txs, worker_receivers) = make_worker_channels(workers, shards.len());
+        let mut senders = Vec::with_capacity(shards.len());
+        let mut threads = Vec::with_capacity(shards.len());
+        let mut ready_rxs = Vec::with_capacity(shards.len());
+
+        for (opened, worker_txs) in shards.into_iter().zip(shard_txs.drain(..)) {
+            let shard_cfg = opened.cfg;
+            let shard_id = shard_cfg.shard_id;
+            let file = opened.file;
+            let (tx, rx) = mpsc::channel();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (waker, wake_rx) = match wake_pair() {
+                Ok(pair) => pair,
+                Err(e) => {
+                    stop_started(&senders, threads);
+                    return Err(format!("cannot create embedded wake pair: {e}"));
+                }
+            };
+            let handle = thread::spawn(move || {
+                shard_loop_file(file, shard_cfg, rx, wake_rx, worker_txs, ready_tx)
+            });
+            senders.push(ShardSender {
+                tx,
+                waker: Some(waker),
+            });
+            threads.push(handle);
+            ready_rxs.push((shard_id, ready_rx));
+        }
+
+        let mut open_err = None;
+        for (shard_id, ready_rx) in ready_rxs {
+            match ready_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) if open_err.is_none() => {
+                    open_err = Some(format!("shard {shard_id} failed to open: {reason}"));
+                }
+                Ok(Err(_)) => {}
+                Err(_) if open_err.is_none() => {
+                    open_err = Some(format!("shard {shard_id} exited while opening"));
+                }
+                Err(_) => {}
             }
+        }
+        if let Some(err) = open_err {
+            stop_started(&senders, threads);
+            return Err(err);
         }
 
         Ok(EmbeddedStore {
             nshards,
             hash_seed,
-            senders: vec![ShardSender {
-                tx,
-                waker: Some(waker),
-            }],
+            senders,
             worker_receivers,
-            threads: vec![handle],
+            threads,
             stopped: false,
         })
     }
@@ -288,6 +323,7 @@ impl EmbeddedStore {
             worker: index,
             nshards: self.nshards,
             hash_seed: self.hash_seed,
+            last_shard: 0,
             senders: self.senders.clone(),
             reply_rxs,
         }
@@ -399,12 +435,18 @@ impl EmbeddedSession {
         h.shard(self.nshards)
     }
 
+    /// The shard id routed to by the most recent call on this session.
+    pub fn last_shard(&self) -> u16 {
+        self.last_shard
+    }
+
     fn shard_of(&self, class: Class, key: &[u8]) -> usize {
         usize::from(self.shard_for(class, key))
     }
 
     fn call(&mut self, class: Class, key: &[u8], op: Op) -> Result<Response, String> {
         let shard = self.shard_of(class, key);
+        self.last_shard = shard as u16;
         self.senders[shard]
             .send(ShardMsg::WorkerRequest {
                 worker: self.worker,
@@ -750,6 +792,7 @@ mod tests {
         EmbeddedCfg {
             ram_gb: 0.016 * f64::from(shards),
             shards,
+            expected_shards: None,
             max_keys: 1000,
             hash_seed: 0x1234,
             prefill: false,
@@ -761,6 +804,19 @@ mod tests {
         EmbeddedCfg {
             ram_gb: 0.0625,
             shards: 1,
+            expected_shards: None,
+            max_keys: 1,
+            hash_seed: 0,
+            prefill: false,
+            dir: Some(dir),
+        }
+    }
+
+    fn dir_cfg_shards(dir: PathBuf, shards: u16, expected_shards: Option<u16>) -> EmbeddedCfg {
+        EmbeddedCfg {
+            ram_gb: 0.0625 * f64::from(shards),
+            shards,
+            expected_shards,
             max_keys: 1,
             hash_seed: 0,
             prefill: false,
@@ -934,15 +990,302 @@ mod tests {
     }
 
     #[test]
-    fn embedded_dir_rejects_more_than_one_shard() {
-        let tmp = TempDir::new("multi-shard");
-        format_shard_file(&tmp.0, 0, 2, 64, 143);
-        format_shard_file(&tmp.0, 1, 2, 64, 143);
-        let err = match EmbeddedStore::open(&dir_cfg(tmp.0.clone()), 1) {
-            Ok(_) => panic!("expected error for >1 shard"),
+    fn embedded_dir_runs_multi_shard_roundtrip_and_checks_expected_shards() {
+        let tmp = TempDir::new("multi-shard-dir");
+        let nshards = 4u16;
+        for id in 0..nshards {
+            format_shard_file(&tmp.0, id, nshards, 48, 256);
+        }
+
+        // Mismatched --shards is rejected clearly before spawning shard threads.
+        let err = match EmbeddedStore::open(&dir_cfg_shards(tmp.0.clone(), 2, Some(2)), 1) {
+            Ok(_) => panic!("expected error for mismatched shard count"),
             Err(e) => e,
         };
-        assert!(err.contains("more than one shard"), "{err}");
+        assert!(
+            err.contains("4 shard(s)") && err.contains("expected 2"),
+            "{err}"
+        );
+
+        let keys = 400u64;
+        {
+            let mut st = EmbeddedStore::open(&dir_cfg_shards(tmp.0.clone(), nshards, Some(4)), 1)
+                .expect("open 4-shard store");
+            assert_eq!(st.nshards(), nshards);
+            assert_eq!(st.hash_seed(), 0xCAFE_BABE);
+            let mut s = st.take_session(0);
+            let mut expected_per_shard = vec![0u64; usize::from(nshards)];
+            for i in 0..keys {
+                let k = format!("ms-{i:04}");
+                let v = format!("val-{i:04}");
+                let target = KeyHash(key_hash(
+                    st.hash_seed(),
+                    Class::Durable.code(),
+                    k.as_bytes(),
+                ))
+                .shard(nshards);
+                expected_per_shard[usize::from(target)] += 1;
+                assert_eq!(
+                    s.put(Class::Durable, k.as_bytes(), v.as_bytes(), 0)
+                        .expect("ipc"),
+                    Ok(())
+                );
+                assert_eq!(s.last_shard(), target);
+            }
+            let stats = st.stats_all().expect("stats");
+            assert_eq!(stats.len(), usize::from(nshards));
+            let mut seen_per_shard = Vec::new();
+            for (idx, (shard_id, text)) in stats.iter().enumerate() {
+                assert_eq!(*shard_id, idx as u16);
+                let puts: u64 = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("put_durable="))
+                    .expect("put_durable")
+                    .parse()
+                    .expect("num");
+                seen_per_shard.push(puts);
+            }
+            assert_eq!(seen_per_shard, expected_per_shard);
+            assert_eq!(seen_per_shard.iter().sum::<u64>(), keys);
+            assert!(
+                seen_per_shard.iter().all(|&c| c > 0),
+                "expected every shard to receive keys: {seen_per_shard:?}"
+            );
+            st.shutdown().expect("graceful shutdown");
+        }
+
+        // Reopen without specifying expected_shards (discovered from superblocks).
+        {
+            let mut st = EmbeddedStore::open(&dir_cfg_shards(tmp.0.clone(), nshards, None), 1)
+                .expect("reopen 4-shard store");
+            assert_eq!(st.nshards(), nshards);
+            let mut s = st.take_session(0);
+            for i in 0..keys {
+                let k = format!("ms-{i:04}");
+                let v = format!("val-{i:04}");
+                assert_eq!(
+                    s.get(Class::Durable, k.as_bytes()).expect("ipc"),
+                    Ok(Some(v.into_bytes()))
+                );
+            }
+            st.shutdown().expect("graceful shutdown");
+        }
+    }
+
+    #[test]
+    fn embedded_dir_multi_shard_prefill_loads_every_key_once_and_sums_counters() {
+        let tmp = TempDir::new("multi-shard-prefill");
+        let nshards = 4u16;
+        for id in 0..nshards {
+            format_shard_file(&tmp.0, id, nshards, 48, 512);
+        }
+        let report_path = tmp.0.join("report.txt");
+        let keys = 600u64;
+        let mut stdout = Vec::new();
+        crate::run(
+            &[
+                "ycsb",
+                "--workload",
+                "a",
+                "--embedded",
+                "--dir",
+                tmp.0.to_str().unwrap(),
+                "--shards",
+                "4",
+                "--ram-gb",
+                "0.25",
+                "--keys",
+                "600",
+                "--key-size",
+                "16",
+                "--value-size",
+                "64",
+                "--seconds",
+                "0.2",
+                "--fixed-warmup-seconds",
+                "0.05",
+                "--conns",
+                "4",
+                "--class",
+                "durable",
+                "--out",
+                report_path.to_str().unwrap(),
+            ]
+            .map(String::from),
+            &mut stdout,
+        )
+        .expect("4-shard ycsb run");
+
+        let stdout_text = String::from_utf8(stdout).expect("utf8");
+        assert!(stdout_text.contains("ops_per_s="), "{stdout_text}");
+
+        let text = fs::read_to_string(&report_path).expect("report");
+        assert!(text.contains("shards=4\n"), "{text}");
+
+        // Every shard has stats_before and stats_after; verify prefill loaded
+        // every key 0..keys exactly once across shards (plus warm-up overwrites
+        // do not change the key set, so reopen and verify all 600 keys exist).
+        let mut expected_keys = vec![0u64; usize::from(nshards)];
+        for i in 0..keys {
+            let k = crate::workload::key_for(i, 16);
+            let s = KeyHash(key_hash(0xCAFE_BABE, Class::Durable.code(), &k)).shard(nshards);
+            expected_keys[usize::from(s)] += 1;
+        }
+        assert_eq!(expected_keys.iter().sum::<u64>(), keys);
+
+        let result_sec = text
+            .split("[result]\n")
+            .nth(1)
+            .expect("result")
+            .split("\n[")
+            .next()
+            .unwrap();
+        let field = |sec: &str, name: &str| -> String {
+            sec.lines()
+                .find_map(|l| l.strip_prefix(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("missing {name} in:\n{sec}"))
+                .to_string()
+        };
+        let ops: u64 = field(result_sec, "ops").parse().expect("ops");
+        assert!(ops > 0);
+        let cpu_user_s = field(result_sec, "cpu_user_s");
+        let cpu_sys_s = field(result_sec, "cpu_sys_s");
+        let cpu_s = field(result_sec, "cpu_s");
+        let parse_us = |s: &str| -> u64 {
+            let (sec, frac) = s.split_once('.').expect("decimal");
+            assert_eq!(frac.len(), 6);
+            sec.parse::<u64>().unwrap() * 1_000_000 + frac.parse::<u64>().unwrap()
+        };
+        assert_eq!(
+            parse_us(&cpu_user_s) + parse_us(&cpu_sys_s),
+            parse_us(&cpu_s)
+        );
+
+        // Sum of per-shard ops must equal total ops, and every shard must have
+        // stats_before and stats_after whose summed SSD byte deltas equal
+        // measure_ssd_bytes_written.
+        let per_shard_sec = text
+            .split("[per_shard]\n")
+            .nth(1)
+            .expect("per_shard")
+            .split("\n[")
+            .next()
+            .unwrap();
+        let shard_ops_sum: u64 = (0..nshards)
+            .map(|s| {
+                field(per_shard_sec, &format!("shard_{s}_ops"))
+                    .parse::<u64>()
+                    .expect("shard ops")
+            })
+            .sum();
+        assert_eq!(shard_ops_sum, ops);
+
+        let ssd_sum_in = |tag: &str| -> u64 {
+            let mut sum = 0u64;
+            for s in 0..nshards {
+                let header = format!("[{tag}:shard={s}]\n");
+                let sec = text
+                    .split(&header)
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("missing {header}"))
+                    .split("\n[")
+                    .next()
+                    .unwrap();
+                for counter in [
+                    "ssd_bytes_d0",
+                    "ssd_bytes_d1",
+                    "ssd_bytes_d2",
+                    "ssd_bytes_c",
+                    "ssd_bytes_ckpt",
+                ] {
+                    sum += field(sec, counter).parse::<u64>().expect(counter);
+                }
+            }
+            sum
+        };
+        let expected_ssd_delta = ssd_sum_in("stats_after") - ssd_sum_in("stats_before");
+        let reported_ssd_delta: u64 = field(result_sec, "measure_ssd_bytes_written")
+            .parse()
+            .expect("measure_ssd_bytes_written");
+        assert_eq!(reported_ssd_delta, expected_ssd_delta);
+
+        // Reopen with --no-prefill and verify every key 0..keys is present and
+        // matches its deterministic value, and verify each shard holds exactly
+        // the routed key count via a separate prefill-only check.
+        let mut st =
+            EmbeddedStore::open(&dir_cfg_shards(tmp.0.clone(), nshards, Some(4)), 1).expect("open");
+        let mut sess = st.take_session(0);
+        for i in 0..keys {
+            let k = crate::workload::key_for(i, 16);
+            let want = crate::workload::value_for(i, 64);
+            assert_eq!(
+                sess.get(Class::Durable, &k).expect("get"),
+                Ok(Some(want)),
+                "missing or wrong value for key {i}"
+            );
+        }
+        st.shutdown().expect("shutdown");
+
+        // Also verify prefill-only (workload C, 1 op) puts every key 0..keys
+        // exactly once on its routed shard.
+        let tmp2 = TempDir::new("multi-shard-prefill-exact");
+        for id in 0..nshards {
+            format_shard_file(&tmp2.0, id, nshards, 48, 512);
+        }
+        let report2 = tmp2.0.join("load-report.txt");
+        crate::run(
+            &[
+                "ycsb",
+                "--workload",
+                "c",
+                "--embedded",
+                "--dir",
+                tmp2.0.to_str().unwrap(),
+                "--shards",
+                "4",
+                "--ram-gb",
+                "0.25",
+                "--keys",
+                "600",
+                "--key-size",
+                "16",
+                "--value-size",
+                "64",
+                "--zipf",
+                "0",
+                "--conns",
+                "1",
+                "--ops",
+                "1",
+                "--class",
+                "durable",
+                "--out",
+                report2.to_str().unwrap(),
+            ]
+            .map(String::from),
+            &mut Vec::new(),
+        )
+        .expect("prefill-only run");
+        let text2 = fs::read_to_string(&report2).expect("load report");
+        let mut prefill_puts = Vec::new();
+        for s in 0..nshards {
+            let header = format!("[stats_before:shard={s}]\n");
+            let sec = text2
+                .split(&header)
+                .nth(1)
+                .expect("stats_before")
+                .split("\n[")
+                .next()
+                .unwrap();
+            let puts: u64 = field(sec, "put_durable").parse().expect("put_durable");
+            let commits: u64 = field(sec, "commit_records")
+                .parse()
+                .expect("commit_records");
+            assert_eq!(puts, commits);
+            prefill_puts.push(puts);
+        }
+        assert_eq!(prefill_puts, expected_keys);
+        assert_eq!(prefill_puts.iter().sum::<u64>(), keys);
     }
 
     #[test]
@@ -1045,6 +1388,7 @@ mod tests {
             worker: 0,
             nshards,
             hash_seed,
+            last_shard: 0,
             senders: vec![
                 ShardSender {
                     tx: tx0,

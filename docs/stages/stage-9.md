@@ -134,6 +134,18 @@ What is new in this stage in the repo layout (`architecture.md` section 3): `emb
   INV-15, INV-16, INV-18, INV-22, INV-23, INV-24.
 - **Review:** required.
 
+### T-9.17 Multi-shard H5 runner and CPU-time reporting
+
+- **Goal:** Support `--shards N` (default 1) in `scripts/bench-h5.sh` and file-backed embedded `emberkv-bench`, and record measured process CPU time (user + system) in both H5 drivers so ops per CPU second is reported alongside wall-clock throughput.
+- **Files touched:** `crates/emberkv-uring/src/sys.rs`, `crates/emberkv-bench/src/{embedded,lib,report}.rs`, `bench/rocksdb/h5_driver.cc`, `scripts/{bench-h5,bench-run,report}.sh`, `scripts/tests/{bench-h5,report-scripts}.sh`, `docs/bench/{rocksdb,README,cloud}.md`, `docs/reports/final-template.md`, `docs/architecture.md`, `docs/stages/stage-9.md`, `docs/STATE.md`.
+- **Acceptance:**
+  1. `scripts/bench-h5.sh --shards N` (default 1, preserving existing 1-shard behaviour and resumption identity) runs `N` emberkv shards on the same drive under the same total memory budget, total store size, live data, and 64 connections, routing keys with `KeyHash::shard(nshards)`, one thread per shard.
+  2. Shard count is recorded in `run-<i>-emberkv-report.txt`, `run-<i>-h5-config.json`, `config.json`, `summary.json`, `.h5-identity`, and every H5 report table (`hypothesis_table`, `workload_table`, and `comparison_table`).
+  3. Both embedded drivers (`emberkv-bench` and `bench/rocksdb/h5_driver.cc`) record `cpu_user_s`, `cpu_sys_s`, `cpu_s`, and `ops_per_cpu_s` over the measured window from `getrusage(RUSAGE_SELF)`, validated by `bench-h5.sh` and reported in `summary.json` and `scripts/report.sh`.
+  4. Tests cover multi-shard sizing, routing coverage (every key loaded once), summed counters and SSD bytes written, resumption identity, and report rows.
+- **Invariants:** none.
+- **Review:** required.
+
 ## Stage gates
 
 - `scripts/check.sh` prints `CHECK OK`.

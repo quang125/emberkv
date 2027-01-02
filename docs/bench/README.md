@@ -267,10 +267,10 @@ Checked against `crates/emberkv-server/src/lib.rs`,
 `crates/emberkv-core/src/stats.rs`:
 
 - `emberkv-server format --dir <dir> --shards <n> --shard-gb <gib>
-  --max-keys <keys per shard> [--force]`: currently enforces `--shards 1`
-  (multi-shard support and `--pin` arrive in Stage 8). Pass `--force` on
-  non-wipe diagnostic re-runs so run 2+ can overwrite the existing store
-  directory (under `--wipe`, the mount is freshly formatted each run).
+  --max-keys <keys per shard> [--force]`: supports `1..=1000` shards. Pass
+  `--force` on non-wipe diagnostic re-runs so run 2+ can overwrite the
+  existing store directory (under `--wipe`, the mount is freshly formatted
+  each run).
 - `emberkv-server run --dir <dir> --port <base port> --ram-gb <gib>
   [--allow-buffered] [--wall-scale <k>] [--no-ttl-classes]` and
   `emberkv-server run --ram-only --port <base port> --ram-gb <gib>
@@ -281,16 +281,20 @@ Checked against `crates/emberkv-server/src/lib.rs`,
 - `emberkv-bench ycsb --workload <a|b|c|d|f>` and `emberkv-bench mix
   --get-pct <0..100> --zipf <theta>`: support either TCP (`--port`, optional
   `--host`) or `--embedded` (`--ram-gb`, `--dir <path>` or `--ram-only`,
-  `--no-prefill`; `--shards`/`--max-keys`/`--hash-seed` only with RAM-only,
-  refused with `--dir` because the superblock fixes them). Both accept
+  `--no-prefill`; `--max-keys`/`--hash-seed` are RAM-only and refused with
+  `--dir` because the superblock fixes them; `--shards` selects shard count
+  in RAM-only mode and optionally verifies the formatted store's shard count
+  with `--dir`, opening all shards in `--dir` when omitted). Both accept
   `--warmup-seconds <s, default 0>` and `--warmup-max-seconds <s, default 20 *
   warmup-seconds>` to run consecutive in-process warm-up windows until 3
   consecutive windows have throughput spread `<= 5%` (exiting nonzero if
   stability is never reached before `--warmup-max-seconds`), excluded from
   stdout, `[result]`, and `[stats_after] - [stats_before]`; the `--out` report
-  prints all warm-up windows in `[warmup]` and separates warm-up writes from
-  measured writes (`warmup_ssd_bytes_written` / `measure_ssd_bytes_written`,
-  plus `warmup_device_bytes_written` / `measure_device_bytes_written` when
+  prints all warm-up windows in `[warmup]`, records measured process CPU time
+  (`cpu_user_s`, `cpu_sys_s`, `cpu_s`, `ops_per_cpu_s`) in `[result]` for
+  embedded runs, and separates warm-up writes from measured writes
+  (`warmup_ssd_bytes_written` / `measure_ssd_bytes_written`, plus
+  `warmup_device_bytes_written` / `measure_device_bytes_written` when
   `--drive-stat /sys/block/<dev>/stat` is passed). Read-only runs
   (`--get-pct 100` or YCSB C) exit nonzero on any cache or durable miss across
   TCP, embedded prefill, and embedded `--no-prefill` unless `--allow-misses`
@@ -310,12 +314,19 @@ Checked against `crates/emberkv-server/src/lib.rs`,
     durable data `< 75%` of SSD capacity (`>= 25%` cleaner headroom; `ERR_FULL`
     bursts begin around 80%), plus per-record header/alignment overhead
     (approx. 32-64 bytes per record plus superblock/checkpoint reserve). Set
-    `shard_gb >= ceil((keys * (key_bytes + val_bytes + 64)) / 0.75 / 1073741824)`
-    (for example `>= 115` GiB for 80 GiB live data with ~1 KiB records).
-  - Record-image RAM (`--ram-gb`): `--ram-gb` sizes record-image segments only;
-    the hash index adds `index_bytes ~= 13 * max_keys` bytes (H1) outside
+    total SSD capacity to
+    `total_gb = ceil((keys * (key_bytes + val_bytes + 64)) / 0.75 / 1073741824)`
+    (for example `114` GiB for 80 GiB live data with 16+1024-byte records).
+    With `N` shards, pass `--shards N`,
+    `--max-keys ceil(keys / N)`, and
+    `--shard-gb ceil(total_gb * 1024 / N) / 1024` (whole 1 MiB segments per
+    shard, keeping total store size equal across shard counts).
+  - Record-image RAM (`--ram-gb`): `--ram-gb` sizes record-image segments
+    across the whole store (divided evenly per shard, requiring at least 32
+    segments of 1 MiB per shard on SSD); the hash index adds
+    `index_bytes ~= 13 * max_keys_per_shard * N` bytes (H1) outside
     `--ram-gb`. Set:
-    `ram_gb = (mem_limit_bytes - 13 * max_keys - overhead_bytes) / 1073741824`,
+    `ram_gb = (mem_limit_bytes - 13 * max_keys_per_shard * N - overhead_bytes) / 1073741824`,
     leaving headroom (`overhead_bytes`, e.g., 256-512 MiB for I/O buffers,
     stack, and OS metadata) so cgroup v2 `MemoryMax` (`MemorySwapMax=0`) does
     not OOM-kill the process.
@@ -333,7 +344,7 @@ Checked against `crates/emberkv-server/src/lib.rs`,
 
 | System | Mode | Durability class compared | Hypothesis / Stage 9 part | emberkv workload compared on | Primary metrics |
 |---|---|---|---|---|---|
-| RocksDB (`v11.14.0`) | Embedded | Durable (`--sync=1 --use_fsync=0`, `fdatasync` + pipelined group commit, matching emberkv's `fdatasync`; `--use_fsync=1` sensitivity check `TO VERIFY`) | **H5** (10x RAM durable; geo-mean throughput >= 3x over A, B, C) and **T-9.5 Mixed part** (durable half paired with Valkey) | `emberkv-bench ycsb --embedded --dir <dir> --workload a\|b\|c --class durable --zipf 0.99 --fixed-warmup-seconds 300 --seconds 120 --drive-stat /sys/block/<dev>/stat`; two-class `mix` / `ycsb` with `--durable-pct` | `ops_per_s`, `p99_us`, device `bytes_written` |
+| RocksDB (`v11.14.0`) | Embedded | Durable (`--sync=1 --use_fsync=0`, `fdatasync` + pipelined group commit, matching emberkv's `fdatasync`; `--use_fsync=1` sensitivity check `TO VERIFY`) | **H5** (10x RAM durable; geo-mean throughput >= 3x over A, B, C) and **T-9.5 Mixed part** (durable half paired with Valkey) | `emberkv-bench ycsb --embedded --dir <dir> [--shards <n>] --workload a\|b\|c --class durable --zipf 0.99 --fixed-warmup-seconds 300 --seconds 120 --drive-stat /sys/block/<dev>/stat`; two-class `mix` / `ycsb` with `--durable-pct` | `ops_per_s`, `ops_per_cpu_s`, `p99_us`, device `bytes_written`, `shards` |
 | Garnet (`v2.2.15`, chosen over FASTER `v2.6.5`) | Server (loopback TCP) | Durable (`--aof --aof-commit-wait --device-type FileStream`, per `microsoft/garnet#2281`); Cache (AOF off) | Hybrid-log reference point (no formal hypothesis threshold; architectural peer from `docs/design.md` sec. 8) | `emberkv-server run --dir <dir>` + `emberkv-bench ycsb --port <port> --workload a\|b\|c --class durable\|cache --zipf 0.99` | `ops_per_s`, `p99_us`, device `bytes_written` |
 | CacheLib with Navy (`v2026.12.14.00`) | Embedded | **Cache only** (cannot meet per-write fsync durability rule) | **T-9.5 Cache part** (stage 5 cache-trace replay; relates to H2/H3 context) and cache-class synthetic reference | `emberkv-server run --dir <dir>` + `emberkv-bench trace --file <csv> --port <port>` (TCP; see [cachelib.md](cachelib.md)); `emberkv-bench mix\|ycsb --embedded --dir <dir> --class cache --warmup-seconds <w> --warmup-max-seconds <m>` | Hit ratio, device `bytes_written`, RAM used |
 | Valkey (`9.2.2`, chosen over Redis) | Server (loopback TCP) | **Cache / pure-RAM only** for SSD-scale comparisons (RAM-only engine; optional AOF note in [valkey.md](valkey.md)) | **T-9.5 Pure-RAM reference** and **T-9.5 Mixed part** (cache half paired with RocksDB under one total RAM cap) | `emberkv-server run --ram-only` (or `--dir`) + `emberkv-bench ycsb\|mix --port <port> --class cache`; two-class `--durable-pct` against Valkey + RocksDB pair | `ops_per_s`, `p99_us`, RAM used |

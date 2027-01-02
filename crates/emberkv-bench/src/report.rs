@@ -7,6 +7,7 @@ use std::io;
 use std::path::Path;
 
 use emberkv_client::Client;
+use emberkv_uring::sys::CpuTime;
 
 /// `STATS` text collected from every shard, ordered by shard id.
 pub type StatsSnapshot = Vec<(u16, String)>;
@@ -59,6 +60,9 @@ pub struct RunReport {
     pub err_corrupt: u64,
     /// Operations slower than 100 s, the largest latency that is measured.
     pub latency_over_100s: u64,
+    /// Process-wide CPU time (user + system) consumed during the measured
+    /// window in embedded mode.
+    pub cpu_time: Option<CpuTime>,
     /// Open-loop pacing mode (`"spin"` or `"sleep"`), present only in open loop.
     pub pacing: Option<&'static str>,
     /// Open-loop sends that started later than 20 us after their schedule.
@@ -98,6 +102,23 @@ pub fn format_hit_rate(hits: u64, misses: u64) -> String {
         "na".to_string()
     } else {
         format!("{:.4}", hits as f64 / total as f64)
+    }
+}
+
+/// Formats integer microseconds as decimal seconds with 6 fractional digits so
+/// `cpu_user_s + cpu_sys_s == cpu_s` holds with no rounding drift.
+pub fn format_micros_as_s(us: u64) -> String {
+    format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
+}
+
+/// Formats operations per CPU second rounded to an integer, or `"na"` when CPU
+/// time is zero.
+pub fn format_ops_per_cpu_s(ops: u64, cpu: CpuTime) -> String {
+    let total_us = cpu.total_us();
+    if total_us == 0 {
+        "na".to_string()
+    } else {
+        format!("{:.0}", ops as f64 / (total_us as f64 / 1_000_000.0))
     }
 }
 
@@ -153,6 +174,12 @@ impl RunReport {
         }
         if self.emberkv_stats_absent {
             let _ = writeln!(s, "emberkv_stats=absent");
+        }
+        if let Some(cpu) = self.cpu_time {
+            let _ = writeln!(s, "cpu_user_s={}", format_micros_as_s(cpu.user_us));
+            let _ = writeln!(s, "cpu_sys_s={}", format_micros_as_s(cpu.sys_us));
+            let _ = writeln!(s, "cpu_s={}", format_micros_as_s(cpu.total_us()));
+            let _ = writeln!(s, "ops_per_cpu_s={}", format_ops_per_cpu_s(self.ops, cpu));
         }
         if let Some(b) = self.measure_ssd_bytes_written {
             let _ = writeln!(s, "measure_ssd_bytes_written={b}");
@@ -267,6 +294,7 @@ mod tests {
             err_full: 7,
             err_corrupt: 0,
             latency_over_100s: 0,
+            cpu_time: None,
             pacing: None,
             late_starts: None,
             shard_ops: vec![300, 200],
@@ -325,6 +353,7 @@ mod tests {
                 err_full: 0,
                 err_corrupt: 0,
                 latency_over_100s: 0,
+                cpu_time: None,
                 pacing: Some(pacing),
                 late_starts: Some(3),
                 shard_ops: Vec::new(),
@@ -343,5 +372,63 @@ mod tests {
             let text = report.render();
             assert!(text.contains(&format!("pacing={pacing}\nlate_starts=3\n")));
         }
+    }
+
+    #[test]
+    fn report_renders_cpu_time_and_ops_per_cpu_s() {
+        let report = RunReport {
+            client_connections: 0,
+            resp_durable: false,
+            emberkv_stats_absent: false,
+            info_before: None,
+            info_after: None,
+            params: vec![("shards".into(), "8".into())],
+            ops: 250_000,
+            requests: 250_000,
+            elapsed_s: 1.0,
+            ops_per_s: 250_000.0,
+            p50_us: 10.0,
+            p99_us: 20.0,
+            p999_us: 30.0,
+            hit_cache: 0,
+            miss_cache: 0,
+            hit_durable: 250_000,
+            miss_durable: 0,
+            err_full: 0,
+            err_corrupt: 0,
+            latency_over_100s: 0,
+            cpu_time: Some(CpuTime {
+                user_us: 1_250_000,
+                sys_us: 750_000,
+            }),
+            pacing: None,
+            late_starts: None,
+            shard_ops: Vec::new(),
+            warmup_windows: Vec::new(),
+            measure_windows: Vec::new(),
+            warmup_elapsed_s: 0.0,
+            warmup_stable_spread_pct: None,
+            warmup_ssd_bytes_written: None,
+            measure_ssd_bytes_written: None,
+            warmup_device_bytes_written: None,
+            measure_device_bytes_written: None,
+            shutdown_device_bytes_written: None,
+            stats_before: Vec::new(),
+            stats_after: Vec::new(),
+        };
+        let text = report.render();
+        assert!(text.contains(
+            "cpu_user_s=1.250000\ncpu_sys_s=0.750000\ncpu_s=2.000000\nops_per_cpu_s=125000\n"
+        ));
+        let zero = RunReport {
+            cpu_time: Some(CpuTime {
+                user_us: 0,
+                sys_us: 0,
+            }),
+            ..report
+        };
+        assert!(zero.render().contains(
+            "cpu_user_s=0.000000\ncpu_sys_s=0.000000\ncpu_s=0.000000\nops_per_cpu_s=na\n"
+        ));
     }
 }

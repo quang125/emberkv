@@ -81,8 +81,9 @@ db = Path(flags["--dir"])
 with open(os.environ["H5_TEST_LOG"], "a") as log:
     log.write(json.dumps([binary, command, flags]) + "\n")
 if binary == "ember-format":
-    assert command == "format" and flags["--shards"] == "1"
+    assert command == "format" and int(flags["--shards"]) >= 1
     db.mkdir()
+    (db / "shards.txt").write_text(flags["--shards"])
     sys.exit()
 if command == "load":
     db.mkdir()
@@ -90,6 +91,7 @@ if command == "load":
     sys.exit()
 if "--ops" in flags:
     assert db.is_dir() and flags["--zipf"] == "0"
+    assert flags["--shards"] == (db / "shards.txt").read_text()
     (db / "loaded").touch()
     sys.exit()
 assert (db / "loaded").exists()
@@ -116,27 +118,46 @@ def samples(count):
 
 warmup = dict(samples(60), elapsed_s=300)
 measure = samples(24)
-result = dict(ops=12000, elapsed_s=120, ops_per_s=100, p99_us=40, hit_durable=1000,
-              miss_durable=0, err_full=0, err_corrupt=0, latency_over_100s=0, measure_device_bytes_written=1024)
+result = dict(ops=12000, requests=12000, elapsed_s=120, ops_per_s=100, p99_us=40, hit_rate_cache="na",
+              hit_durable=1000, miss_durable=0, err_full=0, err_corrupt=0, latency_over_100s=0,
+              measure_device_bytes_written=1024)
 if binary == "ember-bench":
     assert "--no-prefill" in flags and flags["--class"] == "durable"
+    shards = int(flags["--shards"])
+    assert str(shards) == (db / "shards.txt").read_text()
     report = Path(flags["--out"])
     if not os.getenv("H5_RETRY") and profile == "B" and "run-3-" in report.name:
-        result.update(ops=1200, elapsed_s=12)
-    params.update(command="ycsb", durable_pct=100, dir=str(db), get_pct={"A": 50, "B": 95, "C": 100}[profile])
+        result.update(ops=1200, requests=1200, elapsed_s=12)
+    result.update(cpu_user_s="40.000000", cpu_sys_s="20.000000", cpu_s="60.000000",
+                  ops_per_cpu_s=round(result["ops"] / 60))
+    params.update(command="ycsb", durable_pct=100, dir=str(db), shards=shards,
+                  get_pct={"A": 50, "B": 95, "C": 100}[profile])
+    base_ops, extra_ops = divmod(result["ops"], shards)
+    per_shard = {}
+    for s in range(shards):
+        count = base_ops + (1 if s < extra_ops else 0)
+        per_shard[f"shard_{s}_ops"] = count
+        per_shard[f"shard_{s}_ops_per_s"] = round(count / result["elapsed_s"])
     with report.open("w") as out:
-        for section, fields in (("params", params), ("result", result), ("warmup", warmup), ("measurement_windows", measure)):
+        for section, fields in (("params", params), ("result", result), ("per_shard", per_shard),
+                                ("warmup", warmup), ("measurement_windows", measure)):
             print(f"[{section}]", file=out)
             for key, value in fields.items():
                 print(f"{key}={value}", file=out)
 else:
     params.update(durability="fsync-before-ack", sync=True)
+    result.update(cpu_user_s="60.000000", cpu_sys_s="20.000000", cpu_s="80.000000",
+                  ops_per_cpu_s=round(result["ops"] / 80))
     out = Path(flags["--out-dir"]) / ("run-" + flags["--run-index"] + "-h5-config.json")
     out.write_text(json.dumps(params))
     result.update({f"warmup_{key}": value for key, value in warmup.items()})
     result.update({f"measure_{key}": value for key, value in measure.items()})
-for key, value in result.items():
-    print(f"{key}={value}")
+if binary == "ember-bench":
+    for key in ("ops_per_s", "p99_us"):
+        print(f"{key}={result[key]}")
+else:
+    for key, value in result.items():
+        print(f"{key}={value}")
 FAKE
 chmod +x "$bin/findmnt" "$bin/systemd-run" "$bin/bench-fake"
 for binary in ember-format ember-bench rocks-driver; do
@@ -324,6 +345,135 @@ if "$runner" plan --warmup-seconds 0 >/dev/null 2>&1; then
     echo "expected zero warm-up to fail" >&2
     exit 1
 fi
+
+# Default (1-shard) resumption identity stays unchanged (no trailing shards= token).
+if grep -q 'shards=' "$tmp/results/.h5-identity"; then
+    echo "expected default 1-shard .h5-identity to omit shards= token" >&2
+    exit 1
+fi
+# Changing --shards when resuming an existing 1-shard campaign must fail.
+rc=0
+H5_RETRY=1 "$runner" run --out "$tmp/results" --work-dir "$work" --mem-limit 1G --headroom-mib 128 \
+    --shards 4 --ember-format "$bin/ember-format" --ember-bench "$bin/ember-bench" \
+    --rocksdb-driver "$bin/rocks-driver" --rocksdb-malloc "$H5_TEST_ALLOCATOR" >"$tmp/resume-mismatch" 2>&1 || rc=$?
+[[ $rc == 2 ]]
+grep -q 'H5 campaign inputs changed; use a new --out' "$tmp/resume-mismatch"
+
+# Multi-shard sizing checks (same total store size, same total memory budget, same total live data).
+plan_s1="$("$runner" plan --out "$tmp/plan-s1" --work-dir "$tmp/work-s1" --mem-limit 8G --shards 1)"
+plan_s8="$("$runner" plan --out "$tmp/plan-s8" --work-dir "$tmp/work-s8" --mem-limit 8G --shards 8)"
+plan_s7="$("$runner" plan --out "$tmp/plan-s7" --work-dir "$tmp/work-s7" --mem-limit 8G --shards 7)"
+python3 -I - "$plan_s1" "$plan_s8" "$plan_s7" <<'PY'
+import re
+import sys
+
+p1, p8, p7 = sys.argv[1:4]
+assert "82595524 keys, 8589934592 bytes RAM per system, 1 emberkv shard(s)" in p1
+assert "82595524 keys, 8589934592 bytes RAM per system, 8 emberkv shard(s)" in p8
+assert "82595524 keys, 8589934592 bytes RAM per system, 7 emberkv shard(s)" in p7
+assert "--shards 1 --shard-gb 114 --max-keys 82595524" in p1
+assert "--shards 8 --shard-gb 14.25 --max-keys 10324441" in p8
+assert "--shards 7 --shard-gb 16.2861328125 --max-keys 11799361" in p7
+# Total SSD capacity stays at 114 GiB (within <= shards - 1 MiB rounding).
+assert 8 * 14.25 == 114.0
+assert 7 * 16.2861328125 * 1024 == 7 * 16677
+assert 114 * 1024 <= 7 * 16677 < 114 * 1024 + 7
+# Both 1-shard and 8-shard keep 64 total connections and the same MemoryMax.
+assert len(re.findall(r"--conns 64\b", p8)) == 18
+assert len(re.findall(r"MemoryMax=8589934592\b", p8)) == 18
+assert len(re.findall(r"emberkv-bench ycsb --embedded .*? --shards 8\b", p8)) == 18
+PY
+# Reject invalid --shards and shard counts that violate RAM_SEGS_MIN_SSD (32 segs/shard).
+for bad_shards in 0 1001 abc; do
+    if "$runner" plan --shards "$bad_shards" >/dev/null 2>&1; then
+        echo "expected invalid --shards $bad_shards to fail" >&2
+        exit 1
+    fi
+done
+rc=0
+"$runner" plan --mem-limit 1G --headroom-mib 128 --shards 32 >"$tmp/too-many-shards" 2>&1 || rc=$?
+[[ $rc == 2 ]]
+grep -q 'fewer than 32 emberkv record-image segments per shard' "$tmp/too-many-shards"
+
+# End-to-end 4-shard run, resume identity check, and report verification.
+H5_TEST_LOG="$tmp/commands-s4" H5_RETRY=1 "$runner" run --out "$tmp/results-s4" --work-dir "$work" \
+    --mem-limit 1G --headroom-mib 128 --shards 4 \
+    --ember-format "$bin/ember-format" --ember-bench "$bin/ember-bench" \
+    --rocksdb-driver "$bin/rocks-driver" --rocksdb-malloc "$H5_TEST_ALLOCATOR" >"$tmp/run-s4" 2>&1
+grep -q 'shards=4' "$tmp/results-s4/.h5-identity"
+# Same --shards 4 resumes and skips all 9 completed pairs.
+H5_TEST_LOG="$tmp/commands-s4" H5_RETRY=1 "$runner" run --out "$tmp/results-s4" --work-dir "$work" \
+    --mem-limit 1G --headroom-mib 128 --shards 4 \
+    --ember-format "$bin/ember-format" --ember-bench "$bin/ember-bench" \
+    --rocksdb-driver "$bin/rocks-driver" --rocksdb-malloc "$H5_TEST_ALLOCATOR" >"$tmp/resume-s4" 2>&1
+[[ $(grep -c 'pair already complete$' "$tmp/resume-s4") == 9 ]]
+# Resuming with a different shard count (or default 1) is rejected.
+for wrong in "" "--shards 2"; do
+    rc=0
+    # shellcheck disable=SC2086
+    H5_RETRY=1 "$runner" run --out "$tmp/results-s4" --work-dir "$work" \
+        --mem-limit 1G --headroom-mib 128 $wrong \
+        --ember-format "$bin/ember-format" --ember-bench "$bin/ember-bench" \
+        --rocksdb-driver "$bin/rocks-driver" --rocksdb-malloc "$H5_TEST_ALLOCATOR" >"$tmp/resume-s4-bad" 2>&1 || rc=$?
+    [[ $rc == 2 ]]
+    grep -q 'H5 campaign inputs changed; use a new --out' "$tmp/resume-s4-bad"
+done
+python3 -I - "$tmp/results-s4" "$tmp/commands-s4" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+out = Path(sys.argv[1])
+calls = [json.loads(line) for line in Path(sys.argv[2]).read_text().splitlines() if line.startswith("[")]
+fmt_calls = [flags for binary, cmd, flags in calls if binary == "ember-format" and cmd == "format"]
+assert len(fmt_calls) == 9
+expected_keys = 10 * 1073741824 // 1040
+expected_per_shard = (expected_keys + 3) // 4
+for flags in fmt_calls:
+    assert flags["--shards"] == "4"
+    assert flags["--shard-gb"] == "3.75"
+    assert flags["--max-keys"] == str(expected_per_shard)
+for profile in ("a", "b", "c"):
+    ecfg = json.loads((out / f"emberkv-h5-ycsb-{profile}/config.json").read_text())
+    esum = json.loads((out / f"emberkv-h5-ycsb-{profile}/summary.json").read_text())
+    rsum = json.loads((out / f"rocksdb-h5-ycsb-{profile}/summary.json").read_text())
+    assert ecfg["shards"] == 4
+    assert esum["shards"] == 4
+    assert "shards" not in rsum
+    assert esum["cpu_s"]["median"] == 60.0 and esum["ops_per_cpu_s"]["median"] == 200
+    assert rsum["cpu_s"]["median"] == 80.0 and rsum["ops_per_cpu_s"]["median"] == 150
+    for i in range(1, 4):
+        rcfg = json.loads((out / f"emberkv-h5-ycsb-{profile}/run-{i}-h5-config.json").read_text())
+        assert rcfg["shards"] == 4
+PY
+# Normalize machine/checkout env snapshots in a scratch copy so report.sh tests
+# the exact H5, workload, and comparison rows regardless of host or dirty tree.
+cp -a -- "$tmp/results-s4" "$tmp/results-s4-clean"
+python3 -I - "$tmp/results-s4-clean" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+for path in [root / "env.json", *root.glob("*/run-*-attempt-*/run-*-env.json")]:
+    if not path.is_file():
+        continue
+    data = json.loads(path.read_text())
+    data["git"]["dirty"] = False
+    data["virtualization"]["is_vm"] = False
+    data["virtualization"]["is_wsl"] = False
+    data["cpu"]["model"] = "Test CPU"
+    data["cpu"]["physical_cores"] = 8
+    data["cpu"]["frequency_governor"] = "performance"
+    data["ram"]["total_bytes"] = 68719476736
+    path.write_text(json.dumps(data, indent=2) + "\n")
+PY
+"$repo/scripts/report.sh" build "$tmp/results-s4-clean" >"$tmp/report-s4.md"
+grep -Fq '| H5 | >= 3 times | 1 | 1 .. 1 | 3 | 1 | MISSED | emberkv shards=4; drive not wiped; same mounted file system for both |' "$tmp/report-s4.md"
+grep -Fq '| A | 3 | 1 | 1 .. 1 | 4 | drive not wiped; same mounted file system for both.' "$tmp/report-s4.md"
+grep -Fq '| emberkv-h5-ycsb-a | 3 | 100 (100 .. 100) | 40 (40 .. 40) | 1024 (1024 .. 1024) | Unavailable | 1024 (1024 .. 1024) | 1073741824 | 4 | 200 (200 .. 200) |' "$tmp/report-s4.md"
+grep -Fq '| rocksdb-h5-ycsb-a | 3 | 100 (100 .. 100) | 40 (40 .. 40) | 1024 (1024 .. 1024) | Unavailable | 1024 (1024 .. 1024) | 1073741824 | na | 150 (150 .. 150) |' "$tmp/report-s4.md"
+"$repo/scripts/report.sh" check "$tmp/report-s4.md" "$tmp/results-s4-clean" >/dev/null
 
 # Run the C++ selftest against the vectors in crates/emberkv-bench/tests/h5_vectors.rs.
 if command -v g++ >/dev/null 2>&1; then

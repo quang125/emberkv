@@ -75,7 +75,7 @@ emberkv-bench  → emberkv-client, emberkv-proto, emberkv-hash
 - For CRC32C, `emberkv-buf` checks CPU support before calling the SSE4.2 or
   AArch64 CRC instructions (D-44). `emberkv-hash` owns the table fallback and
   the public CRC API. The default build retains the baseline CPU requirements.
-- The module `emberkv_uring::sys` consists of safe functions that wrap `libc`: the signal-driven stop flag and the clock (stage 2), file space allocation (stage 4), core pinning (stage 8).
+- The module `emberkv_uring::sys` consists of safe functions that wrap `libc`: the signal-driven stop flag and the clock (stage 2), file space allocation (stage 4), core pinning (stage 8), and process CPU time via `getrusage` (stage 9).
 
 Shared constants and types live in the bottom crate, because a crate higher up must not pull the core in backwards:
 

@@ -13,11 +13,11 @@
 | H7 | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING |
 | H8 | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING |
 
-| YCSB workload | Runs | Ratio of medians | Ratio range (min .. max) | Reason | Raw files |
-| --- | --- | --- | --- | --- | --- |
-| A | PENDING | PENDING | PENDING | PENDING | PENDING |
-| B | PENDING | PENDING | PENDING | PENDING | PENDING |
-| C | PENDING | PENDING | PENDING | PENDING | PENDING |
+| YCSB workload | Runs | Ratio of medians | Ratio range (min .. max) | emberkv shards | Reason | Raw files |
+| --- | --- | --- | --- | --- | --- | --- |
+| A | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING |
+| B | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING |
+| C | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING |
 
 | H6 latency (us) | Median and range (min .. max) | Raw files |
 | --- | --- | --- |
@@ -35,9 +35,9 @@ PENDING
 
 PENDING
 
-| Configuration | Runs | Ops/s median (min .. max) | p99 us median (min .. max) | Device bytes median (min .. max) | Cache hit ratio median (min .. max) | Peak RAM bytes median (min .. max) | RAM limit bytes | Reason | Raw files |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING |
+| Configuration | Runs | Ops/s median (min .. max) | p99 us median (min .. max) | Device bytes median (min .. max) | Cache hit ratio median (min .. max) | Peak RAM bytes median (min .. max) | RAM limit bytes | Shards | Ops/CPU-s median (min .. max) | Reason | Raw files |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING | PENDING |
 
 ## Machine configuration
 
@@ -105,9 +105,12 @@ with two or three dotted components. Record versions it cannot parse in
 For each H5 configuration, record `config.json` alongside `summary.json`
 at capture time. Include `workload` (A, B, or C), `zipf` (numeric),
 `data_bytes` (measured live durable data bytes), `durability`
-(`fsync-before-ack` for a qualifying run), and `transport` (`embedded` for
-H5). Keep the workload commands and source outputs behind these values for
-P10 review. If sizing rounded the key count down as specified in the runbook,
+(`fsync-before-ack` for a qualifying run), `transport` (`embedded` for
+H5), and `shards` for emberkv (never omitted from H5 tables). Keep the
+workload commands and source outputs behind these values for
+P10 review. Record measured `cpu_user_s`, `cpu_sys_s`, `cpu_s`, and
+`ops_per_cpu_s` from both embedded H5 drivers so the comparison table reports
+`Ops/CPU-s median (min .. max)`. If sizing rounded the key count down as specified in the runbook,
 include `record_bytes` (key plus value bytes, at most 8447) so the tool can
 check the size against the RAM limit. Capture the `rocksdb` version in the campaign and each
 RocksDB run snapshot. Use the same repeat numbering across both systems and
