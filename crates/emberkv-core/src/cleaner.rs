@@ -1202,6 +1202,7 @@ mod tests {
             ((state >> 32) as u32) % n
         };
         let mut saw = [false; 3];
+        let mut saw_wait = [false; 2];
         for trial in 0..512 {
             let mut rig = D0Rig::new();
             let shard = &mut rig.shard;
@@ -1248,11 +1249,21 @@ mod tests {
                         }
                         if draw(9) == 0 && matches!(stream, Stream::C(_)) {
                             assert!(shard.segs.free_ssd(seg));
+                            assert!(shard.segs.restore_entry(
+                                &SegEntry {
+                                    stream: Stream::D2,
+                                    ..entry
+                                },
+                                u64::from(draw(4)),
+                            ));
                         }
                     }
                 }
                 if draw(5) == 0 {
                     shard.cleaner.read_failed.insert(seg);
+                }
+                if draw(7) == 0 {
+                    shard.d0_closing.push_back(seg);
                 }
             }
             for (i, stream) in [Stream::D1, Stream::D2].into_iter().enumerate() {
@@ -1282,8 +1293,22 @@ mod tests {
                 _ => low + 1,
             };
             rig.leave_free(free);
+            rig.shard.install.reset(u64::from(draw(5)));
             let shard = &rig.shard;
             let ids = || shard.segs.ssd_ids_in_use().into_iter();
+            shard
+                .segs
+                .check_cleaner_index()
+                .expect("exact cleaner index");
+            let waits = ids().any(|seg| {
+                let m = shard.segs.meta(seg).expect("SSD segment");
+                m.last_lsn > shard.ckpt_lsn
+                    && is_candidate(m, shard.install.mark())
+                    && score_segment(m.fill, m.rec_live, m.rec_total, 0).is_some()
+                    && shard.cleaner_allows(seg)
+            });
+            assert_eq!(shard.waits_for_a_checkpoint(), waits, "trial {trial}");
+            saw_wait[usize::from(waits)] = true;
             let has_closed_cache = ids().any(|seg| {
                 shard.segs.meta(seg).is_some_and(|m| {
                     m.state == SegState::Sealed && matches!(m.stream, Stream::C(_))
@@ -1329,6 +1354,7 @@ mod tests {
             );
         }
         assert_eq!(saw, [true; 3]);
+        assert_eq!(saw_wait, [true; 2]);
     }
 
     #[test]

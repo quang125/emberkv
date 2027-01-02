@@ -62,7 +62,7 @@ impl Shard {
     }
 
     /// Rows d and d2 look for a segment blocked by its LSN.
-    fn waits_for_a_checkpoint(&self) -> bool {
+    pub(crate) fn waits_for_a_checkpoint(&self) -> bool {
         let installed = self.install.mark();
         installed > self.ckpt_lsn
             && self

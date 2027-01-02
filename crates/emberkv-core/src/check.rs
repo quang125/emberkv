@@ -156,7 +156,11 @@ fn check(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), String>
     check_slots(shard, disk, depth)?;
     check_ram_places(shard)?;
     check_cleaner::check_pending_free(shard)?;
-    check_durable_totals(shard)
+    check_durable_totals(shard)?;
+    if depth == Depth::Full {
+        shard.segs.check_cleaner_index()?;
+    }
+    Ok(())
 }
 
 /// INV-20: Ready requires a durable dirty superblock for this epoch.

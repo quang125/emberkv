@@ -63,7 +63,7 @@ What is new in this stage in the repo layout (`architecture.md` section 3): `emb
 - **Acceptance:**
   1. `scripts/bench-env.sh` records: CPU, core count, RAM, kernel, SSD model and firmware, file system, CPU frequency governor, the version of every system measured, the commit hash.
   2. RAM is limited for every system in the same way (cgroup v2), with the same number. The kernel page cache counts toward that limit.
-  3. Before each measurement: wipe the drive clean (`blkdiscard` or recreate the file system), load the data, then run a warm-up until throughput is stable over 3 consecutive windows. Measure only after that.
+  3. Wipe the drive clean (`blkdiscard` or recreate the file system), load the data, then warm up before measurement. The general warm-up ends when throughput is stable over 3 consecutive windows. For H5, both systems use a fixed warm-up and measurement duration. Record 5-second throughput samples and their range for each phase. See [the H5 runbook](../bench/rocksdb.md) for defaults and the mounted-filesystem procedure.
   4. Bytes written to the drive are taken from the device counter (`/sys/block/<drive>/stat`), not from the counter of the system being measured.
   5. Each configuration runs at least 3 times; the report gives the median and the range.
   6. Every non-default parameter of every system is recorded in the runbook, with the reason.

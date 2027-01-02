@@ -1131,6 +1131,72 @@ sed -i 's/"preparation": "both"/"preparation": "none"/' \
 build
 contains "H5 mismatched preparation across workloads rejected" "drive preparation differs across workloads"
 
+reset_raw
+python3 -I - "$RAW" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+timing = dict(conns=64, seed=7, seconds=60, fixed_warmup_seconds=5, sample_seconds=5)
+
+def samples(count):
+    return dict(windows=count, min_ops_per_s=0 if count > 1 else 250, max_ops_per_s=250,
+                **{f"window_{n}_ops_per_s": 250 if n % 2 else 0 for n in range(1, count + 1)})
+
+for series in root.glob("*-h5-ycsb-*"):
+    ember = series.name.startswith("emberkv-")
+    config_path = series / "config.json"
+    config = json.loads(config_path.read_text())
+    config.update(timing, cpu_list="0-3", pipeline=1)
+    config_path.write_text(json.dumps(config))
+    summary_path = series / "summary.json"
+    summary = json.loads(summary_path.read_text())
+    del summary["stable_window_count"]
+    summary.update(warmup_mode="fixed", preparation="none", cgroup_mode="systemd",
+                   warmup_windows=[1] * 3, run_statuses=["OK"] * 3, attempts=3,
+                   attempt_counts=[1] * 3, prior_failures=[])
+    summary_path.write_text(json.dumps(summary))
+    for index in range(1, 4):
+        base = series / f"run-{index}"
+        attempt = Path(f"{base}-attempt-1")
+        attempt.mkdir()
+        for directory in (series, attempt):
+            (directory / f"{base.name}-status.txt").write_text("OK\n")
+        metrics = Path(f"{base}-metrics")
+        _, rate, written = metrics.read_text().split()
+        metrics.write_text(f"1 {rate} {written}\n")
+        Path(f"{base}-memory-events.txt").write_text("oom_kill 0\n")
+        Path(f"{base}-memory-peak.txt").write_text("memory_peak_bytes=1024\n")
+        warm = dict(samples(1), elapsed_s=5)
+        measure = samples(12)
+        if ember:
+            report = series / f"emberkv-report-run-{index}.txt"
+            text = report.read_text().split("[warmup]")[0]
+            text = text.replace("warmup_seconds=5\n", "warmup_seconds=0\n" + "".join(
+                f"{key}={value}\n" for key, value in timing.items() if key != "seconds"))
+            for label, values in (("warmup", warm), ("measurement_windows", measure)):
+                text += f"[{label}]\n" + "".join(f"{key}={value}\n" for key, value in values.items())
+            report.write_text(text)
+        else:
+            Path(f"{base}-h5-config.json").write_text(json.dumps(dict(config, sync=True)))
+            with Path(f"{base}-measure.log").open("a") as log:
+                print("miss_durable=0\nerr_full=0\nerr_corrupt=0\nlatency_over_100s=0\nhit_durable=1000", file=log)
+                for label, values in (("warmup", warm), ("measure", measure)):
+                    for key, value in values.items():
+                        print(f"{label}_{key}={value}", file=log)
+PY
+build
+contains "H5 accepts fixed warm-up and oscillating measurement" "| H5 | >= 3 times | 3 | 3 .. 3 | 3 | 3 | MET |"
+contains "H5 reports attempts for a clean campaign" "3 attempts (1, 1, 1 per run), 0 earlier failures"
+sed -i 's/^measure_max_ops_per_s=250$/measure_max_ops_per_s=200/' "$RAW/rocksdb-h5-ycsb-b/run-2-measure.log"
+build
+contains "H5 rejects inconsistent sample bounds" "H5 throughput sample bounds disagree"
+sed -i 's/^measure_max_ops_per_s=200$/measure_max_ops_per_s=250/' "$RAW/rocksdb-h5-ycsb-b/run-2-measure.log"
+printf 'oom_kill 1\n' >"$RAW/rocksdb-h5-ycsb-b/run-2-memory-events.txt"
+build
+contains "H5 rejects an unexplained OOM event in a successful attempt" "H5 successful attempt lacks clean cgroup memory evidence"
+
 # --- T-9.10 regressions (F3, F5) ---
 
 # F3: trace summary without speed= is refused (no default to 60); speed=120 with

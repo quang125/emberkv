@@ -367,10 +367,8 @@ struct Config {
     double bloom_bits;
     bool pipelined;
     char profile = 'C';
-    double seconds = 30;
-    double warmup_seconds = 5;
-    double warmup_min_seconds = 0;
-    double warmup_max_seconds = 100;
+    double seconds = 120;
+    double fixed_warmup_seconds = 300;
     unsigned conns = 64;
     fs::path drive_stat;
     fs::path out_dir;
@@ -409,14 +407,7 @@ struct Config {
             profile = name[0] >= 'a' && name[0] <= 'c' ? name[0] - 'a' + 'A' : name[0];
             get_pct(profile);
             seconds = flags.real("--seconds", seconds, 1e-6, 86400);
-            warmup_seconds = flags.real("--warmup-seconds", warmup_seconds, 1e-6, 86400);
-            warmup_max_seconds = flags.real("--warmup-max-seconds", std::min(20 * warmup_seconds, 1e6),
-                                            3 * warmup_seconds, 1e6);
-            warmup_min_seconds = flags.real("--warmup-min-seconds", 0, 0, warmup_max_seconds);
-            if (std::ceil(warmup_min_seconds / warmup_seconds - 1e-9) >
-                std::floor(warmup_max_seconds / warmup_seconds + 1e-9)) {
-                throw std::runtime_error("--warmup-min-seconds must fit in whole warm-up windows before --warmup-max-seconds");
-            }
+            fixed_warmup_seconds = flags.real("--fixed-warmup-seconds", fixed_warmup_seconds, 1e-6, 86400);
             conns = flags.integer("--conns", conns, 1, 4096);
             drive_stat = flags.take("--drive-stat");
             out_dir = flags.take("--out-dir", ".");
@@ -682,10 +673,13 @@ private:
     std::array<U64, 28 * 128> bins_{};
 };
 
+constexpr double sample_seconds = 5;
+
 struct Result {
     Histogram hist;
     U64 hits = 0;
     double elapsed = 0;
+    std::vector<U64> window_ops;
     double rate() const { return hist.count / elapsed; }
 };
 
@@ -693,22 +687,24 @@ Result run_window(const Store& store, const Config& cfg, const Zipf& zipf, U64 s
     const int reads = get_pct(cfg.profile);
     std::mutex mutex;
     std::condition_variable start;
+    Clock::time_point begin;
     bool started = false;
     std::atomic<bool> stop{false};
     std::exception_ptr error;
     std::vector<Result> results(cfg.conns);
+    const auto samples = static_cast<std::size_t>(std::ceil(seconds / sample_seconds));
     std::vector<std::thread> threads;
     threads.reserve(cfg.conns);
     const auto worker = [&](unsigned i) {
         try {
             auto rng = Rng::stream(seed, i);
             auto& result = results[i];
+            result.window_ops.resize(samples);
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 start.wait(lock, [&] { return started; });
             }
-            const auto begin = Clock::now();
-            auto last = begin;
+            auto last = Clock::now();
             while (!stop.load(std::memory_order_relaxed)) {
                 const auto op = next_operation(rng, zipf, reads);
                 const auto key = key_for(op.id, cfg.workload.key_size);
@@ -721,9 +717,11 @@ Result run_window(const Store& store, const Config& cfg, const Zipf& zipf, U64 s
                 const auto now = Clock::now();
                 result.hist.record(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last).count());
                 last = now;
-                if (Seconds(now - begin).count() >= seconds) {
+                const double elapsed = Seconds(now - begin).count();
+                if (elapsed >= seconds) {
                     break;
                 }
+                ++result.window_ops[static_cast<std::size_t>(elapsed / sample_seconds)];
             }
             result.elapsed = Seconds(last - begin).count();
         } catch (...) {
@@ -746,6 +744,7 @@ Result run_window(const Store& store, const Config& cfg, const Zipf& zipf, U64 s
     }
     {
         const std::lock_guard<std::mutex> lock(mutex);
+        begin = Clock::now();
         started = true;
     }
     start.notify_all();
@@ -757,15 +756,33 @@ Result run_window(const Store& store, const Config& cfg, const Zipf& zipf, U64 s
     }
 
     Result total;
+    total.window_ops.resize(samples);
     for (const auto& result : results) {
         total.hist.merge(result.hist);
         total.hits += result.hits;
         total.elapsed = std::max(total.elapsed, result.elapsed);
+        for (std::size_t i = 0; i < samples; ++i) {
+            total.window_ops[i] += result.window_ops[i];
+        }
     }
     if (!total.hist.count || total.elapsed <= 0) {
         throw std::runtime_error("window completed no operations");
     }
     return total;
+}
+
+void print_windows(const char* phase, const Result& result, double seconds) {
+    const auto& counts = result.window_ops;
+    std::cout << phase << "_windows=" << counts.size() << '\n';
+    std::vector<double> rates;
+    for (std::size_t i = 0; i < counts.size(); ++i) {
+        rates.push_back(counts[i] / std::min(sample_seconds, seconds - i * sample_seconds));
+        std::cout << std::fixed << std::setprecision(1)
+                  << phase << "_window_" << i + 1 << "_ops_per_s=" << rates.back() << '\n';
+    }
+    const auto bounds = std::minmax_element(rates.begin(), rates.end());
+    std::cout << phase << "_min_ops_per_s=" << *bounds.first << '\n'
+              << phase << "_max_ops_per_s=" << *bounds.second << '\n';
 }
 
 U64 sectors_written(const fs::path& path) {
@@ -820,9 +837,8 @@ void write_config(const Config& cfg) {
         << "  \"seed\": " << work.seed << ",\n"
         << "  \"conns\": " << cfg.conns << ",\n"
         << "  \"seconds\": " << cfg.seconds << ",\n"
-        << "  \"warmup_seconds\": " << cfg.warmup_seconds << ",\n"
-        << "  \"warmup_min_seconds\": " << cfg.warmup_min_seconds << ",\n"
-        << "  \"warmup_max_seconds\": " << cfg.warmup_max_seconds << ",\n"
+        << "  \"fixed_warmup_seconds\": " << cfg.fixed_warmup_seconds << ",\n"
+        << "  \"sample_seconds\": " << sample_seconds << ",\n"
         << "  \"sync\": true,\n"
         << "  \"use_fsync\": false,\n"
         << "  \"use_direct_reads\": true,\n"
@@ -891,30 +907,8 @@ void write_stall_file(const Config& cfg, const std::string& before, const std::s
 void run(Store& store, const Config& cfg) {
     const Zipf zipf(cfg.workload.keys, cfg.workload.theta);
     const U64 sectors_start = sectors_written(cfg.drive_stat);
-    const auto warm_start = Clock::now();
-    std::vector<double> windows;
-    double spread = 0;
-    const auto max_windows = std::floor(cfg.warmup_max_seconds / cfg.warmup_seconds + 1e-9);
-    const auto min_windows = std::max(3.0, std::ceil(cfg.warmup_min_seconds / cfg.warmup_seconds - 1e-9));
-    for (U64 i = 0;; ++i) {
-        const U64 seed = Rng::stream(cfg.workload.seed ^ warmup_seed_salt, i).state;
-        const double rate = run_window(store, cfg, zipf, seed, cfg.warmup_seconds).rate();
-        windows.push_back(rate);
-        std::cerr << "warmup_window_" << windows.size() << "_ops_per_s=" << rate << '\n';
-        if (windows.size() >= min_windows) {
-            const auto first = windows.end() - 3;
-            const auto bounds = std::minmax_element(first, windows.end());
-            const double mean = (first[0] + first[1] + first[2]) / 3;
-            spread = (*bounds.second - *bounds.first) * 100 / mean;
-            if (*bounds.first > 0 && spread <= 5 + 1e-12) {
-                break;
-            }
-        }
-        if (windows.size() >= max_windows || Seconds(Clock::now() - warm_start).count() >= cfg.warmup_max_seconds) {
-            throw std::runtime_error("warm-up did not stabilize within " + std::to_string(cfg.warmup_max_seconds) + " seconds");
-        }
-    }
-    const auto warm_elapsed = Seconds(Clock::now() - warm_start).count();
+    const U64 warm_seed = Rng::stream(cfg.workload.seed ^ warmup_seed_salt, 0).state;
+    const auto warmup = run_window(store, cfg, zipf, warm_seed, cfg.fixed_warmup_seconds);
 
     const auto tickers_before = store.tickers();
     const auto stalls_before = store.write_stall_stats();
@@ -956,9 +950,7 @@ void run(Store& store, const Config& cfg) {
               << "hit_rate_durable=" << (result.hits ? "1.0000" : "na") << '\n'
               << "err_full=0\nerr_corrupt=0\n"
               << "latency_over_100s=" << result.hist.over_max << '\n'
-              << "warmup_windows=" << windows.size() << '\n'
-              << "warmup_elapsed_s=" << warm_elapsed << '\n'
-              << std::setprecision(2) << "warmup_stable_spread_pct=" << spread << '\n'
+              << "warmup_elapsed_s=" << warmup.elapsed << '\n'
               << "wal_bytes_written=" << wal << '\n'
               << "flush_bytes_written=" << flush << '\n'
               << "compaction_bytes_written=" << compact << '\n'
@@ -967,6 +959,8 @@ void run(Store& store, const Config& cfg) {
               << "rocksdb_stall_micros=" << stall_micros << '\n'
               << "write_stall_events=" << (stall_events ? std::to_string(*stall_events) : "na") << '\n'
               << "write_stall_stats_file=run-" << cfg.run_index << "-rocksdb-stalls.txt\n";
+    print_windows("warmup", warmup, cfg.fixed_warmup_seconds);
+    print_windows("measure", result, cfg.seconds);
     if (!cfg.drive_stat.empty()) {
         std::cout << "warmup_device_bytes_written=" << warmup_bytes << '\n'
                   << "measure_device_bytes_written=" << measured_bytes << '\n'
@@ -986,7 +980,7 @@ constexpr auto usage =
     "Storage flags: --ram-budget BYTES --cache-size BYTES --write-buffer-size BYTES\n"
     "               --max-write-buffer-number N --max-background-jobs N --max-subcompactions N\n"
     "               --block-size 4096|8192|16384 --bloom-bits X --enable-pipelined-write 0|1\n"
-    "Run flags: --seed N --zipf X --seconds S --warmup-seconds S --warmup-min-seconds S --warmup-max-seconds S\n"
+    "Run flags: --seed N --zipf X --seconds S --fixed-warmup-seconds S\n"
     "           --conns N --drive-stat PATH --out-dir DIR --run-index N\n";
 
 }  // namespace

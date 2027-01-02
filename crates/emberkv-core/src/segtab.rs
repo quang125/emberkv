@@ -595,6 +595,40 @@ impl SegTab {
         self.sealed_cache != 0
     }
 
+    /// Compare the maintained cleaner summaries to every SSD segment.
+    pub(crate) fn check_cleaner_index(&self) -> Result<(), String> {
+        let (mut cap, mut live) = (0, 0);
+        let mut cache = 0;
+        let mut destinations = [0; 2];
+        for (id, meta) in self.ssd.iter().enumerate() {
+            let Some(meta) = meta else { continue };
+            let (c, l) = counted_bytes(meta);
+            cap += c;
+            live += l;
+            cache += u32::from(sealed_cache(meta));
+            if let Some(entry) = cleaner_entry(meta) {
+                let seg = SegId(id as u32);
+                if !self.cleaner_candidates.contains(&(entry.lsn, seg))
+                    || !self.cleaner_space[entry.dest].contains(&(entry.bytes, entry.lsn, seg))
+                {
+                    return Err(format!("INV-12: cleaner index disagrees at {seg:?}"));
+                }
+                destinations[entry.dest] += 1;
+            }
+        }
+        if (cap, live) != self.durable_byte_totals() || cache != self.sealed_cache {
+            return Err(
+                "INV-12: durable byte totals or sealed cache count disagree with scan".into(),
+            );
+        }
+        if self.cleaner_candidates.len() != destinations.iter().sum()
+            || self.cleaner_space.each_ref().map(BTreeSet::len) != destinations
+        {
+            return Err("INV-12: cleaner index contains entries absent from scan".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn cleaner_ids(
         &self,
         lsns: std::ops::RangeInclusive<Lsn>,
@@ -1184,7 +1218,7 @@ impl SegTab {
     }
 
     /// Mutable entry of a segment in use; `None` for a free or unknown segment.
-    pub fn meta_mut(&mut self, seg: SegId) -> Option<&mut SegMeta> {
+    pub(crate) fn meta_mut(&mut self, seg: SegId) -> Option<&mut SegMeta> {
         #[cfg(test)]
         self.count_visits(1);
         let entry = match self.ram_idx(seg) {

@@ -2,6 +2,7 @@
 # Mounted-filesystem H5 campaign. Build the binaries separately.
 set -euo pipefail
 export LC_ALL=C
+unset LD_PRELOAD
 invocation=("$0" "$@")
 
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -17,10 +18,8 @@ headroom_mib=512
 key_size=16
 value_size=1024
 conns=64
-seconds=30
-warmup_seconds=5
-warmup_min_seconds=60
-warmup_max_seconds=
+seconds=120
+warmup_seconds=300
 rocksdb_malloc=
 seed=982441418477
 write_buffer_size=67108864
@@ -39,8 +38,8 @@ Usage: scripts/bench-h5.sh [plan|run] --out DIR --work-dir DIR [options]
   --mem-limit 8G                 Shared cgroup MemoryMax (bytes or K, M, G, T)
   --headroom-mib 512             Reserve per engine outside configured RAM
   --key-size 16 --value-size 1024
-  --conns 64 --seconds 30 --seed 982441418477
-  --warmup-seconds 5 --warmup-min-seconds 60 --warmup-max-seconds 1200
+  --conns 64 --seconds 120 --seed 982441418477
+  --warmup-seconds 300           Fixed warm-up duration
   --ember-format PATH --ember-bench PATH --rocksdb-driver PATH
   --rocksdb-malloc PATH          Shared allocator library preloaded for RocksDB
   --write-buffer-size 67108864 --max-write-buffer-number 4
@@ -73,8 +72,6 @@ while (($#)); do
         --seconds) seconds=$2 ;;
         --seed) seed=$2 ;;
         --warmup-seconds) warmup_seconds=$2 ;;
-        --warmup-min-seconds) warmup_min_seconds=$2 ;;
-        --warmup-max-seconds) warmup_max_seconds=$2 ;;
         --ember-format) ember_format=$2 ;;
         --ember-bench) ember_bench=$2 ;;
         --rocksdb-driver) rocks=$2 ;;
@@ -94,7 +91,7 @@ done
 
 # Compute dataset size exactly, even when the shared limit is not a whole GiB.
 sizing=$(python3 -I - "$mem_limit" "$headroom_mib" "$key_size" "$value_size" "$conns" "$seed" \
-    "$seconds" "$warmup_seconds" "$warmup_min_seconds" "$warmup_max_seconds" "$write_buffer_size" \
+    "$seconds" "$warmup_seconds" "$write_buffer_size" \
     "$max_write_buffer_number" "$max_background_jobs" "$max_subcompactions" "$block_size" \
     "$cache_size" "$bloom_bits" "$pipelined" <<'PY'
 import math
@@ -104,7 +101,7 @@ import sys
 
 mib = 1 << 20
 gib = 1 << 30
-(mem, head, key, value, conns, seed, seconds, warm, warm_min, warm_max, wb, wb_num,
+(mem, head, key, value, conns, seed, seconds, warm, wb, wb_num,
  jobs, subcomp, block_size, cache, bloom, pipe) = sys.argv[1:]
 
 
@@ -156,18 +153,13 @@ try:
     integer(pipe, 0, 1)
     real(seconds, 10, 86400)
     real(bloom, 0, 100)
-    warm = real(warm, 1e-6, 86400)
-    warm_max = real(warm_max, 3 * warm, 1e6) if warm_max else min(max(1200.0, 3 * warm), 1e6)
-    warm_min = real(warm_min, 0, warm_max)
-    if math.ceil(warm_min / warm - 1e-9) > math.floor(warm_max / warm + 1e-9):
-        raise ValueError("--warmup-min-seconds must fit in whole warm-up windows before --warmup-max-seconds")
-    warm_max_out = int(warm_max) if warm_max == int(warm_max) else warm_max
-    print(mem_bytes, keys, ember_images / gib, shard_gb, budget, cache, warm_max_out, jobs, subcomp, block_size)
+    real(warm, 1e-6, 86400)
+    print(mem_bytes, keys, ember_images / gib, shard_gb, budget, cache, jobs, subcomp, block_size)
 except ValueError as error:
     sys.exit(f"bench-h5: {error}")
 PY
 ) || exit 2
-read -r mem_bytes keys ember_ram_gb shard_gb rocks_budget cache_size warmup_max_seconds max_background_jobs max_subcompactions block_size <<<"$sizing"
+read -r mem_bytes keys ember_ram_gb shard_gb rocks_budget cache_size max_background_jobs max_subcompactions block_size <<<"$sizing"
 
 cpu_list="$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status)"
 [[ -n $cpu_list ]] || die "cannot determine CPU affinity"
@@ -203,8 +195,7 @@ command_line() {
 commands() {
     local system=$1 profile=$2 index=$3 db=$4 dir=$5
     local common=(--workload "$profile" "${record_args[@]}" --zipf 0.99 --seed "$seed"
-        --conns "$conns" --seconds "$seconds" --warmup-seconds "$warmup_seconds"
-        --warmup-min-seconds "$warmup_min_seconds" --warmup-max-seconds "$warmup_max_seconds"
+        --conns "$conns" --seconds "$seconds" --fixed-warmup-seconds "$warmup_seconds"
         --drive-stat "$drive_stat")
     format=()
     if [[ $system == emberkv ]]; then
@@ -232,7 +223,7 @@ from pathlib import Path
 import sys
 
 (directory, system, profile, index, keys, key_size, value_size, seconds, conns, seed,
- warm, warm_min, warm_max, cpus, nofile, rocks_malloc) = sys.argv[1:]
+ warm, cpus, nofile, rocks_malloc) = sys.argv[1:]
 directory = Path(directory)
 base = directory / f"run-{index}"
 log = Path(f"{base}-measure.log")
@@ -240,8 +231,7 @@ keys, key_size, value_size = map(int, (keys, key_size, value_size))
 config = dict(workload=profile, transport="embedded", durability="fsync-before-ack",
               zipf="0.99", record_bytes=key_size + value_size, data_bytes=keys * (key_size + value_size),
               seconds=format(Decimal(seconds), "f"), conns=conns, seed=seed,
-              warmup_seconds=format(Decimal(warm), "f"), warmup_min_seconds=format(Decimal(warm_min), "f"),
-              warmup_max_seconds=format(Decimal(warm_max), "f"),
+              fixed_warmup_seconds=format(Decimal(warm), "f"), sample_seconds=5,
               cpu_list=cpus, nofile=nofile, pipeline=1)
 
 if system == "emberkv":
@@ -251,7 +241,8 @@ if system == "emberkv":
     params = report["params"]
     assert params["command"] == "ycsb" and params["durable_pct"] == "100" and params["dir"]
     result = report["result"]
-    windows = int(report["warmup"]["windows"])
+    warm_samples = report["warmup"]
+    measure_samples = report["measurement_windows"]
     warm_elapsed = float(report["warmup"]["elapsed_s"])
 else:
     with Path(f"{base}-h5-config.json").open() as source:
@@ -263,7 +254,8 @@ else:
         if sep and key and " " not in key:
             assert key not in result, f"duplicate driver metric {key}"
             result[key] = value
-    windows = int(result["warmup_windows"])
+    warm_samples = {k.removeprefix("warmup_"): v for k, v in result.items() if k.startswith("warmup_")}
+    measure_samples = {k.removeprefix("measure_"): v for k, v in result.items() if k.startswith("measure_")}
     warm_elapsed = float(result["warmup_elapsed_s"])
     config["rocksdb_malloc"] = rocks_malloc or None
 
@@ -272,7 +264,7 @@ assert Decimal(str(params["zipf"])) == Decimal("0.99")
 assert (int(params["keys"]), int(params["key_size"]), int(params["value_size"])) == (keys, key_size, value_size)
 for name in ("conns", "seed"):
     assert Decimal(str(params[name])) == Decimal(config[name]), f"unexpected {name}"
-for name in ("seconds", "warmup_seconds", "warmup_min_seconds", "warmup_max_seconds"):
+for name in ("seconds", "fixed_warmup_seconds", "sample_seconds"):
     # The RocksDB driver's JSON prints floating-point settings to six significant digits.
     assert math.isclose(float(params[name]), float(config[name]), rel_tol=5e-6), f"unexpected {name}"
 assert int(params.get("pipeline", 1)) == 1
@@ -287,8 +279,20 @@ assert ops >= 1000 and rate > 0 and elapsed.is_finite() and elapsed >= max(10, r
 assert elapsed <= requested * Decimal("1.1"), "measurement exceeded its requested window"
 computed = ops / elapsed
 assert abs(rate - computed) <= Decimal("0.5") + computed / 1000
-assert p99.is_finite() and p99 > 0 and windows >= max(3, math.ceil(float(warm_min) / float(warm) - 1e-9))
-assert math.isfinite(warm_elapsed) and warm_elapsed + 1e-6 >= float(warm_min), "warm-up ended before its minimum"
+assert p99.is_finite() and p99 > 0
+assert math.isfinite(warm_elapsed) and warm_elapsed + 1e-6 >= float(warm), "fixed warm-up ended early"
+
+def validate_samples(fields, duration):
+    count = math.ceil(Decimal(duration) / config["sample_seconds"])
+    assert int(fields["windows"]) == count, "throughput sample count disagrees with duration"
+    rates = [Decimal(fields[f"window_{i}_ops_per_s"]) for i in range(1, count + 1)]
+    assert all(rate.is_finite() and rate >= 0 for rate in rates), "invalid throughput sample"
+    assert Decimal(fields["min_ops_per_s"]) == min(rates), "throughput sample minimum disagrees"
+    assert Decimal(fields["max_ops_per_s"]) == max(rates), "throughput sample maximum disagrees"
+    return count
+
+windows = validate_samples(warm_samples, warm)
+validate_samples(measure_samples, seconds)
 written = int(result["measure_device_bytes_written"])
 assert written >= 0 and written % 512 == 0
 
@@ -313,33 +317,11 @@ cleanup() {
     fi
 }
 
-archive_scope() {
-    local base=$1 previous=1 archive
-    [[ -s "$base-scope.log" || -s "$base-memory-peak.txt" || -s "$base-memory-events.txt" ]] || return 0
-    while [[ -d "$base-attempt-$previous" ]]; do
-        previous=$((previous + 1))
-    done
-    archive="$base-attempt-$previous"
-    mkdir -- "$archive"
-    cp -- "$base-status.txt" "$base-scope.log" "$base-memory-peak.txt" "$base-memory-events.txt" "$archive/"
-}
-
-# The load and the measured process share a scope so buffered pages left by
-# format/load still count toward the same MemoryMax after the database reopens.
-worker='
-    base=$1 peak_tool=$2 formats=$3 loads=$4
-    shift 4
-    finish() {
-        local rc=$?
-        local evidence_rc=0
-        "$peak_tool" mem-peak --out "$base-memory-peak.txt" \
-            --events-out "$base-memory-events.txt" || evidence_rc=$?
-        exit "$((rc != 0 ? rc : evidence_rc))"
-    }
-    trap finish EXIT
-    trap "exit 130" INT
-    trap "exit 143" TERM
-    trap "exit 129" HUP
+# The outer scope shell stays alive until the collector acknowledges the
+# final snapshot. The workload shell can be killed without losing the cgroup.
+steps='
+    base=$1 formats=$2 loads=$3
+    shift 3
     if ((formats)); then
         "${@:1:formats}" >"$base-format.log" 2>&1 || exit "$?"
         shift "$formats"
@@ -348,34 +330,171 @@ worker='
     shift "$loads"
     "$@" >"$base-measure.log" 2>&1
 '
+worker='
+    control=$1 steps=$2
+    shift 2
+    while IFS=: read -r hierarchy controllers path; do
+        if [[ $hierarchy == 0 && -z $controllers && $path == /* ]]; then
+            printf "%s\n" "$path" >"$control/cgroup"
+            break
+        fi
+    done <"${BENCH_PROC_ROOT:-/proc}/self/cgroup"
+    read -r start && [[ $start == start ]] || exit 1
+    rc=0
+    bash -c "$steps" h5 "$@" || rc=$?
+    : >"$control/finished"
+    read -r collected && [[ $collected == collected ]] || exit 1
+    exit "$rc"
+'
+
+collect_scope() {
+    # Run outside MemoryMax. While the scope is active, retain any observed
+    # kill even if the scope shell is also killed and its cgroup disappears.
+    python3 -I - "$1" "$2" "$sys_root/fs/cgroup" "${@:3}" <<'PYTHON'
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+control, base, root = map(Path, sys.argv[1:4])
+root = root.resolve()
+process = subprocess.Popen(sys.argv[4:], stdin=subprocess.PIPE, text=True)
+cgroup = None
+started = False
+observed_kill = None
+
+def send(word):
+    try:
+        process.stdin.write(word + "\n")
+        process.stdin.flush()
+    except BrokenPipeError:
+        pass
+
+def capture():
+    events = (cgroup / "memory.events").read_text()
+    counts = {key: int(value) for key, value in (line.split() for line in events.splitlines())}
+    if "oom_kill" not in counts or any(value < 0 for value in counts.values()):
+        raise ValueError("invalid memory.events")
+    return events, counts["oom_kill"] > 0 or counts.get("oom_group_kill", 0) > 0
+
+def write_events(events):
+    Path(f"{base}-memory-events.txt").write_text(events)
+
+try:
+    while process.poll() is None:
+        if cgroup is None:
+            path = control / "cgroup"
+            if path.is_file():
+                relative = path.read_text().removeprefix("/").strip()
+                if relative:
+                    cgroup = (root / relative).resolve()
+                    if not cgroup.is_relative_to(root):
+                        raise ValueError("scope is outside the cgroup hierarchy")
+        if cgroup is not None:
+            try:
+                finished = (control / "finished").exists()
+                events, killed = capture()
+                if killed:
+                    observed_kill = events
+                if not started or finished:
+                    peak = int((cgroup / "memory.peak").read_text())
+                    if peak < 0:
+                        raise ValueError("invalid memory.peak")
+                    if started:
+                        Path(f"{base}-memory-peak.txt").write_text(f"memory_peak_bytes={peak}\n")
+                        write_events(observed_kill or events)
+                        send("collected")
+                        break
+                    started = True
+                    send("start")
+            except FileNotFoundError:
+                if not started:
+                    raise
+        time.sleep(0.1)
+except (OSError, ValueError) as error:
+    print(f"H5 memory collector: {error}", file=sys.stderr)
+finally:
+    try:
+        process.stdin.close()
+    except BrokenPipeError:
+        pass
+
+# A final read may still succeed when another scope member outlives the shell.
+if cgroup is not None and not Path(f"{base}-memory-events.txt").is_file():
+    try:
+        events, killed = capture()
+        if killed:
+            observed_kill = events
+    except (OSError, ValueError):
+        pass
+    if observed_kill is not None:
+        write_events(observed_kill)
+
+rc = process.wait()
+sys.exit(rc if rc >= 0 else 128 - rc)
+PYTHON
+}
 
 attempt() {
     local system=$1 profile=$2 index=$3 dir=$4
     local base="$dir/run-$index"
     local scope_rc=0
-    oom_killed=false
-    : >"$base-scope.log" || return
-    : >"$base-memory-peak.txt" || return
-    : >"$base-memory-events.txt" || return
+    failure=
     scratch=$(mktemp -d -- "$work_dir/.h5.XXXXXXXX") || return
     scratch_identity=$(stat -c '%d:%i' -- "$scratch") || return
     commands "$system" "$profile" "$index" "$scratch/db" "$dir"
     "$scripts/bench-env.sh" --path "$scratch" --out "$base-env.json" \
         "rocksdb=$rocks_version_cmd" || return
-    "${cap[@]}" bash -c "$worker" h5 "$base" "$scripts/bench-server.sh" \
+    collect_scope "$scratch" "$base" "${cap[@]}" bash -c "$worker" h5 "$scratch" "$steps" "$base" \
         "${#format[@]}" "${#load[@]}" "${format[@]}" "${load[@]}" "${measure[@]}" \
         >"$base-scope.log" 2>&1 || scope_rc=$?
-    if awk '$1 ~ /^(oom_kill|oom_group_kill)$/ && $2 > 0 { killed = 1 } END { exit !killed }' \
-        "$base-memory-events.txt"; then
-        oom_killed=true
+    if [[ -s "$base-memory-events.txt" ]] &&
+        awk '$1 ~ /^(oom_kill|oom_group_kill)$/ && $2 > 0 { killed = 1 } END { exit !killed }' \
+            "$base-memory-events.txt"; then
+        failure='OOM kill'
+        return 1
+    fi
+    if [[ ! -s "$base-memory-peak.txt" || ! -s "$base-memory-events.txt" ]]; then
+        failure="exit $scope_rc, final cgroup memory evidence unavailable"
         return 1
     fi
     ((scope_rc == 0)) || return "$scope_rc"
-    [[ -s "$base-memory-peak.txt" && -s "$base-memory-events.txt" ]] || return 1
     validate_run "$dir" "$system" "$profile" "$index" "$keys" "$key_size" "$value_size" \
-        "$seconds" "$conns" "$seed" "$warmup_seconds" "$warmup_min_seconds" "$warmup_max_seconds" \
-        "$cpu_list" "$nofile" "$rocksdb_malloc" \
+        "$seconds" "$conns" "$seed" "$warmup_seconds" "$cpu_list" "$nofile" "$rocksdb_malloc" \
         >"$base-validate.log" 2>&1
+}
+
+attempt_status() {
+    local dir=$1 index=$2 status=$3
+    printf '%s\n' "$status" >"$dir/.status.tmp"
+    mv -fT -- "$dir/.status.tmp" "$dir/run-$index-status.txt"
+}
+
+complete_attempt() {
+    local base="$1/run-$2"
+    [[ -s "$base-status.txt" && "$(<"$base-status.txt")" == OK &&
+       -s "$base-metrics" && -s "$base-measure.log" && -s "$base-env.json" &&
+       -s "$base-h5-config.json" && -s "$base-memory-peak.txt" && -s "$base-memory-events.txt" &&
+       -s "$1/config.json" && -f "$base-scope.log" && -f "$base-load.log" &&
+       -f "$base-validate.log" ]] &&
+        [[ $1 != */emberkv-h5-ycsb-*/* || -s "$base-emberkv-report.txt" ]]
+}
+
+publish_attempt() {
+    local series=$1 dir=$2 index=$3 path
+    for path in "$series/run-$index"-*; do
+        # Every numbered file in the series root is a view of the latest attempt.
+        if [[ -L $path ]]; then
+            rm -- "$path"
+        fi
+    done
+    for path in "$dir/run-$index"-*; do
+        [[ -f $path ]] || continue
+        ln -s -- "${dir##*/}/${path##*/}" "$series/${path##*/}"
+    done
+    if complete_attempt "$dir" "$index"; then
+        ln -sfT -- "${dir##*/}/config.json" "$series/config.json"
+    fi
 }
 
 summary() {
@@ -388,7 +507,16 @@ import sys
 root, cap, drive, nofile, rocks_malloc = sys.argv[1:]
 failed = False
 for directory in sorted(Path(root).glob("*-h5-ycsb-[abc]")):
-    statuses = [(directory / f"run-{i}-status.txt").read_text().strip() for i in range(1, 4)]
+    histories = []
+    for i in range(1, 4):
+        base = f"run-{i}"
+        attempts = sorted(directory.glob(f"{base}-attempt-*"),
+                          key=lambda path: int(path.name.rsplit("-", 1)[1]))
+        histories.append([(path / f"{base}-status.txt").read_text().strip() for path in attempts])
+    statuses = [history[-1] for history in histories]
+    prior_failures = [dict(run=i, attempt=n, status=status)
+                      for i, history in enumerate(histories, 1)
+                      for n, status in enumerate(history[:-1], 1) if status != "OK"]
     ok = all(status == "OK" for status in statuses)
     failed |= not ok
     samples = [tuple(map(int, (directory / f"run-{i}-metrics").read_text().split()))
@@ -405,9 +533,10 @@ for directory in sorted(Path(root).glob("*-h5-ycsb-[abc]")):
                                      if status != "OK")
     content = dict(schema_version=1, name=directory.name, status="ok" if ok else "failed",
                    error=error, runs_requested=3, run_statuses=statuses, drive=drive,
+                   attempts=sum(map(len, histories)), attempt_counts=list(map(len, histories)),
+                   prior_failures=prior_failures,
                    preparation="none", cgroup_mode="systemd", mem_limit_bytes=int(cap),
-                   nofile=nofile,
-                   stable_window_count=3, stable_spread_pct=5, warmup_windows=windows,
+                   nofile=nofile, warmup_mode="fixed", warmup_windows=windows,
                    ops_per_s=stats(rates), bytes_written=stats(writes))
     if directory.name.startswith("rocksdb-"):
         content["rocksdb_malloc"] = rocks_malloc or None
@@ -454,9 +583,9 @@ if [[ $mode == run ]]; then
     mkdir -p -- "$out"
     exec {lock}>"$out/.h5.lock"
     flock -n "$lock" || die "another H5 campaign is using $out"
-    identity="$(command_line "${invocation[@]}" "$work_dir" "$drive_stat" "$cpu_list" "$rocks_hash" \
+    identity="$(command_line fixed-paired-attempts "${invocation[@]}" "$work_dir" "$drive_stat" "$cpu_list" "$rocks_hash" \
         "$ember_build" "$mem_bytes" "$keys" "$max_background_jobs" "$max_subcompactions" "$(hostname)" \
-        "$nofile" "$warmup_min_seconds" "$rocksdb_malloc" "$malloc_hash")"
+        "$nofile" "$warmup_seconds" "$seconds" "$rocksdb_malloc" "$malloc_hash")"
     if [[ -f "$out/.h5-identity" ]]; then
         [[ "$(<"$out/.h5-identity")" == "$identity" ]] || die "H5 campaign inputs changed; use a new --out"
     else
@@ -472,17 +601,13 @@ if [[ $mode == run ]]; then
         for profile in a b c; do
             dir="$out/$system-h5-ycsb-$profile"
             mkdir -p -- "$dir"
-            for index in 1 2 3; do
-                [[ -s "$dir/run-$index-status.txt" ]] ||
-                    printf 'FAILED (not started)\n' >"$dir/run-$index-status.txt"
-            done
         done
     done
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
-    [[ -s "$out/run-order.tsv" ]] || printf 'workload\trun\tsystem\tstatus\n' >"$out/run-order.tsv"
+    [[ -s "$out/run-order.tsv" ]] || printf 'workload\trun\tattempt\tsystem\tstatus\n' >"$out/run-order.tsv"
 else
     out=${out:-./bench-results/h5}
     work_dir=${work_dir:-/mnt/bench-ssd}
@@ -497,41 +622,74 @@ for index in 1 2 3; do
             systems=(rocksdb emberkv)
         fi
         pair=$((pair + 1))
+        series=("$out/emberkv-h5-ycsb-${profile,,}" "$out/rocksdb-h5-ycsb-${profile,,}")
+        if [[ $mode == run ]]; then
+            number=1
+            while [[ -d "${series[0]}/run-$index-attempt-$number" ||
+                     -d "${series[1]}/run-$index-attempt-$number" ]]; do
+                for path in "${series[@]}"; do
+                    dir="$path/run-$index-attempt-$number"
+                    mkdir -p -- "$dir"
+                    [[ -s "$dir/run-$index-status.txt" ]] || attempt_status "$dir" "$index" 'FAILED (not started)'
+                done
+                number=$((number + 1))
+            done
+            previous=$((number - 1))
+            if ((previous > 0)) &&
+                complete_attempt "${series[0]}/run-$index-attempt-$previous" "$index" &&
+                complete_attempt "${series[1]}/run-$index-attempt-$previous" "$index"; then
+                for path in "${series[@]}"; do
+                    publish_attempt "$path" "$path/run-$index-attempt-$previous" "$index"
+                done
+                echo "YCSB $profile run $index pair already complete"
+                continue
+            fi
+            if ((previous > 0)); then
+                for path in "${series[@]}"; do
+                    dir="$path/run-$index-attempt-$previous"
+                    if [[ "$(<"$dir/run-$index-status.txt")" == OK ]] &&
+                        ! complete_attempt "$dir" "$index"; then
+                        printf 'OK\n' >"$dir/run-$index-original-status.txt"
+                        attempt_status "$dir" "$index" 'FAILED (missing attempt evidence)'
+                    fi
+                done
+            fi
+            # Allocate the same attempt number for both systems before starting either.
+            for path in "${series[@]}"; do
+                dir="$path/run-$index-attempt-$number"
+                mkdir -- "$dir"
+                attempt_status "$dir" "$index" 'FAILED (not started)'
+            done
+        fi
         for system in "${systems[@]}"; do
-            dir="$out/$system-h5-ycsb-${profile,,}"
+            path="$out/$system-h5-ycsb-${profile,,}"
             echo "YCSB $profile run $index $system"
             if [[ $mode == plan ]]; then
+                dir="$path/run-$index-attempt-1"
                 commands "$system" "$profile" "$index" "$work_dir/.h5.<new>/db" "$dir"
-                command_line "${cap[@]}" bash -c "$worker" h5 "$dir/run-$index" \
-                    "$scripts/bench-server.sh" "${#format[@]}" "${#load[@]}" \
-                    "${format[@]}" "${load[@]}" "${measure[@]}"
+                command_line "${cap[@]}" bash -c "$steps" h5 "$dir/run-$index" \
+                    "${#format[@]}" "${#load[@]}" "${format[@]}" "${load[@]}" "${measure[@]}"
                 continue
             fi
-            if [[ "$(<"$dir/run-$index-status.txt")" == OK && -s "$dir/run-$index-metrics" &&
-                -s "$dir/run-$index-measure.log" && -s "$dir/run-$index-env.json" &&
-                -s "$dir/run-$index-h5-config.json" && -s "$dir/run-$index-memory-peak.txt" &&
-                -s "$dir/run-$index-memory-events.txt" ]]; then
-                echo "already complete"
-                continue
-            fi
+            dir="$path/run-$index-attempt-$number"
             status=OK
-            archive_scope "$dir/run-$index"
-            printf 'FAILED (incomplete)\n' >"$dir/run-$index-status.txt"
+            attempt_status "$dir" "$index" 'FAILED (incomplete)'
             if attempt "$system" "$profile" "$index" "$dir"; then
                 cleanup || status='FAILED (cleanup)'
             else
-                status="FAILED (exit $?)"
-                if [[ $oom_killed == true ]]; then
-                    status='FAILED (OOM kill)'
-                fi
+                status="FAILED (${failure:-exit $?})"
                 cleanup || status="$status (cleanup failed)"
             fi
             scratch=
-            printf '%s\n' "$status" >"$dir/run-$index-status.tmp"
-            mv -fT -- "$dir/run-$index-status.tmp" "$dir/run-$index-status.txt"
-            printf '%s\t%s\t%s\t%s\n' "$profile" "$index" "$system" "$status" >>"$out/run-order.tsv"
+            attempt_status "$dir" "$index" "$status"
+            printf '%s\t%s\t%s\t%s\t%s\n' "$profile" "$index" "$number" "$system" "$status" >>"$out/run-order.tsv"
             printf '%s\n' "$status"
         done
+        if [[ $mode == run ]]; then
+            for path in "${series[@]}"; do
+                publish_attempt "$path" "$path/run-$index-attempt-$number" "$index"
+            done
+        fi
     done
 done
 

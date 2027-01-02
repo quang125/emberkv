@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, localcontext
 from fractions import Fraction
-from math import prod
+from math import ceil, prod
 from pathlib import Path
 from statistics import median
 
@@ -712,11 +712,15 @@ class Comparison:
     reports: list = field(default_factory=list)
     mount: tuple = None
     preparation: str = None
+    fixed_timing: tuple = None
+    attempt_counts: list = field(default_factory=list)
+    prior_failures: list = field(default_factory=list)
 
     def row(self, name, is_vm=False):
         result = self.result
         missing = [key for key, values in self.metrics.items() if not values]
-        detail = ". ".join(result.issues) or ("Missing " + ", ".join(missing) if missing else "Complete")
+        detail = ". ".join(result.issues + result.notes) or (
+            "Missing " + ", ".join(missing) if missing else "Complete")
         return (name, result.runs, *(tag_vm(interval(series), is_vm) if not result.issues else "Unavailable"
                                     for series in self.metrics.values()),
                 tag_vm(render_number(self.memory), is_vm) if not result.issues else "Unavailable",
@@ -859,7 +863,7 @@ def merge_bench_report(evidence, name, index, normalized, ops, required=False):
         require(metric(fields, key, integer=True) == 0, f"benchmark report saw {key}")
     for key in ("hit_durable", "miss_durable"):
         metric(fields, key, integer=True)
-    if "warmup" in sections:
+    if "warmup" in sections and "fixed_warmup_seconds" not in sections["params"]:
         validate_warmup_section(sections["warmup"])
     for key in ("p99_us", "hit_rate_cache"):
         value = fields[key]
@@ -868,6 +872,82 @@ def merge_bench_report(evidence, name, index, normalized, ops, required=False):
                     f"measure log disagrees with benchmark report {key}")
         normalized[key] = value
     return sections
+
+
+def read_h5_attempts(comparison, name, summary):
+    evidence = comparison.result.evidence
+    archives = evidence.paths(name, "run-*-attempt-*")
+    if "attempt_counts" not in summary and not archives:
+        require(summary.get("warmup_mode") != "fixed", "fixed mounted H5 needs attempt history")
+        return
+    ids = list(range(1, int(metric(summary, "runs_requested", True, True)) + 1))
+    by_run = {index: {} for index in ids}
+    for path in archives:
+        match = re.fullmatch(r"run-([1-9][0-9]*)-attempt-([1-9][0-9]*)", Path(path).name)
+        require(match, "invalid H5 attempt filename")
+        index, attempt = map(int, match.groups())
+        require(index in by_run, "extra H5 attempt")
+        status = evidence.read(f"{path}/run-{index}-status.txt").strip()
+        require(status == "OK" or re.fullmatch(r"FAILED \([^\n]+\)(?: \(cleanup failed\))?", status),
+                "invalid H5 attempt status")
+        by_run[index][attempt] = status
+    current = []
+    for index, attempts in by_run.items():
+        count = len(attempts)
+        require(count > 0 and sorted(attempts) == list(range(1, count + 1)), "missing H5 attempt")
+        latest = evidence.read(f"{name}/run-{index}-status.txt").strip()
+        require(latest == attempts[count], "latest H5 attempt disagrees with archive")
+        current.append(latest)
+        comparison.attempt_counts.append(count)
+        comparison.prior_failures.extend(
+            dict(run=index, attempt=n, status=attempts[n])
+            for n in range(1, count) if attempts[n] != "OK")
+    failure_count = len(comparison.prior_failures)
+    comparison.result.notes.append(
+        f"{sum(comparison.attempt_counts)} attempts ({', '.join(map(str, comparison.attempt_counts))} per run)"
+        f", {failure_count} earlier failure{'s' if failure_count != 1 else ''}")
+    for failure in comparison.prior_failures:
+        comparison.result.notes.append(
+            f"run {failure['run']} attempt {failure['attempt']}: {failure['status']}")
+    require(summary["attempt_counts"] == comparison.attempt_counts
+            and summary["attempts"] == sum(comparison.attempt_counts)
+            and summary["prior_failures"] == comparison.prior_failures
+            and summary["run_statuses"] == current
+            and (summary["status"] == "ok") == all(status == "OK" for status in current),
+            "H5 attempt history disagrees with summary")
+
+
+FIXED_H5_TIMING = ("conns", "seconds", "seed", "fixed_warmup_seconds", "sample_seconds")
+
+
+def same_fixed_timing(left, right):
+    if left is None or right is None:
+        return left is right
+    return all(abs(a - b) <= (b / 200000 if key in ("seconds", "fixed_warmup_seconds") else 0)
+               for key, a, b in zip(FIXED_H5_TIMING, left, right))
+
+
+def validate_fixed_h5(params, result, warm, measure):
+    timing = tuple(metric(params, key, positive=key != "seed") for key in FIXED_H5_TIMING)
+    _, seconds, _, warm_seconds, sample_seconds = timing
+    require(MIN_SECONDS <= seconds <= 86400 and 0 < warm_seconds <= 86400 and sample_seconds == 5,
+            "invalid fixed H5 phase durations")
+    require(metric(warm, "elapsed_s", True) + Fraction(1, 10**6) >= warm_seconds,
+            "H5 fixed warm-up ended early")
+    for samples, duration in ((warm, warm_seconds), (measure, seconds)):
+        count = ceil(duration / sample_seconds)
+        require(metric(samples, "windows", True, True) == count, "H5 throughput sample count disagrees")
+        rates = [metric(samples, f"window_{i}_ops_per_s") for i in range(1, count + 1)]
+        require(metric(samples, "min_ops_per_s") == min(rates)
+                and metric(samples, "max_ops_per_s") == max(rates),
+                "H5 throughput sample bounds disagree")
+    elapsed = metric(result, "elapsed_s", True)
+    require(Fraction(9, 10) * seconds <= elapsed <= Fraction(11, 10) * seconds,
+            "H5 measurement duration disagrees with requested window")
+    for key in ("miss_durable", "err_full", "err_corrupt", "latency_over_100s"):
+        require(metric(result, key, integer=True) == 0, f"H5 fixed run reported {key}")
+    metric(result, "hit_durable", positive=True, integer=True)
+    return timing
 
 
 def read_comparison(root, expected, name):
@@ -879,6 +959,9 @@ def read_comparison(root, expected, name):
         require(type(summary["schema_version"]) is int and summary["schema_version"] == 1
                 and summary["name"] == name,
                 "unsupported summary schema or name differs from directory")
+        if name in H5_NAMES:
+            read_h5_attempts(comparison, name, summary)
+        fixed_mounted = name in H5_NAMES and summary.get("warmup_mode") == "fixed"
         require(summary["status"] == "ok", f"producer status {summary['status']}: {summary['error']}")
         prep = summary["preparation"]
         allowed_preps = ("blkdiscard", "mkfs", "both", "none") if name in H5_NAMES else ("blkdiscard", "mkfs", "both")
@@ -935,7 +1018,7 @@ def read_comparison(root, expected, name):
             warm = number(fields[0], True)
             ops = number(fields[1], True)
             device_bytes = number(fields[2])
-            require(metric(summary, "stable_window_count", True, True) == 3 and warm >= 3
+            require((fixed_mounted or (metric(summary, "stable_window_count", True, True) == 3 and warm >= 3))
                     and warm.denominator == 1 and device_bytes.denominator == 1 and device_bytes % 512 == 0,
                     "invalid warm-up or device counters")
             warmups.append(warm)
@@ -961,6 +1044,38 @@ def read_comparison(root, expected, name):
                     comparison.report_params = params
                 require(comparable == report_cfg, "mixed benchmark report parameters across runs")
                 comparison.reports.append(report_sections)
+            if name in H5_NAMES:
+                params = report_sections["params"] if report_sections is not None else {}
+                config_path = f"{base}-h5-config.json"
+                if name.startswith("rocksdb-") and (root / config_path).is_file():
+                    params = evidence.json(config_path)
+                timing = None
+                if "fixed_warmup_seconds" in params:
+                    if report_sections is None:
+                        fields = unique((key, value) for key, sep, value in
+                                        (line.partition("=") for line in lines) if sep and " " not in key)
+                        warm_samples = {k.removeprefix("warmup_"): v for k, v in fields.items() if k.startswith("warmup_")}
+                        measure_samples = {k.removeprefix("measure_"): v for k, v in fields.items() if k.startswith("measure_")}
+                        require(params["sync"] is True and params["durability"] == "fsync-before-ack",
+                                "H5 RocksDB did not sync before acknowledging writes")
+                    else:
+                        fields = report_sections["result"]
+                        warm_samples = report_sections["warmup"]
+                        measure_samples = report_sections["measurement_windows"]
+                    timing = validate_fixed_h5(params, fields, warm_samples, measure_samples)
+                    if fixed_mounted:
+                        require(metric(warm_samples, "windows") == warm, "H5 warm-up count disagrees with metrics")
+                require(not fixed_mounted or timing is not None, "missing fixed H5 timing evidence")
+                if index == ids[0]:
+                    comparison.fixed_timing = timing
+                require(comparison.fixed_timing == timing, "H5 timing differs across runs")
+                if fixed_mounted:
+                    event_lines = [line.split() for line in evidence.lines(f"{base}-memory-events.txt")]
+                    require(all(len(fields) == 2 for fields in event_lines), "invalid H5 memory.events")
+                    events = unique(event_lines)
+                    require(has_mem_peak and metric(events, "oom_kill", integer=True) == 0
+                            and metric({"oom_group_kill": 0, **events}, "oom_group_kill", integer=True) == 0,
+                            "H5 successful attempt lacks clean cgroup memory evidence")
             if require_trace_summary:
                 validate_trace_summary(evidence, f"{base}-trace-summary.txt")
                 if "ops" in normalized or "elapsed_s" in normalized:
@@ -1019,6 +1134,7 @@ def read_h5(root, comparisons, is_vm=False):
     campaign_sizes = set()
     campaign_mounts = set()
     campaign_preps = set()
+    campaign_timing = []
     for workload in "ABC":
         ember, rocks = (comparisons[f"{system}-h5-ycsb-{workload.lower()}"]
                         for system in ("emberkv", "rocksdb"))
@@ -1027,9 +1143,22 @@ def read_h5(root, comparisons, is_vm=False):
         count = min(ember.result.runs, rocks.result.runs)
         w_ratio = w_min = w_max = None
         reasons = ember.result.issues + rocks.result.issues
+        attempt_notes = [f"{system} {note}" for system, run in (("emberkv", ember), ("RocksDB", rocks))
+                         for note in run.result.notes]
+        if ember.prior_failures or rocks.prior_failures:
+            reasons.append("Earlier paired attempts failed")
+        if ember.attempt_counts != rocks.attempt_counts:
+            reasons.append("Unpaired H5 attempt counts")
         if not reasons:
             try:
                 require(ember.result.runs == rocks.result.runs, "unpaired run counts")
+                require(same_fixed_timing(ember.fixed_timing, rocks.fixed_timing),
+                        "H5 phase settings differ between engines")
+                if not campaign_timing:
+                    campaign_timing.append(ember.fixed_timing)
+                else:
+                    require(same_fixed_timing(ember.fixed_timing, campaign_timing[0]),
+                            "H5 phase settings differ across workloads")
                 require(ember.memory == rocks.memory, "RAM limits differ")
                 require(ember.preparation == rocks.preparation,
                         "drive preparation differs within H5 workload")
@@ -1074,7 +1203,7 @@ def read_h5(root, comparisons, is_vm=False):
                         and p.get("ttl", "none") in ("none", "0")
                         and p.get("allow_misses", "false") == "false",
                         "H5 emberkv benchmark report params disagree with config.json or spec")
-                warmup_s = metric(p, "warmup_seconds", True)
+                warmup_s = metric(p, "warmup_seconds", True) if ember.fixed_timing is None else None
                 req_seconds = metric(p, "seconds", True) if "seconds" in p else None
                 if req_seconds is not None:
                     require(req_seconds >= MIN_SECONDS, "H5 requested duration too short")
@@ -1092,9 +1221,13 @@ def read_h5(root, comparisons, is_vm=False):
                 if "cpu_list" in ember.config or "cpu_list" in rocks.config:
                     require(ember.config["cpu_list"] and ember.config["cpu_list"] == rocks.config["cpu_list"],
                             "H5 CPU affinities differ")
-                    timing = ("conns", "seconds", "seed", "warmup_seconds", "warmup_max_seconds")
+                    timing = FIXED_H5_TIMING if ember.fixed_timing is not None else (
+                        "conns", "seconds", "seed", "warmup_seconds", "warmup_max_seconds")
                     for key in timing:
-                        require(metric(ember.config, key) == metric(rocks.config, key) == metric(p, key),
+                        requested = metric(ember.config, key)
+                        tolerance = requested / 200000 if key in ("seconds", "fixed_warmup_seconds") else 0
+                        require(requested == metric(rocks.config, key)
+                                and abs(requested - metric(p, key)) <= tolerance,
                                 f"H5 {key} differs between engines")
                     require(metric(ember.config, "pipeline") == metric(rocks.config, "pipeline") == 1,
                             "H5 pipeline depth must be 1")
@@ -1104,7 +1237,8 @@ def read_h5(root, comparisons, is_vm=False):
                                 "H5 RocksDB did not sync before acknowledging writes")
                         for key in timing:
                             actual, requested = metric(config, key), metric(rocks.config, key)
-                            tolerance = requested / 200000 if key in ("seconds", "warmup_seconds", "warmup_max_seconds") else 0
+                            tolerance = requested / 200000 if key in (
+                                "seconds", "warmup_seconds", "warmup_max_seconds", "fixed_warmup_seconds") else 0
                             require(abs(actual - requested) <= tolerance,
                                     f"H5 RocksDB run {index} {key} disagrees with campaign")
                     result.evidence.files.update(sources.files)
@@ -1122,9 +1256,10 @@ def read_h5(root, comparisons, is_vm=False):
                     require(metric(r, "hit_durable", True, True) > 0,
                             "H5 recorded no durable read hits")
                     require("warmup" in report, "H5 embedded run missing in-process warm-up evidence")
-                    require(metric(report["warmup"], "elapsed_s", True)
-                            >= Fraction(9, 10) * WARMUP_STABLE_WINDOWS * warmup_s,
-                            "H5 warm-up duration too short")
+                    if warmup_s is not None:
+                        require(metric(report["warmup"], "elapsed_s", True)
+                                >= Fraction(9, 10) * WARMUP_STABLE_WINDOWS * warmup_s,
+                                "H5 warm-up duration too short")
                 ember_ops = ember.metrics["ops_per_s"]
                 rocks_ops = rocks.metrics["ops_per_s"]
                 require(min(ember_ops) > 0 and min(rocks_ops) > 0, "H5 throughput must be positive")
@@ -1138,7 +1273,7 @@ def read_h5(root, comparisons, is_vm=False):
             except (Invalid, KeyError, TypeError) as error:
                 reasons = [str(error)]
         if reasons:
-            result.issue(f"Workload {workload}", ". ".join(reasons))
+            result.issue(f"Workload {workload}", ". ".join(reasons + attempt_notes))
             ratio_cell, range_cell = "Unavailable", "Unavailable"
         else:
             ratio_cell = tag_vm(render_number(w_ratio), is_vm)
@@ -1146,7 +1281,7 @@ def read_h5(root, comparisons, is_vm=False):
         note = ("drive not wiped; same mounted file system for both"
                 if not reasons and ember.preparation == "none" else "Complete")
         rows.append((workload, count, ratio_cell, range_cell,
-                     ". ".join(reasons) or note, sources.sources()))
+                     ". ".join((reasons or [note]) + attempt_notes), sources.sources()))
     result.runs = min(row[1] for row in rows)
     if not result.issues:
         if len(campaign_sizes) != 1:

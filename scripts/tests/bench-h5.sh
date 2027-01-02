@@ -100,22 +100,32 @@ if not os.getenv("H5_RETRY") and binary == "rocks-driver" and flags["--run-index
         events.write_text("oom 1\noom_kill 0\n")
         sys.exit(17)
     if profile == "C":
+        parent = os.getppid()
         events.write_text("oom 1\noom_kill 1\n")
+        os.kill(parent, signal.SIGKILL)
         os.kill(os.getpid(), signal.SIGKILL)
 record = {field: int(flags["--" + field.replace("_", "-")]) for field in ("keys", "key_size", "value_size")}
 params = dict(workload=profile, transport="embedded", zipf=flags["--zipf"], **record)
-for name in ("seconds", "conns", "seed", "warmup_seconds", "warmup_min_seconds", "warmup_max_seconds"):
+for name in ("seconds", "conns", "seed", "fixed_warmup_seconds"):
     params[name] = flags["--" + name.replace("_", "-")]
-result = dict(ops=3000, elapsed_s=30, ops_per_s=100, p99_us=40, hit_durable=1000,
+params["sample_seconds"] = 5
+def samples(count):
+    # Large swings and empty windows are valid H5 evidence.
+    return dict(windows=count, min_ops_per_s=0, max_ops_per_s=200,
+                **{f"window_{i}_ops_per_s": 200 if i % 2 else 0 for i in range(1, count + 1)})
+
+warmup = dict(samples(60), elapsed_s=300)
+measure = samples(24)
+result = dict(ops=12000, elapsed_s=120, ops_per_s=100, p99_us=40, hit_durable=1000,
               miss_durable=0, err_full=0, err_corrupt=0, latency_over_100s=0, measure_device_bytes_written=1024)
 if binary == "ember-bench":
     assert "--no-prefill" in flags and flags["--class"] == "durable"
     report = Path(flags["--out"])
     if not os.getenv("H5_RETRY") and profile == "B" and "run-3-" in report.name:
         result.update(ops=1200, elapsed_s=12)
-    params.update(command="ycsb", durable_pct=100, dir=str(db))
+    params.update(command="ycsb", durable_pct=100, dir=str(db), get_pct={"A": 50, "B": 95, "C": 100}[profile])
     with report.open("w") as out:
-        for section, fields in (("params", params), ("result", result), ("warmup", dict(windows=12, elapsed_s=60))):
+        for section, fields in (("params", params), ("result", result), ("warmup", warmup), ("measurement_windows", measure)):
             print(f"[{section}]", file=out)
             for key, value in fields.items():
                 print(f"{key}={value}", file=out)
@@ -123,7 +133,8 @@ else:
     params.update(durability="fsync-before-ack", sync=True)
     out = Path(flags["--out-dir"]) / ("run-" + flags["--run-index"] + "-h5-config.json")
     out.write_text(json.dumps(params))
-    result.update(warmup_windows=12, warmup_elapsed_s=60)
+    result.update({f"warmup_{key}": value for key, value in warmup.items()})
+    result.update({f"measure_{key}": value for key, value in measure.items()})
 for key, value in result.items():
     print(f"{key}={value}")
 FAKE
@@ -141,8 +152,8 @@ bash "$repo/scripts/bench-build.sh" fingerprint "$bin/ember-format" "$bin/ember-
 "$runner" --out "$tmp/plan output" --work-dir "$tmp/plan work" >"$tmp/plan"
 [[ ! -e "$tmp/plan output" && ! -e "$tmp/plan work" && ! -e $H5_TEST_LOG ]]
 [[ $(awk '/^YCSB / { n++ } END { print n }' "$tmp/plan") == 18 ]]
-[[ $(grep -c -- '--warmup-max-seconds 1200' "$tmp/plan") == 18 ]]
-[[ $(grep -c -- '--warmup-min-seconds 60' "$tmp/plan") == 18 ]]
+[[ $(grep -c -- '--fixed-warmup-seconds 300' "$tmp/plan") == 18 ]]
+[[ $(grep -c -- '--seconds 120' "$tmp/plan") == 18 ]]
 
 rc=0
 (ulimit -Sn 1024 && ulimit -Hn 1024 && "$runner" run --out "$tmp/low-fd" --work-dir "$work") \
@@ -186,7 +197,7 @@ for row in rows:
     assert int(events["oom_kill"]) == int(row["status"] == "FAILED (OOM kill)")
     if row["status"] == "OK":
         config = json.loads(Path(f"{base}-h5-config.json").read_text())
-        assert int(config["warmup_min_seconds"]) == 60
+        assert int(config["fixed_warmup_seconds"]) == 300
         assert config.get("rocksdb_malloc") == (str(root / "allocator.so") if row["system"] == "rocksdb" else None)
 commands = (root / "commands").read_text().splitlines()
 calls = [json.loads(line) for line in commands if line.startswith("[")]
@@ -197,9 +208,8 @@ for flags in measure:
     assert flags["--keys"] == str(10 * 1073741824 // 1040)
     assert flags["--zipf"] == "0.99" and flags["--conns"] == "64"
     assert flags["--seed"] == str(0x00E4BE125EED)
-    assert flags["--warmup-seconds"] == "5"
-    assert flags["--warmup-min-seconds"] == "60"
-    assert flags["--warmup-max-seconds"] == "1200"
+    assert flags["--fixed-warmup-seconds"] == "300"
+    assert flags["--seconds"] == "120"
     assert flags["--drive-stat"] == str(root / "sys/block/fakessd/stat")
 rocks_calls = [flags for binary, cmd, flags in calls if binary == "rocks-driver" and cmd in {"load", "run"}]
 assert len(rocks_calls) == 18
@@ -215,6 +225,9 @@ for path in out.glob("*/summary.json"):
     assert summary["preparation"] == "none"
     assert summary["mem_limit_bytes"] == 1073741824
     assert len(summary["run_statuses"]) == 3
+    assert summary["attempts"] == 3 and summary["attempt_counts"] == [1, 1, 1]
+    assert summary["prior_failures"] == []
+    assert summary["warmup_mode"] == "fixed"
     if path.parent.name in {"rocksdb-h5-ycsb-a", "rocksdb-h5-ycsb-c", "emberkv-h5-ycsb-b"}:
         assert summary["status"] == "failed"
         assert summary["ops_per_s"]["median"] is None
@@ -228,18 +241,53 @@ for path in out.glob("*/summary.json"):
 assert [p.name for p in (root / "work space").iterdir()] == [".h5.preexisting"]
 assert (root / "work space/.h5.preexisting/data").read_text() == "preserve\n"
 PY
-# Failed work can be retried without redoing the other 15 cells.
+# A missing evidence file cannot abort the retry or turn the old attempt into a pass.
+rm -- "$tmp/results/emberkv-h5-ycsb-a/run-2-attempt-1/run-2-memory-peak.txt"
+# Retry both systems for each failed pair. The six completed pairs are skipped.
 [[ -s "$tmp/results/emberkv-h5-ycsb-b/run-3-validate.log" ]]
 H5_RETRY=1 "$runner" run --out "$tmp/results" --work-dir "$work" --mem-limit 1G --headroom-mib 128 \
     --ember-format "$bin/ember-format" --ember-bench "$bin/ember-bench" \
     --rocksdb-driver "$bin/rocks-driver" --rocksdb-malloc "$H5_TEST_ALLOCATOR" >"$tmp/retry" 2>&1
-[[ $(grep -c '^already complete$' "$tmp/retry") == 15 ]]
-[[ $(grep -c '^scope ' "$H5_TEST_LOG") == 21 ]]
+[[ $(grep -c 'pair already complete$' "$tmp/retry") == 6 ]]
+[[ $(grep -c '^scope ' "$H5_TEST_LOG") == 24 ]]
 [[ $(grep -l '"status": "ok"' "$tmp/results"/*/summary.json | wc -l) == 6 ]]
 oom_dir="$tmp/results/rocksdb-h5-ycsb-c/run-2-attempt-1"
 grep -qx 'FAILED (OOM kill)' "$oom_dir/run-2-status.txt"
 grep -qx 'oom_kill 1' "$oom_dir/run-2-memory-events.txt"
 grep -qx 'memory_peak_bytes=1024' "$oom_dir/run-2-memory-peak.txt"
+python3 -I - "$tmp/results" <<'PYTHON'
+import csv
+import json
+from pathlib import Path
+import sys
+
+out = Path(sys.argv[1])
+with (out / "run-order.tsv").open() as trace:
+    rows = list(csv.DictReader(trace, delimiter="\t"))
+assert [r["attempt"] for r in rows] == ["1"] * 18 + ["2"] * 6
+assert [(r["workload"], r["run"], r["system"]) for r in rows[18:]] == [
+    ("A", "2", "rocksdb"), ("A", "2", "emberkv"),
+    ("C", "2", "rocksdb"), ("C", "2", "emberkv"),
+    ("B", "3", "rocksdb"), ("B", "3", "emberkv"),
+]
+artifacts = out / "emberkv-h5-ycsb-b/run-3-attempt-1"
+assert "AssertionError" in (artifacts / "run-3-validate.log").read_text()
+for suffix in ("format.log", "load.log", "measure.log", "env.json", "emberkv-report.txt", "status.txt"):
+    assert (artifacts / f"run-3-{suffix}").is_file()
+peer = out / "rocksdb-h5-ycsb-b/run-3-attempt-1"
+assert (peer / "run-3-status.txt").read_text() == "OK\n"
+assert (peer / "run-3-h5-config.json").is_file()
+assert (out / "rocksdb-h5-ycsb-b/run-3-h5-config.json").resolve().parent.name == "run-3-attempt-2"
+summary = json.loads((out / "rocksdb-h5-ycsb-c/summary.json").read_text())
+assert summary["attempt_counts"] == [1, 2, 1] and summary["attempts"] == 4
+assert summary["prior_failures"] == [dict(run=2, attempt=1, status="FAILED (OOM kill)")]
+missing = json.loads((out / "emberkv-h5-ycsb-a/summary.json").read_text())
+assert missing["prior_failures"] == [dict(run=2, attempt=1, status="FAILED (missing attempt evidence)")]
+PYTHON
+"$repo/scripts/report.sh" build "$tmp/results" >"$tmp/report.md"
+grep -q '4 attempts (1, 2, 1 per run), 1 earlier failure' "$tmp/report.md"
+grep -q 'run 2 attempt 1: FAILED (OOM kill)' "$tmp/report.md"
+grep -q 'Earlier paired attempts failed' "$tmp/report.md"
 # Block-size sensitivity flag accepts 8192 and 16384 and rejects other sizes.
 for bs in 8192 16384; do
     plan_bs="$("$runner" plan --out "$tmp/plan-bs" --work-dir "$tmp/work-bs" --block-size "$bs")"
@@ -249,16 +297,12 @@ if "$runner" plan --out "$tmp/plan-bs" --work-dir "$tmp/work-bs" --block-size 20
     echo "expected invalid --block-size 2048 to fail" >&2
     exit 1
 fi
-# Explicit --warmup-max-seconds applies identically to both stores; below 3*window fails.
-plan_wm="$("$runner" plan --out "$tmp/plan-wm" --work-dir "$tmp/work-wm" --warmup-min-seconds 65 --warmup-max-seconds 300)"
-[[ $(grep -c -- '--warmup-max-seconds 300' <<<"$plan_wm") == 18 ]]
-[[ $(grep -c -- '--warmup-min-seconds 65' <<<"$plan_wm") == 18 ]]
-if "$runner" plan --out "$tmp/plan-wm" --work-dir "$tmp/work-wm" --warmup-seconds 5 --warmup-max-seconds 10 >/dev/null 2>&1; then
-    echo "expected --warmup-max-seconds below 3*warmup-seconds to fail" >&2
-    exit 1
-fi
-if "$runner" plan --warmup-seconds 5 --warmup-min-seconds 19 --warmup-max-seconds 19 >/dev/null 2>&1; then
-    echo "expected --warmup-min-seconds to require a whole window within the cap" >&2
+# Overrides use the same fixed duration for both drivers.
+plan_wm="$("$runner" plan --warmup-seconds 65 --seconds 125)"
+[[ $(grep -c -- '--fixed-warmup-seconds 65' <<<"$plan_wm") == 18 ]]
+[[ $(grep -c -- '--seconds 125' <<<"$plan_wm") == 18 ]]
+if "$runner" plan --warmup-seconds 0 >/dev/null 2>&1; then
+    echo "expected zero warm-up to fail" >&2
     exit 1
 fi
 
