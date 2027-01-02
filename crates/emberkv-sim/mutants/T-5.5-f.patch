@@ -2,10 +2,9 @@
 # seeds: 1000
 # expect: INV-8
 diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
-index 7fdea60..cf9cdbb 100644
 --- a/crates/emberkv-core/src/ram.rs
 +++ b/crates/emberkv-core/src/ram.rs
-@@ -929,8 +929,13 @@ impl Shard {
+@@ -1325,8 +1325,13 @@
              return false;
          };
          let total_len = encoded_len(key.len(), value.len(), rec.home.is_some());
@@ -19,5 +18,5 @@ index 7fdea60..cf9cdbb 100644
 +            self.index.replace(probe, addr, new, span);
 +        }
          self.index.set_freq(probe, new, freq);
-         if self.cfg.ram_only {
-             self.debit_ram_bytes(addr);
+         self.debit_ram_record(addr, rec.class);
+         self.credit_ram_record(new, rec.class);

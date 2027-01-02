@@ -470,7 +470,12 @@ fn cache_ssd_is_not_the_default_scenario_any_more() {
 // refusal must come at the reserve and not before.
 #[test]
 fn every_element_of_cache_ssd_happens() {
-    let sc = cache_ssd();
+    let mut sc = cache_ssd();
+    // Keep the live set under RAM pressure and probe records far enough back
+    // in the write history to observe SSD hits after fit-mode reclamation.
+    sc.keys_min = 5000;
+    sc.keys_per_class = 6000;
+    sc.hot.as_mut().expect("hot workload").recent = 4500;
     let ram = u64::from(sc.shard_config().expect("shard").ram_segs) * u64::from(SEG_SIZE);
     let results = measure_many(&sc, 0..SEEDS, THREADS);
     assert_eq!(results.len() as u64, SEEDS);

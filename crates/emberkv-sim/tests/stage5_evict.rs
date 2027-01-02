@@ -43,12 +43,16 @@ fn cfg() -> ShardConfig {
 }
 
 fn new_disk(ssd_segs: u32) -> SimDisk {
+    new_disk_with_buckets(ssd_segs, cfg().nbuckets)
+}
+
+fn new_disk_with_buckets(ssd_segs: u32, nbuckets: u32) -> SimDisk {
     let mut disk = SimDisk::new(SEG_BASE + u64::from(ssd_segs) * u64::from(SEG_SIZE));
     let store = FormatConfig {
         shard_id: 0,
         nshards: 1,
         ssd_segs,
-        nbuckets: 256,
+        nbuckets,
     };
     let now = Time {
         mono_ns: 0,
@@ -309,4 +313,83 @@ fn get_is(h: &mut H, key: &str, i: u32) -> bool {
 /// True once a segment is being read to be evicted.
 fn evicting(h: &H) -> bool {
     h.machine.stats().ssd_reads_bg > 0
+}
+
+fn overwrite_fitting_cache(ram_only: bool, zipf: bool) {
+    const KEYS: usize = 4096;
+    const WRITES: u32 = 100_000;
+    let mut config = cfg();
+    config.ram_only = ram_only;
+    config.nbuckets = 1024;
+    let disk = if ram_only {
+        SimDisk::new(0)
+    } else {
+        new_disk_with_buckets(64, config.nbuckets)
+    };
+    let clock = Clock {
+        mono_ns: 0,
+        wall_s: START_S,
+    };
+    let mut h = Harness::new(disk, clock, |now, out| Shard::open(config, now, out));
+    h.run_until_idle();
+    assert_eq!(h.machine.phase(), Phase::Ready);
+
+    let keys: Vec<_> = (0..KEYS).map(|i| format!("cache-{i:04}")).collect();
+    let mut expected = vec![0u32; KEYS];
+    let mut value = [0; 1024];
+    for key in &keys {
+        assert_eq!(now(&mut h, put(Class::Cache, key, &value, 0)), Response::Ok);
+    }
+    let mut weight = 0.0;
+    let ranks: Vec<_> = (1..=KEYS)
+        .map(|rank| {
+            weight += (rank as f64).powf(-0.99);
+            weight
+        })
+        .collect();
+    let mut rng = Rng::new(916);
+    for version in 1..=WRITES {
+        let key = if zipf {
+            let uniform = (rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+            ranks.partition_point(|&end| end <= uniform * weight)
+        } else {
+            rng.below(KEYS as u64) as usize
+        };
+        value[..4].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(
+            now(&mut h, put(Class::Cache, &keys[key], &value, 0)),
+            Response::Ok,
+            "PUT {version}, key {key}"
+        );
+        expected[key] = version;
+    }
+
+    let segs = h.machine.segtab();
+    assert!(segs
+        .ram_ids_in_use()
+        .into_iter()
+        .any(|seg| { segs.meta(seg).expect("RAM segment").seg_seq > u64::from(RAM_SEGS_MIN_SSD) }));
+    check(&h);
+    for (key, version) in keys.iter().zip(expected) {
+        value[..4].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(
+            now(&mut h, get(Class::Cache, key)),
+            Response::Value(value.to_vec()),
+            "ram_only={ram_only}, zipf={zipf}, key={key}"
+        );
+    }
+}
+
+#[test]
+fn fitting_cache_survives_uniform_overwrites() {
+    for ram_only in [true, false] {
+        overwrite_fitting_cache(ram_only, false);
+    }
+}
+
+#[test]
+fn fitting_cache_survives_zipf_overwrites() {
+    for ram_only in [true, false] {
+        overwrite_fitting_cache(ram_only, true);
+    }
 }

@@ -2,10 +2,9 @@
 # seeds: 1000
 # expect: INV-7, INV-3, INV-6
 diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
-index 7fdea60..67aae1e 100644
 --- a/crates/emberkv-core/src/ram.rs
 +++ b/crates/emberkv-core/src/ram.rs
-@@ -840,12 +840,7 @@ impl Shard {
+@@ -1215,12 +1215,8 @@
              {
                  return true;
              }
@@ -16,6 +15,7 @@ index 7fdea60..67aae1e 100644
 -                    .replace(probe, addr, home, span_of(home.offset(), original_len));
 -                self.index.set_freq(probe, home, 0);
 +            if home.is_some() {
++                // Planted bug: release the hot copy without repointing its slot.
+                 self.debit_ram_record(addr, Class::Durable);
                  self.lower_live(addr.seg());
                  return true;
-             }

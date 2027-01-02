@@ -157,8 +157,7 @@ pub struct SegMeta {
     pub rec_total: u32,
     /// Estimate of the records still pointed to by a slot.
     pub rec_live: u32,
-    /// Bytes of the records slots point at. Kept for the RAM segments of a
-    /// RAM-only shard (D-43), 0 elsewhere.
+    /// Bytes of the records slots point at in RAM_NEW and RAM_HOT (D-44).
     pub live_bytes: u32,
     /// Latest expiry of the records; 0 if some record never expires (and while
     /// the segment holds no record).
@@ -1297,6 +1296,12 @@ impl SegTab {
         self.ram_segs.saturating_sub(self.ram_used)
     }
 
+    /// Budgeted SSD segment images occupying RAM.
+    pub(crate) fn ssd_images_in_ram(&self) -> u32 {
+        let ram_segments = self.ram.len() - self.ram_free_idx.len();
+        self.ram_used.saturating_sub(ram_segments as u32)
+    }
+
     /// RAM segments in use, counted as `docs/architecture.md` section 8.1
     /// says: RAM segments allocated and images of SSD segments (not CKPT).
     pub fn ram_used(&self) -> u32 {
@@ -1544,13 +1549,14 @@ mod restore_tests {
 /// A compaction candidate, ordered by live bytes and then by age.
 pub(crate) type RamRank = (u32, u64, SegId);
 
-/// Queue of sealed segment ids, first in, first out. RAM-only shards also
-/// need to take segments out of order. Their queue uses indexed links and
-/// an indexed min-heap, both sized at shard open.
+/// Queue of sealed segment ids, first in, first out. RAM segments also have
+/// an indexed min-heap for fit-mode eviction. A shared insertion order merges
+/// the RAM links with the plain FIFO of D0 images.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Fifo {
-    q: VecDeque<SegId>,
+    q: VecDeque<(u64, SegId)>,
     ram: Option<RamQueue>,
+    next_order: u64,
 }
 
 const NO_HEAP_INDEX: usize = usize::MAX;
@@ -1560,6 +1566,7 @@ struct RamLink {
     prev: Option<SegId>,
     next: Option<SegId>,
     heap_index: usize,
+    order: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1609,7 +1616,7 @@ impl RamQueue {
         }
     }
 
-    fn push(&mut self, rank: RamRank) {
+    fn push(&mut self, rank: RamRank, order: u64) {
         let seg = rank.2;
         let i = Self::index(seg);
         assert_eq!(self.links[i].heap_index, NO_HEAP_INDEX);
@@ -1617,6 +1624,7 @@ impl RamQueue {
             prev: self.tail,
             next: None,
             heap_index: self.heap.len(),
+            order,
         };
         if let Some(tail) = self.tail.replace(seg) {
             self.links[Self::index(tail)].next = Some(seg);
@@ -1665,7 +1673,8 @@ impl Fifo {
                     RamLink {
                         prev: None,
                         next: None,
-                        heap_index: NO_HEAP_INDEX
+                        heap_index: NO_HEAP_INDEX,
+                        order: 0,
                     };
                     ram_segs as usize
                 ],
@@ -1673,18 +1682,19 @@ impl Fifo {
                 tail: None,
                 heap: Vec::with_capacity(ram_segs as usize),
             }),
+            next_order: 0,
         }
     }
 
     pub fn push_back(&mut self, seg: SegId) {
-        // In tests the plain queue can also inject inconsistent entries.
-        debug_assert!(cfg!(test) || self.ram.is_none());
-        self.q.push_back(seg);
+        self.q.push_back((self.next_order, seg));
+        self.next_order += 1;
     }
 
     pub(crate) fn push_ranked(&mut self, rank: RamRank) {
         if let Some(ram) = &mut self.ram {
-            ram.push(rank);
+            ram.push(rank, self.next_order);
+            self.next_order += 1;
         } else {
             self.push_back(rank.2);
         }
@@ -1725,11 +1735,14 @@ impl Fifo {
     pub fn pop_front(&mut self) -> Option<SegId> {
         if let Some(ram) = &mut self.ram {
             if let Some(seg) = ram.head {
-                ram.remove(seg);
-                return Some(seg);
+                let order = ram.links[RamQueue::index(seg)].order;
+                if self.q.front().is_none_or(|&(front, _)| order < front) {
+                    ram.remove(seg);
+                    return Some(seg);
+                }
             }
         }
-        self.q.pop_front()
+        self.q.pop_front().map(|(_, seg)| seg)
     }
 
     pub fn len(&self) -> usize {
@@ -1747,12 +1760,23 @@ impl Fifo {
 
     /// Iterates over the queued ids, oldest first, without allocating.
     pub fn iter(&self) -> impl Iterator<Item = SegId> + '_ {
-        self.ram
+        let mut ranked = self
+            .ram
             .iter()
             .flat_map(|ram| {
                 std::iter::successors(ram.head, |&seg| ram.links[RamQueue::index(seg)].next)
+                    .map(|seg| (ram.links[RamQueue::index(seg)].order, seg))
             })
-            .chain(self.q.iter().copied())
+            .peekable();
+        let mut plain = self.q.iter().copied().peekable();
+        std::iter::from_fn(move || {
+            match (ranked.peek(), plain.peek()) {
+                (Some(a), Some(b)) if a < b => ranked.next(),
+                (Some(_), None) => ranked.next(),
+                _ => plain.next(),
+            }
+            .map(|(_, seg)| seg)
+        })
     }
 
     /// Removes `seg` from the queue, keeping the order of the rest.
@@ -1760,12 +1784,15 @@ impl Fifo {
         if let Some(ram) = &mut self.ram {
             if seg.is_ram_only() {
                 ram.remove(seg);
+                if !cfg!(test) {
+                    return;
+                }
             }
         }
-        if self.q.front() == Some(&seg) && !cfg!(test) {
+        if self.q.front().is_some_and(|&(_, front)| front == seg) && !cfg!(test) {
             self.q.pop_front();
-        } else if self.ram.is_none() || cfg!(test) {
-            self.q.retain(|&s| s != seg);
+        } else {
+            self.q.retain(|&(_, queued)| queued != seg);
         }
     }
 }
@@ -2404,6 +2431,25 @@ mod tests {
         );
         b.as_mut_slice()[100] = 1;
         assert_ne!(SegImage::Mutable(a), SegImage::Mutable(b));
+    }
+
+    #[test]
+    fn ranked_ram_and_d0_share_fifo_order() {
+        let mut queue = Fifo::for_ram(4);
+        queue.push_back(SegId(0));
+        queue.push_ranked((90, 1, ram(0)));
+        queue.push_back(SegId(1));
+        queue.push_ranked((50, 2, ram(1)));
+        assert_eq!(queue.ids(), [SegId(0), ram(0), SegId(1), ram(1)]);
+        assert_eq!(queue.ranked::<1>().next(), Some((50, 2, ram(1))));
+
+        queue.update_rank(ram(0), 10);
+        assert_eq!(queue.ranked::<1>().next(), Some((10, 1, ram(0))));
+        queue.remove(ram(1));
+        assert_eq!(queue.pop_front(), Some(SegId(0)));
+        assert_eq!(queue.pop_front(), Some(ram(0)));
+        assert_eq!(queue.pop_front(), Some(SegId(1)));
+        assert!(queue.is_empty());
     }
 
     // Acceptance 8.

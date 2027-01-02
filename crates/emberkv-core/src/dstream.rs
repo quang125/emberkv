@@ -97,6 +97,9 @@ impl Shard {
             None => {
                 self.close_copy_seg(idx, out);
                 self.note_index_size();
+                if self.ram_available() == 0 {
+                    return None;
+                }
                 let seg = self.segs.alloc_ssd(stream, now)?;
                 self.copies.open[idx] = Some(seg);
                 self.copies.unrecorded.insert(seg);

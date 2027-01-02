@@ -991,23 +991,17 @@ fn check_slots(shard: &Shard, disk: &dyn DiskView, depth: Depth) -> Result<(), S
     check_ram_live_bytes(shard)
 }
 
-/// INV-7 for bytes (D-43): in a RAM-only shard `live_bytes` of each segment is
-/// the sum of the lengths of the records slots point at, and the total of the
-/// shard is the sum over the segments.
+/// INV-7 for bytes (D-43, D-44): sum the lengths of the records slots point
+/// at in RAM_NEW and RAM_HOT, and count the cache slots in those segments.
 fn check_ram_live_bytes(shard: &Shard) -> Result<(), String> {
-    if !shard.cfg.ram_only {
-        if shard.segs.ram_live_bytes() != 0 {
-            return Err(format!(
-                "INV-7: non-RAM-only shard has ram_live_bytes {}",
-                shard.segs.ram_live_bytes()
-            ));
-        }
-        return Ok(());
-    }
     let mut sums: BTreeMap<SegId, u64> = BTreeMap::new();
-    let mut addrs = Vec::new();
-    shard.index.for_each_slot(|_, s| addrs.push(s.addr()));
-    for addr in addrs {
+    let mut cache_slots = 0;
+    shard.index.for_each_slot(|_, slot| {
+        let addr = slot.addr();
+        if !addr.seg().is_ram_only() {
+            return;
+        }
+        cache_slots += u64::from(slot.class() == Class::Cache);
         // The header field alone: a damaged value is the other checks' affair.
         let len = shard
             .segs
@@ -1015,6 +1009,12 @@ fn check_ram_live_bytes(shard: &Shard) -> Result<(), String> {
             .and_then(|m| m.image.as_ref())
             .and_then(|i| record_len(i.bytes().get(addr.offset() as usize..)?));
         *sums.entry(addr.seg()).or_default() += u64::from(len.unwrap_or(0));
+    });
+    if shard.cache_ram_slots != cache_slots {
+        return Err(format!(
+            "INV-7: cache_ram_slots is {}, the index has {cache_slots}",
+            shard.cache_ram_slots
+        ));
     }
     let mut total = 0;
     for seg in shard.segs.ram_ids_in_use() {
@@ -1587,7 +1587,7 @@ mod tests {
         // Once the segment says it holds the record, the slot is fine.
         let len = encoded_len(5, 1, false);
         rig.shard.segs.meta_mut(seg).expect("segment").fill = fill + len;
-        rig.shard.segs.raise_live_bytes(addr);
+        rig.shard.credit_ram_record(addr, Class::Cache);
         assert_eq!(both(&rig), (Ok(()), Ok(())));
         // D-43: a wrong live byte count is reported.
         rig.shard.segs.raise_live_bytes(addr);

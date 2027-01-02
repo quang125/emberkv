@@ -4,7 +4,7 @@
 diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -1004,8 +1004,7 @@
+@@ -1007,8 +1007,7 @@
              if replaced {
                  self.unlink_record(probe, old, None);
              } else {

@@ -29,6 +29,12 @@ The table records no hashes. Look up the commit of a task with `git log --onelin
 | T-7.8 | DONE | review of the whole stage: BLOCK, fixed (D-41); second review: a build error and one finding, fixed, see `reports/review-stage-7-2.md` |
 | T-8.1 to T-8.5 | DONE | written and reviewed ahead of their stage; H7 and D-39 are left |
 
+## Task branches ahead of the open stage
+
+| Task | Status | Notes |
+|---|---|---|
+| T-9.16 | REVIEW | In-memory request paths and fit-mode cache reclamation under D-44, on the requested stage/9 task branch |
+
 ## Open bugs
 
 - BUG-7: durable writes get `ERR_FULL` while the cleaner can reclaim SSD space. See `docs/bugs/BUG-7.md`.
@@ -60,4 +66,4 @@ The agent writes here when the documents are missing something or contradict eac
 | Kind | Next number |
 |---|---|
 | BUG | 8 |
-| D | 43 |
+| D | 45 |

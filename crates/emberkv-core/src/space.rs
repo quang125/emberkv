@@ -150,7 +150,7 @@ impl Shard {
     /// True when the cleaner stalled on lack of RAM while RAM eviction is still
     /// running to free a segment for it.
     fn cleaner_waits_for_ram(&self) -> bool {
-        self.segs.ram_free() == 0
+        self.ram_available() == 0
             && self.segs.ssd_free() > self.segs.reserve_ckpt()
             && self.eviction_pending()
             && self.cleaner.sweep.as_ref().is_some_and(|s| s.stalled)

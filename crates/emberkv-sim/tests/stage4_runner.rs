@@ -87,10 +87,11 @@ fn cold_read_is_not_the_default_scenario_any_more() {
 // digests except for the two 24-segment stores. D-42 triggers reclamation
 // earlier and parks writes at their reserve, changing the actions and the
 // number of PUTs that complete in the fixed step budget.
+// D-44 changes the cache reclamation actions in durable-basic seed 0.
 #[test]
 fn the_older_scenarios_match_their_recorded_digests_and_put_counts() {
     let golden: [(&str, u64, u32, u64, u64); 6] = [
-        ("durable-basic", 0, 0x6754_91d5, 7404, 6868),
+        ("durable-basic", 0, 0x457f_3231, 7404, 6868),
         ("durable-basic", 1, 0xa8ad_d01a, 7862, 7504),
         ("durable-basic", 42, 0xd7fc_059c, 2818, 2661),
         ("cache-ram", 0, 0xe509_c436, 0, 0),

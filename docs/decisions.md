@@ -403,22 +403,34 @@ Consequence: results with a Zipf load that were measured before this change cann
 - **Context:** A RAM-only store of 768 MiB with 100,000 keys of 1 KiB (107 MB of records) under a SET-only Zipf 0.99 load kept 74,447 keys. Overwrites fill the append-only segments with garbage; eviction then takes the head of the new region, which is almost all garbage, and drops its few live records with `freq = 0` (108,040 drops in 3 million PUTs). Redis and Valkey keep every key.
 - **Options:** (A) Decide by the live share of the victim segment alone: it also changes the decisions for data larger than RAM, whose head segments are often mostly garbage. (B) Decide by the live bytes in RAM against the budget. (C) B and copy in FIFO order: cold data at the head of a queue is copied again and again, and the copying per freed segment has no small bound.
 - **Choice:** B with the emptiest queued segment as victim (`architecture.md` section 8.6): live bytes at most `RAM_FIT_PCT` = 85 percent of `ram_segs - RAM_FIT_SPARE_SEGS` segments. One free segment is kept for the copies.
-- **Stores with an SSD:** unchanged. There the drop of a `freq = 0` record is the admission policy of the SSD, and the bytes live in RAM say nothing about how large the data is, because records leave RAM for the SSD.
+- **Stores with an SSD (superseded by D-44):** unchanged. There the drop of a `freq = 0` record is the admission policy of the SSD, and the bytes live in RAM say nothing about how large the data is, because records leave RAM for the SSD.
 - **Data larger than RAM:** the live bytes in RAM are then above the limit and sections 8.3 and 8.4 apply as before. A workload whose overwrites or DELETEs keep the live bytes in RAM below the limit now holds more records where it held garbage.
 - **Cost:** A live-byte count and preallocated FIFO and heap entries per RAM segment, with nothing per key. Each change of a slot of a RAM-only shard reads the length field of the record header. Updating the rank of a queued segment takes logarithmic time. Under overwrites, copying: at most about `p / (1 - p)` bytes per byte freed for `p` = 0.85. Data above the limit but below the budget is still subject to eviction. Records with a TTL that has run out count as live until their segment is walked.
 - **Affects:** `architecture.md` section 8; `formats.md` section 1; `sim.md` section 8.
 
-## D-44: Accelerate CRC32C
+## D-44: Accelerate CRC32C and retain fitting cache data in file-backed RAM
 
 - **Status:** DECIDED for T-9.16
 - **Date:** 2027-01-02
-- **Context:** The 1 KiB cache workload spends time checksumming values.
+- **Context:** The 1 KiB cache workload spends time checksumming values. File-backed
+  cache overwrites also lose keys even when the live records would fit in RAM.
 - **CRC32C:** Keep the slicing-by-16 fallback. The Rust compiler requires an
   unsafe call to the intrinsics even with the CPU feature enabled at build time.
   Keep that call in the existing `emberkv-buf` boundary, behind runtime feature
   detection. This adds a workspace dependency from `emberkv-hash` to
   `emberkv-buf` and imposes no new minimum CPU. All paths use the same
   Castagnoli register, byte order and initial/final XOR.
+- **Reclaim:** Extend D-43 to file-backed cache records. Charge SSD segment
+  images against the same RAM budget and account for durable hot copies when
+  measuring live bytes. Compact cache records with their current frequency.
+  Keep the existing D0 and durable hot-copy eviction rules. If a fitting
+  cache record cannot be copied yet, leave the slot and retry the walk.
+  Re-record the affected fixed simulator digests. Use a cache-SSD coverage
+  workload with enough live data to exercise SSD admission, and retain the
+  exact checks of replies, counters and checkpoint coverage.
 - **Cost:** One cached CPU-feature check per CRC update and two register
-  combinations per interleaved block.
-- **Affects:** `architecture.md` section 3 and INV-13, INV-14.
+  combinations per interleaved block. File-backed shards also maintain the
+  live-byte counts and victim heaps. The copy reserve reduces the RAM
+  available to other streams by one segment during fit-mode reclaim.
+- **Affects:** `architecture.md` sections 3 and 8, and INV-7, INV-9,
+  INV-13, INV-14, INV-15, INV-16, INV-18, INV-23, INV-24.

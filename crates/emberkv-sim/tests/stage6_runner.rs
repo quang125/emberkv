@@ -828,28 +828,32 @@ fn no_older_scenario_has_ckpt_modes() {
 /// D-43 changes seeds 0
 /// and 2 of `cache-ram`, a RAM-only store. Reclaiming the partial RAM_HOT
 /// destination under pressure changes seed 0 again when it outgrows the limit.
-const GOLDEN: [(&str, u64, u32); 21] = [
+/// D-44 changes the action streams of file-backed seeds that compact cache records.
+/// Seed 11 of `cache-ssd` covers the reserve-triggered checkpoint that seed 2
+/// exercised before fit-mode reclamation.
+const GOLDEN: [(&str, u64, u32); 22] = [
     ("toy", 0, 0xdbab_b10c),
     ("toy", 1, 0x928d_8397),
     ("toy", 2, 0xad3f_9053),
     ("cache-ram", 0, 0xe509_c436),
     ("cache-ram", 1, 0xa060_cbc6),
     ("cache-ram", 2, 0x4b7e_9cd1),
-    ("durable-basic", 0, 0x6754_91d5),
+    ("durable-basic", 0, 0x457f_3231),
     ("durable-basic", 1, 0xa8ad_d01a),
     ("durable-basic", 2, 0x2c8a_fab9),
-    ("cold-read", 0, 0x7ff1_5b47),
-    ("cold-read", 1, 0x8367_0439),
-    ("cold-read", 2, 0xb077_73df),
-    ("burst", 0, 0x0e89_2f39),
-    ("burst", 1, 0x6cd4_b75a),
-    ("burst", 2, 0x7803_9d76),
-    ("burst-fast", 0, 0x61fe_feed),
-    ("burst-fast", 1, 0x3162_a82b),
-    ("burst-fast", 2, 0x80f9_ad42),
-    ("cache-ssd", 0, 0x0815_3b58),
-    ("cache-ssd", 1, 0xfdff_a0e5),
-    ("cache-ssd", 2, 0xb4cc_e122),
+    ("cold-read", 0, 0x65cf_fd8f),
+    ("cold-read", 1, 0x9860_da8f),
+    ("cold-read", 2, 0x1929_02fc),
+    ("burst", 0, 0x39d5_818c),
+    ("burst", 1, 0xd99d_94f1),
+    ("burst", 2, 0xa290_cd64),
+    ("burst-fast", 0, 0x4ec2_3737),
+    ("burst-fast", 1, 0xb5aa_7396),
+    ("burst-fast", 2, 0x54cd_4896),
+    ("cache-ssd", 0, 0x6a2d_dda5),
+    ("cache-ssd", 1, 0x2ce1_7cbc),
+    ("cache-ssd", 2, 0x4906_1981),
+    ("cache-ssd", 11, 0xad83_bcc4),
 ];
 
 // The older scenarios retain exact digest and counter checks, including
@@ -886,7 +890,7 @@ fn the_older_scenarios_match_their_recorded_digests_and_checkpoint_counts() {
                 read_slows: st.read_slows,
                 checkpoints: match (name, seed) {
                     ("durable-basic", 1) => 44,
-                    ("cache-ssd", 2) => 1,
+                    ("cache-ssd", 11) => 1,
                     _ => 0,
                 },
                 crash_at,

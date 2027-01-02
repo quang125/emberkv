@@ -538,9 +538,9 @@ impl Shard {
             return false;
         };
         let space_improved = self.segs.ssd_free() > info.ssd_free
-            || self.segs.ram_free() > info.ram_free
+            || self.ram_available() > info.ram_free
             || self.segs.reserve_ckpt() < info.reserve_ckpt
-            || (self.segs.ssd_free() > self.segs.reserve_ckpt() && self.segs.ram_free() > 0);
+            || (self.segs.ssd_free() > self.segs.reserve_ckpt() && self.ram_available() > 0);
         let fewer_live = meta.rec_live < info.rec_live;
         !(space_improved || fewer_live)
     }
@@ -1010,7 +1010,7 @@ impl Shard {
                 seg,
                 StallInfo {
                     ssd_free: self.segs.ssd_free(),
-                    ram_free: self.segs.ram_free(),
+                    ram_free: self.ram_available(),
                     reserve_ckpt: self.segs.reserve_ckpt(),
                     rec_live,
                     index_dropped: self.index.dropped(),

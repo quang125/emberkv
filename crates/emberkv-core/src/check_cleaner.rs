@@ -364,6 +364,7 @@ mod tests {
         let len = rig.shard.segs.read(at).expect("image").expect("valid");
         let len = len.total_len;
         repoint(rig, at, len);
+        rig.shard.credit_ram_record(at, Class::Durable);
     }
 
     #[test]

@@ -1595,18 +1595,20 @@ fn a_put_waits_when_cleaner_stalled_for_ram_and_eviction_is_pending() {
     rig.leave_free(reserve);
     rig.unchecked = true;
 
-    // Overwrite one cache key without tick() so ram_free reaches 0 with
-    // eviction_pending() and without allocating overflow buckets.
+    // Overwrite one cache key without tick() until only the compaction reserve
+    // remains. Claim the reserve explicitly to set up the cleaner RAM stall.
     let big = vec![1u8; VAL_MAX];
-    while rig.shard.segs.ram_free() > 0 {
+    while rig.shard.segs.ram_free() > 1 {
         rig.send(Op::Put {
             class: Class::Cache,
             key: b"ramfill".to_vec(),
             value: big.clone(),
             ttl_s: 0,
         });
-        rig.take_replies();
+        assert_eq!(rig.take_replies().last().map(|r| &r.1), Some(&Response::Ok));
     }
+    assert!(rig.shard.segs.alloc_ram(Stream::RamNew, rig.now).is_some());
+    assert_eq!(rig.shard.segs.ram_free(), 0);
     assert!(rig.shard.eviction_pending());
 
     // Run clean_tick alone so the cleaner stalls on ram_free == 0.

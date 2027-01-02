@@ -36,8 +36,8 @@ Each constant is declared exactly once. Most are in `crates/emberkv-core/src/con
 | `RAM_SEGS_MIN` | 8 | Smallest `ram_segs` of a RAM-only shard |
 | `RAM_SEGS_MIN_SSD` | 32 | Smallest `ram_segs` of a shard with SSD |
 | `RAM_FREE_MIN` | 4 | Number of free RAM segments below which eviction from RAM runs |
-| `RAM_FIT_SPARE_SEGS` | 6 | RAM segments left out of the room for live records of a RAM-only shard (`architecture.md` section 8.6) |
-| `RAM_FIT_PCT` | 85 | A RAM-only shard with live record bytes at most this percentage of that room drops no live record (section 8.6) |
+| `RAM_FIT_SPARE_SEGS` | 6 | RAM segments left out of the fit budget for live records (`architecture.md` section 8.6) |
+| `RAM_FIT_PCT` | 85 | Fit limit as a percentage of the RAM available for live records (section 8.6) |
 | `REPLAY_READS_MAX` | 256 | Maximum number of concurrent verification reads when replaying D0 |
 | `CKPT_PAGES_PER_TICK` | 64 | Maximum number of index pages the checkpoint copies per tick |
 | `CKPT_OVF_SLOTS_MAX` | 8192 | Maximum number of overflow slots in one checkpoint entry of kind 2 |

@@ -2131,9 +2131,26 @@ fn kill_9_200_rounds_lose_no_confirmed_key() {
     );
 }
 
+/// Give the eviction workload room in the index for live data beyond RAM.
+fn format_cache_pressure_store(dir: &TestDir, shards: &str) {
+    let out = run_to_end(&[
+        "format",
+        "--dir",
+        dir.path().to_str().expect("store path"),
+        "--shards",
+        shards,
+        "--shard-gb",
+        RUN_GB,
+        "--max-keys",
+        "6000",
+    ]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+}
+
 #[test]
 fn sigterm_keeps_a_cache_key_read_from_ssd_across_restart() {
-    let dir = run_store_dir("sigterm-warm-cache");
+    let dir = TestDir::new("sigterm-warm-cache");
+    format_cache_pressure_store(&dir, "1");
     let mut server = Server::start(dir.path(), &[]);
     let mut c = server.ready_client();
     let value = vec![7; VAL_MAX];
@@ -2155,10 +2172,11 @@ fn sigterm_keeps_a_cache_key_read_from_ssd_across_restart() {
         stat_counter(&c.stats(0).expect("stats I/O"), name).expect("counter")
     };
     let mut wrote_c = false;
-    for _ in 0..320 {
+    for round in 0..320 {
         let mut batch = c.pipeline();
-        for _ in 0..32 {
-            batch.put(Class::Cache, b"cold filler", &value, 0);
+        for i in 0..32 {
+            let key = format!("cold filler {}", 32 * round + i);
+            batch.put(Class::Cache, key.as_bytes(), &value, 0);
         }
         assert!(batch
             .finish()
@@ -2552,8 +2570,7 @@ fn active_superblock(dir: &Path, shard_id: u16) -> Superblock {
 #[test]
 fn four_shards_sigterm_warm_restart_preserves_durable_and_ssd_cache_keys() {
     let dir = TestDir::new("t84-warm-four");
-    let out = format_run_shards(&dir, "4", &[]);
-    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    format_cache_pressure_store(&dir, "4");
     let ram = store_args(dir.path(), 4 * RAM_SEGS_MIN_SSD)
         .ram_gb
         .to_string();
@@ -2624,7 +2641,7 @@ fn four_shards_sigterm_warm_restart_preserves_durable_and_ssd_cache_keys() {
     for _ in 0..600 {
         let mut pipe = client.pipeline();
         for _ in 0..64 {
-            let k = format!("t84-filler-{:03}", filler_seq % 256);
+            let k = format!("t84-filler-{filler_seq:05}");
             filler_seq += 1;
             pipe.put(Class::Cache, k.as_bytes(), &filler_val, 0);
         }

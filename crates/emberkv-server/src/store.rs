@@ -2039,7 +2039,7 @@ mod tests {
             dir: store_dir.clone(),
             shards: 4,
             shard_gb: 0.0625, // 64 segments per shard
-            max_keys: 1000,
+            max_keys: 6000,
             force: false,
         };
         format_store_with(&fmt_args, &source, NOW).expect("format 4 shards");
@@ -2106,13 +2106,15 @@ mod tests {
             );
             heated.push((key, val));
         }
+        // Distinct filler keys exceed the fit budget and force ordinary
+        // eviction, so the restart exercises cache records on SSD.
         let filler_val = vec![0x5Au8; VAL_MAX];
         let mut filler_seq = 0u32;
         let mut all_wrote_c = false;
         for _ in 0..600 {
             let mut pipe = client.pipeline();
             for _ in 0..64 {
-                let k = format!("filler-{:03}", filler_seq % 256);
+                let k = format!("filler-{filler_seq:05}");
                 filler_seq += 1;
                 pipe.put(Class::Cache, k.as_bytes(), &filler_val, 0);
             }

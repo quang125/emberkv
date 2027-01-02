@@ -928,7 +928,7 @@ impl Shard {
         let mut ram_eviction = None;
         let urgent = if self.has_room(len) {
             None
-        } else if self.cfg.ram_only {
+        } else if self.cfg.ram_only || self.keeps_live() {
             let Some(plan) = self.plan_ram_eviction(now) else {
                 return Response::ErrFull;
             };
@@ -957,6 +957,7 @@ impl Shard {
             return Response::ErrFull;
         }
         let confirmed = confirmed.filter(|_| ram_eviction.is_none() && urgent.is_none());
+        let plan_used = ram_eviction.is_some();
         if let Some(plan) = ram_eviction {
             self.run_ram_eviction(plan, now, out);
         }
@@ -971,8 +972,10 @@ impl Shard {
             }
             if self.urgent_evict_failed.is_none() {
                 self.urgent_evict_failed = Some(format!(
-                    "INV-23: at {} ns, urgent eviction victim {urgent:?}, yet cache PUT was refused with ERR_FULL for lack of RAM",
-                    now.mono_ns
+                    "INV-23: at {} ns, urgent eviction victim {urgent:?}, planned={plan_used}, yet cache PUT was refused with ERR_FULL for lack of RAM (free={}, reserve={})",
+                    now.mono_ns,
+                    self.segs.ram_free(),
+                    self.keeps_live()
                 ));
             }
             return Response::ErrFull;
@@ -1025,9 +1028,7 @@ impl Shard {
         }
         self.index.set_freq(probe, addr, freq);
         self.raise_live(addr.seg());
-        if self.cfg.ram_only {
-            self.segs.raise_live_bytes(addr);
-        }
+        self.credit_ram_record(addr, Class::Cache);
 
         self.stats.put_cache += 1;
         // Lengths are at most KEY_MAX + VAL_MAX, far below u64::MAX.
@@ -1097,7 +1098,13 @@ impl Shard {
         // A successful slot probe can reserve an overflow page. Find a
         // victim read-only first, so a RAM refusal leaves the index alone.
         let len = encoded_len(rec.key.len(), rec.value.len(), false);
-        let victim = if self.d0_needs_segment(len) && self.segs.ram_free() == 0 {
+        let mut ram_eviction = None;
+        let victim = if !self.d0_needs_segment(len) || self.ram_available() > 0 {
+            None
+        } else if self.keeps_live() {
+            ram_eviction = Some(self.plan_ram_eviction(now)?);
+            None
+        } else {
             match self.urgent_victim() {
                 Some(victim) => Some(victim),
                 None => {
@@ -1111,8 +1118,6 @@ impl Shard {
                     return None;
                 }
             }
-        } else {
-            None
         };
         let probe = probe_of(checked.h, Class::Durable);
         // An old record that is cold is not known yet, so it does not count: a
@@ -1122,6 +1127,9 @@ impl Shard {
             && !self.index_has_room(probe)
         {
             return None;
+        }
+        if let Some(plan) = ram_eviction {
+            self.run_ram_eviction(plan, now, out);
         }
         if let Some(victim) = victim {
             self.evict_urgent(victim, now, out);
@@ -1586,7 +1594,7 @@ impl Shard {
 
     fn unlink_record(&mut self, probe: Probe, addr: Addr, home: Option<Addr>) {
         if self.index.remove(probe, addr) {
-            self.debit_record(addr, home);
+            self.debit_record(addr, home, probe.class);
         } else {
             self.note_missing(probe, addr, "a slot to remove");
         }
@@ -1607,7 +1615,7 @@ impl Shard {
         home: Option<Addr>,
     ) {
         if self.index.replace(probe, old, new, span) {
-            self.debit_record(old, home);
+            self.debit_record(old, home, probe.class);
         } else {
             self.note_missing(probe, old, "a slot to replace");
         }
@@ -1628,19 +1636,17 @@ impl Shard {
                 left.insert(addr.offset());
                 return false;
             }
-            removed.push((addr, hot_home(segs, addr)));
+            removed.push((addr, hot_home(segs, addr), slot.class()));
             true
         });
-        for (addr, home) in removed {
-            self.debit_record(addr, home);
+        for (addr, home, class) in removed {
+            self.debit_record(addr, home, class);
         }
         left
     }
 
-    fn debit_record(&mut self, addr: Addr, home: Option<Addr>) {
-        if self.cfg.ram_only {
-            self.debit_ram_bytes(addr);
-        }
+    fn debit_record(&mut self, addr: Addr, home: Option<Addr>, class: Class) {
+        self.debit_ram_record(addr, class);
         self.lower_live(addr.seg());
         if let Some(home) = home {
             self.lower_live(home.seg());
@@ -1743,7 +1749,7 @@ impl Shard {
             });
         // While eviction copies every live record, one free segment is kept
         // for the copies (D-43).
-        fits_open || self.segs.ram_free() > u32::from(self.keeps_live())
+        fits_open || self.ram_available() > 0
     }
 
     /// Appends `spec` to the open `RAM_NEW` segment. When the record does not
@@ -1757,7 +1763,7 @@ impl Shard {
                 return Some(addr);
             }
         }
-        if self.segs.ram_free() <= u32::from(self.keeps_live()) {
+        if self.ram_available() == 0 {
             return None;
         }
         let fresh = self.segs.alloc_ram(Stream::RamNew, now)?;
@@ -4737,7 +4743,7 @@ mod cold_tests {
         while rig.shard.segs.ram_free() > 0 {
             let seg = rig.shard.segs.alloc_ram(Stream::RamNew, rig.now).unwrap();
             rig.shard.segs.seal(seg);
-            rig.shard.new_area.push_back(seg);
+            rig.shard.queue_ram(Area::New, seg);
         }
     }
 

@@ -127,6 +127,8 @@ pub struct Shard {
     pub(crate) stats: Stats,
     /// Scratch buffer for copying a record between segments.
     pub(crate) copy_buf: Vec<u8>,
+    /// Cache slots pointing into RAM_NEW or RAM_HOT.
+    pub(crate) cache_ram_slots: u64,
     /// Set when a PUT (or durable write) is refused with `ERR_FULL` for lack of
     /// RAM right after `urgent_victim` returned a victim (a bug in urgent
     /// eviction). Not in `Stats`; `check_quick` and `check_invariants` report it.
@@ -169,7 +171,7 @@ impl Shard {
             ),
         };
         let area = || {
-            if cfg.ram_only && phase == Phase::Ready {
+            if phase != Phase::Stopped {
                 Fifo::for_ram(cfg.ram_segs)
             } else {
                 Fifo::new()
@@ -215,6 +217,7 @@ impl Shard {
             cleaner: Cleaner::default(),
             stats: Stats::default(),
             copy_buf: Vec::new(),
+            cache_ram_slots: 0,
             urgent_evict_failed: None,
         };
         shard.advance_wall(now);
@@ -1120,11 +1123,7 @@ pub(crate) mod testkit {
                 self.shard.segs.drop_image(seg),
                 "segment {seg:?} keeps its image"
             );
-            let ids = self.shard.new_area.ids();
-            self.shard.new_area = Fifo::new();
-            for other in ids.into_iter().filter(|&s| s != seg) {
-                self.shard.new_area.push_back(other);
-            }
+            self.shard.new_area.remove(seg);
             if !self.unchecked {
                 self.check();
             }

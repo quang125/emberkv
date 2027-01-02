@@ -199,6 +199,7 @@ impl Shard {
         self.index
             .replace(probe, addr, new, span_of(new.offset(), total_len));
         self.index.set_freq(probe, new, 0);
+        self.debit_ram_record(addr, Class::Cache);
         self.lower_live(addr.seg());
         self.raise_live(new.seg());
         self.stats.ram_to_ssd += 1;
@@ -230,6 +231,9 @@ impl Shard {
             Some(addr) => addr,
             None => {
                 self.flush_cache_seg(class, true, out);
+                if self.ram_available() == 0 {
+                    return None;
+                }
                 let seg = self.segs.alloc_ssd(Stream::C(class), now)?;
                 self.cstreams.open[idx] = Some(seg);
                 self.stats.segs_opened += 1;
@@ -1982,6 +1986,8 @@ mod write_tests {
     fn no_buffer_is_closed_early_while_eviction_can_free_a_segment() {
         let mut rig = D0Rig::new();
         admit(&mut rig, &[(b"c1", b"v", TTL_C1)]);
+        // Exercise the ordinary eviction path with a full RAM budget.
+        rig.shard.evict.keep_off = true;
         fill_ram(&mut rig, fill_op);
         assert!(rig.shard.urgent_victim().is_some());
         // Too short a walk to free one, so RAM stays full.
@@ -2004,6 +2010,8 @@ mod write_tests {
         // Read once: the eviction admits it to C1, where it does not fit.
         assert_eq!(now(&mut rig, cput(b"a", &[1; 3_000], TTL_C1)), Response::Ok);
         assert_eq!(now(&mut rig, cget(b"a")), value_of(&[1; 3_000]));
+        // Exercise the ordinary eviction path with a full RAM budget.
+        rig.shard.evict.keep_off = true;
         fill_ram(&mut rig, fill_op);
         for k in 0..5u8 {
             // 7 slots in all, which is one bucket. These records are small.
@@ -2032,6 +2040,8 @@ mod write_tests {
         let c1 = fill_c(&mut rig, 1, encoded_len(1, old.len(), false));
         assert_eq!(now(&mut rig, cput(b"a", &old, TTL_C1)), Response::Ok);
         assert_eq!(now(&mut rig, cget(b"a")), value_of(&old));
+        // Exercise the ordinary eviction path with a full RAM budget.
+        rig.shard.evict.keep_off = true;
         fill_ram(&mut rig, fill_op);
         let new = [2; VAL_MAX];
         assert_eq!(now(&mut rig, cput(b"a", &new, TTL_C1)), Response::Ok);
