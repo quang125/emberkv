@@ -5,7 +5,7 @@ set -eu
 sub="$1"
 shift
 echo "$sub $*" >>"$FAKE_DIR/calls"
-seconds="" out="" class="" record="" keys=0 port="" ops="" key_size=16 value_size=16
+seconds="" out="" class="" record="" keys=0 port="" ops="" key_size=16 value_size=16 get_pct=""
 while (($#)); do
     case "$1" in
     --seconds) seconds="$2" ;;
@@ -14,6 +14,7 @@ while (($#)); do
     --record) record="$2" ;;
     --keys) keys="$2" ;;
     --ops) ops="$2" ;;
+    --get-pct) get_pct="$2" ;;
     --key-size) key_size="$2" ;;
     --value-size) value_size="$2" ;;
     esac
@@ -113,6 +114,11 @@ fill)
     echo "filled=${FAKE_FILLED_KEYS:-$keys}"
     ;;
 mix)
+    # The H8 recovery probe reads a prefilled key without starting a load.
+    if [[ "$class" == durable && "$get_pct" == 100 && "$ops" == 1 ]]; then
+        [[ "$keys" == "$(<"$FAKE_DIR/filled_keys")" ]]
+        exit 0
+    fi
     if [[ -n "${FAKE_QUIET_FAILURE:-}" && -n "$seconds" && -n "$out" && "$class" == durable ]]; then
         if [[ "$FAKE_QUIET_FAILURE" == misses ]]; then
             echo "GET misses: 1" >&2

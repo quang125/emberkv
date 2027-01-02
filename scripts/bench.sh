@@ -79,8 +79,8 @@
 #                          store, fill it with durable 1 KiB values, then H8_ROUNDS times: run a
 #                          50% read / 50% overwrite Zipf 0.99 closed loop with 64 connections,
 #                          kill -9 the server at a random moment, start it again and time it from
-#                          just before its start until STATS (any request) is answered with
-#                          something other than ERR_NOT_READY. Prints one line a round, then
+#                          just before its start through the first successful durable GET
+#                          after STATS reports readiness. Prints one line a round, then
 #                          H8_MEDIAN_S, H8_MAX_S and CKPT_PER_D0 (ssd_bytes_ckpt / ssd_bytes_d0
 #                          over the load phases). Counters the server does not have yet print as
 #                          "absent". Variables: H8_GB (data, default 80, 1 GB = 10^9 bytes),
@@ -1932,6 +1932,8 @@ bench_h4() {
     echo "H4_UNIFORM_TOTAL_WAF=$uni_total"
     echo "H4=$zipf_total"
 }
+
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
 case "${1:-}" in
 h1)
