@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <sys/resource.h>
 #include <thread>
 #include <vector>
 
@@ -811,6 +812,48 @@ U64 delta(U64 before, U64 after, U64 scale = 1) {
     return (after - before) * scale;
 }
 
+struct CpuTime {
+    U64 user_us = 0;
+    U64 sys_us = 0;
+
+    U64 total_us() const { return user_us + sys_us; }
+
+    CpuTime saturating_sub(const CpuTime& earlier) const {
+        return {user_us >= earlier.user_us ? user_us - earlier.user_us : 0,
+                sys_us >= earlier.sys_us ? sys_us - earlier.sys_us : 0};
+    }
+};
+
+CpuTime process_cpu_time() {
+    rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) != 0) {
+        throw std::runtime_error("getrusage(RUSAGE_SELF) failed");
+    }
+    const auto to_us = [](const timeval& tv) -> U64 {
+        if (tv.tv_sec < 0 || tv.tv_usec < 0) {
+            return 0;
+        }
+        return static_cast<U64>(tv.tv_sec) * 1000000ULL + static_cast<U64>(tv.tv_usec);
+    };
+    return {to_us(ru.ru_utime), to_us(ru.ru_stime)};
+}
+
+std::string format_micros_as_s(U64 us) {
+    std::ostringstream out;
+    out << (us / 1000000ULL) << '.' << std::setw(6) << std::setfill('0') << (us % 1000000ULL);
+    return out.str();
+}
+
+std::string format_ops_per_cpu_s(U64 ops, U64 total_us) {
+    if (total_us == 0) {
+        return "na";
+    }
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(0)
+        << (static_cast<double>(ops) / (static_cast<double>(total_us) / 1e6));
+    return out.str();
+}
+
 std::string json_number(double value) {
     std::array<char, 32> buffer{};
     const auto converted = std::to_chars(buffer.data(), buffer.data() + buffer.size(), value);
@@ -917,7 +960,9 @@ void run(Store& store, const Config& cfg) {
     const auto tickers_before = store.tickers();
     const auto stalls_before = store.write_stall_stats();
     const auto sectors_before = sectors_written(cfg.drive_stat);
+    const auto cpu_before = process_cpu_time();
     const auto result = run_window(store, cfg, zipf, cfg.workload.seed, cfg.seconds);
+    const auto cpu_after = process_cpu_time();
     const auto tickers_after = store.tickers();
     const auto stalls_after = store.write_stall_stats();
     const auto sectors_after = sectors_written(cfg.drive_stat);
@@ -926,6 +971,7 @@ void run(Store& store, const Config& cfg) {
     const auto sectors_closed = sectors_written(cfg.drive_stat);
 
     // Calculate all deltas before emitting a successful report.
+    const auto cpu = cpu_after.saturating_sub(cpu_before);
     const auto wal = delta(tickers_before.wal, tickers_after.wal);
     const auto flush = delta(tickers_before.flush, tickers_after.flush);
     const auto compact = delta(tickers_before.compact, tickers_after.compact);
@@ -954,6 +1000,10 @@ void run(Store& store, const Config& cfg) {
               << "hit_rate_durable=" << (result.hits ? "1.0000" : "na") << '\n'
               << "err_full=0\nerr_corrupt=0\n"
               << "latency_over_100s=" << result.hist.over_max << '\n'
+              << "cpu_user_s=" << format_micros_as_s(cpu.user_us) << '\n'
+              << "cpu_sys_s=" << format_micros_as_s(cpu.sys_us) << '\n'
+              << "cpu_s=" << format_micros_as_s(cpu.total_us()) << '\n'
+              << "ops_per_cpu_s=" << format_ops_per_cpu_s(result.hist.count, cpu.total_us()) << '\n'
               << "warmup_elapsed_s=" << warmup.elapsed << '\n'
               << "wal_bytes_written=" << wal << '\n'
               << "flush_bytes_written=" << flush << '\n'

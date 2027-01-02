@@ -123,14 +123,17 @@ unknown` if unverified) and state the VM type and drive type in any report.
 
    Set each `bench-run.sh --out-dir` to
    `/data/out/stage9/raw/<name>`. For emberkv H5, keep the native
-   `run-<i>-emberkv-report.txt` in that directory. For RocksDB H5, have the
+   `run-<i>-emberkv-report.txt` in that directory (recording `shards`,
+   `[per_shard]`, and measured `cpu_user_s`/`cpu_sys_s`/`cpu_s`/`ops_per_cpu_s`).
+   For RocksDB H5, have the
    verified measurement driver emit `run-<i>-h5-config.json` beside each
    result with the effective `workload` (A, B or C), `keys`, `key_size`,
-   `value_size`, `zipf`, `transport` and `durability`. Record the loaded
+   `value_size`, `zipf`, `transport` and `durability`, and print measured
+   `cpu_user_s`, `cpu_sys_s`, `cpu_s`, and `ops_per_cpu_s` to its log. Record the loaded
    key count and the options that the driver checked for that run. H5
    requires `embedded` and `fsync-before-ack`. The runner checks that the
    workload evidence agrees across repetitions before publishing
-   `config.json`.
+   `config.json` (including `shards` for emberkv).
 
    After all configurations for a waiting step succeed, write `done` into
    `/data/out/steps/<step>.status` and run

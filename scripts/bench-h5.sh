@@ -15,6 +15,7 @@ out=
 work_dir=
 mem_limit=8G
 headroom_mib=512
+shards=1
 key_size=16
 value_size=1024
 conns=64
@@ -37,6 +38,7 @@ Usage: scripts/bench-h5.sh [plan|run] --out DIR --work-dir DIR [options]
   plan (default) prints shell-quoted commands. run needs an existing SSD directory.
   --mem-limit 8G                 Shared cgroup MemoryMax (bytes or K, M, G, T)
   --headroom-mib 512             Reserve per engine outside configured RAM
+  --shards 1                     Number of emberkv shards (1..=1000)
   --key-size 16 --value-size 1024
   --conns 64 --seconds 120 --seed 982441418477
   --warmup-seconds 300           Fixed warm-up duration
@@ -66,6 +68,7 @@ while (($#)); do
         --work-dir) work_dir=$2 ;;
         --mem-limit) mem_limit=$2 ;;
         --headroom-mib) headroom_mib=$2 ;;
+        --shards) shards=$2 ;;
         --key-size) key_size=$2 ;;
         --value-size) value_size=$2 ;;
         --conns) conns=$2 ;;
@@ -90,10 +93,11 @@ while (($#)); do
 done
 
 # Compute dataset size exactly, even when the shared limit is not a whole GiB.
-sizing=$(python3 -I - "$mem_limit" "$headroom_mib" "$key_size" "$value_size" "$conns" "$seed" \
+sizing=$(python3 -I - "$mem_limit" "$headroom_mib" "$shards" "$key_size" "$value_size" "$conns" "$seed" \
     "$seconds" "$warmup_seconds" "$write_buffer_size" \
     "$max_write_buffer_number" "$max_background_jobs" "$max_subcompactions" "$block_size" \
     "$cache_size" "$bloom_bits" "$pipelined" <<'PY'
+from decimal import Decimal
 import math
 import os
 import re
@@ -101,7 +105,7 @@ import sys
 
 mib = 1 << 20
 gib = 1 << 30
-(mem, head, key, value, conns, seed, seconds, warm, wb, wb_num,
+(mem, head, shards_text, key, value, conns, seed, seconds, warm, wb, wb_num,
  jobs, subcomp, block_size, cache, bloom, pipe) = sys.argv[1:]
 
 
@@ -127,17 +131,39 @@ try:
     mem_bytes = int(limit[1]) * 1024 ** (" KMGT".index(limit[2] or " "))
     if mem_bytes > (2**64 - 1) // 10:
         raise ValueError("--mem-limit is too large")
+    shards = integer(shards_text, 1, 1000)
     record = integer(key, 1, 255) + integer(value, 0, 8192)
     keys = 10 * mem_bytes // record
     if len(str(keys - 1)) > int(key):
         raise ValueError("--key-size cannot hold all key IDs")
     headroom = integer(head, 1, mem_bytes // mib) * mib
     budget = mem_bytes - headroom
-    ember_images = budget - 13 * keys
-    if ember_images < 32 * mib:
-        raise ValueError("RAM limit leaves fewer than 32 emberkv record-image segments")
-    # Round up to a GiB so the store stays below 75% live data including headers.
-    shard_gb = (4 * keys * (record + 64) + 3 * gib - 1) // (3 * gib)
+    max_keys_per_shard = (keys + shards - 1) // shards
+    ember_images = budget - 13 * max_keys_per_shard * shards
+    if ember_images // mib // shards < 32:
+        raise ValueError(
+            f"RAM limit leaves fewer than 32 emberkv record-image segments per shard ({shards} shards)"
+        )
+    # Round up to a whole GiB total so the store stays below 75% live data
+    # including headers, then split evenly across shards in 1 MiB segments.
+    total_gb = (4 * keys * (record + 64) + 3 * gib - 1) // (3 * gib)
+    total_segs = total_gb * 1024
+    per_shard_segs = (total_segs + shards - 1) // shards
+    nbuckets = (max_keys_per_shard + 6) // 7
+    if per_shard_segs < 32:
+        raise ValueError(
+            f"store size leaves fewer than 32 SSD segments per shard ({shards} shards)"
+        )
+    if nbuckets > per_shard_segs * 16256:
+        raise ValueError(
+            f"per-shard index ({nbuckets} buckets) exceeds {per_shard_segs} SSD segments"
+        )
+    if per_shard_segs % 1024 == 0:
+        shard_gb = str(per_shard_segs // 1024)
+    else:
+        shard_gb = format(Decimal(per_shard_segs) / Decimal(1024), "f").rstrip("0").rstrip(".")
+    required_free_bytes = shards * (per_shard_segs + 1) * mib + gib
+    required_free_gib = (required_free_bytes + gib - 1) // gib
     available = budget - integer(wb, 1, mem_bytes) * integer(wb_num, 2, 2**31 - 1)
     if available <= 0:
         raise ValueError("RAM budget leaves no RocksDB block cache")
@@ -154,12 +180,14 @@ try:
     real(seconds, 10, 86400)
     real(bloom, 0, 100)
     real(warm, 1e-6, 86400)
-    print(mem_bytes, keys, ember_images / gib, shard_gb, budget, cache, jobs, subcomp, block_size)
+    print(mem_bytes, keys, shards, max_keys_per_shard, ember_images / gib, shard_gb,
+          required_free_bytes, required_free_gib, budget, cache, jobs, subcomp, block_size)
 except ValueError as error:
     sys.exit(f"bench-h5: {error}")
 PY
 ) || exit 2
-read -r mem_bytes keys ember_ram_gb shard_gb rocks_budget cache_size max_background_jobs max_subcompactions block_size <<<"$sizing"
+read -r mem_bytes keys shards max_keys_per_shard ember_ram_gb shard_gb required_free_bytes required_free_gib \
+    rocks_budget cache_size max_background_jobs max_subcompactions block_size <<<"$sizing"
 
 cpu_list="$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status)"
 [[ -n $cpu_list ]] || die "cannot determine CPU affinity"
@@ -199,10 +227,10 @@ commands() {
         --drive-stat "$drive_stat")
     format=()
     if [[ $system == emberkv ]]; then
-        format=("$ember_format" format --dir "$db" --shards 1 --shard-gb "$shard_gb" --max-keys "$keys")
-        load=("$ember_bench" ycsb --embedded --dir "$db" --ram-gb "$ember_ram_gb"
+        format=("$ember_format" format --dir "$db" --shards "$shards" --shard-gb "$shard_gb" --max-keys "$max_keys_per_shard")
+        load=("$ember_bench" ycsb --embedded --dir "$db" --shards "$shards" --ram-gb "$ember_ram_gb"
             "${record_args[@]}" --class durable --workload C --zipf 0 --conns 1 --ops 1 --seed "$seed")
-        measure=("$ember_bench" ycsb --embedded --dir "$db" --ram-gb "$ember_ram_gb"
+        measure=("$ember_bench" ycsb --embedded --dir "$db" --shards "$shards" --ram-gb "$ember_ram_gb"
             --no-prefill --class durable --out "$dir/run-$index-emberkv-report.txt" "${common[@]}")
     else
         load=("${rocks_preload[@]}" "$rocks" load --dir "$db" "${record_args[@]}" "${rocks_args[@]}")
@@ -223,11 +251,11 @@ from pathlib import Path
 import sys
 
 (directory, system, profile, index, keys, key_size, value_size, seconds, conns, seed,
- warm, cpus, nofile, rocks_malloc) = sys.argv[1:]
+ warm, cpus, nofile, rocks_malloc, shards_text) = sys.argv[1:]
 directory = Path(directory)
 base = directory / f"run-{index}"
 log = Path(f"{base}-measure.log")
-keys, key_size, value_size = map(int, (keys, key_size, value_size))
+keys, key_size, value_size, shards = map(int, (keys, key_size, value_size, shards_text))
 config = dict(workload=profile, transport="embedded", durability="fsync-before-ack",
               zipf="0.99", record_bytes=key_size + value_size, data_bytes=keys * (key_size + value_size),
               seconds=format(Decimal(seconds), "f"), conns=conns, seed=seed,
@@ -240,10 +268,17 @@ if system == "emberkv":
         report.read_file(source)
     params = report["params"]
     assert params["command"] == "ycsb" and params["durable_pct"] == "100" and params["dir"]
+    assert int(params["shards"]) == shards, f"expected {shards} shards, got {params['shards']}"
     result = report["result"]
     warm_samples = report["warmup"]
     measure_samples = report["measurement_windows"]
     warm_elapsed = float(report["warmup"]["elapsed_s"])
+    per_shard = report["per_shard"]
+    assert len(per_shard) == 2 * shards, "unexpected [per_shard] entry count"
+    shard_ops = [int(per_shard[f"shard_{s}_ops"]) for s in range(shards)]
+    assert all(count >= 0 for count in shard_ops) and sum(shard_ops) == int(result["ops"]), \
+        "sum of per-shard ops disagrees with total ops"
+    config["shards"] = shards
 else:
     with Path(f"{base}-h5-config.json").open() as source:
         params = json.load(source)
@@ -281,6 +316,14 @@ computed = ops / elapsed
 assert abs(rate - computed) <= Decimal("0.5") + computed / 1000
 assert p99.is_finite() and p99 > 0
 assert math.isfinite(warm_elapsed) and warm_elapsed + 1e-6 >= float(warm), "fixed warm-up ended early"
+cpu_user, cpu_sys, cpu_total = map(Decimal, (result["cpu_user_s"], result["cpu_sys_s"], result["cpu_s"]))
+assert cpu_user.is_finite() and cpu_sys.is_finite() and cpu_total.is_finite()
+assert cpu_user >= 0 and cpu_sys >= 0 and cpu_total > 0, "measured CPU time must be positive"
+assert cpu_user + cpu_sys == cpu_total, "cpu_s disagrees with cpu_user_s + cpu_sys_s"
+ops_per_cpu = Decimal(result["ops_per_cpu_s"])
+computed_cpu_rate = ops / cpu_total
+assert ops_per_cpu.is_finite() and ops_per_cpu > 0
+assert abs(ops_per_cpu - computed_cpu_rate) <= Decimal("0.5") + computed_cpu_rate / 1000
 
 def validate_samples(fields, duration):
     count = math.ceil(Decimal(duration) / config["sample_seconds"])
@@ -469,7 +512,7 @@ attempt() {
     fi
     ((scope_rc == 0)) || return "$scope_rc"
     validate_run "$dir" "$system" "$profile" "$index" "$keys" "$key_size" "$value_size" \
-        "$seconds" "$conns" "$seed" "$warmup_seconds" "$cpu_list" "$nofile" "$rocksdb_malloc" \
+        "$seconds" "$conns" "$seed" "$warmup_seconds" "$cpu_list" "$nofile" "$rocksdb_malloc" "$shards" \
         >"$base-validate.log" 2>&1
 }
 
@@ -507,14 +550,31 @@ publish_attempt() {
 }
 
 summary() {
-    python3 -I - "$out" "$mem_bytes" "$drive" "$nofile" "$rocksdb_malloc" <<'PY'
+    python3 -I - "$out" "$mem_bytes" "$drive" "$nofile" "$rocksdb_malloc" "$shards" <<'PY'
+import configparser
 import json
 from pathlib import Path
 from statistics import median
 import sys
 
-root, cap, drive, nofile, rocks_malloc = sys.argv[1:]
+root, cap, drive, nofile, rocks_malloc, shards = sys.argv[1:]
+shards = int(shards)
 failed = False
+
+def read_cpu_metrics(directory, index):
+    if directory.name.startswith("emberkv-"):
+        report = configparser.ConfigParser(interpolation=None)
+        with (directory / f"run-{index}-emberkv-report.txt").open() as source:
+            report.read_file(source)
+        fields = report["result"]
+    else:
+        fields = {}
+        for line in (directory / f"run-{index}-measure.log").read_text().splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key and " " not in key:
+                fields[key] = value
+    return float(fields["cpu_s"]), int(fields["ops_per_cpu_s"])
+
 for directory in sorted(Path(root).glob("*-h5-ycsb-[abc]")):
     histories = []
     for i in range(1, 4):
@@ -532,6 +592,9 @@ for directory in sorted(Path(root).glob("*-h5-ycsb-[abc]")):
                if status == "OK" else (None, None, None)
                for i, status in enumerate(statuses, 1)]
     windows, rates, writes = zip(*samples)
+    cpu_samples = [read_cpu_metrics(directory, i) if status == "OK" else (None, None)
+                   for i, status in enumerate(statuses, 1)]
+    cpu_secs, ops_per_cpu = zip(*cpu_samples)
 
     def stats(values):
         return dict(runs=values, median=median(values) if ok else None,
@@ -546,7 +609,10 @@ for directory in sorted(Path(root).glob("*-h5-ycsb-[abc]")):
                    prior_failures=prior_failures,
                    preparation="none", cgroup_mode="systemd", mem_limit_bytes=int(cap),
                    nofile=nofile, warmup_mode="fixed", warmup_windows=windows,
-                   ops_per_s=stats(rates), bytes_written=stats(writes))
+                   ops_per_s=stats(rates), bytes_written=stats(writes),
+                   cpu_s=stats(cpu_secs), ops_per_cpu_s=stats(ops_per_cpu))
+    if directory.name.startswith("emberkv-"):
+        content["shards"] = shards
     if directory.name.startswith("rocksdb-"):
         content["rocksdb_malloc"] = rocks_malloc or None
     tmp = directory / ".summary.json.tmp"
@@ -580,8 +646,8 @@ if [[ $mode == run ]]; then
     drive_stat="$disk/stat"
     [[ -r $drive_stat ]] || die "cannot read $drive_stat"
     free="$(df -PB1 -- "$work_dir" | awk 'NR == 2 { print $4 }')"
-    [[ $free =~ ^[0-9]+$ ]] && ((free >= (shard_gb + 1) * 1073741824)) ||
-        die "work filesystem needs at least $((shard_gb + 1)) GiB free"
+    [[ $free =~ ^[0-9]+$ ]] && ((free >= required_free_bytes)) ||
+        die "work filesystem needs at least $required_free_gib GiB free"
     rocks_hash="$(sha256sum <"$rocks")"
     malloc_hash=
     if [[ -n $rocksdb_malloc ]]; then
@@ -592,9 +658,13 @@ if [[ $mode == run ]]; then
     mkdir -p -- "$out"
     exec {lock}>"$out/.h5.lock"
     flock -n "$lock" || die "another H5 campaign is using $out"
-    identity="$(command_line fixed-paired-attempts "${invocation[@]}" "$work_dir" "$drive_stat" "$cpu_list" "$rocks_hash" \
-        "$ember_build" "$mem_bytes" "$keys" "$max_background_jobs" "$max_subcompactions" "$(hostname)" \
-        "$nofile" "$warmup_seconds" "$seconds" "$rocksdb_malloc" "$malloc_hash")"
+    identity_args=(fixed-paired-attempts "${invocation[@]}" "$work_dir" "$drive_stat" "$cpu_list" "$rocks_hash"
+        "$ember_build" "$mem_bytes" "$keys" "$max_background_jobs" "$max_subcompactions" "$(hostname)"
+        "$nofile" "$warmup_seconds" "$seconds" "$rocksdb_malloc" "$malloc_hash")
+    if ((shards != 1)); then
+        identity_args+=("shards=$shards")
+    fi
+    identity="$(command_line "${identity_args[@]}")"
     if [[ -f "$out/.h5-identity" ]]; then
         [[ "$(<"$out/.h5-identity")" == "$identity" ]] || die "H5 campaign inputs changed; use a new --out"
     else
@@ -620,7 +690,8 @@ if [[ $mode == run ]]; then
 else
     out=${out:-./bench-results/h5}
     work_dir=${work_dir:-/mnt/bench-ssd}
-    printf 'H5 plan: %s keys, %s bytes RAM per system, 3 paired runs per workload.\n' "$keys" "$mem_bytes"
+    printf 'H5 plan: %s keys, %s bytes RAM per system, %s emberkv shard(s), 3 paired runs per workload.\n' \
+        "$keys" "$mem_bytes" "$shards"
 fi
 
 pair=0

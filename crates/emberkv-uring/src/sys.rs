@@ -56,6 +56,54 @@ fn clock(id: libc::clockid_t) -> libc::timespec {
     ts
 }
 
+/// User and system CPU time accumulated by all threads of the current process,
+/// in microseconds (`getrusage(RUSAGE_SELF)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CpuTime {
+    pub user_us: u64,
+    pub sys_us: u64,
+}
+
+impl CpuTime {
+    /// Total CPU time (`user_us + sys_us`) in microseconds.
+    pub fn total_us(self) -> u64 {
+        self.user_us.saturating_add(self.sys_us)
+    }
+
+    /// Component-wise saturating difference `self - earlier`.
+    pub fn saturating_sub(self, earlier: CpuTime) -> CpuTime {
+        CpuTime {
+            user_us: self.user_us.saturating_sub(earlier.user_us),
+            sys_us: self.sys_us.saturating_sub(earlier.sys_us),
+        }
+    }
+}
+
+fn timeval_to_us(tv: libc::timeval) -> u64 {
+    if tv.tv_sec < 0 || tv.tv_usec < 0 {
+        return 0;
+    }
+    let secs = u64::try_from(tv.tv_sec).unwrap_or(0);
+    let usec = u64::try_from(tv.tv_usec).unwrap_or(0);
+    secs.saturating_mul(1_000_000).saturating_add(usec)
+}
+
+/// Reads process-wide user and system CPU time from `getrusage(RUSAGE_SELF)`.
+pub fn process_cpu_time() -> io::Result<CpuTime> {
+    // SAFETY: `rusage` is a plain C struct for which all-zero bytes are valid.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `ru` is a live, writable `rusage` filled synchronously by the
+    // kernel; `getrusage` keeps no pointer to it.
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(CpuTime {
+        user_us: timeval_to_us(ru.ru_utime),
+        sys_us: timeval_to_us(ru.ru_stime),
+    })
+}
+
 /// The flag `SIGINT` and `SIGTERM` set.
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -601,5 +649,21 @@ mod tests {
         // Not the wall clock in nanoseconds.
         let wall_ns = u64::from(b.wall_s) * NANOS_PER_SEC;
         assert!(b.mono_ns.abs_diff(wall_ns) > NANOS_PER_SEC);
+    }
+
+    #[test]
+    fn process_cpu_time_is_monotonic_and_advances_under_cpu_work() {
+        let before = process_cpu_time().expect("cpu time before");
+        let mut acc = 0u64;
+        for i in 0..2_000_000u64 {
+            acc = acc.wrapping_mul(6364136223846793005).wrapping_add(i);
+        }
+        std::hint::black_box(acc);
+        let after = process_cpu_time().expect("cpu time after");
+        assert!(after.user_us >= before.user_us);
+        assert!(after.sys_us >= before.sys_us);
+        let delta = after.saturating_sub(before);
+        assert_eq!(delta.total_us(), delta.user_us + delta.sys_us);
+        assert!(delta.total_us() > 0, "expected CPU time to advance");
     }
 }

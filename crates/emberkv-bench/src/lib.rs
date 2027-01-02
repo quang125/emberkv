@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use emberkv_client::{Client, Reply};
 use emberkv_hash::{Class, KEY_MAX, VAL_MAX};
 use emberkv_proto::Status;
+use emberkv_uring::sys::CpuTime;
 
 use emberkv_proto as _;
 
@@ -370,7 +371,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), BenchError> {
 fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Result<(), BenchError> {
     if let Some(path) = &spec.out_path {
         let report = RunReport {
-            params: spec.params(),
+            params: spec.params(r.nshards),
             client_connections: r.client_connections,
             ops: r.ops,
             requests: r.requests,
@@ -386,6 +387,7 @@ fn write_run_output(spec: &RunSpec, r: &MixResult, out: &mut dyn Write) -> Resul
             err_full: r.err_full,
             err_corrupt: r.err_corrupt,
             latency_over_100s: r.over_max,
+            cpu_time: r.cpu_time,
             pacing: r.pacing,
             late_starts: r.late_starts,
             shard_ops: if spec.proto == Proto::Resp {
@@ -645,7 +647,7 @@ impl TargetCfg {
             return usage("--ram-only cannot be used with --dir");
         }
         if dir.is_some() {
-            for f in ["shards", "max-keys", "hash-seed"] {
+            for f in ["max-keys", "hash-seed"] {
                 if flags.text(f).is_some() {
                     return usage(format!(
                         "--{f} cannot be used with --dir: the store keeps it in its superblock"
@@ -653,10 +655,16 @@ impl TargetCfg {
                 }
             }
         }
-        let shards: u16 = flags.optional("shards")?.unwrap_or(1);
-        if shards == 0 {
+        let requested_shards: Option<u16> = flags.optional("shards")?;
+        if requested_shards == Some(0) {
             return usage("--shards must be at least 1");
         }
+        let shards: u16 = requested_shards.unwrap_or(1);
+        let expected_shards = if dir.is_some() {
+            requested_shards
+        } else {
+            None
+        };
         let ram_gb: f64 = flags
             .optional("ram-gb")?
             .unwrap_or(DEFAULT_RAM_GB_PER_SHARD * f64::from(shards));
@@ -681,6 +689,7 @@ impl TargetCfg {
         Ok(TargetCfg::Embedded(EmbeddedCfg {
             ram_gb,
             shards,
+            expected_shards,
             max_keys,
             hash_seed,
             prefill: !flags.flag("no-prefill"),
@@ -1628,7 +1637,7 @@ impl RunSpec {
         })
     }
 
-    fn params(&self) -> Vec<(String, String)> {
+    fn params(&self, actual_nshards: u16) -> Vec<(String, String)> {
         let mut p = vec![("command".into(), self.command.into())];
         if let Some(w) = self.workload {
             p.push(("workload".into(), w.name().into()));
@@ -1647,7 +1656,7 @@ impl RunSpec {
                 if let Some(dir) = &e.dir {
                     p.push(("dir".into(), dir.display().to_string()));
                 }
-                p.push(("shards".into(), e.shards.to_string()));
+                p.push(("shards".into(), actual_nshards.to_string()));
                 p.push(("ram_gb".into(), format!("{}", e.ram_gb)));
                 if e.dir.is_none() {
                     p.push(("max_keys".into(), e.max_keys.to_string()));
@@ -1743,11 +1752,11 @@ impl Session {
 
     /// Shard of the just-completed single keyed operation, avoiding a second
     /// key hash on the TCP Ember path.
-    fn last_shard_for(&self, class: Class, key: &[u8]) -> u16 {
+    fn last_shard_for(&self, _class: Class, _key: &[u8]) -> u16 {
         match self {
             Session::Tcp(c) => c.last_shard(),
             Session::Resp(_) => 0,
-            Session::Embedded(s) => s.shard_for(class, key),
+            Session::Embedded(s) => s.last_shard(),
         }
     }
 
@@ -1818,6 +1827,7 @@ struct WorkerResult {
 /// Throughput, latency percentiles, per-shard throughput, hit/miss counts, and `STATS` snapshots of a run.
 #[derive(Debug, Clone)]
 struct MixResult {
+    nshards: u16,
     client_connections: usize,
     ops: u64,
     requests: u64,
@@ -1834,6 +1844,7 @@ struct MixResult {
     err_corrupt: u64,
     /// Operations above the latency range of the histogram.
     over_max: u64,
+    cpu_time: Option<CpuTime>,
     pacing: Option<&'static str>,
     late_starts: Option<u64>,
     shard_ops: Vec<u64>,
@@ -2446,6 +2457,19 @@ fn execute_run_stoppable(
             None
         };
 
+    let cpu_before = if embedded_store.is_some() && warmed && stats_err.is_none() && !interrupted()
+    {
+        match emberkv_uring::sys::process_cpu_time() {
+            Ok(t) => Some(t),
+            Err(e) => {
+                stats_err = Some(format!("cannot read process CPU time: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let results = if warmed && stats_err.is_none() && !interrupted() {
         let late_target = matches!(spec.mode, Mode::Open { .. }).then_some(&late_starts_counter);
         phase.run(
@@ -2458,6 +2482,18 @@ fn execute_run_stoppable(
         )
     } else {
         Vec::new()
+    };
+    let cpu_time = match cpu_before {
+        Some(before) if stats_err.is_none() && !interrupted() => {
+            match emberkv_uring::sys::process_cpu_time() {
+                Ok(after) => Some(after.saturating_sub(before)),
+                Err(e) => {
+                    stats_err = Some(format!("cannot read process CPU time: {e}"));
+                    None
+                }
+            }
+        }
+        _ => None,
     };
     drop(sessions);
 
@@ -2610,6 +2646,7 @@ fn execute_run_stoppable(
         })
         .collect();
     Ok(MixResult {
+        nshards: nshards as u16,
         client_connections,
         ops,
         requests,
@@ -2629,6 +2666,7 @@ fn execute_run_stoppable(
         err_full,
         err_corrupt,
         over_max: hist.over_max(),
+        cpu_time,
         pacing,
         late_starts: matches!(spec.mode, Mode::Open { .. })
             .then(|| late_starts_counter.load(Ordering::Relaxed)),
@@ -4777,13 +4815,47 @@ mod tests {
             TargetCfg::Embedded(e) => {
                 assert_eq!(e.dir, Some(PathBuf::from("/tmp/store")));
                 assert_eq!(e.ram_gb, DEFAULT_RAM_GB_PER_SHARD);
+                assert_eq!(e.expected_shards, None);
+            }
+            other => panic!("expected Embedded target, got {other:?}"),
+        }
+
+        let with_shards = RunSpec::parse_mix(&args(
+            &[
+                "mix",
+                "--embedded",
+                "--dir",
+                "/tmp/store",
+                "--shards",
+                "4",
+                "--keys",
+                "10",
+                "--get-pct",
+                "50",
+                "--seconds",
+                "0.1",
+                "--conns",
+                "1",
+                "--zipf",
+                "0",
+                "--class",
+                "durable",
+            ][1..],
+        ))
+        .expect("valid embedded --dir --shards");
+        match with_shards.target {
+            TargetCfg::Embedded(e) => {
+                assert_eq!(e.dir, Some(PathBuf::from("/tmp/store")));
+                assert_eq!(e.shards, 4);
+                assert_eq!(e.expected_shards, Some(4));
+                assert_eq!(e.ram_gb, DEFAULT_RAM_GB_PER_SHARD * 4.0);
             }
             other => panic!("expected Embedded target, got {other:?}"),
         }
 
         for extra in [
             &["--ram-only"][..],
-            &["--shards", "2"][..],
+            &["--shards", "0"][..],
             &["--max-keys", "100"][..],
             &["--hash-seed", "42"][..],
             &["--port", "7000"][..],

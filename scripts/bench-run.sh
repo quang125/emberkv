@@ -2045,8 +2045,11 @@ def read_config(index):
         raise ValueError("measured workload, transport, Zipf or durability does not match H5")
     record = integer(params["key_size"], 1, 255) + integer(params["value_size"], 0, 8192)
     keys = integer(params["keys"], 1, 2**64 - 1)
-    return dict(workload=workload, transport=params["transport"], durability=durability,
-                zipf=str(params["zipf"]), record_bytes=record, data_bytes=keys * record)
+    cfg = dict(workload=workload, transport=params["transport"], durability=durability,
+               zipf=str(params["zipf"]), record_bytes=record, data_bytes=keys * record)
+    if name.startswith("emberkv-") and "shards" in params:
+        cfg["shards"] = integer(params["shards"], 1, 1000)
+    return cfg
 
 
 try:

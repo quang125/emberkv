@@ -120,6 +120,7 @@ for workload, speed in zip("ABC", (200, 300, 450)):
                     write(f"{name}/run-{i}-measure.log", f"ops_per_s={rate}\np99_us=12\n")
                 write(f"{name}/emberkv-report-run-{i}.txt",
                       f"[params]\ncommand=ycsb\nworkload={workload}\ntransport=embedded\n"
+                      "shards=1\n"
                       f"keys=102\nkey_size=16\nvalue_size=84\nget_pct={get_pcts[workload]}\n"
                       "durable_pct=100\nttl=none\nwarmup_seconds=5\nallow_misses=false\n"
                       "seconds=60\nmode=closed\nzipf=0.99\n"
@@ -374,6 +375,7 @@ for workload, speed in zip("ABC", (200, 300, 450)):
                 write(f"{name}/run-{i}-measure.log", f"ops_per_s={rate}\np99_us=12\n")
                 write(f"{name}/emberkv-report-run-{i}.txt",
                       f"[params]\ncommand=ycsb\nworkload={workload}\ntransport=embedded\n"
+                      "shards=1\n"
                       f"keys=102\nkey_size=16\nvalue_size=84\nget_pct={get_pcts[workload]}\n"
                       "durable_pct=100\nttl=none\nwarmup_seconds=5\nallow_misses=false\n"
                       "seconds=60\nmode=closed\nzipf=0.99\n"
@@ -1110,9 +1112,9 @@ for path in "$RAW"/*-h5-ycsb-*/summary.json; do
 done
 build
 contains "H5 preparation=none accepted with limitation next to verdict" \
-    "| H5 | >= 3 times | 3 | 3 .. 3 | 3 | 3 | MET | drive not wiped; same mounted file system for both |"
+    "| H5 | >= 3 times | 3 | 3 .. 3 | 3 | 3 | MET | emberkv shards=1; drive not wiped; same mounted file system for both |"
 contains "H5 workload row records mounted-fs limitation" \
-    "| A | 3 | 2 | 2 .. 2 | drive not wiped; same mounted file system for both |"
+    "| A | 3 | 2 | 2 .. 2 | 1 | drive not wiped; same mounted file system for both |"
 "$REPORT" check "$OUT" "$RAW"
 echo "PASS: H5 preparation=none passes report check"
 
@@ -1422,5 +1424,96 @@ if "$REPORT" build "$RAW" >"$OUT" 2>&1; then
     exit 1
 fi
 contains "report refuses a rehearsal env.json without params.txt" "not a result"
+
+# T-9.17: multi-shard H5 and CPU-time reporting (ops per CPU second) in all tables.
+reset_raw
+python3 -I - "$RAW" <<'PY_T917'
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+for workload, ember_rate in zip("abc", (200, 300, 450)):
+    edir = root / f"emberkv-h5-ycsb-{workload}"
+    rdir = root / f"rocksdb-h5-ycsb-{workload}"
+    ecfg = json.loads((edir / "config.json").read_text())
+    ecfg["shards"] = 8
+    (edir / "config.json").write_text(json.dumps(ecfg))
+    esum = json.loads((edir / "summary.json").read_text())
+    esum["shards"] = 8
+    esum["cpu_s"] = {"runs": [12.0, 12.0, 12.0], "median": 12.0, "min": 12.0, "max": 12.0, "range": 0.0}
+    e_cpu_rate = ember_rate * 5
+    esum["ops_per_cpu_s"] = {"runs": [e_cpu_rate] * 3, "median": e_cpu_rate, "min": e_cpu_rate, "max": e_cpu_rate, "range": 0}
+    (edir / "summary.json").write_text(json.dumps(esum))
+    rsum = json.loads((rdir / "summary.json").read_text())
+    rsum["cpu_s"] = {"runs": [30.0, 30.0, 30.0], "median": 30.0, "min": 30.0, "max": 30.0, "range": 0.0}
+    rsum["ops_per_cpu_s"] = {"runs": [200, 200, 200], "median": 200, "min": 200, "max": 200, "range": 0}
+    (rdir / "summary.json").write_text(json.dumps(rsum))
+    for i in range(1, 4):
+        p = edir / f"emberkv-report-run-{i}.txt"
+        txt = p.read_text().replace("shards=1\n", "shards=8\n")
+        ops = ember_rate * 60
+        base, extra = divmod(ops, 8)
+        per_shard = "[per_shard]\n" + "".join(
+            f"shard_{s}_ops={base + (1 if s < extra else 0)}\nshard_{s}_ops_per_s={(base + (1 if s < extra else 0)) // 60}\n"
+            for s in range(8)
+        )
+        txt = txt.replace(
+            "latency_over_100s=0\n",
+            f"latency_over_100s=0\ncpu_user_s=8.000000\ncpu_sys_s=4.000000\ncpu_s=12.000000\nops_per_cpu_s={e_cpu_rate}\n",
+        ).replace("[warmup]\n", per_shard + "[warmup]\n")
+        p.write_text(txt)
+        rp = rdir / f"run-{i}-measure.log"
+        rp.write_text(rp.read_text() + "cpu_user_s=20.000000\ncpu_sys_s=10.000000\ncpu_s=30.000000\nops_per_cpu_s=200\n")
+PY_T917
+build
+contains "T-9.17: H5 hypothesis row shows shard count" "| H5 | >= 3 times | 3 | 3 .. 3 | 3 | 3 | MET | emberkv shards=8 |"
+contains "T-9.17: H5 workload A row shows shard count" "| A | 3 | 2 | 2 .. 2 | 8 | Complete |"
+contains "T-9.17: H5 workload C row shows shard count" "| C | 3 | 4.5 | 4.5 .. 4.5 | 8 | Complete |"
+contains "T-9.17: comparison row shows emberkv shards and ops/CPU-s" \
+    "| emberkv-h5-ycsb-a | 3 | 200 (200 .. 200) | 12 (12 .. 12) | 512 (512 .. 512) | Unavailable | Unavailable | 1024 | 8 | 1000 (1000 .. 1000) |"
+contains "T-9.17: comparison row shows RocksDB na shards and ops/CPU-s" \
+    "| rocksdb-h5-ycsb-a | 3 | 100 (100 .. 100) | 12 (12 .. 12) | 512 (512 .. 512) | Unavailable | Unavailable | 1024 | na | 200 (200 .. 200) |"
+"$REPORT" check "$OUT" "$RAW"
+
+# Mismatched shard count across workloads is rejected.
+sed -i 's/shards=8/shards=4/g; s/"shards": 8/"shards": 4/g' \
+    "$RAW/emberkv-h5-ycsb-a/config.json" "$RAW/emberkv-h5-ycsb-a/summary.json"
+python3 -I - "$RAW/emberkv-h5-ycsb-a" <<'PY_S4'
+from pathlib import Path
+import sys
+d = Path(sys.argv[1])
+for i in range(1, 4):
+    p = d / f"emberkv-report-run-{i}.txt"
+    head, _, tail = p.read_text().partition("[per_shard]\n")
+    _, _, rest = tail.partition("[warmup]\n")
+    per_shard = "[per_shard]\n" + "".join(
+        f"shard_{s}_ops=3000\nshard_{s}_ops_per_s=50\n" for s in range(4)
+    )
+    p.write_text(head.replace("shards=8\n", "shards=4\n") + per_shard + "[warmup]\n" + rest)
+PY_S4
+build
+contains "T-9.17: mismatched shards across workloads rejected" "emberkv shard count differs across workloads"
+
+# Mismatched shard count between config.json and report is rejected.
+reset_raw
+sed -i 's/"transport": "embedded"/"transport": "embedded", "shards": 4/' "$RAW/emberkv-h5-ycsb-a/config.json"
+build
+contains "T-9.17: shard mismatch between config and report rejected" "shard count disagrees across evidence files"
+
+# Invalid CPU time sum is rejected.
+reset_raw
+printf 'cpu_user_s=10.000000\ncpu_sys_s=5.000000\ncpu_s=20.000000\nops_per_cpu_s=300\n' \
+    >>"$RAW/rocksdb-h5-ycsb-a/run-1-measure.log"
+build
+contains "T-9.17: mismatched cpu_user_s + cpu_sys_s != cpu_s rejected" \
+    "cpu_s disagrees with cpu_user_s + cpu_sys_s"
+
+# Missing shards in legacy fixture is surfaced explicitly, never hidden.
+reset_raw
+sed -i '/^shards=1$/d' "$RAW"/emberkv-h5-ycsb-*/emberkv-report-run-*.txt
+build
+contains "T-9.17: missing shards shown as unknown in H5 row" "| H5 | >= 3 times | 3 | 3 .. 3 | 3 | 3 | MET | emberkv shards=unknown |"
+contains "T-9.17: missing shards shown as Unavailable in workload row" "| A | 3 | 2 | 2 .. 2 | Unavailable | Complete |"
 
 echo "REPORT SCRIPT TESTS OK"

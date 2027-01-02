@@ -705,8 +705,9 @@ def read_h6(root, expected, is_vm=False):
 class Comparison:
     result: Result
     metrics: dict = field(default_factory=lambda: {label: [] for label in (
-        "ops_per_s", "p99_us", "bytes_written", "hit_rate_cache", "ram_peak_bytes")})
+        "ops_per_s", "p99_us", "bytes_written", "hit_rate_cache", "ram_peak_bytes", "ops_per_cpu_s")})
     memory: Fraction = None
+    shards: int = None
     config: dict = None
     report_params: dict = None
     reports: list = field(default_factory=list)
@@ -723,9 +724,19 @@ class Comparison:
         missing = [key for key, values in self.metrics.items() if not values]
         detail = ". ".join(result.issues + result.notes) or (
             "Missing " + ", ".join(missing) if missing else "Complete")
-        return (name, result.runs, *(tag_vm(interval(series), is_vm) if not result.issues else "Unavailable"
-                                    for series in self.metrics.values()),
+        if result.issues:
+            shards_cell = "Unavailable"
+        elif name.startswith("emberkv-"):
+            shards_cell = str(self.shards) if self.shards is not None else "Unavailable"
+        else:
+            shards_cell = "na"
+        core_keys = ("ops_per_s", "p99_us", "bytes_written", "hit_rate_cache", "ram_peak_bytes")
+        return (name, result.runs,
+                *(tag_vm(interval(self.metrics[key]), is_vm) if not result.issues else "Unavailable"
+                  for key in core_keys),
                 tag_vm(render_number(self.memory), is_vm) if not result.issues else "Unavailable",
+                shards_cell,
+                tag_vm(interval(self.metrics["ops_per_cpu_s"]), is_vm) if not result.issues else "Unavailable",
                 detail, result.evidence.sources())
 
 
@@ -815,6 +826,29 @@ def validate_completed_work(ops_count, elapsed_s, ops_per_s, label):
             f"{label} ops_per_s disagrees with ops and elapsed_s")
 
 
+CPU_KEYS = ("cpu_user_s", "cpu_sys_s", "cpu_s", "ops_per_cpu_s")
+
+
+def validate_cpu_metrics(fields, done_ops, label):
+    present = [key for key in CPU_KEYS if key in fields]
+    if not present:
+        return None, None
+    require(len(present) == len(CPU_KEYS), f"{label} has partial CPU time fields")
+    cpu_user = metric(fields, "cpu_user_s")
+    cpu_sys = metric(fields, "cpu_sys_s")
+    cpu_total = metric(fields, "cpu_s")
+    require(cpu_user + cpu_sys == cpu_total, f"{label} cpu_s disagrees with cpu_user_s + cpu_sys_s")
+    if fields["ops_per_cpu_s"] == "na":
+        require(cpu_total == 0, f"{label} ops_per_cpu_s is na with positive cpu_s")
+        return cpu_total, None
+    require(cpu_total > 0, f"{label} cpu_s must be positive")
+    ops_per_cpu = metric(fields, "ops_per_cpu_s", True)
+    computed = ratio(done_ops, cpu_total)
+    require(abs(ops_per_cpu - computed) <= Fraction(1, 2) + computed * Fraction(1, 1000),
+            f"{label} ops_per_cpu_s disagrees with ops and cpu_s")
+    return cpu_total, ops_per_cpu
+
+
 def validate_warmup_section(warmup):
     count = int(metric(warmup, "windows", True, True).numerator)
     require(count >= WARMUP_STABLE_WINDOWS, "benchmark report warm-up has too few windows")
@@ -873,6 +907,22 @@ def merge_bench_report(evidence, name, index, normalized, ops, required=False):
             require(normalized[key] == value == "na" or number(normalized[key]) == number(value),
                     f"measure log disagrees with benchmark report {key}")
         normalized[key] = value
+    if any(key in fields for key in CPU_KEYS):
+        validate_cpu_metrics(fields, done_ops, "benchmark report")
+        for key in CPU_KEYS:
+            value = fields[key]
+            if key in normalized:
+                require(normalized[key] == value == "na" or number(normalized[key]) == number(value),
+                        f"measure log disagrees with benchmark report {key}")
+            normalized[key] = value
+    elif any(key in normalized for key in CPU_KEYS):
+        raise Invalid("measure log has CPU time fields absent from benchmark report")
+    if "per_shard" in sections and "shards" in sections["params"]:
+        nshards = int(metric(sections["params"], "shards", True, True))
+        per_shard = sections["per_shard"]
+        require(len(per_shard) == 2 * nshards, "benchmark report per_shard count disagrees with shards")
+        shard_total = sum(int(metric(per_shard, f"shard_{s}_ops", integer=True)) for s in range(nshards))
+        require(shard_total == done_ops, "benchmark report per_shard ops sum disagrees with total ops")
     return sections
 
 
@@ -1075,6 +1125,7 @@ def read_comparison(root, expected, name):
                     "missing or mismatched trace-summary files")
         check_no_extra_run_files(evidence, name, ids)
         warmups = []
+        cpu_secs = []
         report_cfg = None
         for index in ids:
             base = f"{name}/run-{index}"
@@ -1104,7 +1155,7 @@ def read_comparison(root, expected, name):
             normalized = unique((key, value.strip()) for key, _, value in
                                 (line.partition("=") for line in lines)
                                 if key in ("ops", "elapsed_s", "ops_per_s", "p99_us",
-                                           "hit_rate_cache", "ram_peak_bytes"))
+                                           "hit_rate_cache", "ram_peak_bytes", *CPU_KEYS))
             bare_ops = [line.strip() for line in lines
                         if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", line.strip())]
             log_ops = normalized.get("ops_per_s", bare_ops[-1] if bare_ops else "")
@@ -1148,15 +1199,25 @@ def read_comparison(root, expected, name):
             if require_trace_summary:
                 validate_trace_summary(evidence, f"{base}-trace-summary.txt")
                 if "ops" in normalized or "elapsed_s" in normalized:
+                    done_ops = metric(normalized, "ops", True, True)
                     validate_completed_work(
-                        metric(normalized, "ops", True, True),
+                        done_ops,
                         metric(normalized, "elapsed_s", True),
                         ops, "measure log")
+                    cpu_total, _ = validate_cpu_metrics(normalized, done_ops, "measure log")
+                    if cpu_total is not None:
+                        cpu_secs.append(cpu_total)
             elif report_sections is None:
+                done_ops = metric(normalized, "ops", True, True)
                 validate_completed_work(
-                    metric(normalized, "ops", True, True),
+                    done_ops,
                     metric(normalized, "elapsed_s", True),
                     ops, "measure log")
+                cpu_total, _ = validate_cpu_metrics(normalized, done_ops, "measure log")
+                if cpu_total is not None:
+                    cpu_secs.append(cpu_total)
+            elif "cpu_s" in normalized:
+                cpu_secs.append(metric(normalized, "cpu_s"))
             if has_mem_peak:
                 peak = memory_peak_bytes(evidence, f"{base}-memory-peak.txt")
                 if "ram_peak_bytes" in normalized and normalized["ram_peak_bytes"] != "na":
@@ -1166,7 +1227,7 @@ def read_comparison(root, expected, name):
                     normalized["ram_peak_bytes"] = str(peak.numerator)
             comparison.metrics["ops_per_s"].append(ops)
             comparison.metrics["bytes_written"].append(device_bytes)
-            for key in ("p99_us", "hit_rate_cache", "ram_peak_bytes"):
+            for key in ("p99_us", "hit_rate_cache", "ram_peak_bytes", "ops_per_cpu_s"):
                 if key in normalized and normalized[key] != "na":
                     comparison.metrics[key].append(metric(normalized, key, integer=key == "ram_peak_bytes"))
             if name == "emberkv-trace" and has_trace_stats:
@@ -1182,6 +1243,13 @@ def read_comparison(root, expected, name):
         require([number(value) for value in summary["warmup_windows"]] == warmups, "warm-up counts disagree")
         for key in ("ops_per_s", "bytes_written"):
             compare_summary(summary, key, comparison.metrics[key], exact=key == "bytes_written")
+        if "cpu_s" in summary:
+            require(len(cpu_secs) == result.runs, "summary cpu_s disagrees with run logs")
+            compare_summary(summary, "cpu_s", cpu_secs)
+        if "ops_per_cpu_s" in summary:
+            require(len(comparison.metrics["ops_per_cpu_s"]) == result.runs,
+                    "summary ops_per_cpu_s disagrees with run logs")
+            compare_summary(summary, "ops_per_cpu_s", comparison.metrics["ops_per_cpu_s"])
         require(all(value <= 1 for value in comparison.metrics["hit_rate_cache"]), "invalid hit rate")
         for key, values in comparison.metrics.items():
             if len(values) != result.runs:
@@ -1189,6 +1257,24 @@ def read_comparison(root, expected, name):
         if name in H5_NAMES and (root / name / "config.json").exists():
             # The runner's summary does not record the workload or durability.
             comparison.config = evidence.json(f"{name}/config.json")
+        shard_sources = []
+        if comparison.report_params is not None and "shards" in comparison.report_params:
+            shard_sources.append(int(metric(comparison.report_params, "shards", True, True)))
+        if comparison.config is not None and "shards" in comparison.config:
+            shard_sources.append(int(metric(comparison.config, "shards", True, True)))
+        if "shards" in summary:
+            shard_sources.append(int(metric(summary, "shards", True, True)))
+        if name.startswith("emberkv-h5-ycsb-"):
+            for index in ids:
+                cfg_path = f"{name}/run-{index}-h5-config.json"
+                if (root / cfg_path).is_file():
+                    run_cfg = evidence.json(cfg_path)
+                    if "shards" in run_cfg:
+                        shard_sources.append(int(metric(run_cfg, "shards", True, True)))
+        if shard_sources:
+            require(all(1 <= count <= 1000 for count in shard_sources), "invalid shard count")
+            require(len(set(shard_sources)) == 1, "shard count disagrees across evidence files")
+            comparison.shards = shard_sources[0]
     except (Invalid, KeyError, TypeError, ArithmeticError) as error:
         result.issue(name, error)
     return comparison
@@ -1208,6 +1294,7 @@ def read_h5(root, comparisons, is_vm=False):
     campaign_sizes = set()
     campaign_mounts = set()
     campaign_preps = set()
+    campaign_shards = set()
     campaign_timing = []
     for workload in "ABC":
         ember, rocks = (comparisons[f"{system}-h5-ycsb-{workload.lower()}"]
@@ -1346,6 +1433,7 @@ def read_h5(root, comparisons, is_vm=False):
                 w_min = ratio(min(ember_ops), max(rocks_ops))
                 w_max = ratio(max(ember_ops), min(rocks_ops))
                 campaign_sizes.add((ember.memory, live_size))
+                campaign_shards.add(ember.shards)
                 run_counts.add(count)
                 ratios.append((w_ratio, w_min, w_max))
                 workload_ratios[workload] = w_ratio
@@ -1357,9 +1445,10 @@ def read_h5(root, comparisons, is_vm=False):
         else:
             ratio_cell = tag_vm(render_number(w_ratio), is_vm)
             range_cell = tag_vm(f"{render_number(w_min)} .. {render_number(w_max)}", is_vm)
+        shards_cell = str(ember.shards) if ember.shards is not None else "Unavailable"
         note = ("drive not wiped; same mounted file system for both"
                 if not reasons and ember.preparation == "none" else "Complete")
-        rows.append((workload, count, ratio_cell, range_cell,
+        rows.append((workload, count, ratio_cell, range_cell, shards_cell,
                      ". ".join((reasons or [note]) + attempt_notes), sources.sources()))
     result.runs = min(row[1] for row in rows)
     if not result.issues:
@@ -1369,9 +1458,15 @@ def read_h5(root, comparisons, is_vm=False):
             result.issues.append("filesystem or mount options differ across workloads")
         elif len(campaign_preps) != 1:
             result.issues.append("drive preparation differs across workloads")
+        elif len(campaign_shards) != 1:
+            result.issues.append("emberkv shard count differs across workloads")
         elif len(run_counts) != 1:
             result.issues.append("run counts differ across workloads")
         else:
+            ember_shards = campaign_shards.pop()
+            result.notes.append(
+                f"emberkv shards={ember_shards}" if ember_shards is not None else "emberkv shards=unknown"
+            )
             if campaign_preps == {"none"}:
                 result.notes.append("drive not wiped; same mounted file system for both")
             result.comparison = prod(item[0] for item in ratios)
@@ -1476,7 +1571,7 @@ def build(raw, limits):
             losses.append(description)
         elif verdict.startswith("INCONCLUSIVE"):
             reasons.append(f"{key} is {verdict} ({ascii_cell(detail)}).")
-    for workload, _, value, _, _status, _ in workload_rows:
+    for workload, _, value, _, _shards, _status, _ in workload_rows:
         if workload in workload_ratios and workload_ratios[workload] < 1:
             losses.append(f"RocksDB was faster on workload {workload}{vm_suffix}. "
                           f"The emberkv-to-RocksDB ratio of medians was {value}.")
@@ -1491,7 +1586,7 @@ def build(raw, limits):
         ("ID", "Threshold", "Median", "Range (min .. max)", "Runs",
          "Value for verdict", "Verdict", "Reason", "Raw files"), rows)
     workload_table = table(("YCSB workload", "Runs", "Ratio of medians", "Ratio range (min .. max)",
-                            "Reason", "Raw files"), workload_rows)
+                            "emberkv shards", "Reason", "Raw files"), workload_rows)
     latency_table = table(("H6 latency (us)", "Median and range (min .. max)", "Raw files"),
                           [(label, tag_vm(interval(values), is_vm), h6_sources)
                            for label, values in latencies.items()]
@@ -1532,7 +1627,7 @@ def build(raw, limits):
     comparison_table = table(
         ("Configuration", "Runs", "Ops/s median (min .. max)", "p99 us median (min .. max)",
          "Device bytes median (min .. max)", "Cache hit ratio median (min .. max)", "Peak RAM bytes median (min .. max)",
-         "RAM limit bytes", "Reason", "Raw files"),
+         "RAM limit bytes", "Shards", "Ops/CPU-s median (min .. max)", "Reason", "Raw files"),
         [comparison.row(name, is_vm=is_vm) for name, comparison in comparisons.items()])
     commands = Evidence(raw)
     rerun = "Campaign commands are unavailable in the raw directory."
