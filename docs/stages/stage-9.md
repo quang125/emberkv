@@ -122,8 +122,8 @@ What is new in this stage in the repo layout (`architecture.md` section 3): `emb
   and D-43/D-44 in `decisions.md`.
 - **Files touched:** `crates/emberkv-buf/src/{lib,crc_hw}.rs`,
   `crates/emberkv-hash/{Cargo.toml,src/lib.rs}`, cache request and RAM
-  bookkeeping modules in `emberkv-core`, framing and connection code in
-  `emberkv-proto` and `emberkv-uring`, the SSD cache shutdown fixtures in
+  bookkeeping modules in `emberkv-core`, response framing in
+  `emberkv-proto/src/lib.rs`, the SSD cache shutdown fixtures in
   `crates/emberkv-server/{src,tests}/store.rs`, and the affected documentation.
 - **Acceptance:** CRC32C matches the reference for incremental and unaligned
   inputs. RAM GET uses one validated decode. Cache PUT reuses a verified address

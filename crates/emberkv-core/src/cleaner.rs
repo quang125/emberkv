@@ -538,7 +538,7 @@ impl Shard {
             return false;
         };
         let space_improved = self.segs.ssd_free() > info.ssd_free
-            || self.ram_available() > info.ram_free
+            || self.ram_available() > info.ram_available
             || self.segs.reserve_ckpt() < info.reserve_ckpt
             || (self.segs.ssd_free() > self.segs.reserve_ckpt() && self.ram_available() > 0);
         let fewer_live = meta.rec_live < info.rec_live;
@@ -550,7 +550,7 @@ impl Shard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StallInfo {
     ssd_free: u32,
-    ram_free: u32,
+    ram_available: u32,
     reserve_ckpt: u32,
     rec_live: u32,
     index_dropped: u64,
@@ -1010,7 +1010,7 @@ impl Shard {
                 seg,
                 StallInfo {
                     ssd_free: self.segs.ssd_free(),
-                    ram_free: self.ram_available(),
+                    ram_available: self.ram_available(),
                     reserve_ckpt: self.segs.reserve_ckpt(),
                     rec_live,
                     index_dropped: self.index.dropped(),

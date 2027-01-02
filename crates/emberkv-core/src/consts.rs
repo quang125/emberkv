@@ -65,11 +65,12 @@ pub const RAM_SEGS_MIN: u32 = 8;
 pub const RAM_SEGS_MIN_SSD: u32 = 32;
 /// Free RAM segments below which eviction from RAM runs.
 pub const RAM_FREE_MIN: u32 = 4;
-/// RAM segments left out of the room that live records may take in a RAM-only
-/// shard: the free ones eviction keeps and the two open ones (D-43).
+/// RAM segments left out of the fit budget for live records: the free ones
+/// eviction keeps and the two open ones (D-43, D-44).
 pub const RAM_FIT_SPARE_SEGS: u32 = RAM_FREE_MIN + 2;
-/// A RAM-only shard whose live record bytes are at most this percentage of that
-/// room reclaims garbage and drops no live record (D-43).
+/// Fit limit as a percentage of the RAM available for live records: while
+/// within it, eviction compacts live cache records instead of dropping them
+/// (D-43, D-44).
 pub const RAM_FIT_PCT: u32 = 85;
 /// Most concurrent verification reads while replaying D0.
 pub const REPLAY_READS_MAX: usize = 256;

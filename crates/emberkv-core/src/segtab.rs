@@ -749,7 +749,8 @@ impl SegTab {
         }
     }
 
-    /// Bytes of the records slots point at in the RAM segments (D-43).
+    /// Bytes of the records slots point at in RAM_NEW and RAM_HOT segments
+    /// (D-43, D-44).
     pub fn ram_live_bytes(&self) -> u64 {
         self.ram_live_bytes
     }

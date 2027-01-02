@@ -926,25 +926,20 @@ impl Shard {
         if !overwrite && self.cache_overflow_exceeds_reserve(probe) {
             return Response::ErrFull;
         }
-        // Step 1, the space. No room: emergency eviction (section 8.1) frees a
-        // segment, but it changes the shard, so for now only the segment it
-        // would free is found, read only. None: the write is refused.
-        let mut ram_eviction = None;
-        let urgent = if self.has_room(len) {
-            None
-        } else if self.cfg.ram_only || self.keeps_live() {
-            let Some(plan) = self.plan_ram_eviction(now) else {
-                return Response::ErrFull;
-            };
-            ram_eviction = Some(plan);
+        // Step 1, the space. No room: plan urgent eviction read-only before
+        // changing the shard. None: the write is refused.
+        let ram_eviction = if self.has_room(len) {
             None
         } else {
-            match self.urgent_victim() {
-                Some(victim) => Some(victim),
+            match self.plan_ram_eviction(now) {
+                Some(plan) => Some(plan),
                 None => {
-                    if self.has_evictable_segment() && self.urgent_evict_failed.is_none() {
+                    if !self.cfg.ram_only
+                        && self.has_evictable_segment()
+                        && self.urgent_evict_failed.is_none()
+                    {
                         self.urgent_evict_failed = Some(format!(
-                            "INV-23: at {} ns, urgent_victim returned None while an evictable segment existed (cache PUT refused for lack of RAM)",
+                            "INV-23: at {} ns, plan_ram_eviction returned None while an evictable segment existed (cache PUT refused for lack of RAM)",
                             now.mono_ns
                         ));
                     }
@@ -960,15 +955,13 @@ impl Shard {
         if !overwrite && self.index.insert(probe, held, 0, 0).is_err() {
             return Response::ErrFull;
         }
-        let confirmed = confirmed.filter(|_| ram_eviction.is_none() && urgent.is_none());
+        let confirmed = confirmed.filter(|_| ram_eviction.is_none());
         let plan_used = ram_eviction.is_some();
+        let use_reserve = ram_eviction.as_ref().is_some_and(|p| p.use_reserve);
         if let Some(plan) = ram_eviction {
             self.run_ram_eviction(plan, now, out);
         }
-        if let Some(victim) = urgent {
-            self.evict_urgent(victim, now, out);
-        }
-        let Some(addr) = self.append_new(&spec, now) else {
+        let Some(addr) = self.append_new(&spec, now, use_reserve) else {
             // Not reached: there was room, or the eviction freed a segment.
             // The new slot does not stay.
             if !overwrite {
@@ -976,7 +969,7 @@ impl Shard {
             }
             if self.urgent_evict_failed.is_none() {
                 self.urgent_evict_failed = Some(format!(
-                    "INV-23: at {} ns, urgent eviction victim {urgent:?}, planned={plan_used}, yet cache PUT was refused with ERR_FULL for lack of RAM (free={}, reserve={})",
+                    "INV-23: at {} ns, planned={plan_used}, yet cache PUT was refused with ERR_FULL for lack of RAM (free={}, reserve={})",
                     now.mono_ns,
                     self.segs.ram_free(),
                     self.keeps_live()
@@ -1102,23 +1095,19 @@ impl Shard {
             self.stats.full_ssd += 1;
             return None;
         }
-        // A successful slot probe can reserve an overflow page. Find a
-        // victim read-only first, so a RAM refusal leaves the index alone.
+        // A successful slot probe can reserve an overflow page. Plan urgent
+        // eviction read-only first, so a RAM refusal leaves the index alone.
         let len = encoded_len(rec.key.len(), rec.value.len(), false);
-        let mut ram_eviction = None;
-        let victim = if !self.d0_needs_segment(len) || self.ram_available() > 0 {
-            None
-        } else if self.keeps_live() {
-            ram_eviction = Some(self.plan_ram_eviction(now)?);
+        let ram_eviction = if !self.d0_needs_segment(len) || self.ram_available() > 0 {
             None
         } else {
-            match self.urgent_victim() {
-                Some(victim) => Some(victim),
+            match self.plan_ram_eviction(now) {
+                Some(plan) => Some(plan),
                 None => {
                     if self.has_evictable_segment() && self.urgent_evict_failed.is_none() {
                         let kind = if rec.tombstone { "DELETE" } else { "PUT" };
                         self.urgent_evict_failed = Some(format!(
-                            "INV-23: at {} ns, urgent_victim returned None while an evictable segment existed (durable {kind} refused for lack of RAM)",
+                            "INV-23: at {} ns, plan_ram_eviction returned None while an evictable segment existed (durable {kind} refused for lack of RAM)",
                             now.mono_ns
                         ));
                     }
@@ -1135,22 +1124,23 @@ impl Shard {
         {
             return None;
         }
+        let plan_used = ram_eviction.is_some();
+        let use_reserve = ram_eviction.as_ref().is_some_and(|p| p.use_reserve);
         if let Some(plan) = ram_eviction {
             self.run_ram_eviction(plan, now, out);
         }
-        if let Some(victim) = victim {
-            self.evict_urgent(victim, now, out);
-        }
         let lock = self.lock_of(checked);
         self.locks.hold(lock);
-        let Some((lsn, addr)) = self.append_d0(rec, now) else {
+        let Some((lsn, addr)) = self.append_d0(rec, now, use_reserve) else {
             // Not reached: D0 had room, or urgent eviction freed a RAM segment.
             self.locks.release(lock);
             if self.urgent_evict_failed.is_none() {
                 let kind = if rec.tombstone { "DELETE" } else { "PUT" };
                 self.urgent_evict_failed = Some(format!(
-                    "INV-23: at {} ns, urgent eviction victim {victim:?}, yet durable {kind} was refused with ERR_FULL for lack of RAM",
-                    now.mono_ns
+                    "INV-23: at {} ns, planned={plan_used}, yet durable {kind} was refused with ERR_FULL for lack of RAM (free={}, reserve={})",
+                    now.mono_ns,
+                    self.segs.ram_free(),
+                    self.keeps_live()
                 ));
             }
             return None;
@@ -1436,7 +1426,7 @@ impl Shard {
     }
 
     /// True when a D0 record of `len` bytes goes to a new segment.
-    fn d0_needs_segment(&self, len: u32) -> bool {
+    pub(crate) fn d0_needs_segment(&self, len: u32) -> bool {
         let open = self.d0.as_ref().and_then(|d0| d0.open_seg());
         let fill = open.and_then(|seg| self.segs.meta(seg)).map(|m| m.fill);
         !fill
@@ -1446,8 +1436,17 @@ impl Shard {
 
     /// `D0Log::append`, and what the shard keeps of it: the segment it sealed,
     /// if any, and the number of records waiting for a commit.
-    fn append_d0(&mut self, rec: &D0Record, now: Time) -> Option<(Lsn, Addr)> {
+    pub(crate) fn append_d0(
+        &mut self,
+        rec: &D0Record,
+        now: Time,
+        use_reserve: bool,
+    ) -> Option<(Lsn, Addr)> {
         self.note_index_size();
+        let len = encoded_len(rec.key.len(), rec.value.len(), false);
+        if self.d0_needs_segment(len) && !use_reserve && self.ram_available() == 0 {
+            return None;
+        }
         let d0 = self.d0.as_mut()?;
         let before = d0.open_seg();
         let appended = d0.append(&mut self.segs, rec, now)?;
@@ -1743,8 +1742,8 @@ impl Shard {
                         .checked_add(len)
                         .is_some_and(|end| end <= SEG_SIZE)
             });
-        // While eviction copies every live record, one free segment is kept
-        // for the copies (D-43).
+        // While fit-mode compaction is active, one free segment is kept for
+        // copies (D-43, D-44).
         fits_open || self.ram_available() > 0
     }
 
@@ -1753,13 +1752,13 @@ impl Shard {
     /// new area. `None` when no RAM segment is free; the open segment is then
     /// left as it was. `put_cache` runs the emergency eviction (section 8.1)
     /// before it calls this.
-    fn append_new(&mut self, spec: &RecordSpec, now: Time) -> Option<Addr> {
+    fn append_new(&mut self, spec: &RecordSpec, now: Time, use_reserve: bool) -> Option<Addr> {
         if let Some(seg) = self.open_new {
             if let Some(addr) = self.segs.append(seg, spec) {
                 return Some(addr);
             }
         }
-        if self.ram_available() == 0 {
+        if !use_reserve && self.ram_available() == 0 {
             return None;
         }
         let fresh = self.segs.alloc_ram(Stream::RamNew, now)?;

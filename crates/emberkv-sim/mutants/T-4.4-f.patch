@@ -4,9 +4,9 @@
 diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
 --- a/crates/emberkv-core/src/ram.rs
 +++ b/crates/emberkv-core/src/ram.rs
-@@ -708,13 +708,7 @@
+@@ -807,13 +807,7 @@
                  if let Some(cur) = self.evict.cursor.as_mut() {
-                     cur.compact |= compact;
+                     cur.compact = compact;
                  }
 -                if self.walk_cursor(None, now, out) == 0 {
 -                    // Parked because of records left behind, whose locks are
@@ -18,4 +18,4 @@ diff --git a/crates/emberkv-core/src/ram.rs b/crates/emberkv-core/src/ram.rs
 +                self.walk_cursor(None, now, out);
              }
              Urgent::Parked(i) => {
-                 self.evict.parked[i].compact |= compact;
+                 self.evict.parked[i].compact = compact;

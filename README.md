@@ -90,7 +90,7 @@ GitHub Actions runs the same scripts: `.github/workflows/ci.yml` runs `check.sh`
 | `emberkv-server` | Multi-shard server binary (`format` and `run`) |
 | `emberkv-client` | Synchronous Rust client library with `HELLO` discovery, key routing and multi-shard pipelining |
 | `emberkv-bench` | Load generator (`fill`, `stats`, `mix`, `ycsb`, `trace`, plus `--embedded` in-process mode) |
-| `emberkv-proto`, `emberkv-buf`, `emberkv-hash` | Protocol frames, 4096-byte aligned buffers, hand-written XXH64 and CRC32C |
+| `emberkv-proto`, `emberkv-buf`, `emberkv-hash` | Protocol frames, 4096-byte aligned buffers and CPU CRC32C dispatch, hand-written XXH64 and CRC32C |
 
 | Document | Content |
 |---|---|

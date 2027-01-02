@@ -231,7 +231,7 @@ impl Shard {
             Some(addr) => addr,
             None => {
                 self.flush_cache_seg(class, true, out);
-                if self.ram_available() == 0 {
+                if self.evict.urgent_evicting || self.ram_available() == 0 {
                     return None;
                 }
                 let seg = self.segs.alloc_ssd(Stream::C(class), now)?;

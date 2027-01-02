@@ -1024,12 +1024,14 @@ const CACHE_SSD_RAM_SEGS: u32 = 32;
 const CACHE_SSD_SSD_SEGS: u32 = 64;
 /// Segments of the store of the small-SSD seeds of `cache-ssd`.
 const CACHE_SSD_SMALL_SSD_SEGS: u32 = 24;
-/// Fewest keys of a class in `cache-ssd`, collision table included.
-const CACHE_SSD_KEYS_MIN: u32 = 3072;
-/// Most keys of a class in `cache-ssd`, collision table included.
-const CACHE_SSD_KEYS_MAX: u32 = 4096;
+/// Fewest keys of a class in `cache-ssd`, collision table included (raised
+/// under D-44 so the working set exceeds the RAM fit budget and genuinely
+/// exercises SSD cache admission, expiry, eviction and reinsertion).
+const CACHE_SSD_KEYS_MIN: u32 = 5024;
+/// Most keys of a class in `cache-ssd`, collision table included (D-44).
+const CACHE_SSD_KEYS_MAX: u32 = 6024;
 /// Fewest keys of a class in `cache-ssd`'s reading mode, collision table included.
-const CACHE_SSD_HOT_KEYS_MIN: u32 = 3000;
+const CACHE_SSD_HOT_KEYS_MIN: u32 = 5024;
 
 /// Cache streams on the SSD (T-5.5): starting parameters from the contract table in
 /// `docs/stages/stage-5.md`. `ram_segs = 32`, `ssd_segs = 64` (24 in the small-SSD
@@ -1068,7 +1070,7 @@ fn cache_ssd() -> Scenario {
         hot: Some(HotMode {
             seed_pct: 50,
             keys_min: CACHE_SSD_HOT_KEYS_MIN,
-            recent: 3000,
+            recent: 4500,
             recent_pct: 90,
             head_pct: 0,
             head_keys: 0,
@@ -1724,8 +1726,8 @@ mod tests {
         assert_eq!((s.value_min, s.value_max), (6000, 8 * 1024));
         assert_eq!((s.io_lat_min_ns, s.io_lat_max_ns), (10_000, 6_000_000));
         assert_eq!((s.value_small_pct, s.value_small_max), (10, 512));
-        assert_eq!(s.keys_min + COLLIDE_KEYS_PER_CLASS, 3072);
-        assert_eq!(s.keys_per_class + COLLIDE_KEYS_PER_CLASS, 4096);
+        assert_eq!(s.keys_min + COLLIDE_KEYS_PER_CLASS, 5024);
+        assert_eq!(s.keys_per_class + COLLIDE_KEYS_PER_CLASS, 6024);
         assert_eq!(s.ttl_pct, 90);
         assert_eq!((s.ttl_min_s, s.ttl_max_s), (1, 172_800));
         assert!(s.ttl_spread);
@@ -1733,8 +1735,8 @@ mod tests {
         assert_eq!(s.clock_jump_max_s, 3_600);
         let h = s.hot.expect("HotMode");
         assert_eq!(h.seed_pct, 50);
-        assert_eq!(h.keys_min, 3000);
-        assert_eq!((h.recent, h.recent_pct), (3000, 90));
+        assert_eq!(h.keys_min, 5024);
+        assert_eq!((h.recent, h.recent_pct), (4500, 90));
         assert_eq!((h.head_pct, h.head_keys), (0, 0));
         assert_eq!(h.clock_jump, Chance { num: 1, den: 2_000 });
         assert_eq!(h.clock_jump_max_s, 1_800);

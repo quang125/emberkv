@@ -1,8 +1,9 @@
-//! Hand-written XXH64 and CRC32C; Class, KeyHash, key and value limits.
+//! Hand-written XXH64 and CRC32C (with hardware dispatch via `emberkv-buf` and
+//! a slicing-by-16 fallback); Class, KeyHash, key and value limits.
 //!
 //! The key and value limits live here (not in `emberkv-core`) because the core,
-//! the protocol and the client all need them and this crate sits at the bottom
-//! of the dependency graph (`docs/formats.md` section 1).
+//! the protocol and the client all need them and this crate depends only on
+//! `emberkv-buf` (`docs/architecture.md` section 3).
 //!
 //! Hash arithmetic below wraps on purpose (`wrapping_*`): XXH64 and CRC32C are
 //! defined modulo 2^64 and 2^32.

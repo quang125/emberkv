@@ -3,3 +3,13 @@
 130645 all # BUG-5
 151524 all # BUG-5
 103 all # T-9.16 urgent eviction must leave the copy reserve
+3919 all # T-9.16 urgent eviction crossing into fit mode
+6050 all # T-9.16 urgent eviction crossing into fit mode
+8406 all # T-9.16 urgent eviction crossing into fit mode
+10813 all # T-9.16 urgent eviction crossing into fit mode
+11079 all # T-9.16 urgent eviction crossing into fit mode
+14175 all # T-9.16 urgent eviction crossing into fit mode
+16755 all # T-9.16 urgent eviction crossing into fit mode
+17558 all # T-9.16 urgent eviction crossing into fit mode
+18919 all # T-9.16 urgent eviction crossing into fit mode
+19243 all # T-9.16 urgent eviction crossing into fit mode

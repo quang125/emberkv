@@ -57,7 +57,7 @@ Allowed dependencies between crates. An arrow means "uses".
 
 ```
 emberkv-buf    → (nothing)
-emberkv-hash   -> emberkv-buf
+emberkv-hash   → emberkv-buf
 emberkv-core   → emberkv-buf, emberkv-hash
 emberkv-proto  → emberkv-hash
 emberkv-sim    → emberkv-core, emberkv-proto, emberkv-buf, emberkv-hash
@@ -71,7 +71,7 @@ emberkv-bench  → emberkv-client, emberkv-proto, emberkv-hash
 - `emberkv-core` never depends on `emberkv-uring`, `emberkv-sim` or `emberkv-proto`.
 - `[dev-dependencies]`: `emberkv-uring`, `emberkv-server` and `emberkv-bench` may use `emberkv-client` to write integration tests.
 - Tests that need a fake disk or need to run the core through many events go in `crates/emberkv-sim/tests/` (the core does not depend on `emberkv-sim`). Unit tests of pure functions stay in `emberkv-core`.
-- `unsafe` appears only in `emberkv-buf` and `emberkv-uring`. Every `libc` call (signals, core pinning, `fallocate`, clock) is in the module `emberkv_uring::sys` and is wrapped as a safe function. `emberkv-server` has `#![forbid(unsafe_code)]`.
+- `unsafe` appears only in `emberkv-buf` and `emberkv-uring`. Every `libc` call (signals, core pinning, `fallocate`, clock) is in the module `emberkv_uring::sys` and is wrapped as a safe function. `emberkv-hash`, `emberkv-core` and `emberkv-server` forbid `unsafe` (`#![forbid(unsafe_code)]`).
 - For CRC32C, `emberkv-buf` checks CPU support before calling the SSE4.2 or
   AArch64 CRC instructions (D-44). `emberkv-hash` owns the table fallback and
   the public CRC API. The default build retains the baseline CPU requirements.
@@ -79,7 +79,7 @@ emberkv-bench  → emberkv-client, emberkv-proto, emberkv-hash
 
 Shared constants and types live in the bottom crate, because a crate higher up must not pull the core in backwards:
 
-- `emberkv-buf`: `pub const ALIGN: usize = 4096;`. In the core: `pub const BLOCK: u32 = emberkv_buf::ALIGN as u32;`.
+- `emberkv-buf`: `pub const ALIGN: usize = 4096;`, `AlignedBuf`, and `crc32c_hardware_update` (D-44). In the core: `pub const BLOCK: u32 = emberkv_buf::ALIGN as u32;`.
 - `emberkv-hash` contains: `xxh64`, `key_hash`, `crc32c`, `Crc32c`, `Class`, `KeyHash` (with `shard`, `bucket`, `tag`, `hm`, `hs`), and `KEY_MIN`, `KEY_MAX`, `VAL_MAX`. `emberkv-core` re-exports (`pub use`) these in `types` and `consts`. `emberkv-proto` and `emberkv-client` take them from `emberkv-hash`.
 - The protocol constants (`PROTO_VER`, `FRAME_REQ_MIN`, `FRAME_REQ_MAX`, `FRAME_RESP_MIN`) are declared in `emberkv-proto`; the values are in `protocol.md` section 1.
 
@@ -440,8 +440,8 @@ Implemented in: stage 2 (new region, hot region), stage 4 (evicting images of D0
 
 `ram_segs` is the maximum number of RAM segments for record images, taken from the configuration. It is not smaller than `RAM_SEGS_MIN` for a RAM-only shard and `RAM_SEGS_MIN_SSD` for a shard with SSD (section 4.1). It consists of:
 
-- **New region:** a FIFO queue of closed segments. It holds `RAM_NEW` segments and the images of durable D0 segments. Limit: `max(1, ram_segs × NEW_AREA_PCT / 100)` segments (integer division).
-- **Hot region:** a FIFO queue of closed `RAM_HOT` segments. Limit: the remainder.
+- **New region:** a FIFO queue of closed segments, with an indexed min-heap of live bytes over its `RAM_NEW` segments for fit-mode reclamation (section 8.6). It holds `RAM_NEW` segments and the images of durable D0 segments. Limit: `max(1, ram_segs × NEW_AREA_PCT / 100)` segments (integer division).
+- **Hot region:** a FIFO queue of closed `RAM_HOT` segments, with an indexed min-heap of live bytes for fit-mode reclamation (section 8.6). Limit: the remainder.
 - **Open buffers:** one `RAM_NEW`, one `RAM_HOT`, one D0, and, in the later stages, one for each active SSD stream.
 
 How to count (INV-15):
@@ -454,9 +454,9 @@ Eviction follows section 8.6 for fitting cache data in both store modes:
 
 - When the number of free RAM segments falls below `RAM_FREE_MIN`, eviction runs: take the head of the new region's queue if the new region exceeds its limit, otherwise take the head of the hot region's queue. If the queue chosen for eviction is empty, take the other queue.
 - If no destination space can be given in RAM, the record is handled as if it had `freq = 0`: a cache record is admitted to the SSD if it qualifies, otherwise it is dropped; a hot copy has its slot point back to `home`; a cold GET does not create a copy in RAM.
-- The number of free RAM segments is 0 and neither queue has any segment that can be released: close and write early the C stream buffer with the largest `fill` (if equal, the stream with the smaller ID). The `Write` covers `[0, round_up(fill, BLOCK))`; the segment becomes `Sealed` with the `fill` it has, and the image is dropped when `WriteDone` returns, as in section 11.1 step 4.
+- No free RAM segment is available outside the compaction reserve (`ram_available == 0`, section 8.6), no C-stream write is in flight, and no segment can be released by urgent eviction: close and write early the C stream buffer with the largest `fill` (if equal, the stream with the smaller ID). The `Write` covers `[0, round_up(fill, BLOCK))`; the segment becomes `Sealed` with the `fill` it has, and the image is dropped when `WriteDone` returns, as in section 11.1 step 4.
 - In stage 3 (no SSD read path yet), the evictor skips D0 images in the new region's queue.
-- Urgent eviction: when a command cannot be given a RAM segment, the core evicts one whole segment right inside `handle` and then tries once more. If eviction by `tick` is in the middle of a segment, urgent eviction continues with that same segment to the end before considering the next segment in the queue. A segment that still has records whose lock is held is skipped, and urgent eviction tries the next segment in the queue. If no segment can be released, the command gets `ERR_FULL`.
+- Urgent eviction: when a command cannot be given a RAM segment, the core plans and runs a bounded multi-segment urgent eviction (section 8.6) right inside `handle` and then tries once more. If eviction by `tick` is in the middle of a segment, urgent eviction continues with that same segment to the end before considering the next segment in the queue. A segment that still has records whose lock is held is skipped, and urgent eviction tries the next segment in the queue. If no segment can be released, the command gets `ERR_FULL`.
 
 ### 8.2 Read counter
 
@@ -538,19 +538,29 @@ While it fits:
 - Copy each live, unexpired cache record to RAM_HOT and preserve its frequency.
   A copy from the new region counts in `ram_to_hot`. Expired records are
   removed. The choice to compact stays in effect if the walk pauses or parks.
-  In a file-backed shard, a cache record that is blocked by a lock or by the
-  destination's space stays in its segment and is retried. A RAM-only shard
-  follows the D-43 fallback if a copy cannot be placed.
+  A record blocked by a key lock stays in its segment until the lock is
+  released. If no destination space is available for a compaction copy (for
+  example when `ram_free == 0`), the record falls back to the normal policy in
+  sections 8.3 and 8.4 (spill to SSD if eligible, otherwise drop) so walks and
+  ticks always make progress.
 - Keep one free segment available for compaction. Opening a new RAM_NEW, D0,
-  C, D1 or D2 segment, or opening RAM_HOT for a normal promotion, leaves this
-  reserve intact while data fits or a compaction is in progress.
+  C, D1 or D2 segment, or opening RAM_HOT for a non-compaction copy, leaves
+  this reserve intact while data fits or a compaction is in progress.
 
 A tick still visits at most `TICK_BUDGET` records. The urgent allocation path
-plans unblocked walks before changing the index. It considers a bounded prefix
-of each queue and plans at most 16 walks, including space consumed by copies
-and unusable tails of destination segments. If the plan cannot free enough
-room, the PUT can return `ERR_FULL` before changing the shard. Allocation
-rechecks the reserve when opening RAM_NEW.
+plans unblocked walks read-only before changing the index, for both cache PUT
+and durable PUT/DELETE when a new RAM segment is needed. It plans at most 16
+walks, including space consumed by compaction copies and unusable tails of
+destination segments; during urgent eviction replay, non-compaction copies and
+SSD cache spills do not open new RAM segments so the preview equals the
+execution. In a file-backed shard, if fit-mode compaction cannot free enough
+room (for example because too many candidates are locked), urgent planning
+falls back to non-compacting eviction (sections 8.1 to 8.5) so no write returns
+`ERR_FULL` while an evictable segment exists. If the plan cannot free enough
+room, the command (cache PUT, or durable PUT/DELETE when D0 needs a new
+segment) returns `ERR_FULL` before changing the shard. Allocation rechecks the
+reserve when opening RAM_NEW, D0, C, D1, D2, or non-compaction RAM_HOT
+segments.
 
 Outside the fit rule, sections 8.1 to 8.5 apply. The partial RAM_HOT destination
 of a prior compaction can be closed and reclaimed before the queued segments.
@@ -581,7 +591,7 @@ Expiry: the `expire_at` of a PUT is computed from the store time at which the re
 
 A rejected PUT leaves no trace (D-22), so everything that can reject it runs before any state changes.
 
-1. Read only: find the old slot of the key itself among the candidates; on a file-backed store, if the key has no slot yet and inserting it would place a slot in an overflow bucket that raises `N` (section 7.2, computed conservatively with all `ssd_segs` in use) so that free segments would not exceed `RESERVE_CKPT` or counted free segments would not exceed `RESERVE_CACHE`, return `ERR_FULL`; see whether the open `RAM_NEW` segment, or a free RAM segment, has enough room for the record. If not, look for a segment that urgent eviction (section 8.1) would release; if there is none, return `ERR_FULL`.
+1. Read only: find the old slot of the key itself among the candidates; on a file-backed store, if the key has no slot yet and inserting it would place a slot in an overflow bucket that raises `N` (section 7.2, computed conservatively with all `ssd_segs` in use) so that free segments would not exceed `RESERVE_CKPT` or counted free segments would not exceed `RESERVE_CACHE`, return `ERR_FULL`; see whether the open `RAM_NEW` segment has room or a free RAM segment is available outside the compaction reserve (`ram_available > 0`, section 8.6). If not, plan urgent RAM eviction read-only (section 8.6); if no plan suffices, return `ERR_FULL`.
 2. If the key has no slot yet, insert a slot with a placeholder address (an address at which no record starts). `IndexFull`: return `ERR_FULL`.
 3. Run urgent eviction if step 1 needs it. Append the record to the open `RAM_NEW` segment. If it is full, close it, put it in the new region's queue, and open a new segment.
 4. Walk the candidates by the table in 6.2. The old slot of the key itself (if found in RAM) is replaced by the new address. Reuse the address verified in step 1 when no eviction ran, or find the matching slot again after eviction. Every cold cache slot with the same tag is removed. The placeholder slot receives the new address. If urgent eviction has just removed the old slot of the key itself, insert the new slot; that removal has left room in the chain. Set the slot's `freq` according to section 8.2 (0, or 1 on a filter hit).
@@ -591,7 +601,7 @@ No I/O.
 
 ### 9.3 Durable class PUT (stage 3; verification read in stage 4)
 
-1. Check the admission threshold (section 7.2; the command may wait there) and that the index has room if no matching slot is in RAM (D-22). Hold the lock. Append the record to the D0 tail (section 10); an LSN is assigned only when the append succeeds. If it cannot be appended, return `ERR_FULL` and release the lock.
+1. Check the admission threshold (section 7.2; the command may wait there). When D0 needs a new segment and `ram_available == 0`, plan urgent RAM eviction read-only (section 8.6) before checking index room and acquiring the lock; if no plan suffices, return `ERR_FULL`. Check that the index has room if no matching slot is in RAM (D-22). Run the planned RAM eviction if any, hold the lock, and append the record to the D0 tail (section 10); an LSN is assigned only when the append succeeds. If it cannot be appended, return `ERR_FULL` and release the lock.
 2. Verify: walk the durable class candidates. For a candidate in RAM, compare the key immediately. For a cold candidate, emit `Read` for each one. The result is either "old version at address X" or "no old version".
 3. Wait for both: the commit covering the record's LSN, and the verification finished.
 4. Install: if there is an old version, `replace` its slot with the new address; if not, `insert` (if `insert` returns `IndexFull` here, emit `Fatal` with no reply, D-22). The slot's `freq` is 0. The slot of the old version is certain to still point at the verified address (section 6.3). If the old version is a hot copy, the original at its `home` dies with it, and the `rec_live` of the segment holding the original decreases.

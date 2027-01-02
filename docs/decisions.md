@@ -405,7 +405,7 @@ Consequence: results with a Zipf load that were measured before this change cann
 - **Choice:** B with the emptiest queued segment as victim (`architecture.md` section 8.6): live bytes at most `RAM_FIT_PCT` = 85 percent of `ram_segs - RAM_FIT_SPARE_SEGS` segments. One free segment is kept for the copies.
 - **Stores with an SSD (superseded by D-44):** unchanged. There the drop of a `freq = 0` record is the admission policy of the SSD, and the bytes live in RAM say nothing about how large the data is, because records leave RAM for the SSD.
 - **Data larger than RAM:** the live bytes in RAM are then above the limit and sections 8.3 and 8.4 apply as before. A workload whose overwrites or DELETEs keep the live bytes in RAM below the limit now holds more records where it held garbage.
-- **Cost:** A live-byte count and preallocated FIFO and heap entries per RAM segment, with nothing per key. Each change of a slot of a RAM-only shard reads the length field of the record header. Updating the rank of a queued segment takes logarithmic time. Under overwrites, copying: at most about `p / (1 - p)` bytes per byte freed for `p` = 0.85. Data above the limit but below the budget is still subject to eviction. Records with a TTL that has run out count as live until their segment is walked.
+- **Cost:** A live-byte count and preallocated FIFO and heap entries per RAM segment, with nothing per key. Each change of a RAM-segment slot reads the length field of the record header (originally RAM-only shards under D-43; extended to file-backed shards by D-44). Updating the rank of a queued segment takes logarithmic time. Under overwrites, copying: at most about `p / (1 - p)` bytes per byte freed for `p` = 0.85. Data above the limit but below the budget is still subject to eviction. Records with a TTL that has run out count as live until their segment is walked.
 - **Affects:** `architecture.md` section 8; `formats.md` section 1; `sim.md` section 8.
 
 ## D-44: Accelerate CRC32C and retain fitting cache data in file-backed RAM
@@ -414,19 +414,24 @@ Consequence: results with a Zipf load that were measured before this change cann
 - **Date:** 2027-01-02
 - **Context:** The 1 KiB cache workload spends time checksumming values. File-backed
   cache overwrites also lose keys even when the live records would fit in RAM.
-- **CRC32C:** Keep the slicing-by-16 fallback. The Rust compiler requires an
-  unsafe call to the intrinsics even with the CPU feature enabled at build time.
-  Keep that call in the existing `emberkv-buf` boundary, behind runtime feature
-  detection. This adds a workspace dependency from `emberkv-hash` to
-  `emberkv-buf` and imposes no new minimum CPU. All paths use the same
-  Castagnoli register, byte order and initial/final XOR.
+- **CRC32C:** Keep the slicing-by-16 fallback. Runtime CPU dispatch via
+  `#[target_feature]` requires an unsafe call at the dispatch boundary in
+  `emberkv-buf` so the default build keeps its baseline CPU target without
+  requiring `-C target-feature` at build time. This adds a workspace dependency
+  from `emberkv-hash` to `emberkv-buf` and imposes no new minimum CPU. All
+  paths use the same Castagnoli register, byte order and initial/final XOR.
 - **Reclaim:** Extend D-43 to file-backed cache records. Charge SSD segment
   images against the same RAM budget and account for durable hot copies when
   measuring live bytes. Compact cache records with their current frequency.
   Keep the existing D0 and durable hot-copy eviction rules. If a fitting
-  cache record cannot be copied yet, leave the slot and retry the walk.
-  Re-record the affected fixed simulator digests. Use a cache-SSD coverage
-  workload with enough live data to exercise SSD admission, and retain the
+  cache record cannot be copied for lack of destination space, fall back to the
+  normal policy (spill to SSD or drop) so walks and ticks always make progress;
+  if fit-mode urgent planning cannot free enough room in a file-backed shard,
+  fall back to non-compacting eviction so no write returns `ERR_FULL` while an
+  evictable segment exists. Re-record the affected fixed simulator digests.
+  Raise `cache-ssd` itself to 5,024-6,024 keys per class (`hot.recent = 4500`)
+  so its live cache working set exceeds the RAM fit budget and genuinely
+  exercises SSD admission, expiry, eviction and reinsertion, retaining the
   exact checks of replies, counters and checkpoint coverage.
 - **Cost:** One cached CPU-feature check per CRC update and two register
   combinations per interleaved block. File-backed shards also maintain the

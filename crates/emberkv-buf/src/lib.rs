@@ -1,8 +1,10 @@
-//! 4096-byte aligned buffers; the ALIGN constant.
+//! 4096-byte aligned buffers, the ALIGN constant, and runtime-dispatched
+//! hardware CRC32C.
 //!
 //! [`AlignedBuf`] is a fixed-size, zero-initialised heap buffer whose start
 //! address and length are multiples of [`ALIGN`], as `O_DIRECT` requires.
-//! Every `unsafe` operation of the buffer is confined to this file.
+//! Every `unsafe` operation of [`AlignedBuf`] is confined to this file;
+//! `crc_hw` confines the runtime-dispatched CRC32C intrinsic call.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -244,5 +246,73 @@ mod tests {
             "AlignedBuf { len: 1048576, head: 00112233445566778899aabbccddeeff }"
         );
         assert!(s.len() < 200, "{} chars: {s}", s.len());
+    }
+
+    /// Bitwise Castagnoli (CRC32C) reference over an uncomplemented register.
+    fn crc32c_ref_update(mut state: u32, data: &[u8]) -> u32 {
+        const POLY: u32 = 0x82F6_3B78;
+        for &byte in data {
+            state ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (state & 1).wrapping_neg();
+                state = (state >> 1) ^ (POLY & mask);
+            }
+        }
+        state
+    }
+
+    #[test]
+    fn crc32c_hardware_update_matches_reference_across_lengths_states_and_alignments() {
+        let mut buf = vec![0u8; 2312 + 16];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131)) ^ (i >> 3) ^ 0xA5) as u8;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            assert!(
+                crc32c_hardware_update(u32::MAX, &buf[..64]).is_some(),
+                "SSE4.2 host must use hardware CRC32C"
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            assert!(
+                crc32c_hardware_update(u32::MAX, &buf[..64]).is_some(),
+                "AArch64 CRC host must use hardware CRC32C"
+            );
+        }
+        let Some(_) = crc32c_hardware_update(0, &[]) else {
+            return;
+        };
+
+        // Cover every length from 0 to 2312 (more than 3 interleaved 768-byte blocks)
+        // with arbitrary initial states.
+        let states = [0u32, u32::MAX, 0x1234_5678, 0xDEAD_BEEF];
+        for len in 0..=2312 {
+            let state = states[len % states.len()];
+            let data = &buf[..len];
+            let got = crc32c_hardware_update(state, data).expect("hardware supported");
+            let want = crc32c_ref_update(state, data);
+            assert_eq!(got, want, "len={len}, state={state:#x}");
+        }
+
+        // Unaligned offsets 0..16 across tail and multi-block boundaries.
+        for align in 0..16 {
+            for len in [0, 1, 2, 3, 4, 7, 8, 15, 16, 767, 768, 769, 1536, 2312] {
+                let data = &buf[align..align + len];
+                for &state in &states {
+                    let got = crc32c_hardware_update(state, data).expect("hardware supported");
+                    let want = crc32c_ref_update(state, data);
+                    assert_eq!(got, want, "align={align}, len={len}, state={state:#x}");
+                }
+            }
+        }
+
+        // Incremental chaining matches one-shot update.
+        let whole = &buf[3..3 + 1800];
+        let want = crc32c_ref_update(0xCAFE_BABE, whole);
+        let mid = crc32c_hardware_update(0xCAFE_BABE, &whole[..773]).expect("hardware supported");
+        let got = crc32c_hardware_update(mid, &whole[773..]).expect("hardware supported");
+        assert_eq!(got, want);
     }
 }

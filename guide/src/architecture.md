@@ -22,7 +22,7 @@ flowchart TB
 ```
 
 - **Index.** Every key costs one 8-byte slot: a tag, a class, a read counter, the number of blocks it spans and an address. The key itself is not stored, so a slot is only a *candidate* until the record has been read and its key compared.
-- **RAM.** New cache records enter the new region, a first-in first-out queue. Images of full log segments wait in the same queue. Records that are read often move to the hot region.
+- **RAM.** New cache records enter the new region, a FIFO queue (with a live-bytes min-heap for compacting fitting cache data in both RAM-only and file-backed stores). Images of full log segments wait in the same queue. Records that are read often move to the hot region.
 - **SSD.** One preallocated file per shard: a 1 MiB superblock area, then 1 MiB segments. Durable writes are appended to a log (`D0`), and that log is also where the data lives, so there is no second copy to write. Cache records that survive RAM admission spill to TTL-class cache streams (`C0` to `C7`), where whole segments are reclaimed on expiry or eviction.
 - **Checkpoints.** Periodically (every 2 GiB of durable log writes or 600 seconds by default, configurable with `--ckpt-d0-mb` and `--ckpt-interval-s`) and on clean shutdown, the shard snapshots its index and segment table to the `CKPT` stream and updates one of the two alternating superblocks.
 - **Hot copies.** A durable record that is read often gets a copy in RAM that remembers its home on the SSD. Evicting the copy points the slot back home, with no write.

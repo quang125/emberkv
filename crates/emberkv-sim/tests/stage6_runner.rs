@@ -828,9 +828,10 @@ fn no_older_scenario_has_ckpt_modes() {
 /// D-43 changes seeds 0
 /// and 2 of `cache-ram`, a RAM-only store. Reclaiming the partial RAM_HOT
 /// destination under pressure changes seed 0 again when it outgrows the limit.
-/// D-44 changes the action streams of file-backed seeds that compact cache records.
-/// Seed 11 of `cache-ssd` covers the reserve-triggered checkpoint that seed 2
-/// exercised before fit-mode reclamation.
+/// D-44 changes the action streams of file-backed seeds that compact cache records
+/// and updates `cache-ssd` to 5,024-6,024 keys so its working set exceeds the RAM
+/// fit budget. Both seed 2 and seed 11 of `cache-ssd` exercise a reserve-triggered
+/// checkpoint.
 const GOLDEN: [(&str, u64, u32); 22] = [
     ("toy", 0, 0xdbab_b10c),
     ("toy", 1, 0x928d_8397),
@@ -844,16 +845,16 @@ const GOLDEN: [(&str, u64, u32); 22] = [
     ("cold-read", 0, 0x65cf_fd8f),
     ("cold-read", 1, 0x9860_da8f),
     ("cold-read", 2, 0x1929_02fc),
-    ("burst", 0, 0x39d5_818c),
-    ("burst", 1, 0xd99d_94f1),
-    ("burst", 2, 0xa290_cd64),
-    ("burst-fast", 0, 0x4ec2_3737),
-    ("burst-fast", 1, 0xb5aa_7396),
-    ("burst-fast", 2, 0x54cd_4896),
-    ("cache-ssd", 0, 0x6a2d_dda5),
-    ("cache-ssd", 1, 0x2ce1_7cbc),
-    ("cache-ssd", 2, 0x4906_1981),
-    ("cache-ssd", 11, 0xad83_bcc4),
+    ("burst", 0, 0x216f_6909),
+    ("burst", 1, 0xc2e4_a0ec),
+    ("burst", 2, 0xdb22_e71d),
+    ("burst-fast", 0, 0xc4e0_d73e),
+    ("burst-fast", 1, 0xbf91_56a4),
+    ("burst-fast", 2, 0x14fe_693b),
+    ("cache-ssd", 0, 0x0e19_71dc),
+    ("cache-ssd", 1, 0xe59d_0e6e),
+    ("cache-ssd", 2, 0xeb2d_fb57),
+    ("cache-ssd", 11, 0xca55_3a21),
 ];
 
 // The older scenarios retain exact digest and counter checks, including
@@ -890,7 +891,7 @@ fn the_older_scenarios_match_their_recorded_digests_and_checkpoint_counts() {
                 read_slows: st.read_slows,
                 checkpoints: match (name, seed) {
                     ("durable-basic", 1) => 44,
-                    ("cache-ssd", 11) => 1,
+                    ("cache-ssd", 2 | 11) => 1,
                     _ => 0,
                 },
                 crash_at,
