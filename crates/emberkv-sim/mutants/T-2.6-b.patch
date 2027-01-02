@@ -4,22 +4,20 @@
 diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -572,7 +572,17 @@
+@@ -640,7 +640,15 @@
          let mut bad_seen = false;
          let mut first_cold = None;
          for slot in self.index.candidates(probe).iter() {
 -            match self.candidate(slot, class, &key) {
-+            // Planted bug: a slot with the tag is taken for the key's, whatever key its record has.
-+            let found = match self.candidate(slot, class, &key) {
++            // Planted bug: a tag match substitutes for a full key match.
++            let candidate = match self.candidate(slot, class, &key) {
 +                Candidate::Other => match self.segs.read(slot.addr()) {
-+                    Some(Ok(rec)) => Candidate::Same {
-+                        expire_at: rec.expire_at,
-+                    },
++                    Some(Ok(rec)) => Candidate::Same(rec),
 +                    _ => Candidate::Other,
 +                },
-+                other => other,
++                candidate => candidate,
 +            };
-+            match found {
-                 Candidate::Same { expire_at } => {
++            match candidate {
+                 Candidate::Same(rec) => {
                      let addr = slot.addr();
-                     if is_expired(expire_at, now.wall_s) {
+                     if is_expired(rec.expire_at, now.wall_s) {

@@ -4,21 +4,13 @@
 diff --git a/crates/emberkv-core/src/ops.rs b/crates/emberkv-core/src/ops.rs
 --- a/crates/emberkv-core/src/ops.rs
 +++ b/crates/emberkv-core/src/ops.rs
-@@ -894,15 +894,8 @@
-                 continue;
+@@ -1004,8 +1004,7 @@
+             if replaced {
+                 self.unlink_record(probe, old, None);
+             } else {
+-                self.replace_slot_record(probe, old, addr, span, None);
+-                replaced = true;
++                // Planted bug: keep the old version's slot.
              }
-             match self.candidate(slot, Class::Cache, key) {
--                Candidate::Same { .. } => {
--                    if replaced {
--                        // A second slot for the key (INV-8 says there is none) goes.
--                        self.unlink(probe, old);
--                    } else {
--                        self.replace_record(probe, old, addr, span);
--                        replaced = true;
--                    }
--                }
-+                // Planted bug: the old slot of the key stays where it is.
-+                Candidate::Same { .. } => {}
-                 Candidate::Cold => self.unlink(probe, old),
-                 Candidate::Other | Candidate::Damaged => {}
-             }
+         }
+         if !overwrite {

@@ -198,8 +198,6 @@ pub fn encode(spec: &RecordSpec, crc: &RecordCrc, out: &mut [u8]) -> u32 {
         out.len()
     );
     let rec = &mut out[..total];
-    rec.fill(0);
-
     let mut flags = 0;
     if spec.class == Class::Durable {
         flags |= FLAG_DURABLE;
@@ -226,9 +224,11 @@ pub fn encode(spec: &RecordSpec, crc: &RecordCrc, out: &mut [u8]) -> u32 {
     // splits stay in bounds because `rec` is `total_len` bytes and `total_len`
     // = round_up_8(pos + key_len + val_len), with pos <= 40, key_len <= KEY_MAX
     // and val_len <= VAL_MAX checked above.
-    let (key_area, value_area) = rec[pos..].split_at_mut(key_len);
+    let (key_area, value_and_pad) = rec[pos..].split_at_mut(key_len);
+    let (value_area, padding) = value_and_pad.split_at_mut(val_len);
     key_area.copy_from_slice(spec.key);
-    value_area[..val_len].copy_from_slice(spec.value);
+    value_area.copy_from_slice(spec.value);
+    padding.fill(0);
     let crc = crc.of(&rec[REC_CRC_FROM..]);
     put_u32(rec, REC_CRC, crc);
     total_len

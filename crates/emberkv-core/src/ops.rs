@@ -375,9 +375,9 @@ enum OldRecord {
 
 /// What a candidate slot holds, judged by comparing keys on the record
 /// (`docs/architecture.md` section 6.2: key bytes and group bit).
-enum Candidate {
-    /// The record of the key being looked up, with its expiry.
-    Same { expire_at: u32 },
+enum Candidate<'a> {
+    /// The validated record of the key being looked up.
+    Same(RecordRef<'a>),
     /// The record of another key with the same tag, or a slot that is skipped
     /// because its record cannot be read.
     Other,
@@ -570,7 +570,7 @@ impl Shard {
     }
 
     /// Compares the key on the record of `slot` with `key` (bytes and group).
-    fn candidate(&self, slot: Slot, class: Class, key: &[u8]) -> Candidate {
+    fn candidate(&self, slot: Slot, class: Class, key: &[u8]) -> Candidate<'_> {
         match self.segs.read(slot.addr()) {
             None if !self.cfg.ram_only => Candidate::Cold,
             // No index slot points at a delete record (`finish_durable`,
@@ -587,9 +587,7 @@ impl Shard {
                     Candidate::Damaged
                 }
             }
-            Some(Ok(rec)) if rec.class == class && rec.key == key => Candidate::Same {
-                expire_at: rec.expire_at,
-            },
+            Some(Ok(rec)) if rec.class == class && rec.key == key => Candidate::Same(rec),
             // Only an image read from the SSD can be damaged: the image of a
             // RAM-only segment is written by this shard.
             Some(Err(_)) if class == Class::Durable && !slot.addr().seg().is_ram_only() => {
@@ -643,15 +641,12 @@ impl Shard {
         let mut first_cold = None;
         for slot in self.index.candidates(probe).iter() {
             match self.candidate(slot, class, &key) {
-                Candidate::Same { expire_at } => {
+                Candidate::Same(rec) => {
                     let addr = slot.addr();
-                    if is_expired(expire_at, now.wall_s) {
-                        self.unlink(probe, addr);
+                    if is_expired(rec.expire_at, now.wall_s) {
+                        self.unlink_record(probe, addr, rec.home);
                         return self.answer_miss(conn, req_id, class, out);
                     }
-                    let Some(Ok(rec)) = self.segs.read(addr) else {
-                        return self.answer_miss(conn, req_id, class, out);
-                    };
                     let value = rec.value.to_vec();
                     self.index.bump_freq(probe, addr);
                     if durable {
@@ -918,11 +913,8 @@ impl Shard {
         // it runs before anything changes. First, read only: whether a slot
         // of the tag holds the key (an overwrite repoints that slot and needs
         // no new one), and whether the record has room.
-        let overwrite = self
-            .index
-            .candidates(probe)
-            .iter()
-            .any(|s| matches!(self.candidate(s, Class::Cache, key), Candidate::Same { .. }));
+        let confirmed = self.find_in_ram(probe, key);
+        let overwrite = confirmed.is_some();
         // On a file-backed store, a new RAM-only cache slot in an overflow
         // bucket counts toward checkpoint size N (formats.md section 9.2) and
         // must not raise reserves into space needed by durable commands or
@@ -964,6 +956,7 @@ impl Shard {
         if !overwrite && self.index.insert(probe, held, 0, 0).is_err() {
             return Response::ErrFull;
         }
+        let confirmed = confirmed.filter(|_| ram_eviction.is_none() && urgent.is_none());
         if let Some(plan) = ram_eviction {
             self.run_ram_eviction(plan, now, out);
         }
@@ -996,18 +989,23 @@ impl Shard {
             if old == held {
                 continue;
             }
-            match self.candidate(slot, Class::Cache, key) {
-                Candidate::Same { .. } => {
-                    if replaced {
-                        // A second slot for the key (INV-8 says there is none) goes.
-                        self.unlink(probe, old);
-                    } else {
-                        self.replace_record(probe, old, addr, span);
-                        replaced = true;
+            if Some(old) != confirmed {
+                match self.candidate(slot, Class::Cache, key) {
+                    Candidate::Same(_) => {}
+                    Candidate::Cold => {
+                        self.unlink_record(probe, old, None);
+                        continue;
                     }
+                    Candidate::Other | Candidate::Damaged => continue,
                 }
-                Candidate::Cold => self.unlink(probe, old),
-                Candidate::Other | Candidate::Damaged => {}
+            }
+            // Cache records never have a home. A second matching slot is
+            // removed if the index was already inconsistent.
+            if replaced {
+                self.unlink_record(probe, old, None);
+            } else {
+                self.replace_slot_record(probe, old, addr, span, None);
+                replaced = true;
             }
         }
         if !overwrite {
@@ -1025,7 +1023,6 @@ impl Shard {
                 return Response::ErrFull;
             }
         }
-        // `replace` keeps the old read counter; section 8.2 sets it.
         self.index.set_freq(probe, addr, freq);
         self.raise_live(addr.seg());
         if self.cfg.ram_only {
@@ -1044,7 +1041,7 @@ impl Shard {
         for slot in self.index.candidates(probe).iter() {
             let old = slot.addr();
             match self.candidate(slot, Class::Cache, key) {
-                Candidate::Same { .. } | Candidate::Cold => self.unlink(probe, old),
+                Candidate::Same(_) | Candidate::Cold => self.unlink(probe, old),
                 Candidate::Other | Candidate::Damaged => {}
             }
         }
@@ -1199,7 +1196,7 @@ impl Shard {
         let (mut cold, mut damaged) = (Vec::new(), Vec::new());
         for slot in self.index.candidates(probe).iter() {
             match self.candidate(slot, probe.class, key) {
-                Candidate::Same { .. } => return OldRecord::InRam(slot.addr()),
+                Candidate::Same(_) => return OldRecord::InRam(slot.addr()),
                 Candidate::Cold => cold.push((slot.addr(), slot.span())),
                 Candidate::Damaged => damaged.push(slot.addr()),
                 Candidate::Other => {}
@@ -1467,7 +1464,7 @@ impl Shard {
         self.index
             .candidates(probe)
             .iter()
-            .find(|&s| matches!(self.candidate(s, probe.class, key), Candidate::Same { .. }))
+            .find(|&s| matches!(self.candidate(s, probe.class, key), Candidate::Same(_)))
             .map(Slot::addr)
     }
 
@@ -1584,6 +1581,10 @@ impl Shard {
     /// Removes the slot and accounts for the record and its original.
     pub(crate) fn unlink(&mut self, probe: Probe, addr: Addr) {
         let home = self.home_of(addr);
+        self.unlink_record(probe, addr, home);
+    }
+
+    fn unlink_record(&mut self, probe: Probe, addr: Addr, home: Option<Addr>) {
         if self.index.remove(probe, addr) {
             self.debit_record(addr, home);
         } else {
@@ -1594,6 +1595,17 @@ impl Shard {
     /// Replaces a slot with a different logical record (PUT).
     fn replace_record(&mut self, probe: Probe, old: Addr, new: Addr, span: u8) {
         let home = self.home_of(old);
+        self.replace_slot_record(probe, old, new, span, home);
+    }
+
+    fn replace_slot_record(
+        &mut self,
+        probe: Probe,
+        old: Addr,
+        new: Addr,
+        span: u8,
+        home: Option<Addr>,
+    ) {
         if self.index.replace(probe, old, new, span) {
             self.debit_record(old, home);
         } else {
@@ -6442,15 +6454,20 @@ mod cold_tests {
         let (seg, off) = found.expect("the delete record");
         let addr = Addr::new(seg, off).expect("valid address");
         let slot = Slot::new(addr, 0, Class::Durable, 0, 1);
-        let judge = |rig: &D0Rig| rig.shard.candidate(slot, Class::Durable, b"k");
         rig.shard.phase = Phase::Booting;
         assert!(
-            matches!(judge(&rig), Candidate::Damaged),
+            matches!(
+                rig.shard.candidate(slot, Class::Durable, b"k"),
+                Candidate::Damaged
+            ),
             "behind the cursor"
         );
         rig.shard.segs.replayed_before(seg, off, 1, 0, 1);
         assert!(
-            matches!(judge(&rig), Candidate::Cold),
+            matches!(
+                rig.shard.candidate(slot, Class::Durable, b"k"),
+                Candidate::Cold
+            ),
             "ahead of the cursor"
         );
     }

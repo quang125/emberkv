@@ -543,7 +543,7 @@ Expiry: the `expire_at` of a PUT is computed from the store time at which the re
 ### 9.1 GET (stage 2; cold part in stage 4)
 
 1. Get the candidate slots.
-2. For each candidate whose record is in RAM: compare the key. On a match: if it has expired, remove the slot and return `NOT_FOUND`; otherwise increase `freq` and return the value.
+2. For each candidate whose record is in RAM: validate the record and CRC, then compare the key and class. On a match: if it has expired, remove the slot and return `NOT_FOUND`; otherwise increase `freq` and return the value from the same decode.
 3. No candidate in RAM matches, and no cold candidate remains: return `NOT_FOUND`.
 4. A cold candidate remains: hold the lock, emit `Read` for the first cold candidate in walk order and remember its address (`cur`). The read length is `(span + 1) * BLOCK`, starting at the block that holds the record.
 5. When `ReadDone` returns, the candidate slot is certain to be unchanged (section 6.3).
@@ -562,7 +562,7 @@ A rejected PUT leaves no trace (D-22), so everything that can reject it runs bef
 1. Read only: find the old slot of the key itself among the candidates; on a file-backed store, if the key has no slot yet and inserting it would place a slot in an overflow bucket that raises `N` (section 7.2, computed conservatively with all `ssd_segs` in use) so that free segments would not exceed `RESERVE_CKPT` or counted free segments would not exceed `RESERVE_CACHE`, return `ERR_FULL`; see whether the open `RAM_NEW` segment, or a free RAM segment, has enough room for the record. If not, look for a segment that urgent eviction (section 8.1) would release; if there is none, return `ERR_FULL`.
 2. If the key has no slot yet, insert a slot with a placeholder address (an address at which no record starts). `IndexFull`: return `ERR_FULL`.
 3. Run urgent eviction if step 1 needs it. Append the record to the open `RAM_NEW` segment. If it is full, close it, put it in the new region's queue, and open a new segment.
-4. Walk the candidates by the table in 6.2. The old slot of the key itself (if found in RAM) is replaced by the new address. Every cold cache slot with the same tag is removed. The placeholder slot receives the new address. If urgent eviction has just removed the old slot of the key itself, insert the new slot; that removal has left room in the chain. Set the slot's `freq` according to section 8.2 (0, or 1 on a filter hit).
+4. Walk the candidates by the table in 6.2. The old slot of the key itself (if found in RAM) is replaced by the new address. Reuse the address verified in step 1 when no eviction ran, or find the matching slot again after eviction. Every cold cache slot with the same tag is removed. The placeholder slot receives the new address. If urgent eviction has just removed the old slot of the key itself, insert the new slot; that removal has left room in the chain. Set the slot's `freq` according to section 8.2 (0, or 1 on a filter hit).
 5. Return `OK`.
 
 No I/O.
